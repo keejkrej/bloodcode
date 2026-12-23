@@ -116,11 +116,14 @@ async function turn(name, text, { threadId = name, command, decision = "decline"
     run = fresh[0];
     items = state.turnItems.filter((item) => fresh.some((r) => r.id === item.runId));
     if (!run) return false;
+    let busy = false;
     for (const request of state.runtimeRequests) {
       if (request.status !== "pending" || answered.has(request.id)) continue;
       const item = items.find((i) => i.requestId === request.id);
       if (!item) continue;
       answered.add(request.id);
+      // The answer to a question that did not hold up its turn starts another one.
+      busy = true;
       const reply = { type: "runtime-request.respond", commandId: `r${++ids}`, threadId, requestId: request.id };
       if (item.type === "user_input_request" && answer) {
         questions += 1;
@@ -139,7 +142,7 @@ async function turn(name, text, { threadId = name, command, decision = "decline"
       await wander(`it used ${item.type}: ${JSON.stringify(item.input ?? item.title ?? "").slice(0, 200)}`);
     }
     if (!elsewhere) await during?.(run, state);
-    return over.includes(run.status) && fresh.every((r) => over.includes(r.status));
+    return !busy && over.includes(run.status) && fresh.every((r) => over.includes(r.status));
   };
   const ended = await until(async () => { await pause(100); return step(); }, 90000);
   if (!ended && run) {
@@ -226,8 +229,9 @@ const parts = {
     // Codex has its question tool only while planning.
     await thread(id, name, name === "codex" ? "plan" : "default");
     let picked;
-    const tool = name === "codex" ? "request_user_input" : "AskUserQuestion";
-    const seen = await turn(name, `Call your ${tool} tool once, not plain text, to ask me whether I prefer tea or coffee, with those two options. Use no other tool. Then answer with the drink I picked and stop.`, {
+    const seen = await turn(name, name === "codex"
+      ? "Let us plan one hot drink for a guest. You cannot find out what they like, so ask me with request_user_input: tea or coffee? Look at nothing and run nothing. Once I answered, say which drink it is in one sentence and stop."
+      : "Call your AskUserQuestion tool once, not plain text, to ask me whether I prefer tea or coffee, with those two options. Use no other tool. Then answer with the drink I picked and stop.", {
       threadId: id,
       answer: (questions) => {
         picked = questions[0].options.at(-1).label;
@@ -236,8 +240,9 @@ const parts = {
     });
     const what = `${name}: a question is answered and the agent goes on`;
     if (!usable(what, seen, seen.questions > 0)) return;
-    const drink = /coffee/i.test(picked) ? /coffee/i : /tea/i;
-    check(what, seen.status === "completed" && drink.test(seen.said), { picked, ...seen });
+    const last = seen.items.filter((item) => item.type === "assistant_message").at(-1)?.text ?? "";
+    const [drink, other] = /coffee/i.test(picked) ? [/coffee/i, /\btea\b/i] : [/\btea\b/i, /coffee/i];
+    check(what, seen.status === "completed" && drink.test(last) && !other.test(last), { picked, last, ...seen });
   },
 };
 for (const step of ["command", "decline", "stop", "steer", "image", "question"]) {
