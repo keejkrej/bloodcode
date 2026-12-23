@@ -1,0 +1,137 @@
+/// Finds threads by the text of their messages, through the trigram index the database keeps.
+/// Ranking is simpler than the original's: whole phrases first, then the newest message.
+namespace t3.orch
+
+const SNIPPET_LEAD: u64 = 24
+const SNIPPET_LENGTH: u64 = 240
+
+fn is_word_byte(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b >= 128 }
+
+fn at_word_start(text: str, i: u64) -> bool { i == 0 || !is_word_byte(text.byte(i - 1)) }
+
+/// Where `word` starts a word in `text`, both already lowercase.
+fn word_at(text: str, word: str) -> Option<u64> {
+    let from: u64 = 0
+    while from < text.len() {
+        let at = try { std.text.find_from(text, word, from)? } catch { _ => return .None }
+        if at_word_start(text, at) || !is_word_byte(word.byte(0)) { return .Some(at) }
+        from = at + 1
+    }
+    .None
+}
+
+fn boundary(text: str, at: u64) -> u64 {
+    let i = std.num.min(at, text.len())
+    while i > 0 && !text.is_char_boundary(i) { i -= 1 }
+    i
+}
+
+fn plain(text: str) -> str {
+    let bare = text.replace("`", "").replace("**", "")
+    let out = std.text.Builder.new()
+    let gap = false
+    for word in bare.split(" ") {
+        for line in word.split("\n") {
+            let w = line.trim()
+            if w.len() == 0 { continue }
+            if gap { out.push_str(" ") }
+            out.push_str(w)
+            gap = true
+        }
+    }
+    (move out).finish()
+}
+
+/// One line of text around a match, cut with ellipses.
+fn snippet(text: str, at: u64) -> str {
+    let start = boundary(text, if at > SNIPPET_LEAD { at - SNIPPET_LEAD } else { 0 })
+    if start > 0 {
+        let next = try { std.text.find_from(text, " ", start)? + 1 } catch { _ => at }
+        if next <= at { start = next }
+    }
+    let end = boundary(text, start + SNIPPET_LENGTH - 2)
+    let head = if start > 0 { "…" } else { "" }
+    let tail = if end < text.len() { "…" } else { "" }
+    "$head${text[start..end]}$tail"
+}
+
+/// How a thread ranks before its hits count: pinned first, settled last.
+fn standing(pinned: bool, settled: bool) -> i64 { if pinned { 0 } else if settled { 2 } else { 1 } }
+
+struct Match { standing: i64, thread_id: str, project_id: str, message_id: str, source: str, at: str, text: str, offset: u64, hits: i64, phrase: bool }
+
+fn place_of(found: Vec<Match>, thread_id: str) -> Option<u64> {
+    for i in 0..found.len() { if found[i].thread_id == thread_id { return .Some(i) } }
+    .None
+}
+
+pub fn search_threads(db: sqlite.Db, query: str, projects: J, limit: i64) -> J needs { sqlite.Raw } fails { ReadError } {
+    let folded = std.text.ascii_lower_str(query.replace("’", "'").replace("\"", " "))
+    let words: Vec<str> = []
+    for part in folded.split(" ") {
+        let w = part.trim()
+        if w.len() > 0 { words.push(w) }
+    }
+    let long = words.filter({ w => w.len() >= 3 })
+    let out = J.Obj([])
+    if long.len() == 0 {
+        out.set("matches", .Arr([]))
+        return out
+    }
+    let phrases = ""
+    for w in long { phrases.push("\"$w\" ") }
+    let sql = """
+        SELECT m.message_id, m.thread_id, t.project_id, m.role, COALESCE(m.search_text, json_extract(m.payload_json, '$$.text')), m.created_at,
+          json_extract(t.payload_json, '$$.pinnedAt') IS NOT NULL, json_extract(t.payload_json, '$$.settledOverride') IS 'settled'
+        FROM (SELECT rowid AS hit FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH ?1 ORDER BY rowid DESC LIMIT 10000)
+        CROSS JOIN orchestration_v2_projection_messages m ON m.rowid = hit
+        CROSS JOIN orchestration_v2_projection_threads t ON t.thread_id = m.thread_id
+        CROSS JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL
+          AND (?2 IS NULL OR t.project_id IN (SELECT value FROM json_each(?2)))
+          AND json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent'
+          AND json_extract(t.payload_json, '$$.lineage.sideChat') IS NOT 1
+          AND json_extract(t.payload_json, '$$.lineage.workflowStep') IS NOT 1
+          AND json_type(t.payload_json, '$$.delegatedFrom') IS NOT 'object'
+          AND json_extract(t.payload_json, '$$.handoff.state') IS NOT 'departed'
+          AND m.message_id NOT LIKE 'async-answer:%'
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id = m.run_id AND r.status IN ('rolled_back', 'cancelled'))
+        ORDER BY hit DESC LIMIT 2000
+        """
+    let scope: sqlite.Val = if projects.is_null() { .Null } else { .Text(projects.text()) }
+    let best: Vec<Match> = []
+    for r in rows(db, sql, [.Text(phrases.trim()), scope])? {
+        let text = plain(r[4].text())
+        let lower = std.text.ascii_lower_str(text)
+        if !words.all({ w => word_at(lower, w) is .Some(_) }) { continue }
+        let phrase = std.text.join(words, " ")
+        let whole: Option<u64> = match word_at(lower, phrase) {
+            .Some(i) => if i + phrase.len() == lower.len() || !is_word_byte(lower.byte(i + phrase.len())) { .Some(i) } else { .None }
+            .None => .None
+        }
+        let found = Match {
+            standing: standing(r[6].int() == 1, r[7].int() == 1),
+            thread_id: r[1].text(), project_id: r[2].text(), message_id: r[0].text(), source: r[3].text(), at: r[5].text(), text,
+            offset: whole ?? (word_at(lower, words[0]) ?? 0), hits: 1, phrase: words.len() > 1 && whole is .Some(_),
+        }
+        let known = place_of(best, found.thread_id)
+        if known is .Some(i) {
+            let old = best[i].clone()
+            let better = (found.phrase && !old.phrase) || (found.phrase == old.phrase && found.source == "user" && old.source != "user")
+            if found.phrase == old.phrase { found.hits = old.hits + 1 }
+            if better { best[i] = found } else if found.phrase == old.phrase { best[i].hits = old.hits + 1 }
+        } else { best.push(found) }
+    }
+    best.sort_by({ a, b => if a.phrase != b.phrase { if a.phrase { .Less } else { .Greater } } else if a.standing != b.standing { if a.standing < b.standing { .Less } else { .Greater } } else { std.text.cmp(b.at, a.at) } })
+    let matches: Vec<J> = []
+    for m in best {
+        if matches.len().to_i64() >= limit { break }
+        matches.push(obj([
+            ("threadId", .Str(m.thread_id.clone())), ("messageId", .Str(m.message_id.clone())), ("projectId", .Str(m.project_id.clone())),
+            ("source", .Str(m.source.clone())), ("snippet", .Str(snippet(m.text, m.offset))), ("messageCreatedAt", .Str(m.at.clone())),
+            ("hits", J.int(m.hits)), ("quality", .Num(if m.phrase { "1.25" } else { "1" })),
+        ]))
+    }
+    out.set("matches", .Arr(matches))
+    out
+}

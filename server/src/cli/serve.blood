@@ -2,6 +2,9 @@
 namespace t3.cli
 
 const RPC_THREADS: u64 = 6
+/// Threads that answer HTTP requests which read much or wait.
+const HTTP_WORKERS: u64 = 3
+const HTTP_WAITING: u64 = 64
 const SECOND_NS: u64 = 1_000_000_000
 
 /// Prints what is worth knowing while a server runs, away from the pairing output on stdout.
@@ -197,6 +200,16 @@ fn run_hub_logged(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, mail: std.
     } }
 }
 
+/// Runs orchestration. Without it nothing can be stored, so the server stops with it.
+fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.sync.Channel<t3.orch.Mail>, out: std.sync.Sink<t3.core.Frame>, turns: std.sync.Sink<t3.core.ProviderCommand>, stop: http.ServerHandle)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
+{
+    if (try t3.orch.run_orchestration(door, setup, requests, out, turns)) is .Err(e) {
+        log("The database cannot be opened, so the server stops: ${e.message}")
+        stop.shutdown()
+    }
+}
+
 /// The database, and the pairing token that a terminal start prints.
 fn open_db(paths: wire.Paths, desktop: bool, now: i64) -> (sqlite.Db, Option<str>) needs { sqlite.Raw, std.sys.Random } fails { Failed } {
     let db = sqlite.Db.open(paths.db, .ReadWrite) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
@@ -227,17 +240,27 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let handover = std.sync.Channel.new<std.sys.Poller>(1)
     defer std.sync.Channel.release(move handover)
     let _ = handover.send(move poller)
+    let requests = std.sync.Channel.unbounded<t3.orch.Mail>()
+    defer std.sync.Channel.release(move requests)
     let turns = std.sync.Channel.unbounded<t3.core.ProviderCommand>()
     defer std.sync.Channel.release(move turns)
     let news = std.sync.Channel.unbounded<t3.core.ProviderEvent>()
     defer std.sync.Channel.release(move news)
+    let pool = http.WorkerPool.new(http.WorkerConfig { workers: HTTP_WORKERS, offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, max_response_bytes: t3.web.AREA_RESPONSE_BYTES }) catch {
+        _ => fail Failed { message: "This machine allows too few threads." }
+    }
+    defer http.WorkerPool.release(move pool)
+    // Settles what an earlier server left running, before anyone can look.
+    let orchestration = t3.orch.Orchestration.open(paths.db, requests) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
+    let around = t3.provider.read_surroundings()
+    let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
+    defer t3.provider.Wiring.release(move wiring)
+    let areas = t3.rpc.Areas.new(move orchestration, t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around))
+    defer t3.rpc.Areas.release(move areas)
+    let turn_sink = turns.sink()
+    defer std.sync.Sink.release(move turn_sink)
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
-    let around = t3.provider.read_surroundings()
-    let wiring = t3.provider.Wiring.open()?
-    defer t3.provider.Wiring.release(move wiring)
-    let areas = t3.rpc.Areas.new(t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around))
-    defer t3.rpc.Areas.release(move areas)
     // Nothing after this line may fail: the listener and the database would stay open.
     let (db, token) = open_db(paths, o.desktop, now)?
     let (server, handle) = bind(o) catch { Failed { message, code } => { sqlite.Db.close(move db); fail Failed { message, code } } }
@@ -249,6 +272,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         .Some(l) => t3.auth.Desktop { token: .Some(l.token.clone()), secret: l.secret.clone(), started_ms: now }
         .None => t3.auth.Desktop {}
     }
+    let orchestration_setup = t3.rpc.orchestration_setup(paths, machine.home, settings.value)
     let setup = t3.rpc.Setup {
         paths: paths.clone(), cwd: o.cwd.clone(), host: o.host.clone(), port, origin: origin.clone(), desktop: o.desktop
         environment_id: environment, machine, cookie, old_cookie
@@ -294,17 +318,26 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         let commands_task = fork { t3.rpc.run_worker(live, areas, commands, out) }
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..RPC_THREADS { tasks.push_linear(fork { t3.rpc.run_worker(live, areas, any, out) }) }
+        let engine_task = fork { run_engine(areas.orchestration, orchestration_setup, requests, out, turn_sink, handle) }
+        let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
+        let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live) } { http.WorkerPool.run(pool) } }
         let watch_task = fork { watch(live, areas, paths, parent, handle, quit) }
-        let fault: Option<str> = provide { t3.web.Site(live), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+        let fault: Option<str> = provide { t3.web.Site(live), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
             try { server.run_on_signals(signals)?; .None } catch {
                 std.sys.IoError { kind, .. } => .Some("$kind")
                 _ => .Some("two routes conflict")
             }
         }
-        // Ends the agents, and with them every terminal and watcher.
+        http.WorkerPool.close(pool)
+        http_task.join_ok()
+        // What the agents still say is stored before the engine ends.
         std.sync.Channel.close(turns)
         workspace_task.join_ok()
+        std.sync.Channel.close(news)
+        news_task.join_ok()
+        areas.orchestration.stop()
+        engine_task.join_ok()
         let _ = post.send(t3.rpc.Mail.Stop)
         waker.wake()
         std.sync.Channel.close(any)

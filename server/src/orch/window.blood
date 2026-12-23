@@ -1,0 +1,231 @@
+/// Which stored records a snapshot carries next to the turn items it shows: the ones those items
+/// name, plus whatever is still at work. A message that was cancelled in the queue is in neither.
+///
+/// The original also cuts the items to the newest turns; here a window is always the whole thread.
+namespace t3.orch
+
+/// The ids the shown items refer to, each a JSON array of strings, and the thread's current task list.
+struct Cohort {
+    runs: str
+    nodes: str
+    provider_threads: str
+    provider_turns: str
+    messages: str
+    plans: str
+    checkpoints: str
+    handoffs: str
+    todo_plan: str = ""
+    todo_run: str = ""
+    todo_thread: str = ""
+}
+
+const NODES: str = r#"
+WITH RECURSIVE retained(node_id) AS (
+  SELECT value FROM json_each(?2)
+  UNION
+  SELECT node_id FROM orchestration_v2_projection_nodes AS live
+  WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting')
+    AND NOT (kind = 'todo_list' AND run_id IS NOT NULL AND NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_runs AS todo_run
+      WHERE todo_run.run_id = live.run_id AND todo_run.status IN ('queued','preparing','starting','running','waiting')))
+  UNION
+  SELECT node_id FROM (
+    SELECT node_id FROM orchestration_v2_projection_nodes
+    WHERE thread_id = ?1 AND run_id IS NULL AND kind = 'root_turn'
+    ORDER BY COALESCE(started_at, '') DESC, node_id DESC LIMIT 1)
+  UNION
+  SELECT root_node_id FROM orchestration_v2_projection_run_attempts
+  WHERE thread_id = ?1 AND (status IN ('pending','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?3)))
+  UNION
+  SELECT json_extract(payload_json, '$.rootNodeId') FROM orchestration_v2_projection_runs
+  WHERE thread_id = ?1 AND (status IN ('queued','preparing','starting','running','waiting')
+    OR run_id IN (SELECT value FROM json_each(?3)))
+  UNION
+  SELECT node_id FROM orchestration_v2_projection_runtime_requests
+  WHERE thread_id = ?1 AND status IN ('pending','waiting')
+  UNION
+  SELECT parent_node_id FROM orchestration_v2_projection_subagents
+  WHERE thread_id = ?1 AND status IN ('pending','starting','running','waiting')
+  UNION
+  SELECT node_id FROM orchestration_v2_projection_provider_turns
+  WHERE thread_id = ?1 AND status IN ('starting','running','waiting')
+  UNION
+  SELECT parent.parent_node_id FROM orchestration_v2_projection_nodes AS parent
+  INNER JOIN retained ON parent.node_id = retained.node_id
+  WHERE parent.thread_id = ?1 AND parent.parent_node_id IS NOT NULL
+)
+SELECT json_group_array(node_id) FROM retained WHERE node_id IS NOT NULL
+"#
+
+/// The newest task list and the run and conversation it belongs to.
+const TODO: str = r#"
+WITH latest_owner AS MATERIALIZED (
+  SELECT plan.plan_id, owner.run_id, owner.provider_thread_id
+  FROM orchestration_v2_projection_plans AS plan
+  INNER JOIN orchestration_v2_projection_runs AS owner ON owner.thread_id = plan.thread_id AND owner.run_id = plan.run_id
+  WHERE plan.thread_id = ?1 AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+  ORDER BY owner.ordinal DESC, plan.plan_id DESC LIMIT 1
+)
+SELECT COALESCE((
+    SELECT plan.plan_id FROM orchestration_v2_projection_turn_items AS item
+    CROSS JOIN orchestration_v2_projection_plans AS plan ON plan.plan_id = json_extract(item.payload_json, '$.planId')
+    WHERE item.run_id = owner.run_id AND item.thread_id = ?1 AND item.type = 'todo_list'
+      AND plan.run_id = owner.run_id AND plan.thread_id = ?1 AND plan.kind = 'todo_list' AND plan.status <> 'superseded'
+    ORDER BY item.ordinal DESC LIMIT 1), owner.plan_id),
+  owner.run_id, COALESCE(owner.provider_thread_id, '')
+FROM latest_owner AS owner
+"#
+
+fn distinct(column: str) -> str { "json_group_array(DISTINCT $column) FILTER (WHERE $column IS NOT NULL)" }
+
+fn cohort_of(db: sqlite.Db, thread_id: str, item_ids: Vec<str>) -> Cohort needs { sqlite.Raw } fails { ReadError } {
+    let ids = J.Arr(item_ids.map({ id => J.Str(id.clone()) })).text()
+    let fields: Vec<str> = ["run_id", "node_id", "provider_thread_id", "provider_turn_id", "message", "plan", "checkpoint", "handoff"]
+    let columns = std.text.join(fields.map({ c => distinct(c) }), ", ")
+    let sql = """
+        SELECT $columns FROM (
+          SELECT item.run_id, item.node_id, item.provider_thread_id, item.provider_turn_id,
+            json_extract(item.payload_json, '$$.messageId') AS message, json_extract(item.payload_json, '$$.planId') AS plan,
+            json_extract(item.payload_json, '$$.checkpointId') AS checkpoint, json_extract(item.payload_json, '$$.contextHandoffId') AS handoff
+          FROM json_each(?2) AS wanted
+          CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value
+          WHERE item.thread_id = ?1)
+        """
+    let found = rows(db, sql, [.Text(thread_id.clone()), .Text(ids)])?
+    let named = found[0].map({ v => v.text() })
+    let nodes = rows(db, NODES, [.Text(thread_id.clone()), .Text(named[1].clone()), .Text(named[0].clone())])?[0][0].text()
+    let out = Cohort {
+        runs: named[0].clone(), nodes, provider_threads: named[2].clone(), provider_turns: named[3].clone(),
+        messages: named[4].clone(), plans: named[5].clone(), checkpoints: named[6].clone(), handoffs: named[7].clone(),
+    }
+    let todo = rows(db, TODO, [.Text(thread_id.clone())])?
+    if todo.get_view(0) is .Some(t) {
+        out.todo_plan = t[0].text()
+        out.todo_run = t[1].text()
+        out.todo_thread = t[2].text()
+    }
+    out
+}
+
+/// The run a thread shows as its latest: not one held in the queue, nor one cancelled there while
+/// earlier work went on. (The original also skips the runs of an automatic compaction.)
+const SHOWN_RUN: str = """
+    (SELECT candidate.run_id FROM orchestration_v2_projection_runs AS candidate
+     WHERE candidate.thread_id = ?1
+       AND NOT (candidate.status = 'queued' AND json_extract(candidate.payload_json, '$$.queueHeld') IS 1)
+       AND NOT (candidate.status = 'cancelled' AND json_extract(candidate.payload_json, '$$.startedAt') IS NULL
+         AND candidate.completed_at IS NOT NULL AND EXISTS (
+           SELECT 1 FROM orchestration_v2_projection_runs AS earlier
+           WHERE earlier.thread_id = ?1 AND earlier.ordinal < candidate.ordinal AND earlier.status <> 'queued'
+             AND (earlier.completed_at IS NULL OR julianday(earlier.completed_at) >= julianday(candidate.completed_at))))
+     ORDER BY candidate.ordinal DESC, candidate.run_id DESC LIMIT 1)
+    """
+
+/// The condition a record of the table `name` must meet to be sent, over `?1`, the thread, and the
+/// parameters given back.
+fn sent_with(name: str, c: Cohort) -> (str, Vec<str>) {
+    match name {
+        "runs" => ("""
+            status IN ('queued','preparing','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?2))
+            OR run_id = $SHOWN_RUN OR run_id = ?3
+            OR (?3 <> '' AND run_id = (SELECT last.run_id FROM orchestration_v2_projection_runs AS last
+              WHERE last.thread_id = ?1 AND last.provider_thread_id IS NOT NULL AND json_extract(last.payload_json, '$$.startedAt') IS NOT NULL
+              ORDER BY last.ordinal DESC LIMIT 1))
+            """, [c.runs.clone(), c.todo_run.clone()])
+        "run_attempts" => ("status IN ('pending','starting','running','waiting') OR run_id IN (SELECT value FROM json_each(?2))", [c.runs.clone()])
+        "nodes" => ("node_id IN (SELECT value FROM json_each(?2))", [c.nodes.clone()])
+        "subagents" => ("""
+            status IN ('pending','starting','running','waiting','idle') OR run_id IN (SELECT value FROM json_each(?2))
+            OR parent_node_id IN (SELECT value FROM json_each(?3))
+            """, [c.runs.clone(), c.nodes.clone()])
+        "provider_turns" => ("""
+            status IN ('starting','running','waiting') OR provider_turn_id IN (SELECT value FROM json_each(?2))
+            OR node_id IN (SELECT value FROM json_each(?3))
+            """, [c.provider_turns.clone(), c.nodes.clone()])
+        "runtime_requests" => ("""
+            status IN ('pending','waiting') OR node_id IN (SELECT value FROM json_each(?2))
+            OR provider_turn_id IN (SELECT value FROM json_each(?3))
+            """, [c.nodes.clone(), c.provider_turns.clone()])
+        "messages" => ("""
+            message_id IN (SELECT value FROM json_each(?2)) OR run_id IN (SELECT run_id FROM orchestration_v2_projection_runs
+              WHERE thread_id = ?1 AND status IN ('queued','preparing','starting','running','waiting'))
+            """, [c.messages.clone()])
+        "plans" => ("""
+            plan_id IN (SELECT value FROM json_each(?2)) OR plan_id = ?3
+            OR (status = 'active' AND NOT (kind = 'todo_list' AND run_id IS NOT NULL AND run_id NOT IN (SELECT run_id
+              FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('queued','preparing','starting','running','waiting'))))
+            """, [c.plans.clone(), c.todo_plan.clone()])
+        "checkpoint_scopes" => ("run_id IN (SELECT value FROM json_each(?2)) OR node_id IN (SELECT value FROM json_each(?3)) OR kind = 'manual'",
+            [c.runs.clone(), c.nodes.clone()])
+        "checkpoints" => ("""
+            status IN ('pending','capturing') OR (run_id IS NULL AND ordinal_within_scope = 0 AND status = 'ready')
+            OR checkpoint_id = (SELECT last.checkpoint_id FROM orchestration_v2_projection_checkpoints AS last
+              WHERE last.thread_id = ?1 AND last.status = 'ready' AND last.app_run_ordinal IS NOT NULL ORDER BY last.app_run_ordinal DESC LIMIT 1)
+            OR checkpoint_id IN (SELECT value FROM json_each(?2)) OR run_id IN (SELECT value FROM json_each(?3))
+            OR node_id IN (SELECT value FROM json_each(?4))
+            """, [c.checkpoints.clone(), c.runs.clone(), c.nodes.clone()])
+        "context_handoffs" => ("status IN ('pending','ready') OR context_handoff_id IN (SELECT value FROM json_each(?2))", [c.handoffs.clone()])
+        "context_transfers" => ("""
+            status IN ('pending','running','waiting') OR target_run_id IN (SELECT value FROM json_each(?2))
+            OR json_extract(payload_json, '$$.contextHandoffId') IN (SELECT value FROM json_each(?3))
+            """, [c.runs.clone(), c.handoffs.clone()])
+        "provider_threads" => ("""
+            (thread_id = ?1 AND (status = 'active' OR provider_thread_id = ?2)) OR provider_thread_id IN (SELECT value FROM json_each(?3))
+            OR owner_node_id IN (SELECT value FROM json_each(?4))
+            """, [c.todo_thread.clone(), c.provider_threads.clone(), c.nodes.clone()])
+        "provider_sessions" => ("""
+            s.status IN ('starting','running','waiting') OR s.provider_session_id IN (SELECT provider_session_id
+              FROM orchestration_v2_projection_provider_threads WHERE provider_thread_id IN (SELECT value FROM json_each(?2)))
+            """, [c.provider_threads.clone()])
+        _ => ("1", [])
+    }
+}
+
+/// `sql` with its `KEPT` replaced by what the window keeps of the table `name`, or by everything.
+pub fn kept_rows(db: sqlite.Db, thread_id: str, window: Option<Cohort>, name: str, sql: str) -> Vec<Vec<sqlite.Val>>
+    needs { sqlite.Raw } fails { ReadError } {
+    let params: Vec<sqlite.Val> = [.Text(thread_id.clone())]
+    let condition = "1"
+    if window is .Some(c) {
+        let (kept, named) = sent_with(name, c)
+        condition = kept
+        for n in named { params.push(.Text(n.clone())) }
+    }
+    rows(db, sql.replace("KEPT", "($condition)"), params)?
+}
+
+/// Nodes of finished steps, which are dropped from storage because their item says the same.
+pub fn step_nodes(db: sqlite.Db, thread_id: str, item_ids: Vec<str>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let ids = J.Arr(item_ids.map({ id => J.Str(id.clone()) })).text()
+    let sql = r#"
+        SELECT json_object('id', item.node_id, 'threadId', item.thread_id, 'runId', item.run_id, 'parentNodeId', attempt.root_node_id,
+          'rootNodeId', attempt.root_node_id, 'kind', IIF(item.type IN ('assistant_message', 'reasoning'), item.type, 'tool_call'),
+          'status', item.status, 'countsForRun', json('false'), 'providerThreadId', item.provider_thread_id,
+          'providerTurnId', item.provider_turn_id, 'nativeItemRef', json(COALESCE(item.payload_json -> '$.nativeItemRef', 'null')),
+          'runtimeRequestId', NULL, 'checkpointScopeId', NULL, 'startedAt', json_extract(item.payload_json, '$.startedAt'),
+          'completedAt', json_extract(item.payload_json, '$.completedAt')), MIN(item.ordinal)
+        FROM json_each(?2) AS wanted
+        CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value
+        CROSS JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = (
+          SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE run_id = item.run_id ORDER BY attempt_ordinal DESC LIMIT 1)
+        WHERE item.thread_id = ?1 AND item.node_id IS NOT NULL AND item.status NOT IN ('pending', 'running', 'waiting')
+          AND item.type IN ('command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool', 'assistant_message')
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_nodes AS node WHERE node.node_id = item.node_id)
+        GROUP BY item.node_id ORDER BY MIN(item.ordinal)
+        "#
+    let out: Vec<J> = []
+    for r in rows(db, sql, [.Text(thread_id.clone()), .Text(ids)])? { out.push(.Raw(r[0].text())) }
+    out
+}
+
+/// Ids of the items that ask an open request, which a client reads the question from.
+pub fn open_cards(db: sqlite.Db, thread_id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let sql = r#"
+        SELECT item.turn_item_id FROM orchestration_v2_projection_runtime_requests AS request
+        CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.node_id = request.node_id
+          AND item.type IN ('approval_request', 'user_input_request')
+          AND json_extract(item.payload_json, '$.requestId') = request.runtime_request_id
+        WHERE request.thread_id = ?1 AND request.status = 'pending' AND item.thread_id = ?1
+        "#
+    rows(db, sql, [.Text(thread_id.clone())])?.map({ r => r[0].text() })
+}

@@ -1,0 +1,299 @@
+/// One thread owns every change to threads and projects. Requests, provider events and clients that
+/// leave all arrive in one queue, so what is stored, what is answered and what subscribers see
+/// always have the same order.
+namespace t3.orch
+
+pub enum Mail {
+    Call { tag: str, payload: str, to: t3.core.Target }
+    /// The client dropped this request, or everything it had when `request` is empty.
+    Cancel { to: t3.core.Target }
+    Event(t3.core.ProviderEvent)
+    /// A request that waits for its answer in [[Orchestration.ask]].
+    Ask { id: u64, tag: str, payload: str }
+    /// The settings changed.
+    Configure(Setup)
+    Stop
+}
+
+/// The way in, for any thread.
+///
+/// Reads open the database themselves, so a slow one holds nobody up.
+pub struct Orchestration {
+    mail: std.sync.Sink<Mail>
+    path: str
+    asked: std.sync.Shared<std.sync.Mutex<Asked>>
+    answers: std.sync.Sink<Answer>
+}
+
+struct Answer { id: u64, reply: t3.core.Reply }
+
+/// Where the answers to [[Orchestration.ask]] arrive. One caller at a time waits here.
+linear struct Asked { last: u64, answers: std.sync.Channel<Answer> }
+
+/// How long an HTTP request waits for the engine.
+const PATIENCE_NS: u64 = 30_000_000_000
+
+/// Settles what an earlier server left behind in the database file `path`, then opens the way in,
+/// so that no client can see or send anything before.
+pub fn Orchestration.open(path: str, mail: std.sync.Channel<Mail>) -> Orchestration
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, .ReadWrite)?
+    patient(db)
+    let (_, stuck) = recover(db, now_ms())
+    for s in stuck { std.sys.Stdio.eprintln("orchestration: a thread could not be settled after the restart: $s") }
+    sqlite.Db.close(move db)
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let heard = answers.sink()
+    Orchestration { mail: mail.sink(), path: path.clone(), asked: std.sync.Shared.new_mutex(Asked { last: 0, answers }), answers: move heard }
+}
+
+pub fn Orchestration.share(o: Orchestration) -> Orchestration {
+    Orchestration { mail: o.mail.share(), path: o.path.clone(), asked: o.asked.share(), answers: o.answers.share() }
+}
+pub fn Orchestration.release(move o: Orchestration) {
+    let Orchestration { mail, asked, answers, .. } = move o
+    mail.release()
+    answers.release()
+    std.sync.Shared.release_mutex_with(move asked, |move a| {
+        let Asked { answers, .. } = move a
+        std.sync.Channel.release(move answers)
+    })
+}
+
+/// Sends the engine a command and waits for its answer. `Unknown` means that none came.
+pub fn Orchestration.ask(o: Orchestration, tag: str, payload: str) -> t3.core.Reply {
+    std.sync.Shared.with_mutex(o.asked, |mut a| -> t3.core.Reply {
+        a.last += 1
+        if o.mail.send(.Ask { id: a.last, tag: tag.clone(), payload: payload.clone() }) is .Err(_) { return .Unknown }
+        while a.answers.recv_timeout(PATIENCE_NS) is .Ok(answer) {
+            // An answer nobody waited for anymore may still lie here.
+            if answer.id == a.last { return answer.reply.clone() }
+        }
+        .Unknown
+    })
+}
+
+pub fn Orchestration.configure(o: Orchestration, setup: Setup) { let _ = o.mail.send(.Configure(setup.clone())) }
+
+/// Ends [[run_orchestration]] once everything sent before is stored.
+pub fn Orchestration.stop(o: Orchestration) { let _ = o.mail.send(.Stop) }
+
+/// Feeds provider events to the engine until their channel closes.
+pub fn forward_events(o: Orchestration, events: std.sync.Channel<t3.core.ProviderEvent>) {
+    while (try events.recv()) is .Ok(e) { let _ = o.mail.send(.Event(e)) }
+}
+
+/// Takes an orchestration call. Reads answer at once, on the caller's thread; the engine answers the rest.
+pub fn handle(o: Orchestration, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock } {
+    match tag {
+        x if x == t3.core.CANCEL => {
+            let _ = o.mail.send(.Cancel { to: to.clone() })
+            .Unknown
+        }
+        "orchestration.subscribeShell" | "orchestration.subscribeThread" | "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
+            let _ = o.mail.send(.Call { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
+            .Streaming
+        }
+        "orchestration.getThreadProjection" | "orchestration.getTurnItem" | "orchestration.getArchivedShellSnapshot" | "orchestration.getOlderSettledThreads"
+        | "orchestration.getThreadTitles" | "orchestration.searchThreads" => {
+            let input = J.stored(payload)
+            let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => return .Defect("The database cannot be opened: ${e.message}") }
+            hold_still(db)
+            let answer = read_answer(db, tag, input, iso(now_ms()))
+            sqlite.Db.close(move db)
+            answer
+        }
+        _ => .Unknown
+    }
+}
+
+/// Answers `GET /api/orchestration/…` and `GET /api/projects`. The caller has checked who asks.
+pub fn api(o: Orchestration, path: str, query: str, trace: str) -> Option<HttpAnswer> needs { sqlite.Raw, std.sys.Clock } {
+    if !path.starts_with("/api/orchestration/") && !path.starts_with("/api/projects") { return .None }
+    let db = sqlite.Db.open(o.path, .ReadWrite) catch { _ => return .Some(HttpAnswer { status: 503, body: "" }) }
+    hold_still(db)
+    let answer = read_http(db, path, query, trace, iso(now_ms()))
+    sqlite.Db.close(move db)
+    answer
+}
+
+/// Waits for another connection's transaction instead of failing.
+fn patient(db: sqlite.Db) needs { sqlite.Raw } { let _ = try rows(db, "PRAGMA busy_timeout = 10000", []) }
+
+/// Makes every read until the connection closes see the same moment. Without it an answer could mix
+/// the state before and after a commit of the engine.
+fn hold_still(db: sqlite.Db) needs { sqlite.Raw } {
+    patient(db)
+    let _ = try rows(db, "BEGIN", [])
+}
+
+/// A client watching the thread list, or one thread. `sent` is the last sequence it has.
+struct Viewer { to: t3.core.Target, thread: str, input: J, sent: i64 }
+
+/// Events stored in one transaction, at most.
+const BATCH: u64 = 256
+
+/// Runs until [[Orchestration.stop]]. `mail` is the channel given to [[Orchestration.open]].
+pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Channel<Mail>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sqlite.Error } {
+    // A connection belongs to the thread that opened it.
+    let db = sqlite.Db.open(door.path, .ReadWrite)?
+    defer sqlite.Db.close(move db)
+    patient(db)
+    let settings = setup.clone()
+    let viewers: Vec<Viewer> = []
+    let streams = Streams.new()
+    let running = true
+    while running {
+        let wait: u64 = if streams.due() is .Some(at) { (std.num.max(at - now_ms(), 0i64) * 1000000).to_u64() } else { 60000000000 }
+        let post: Vec<Mail> = []
+        let got = mail.recv_timeout(wait)
+        if got is .Err(.Closed) { running = false }
+        if (move got) is .Ok(first) {
+            post.push(first)
+            while post.len() < BATCH {
+                let .Ok(more) = mail.try_recv() else { break }
+                post.push(more)
+            }
+        }
+        let events: Vec<t3.core.ProviderEvent> = []
+        for m in post {
+            if m is .Event(e) {
+                events.push(e.clone())
+                continue
+            }
+            // What the provider said before a request is stored before it is answered.
+            take_events(db, settings, mut streams, mut events, mut viewers, out, providers)
+            match m {
+                .Call { tag, payload, to } => answer_call(db, settings, mut streams, tag, payload, to, mut viewers, out, providers)
+                .Ask { id, tag, payload } => {
+                    let reply = take_command(db, settings, mut streams, tag, J.stored(payload), mut viewers, out, providers)
+                    let _ = door.answers.send(Answer { id, reply })
+                    after_command(db, settings, J.stored(payload), mut viewers, out, providers)
+                }
+                .Cancel { to } => viewers.retain({ v => v.to.conn != to.conn || (to.request.len() > 0 && v.to.request != to.request) })
+                .Configure(next) => { settings = next.clone() }
+                .Stop => { running = false }
+                .Event(_) => {}
+            }
+        }
+        take_events(db, settings, mut streams, mut events, mut viewers, out, providers)
+        if streams.due() is .Some(at) { if at <= now_ms() { publish(db, record_text(db, mut streams, false, now_ms()), mut viewers, out, providers) } }
+    }
+    publish(db, record_text(db, mut streams, true, now_ms()), mut viewers, out, providers)
+}
+
+fn take_events(db: sqlite.Db, setup: Setup, mut streams: Streams, mut events: Vec<t3.core.ProviderEvent>, mut viewers: Vec<Viewer>,
+    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if events.len() == 0 { return }
+    let (tx, lost) = record_events(db, setup, mut streams, events, now_ms())
+    events.clear()
+    for why in lost { std.sys.Stdio.eprintln("orchestration: a provider event could not be stored: $why") }
+    publish(db, tx, mut viewers, out, providers)
+}
+
+/// Tells the provider and every viewer what a transaction did.
+fn publish(db: sqlite.Db, tx: Tx, mut viewers: Vec<Viewer>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+    needs { sqlite.Raw, std.sys.Stdio } {
+    for p in tx.provider { let _ = providers.send(p.clone()) }
+    if tx.sent.len() == 0 { return }
+    let shown = try {
+        let changes: Option<Vec<J>> = .None
+        for v in mut viewers {
+            let items: Vec<J> = []
+            if v.thread.len() > 0 {
+                if !tx.sent.any({ s => !s.project && s.stream == v.thread && s.sequence > v.sent }) { continue }
+                items = thread_events(db, v.thread, v.sent, tx.last())?
+            } else {
+                if changes.is_none() { changes = .Some(list_changes(db, tx)?) }
+                for item in changes ?? [] {
+                    if (item.int_at("sequence") ?? 0) <= v.sent { continue }
+                    let own = item.clone()
+                    compact_item(mut own, compaction(v.input))
+                    items.push(own)
+                }
+            }
+            v.sent = std.num.max(v.sent, tx.last())
+            if items.len() > 0 { let _ = out.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.chunk(v.to.request, J.Arr(items).text()) }) }
+        }
+    }
+    if shown is .Err(e) { std.sys.Stdio.eprintln("orchestration: viewers could not be told of a change: $e") }
+}
+
+/// The newest state of every thread and project a transaction touched, once each, in sequence.
+fn list_changes(db: sqlite.Db, tx: Tx) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    for i in 0..tx.sent.len() {
+        let s = tx.sent[i].clone()
+        if tx.sent[i + 1..tx.sent.len()].any({ later => later.project == s.project && later.stream == s.stream }) { continue }
+        out.push(if s.project { project_change(db, s.stream, s.sequence)? } else { thread_change(db, s.stream, s.sequence)? })
+    }
+    out
+}
+
+fn answer_call(db: sqlite.Db, setup: Setup, mut streams: Streams, tag: str, payload: str, to: t3.core.Target, mut viewers: Vec<Viewer>,
+    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let input = J.stored(payload)
+    let ms = now_ms()
+    if tag == "orchestration.subscribeShell" || tag == "orchestration.subscribeThread" {
+        let thread = if tag == "orchestration.subscribeThread" { input.str_or("threadId", "") } else { "" }
+        let opened = try { if thread.len() > 0 { open_thread(db, input)? } else { open_shell(db, input, iso(ms))? } }
+        match opened {
+            .Err(e) => { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request,
+                if thread.len() > 0 { thread_error(thread, "Failed to load orchestration V2 thread $thread", e) } else { shell_error("Failed to load the thread list", e) }) }) }
+            .Ok(o) => {
+                viewers.push(Viewer { to: to.clone(), thread, input: input.clone(), sent: o.sequence })
+                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr(o.items.clone()).text()) })
+            }
+        }
+        return
+    }
+    let text = match take_command(db, setup, mut streams, tag, input, mut viewers, out, providers) {
+        .Value(v) => wire.rpc.success(to.request, v)
+        .Fail(e) => wire.rpc.failure(to.request, e)
+        .Defect(e) => wire.rpc.defect(to.request, e)
+        _ => wire.rpc.defect(to.request, "The command was not answered.")
+    }
+    let _ = out.send(t3.core.Frame { to: to.clone(), text })
+    after_command(db, setup, input, mut viewers, out, providers)
+}
+
+/// Stores what a command does and tells everyone who watches, before its sender is answered.
+fn take_command(db: sqlite.Db, setup: Setup, mut streams: Streams, tag: str, input: J, mut viewers: Vec<Viewer>,
+    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>) -> t3.core.Reply
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let ms = now_ms()
+    // A command sees all the text the provider wrote before it.
+    if streams.due() is .Some(_) { publish(db, record_text(db, mut streams, true, ms), mut viewers, out, providers) }
+    let done = match tag {
+        "projects.mutate" => mutate_project(db, setup, input, ms)
+        "orchestration.launchThread" => launch_thread(db, setup, input, ms)
+        _ => dispatch_command(db, setup, input, ms)
+    }
+    publish(db, done.tx, mut viewers, out, providers)
+    done.reply
+}
+
+/// Stopping or cancelling a run can let the next one start.
+fn after_command(db: sqlite.Db, setup: Setup, input: J, mut viewers: Vec<Viewer>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    if input.str_or("type", "") is "message.dispatch" | "run.interrupt" | "queued-run.cancel" {
+        publish(db, start_next(db, setup, input.str_or("threadId", ""), now_ms()), mut viewers, out, providers)
+    }
+}
+
+/// Starts the thread's next waiting run in a transaction of its own, if it may start.
+pub fn start_next(db: sqlite.Db, setup: Setup, id: str, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } {
+    let tx = Tx.new("", ms)
+    let done = try {
+        begin(db)?
+        start_queued(db, setup, mut tx, id)?
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Ok(_) { return tx }
+    rollback(db)
+    Tx.new("", ms)
+}

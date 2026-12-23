@@ -13,6 +13,7 @@ out/t3desktop --headless-render home.png --state home       # one demo screen; -
 desktop/src/shell/shots.sh                                  # all of them, dark and light, to out/shots
 out/t3desktop --self-test out/live                          # clicks through a real window, demo data, 4 s
 desktop/src/shell/server_check.sh out/t3desktop T3_PROGRAM 48880 out/server   # the same on a real server
+desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48900 out/chat       # a real conversation, two short turns
 desktop/bundle                                              # out/T3 Code (Blood).app
 ```
 
@@ -23,7 +24,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends
   `App.out` to the client, and carries out `App.fx` (clipboard, Finder, files).
 - `update.blood` turns messages into state, `frame.blood` draws it. Views do no I/O.
-- `pane.blood` is the seam to the chat view: its `draw_chat` body is all that has to change.
+- `pane.blood` joins the chat pane (`desktop/src/chat`, see [chat.md](chat.md)) to the window: where it
+  sits, which keys are its own, and its actions and effects. `turn` there is the window's update.
+- `files.blood` lists a project's files for `@`, a little at a time.
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `t3code://` links, and which screens exist.
@@ -33,6 +36,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | What | Checked how |
 | --- | --- |
 | Connect, add a project, new draft, a thread made elsewhere appears, open, rename, pin, archive | Real window, official server |
+| Pick a model, send, read the answer, answer an approval | Real window, official server, Claude Haiku |
+| Chat and shell share the keys: Enter, Escape, arrows, Cmd+K, Cmd+B, Cmd+1 to 9, rebound keys | Tests |
+| Changes beside the chat, or over it in a window under 980 pt | Tests and PNGs |
 | A failed action shows the reason until dismissed | Real window, official server; test |
 | The server stops with the window | Real window; the port was busy during and free after |
 | A server that cannot run: reason, log path, Reconnect | Real window with a program that exits |
@@ -50,11 +56,10 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 - The app opened from the bundle, and a link that starts the app: both would register the scheme here.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
-- Approvals, running turns and unread marks on a live server: seen only with demo data.
+- Unread marks on a live server: seen only with demo data.
 
 ## Missing compared with the original
 
-- The chat pane is a read-only stand-in until `chat` merges.
 - The bundle's `t3` is this branch's server, which does not serve yet, so the bundled app shows
   "Not connected". It needs no change here once the server works.
 - Snooze, mark unread, thread groups, moving a thread to another project, subagents: not in the model.
@@ -66,7 +71,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   `userdata/bloodcode-shell.json`, because the original keeps it in the browser's storage.
 - Settings can store switches and choices for features that do not exist here yet. Other values are
   shown as stored. Keys we do not know are never dropped.
-- Commands for missing features (terminal, preview, diff panel and others) have no effect, and their
+- Commands for missing features (terminal, preview and others) have no effect, and their
   keys stay free.
 - Closing the window quits the app. That a window was maximized is not remembered, only its size.
 

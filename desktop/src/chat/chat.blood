@@ -1,0 +1,610 @@
+/// The conversation pane: timeline, composer, approvals and questions of the open thread.
+///
+/// The pane is plain state plus three functions. It does no I/O: what it wants done comes back
+/// as `Out`, and timers and focus go through `ui.Cmds`.
+///
+///     // once
+///     for f in t3desktop.chat.fonts() { runner.font(f.0, f.1) }
+///     app.chat = t3desktop.chat.State.new()
+///
+///     // after data, size or theme changed and before drawing; handle `out` as below
+///     let env = t3desktop.chat.Env { host: runner.window_handle(id), x, y, w, h, now_ms, tz_min, dark }
+///     t3desktop.chat.sync(mut app.chat, app.data, env, mut out)
+///
+///     // in the window's draw, at (x, y)
+///     v.scope("chat", |m| .Chat(m)) { mut v => t3desktop.chat.draw(app.chat, app.data, mut v) }
+///
+///     // in the window's update
+///     .Chat(m) => {
+///         let out: Vec<t3desktop.chat.Out> = []
+///         let own: ui.Cmds<t3desktop.chat.Msg> = ui.Cmds.new()
+///         t3desktop.chat.on(mut app.chat, app.data, move m, env, mut out, mut own)
+///         // push `own` into `cmds` with each message wrapped; see `chat_on` in shell/pane.blood
+///         for o in out { ... }
+///     }
+///
+/// `draw` cannot change state, so it shows what the last `sync` or `on` laid out. `on` ends with
+/// a layout of its own. While a turn runs, call `sync` about once a second for the timer.
+///
+/// Answers to `Out` come back as `Pasted`, `Attached` and `Supply` (set `state.dock.supply`).
+/// Drafts live in the state, keyed by thread; `restore` puts one back when a send fails.
+///
+/// Shortcuts: Enter sends, Shift+Enter or Option+Enter breaks the line, Up in an empty draft
+/// recalls earlier prompts, Escape stops the turn when the draft is empty or not focused,
+/// ⌘⇧M models, ⌘⇧A permissions, ⌘Enter approves when the draft is empty, 1 to 9 choose an answer
+/// (⌥ or ⌃ with the digit while typing), Page Up and Page Down scroll, ⌘C copies the selection.
+namespace t3desktop.chat
+
+pub enum Msg {
+    Wheel { y: f32, dy: f32 }
+    Press { x: f32, y: f32, clicks: u32, extend: bool }
+    Drag { x: f32, y: f32 }
+    Release
+    Grab { y: f32 }
+    Pull { y: f32 }
+    Act { row: u64, act: Act }
+    ToEnd
+    Page { down: bool }
+    CopySelection
+    Tick
+    EditPress { x: f32, y: f32, clicks: u32, extend: bool }
+    EditDrag { x: f32, y: f32 }
+    EditRelease
+    EditWheel { dy: f32 }
+    EditKey { key: ui.KeyIn, mods: ui.Mods, ns: u64 }
+    EditText { text: str, ns: u64 }
+    EditCompose { text: str, caret: u64 }
+    EditFocus { on: bool }
+    PopWheel { dy: f32 }
+    Diff(DiffMsg)
+    Beat { n: u64 }
+    Choose { n: u64 }
+    /// The first waiting approval, from the keyboard.
+    Decide { act: Decision }
+    /// Puts the caret into the composer.
+    Focus
+    /// The clipboard's text, after `Out.Paste`.
+    Pasted { text: str, plain: bool }
+    /// Files to attach, after `Out.PickFiles`, `Out.Paste`, `Out.SaveText` or a drop.
+    Attached { paths: Vec<str> }
+}
+
+/// Work for the host, because the pane does no I/O.
+@derive(Eq, Show)
+pub enum Out {
+    Do(t3desktop.model.Action)
+    Copy(str)
+    /// Always http, https or mailto.
+    OpenUrl(str)
+    /// Read the clipboard: a picture or files answer with `Attached`, text with `Pasted`.
+    Paste { plain: bool }
+    /// Write long pasted text to a file and answer with `Attached`.
+    SaveText(str)
+    PickFiles
+    /// Fill `dock.supply.files` with files that match.
+    FindFiles(str)
+    /// The diff panel has something to show: make room for `draw_diff`.
+    OpenDiff
+    CloseDiff
+}
+
+pub struct State {
+    pub env: Env = Env {}
+    pub meter: Meter = Meter {}
+    pub timeline: Timeline = Timeline {}
+    pub dock: Dock
+    pub diffs: Diffs = Diffs {}
+    priv dragging: bool = false
+}
+
+pub fn State.new() -> State { State { dock: Dock.new() } }
+
+/// The open thread's status.
+pub fn status_of(d: t3desktop.model.Data) -> t3desktop.model.Status {
+    let .Some(id) = d.open_thread else { return .Idle }
+    for t in d.threads { if t.id == id { return t.status } }
+    .Idle
+}
+
+/// Whether a turn is on, waiting or not.
+pub fn is_busy(s: t3desktop.model.Status) -> bool { s is .Running || s is .NeedsApproval || s is .NeedsInput || s is .Queued }
+
+/// Id of the text editor when `draw` runs in the scope `base`, to focus it or tell its focus.
+pub fn editor_id(base: ui.Id) -> ui.Id { base.child("chat").child("dock at").child("dock").child("edit at").child("editor") }
+
+/// What a host with keys of its own needs to know: whether the composer has the caret, whether it
+/// is empty, and which menu is open.
+pub fn is_composing(s: State) -> bool { s.dock.focused }
+pub fn is_blank_draft(s: State) -> bool { s.dock.is_blank() }
+pub fn has_menu(s: State) -> bool { !(s.dock.pop is .None) }
+pub fn picks_model(s: State) -> bool { s.dock.pop is .Models }
+
+/// Call when data, size or the clock changed, before the next draw.
+/// Asks for older entries when the top of the thread is near.
+pub fn sync(mut s: State, d: t3desktop.model.Data, env: Env, mut out: Vec<Out>) needs { ui.WindowHost } {
+    s.env = env
+    s.meter.host = env.host
+    let under = s.dock.layout(d, env, mut s.meter)
+    // Answered approvals show that they are on their way.
+    for i in 0..d.entries.len() {
+        if d.entries[i].body is .Approval { request_id, resolved: false, .. } {
+            let key = row_key(d.entries[i].id, .Message) ^ MORE
+            if s.timeline.opened.is_open(key, false) != s.dock.is_sent(request_id, env.now_ms) { s.timeline.opened.flip(key, false) }
+        }
+    }
+    s.timeline.sync(d, is_busy(status_of(d)), env, env.w, max_f(40.0, env.h - under), mut s.meter)
+    more(mut s, d, false, mut out)
+}
+
+priv fn more(mut s: State, d: t3desktop.model.Data, again: bool, mut out: Vec<Out>) {
+    if s.timeline.wants_older(d, again, s.env.now_ms) && d.open_thread is .Some(id) { out.push(.Do(.LoadOlder(id.clone()))) }
+}
+
+/// Puts text and files back into a thread's draft, for a message that could not be sent.
+/// Nothing is lost: it goes before what was written since.
+pub fn restore(mut s: State, thread_id: str, text: str, files: Vec<str>) {
+    let at = s.dock.drafts.ensure(thread_id.clone(), Draft {})
+    let slots = s.dock.drafts.values_view_mut()
+    let now = slots[at].editor.text.clone()
+    slots[at].editor.set(if blank(now) { text.clone() } else { "${text}\n\n${now}" })
+    let all = files.clone()
+    let later = slots[at].files.clone()
+    for f in later { all.push(f.clone()) }
+    slots[at].files = move all
+}
+
+pub fn on(mut s: State, d: t3desktop.model.Data, move msg: Msg, env: Env, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    s.env = env
+    match msg {
+        .Wheel { y, dy } => { s.timeline.wheel(y, dy, d, env, mut s.meter); more(mut s, d, true, mut out) }
+        .Press { x, y, clicks, extend } => { s.dragging = true; s.timeline.press(x, y, clicks, extend, mut s.meter) }
+        .Drag { x, y } => { if s.dragging { s.timeline.drag(x, y, d, env, mut s.meter) } }
+        .Release => { s.dragging = false; s.timeline.drop_thumb() }
+        .Grab { y } => { s.timeline.grab(y); s.timeline.pull(y, d, env, mut s.meter) }
+        .Pull { y } => { s.timeline.pull(y, d, env, mut s.meter); more(mut s, d, true, mut out) }
+        .Page { down } => { let by = s.timeline.h * 0.85; s.timeline.scroll(if down { by } else { -by }, d, env, mut s.meter); more(mut s, d, true, mut out) }
+        .CopySelection => { let t = s.timeline.selected(d, env, mut s.meter); if t.len() > 0 { out.push(.Copy(t)) } }
+        .Act { row, act } => match act {
+            .Toggle(key) => { s.timeline.toggle(key); sync(mut s, d, env, mut out); s.timeline.follow = s.timeline.at_end() }
+            .More(key) => { s.timeline.toggle(key ^ MORE); sync(mut s, d, env, mut out); s.timeline.follow = s.timeline.at_end() }
+            .Copy(i) => out.push(.Copy(s.timeline.text_of(row, i)))
+            .Url(i) => { let u = s.timeline.text_of(row, i); if safe_url(u) { out.push(.OpenUrl(u)) } }
+            .OpenDiff(i) => {
+                if i < d.entries.len() && d.entries[i].body is .FileChange { path, diff: patch, .. } {
+                    s.diffs.show("", [Patch { path: path.clone(), diff: patch.clone() }])
+                    s.diffs.refit(mut s.meter)
+                    out.push(.OpenDiff)
+                }
+            }
+            .Diff(.Close) => out.push(.CloseDiff)
+            .Diff(what) => { if s.diffs.press(what, mut s.meter) is .Some(path) { out.push(.Copy(path)) } }
+            .Decide(what) => { decide(mut s, d, row, what, env, mut out); sync(mut s, d, env, mut out) }
+            .Decisions => {
+                if s.timeline.hit_at(row, .Decisions) is .Some((x, y)) {
+                    s.dock.pop_at = Area { x: max_f(8.0, x - 192.0), y: if y > 80.0 { y - 74.0 } else { y + 34.0 } }
+                    s.dock.open_pop(.Answers { row }, 0)
+                }
+                sync(mut s, d, env, mut out)
+            }
+            .Dock(what) => { press(mut s, d, what, env, mut out, mut cmds); sync(mut s, d, env, mut out) }
+        }
+        .Diff(m) => s.diffs.on(m, mut s.meter)
+        .ToEnd => s.timeline.to_end(d, env, mut s.meter)
+        .Tick => sync(mut s, d, env, mut out)
+        .Decide { act } => {
+            if waiting(d, true) is .Some(i) { decide(mut s, d, row_key(d.entries[i].id, .Message), act, env, mut out) }
+            sync(mut s, d, env, mut out)
+        }
+        .Focus => { let id = s.dock.id.get(); if !id.is_none() { cmds.focus(id) } }
+        .Beat { n } => {
+            if n != s.dock.beat || !s.dock.focused { return }
+            s.dock.lit = !s.dock.lit
+            s.dock.tell_ime(env)
+            cmds.after(std.time.millis(530), .Beat { n })
+        }
+        .Choose { n } => {
+            if n == s.dock.choice && s.dock.chosen.len() > 0 { submit(mut s, d, env, mut out); sync(mut s, d, env, mut out) }
+        }
+        _ => { edit(mut s, d, move msg, env, mut out, mut cmds); sync(mut s, d, env, mut out) }
+    }
+}
+
+/// Answers the approval shown in `row`.
+priv fn decide(mut s: State, d: t3desktop.model.Data, row: u64, what: Decision, env: Env, mut out: Vec<Out>) {
+    let thread_id = d.open_thread.clone() ?? return
+    if !(d.connection is .Online) { return }
+    for e in d.entries {
+        if e.body is .Approval { request_id, resolved: false, .. } && row_key(e.id, .Message) == row {
+            if s.dock.is_sent(request_id, env.now_ms) { return }
+            s.dock.sent.insert(request_id.clone(), env.now_ms)
+            out.push(.Do(.Approve { thread_id, request_id: request_id.clone(), decision: what.wire() }))
+            return
+        }
+    }
+}
+
+priv fn set_mode(d: t3desktop.model.Data, i: u64, mut out: Vec<Out>) {
+    let .Some(t) = thread_of(d) else { return }
+    let all = modes()
+    if i < all.len() && all[i].0 != t.runtime_mode { out.push(.Do(.SetRuntimeMode { thread_id: t.id, mode: all[i].0.clone() })) }
+}
+
+priv fn set_plan(d: t3desktop.model.Data, plan: bool, mut out: Vec<Out>) {
+    let .Some(t) = thread_of(d) else { return }
+    let mode = if plan { "plan" } else { "default" }
+    if t.interaction_mode != mode { out.push(.Do(.SetInteractionMode { thread_id: t.id, mode })) }
+}
+
+/// A press in the composer, its menus or the question above it.
+priv fn press(mut s: State, d: t3desktop.model.Data, what: Press, env: Env, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    match what {
+        .Send => submit(mut s, d, env, mut out)
+        .Stop => stop(mut s, d, env, mut out)
+        .Attach => out.push(.PickFiles)
+        .Models => s.dock.open_pop(.Models, 0)
+        .Modes => {
+            let now = if thread_of(d) is .Some(t) { mode_index(t.runtime_mode) } else { 3 }
+            s.dock.open_pop(.Modes, now)
+        }
+        .Plan => { if thread_of(d) is .Some(t) { set_plan(d, t.interaction_mode != "plan", mut out) } }
+        .Reconnect => out.push(.Do(.Reconnect))
+        .Question => { s.dock.folded = !s.dock.folded }
+        .Close => s.dock.shut()
+        .Item(i) => take_item(mut s, d, i, env, mut out)
+        .Mode(i) => { s.dock.pick = i; set_mode(d, i, mut out) }
+        .DropFile(i) => {
+            let at = s.dock.slot()
+            let slots = s.dock.drafts.values_view_mut()
+            let kept: Vec<str> = []
+            for f in 0..slots[at].files.len() { if f != i { kept.push(slots[at].files[f].clone()) } }
+            slots[at].files = move kept
+        }
+        .Option(i) => { choose(mut s, d, i, env, mut cmds); return }
+    }
+    // Typing goes on after a press.
+    let id = s.dock.id.get()
+    if !id.is_none() { cmds.focus(id) }
+}
+
+/// Selects option `i` of the question. A single choice is sent a moment later unless another one
+/// is chosen; several wait for the button.
+priv fn choose(mut s: State, d: t3desktop.model.Data, i: u64, env: Env, mut cmds: ui.Cmds<Msg>) {
+    let .Some(at) = s.dock.asking(d) else { return }
+    let .Question { options, request_id, multi, .. } = d.entries[at].body else { return }
+    if i >= options.len() || s.dock.folded || !(d.connection is .Online) || s.dock.is_sent(request_id, env.now_ms) { return }
+    s.dock.choice += 1
+    if multi {
+        let kept: Vec<u64> = []
+        for c in s.dock.chosen { if c != i { kept.push(c) } }
+        if !s.dock.is_chosen(i) { kept.push(i) }
+        s.dock.chosen = move kept
+        return
+    }
+    s.dock.chosen = [i]
+    cmds.after(std.time.millis(200), .Choose { n: s.dock.choice })
+}
+
+priv fn stop(mut s: State, d: t3desktop.model.Data, env: Env, mut out: Vec<Out>) {
+    let .Some(t) = thread_of(d) else { return }
+    let key = "stop ${t.id}"
+    if !is_busy(t.status) || !(d.connection is .Online) || s.dock.is_sent(key, env.now_ms) { return }
+    s.dock.sent.insert(key, env.now_ms)
+    out.push(.Do(.Interrupt(t.id)))
+}
+
+/// Sends the draft, or the answer to the waiting question.
+priv fn submit(mut s: State, d: t3desktop.model.Data, env: Env, mut out: Vec<Out>) needs { ui.WindowHost } {
+    let .Some(t) = thread_of(d) else { return }
+    if !(d.connection is .Online) { return }
+    let at = s.dock.slot()
+    let slots = s.dock.drafts.values_view_mut()
+    if slots[at].editor.mark.len() > 0 { return }
+    let text = slots[at].editor.message().trim()
+    if count_chars(text) > MESSAGE_MAX { return }
+    if s.dock.question.len() > 0 {
+        let .Some(i) = s.dock.asking(d) else { return }
+        let .Question { request_id, options, .. } = d.entries[i].body else { return }
+        if s.dock.is_sent(request_id, env.now_ms) { return }
+        // Several choices go as their labels, one per line, in the order they are listed.
+        let answer = text
+        if answer.len() == 0 {
+            let labels: Vec<str> = []
+            for o in 0..options.len() { if s.dock.is_chosen(o) { labels.push(options[o].clone()) } }
+            answer = std.text.join(labels, "\n")
+        }
+        if answer.len() == 0 { return }
+        s.dock.sent.insert(request_id.clone(), env.now_ms)
+        out.push(.Do(.Answer { thread_id: t.id, request_id: request_id.clone(), text: answer }))
+        return
+    }
+    let files = slots[at].files.clone()
+    if text.len() == 0 && files.len() == 0 { return }
+    // A message instead of an answer declines what was asked.
+    if waiting(d, true) is .Some(i) { decide(mut s, d, row_key(d.entries[i].id, .Message), .Decline, env, mut out) }
+    out.push(.Do(.Send { thread_id: t.id, text, attachments: files }))
+    let again = s.dock.drafts.values_view_mut()
+    again[at] = Draft {}
+    s.dock.pop = .None
+    s.timeline.follow = true
+}
+
+/// Takes row `i` of the open menu.
+priv fn take_item(mut s: State, d: t3desktop.model.Data, i: u64, env: Env, mut out: Vec<Out>) needs { ui.WindowHost } {
+    if i >= s.dock.items.len() { return }
+    let value = s.dock.items[i]
+    match s.dock.pop {
+        .None => ()
+        .Models => {
+            if value < d.models.len() && thread_of(d) is .Some(t) {
+                let m = d.models[value]
+                out.push(.Do(.SetModel { thread_id: t.id, instance_id: m.instance_id.clone(), model: m.id.clone() }))
+            }
+            s.dock.shut()
+        }
+        .Modes => { set_mode(d, value, mut out); s.dock.shut() }
+        .Answers { row } => {
+            decide(mut s, d, row, if value == 0 { .AcceptForSession } else { .Cancel }, env, mut out)
+            s.dock.shut()
+        }
+        .Menu => {
+            let .Some(t) = s.dock.trigger else { return }
+            let at = s.dock.slot()
+            if t.ask is .File {
+                if value >= s.dock.supply.files.len() { return }
+                let path = s.dock.supply.files[value].path.clone()
+                let slots = s.dock.drafts.values_view_mut()
+                slots[at].editor.mention(t.start, t.end, path)
+            } else {
+                let all = s.dock.commands()
+                if value >= all.len() { return }
+                let own = value < own_commands().len()
+                let name = all[value].name.clone()
+                let slots = s.dock.drafts.values_view_mut()
+                slots[at].editor.splice(t.start, t.end, if own { "" } else { "/${name} " }, .Alone, 0)
+                if own {
+                    s.dock.pop = .None
+                    if name == "model" { s.dock.open_pop(.Models, 0) } else { set_plan(d, name == "plan", mut out) }
+                    return
+                }
+            }
+            s.dock.pop = .None
+            s.dock.refresh_menu(mut out)
+        }
+    }
+}
+
+/// Typing, keys and the pointer in the editor.
+priv fn edit(mut s: State, d: t3desktop.model.Data, move msg: Msg, env: Env, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    let at = s.dock.slot()
+    let view = s.dock.edit_at.h
+    let moved = true
+    match msg {
+        .EditPress { x, y, clicks, extend } => {
+            s.dock.selecting = true
+            let slots = s.dock.drafts.values_view_mut()
+            slots[at].editor.press(x, y, clicks, extend, mut s.meter)
+        }
+        .EditDrag { x, y } => { if s.dock.selecting { let slots = s.dock.drafts.values_view_mut(); slots[at].editor.drag(x, y, mut s.meter) } }
+        .EditRelease => { s.dock.selecting = false }
+        .EditWheel { dy } => {
+            let slots = s.dock.drafts.values_view_mut()
+            // A draft that fits lets the timeline scroll.
+            if slots[at].editor.height() <= view { s.timeline.scroll(dy, d, env, mut s.meter); more(mut s, d, true, mut out) }
+            else { slots[at].editor.scroll += dy; slots[at].editor.clamp(view) }
+            return
+        }
+        .PopWheel { dy } => { s.dock.pop_scroll += dy; return }
+        .EditText { text, ns } => {
+            if s.dock.pop is .Models { s.dock.filter.push(first_line(clean_text(text))); s.dock.pick = 0; s.dock.pop_scroll = 0.0; return }
+            if s.dock.pop is .Modes || s.dock.pop is .Answers { .. } { s.dock.shut() }
+            let slots = s.dock.drafts.values_view_mut()
+            slots[at].editor.insert(text, ns)
+            slots[at].recall = .None
+        }
+        .EditCompose { text, caret } => { let slots = s.dock.drafts.values_view_mut(); slots[at].editor.compose(text, caret) }
+        .EditFocus { on: gained } => {
+            s.dock.focused = gained
+            s.dock.selecting = false
+            if gained {
+                // The window may still hold another field's input method state for this frame.
+                cmds.after(std.time.millis(30), .Tick)
+            } else {
+                quiet_ime(env)
+                let slots = s.dock.drafts.values_view_mut()
+                slots[at].editor.compose("", 0)
+            }
+            moved = false
+        }
+        .Pasted { text, plain } => {
+            if text.len() >= PASTE_FILE_BYTES && !plain { out.push(.SaveText(text)) }
+            else {
+                let slots = s.dock.drafts.values_view_mut()
+                slots[at].editor.insert(text, 0)
+            }
+        }
+        .Attached { paths } => {
+            let slots = s.dock.drafts.values_view_mut()
+            let files = slots[at].files.clone()
+            for p in paths {
+                let known = false
+                for f in files { if f == p { known = true } }
+                if !known && p.len() > 0 && files.len() < FILES_MAX { files.push(p.clone()) }
+            }
+            slots[at].files = move files
+        }
+        .EditKey { key, mods, ns } => { if !edit_key(mut s, d, at, key, mods, ns, env, mut out, mut cmds) { moved = false } }
+        _ => return
+    }
+    s.dock.refresh_menu(mut out)
+    if moved {
+        let (_, col) = column(env.w)
+        let slots = s.dock.drafts.values_view_mut()
+        slots[at].editor.layout(col - 34.0, mut s.meter)
+        let tall = std.f32.clamp(slots[at].editor.height(), EDIT_MIN, EDIT_MAX)
+        slots[at].editor.reveal(tall, mut s.meter)
+    }
+    // The caret stays lit while something happens, then blinks.
+    s.dock.lit = true
+    s.dock.beat += 1
+    if s.dock.focused { cmds.after(std.time.millis(530), .Beat { n: s.dock.beat }) }
+}
+
+/// Returns whether the draft or its caret may have changed.
+priv fn edit_key(mut s: State, d: t3desktop.model.Data, at: u64, key: ui.KeyIn, mods: ui.Mods, ns: u64, env: Env, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) -> bool needs { ui.WindowHost } {
+    let plain = !mods.cmd && !mods.ctrl && !mods.opt && !mods.shift
+    let composing = { let slots = s.dock.drafts.values_view_mut(); slots[at].editor.mark.len() > 0 }
+    if composing { return false }
+    if key is .Char { ch } && ch >= '1' && ch <= '9' && (mods.opt || mods.ctrl) && !mods.cmd {
+        choose(mut s, d, (ch - '1').to_u64(), env, mut cmds)
+        return false
+    }
+    if !(s.dock.pop is .None) {
+        match key {
+            .Escape => { s.dock.shut(); return false }
+            .Up | .Down => {
+                if plain && s.dock.items.len() > 0 && !(s.dock.pop is .Modes) { s.dock.step_pick(key is .Down); return false }
+            }
+            .Left | .Right => { if s.dock.pop is .Modes { s.dock.step_pick(key is .Right); return false } }
+            .Enter | .Tab => {
+                if plain && s.dock.items.len() > 0 { let i = s.dock.pick; take_item(mut s, d, i, env, mut out); return true }
+                if !(s.dock.pop is .Menu) { return false }
+            }
+            .Backspace => {
+                if s.dock.pop is .Models {
+                    let n = s.dock.filter.len()
+                    if n > 0 { s.dock.filter = s.dock.filter[0..std.text.prev_grapheme(s.dock.filter, n)].clone(); s.dock.pick = 0 }
+                    return false
+                }
+            }
+            _ => ()
+        }
+        if !(s.dock.pop is .Menu) { return false }
+    }
+    if key is .Enter {
+        if mods.shift || mods.opt {
+            let slots = s.dock.drafts.values_view_mut()
+            slots[at].editor.insert("\n", ns)
+            return true
+        }
+        if mods.cmd && s.dock.is_blank() && waiting(d, true) is .Some(i) {
+            decide(mut s, d, row_key(d.entries[i].id, .Message), .Accept, env, mut out)
+            return false
+        }
+        submit(mut s, d, env, mut out)
+        return true
+    }
+    if plain && (key is .Up || key is .Down) && recall(mut s, d, at, key is .Up) { return true }
+    let slots = s.dock.drafts.values_view_mut()
+    let did = slots[at].editor.key(key, mods, ns, mut s.meter)
+    match did {
+        .Copy => out.push(.Copy(slots[at].editor.selected()))
+        .Cut => {
+            out.push(.Copy(slots[at].editor.selected()))
+            let lo = slots[at].editor.lo()
+            let hi = slots[at].editor.hi()
+            slots[at].editor.splice(lo, hi, "", .Alone, ns)
+        }
+        .Paste { plain: p } => out.push(.Paste { plain: p })
+        .Changed => { slots[at].recall = .None }
+        _ => ()
+    }
+    true
+}
+
+/// Steps through earlier prompts of the thread from an empty draft. Returns whether it did.
+priv fn recall(mut s: State, d: t3desktop.model.Data, at: u64, up: bool) -> bool {
+    if s.dock.question.len() > 0 { return false }
+    let slots = s.dock.drafts.values_view_mut()
+    let now = slots[at].recall
+    if now is .None && !(up && slots[at].editor.text.len() == 0) { return false }
+    let want: Option<u64> = match now {
+        .None => .Some(0)
+        .Some(n) => if up { .Some(n + 1) } else if n == 0 { .None } else { .Some(n - 1) }
+    }
+    let .Some(k) = want else {
+        slots[at].editor.set("")
+        slots[at].recall = .None
+        return true
+    }
+    let left = k
+    let i = d.entries.len()
+    while i > 0 {
+        i -= 1
+        if d.entries[i].body is .User { text, .. } {
+            if blank(text) { continue }
+            if left == 0 {
+                slots[at].editor.set(text)
+                slots[at].recall = .Some(k)
+                return true
+            }
+            left -= 1
+        }
+    }
+    // Nothing older: stay on the oldest.
+    now is .Some(_)
+}
+
+/// Fits the diff panel into `w` by `h` points. Call when its size changed or `diffs.show` ran.
+pub fn sync_diff(mut s: State, w: f32, h: f32) needs { ui.WindowHost } { s.diffs.sync(w, h, mut s.meter) }
+
+/// The diff panel at the current position, under the same message wrap as `draw`.
+pub fn draw_diff(s: State, mut v: ui.View<Msg>) { s.diffs.draw(s.env.dark, mut v) }
+
+pub fn draw(s: State, d: t3desktop.model.Data, mut v: ui.View<Msg>) {
+    let env = s.env
+    let dark = env.dark
+    let th = s.timeline.h
+    v.stack("chat", ui.Box { w: .Fixed { pt: env.w }, h: .Fixed { pt: env.h }, style: v.style(ui.Style { bg: .Some(color(dark, .Bg)), clip_children: true }) }) { mut v =>
+        s.timeline.draw(dark, mut v)
+        if s.timeline.thumb_at() is .Some((y, size)) {
+            v.row("thumb at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: env.w - 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("thumb", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: th } }) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 3.0, y, w: 6.0, h: size }, fill: color(dark, .Chip), radius: 3.0 })
+                }
+                v.on_input { move e =>
+                    match e.kind {
+                        .Down { button, .. } => if button is .Left { .Send(.Grab { y: e.y }) } else { .Pass }
+                        .Move => if s.timeline.is_pulled() { .Send(.Pull { y: e.y }) } else { .Pass }
+                        .Up { .. } | .Cancel => .Send(.Release)
+                        .Wheel { dy, .. } => .Send(.Wheel { y: e.y, dy })
+                        _ => .Pass
+                    }
+                }
+            }
+        }
+        if !s.timeline.at_end() && !s.timeline.follow {
+            v.row("pill at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: (env.w - 124.0) / 2.0, top: max_f(0.0, th - 38.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+                v.stack("pill", ui.Box { w: .Fixed { pt: 124.0 }, h: .Fixed { pt: 28.0 }, style: v.style(ui.Style { bg: .Some(color(dark, .Popover)), hover_bg: .Some(color(dark, .Message)), border: .Some(color(dark, .Edge)), border_w: 1.0, radius: 14.0, shadow_blur: 12.0, shadow_dy: 3.0, shadow_alpha: if dark { 0.4 } else { 0.1 } }) }) { mut v =>
+                    v.on_click(.ToEnd)
+                    v.describe(0u8, "Scroll to end")
+                    let _ = v.paint_text("Scroll to end", ui.PaintText { at: ui.Rect { x: 32.0, y: 4.0, w: 90.0, h: 19.0 }, color: color(dark, .Fg), font: ui.Font.sized(SMALL_PT, ui.FACE_REGULAR) })
+                    v.row("icon", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: 13.0, top: 8.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                        v.system_symbol("s", symbol(.ChevronDown), 12.0, 10.0, 1u8, tint(color(dark, .Muted)))
+                    }
+                }
+            }
+        }
+        s.dock.draw(env, mut v)
+        s.dock.draw_pop(env, mut v)
+    }
+    keys(s, d, mut v)
+}
+
+/// Shortcuts of the pane. The composer sees its own keys first.
+priv fn keys(s: State, d: t3desktop.model.Data, mut v: ui.View<Msg>) {
+    let none = ui.Mods {}
+    v.key(.PageUp, none, .Page { down: false })
+    v.key(.PageDown, none, .Page { down: true })
+    if !s.env.host_keys {
+        v.key(.Char { ch: 'm' }, ui.Mods { cmd: true, shift: true }, .Act { row: 0, act: .Dock(.Models) })
+        v.key(.Char { ch: 'a' }, ui.Mods { cmd: true, shift: true }, .Act { row: 0, act: .Dock(.Modes) })
+    }
+    if s.timeline.has_selection() { v.key(.Char { ch: 'c' }, ui.Mods { cmd: true }, .CopySelection) }
+    if !(s.dock.pop is .None) { v.key(.Escape, none, .Act { row: 0, act: .Dock(.Close) }) }
+    else if !s.env.host_keys && is_busy(status_of(d)) && (!s.dock.focused || s.dock.is_blank()) { v.key(.Escape, none, .Act { row: 0, act: .Dock(.Stop) }) }
+    if s.dock.focused { return }
+    if waiting(d, true) is .Some(_) { v.key(.Enter, ui.Mods { cmd: true }, .Decide { act: .Accept }) }
+    if s.dock.asking(d) is .Some(i) && !s.dock.folded && d.entries[i].body is .Question { options, .. } {
+        for o in 0..min_u64(options.len(), 9) { v.key(.Char { ch: '1' + o.to_u32() }, none, .Act { row: 0, act: .Dock(.Option(o)) }) }
+    }
+}

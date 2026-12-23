@@ -1,0 +1,183 @@
+/// `projects.mutate`: adding, changing and removing projects.
+namespace t3.orch
+
+fn invalid(message: str) -> Refusal {
+    Refusal.Project { name: "ProjectInvalidError", message: message.clone(), receipt: message.clone() }
+}
+
+fn failed(message: str) -> Refusal {
+    Refusal.Project { name: "ProjectOperationError", message: message.clone(), receipt: "" }
+}
+
+/// The folder a project names, absolute and without a trailing slash; it has to exist.
+fn workspace_root(given: str, create: bool, home: str) -> str needs { std.sys.Fs } fails { Refusal } {
+    let raw = given.trim()
+    if raw == "~" { raw = home.clone() } else if raw.starts_with("~/") { raw = "$home/${raw[2..raw.len()]}" }
+    let root = std.path.normalize(raw)
+    if !root.starts_with("/") { fail invalid("Workspace root is not an absolute path: $root") }
+    if create {
+        let made = try std.sys.Fs.make_dir_all(root)
+        if made is .Err(_) { fail failed("Failed to create workspace root: $root") }
+    }
+    let found = (try std.sys.Fs.stat(root)).ok()
+    let .Some(st) = found else { fail failed("Workspace root does not exist: $root") }
+    if st.kind != .Dir { fail failed("Workspace root is not a directory: $root") }
+    root
+}
+
+/// Refuses a folder another project already has.
+fn check_free(db: sqlite.Db, id: str, root: str) needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let found = rows(db, "SELECT project_id FROM projection_projects WHERE deleted_at IS NULL AND workspace_root = ?1 AND project_id <> ?2",
+        [.Text(root.clone()), .Text(id.clone())])?
+    if found.get_view(0) is .Some(r) {
+        let other = r[0].text()
+        fail Refusal.Project { name: "ProjectConflictError", message: "Workspace $root already belongs to project $other.",
+            receipt: obj([("_tag", .Str("ProjectWorkspaceConflictError")), ("workspaceRoot", .Str(root.clone())), ("conflictingProjectId", .Str(other.clone()))]).text() }
+    }
+}
+
+const SCRIPT_ID_LIMIT: u64 = 24
+
+fn check_scripts(scripts: J) fails { Refusal } {
+    let .Arr(list) = scripts else { return }
+    for s in list {
+        let id = s.str_or("id", "")
+        let good = id.len() > 0 && id.len() <= SCRIPT_ID_LIMIT && id.byte(0) != 45
+        for i in 0..id.len() {
+            let b = id.byte(i)
+            if !((b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45) { good = false }
+        }
+        if !good { fail invalid("Script IDs must be 1-$SCRIPT_ID_LIMIT lowercase letters, digits or hyphens, starting with a letter or digit (got ${id.len()} characters).") }
+    }
+}
+
+fn text_or_null(j: J, key: str) -> sqlite.Val {
+    match j.copy_at(key) ?? .Null { .Null => .Null, .Str(s) => .Text(s), other => .Text(other.text()) }
+}
+
+fn missing_project(id: str, kind: str) -> Refusal {
+    Refusal.Project { name: "ProjectNotFoundError", message: "Project $id was not found.",
+        receipt: obj([("_tag", .Str("ProjectCommandMissingProjectError")), ("commandType", .Str(kind.clone())), ("projectId", .Str(id.clone()))]).text() }
+}
+
+pub fn create_project(db: sqlite.Db, mut tx: Tx, c: J, id: str, home: str)
+    needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError, Refusal } {
+    let root = workspace_root(c.str_or("workspaceRoot", ""), c.is_true("createWorkspaceRootIfMissing"), home)?
+    if read_project(db, id)? is .Some(_) {
+        let why = "Project '$id' already exists and cannot be created twice."
+        fail Refusal.Project { name: "ProjectInvalidError", message: why, receipt: obj([
+            ("_tag", .Str("ProjectCommandInvariantError")), ("commandType", .Str("project.create")), ("detail", .Str(why.clone()))]).text() }
+    }
+    check_free(db, id, root)?
+    let scripts = c.copy_at("scripts") ?? J.Arr([])
+    check_scripts(scripts)?
+    let folders = c.copy_at("trackedFolders") ?? J.Arr([])
+    let payload = obj([
+        ("projectId", .Str(id.clone())), ("title", c.copy_at("title") ?? .Str("Project")), ("workspaceRoot", .Str(root.clone())),
+        ("defaultModelSelection", c.copy_at("defaultModelSelection") ?? .Null), ("faviconPath", .Null), ("projectIcon", .Null), ("scripts", scripts.clone()),
+    ])
+    if c.len_at("trackedFolders") > 0 { payload.set("trackedFolders", folders.clone()) }
+    payload.set("createdAt", .Str(tx.now.clone()))
+    payload.set("updatedAt", .Str(tx.now.clone()))
+    emit_project(db, mut tx, id, "project.created", payload)?
+    let _ = rows(db, """
+        INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at, default_model_selection_json, tracked_folders_json)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7)
+        """, [.Text(id.clone()), json_val(payload, "title"), .Text(root), .Text(scripts.text()), .Text(tx.now.clone()),
+        text_or_null(payload, "defaultModelSelection"), .Text(folders.text())])?
+}
+
+pub fn update_project(db: sqlite.Db, mut tx: Tx, c: J, id: str, home: str)
+    needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError, Refusal } {
+    let old = read_project(db, id)? ?? J.Null
+    if old.is_null() || !old.lacks("deletedAt") { fail missing_project(id, "project.meta.update") }
+    let payload = obj([("projectId", .Str(id.clone()))])
+    if c.copy_at("title") is .Some(v) { payload.set("title", v) }
+    if c.str_at("workspaceRoot") is .Some(given) {
+        let root = workspace_root(given, false, home)?
+        if !old.is_str("workspaceRoot", root) {
+            check_free(db, id, root)?
+            payload.set("workspaceRoot", .Str(root))
+        }
+    }
+    for key in ["defaultModelSelection", "defaultThreadEnvMode", "autoPull", "faviconPath", "projectIcon", "scripts", "trackedFolders"] {
+        if c.copy_at(key) is .Some(v) { payload.set(key, v) }
+    }
+    if payload.get("scripts") is .Some(s) { check_scripts(s)? }
+    if tracked_change(c, old) is .Some(folders) { payload.set("trackedFolders", folders) }
+    for (flag, key) in [("pinned", "pinnedAt"), ("archived", "archivedAt")] {
+        if !c.has(flag) { continue }
+        let kept = if old.lacks(key) { J.Str(tx.now.clone()) } else { old.copy_at(key) ?? J.Null }
+        payload.set(key, if c.is_true(flag) { kept } else { J.Null })
+    }
+    payload.set("updatedAt", .Str(tx.now.clone()))
+    emit_project(db, mut tx, id, "project.meta-updated", payload)?
+    let sets: Vec<str> = []
+    let values: Vec<sqlite.Val> = [.Text(id.clone())]
+    for (column, key) in [("title", "title"), ("workspace_root", "workspaceRoot"), ("default_model_selection_json", "defaultModelSelection"),
+        ("default_thread_env_mode", "defaultThreadEnvMode"), ("favicon_path", "faviconPath"), ("project_icon_json", "projectIcon"),
+        ("scripts_json", "scripts"), ("tracked_folders_json", "trackedFolders"), ("pinned_at", "pinnedAt"), ("archived_at", "archivedAt"), ("updated_at", "updatedAt")] {
+        if !payload.has(key) { continue }
+        values.push(text_or_null(payload, key))
+        sets.push("$column = ?${values.len()}")
+    }
+    if payload.has("autoPull") { sets.push(if payload.is_true("autoPull") { "auto_pull = 1" } else { "auto_pull = 0" }) }
+    if payload.has("title") { sets.push("has_custom_title = 1") }
+    let _ = rows(db, "UPDATE projection_projects SET ${std.text.join(sets, ", ")} WHERE project_id = ?1", values)?
+}
+
+/// The tracked folders after `trackFolders` and `untrackFolders`.
+fn tracked_change(c: J, old: J) -> Option<J> {
+    if c.len_at("trackFolders") == 0 && c.len_at("untrackFolders") == 0 { return .None }
+    let gone: Vec<str> = []
+    if c.get("untrackFolders") is .Some(.Arr(list)) {
+        for x in list { gone.push(std.path.normalize(match x { .Str(s) => s.clone(), _ => "" })) }
+    }
+    let out: Vec<J> = []
+    let source = if c.has("trackedFolders") { c.copy_at("trackedFolders") } else { old.copy_at("trackedFolders") }
+    if source is .Some(.Arr(list)) {
+        for f in list { if !gone.contains(std.path.normalize(f.str_or("path", ""))) && !f.is_true("discovered") { out.push(f.clone()) } }
+    }
+    if c.get("trackFolders") is .Some(.Arr(list)) {
+        for f in list {
+            let known = false
+            for o in out { if std.path.normalize(o.str_or("path", "")) == std.path.normalize(f.str_or("path", "")) { known = true } }
+            if !known { out.push(f.clone()) }
+        }
+    }
+    .Some(.Arr(out))
+}
+
+/// The project's live threads, newest first, so that a fork goes before the thread it shows.
+pub fn threads_to_delete(db: sqlite.Db, c: J, id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let old = read_project(db, id)? ?? J.Null
+    if old.is_null() { fail missing_project(id, "project.delete") }
+    let out: Vec<str> = []
+    if !old.lacks("deletedAt") { return out }
+    for r in rows(db, "SELECT thread_id FROM orchestration_v2_projection_threads WHERE project_id = ? AND deleted_at IS NULL ORDER BY created_at DESC, rowid DESC",
+        [.Text(id.clone())])? { out.push(r[0].text()) }
+    if out.len() > 0 && !c.is_true("force") {
+        fail Refusal.Project { name: "ProjectNotEmptyError", message: "Project $id is not empty.", receipt: "" }
+    }
+    if c.int_at("snapshotSequence") is .Some(seen) && c.get("expectedThreadIds") is .Some(.Arr(list)) {
+        for t in out {
+            let expected = false
+            for x in list { if x is .Str(s) { if s == t { expected = true } } }
+            if expected { continue }
+            let thread = read_thread(db, t)? ?? J.Null
+            let listed = if thread.get("lineage") is .Some(l) { !l.is_true("sideChat") && !l.is_str("relationshipToParent", "subagent") } else { true }
+            if listed && thread.lacks("archivedAt") && thread_sequence(db, t)? > seen {
+                fail Refusal.Project { name: "ProjectInvalidError", receipt: "",
+                    message: "The project has new threads since removal was confirmed. Review them and try again." }
+            }
+        }
+    }
+    out
+}
+
+pub fn delete_project(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let old = read_project(db, id)? ?? J.Null
+    if old.is_null() || !old.lacks("deletedAt") { fail missing_project(id, "project.delete") }
+    emit_project(db, mut tx, id, "project.deleted", obj([("projectId", .Str(id.clone())), ("deletedAt", .Str(tx.now.clone()))]))?
+    let _ = rows(db, "UPDATE projection_projects SET deleted_at = ?2, updated_at = ?2 WHERE project_id = ?1", [.Text(id.clone()), .Text(tx.now.clone())])?
+}

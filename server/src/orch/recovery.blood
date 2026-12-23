@@ -1,0 +1,245 @@
+/// Settles what a server that is gone left unfinished. Nothing is ever sent again on its own: a
+/// message no provider took up waits, held, for the user; work a provider had begun is cancelled.
+namespace t3.orch
+
+const CUT: str = "Cancelled because the server restarted before the provider work completed."
+
+/// Threads with a run, question, session, conversation or background item that needs a live process.
+const UNSETTLED: str = r#"
+    SELECT thread_id FROM orchestration_v2_projection_runs WHERE status IN ('preparing', 'queued', 'starting', 'running', 'waiting')
+    UNION SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'
+    UNION SELECT thread_id FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error')
+    UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE status = 'active'
+    UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
+      WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status IN ('pending', 'running', 'waiting')
+    UNION SELECT thread_id FROM orchestration_v2_projection_subagents WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
+    UNION SELECT thread_id FROM orchestration_v2_projection_nodes
+      WHERE run_id IS NULL AND kind = 'root_turn' AND status IN ('pending', 'running', 'waiting')
+"#
+
+/// Settles every thread, each in its own transaction. The second value names the threads that failed.
+pub fn recover(db: sqlite.Db, ms: i64) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
+    let all = Tx.new("", ms)
+    let lost: Vec<str> = []
+    let found = rows(db, UNSETTLED, []) catch { e => return (all, ["$e"]) }
+    for r in found {
+        if r[0] is .Null { continue }
+        let id = r[0].text()
+        let tx = Tx.new("command:runtime-reconcile:startup:$id:${iso(ms)}", ms)
+        let done = try {
+            begin(db)?
+            recover_thread(db, mut tx, id)?
+            mark_projected(db, tx)?
+            commit(db)?
+        }
+        if done is .Err(e) {
+            rollback(db)
+            lost.push("$id: $e")
+        } else { absorb(mut all, move tx) }
+    }
+    (all, lost)
+}
+
+fn cancelled(record: J, now: str) -> J {
+    let next = record.clone()
+    if next.has("streaming") { next.set("streaming", .Bool(false)) }
+    next.set("status", .Str("cancelled"))
+    next.set("completedAt", .Str(now.clone()))
+    next.set("updatedAt", .Str(now.clone()))
+    next
+}
+
+fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let at: J = .Str(tx.now.clone())
+    let unsent: Vec<J> = []
+    let cut: Vec<J> = []
+    for run in records(db, "runs", id, ACTIVE_RUN, [])? {
+        // A run is marked running before its provider accepts the prompt, so only a provider turn
+        // proves that the prompt arrived.
+        let taken = has_rows(db, """
+            SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn JOIN orchestration_v2_projection_run_attempts AS attempt
+              ON attempt.attempt_id = turn.run_attempt_id WHERE attempt.run_id = ? LIMIT 1
+            """, [.Text(run.str_or("id", ""))])?
+        let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+        let from_user = message.is_str("createdBy", "user") && message.lacks("scheduledTaskId") && message.lacks("notification") && message.lacks("delegatedCompletion")
+        if !taken && from_user && (run.is_str("status", "starting") || run.is_str("status", "running")) && run.lacks("restartContinuationOfRunId") {
+            unsent.push(run.clone())
+        } else { cut.push(run.clone()) }
+    }
+    for run in unsent {
+        let about = about_run(run, run.str_or("rootNodeId", ""))
+        for (table, event, key) in [("run_attempts", "run-attempt.updated", "activeAttemptId"), ("nodes", "node.updated", "rootNodeId")] {
+            let column = if table == "nodes" { "node_id" } else { "attempt_id" }
+            for r in records(db, table, id, "$column = ?2 AND status = 'running'", [.Text(run.str_or(key, ""))])? {
+                let back = r.clone()
+                back.set("status", .Str("pending"))
+                back.set("startedAt", .Null)
+                emit(db, mut tx, id, event, about, move back)?
+            }
+        }
+        for item in records(db, "turn_items", id, "run_id = ?2 AND type = 'user_message'", [.Text(run.str_or("id", ""))])? {
+            if !item.is_str("messageId", run.str_or("userMessageId", "")) { continue }
+            let back = item.clone()
+            back.set("inputIntent", .Str("queued_turn"))
+            back.set("status", .Str("pending"))
+            back.set("startedAt", .Null)
+            back.set("completedAt", .Null)
+            back.set("updatedAt", at.clone())
+            emit(db, mut tx, id, "turn-item.updated", About { run: run.str_or("id", "") }, move back)?
+        }
+    }
+    let waiting = records(db, "runs", id, "status = 'queued'", [])?
+    let place: i64 = 0
+    for run in unsent {
+        place += 1
+        let back = run.clone()
+        back.set("status", .Str("queued"))
+        back.set("startedAt", .Null)
+        back.set("queueHeld", .Bool(true))
+        back.set("queuePosition", J.int(place))
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), move back)?
+    }
+    for run in waiting {
+        if run.is_true("queueHeld") && unsent.len() == 0 { continue }
+        place += 1
+        let held = run.clone()
+        held.set("queueHeld", .Bool(true))
+        if unsent.len() > 0 { held.set("queuePosition", J.int(place)) }
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), move held)?
+    }
+    let kept = recover_requests(db, mut tx, id, cut)?
+    for run in cut { cancel_run(db, mut tx, id, run, kept)? }
+    // What outlived its run ends with the process that carried it.
+    for item in records(db, "turn_items", id, "type IN ('command_execution', 'dynamic_tool', 'subagent') AND $OPEN", [])? {
+        if item.is_str("origin", "app_owned") { continue }
+        let node = item.str_or("nodeId", "")
+        let about = About { run: item.str_or("runId", ""), node: node.clone() }
+        emit(db, mut tx, id, "turn-item.updated", about, cancelled(item, tx.now))?
+        for n in records(db, "nodes", id, "node_id = ?2 AND $OPEN", [.Text(node.clone())])? {
+            let ended = n.clone()
+            ended.set("status", .Str("cancelled"))
+            ended.set("completedAt", at.clone())
+            emit(db, mut tx, id, "node.updated", about, move ended)?
+        }
+    }
+    for a in records(db, "subagents", id, "origin = 'provider_native' AND $OPEN", [])? {
+        emit(db, mut tx, id, "subagent.updated", About { run: a.str_or("runId", ""), node: a.str_or("id", ""), driver: a.str_or("driver", ""), instance: a.str_or("providerInstanceId", "") },
+            cancelled(a, tx.now))?
+    }
+    // The thread of a provider's own subagent has a turn but no run.
+    for n in records(db, "nodes", id, "run_id IS NULL AND kind = 'root_turn' AND $OPEN", [])? {
+        let ended = n.clone()
+        ended.set("status", .Str("cancelled"))
+        ended.set("completedAt", at.clone())
+        emit(db, mut tx, id, "node.updated", About { node: n.str_or("id", "") }, move ended)?
+    }
+    for p in records(db, "provider_threads", id, "1", [])? {
+        let active = p.is_str("status", "active")
+        if !active && p.len_at("pendingBackgroundTasks") == 0 { continue }
+        let idle = p.clone()
+        if active { idle.set("status", .Str("idle")) }
+        idle.set("pendingBackgroundTasks", .Arr([]))
+        idle.set("updatedAt", at.clone())
+        emit(db, mut tx, id, "provider-thread.updated", About { driver: p.str_or("driver", ""), instance: p.str_or("providerInstanceId", "") }, move idle)?
+    }
+    for s in records(db, "provider_sessions", id, "status NOT IN ('stopped', 'error')", [])? {
+        let gone = s.clone()
+        gone.set("status", .Str("stopped"))
+        if gone.has("extensionStatuses") { gone.set("extensionStatuses", .Arr([])) }
+        gone.set("updatedAt", at.clone())
+        gone.set("lastError", .Null)
+        emit(db, mut tx, id, "provider-session.updated", About { driver: s.str_or("driver", ""), instance: s.str_or("providerInstanceId", "") }, move gone)?
+    }
+    // Starts and stops owed to a process that is gone must not reach the next one.
+    let _ = rows(db, """
+        UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', updated_at = ?2, completed_at = ?2, lease_owner = NULL, lease_expires_at = NULL
+        WHERE thread_id = ?1 AND status IN ('pending', 'running')
+          AND effect_type IN ('provider-turn.start', 'provider-turn.interrupt', 'provider-turn.steer', 'provider-turn.restart', 'runtime-request.respond', 'provider-session.detach')
+        """, [.Text(id.clone()), .Text(tx.now.clone())])?
+}
+
+/// Questions stay open, to be answered by a message; approvals expire. Returns the nodes that stay.
+fn recover_requests(db: sqlite.Db, mut tx: Tx, id: str, cut: Vec<J>) -> Vec<str> needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let kept: Vec<str> = []
+    for r in records(db, "runtime_requests", id, "status = 'pending'", [])? {
+        let node = r.str_or("nodeId", "")
+        let how = r.copy_at("responseCapability") ?? J.Null
+        let about = About { node: node.clone() }
+        let card = J.Null
+        for item in records(db, "turn_items", id, "node_id = ?2 AND type IN ('approval_request', 'user_input_request')", [.Text(node.clone())])? {
+            if item.is_str("requestId", r.str_or("id", "")) { card = item.clone() }
+        }
+        if how.is_str("type", "message") && (!r.is_str("kind", "user_input") || !card.is_null()) {
+            kept.push(node)
+            continue
+        }
+        if r.is_str("kind", "user_input") && how.is_str("type", "live") && !card.is_null() {
+            let open = r.clone()
+            open.set("responseCapability", obj([("type", .Str("message"))]))
+            emit(db, mut tx, id, "runtime-request.updated", about, move open)?
+            kept.push(node)
+            continue
+        }
+        let gone = r.clone()
+        gone.set("status", .Str("expired"))
+        gone.set("responseCapability", obj([("type", .Str("not_resumable")), ("reason", .Str("The server restarted before this runtime request was resolved."))]))
+        gone.set("resolvedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "runtime-request.updated", about, move gone)?
+        // A run that is cut ends its own cards.
+        let owned = false
+        for run in cut { if card.is_str("runId", run.str_or("id", "")) { owned = true } }
+        if owned || card.is_null() { continue }
+        let there = About { run: card.str_or("runId", ""), node: node.clone() }
+        for n in records(db, "nodes", id, "node_id = ?2 AND $OPEN", [.Text(node.clone())])? {
+            let ended = n.clone()
+            ended.set("status", .Str("cancelled"))
+            ended.set("completedAt", .Str(tx.now.clone()))
+            emit(db, mut tx, id, "node.updated", there, move ended)?
+        }
+        emit(db, mut tx, id, "turn-item.updated", there, cancelled(card, tx.now))?
+    }
+    kept
+}
+
+fn cancel_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, kept: Vec<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let name = run.str_or("id", "")
+    let at: J = .Str(tx.now.clone())
+    let about = about_run(run, run.str_or("rootNodeId", ""))
+    let ended = run.clone()
+    ended.set("status", .Str("cancelled"))
+    ended.set("queuePosition", .Null)
+    ended.set("completedAt", at.clone())
+    emit(db, mut tx, id, "run.updated", about_run(run, ""), move ended)?
+    end_records(db, mut tx, id, run, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", "cancelled")?
+    // A task handed to another thread is settled by that thread.
+    let delegated: Vec<str> = []
+    for a in records(db, "subagents", id, "origin = 'app_owned'", [])? { delegated.push(a.str_or("id", "")) }
+    for n in records(db, "nodes", id, "run_id = ?2 AND $OPEN", [.Text(name.clone())])? {
+        let node = n.str_or("id", "")
+        if kept.contains(node) || delegated.contains(node) { continue }
+        let next = n.clone()
+        next.set("status", .Str("cancelled"))
+        next.set("completedAt", at.clone())
+        emit(db, mut tx, id, "node.updated", about_run(run, node), move next)?
+    }
+    for t in records(db, "provider_turns", id, "status IN ('pending', 'running') AND run_attempt_id IN (SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE run_id = ?2)", [.Text(name.clone())])? {
+        let next = t.clone()
+        next.set("status", .Str("cancelled"))
+        next.set("completedAt", at.clone())
+        emit(db, mut tx, id, "provider-turn.updated", about_run(run, t.str_or("nodeId", "")), move next)?
+    }
+    for m in records(db, "messages", id, "run_id = ?2 AND streaming = 1", [.Text(name.clone())])? {
+        let next = m.clone()
+        next.set("streaming", .Bool(false))
+        next.set("updatedAt", at.clone())
+        emit(db, mut tx, id, "message.updated", about_run(run, m.str_or("nodeId", "")), move next)?
+    }
+    for item in records(db, "turn_items", id, "run_id = ?2 AND $OPEN AND type NOT IN ('link_request', 'feedback_request', 'handoff_request')", [.Text(name)])? {
+        let node = item.str_or("nodeId", "")
+        let unread = item.is_str("type", "user_message") && item.is_str("status", "pending") && (item.is_str("inputIntent", "steer") || item.is_str("inputIntent", "promoted_queued_to_steer"))
+        if kept.contains(node) || unread || (item.is_str("type", "subagent") && item.is_str("origin", "app_owned")) { continue }
+        emit(db, mut tx, id, "turn-item.updated", about_run(run, node), cancelled(item, tx.now))?
+    }
+    emit(db, mut tx, id, "turn-item.updated", about,
+        signal_item(run, "server-recovery", "system_notice", "completed", "Server restarted", CUT, .Null, .Null, tx.now))?
+}
