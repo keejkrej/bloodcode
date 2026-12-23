@@ -1,0 +1,281 @@
+/// What the wire keeps of a tool call's output: ids, counts and failure, never the whole text.
+namespace t3.orch
+
+const MAX_PARSED_BYTES: u64 = 16384
+const MAX_ENTRIES: u64 = 100
+const TERMINAL_MARKER: str = "\nCommand output:\n"
+
+fn after(s: str, prefix: str) -> Option<str> {
+    if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None }
+}
+
+/// The T3 tool a provider's tool name stands for, without its server prefix.
+pub fn t3_tool(name: str) -> str {
+    let label = name.trim()
+    for server in ["t3-code-direct", "t3_code_direct", "t3-code", "t3_code", "t3code"] {
+        for prefix in ["mcp__${server}__", "$server.", "$server:", "$server/", "${server}__", "${server}_"] {
+            if after(label, prefix) is .Some(tool) { return tool }
+        }
+    }
+    label
+}
+
+struct Budget { bytes: u64, nodes: u64, exceeded: bool }
+struct Envelope { data: Option<J>, failed: bool }
+
+fn read_result(value: J, mut budget: Budget, depth: u64) -> Envelope {
+    let none = Envelope { data: .None, failed: false }
+    if depth > 4 || budget.nodes == 0 { budget.exceeded = true; return none }
+    budget.nodes -= 1
+    match value {
+        .Str(s) => {
+            if s.len() > budget.bytes { budget.exceeded = true; return none }
+            budget.bytes -= s.len()
+            let body = s.trim()
+            if !(body.starts_with("{") || body.starts_with("[") || body.starts_with("\"")) { return none }
+            match J.stored(body) {
+                .Null => none
+                parsed => read_result(parsed, mut budget, depth + 1)
+            }
+        }
+        .Arr(items) => {
+            if items.len() > 32 { budget.exceeded = true; return none }
+            let out = none
+            for block in items {
+                let text = match block.get("text") {
+                    .Some(t) => match t.get("text") { .Some(inner) => inner.to_owned(), .None => t.to_owned() }
+                    .None => J.Null
+                }
+                let r = read_result(text, mut budget, depth + 1)
+                if out.data is .None { out.data = r.data }
+                if r.failed { out.failed = true }
+                if budget.exceeded { break }
+            }
+            out
+        }
+        .Obj(_) => {
+            let failed = value.is_true("isError") || value.is_true("is_error")
+                || value.is_str("_tag", "OrchestratorMcpFailure") || !value.lacks("error")
+            let content: Option<J> = if !value.lacks("structuredContent") {
+                value.copy_at("structuredContent")
+            } else if !value.lacks("content") {
+                value.copy_at("content")
+            } else {
+                let terminal = value.str_or("output", "")
+                try {
+                    let at = std.text.find(terminal, TERMINAL_MARKER)? + TERMINAL_MARKER.len()
+                    .Some(J.Str(terminal[at..terminal.len()].clone()))
+                } catch { _ => .None }
+            }
+            if content is .Some(c) {
+                let nested = read_result(c, mut budget, depth + 1)
+                return Envelope { data: nested.data, failed: failed || nested.failed }
+            }
+            Envelope { data: .Some(value.clone()), failed }
+        }
+        _ => none
+    }
+}
+
+fn bounded_id(j: J, key: str) -> Option<str> {
+    let .Some(s) = j.str_at(key) else { return .None }
+    if s.len() > 256 || s.trim().len() == 0 { .None } else { .Some(s) }
+}
+
+/// One kept member per entry, or nothing when any entry lacks it: a partial list miscounts.
+fn entries(data: J, key: str, member: str, keep: (J) -> bool) -> Option<J> {
+    let .Some(list) = data.get(key) else { return .None }
+    let .Arr(items) = list else { return .None }
+    if items.len() > MAX_ENTRIES { return .None }
+    let out: Vec<J> = []
+    for item in items {
+        let .Some(v) = item.get(member) else { return .None }
+        if !keep(v) { return .None }
+        let one = J.Obj([])
+        one.set(member, v.to_owned())
+        out.push(one)
+    }
+    .Some(.Arr(out))
+}
+
+fn html_render(v: J) -> Option<J> {
+    let .Some(id) = bounded_id(v, "attachmentId") else { return .None }
+    let .Some(title) = v.str_at("title") else { return .None }
+    let .Some(height) = v.get("height") else { return .None }
+    let .Num(text) = height else { return .None }
+    let px = std.num.max(80, std.num.min(2000, parse_f64(text)))
+    let out = J.Obj([])
+    let t = title.trim()
+    out.set("attachmentId", .Str(id))
+    out.set("title", .Str(if t.len() == 0 { "HTML" } else { cut(t, 200) }))
+    out.set("height", J.int(px))
+    if v.get("heights") is .Some(h) && v.len_at("heights") > 0 { out.set("heights", h.to_owned()) }
+    .Some(out)
+}
+
+/// A JSON number rounded to a whole one.
+fn parse_f64(text: str) -> i64 {
+    let x = std.num.parse_f64(text) ?? 0.0
+    (x + 0.5).to_i64()
+}
+
+/// At most `max` bytes of `s`, never splitting a character.
+pub fn cut(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let at = max
+    while at > 0 && !s.is_char_boundary(at) { at -= 1 }
+    s[0..at].clone()
+}
+
+fn mcp_app(v: J) -> Option<J> {
+    let out = J.Obj([])
+    for key in ["attachmentId", "server", "tool"] {
+        let .Some(s) = bounded_id(v, key) else { return .None }
+        out.set(key, .Str(s))
+    }
+    let .Some(uri) = v.str_at("resourceUri") else { return .None }
+    if uri.len() > 4096 || !uri.starts_with("ui://") { return .None }
+    out.set("resourceUri", .Str(uri))
+    for key in ["csp", "permissions", "prefersBorder"] {
+        if v.get(key) is .Some(x) && !x.is_null() { out.set(key, x.to_owned()) }
+    }
+    .Some(out)
+}
+
+/// The small record clients draw a finished tool call from.
+pub fn compact_tool_output(value: J, tool_name: str) -> Option<J> {
+    let tool = t3_tool(tool_name)
+    let reads = tool == "t3_thread_read"
+    let budget = Budget { bytes: if reads { 131072 } else { MAX_PARSED_BYTES }, nodes: 128, exceeded: false }
+    let result = read_result(value, mut budget, 0)
+    let out = J.Obj([])
+    if result.failed { out.set("isError", .Bool(true)) }
+    if !budget.exceeded && result.data is .Some(data) {
+        for key in ["threadId", "messageId", "taskId", "scheduledTaskId"] {
+            if bounded_id(data, key) is .Some(id) { out.set(key, .Str(id)) }
+        }
+        let acts = tool is "t3_thread_send" | "t3_thread_send_attachments" | "t3_thread_launch" | "t3_thread_interrupt"
+        if acts && data.str_at("link") is .Some(link) && link.len() <= 2048 { out.set("link", .Str(link)) }
+        if data.is_str("status", "rolled_back") { out.set("status", .Str("rolled_back")) }
+        for key in ["linkedCount", "unlinkedCount"] {
+            if data.int_at(key) is .Some(n) { out.set(key, J.int(n)) }
+        }
+        if data.get("created") is .Some(c) && c is .Bool(b) { out.set("created", .Bool(b)) }
+        if data.str_at("state") is .Some(state) && state is "open" | "closed" | "merged" {
+            out.set("state", .Str(state))
+        }
+        if entries(data, "guides", "outcome", { v => v is .Str(s) && (s is "started" | "running" | "failed") }) is .Some(g) {
+            out.set("guides", g)
+        }
+        if entries(data, "checks", "rerun", { v => v is .Bool(_) }) is .Some(c) { out.set("checks", c) }
+        if data.str_at("sentMessage") is .Some(m) && m.trim().len() > 0 && m.len() <= 4000 {
+            out.set("sentMessage", .Str(m))
+        }
+        let widget = match data.get("widget") {
+            .Some(w) => bounded_id(w, "id")
+            .None => bounded_id(data, "homeWidgetId")
+        }
+        if widget is .Some(id) { out.set("homeWidgetId", .Str(id)) }
+        if data.get("htmlRender") is .Some(h) && html_render(h) is .Some(r) { out.set("htmlRender", r) }
+        if data.get("t3McpApp") is .Some(a) && mcp_app(a) is .Some(app) { out.set("t3McpApp", app) }
+        if data.get("thread") is .Some(t) && bounded_id(t, "threadId") is .Some(id) {
+            let thread = J.Obj([])
+            thread.set("threadId", .Str(id))
+            if reads && !result.failed {
+                let title = t.str_or("title", "").trim()
+                if title.len() > 0 && title.len() <= 1024 { thread.set("title", .Str(title)) }
+                if t.str_at("link") is .Some(link) && link.len() <= 2048 { thread.set("link", .Str(link)) }
+            }
+            out.set("thread", thread)
+        }
+        compact_threads(data, mut out)
+    }
+    if out.text().len() > 8192 {
+        for key in ["threads", "threadId", "link", "status", "guides", "checks", "t3McpApp"] { out.remove(key) }
+    }
+    if out is .Obj(members) && members.len() > 0 { .Some(out.clone()) } else { .None }
+}
+
+fn compact_threads(data: J, mut out: J) {
+    let .Some(list) = data.get("threads") else { return }
+    let .Arr(items) = list else { return }
+    let threads: Vec<J> = []
+    let complete = items.len() <= MAX_ENTRIES
+    for item in items {
+        if !complete { break }
+        let one = J.Obj([])
+        if bounded_id(item, "threadId") is .Some(id) { one.set("threadId", .Str(id)) }
+        if item.is_str("status", "rolled_back") { one.set("status", .Str("rolled_back")) }
+        if !one.has("threadId") && !one.has("status") { complete = false }
+        threads.push(one)
+    }
+    if complete { out.set("threads", .Arr(threads)) } else { out.remove("threadId"); out.remove("status") }
+}
+
+/// Whether `text` holds `phrase` followed by blanks or a colon and a number that is not zero.
+fn exit_code_after(text: str, phrase: str) -> bool {
+    let from: u64 = 0
+    while true {
+        let at = try { std.text.find_from(text, phrase, from)? } catch { _ => { return false } }
+        let i = std.text.skip_bytes(text, at + phrase.len(), { b => b == 32 || b == 9 || b == 58 || b == 10 || b == 13 })
+        if i > at + phrase.len() && i < text.len() && text.byte(i) >= 49 && text.byte(i) <= 57 { return true }
+        from = at + phrase.len()
+    }
+    false
+}
+
+fn text_says_failed(raw: str) -> bool {
+    let text = std.text.ascii_lower_str(raw)
+    for phrase in [
+        "file not found", "no files found", "enoent", "no such file", "commandnotfoundexception",
+        "command not found", "is not recognized as the name of a cmdlet",
+        "a parameter cannot be found that matches parameter name",
+    ] {
+        if text.contains(phrase) { return true }
+    }
+    if text.contains("cannot find path") && text.contains("because it does not exist") { return true }
+    if text.contains("is not recognized") && text.contains("the term '") { return true }
+    if exit_code_after(text, "exit code") { return true }
+    for line in text.split("\n") {
+        let l = line.trim()
+        for lead in ["command ", "process "] { if after(l, lead) is .Some(rest) { l = rest.trim() } }
+        for lead in ["exited with code", "exit with code"] {
+            if after(l, lead) is .Some(rest) {
+                let n = rest.trim()
+                if n.ends_with(".") { n = n[0..n.len() - 1].clone() }
+                if n.len() > 0 && !n.starts_with("0") && std.text.skip_bytes(n, 0, { b => b >= 48 && b <= 57 }) == n.len() {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// A reported exit code decides. Without one, the head and tail of the output do.
+pub fn command_failed(item: J) -> bool {
+    if item.get("exitCode") is .Some(code) && code is .Num(n) { return n != "0" }
+    if item.is_true("outputIndicatesFailure") { return true }
+    let output = item.str_or("output", "")
+    let head = cut(output, 32768)
+    if text_says_failed(head) { return true }
+    if output.len() <= 32768 { return false }
+    let from = output.len() - 32768
+    while !output.is_char_boundary(from) { from += 1 }
+    text_says_failed(output[from..output.len()])
+}
+
+test "a command's failure comes from its exit code first" {
+    assert !command_failed(J.stored(r#"{"exitCode":0,"output":"ENOENT"}"#))
+    assert command_failed(J.stored(r#"{"exitCode":2}"#))
+    assert command_failed(J.stored(r#"{"output":"zsh: command not found: x"}"#))
+    assert command_failed(J.stored(r#"{"output":"a\nProcess exited with code 12.\n"}"#))
+    assert !command_failed(J.stored(r#"{"output":"exit code 0, fine"}"#))
+}
+
+test "a T3 tool result shrinks to its ids" {
+    let value = J.stored(r#"[{"type":"text","text":"{\"threadId\":\"t1\",\"junk\":1,\"created\":true}"}]"#)
+    assert (compact_tool_output(value, "mcp__t3-code__t3_thread_launch") ?? J.Null).text() == r#"{"threadId":"t1","created":true}"#
+    assert (compact_tool_output(J.stored(r#"{"isError":true,"content":[]}"#), "x") ?? J.Null).text() == r#"{"isError":true}"#
+    assert compact_tool_output(J.Str("plain"), "x") is .None
+}

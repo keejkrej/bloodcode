@@ -1,0 +1,220 @@
+/// Work that outlives a run, worked out from open turn items and provider threads.
+namespace t3.orch
+
+fn is_active_work(status: str) -> bool { !(status is "completed" | "interrupted" | "failed" | "cancelled") }
+
+fn trimmed_at(j: J, key: str) -> Option<str> {
+    let .Some(s) = j.str_at(key) else { return .None }
+    let t = s.trim()
+    if t.len() == 0 { .None } else { .Some(t) }
+}
+
+/// An open turn item with what the query joined to it.
+pub struct OpenItem { pub item: J, pub instance: Option<str>, pub owed: bool }
+
+fn description(item: J) -> Option<str> {
+    if trimmed_at(item, "title") is .Some(t) { return .Some(t) }
+    match item.str_or("type", "") {
+        "command_execution" => trimmed_at(item, "input")
+        "dynamic_tool" => trimmed_at(item, "toolName")
+        "subagent" => trimmed_at(item, "prompt")
+        _ => .None
+    }
+}
+
+fn native_id(item: J) -> Option<str> {
+    if item.path("nativeItemRef", "nativeId") is .Some(v) && v is .Str(s) && s.len() > 0 { .Some(s.clone()) } else { .None }
+}
+
+fn task_id(item: J) -> str {
+    if item.is_str("type", "subagent") && item.is_str("origin", "app_owned") && item.str_at("subagentId") is .Some(id) && id.len() > 0 { return id }
+    native_id(item) ?? item.str_or("id", "")
+}
+
+/// The child an agent works in. Follow-ups to one child count as one agent.
+fn child_key(item: J) -> Option<str> {
+    if item.str_at("childThreadId") is .Some(id) { return .Some(id) }
+    let .Some(remote) = item.get("remoteChild") else { return .None }
+    .Some("${remote.str_or("environmentId", "")}:${remote.str_or("threadId", "")}")
+}
+
+fn is_background(open: OpenItem) -> bool {
+    let kind = open.item.str_or("type", "")
+    if !(kind is "command_execution" | "dynamic_tool" | "subagent") { return false }
+    if !is_active_work(open.item.str_or("status", "")) { return false }
+    !(kind == "dynamic_tool" && open.item.path("input", "persistent") is .Some(p) && p is .Bool(b) && b)
+}
+
+fn task_from_item(id: str, open: OpenItem) -> J {
+    let item = open.item
+    let out = J.Obj([])
+    out.set("taskId", .Str(id.clone()))
+    if item.str_at("runId") is .Some(run) { out.set("runId", .Str(run)) }
+    if description(item) is .Some(d) { out.set("description", .Str(d)) }
+    if id != (native_id(item) ?? item.str_or("id", "")) { out.set("nativeItemId", .Str(item.str_or("id", ""))) }
+    match item.str_or("type", "") {
+        "subagent" => {
+            out.set("kind", .Str("subagent"))
+            if open.instance is .Some(i) { out.set("providerInstanceId", .Str(i.clone())) }
+            if item.str_at("childThreadId") is .Some(c) { out.set("childThreadId", .Str(c)) }
+        }
+        "command_execution" => out.set("kind", .Str(if item.is_true("monitor") { "monitor" } else { "command" }))
+        _ => out.set("kind", .Str("background_task"))
+    }
+    out
+}
+
+fn watch_tasks(pull_requests: J) -> Vec<J> {
+    let out: Vec<J> = []
+    let .Arr(links) = pull_requests else { return out }
+    for link in links {
+        if !link.has("watch") || link.is_str("source", "stack-dismissed") { continue }
+        let number = link.int_at("number") ?? 0
+        let host = std.text.ascii_lower_str(link.str_or("host", ""))
+        let repository = std.text.ascii_lower_str(link.str_or("repository", ""))
+        let task = J.Obj([])
+        task.set("taskId", .Str("pull-request-watch:$host/$repository#$number"))
+        task.set("description", .Str("Watching pull request #$number"))
+        task.set("kind", .Str("monitor"))
+        let checks_done = link.path("watch", "checksPending") is .Some(p) && p is .Bool(b) && !b
+        let until_merged = link.path("watch", "until") is .Some(u) && u is .Str(s) && s == "merged"
+        let merged = link.path("snapshot", "state") is .Some(st) && st is .Str(s2) && s2 == "merged"
+        if !(checks_done && !until_merged && !merged) { task.set("awaited", .Bool(true)) }
+        out.push(task)
+    }
+    out
+}
+
+fn for_active(provider_threads: Vec<J>, active: Option<str>) -> Vec<J> {
+    let .Some(id) = active else { return provider_threads.clone() }
+    provider_threads.filter({ t => t.is_str("id", id) })
+}
+
+fn background_tasks(provider_thread: J) -> Vec<J> {
+    if provider_thread.copy_at("pendingBackgroundTasks") is .Some(list) && list is .Arr(items) { return items.clone() }
+    []
+}
+
+/// The tasks a thread still waits on after its last run.
+pub fn pending_background(latest: Option<str>, provider_threads: Vec<J>, items: Vec<OpenItem>, active: Option<str>, running: bool, pull_requests: J) -> Vec<J> {
+    if running { return [] }
+    let .Some(status) = latest else { return watch_tasks(pull_requests) }
+    if status == "rolled_back" { return watch_tasks(pull_requests) }
+    if !(status is "cancelled" | "completed" | "failed" | "interrupted" | "waiting") { return [] }
+    let tasks: Map<str, J> = Map.new()
+    let remote: Map<str, str> = Map.new()
+    for thread in for_active(provider_threads, active) {
+        for task in background_tasks(thread) {
+            let id = task.str_or("taskId", "")
+            if id.len() == 0 { continue }
+            if tasks.lookup(id) is .Some(known) {
+                if known.is_str("kind", "subagent") && task.is_str("kind", "subagent") && !known.has("childThreadId") && task.str_at("childThreadId") is .Some(c) {
+                    let edited = known
+                    edited.set("childThreadId", .Str(c))
+                    tasks.insert(id, edited)
+                }
+                continue
+            }
+            let kept = task.clone()
+            let text = trimmed_at(task, "description")
+            kept.remove("description")
+            if task.is_str("kind", "subagent") { kept.set("providerInstanceId", thread.copy_at("providerInstanceId") ?? J.Null) }
+            if text is .Some(d) { kept.set("description", .Str(d)) }
+            tasks.insert(id, kept)
+        }
+    }
+    for open in items {
+        if !is_background(open) { continue }
+        let id = task_id(open.item)
+        let agent = open.item.is_str("type", "subagent")
+        if tasks.lookup(id) is .Some(known) {
+            if known.is_str("kind", "subagent") && agent && !known.has("childThreadId") && !remote.contains(id) {
+                if open.item.str_at("childThreadId") is .Some(c) {
+                    let edited = known
+                    edited.set("childThreadId", .Str(c))
+                    tasks.insert(id, edited)
+                } else if child_key(open.item) is .Some(k) { remote.insert(id, k) }
+            }
+            continue
+        }
+        tasks.insert(id.clone(), task_from_item(id, open))
+        if agent && open.item.lacks("childThreadId") && child_key(open.item) is .Some(k) { remote.insert(id, k) }
+    }
+    for task in watch_tasks(pull_requests) { tasks.insert(task.str_or("taskId", ""), task.clone()) }
+    let children: Vec<str> = []
+    let out: Vec<J> = []
+    for task in tasks.values() {
+        if task.is_str("kind", "subagent") {
+            let key: Option<str> = match task.str_at("childThreadId") { .Some(c) => .Some(c), .None => remote.lookup(task.str_or("taskId", "")) }
+            if key is .Some(k) {
+                if children.contains(k) { continue }
+                children.push(k)
+            }
+        }
+        out.push(task.clone())
+    }
+    out
+}
+
+/// How many agents work for a thread now, whether or not its own run is over.
+pub fn running_subagents(latest: Option<str>, provider_threads: Vec<J>, items: Vec<OpenItem>, active: Option<str>) -> u64 {
+    if latest == .Some("rolled_back") { return 0 }
+    let keys: Map<str, Option<str>> = Map.new()
+    for thread in for_active(provider_threads, active) {
+        for task in background_tasks(thread) {
+            let id = task.str_or("taskId", "")
+            if !task.is_str("kind", "subagent") || id.len() == 0 { continue }
+            let known = keys.lookup(id) ?? .None
+            if known is .None { keys.insert(id, task.str_at("childThreadId")) }
+        }
+    }
+    for open in items {
+        if open.owed || !open.item.is_str("type", "subagent") || !is_background(open) { continue }
+        let id = task_id(open.item)
+        let known = keys.lookup(id) ?? .None
+        if known is .None { keys.insert(id, child_key(open.item)) }
+    }
+    let seen: Vec<str> = []
+    let count: u64 = 0
+    for key in keys.values() {
+        if key is .Some(k) {
+            if seen.contains(k) { continue }
+            seen.push(k.clone())
+        }
+        count += 1
+    }
+    count
+}
+
+/// Whether the active run does nothing but wait for other threads.
+pub fn waits_on_threads(run_id: str, items: Vec<OpenItem>) -> bool {
+    let waits = false
+    for open in items {
+        let item = open.item
+        if !item.is_str("runId", run_id) || !(item.str_or("status", "") is "running" | "waiting") { continue }
+        let kind = item.str_or("type", "")
+        if !(kind is "command_execution" | "dynamic_tool" | "subagent" | "file_change" | "file_search" | "web_search" | "compaction") { continue }
+        if kind == "subagent" && item.is_str("origin", "app_owned") { continue }
+        if kind != "dynamic_tool" { return false }
+        let tool = t3_tool(item.str_or("toolName", ""))
+        let delegates = tool == "delegate_task" && item.path("input", "mode") is .Some(m) && m is .Str(s) && s == "wait"
+        if tool != "t3_thread_wait" && !delegates { return false }
+        waits = true
+    }
+    waits
+}
+
+test "a finished run waits on its open command and one agent per child" {
+    let agent = J.stored(r#"{"id":"i1","type":"subagent","status":"running","origin":"app_owned","subagentId":"s1","childThreadId":"c1","title":"Look"}"#)
+    let again = J.stored(r#"{"id":"i2","type":"subagent","status":"running","origin":"app_owned","subagentId":"s2","childThreadId":"c1"}"#)
+    let command = J.stored(r#"{"id":"i3","type":"command_execution","status":"running","input":" npm test ","runId":"r"}"#)
+    let open: Vec<OpenItem> = [
+        OpenItem { item: agent, instance: .None, owed: false }, OpenItem { item: again, instance: .None, owed: false },
+        OpenItem { item: command, instance: .None, owed: false },
+    ]
+    let tasks = pending_background(.Some("completed"), [], open, .None, false, .Null)
+    assert(tasks.map({ t => t.str_or("taskId", "") }) == ["s1", "i3"])
+    assert(tasks[1].str_or("description", "") == "npm test")
+    assert(running_subagents(.Some("completed"), [], open, .None) == 1)
+    assert(pending_background(.Some("completed"), [], open, .None, true, .Null).len() == 0)
+}

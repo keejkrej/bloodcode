@@ -1,0 +1,388 @@
+/// One thread's whole projection: every stored record of the thread plus the turn items a client
+/// shows, which for a fork start with the rows it inherited.
+namespace t3.orch
+
+pub const SCHEMA_VERSION: i64 = 2
+
+/// A read that did not produce an answer.
+@derive(Eq, Show)
+pub enum ReadError {
+    NotFound { thread_id: str }
+    Store { message: str }
+}
+
+pub fn store_error(e: sqlite.Error) -> ReadError { .Store { message: e.message.clone() } }
+
+/// Runs a query and gives its rows; a database failure becomes a `ReadError`.
+pub fn rows(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> Vec<Vec<sqlite.Val>>
+    needs { sqlite.Raw } fails { ReadError } {
+    try { db.query(sql, params)? } catch { sqlite.Error { message } => fail ReadError.Store { message } }
+}
+
+/// The first column of every row, parsed.
+fn parsed_rows(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    for r in rows(db, sql, params)? { out.push(J.stored(r[0].text())) }
+    out
+}
+
+/// Fields that threads written by older servers lack.
+pub fn thread_defaults(mut thread: J, updated_at: str) {
+    for key in ["settledOverride", "settledAt", "lastVisitedAt"] { thread.default(key, .Null) }
+    thread.set("updatedAt", .Str(updated_at.clone()))
+}
+
+/// The thread's own record; none when the thread was never stored.
+pub fn read_thread(db: sqlite.Db, thread_id: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let found = rows(db, "SELECT payload_json, updated_at FROM orchestration_v2_projection_threads WHERE thread_id = ?", [.Text(thread_id.clone())])?
+    let .Some(r) = found.get_view(0) else { return .None }
+    let thread = J.stored(r[0].text())
+    thread_defaults(mut thread, r[1].text())
+    .Some(thread)
+}
+
+/// A turn item with the columns visibility and ordering read, and its wire JSON.
+struct Item {
+    id: str
+    thread_id: str
+    run_id: Option<str>
+    node_id: Option<str>
+    kind: str
+    status: str
+    message_id: str
+    queued_input: bool
+    v1_import: bool
+    ordinal: i64
+    body: J
+}
+
+struct Run { id: str, ordinal: i64, status: str, unstarted: bool }
+
+/// Still in the queue, or cancelled there: its input never reached the agent.
+fn held(run: Run) -> bool { run.status == "queued" || (run.status == "cancelled" && run.unstarted) }
+
+struct Attempt { run_id: str, root_node_id: str, status: str }
+
+/// What a fork needs from its source, and what the thread itself shows.
+struct Local { thread: J, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item> }
+
+fn read_items(db: sqlite.Db, thread_id: str) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<Item> = []
+    let sql = """
+        SELECT turn_item_id, thread_id, run_id, node_id, type, status, ordinal, payload_json,
+          CASE WHEN type IN ('user_message', 'assistant_message') THEN json_extract(payload_json, '$$.messageId') END,
+          type = 'user_message' AND json_extract(payload_json, '$$.inputIntent') = 'queued_turn',
+          run_id IS NULL AND json_extract(payload_json, '$$.historyOrigin') = 'v1_import'
+        FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC
+        """
+    for r in rows(db, sql, [.Text(thread_id.clone())])? {
+        let kind = r[4].text()
+        let body = if item_needs_wire(kind) {
+            let j = J.stored(r[7].text())
+            wire_item(mut j)
+            J.Raw(j.text())
+        } else { J.Raw(r[7].text()) }
+        out.push(Item {
+            id: r[0].text(), thread_id: r[1].text(), run_id: r[2].opt_text(), node_id: r[3].opt_text(), kind,
+            status: r[5].text(), ordinal: r[6].int(), body, message_id: r[8].text(),
+            queued_input: r[9].int() == 1, v1_import: r[10].int() == 1,
+        })
+    }
+    out
+}
+
+fn read_local(db: sqlite.Db, thread_id: str) -> Local needs { sqlite.Raw } fails { ReadError } {
+    let .Some(thread) = read_thread(db, thread_id)? else { fail .NotFound { thread_id: thread_id.clone() } }
+    let runs: Vec<Run> = []
+    let run_sql = "SELECT run_id, ordinal, status, json_extract(payload_json, '$$.startedAt') IS NULL FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal ASC"
+    for r in rows(db, run_sql, [.Text(thread_id.clone())])? {
+        runs.push(Run { id: r[0].text(), ordinal: r[1].int(), status: r[2].text(), unstarted: r[3].int() == 1 })
+    }
+    let attempts: Vec<Attempt> = []
+    let attempt_sql = "SELECT run_id, root_node_id, status FROM orchestration_v2_projection_run_attempts WHERE thread_id = ? ORDER BY run_id ASC, attempt_ordinal ASC"
+    for r in rows(db, attempt_sql, [.Text(thread_id.clone())])? {
+        attempts.push(Attempt { run_id: r[0].text(), root_node_id: r[1].text(), status: r[2].text() })
+    }
+    Local { thread, runs, attempts, items: read_items(db, thread_id)? }
+}
+
+/// Whether a stored item is shown: not from a rolled back run, not still queued, and not the end
+/// of an attempt that a restart replaced.
+fn shown(item: Item, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item>) -> bool {
+    if item.run_id is .Some(id) {
+        for r in runs {
+            if r.id == id && (r.status == "rolled_back" || (held(r) && item.queued_input)) { return false }
+        }
+    }
+    if item.kind != "run_interrupt_result" { return true }
+    let .Some(run) = item.run_id else { return true }
+    let .Some(node) = item.node_id else { return true }
+    if !attempts.any({ a => a.status == "superseded" && a.run_id == run && a.root_node_id == node }) { return true }
+    items.any({ i => i.kind == "run_interrupt_request" && i.status != "cancelled" && i.run_id == item.run_id })
+}
+
+struct Row { visibility: str, source_thread: str, source_item: str, item_thread: str, kind: str, body: J }
+
+fn row_json(row: Row, position: u64) -> J {
+    let out = J.Obj([])
+    out.set("position", J.int(position.to_i64()))
+    out.set("visibility", .Str(row.visibility.clone()))
+    out.set("sourceThreadId", .Str(row.source_thread.clone()))
+    out.set("sourceItemId", .Str(row.source_item.clone()))
+    out.set("item", row.body.clone())
+    out
+}
+
+fn item_row(item: Item, visibility: str) -> Row {
+    Row {
+        visibility: visibility.clone(), source_thread: item.thread_id.clone(), source_item: item.id.clone(),
+        item_thread: item.thread_id.clone(), kind: item.kind.clone(), body: item.body.clone(),
+    }
+}
+
+/// The run a thread shows inherited rows from. A side chat shows only its own.
+fn fork_source(thread: J) -> Option<(str, str)> {
+    let .Some(from) = thread.get("forkedFrom") else { return .None }
+    if !from.is_str("type", "run") { return .None }
+    if thread.get("lineage") is .Some(l) && l.is_true("sideChat") { return .None }
+    .Some((from.str_or("threadId", ""), from.str_or("runId", "")))
+}
+
+fn fork_marker(thread: J, source_thread: str, source_run: str) -> Row {
+    let id = thread.str_or("id", "")
+    let created = thread.str_or("createdAt", "")
+    let source = J.Obj([])
+    source.set("type", .Str("run"))
+    source.set("threadId", .Str(source_thread.clone()))
+    source.set("runId", .Str(source_run.clone()))
+    let item = J.Obj([])
+    item.set("id", .Str("turn-item:fork:$id"))
+    item.set("threadId", .Str(id.clone()))
+    for key in ["runId", "nodeId", "providerTurnId", "nativeItemRef", "parentItemId"] { item.set(key, .Null) }
+    item.set("ordinal", J.int(0))
+    item.set("status", .Str("completed"))
+    item.set("title", .Str("Forked from conversation"))
+    item.set("startedAt", .Null)
+    item.set("completedAt", .Str(created.clone()))
+    item.set("updatedAt", .Str(created))
+    item.set("type", .Str("fork"))
+    item.set("source", source)
+    item.set("targetThreadId", .Str(id.clone()))
+    Row {
+        visibility: "synthetic", source_thread: source_thread.clone(), source_item: "turn-item:fork:$id",
+        item_thread: id, kind: "fork", body: item,
+    }
+}
+
+/// The runs of the source a fork took with it, recorded when it was made or worked out from then.
+fn fork_run_ids(db: sqlite.Db, thread_id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let sql = """
+        SELECT COALESCE(fork.fork_run_ids_json, (
+          SELECT json_group_array(run.run_id) FROM orchestration_v2_projection_runs AS run
+          WHERE run.thread_id = json_extract(fork.payload_json, '$$.forkedFrom.threadId')
+            AND run.ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs
+              WHERE run_id = json_extract(fork.payload_json, '$$.forkedFrom.runId'))
+            AND NOT COALESCE(run.status = 'rolled_back' AND julianday(run.completed_at) < julianday(fork.created_at), 0)
+        )) FROM orchestration_v2_projection_threads AS fork WHERE fork.thread_id = ?
+        """
+    let out: Vec<str> = []
+    for r in rows(db, sql, [.Text(thread_id.clone())])? {
+        if J.stored(r[0].text()) is .Arr(ids) {
+            for id in ids { if id is .Str(s) { out.push(s.clone()) } }
+        }
+    }
+    out
+}
+
+/// Rows a fork takes from `source`, up to and including `run_id`.
+fn inherited_rows(source: Local, source_rows: Vec<Row>, run_id: str, taken: Vec<str>) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let own = source.thread.str_or("id", "")
+    let .Some(at) = source.runs.find_index({ r => r.id == run_id }) else { return out }
+    let last = source.runs[at].ordinal
+    for row in source_rows {
+        if row.item_thread == own && row.kind != "fork" { continue }
+        let kept = row.clone()
+        kept.visibility = "inherited"
+        out.push(kept)
+    }
+    // A run rolled back after the fork still belongs to it.
+    let runs: Vec<Run> = []
+    for r in source.runs {
+        if r.status != "rolled_back" { runs.push(r.clone()); continue }
+        if source.attempts.any({ a => a.run_id == r.id && a.status == "cancelled" }) {
+            let as_cancelled = r.clone()
+            as_cancelled.status = "cancelled"
+            runs.push(as_cancelled)
+        }
+    }
+    let imported = source.thread.is_str("historyOrigin", "v1_import")
+    for item in source.items {
+        if !shown(item, runs, source.attempts, source.items) { continue }
+        let belongs = match item.run_id {
+            .None => imported
+            .Some(id) => taken.contains(id) && source.runs.any({ r => r.id == id && r.ordinal <= last })
+        }
+        if belongs { out.push(item_row(item, "inherited")) }
+    }
+    out
+}
+
+fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<Row> = []
+    let own = local.thread.str_or("id", "")
+    if fork_source(local.thread) is .Some((from, run)) && !seen.contains(from) {
+        let deeper = seen.clone()
+        deeper.push(own.clone())
+        let source = read_local(db, from)?
+        let above = visible_rows(db, source, deeper)?
+        for row in inherited_rows(source, above, run, fork_run_ids(db, own)?) { out.push(row.clone()) }
+        out.push(fork_marker(local.thread, from, run))
+    }
+    for item in local.items {
+        if shown(item, local.runs, local.attempts, local.items) { out.push(item_row(item, "local")) }
+    }
+    out
+}
+
+struct Placed { ordinal: i64, body: J }
+
+/// Messages in the order of the turn items that show them; the rest follow by age.
+fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: Vec<Item>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let first: Map<str, i64> = Map.new()
+    for item in items {
+        if item.message_id.len() == 0 { continue }
+        let known = first.lookup(item.message_id) ?? 9007199254740991
+        if item.ordinal < known { first.insert(item.message_id.clone(), item.ordinal) }
+    }
+    let placed: Vec<Placed> = []
+    let sql = "SELECT message_id, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND KEPT ORDER BY created_at ASC, message_id ASC"
+    for r in kept_rows(db, thread_id, window, "messages", sql)? {
+        placed.push(Placed { ordinal: first.lookup(r[0].text()) ?? 9007199254740991, body: .Raw(r[1].text()) })
+    }
+    placed.sort_by_key({ p => p.ordinal })
+    placed.map({ p => p.body.clone() })
+}
+
+/// The latest event of one thread.
+pub fn thread_sequence(db: sqlite.Db, thread_id: str) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let sql = "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?"
+    rows(db, sql, [.Text(thread_id.clone())])?[0][0].int()
+}
+
+/// Every record of one kind that a thread owns and the window keeps.
+fn table(db: sqlite.Db, thread_id: str, window: Option<Cohort>, name: str, order: str) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let sql = "SELECT payload_json FROM orchestration_v2_projection_$name WHERE thread_id = ?1 AND KEPT ORDER BY $order"
+    kept_rows(db, thread_id, window, name, sql)?.map({ r => J.Raw(r[0].text()) })
+}
+
+fn parsed(records: Vec<J>) -> Vec<J> { records.map({ r => J.stored(r.text()) }) }
+
+/// The projection of `thread_id` in wire form. A window leaves out what no shown item refers to.
+pub fn read_projection(db: sqlite.Db, thread_id: str, windowed: bool) -> J needs { sqlite.Raw } fails { ReadError } {
+    let local = read_local(db, thread_id)?
+    let id: Vec<sqlite.Val> = [.Text(thread_id.clone())]
+    let window: Option<Cohort> = .None
+    let shown_ids: Vec<str> = []
+    if windowed {
+        for item in local.items {
+            if shown(item, local.runs, local.attempts, local.items) { shown_ids.push(item.id.clone()) }
+        }
+        // The newest item counts even while it is hidden, so a message still held keeps its records.
+        let named = shown_ids.clone()
+        if local.items.len() > 0 { named.push(local.items[local.items.len() - 1].id.clone()) }
+        window = .Some(cohort_of(db, thread_id, named)?)
+    }
+    let out = J.Obj([])
+    out.set("thread", local.thread.clone())
+    out.set("runs", .Arr(table(db, thread_id, window, "runs", "ordinal ASC")?))
+    out.set("attempts", .Arr(table(db, thread_id, window, "run_attempts", "run_id ASC, attempt_ordinal ASC")?))
+    let nodes = table(db, thread_id, window, "nodes", "COALESCE(started_at, ''), node_id ASC")?
+    for n in step_nodes(db, thread_id, if windowed { shown_ids.clone() } else { local.items.map({ i => i.id.clone() }) })? { nodes.push(n.clone()) }
+    out.set("nodes", .Arr(nodes))
+    out.set("subagents", .Arr(table(db, thread_id, window, "subagents", "COALESCE(started_at, ''), subagent_id ASC")?))
+    let sessions = kept_rows(db, thread_id, window, "provider_sessions", """
+        SELECT s.payload_json FROM orchestration_v2_projection_provider_sessions AS s
+        INNER JOIN orchestration_v2_projection_provider_session_bindings AS b ON b.provider_session_id = s.provider_session_id
+        WHERE b.thread_id = ?1 AND KEPT ORDER BY s.updated_at ASC, s.provider_session_id ASC
+        """)?.map({ r => J.stored(r[0].text()) })
+    for s in mut sessions { session_defaults(mut s) }
+    out.set("providerSessions", .Arr(sessions))
+    let provider_threads = kept_rows(db, thread_id, window, "provider_threads", """
+        SELECT payload_json FROM orchestration_v2_projection_provider_threads
+        WHERE (thread_id = ?1
+          OR owner_node_id IN (
+            SELECT owner.node_id FROM orchestration_v2_projection_provider_threads AS owned
+            CROSS JOIN orchestration_v2_projection_nodes AS owner ON owner.node_id = owned.owner_node_id
+            WHERE owned.owner_node_id IS NOT NULL AND owner.thread_id = ?1)
+          OR provider_thread_id IN (
+            SELECT provider_thread_id FROM orchestration_v2_projection_subagents
+            WHERE thread_id = ?1 AND provider_thread_id IS NOT NULL)) AND KEPT
+        ORDER BY COALESCE(first_run_ordinal, 0), provider_thread_id ASC
+        """)?.map({ r => J.stored(r[0].text()) })
+    for t in mut provider_threads { provider_thread_defaults(mut t) }
+    out.set("providerThreads", .Arr(provider_threads))
+    out.set("providerTurns", .Arr(table(db, thread_id, window, "provider_turns", "provider_thread_id ASC, ordinal ASC")?))
+    out.set("runtimeRequests", .Arr(table(db, thread_id, window, "runtime_requests", "created_at ASC, runtime_request_id ASC")?))
+    out.set("messages", .Arr(read_messages(db, thread_id, window, local.items)?))
+    out.set("plans", .Arr(table(db, thread_id, window, "plans", "plan_id ASC")?))
+    let items: Vec<J> = []
+    let cards = if windowed { open_cards(db, thread_id)? } else { [] }
+    for i in local.items { if !windowed || shown_ids.contains(i.id) || cards.contains(i.id) { items.push(i.body.clone()) } }
+    out.set("turnItems", .Arr(items))
+    out.set("checkpointScopes", .Arr(table(db, thread_id, window, "checkpoint_scopes", "ordinal_within_parent ASC, scope_id ASC")?))
+    let checkpoints = parsed(table(db, thread_id, window, "checkpoints", "scope_id ASC, ordinal_within_scope ASC")?)
+    for c in mut checkpoints { wire_checkpoint(mut c) }
+    out.set("checkpoints", .Arr(checkpoints))
+    let handoffs = parsed(table(db, thread_id, window, "context_handoffs", "rowid ASC")?)
+    for h in mut handoffs { wire_handoff(mut h) }
+    out.set("contextHandoffs", .Arr(handoffs))
+    out.set("contextTransfers", .Arr(kept_rows(db, thread_id, window, "context_transfers",
+        "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) AND KEPT ORDER BY rowid ASC")?.map({ r => J.Raw(r[0].text()) })))
+    let shown_rows = visible_rows(db, local, [])?
+    let visible: Vec<J> = []
+    for row in shown_rows { visible.push(row_json(row, visible.len())) }
+    out.set("visibleTurnItems", .Arr(visible))
+    out.set("updatedAt", local.thread.copy_at("updatedAt") ?? J.Null)
+    out
+}
+
+pub fn session_defaults(mut s: J) {
+    s.default("extensionStatuses", .Arr([]))
+    if s.copy_at("capabilities") is .Some(c) && !c.has("runtimePolicy") {
+        let caps = c
+        caps.set("runtimePolicy", J.stored(r#"{"enforcement":"client-boundary"}"#))
+        s.set("capabilities", caps)
+    }
+}
+
+pub fn provider_thread_defaults(mut t: J) {
+    t.default("pendingBackgroundTasks", .Arr([]))
+    for key in ["contextUsage", "nativeMetadata", "goal"] { t.default(key, .Null) }
+}
+
+/// The projection with the thread's sequence, as streams and HTTP send it. A deleted thread is gone.
+pub fn read_snapshot(db: sqlite.Db, thread_id: str, windowed: bool) -> (i64, J) needs { sqlite.Raw } fails { ReadError } {
+    let projection = read_projection(db, thread_id, windowed)?
+    if projection.get("thread") is .Some(t) && !t.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
+    (thread_sequence(db, thread_id)?, projection)
+}
+
+/// The turn items a client shows, whole instead of trimmed, for the transcript download.
+pub fn read_transcript(db: sqlite.Db, thread_id: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let local = read_local(db, thread_id)?
+    if !local.thread.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
+    let items: Vec<J> = []
+    for row in visible_rows(db, local, [])? {
+        let whole = rows(db, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?",
+            [.Text(row.source_item.clone()), .Text(row.source_thread.clone())])?
+        let entry = row_json(row, items.len())
+        if whole.get_view(0) is .Some(r) { entry.set("item", .Raw(r[0].text())) }
+        items.push(entry)
+    }
+    let out = J.Obj([])
+    out.set("threadId", .Str(thread_id.clone()))
+    for key in ["title", "updatedAt"] { out.set(key, local.thread.copy_at(key) ?? J.Null) }
+    out.set("items", .Arr(items))
+    out
+}

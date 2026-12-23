@@ -1,0 +1,42 @@
+#!/bin/sh
+# Compares orchestration with what the official server answered and stored. usage: check.sh WORK_DIR
+#   reads   its recorded answers. Two known differences: how equal search matches rank, and that a
+#           missing thread's stream fails at once.
+#   writes  the same commands on an empty database, up to the first message handed to a provider
+#   turns   whole turns with a scripted provider
+# The parts run at the same time, each on its own copy. Their output is in WORK_DIR/*.log.
+set -e
+here=$(cd "$(dirname "$0")" && pwd)
+oracle=$here/../oracle
+mkdir -p "$1"
+work=$(cd "$1" && pwd)
+driver=$work/orch-driver
+"$here/build.sh" "$work" "$driver"
+for file in reads.sqlite reads.jsonl writes.jsonl; do gunzip -c "$here/../fixtures/$file.gz" > "$work/$file"; done
+for part in writes turns; do
+    rm -rf "$work/$part"
+    mkdir -p "$work/$part/files"
+    python3 "$oracle/empty.py" "$work/reads.sqlite" "$work/$part/state.sqlite"
+done
+
+writes() {
+    origin=driver:$driver:$work/writes/state.sqlite
+    node "$oracle/scenario.mjs" "$origin" - "$work/writes/files" a > "$work/writes/answers.jsonl"
+    # The fixture's first turn began with this message.
+    node "$oracle/start-turn.mjs" "$origin" - a-thread-1 a-thread-1-turn-1798058359654 \
+        "Run the shell command \`echo hi\`, then reply with the single word ok."
+    python3 "$oracle/compare-writes.py" "$work/writes.jsonl" "$work/reads.sqlite" \
+        "$work/writes/answers.jsonl" "$work/writes/state.sqlite" 44 a-
+}
+
+python3 "$oracle/compare.py" "$work/reads.jsonl" "$driver" "$work/reads.sqlite" > "$work/reads.log" 2>&1 & reads=$!
+writes > "$work/writes.log" 2>&1 & writes=$!
+node "$oracle/turns.mjs" "$driver" "$work/turns/state.sqlite" "$work/turns/files" > "$work/turns.log" 2>&1 & turns=$!
+status=0
+for part in "reads $reads" "writes $writes" "turns $turns"; do
+    set -- $part
+    if wait "$2"; then said=ok; else said=FAILED; status=1; fi
+    echo "== $1: $said"
+    cat "$work/$1.log"
+done
+exit $status

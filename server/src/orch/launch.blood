@@ -1,0 +1,136 @@
+/// Starts a thread and its first message together.
+namespace t3.orch
+
+/// A file's text, or nothing when it cannot be read.
+fn small_text(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+/// The branch checked out in a folder, read from Git's own file.
+fn checked_out(folder: str) -> J needs { std.sys.Fs } {
+    let git = "$folder/.git"
+    let at = std.path.normalize(folder)
+    // The project may be a folder inside its repository.
+    loop {
+        git = if at == "/" { "/.git" } else { "$at/.git" }
+        if (try std.sys.Fs.stat(git)).ok() is .Some(_) { break }
+        let up = std.path.normalize("$at/..")
+        if up == at { return .Null }
+        at = up
+    }
+    // A worktree's `.git` is a file that says where its state is.
+    let link = small_text(git)
+    if link.starts_with("gitdir:") {
+        let to = link[7..link.len()].trim().clone()
+        git = if to.starts_with("/") { to } else { std.path.normalize("$at/$to") }
+    }
+    let head = small_text("$git/HEAD").trim().clone()
+    if head.starts_with("ref: refs/heads/") { .Str(head[16..head.len()].clone()) } else { .Null }
+}
+
+fn launch_failure(c: J, message: str, inner: J, taken: bool) -> Outcome {
+    let e = obj([("_tag", .Str("OrchestrationV2ThreadLaunchError")), ("commandId", c.copy_at("commandId") ?? .Null), ("projectId", c.copy_at("projectId") ?? .Null),
+        ("message", .Str(message.clone())), ("cause", inner.clone())])
+    if taken { e.set("threadIdTaken", .Bool(true)) }
+    Outcome { reply: .Fail(e.text()), tx: Tx.new(c.str_or("commandId", ""), 0) }
+}
+
+/// A failure at one step, the way the original words it.
+fn failed_step(c: J, step: str, inner: J, taken: bool) -> Outcome {
+    launch_failure(c, "Failed to launch thread", obj([("name", .Str("ThreadLaunchError")),
+        ("message", .Str("Thread launch ${c.str_or("commandId", "")} failed during $step.")), ("cause", inner.clone())]), taken)
+}
+
+/// What a refused inner command says about itself.
+fn inner_cause(e: J) -> J { e.copy_at("cause") ?? e.clone() }
+
+fn reason(message: str) -> J { obj([("name", .Str("Error")), ("message", .Str(message.clone()))]) }
+
+fn is_empty_thread(db: sqlite.Db, id: str, project: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let thread = read_thread(db, id)? ?? J.Null
+    thread.is_str("projectId", project) && thread.lacks("archivedAt") && thread.lacks("deletedAt")
+        && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ? LIMIT 1", [.Text(id.clone())])?
+        && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? LIMIT 1", [.Text(id.clone())])?
+}
+
+/// `orchestration.launchThread`.
+pub fn launch_thread(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    try { launch(db, setup, c, ms)? } catch { e => failed_step(c, "read-receipt", reason("$e"), false) }
+}
+
+fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let command = c.str_or("commandId", "")
+    let project_id = c.str_or("projectId", "")
+    let project = read_project(db, project_id)? ?? J.Null
+    if project.is_null() || !project.lacks("deletedAt") { return failed_step(c, "resolve-project", reason("Project not found."), false) }
+    let strategy = c.copy_at("workspaceStrategy") ?? J.Null
+    let kind = strategy.str_or("type", "root")
+    if kind == "worktree" {
+        return launch_failure(c, "This server cannot create a new worktree for a thread yet. Choose the current checkout or an existing worktree.", .Null, false)
+    }
+    let reuse = c.is_true("reuseExistingThread")
+    let given = c.str_at("threadId")
+    if reuse && given.is_none() { return failed_step(c, "update-thread", reason("Reusing an existing thread requires a thread id."), false) }
+    let receipt = read_receipt(db, command, false)?
+    let known = receipt is .Some(_)
+    let id = given ?? (if receipt is .Some(r) { r.stream.clone() } else { uuid7(ms)? })
+    let first: J = .Null
+    if c.copy_at("initialMessage") is .Some(m) {
+        let message = m.clone()
+        message.default("messageId", .Str(uuid7(ms)?))
+        message.set("threadId", .Str(id.clone()))
+        first = message.clone()
+        if !known {
+            let claimed = try { claim_attachments(setup.attachments, message)? } catch {
+                Refusal.Reason { message: why } => return launch_failure(c, why, reason(why), false)
+                ReadError.Store { message: why } => return failed_step(c, "dispatch-message", reason(why), false)
+                _ => return failed_step(c, "dispatch-message", reason("The attachments could not be read."), false)
+            }
+            first = claimed.clone()
+        }
+    }
+    let branch = strategy.copy_at("branch") ?? (if kind == "root" { checked_out(project.str_or("workspaceRoot", "")) } else { J.Null })
+    let from = c.copy_at("creationSource") ?? .Str("web")
+    let next = obj([("type", .Str("thread.create")), ("commandId", .Str(command.clone())), ("threadId", .Str(id.clone())), ("projectId", .Str(project_id.clone())),
+        ("title", c.copy_at("title") ?? .Null), ("modelSelection", c.copy_at("modelSelection") ?? .Null), ("runtimeMode", c.copy_at("runtimeMode") ?? .Str("full-access")),
+        ("interactionMode", c.copy_at("interactionMode") ?? .Str("default")), ("branch", branch.clone()), ("worktreePath", strategy.copy_at("worktreePath") ?? .Null),
+        ("createdBy", .Str("user")), ("creationSource", from.clone())])
+    if reuse {
+        if !known && !is_empty_thread(db, id, project_id)? {
+            return failed_step(c, "update-thread", reason("Only an empty active thread in the target project can change workspace during launch."), false)
+        }
+        next = obj([("type", .Str("thread.metadata.update")), ("commandId", .Str(command.clone())), ("threadId", .Str(id.clone())),
+            ("branch", branch.clone()), ("worktreePath", strategy.copy_at("worktreePath") ?? .Null)])
+    } else if !first.is_null() { next.set("initialMessage", first.clone()) }
+    let (claim, tx) = run_command(db, setup, next, ms)
+    let sequence = match claim {
+        .Err(e) => {
+            let why = inner_cause(e)
+            return failed_step(c, if reuse { "update-thread" } else { "create-thread" }, why, why.is_str("name", "OrchestratorThreadAlreadyExistsError"))
+        }
+        .Ok(n) => n
+    }
+    let resumed = known
+    if reuse && !first.is_null() {
+        let send = first.clone()
+        send.set("type", .Str("message.dispatch"))
+        send.set("commandId", .Str("$command:initial-message"))
+        send.set("modelSelection", c.copy_at("modelSelection") ?? .Null)
+        send.set("createdBy", .Str("user"))
+        send.set("creationSource", from.clone())
+        resumed = read_receipt(db, "$command:initial-message", false)? is .Some(_)
+        let (sent, more) = run_command(db, setup, send, ms)
+        absorb(mut tx, move more)
+        match sent {
+            .Err(e) => {
+                let gone = failed_step(c, "dispatch-message", inner_cause(e), false)
+                return Outcome { reply: gone.reply.clone(), tx }
+            }
+            .Ok(n) => { sequence = n }
+        }
+    }
+    let answer = obj([("threadId", .Str(id.clone())), ("projection", read_projection(db, id, false)?), ("resumed", .Bool(resumed))])
+    if !first.is_null() { answer.set("sequence", J.int(sequence)) }
+    Outcome { reply: .Value(answer.text()), tx }
+}

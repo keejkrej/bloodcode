@@ -1,0 +1,106 @@
+/// The engine with a script for a provider: requests and provider events in, frames and provider
+/// commands out, one JSON value per line.
+namespace orch_driver
+
+fn event_of(j: t3.orch.J) -> t3.core.ProviderEventKind {
+    let item = j.str_or("item", "")
+    let data = (j.copy_at("data") ?? t3.orch.J.Obj([])).text()
+    match j.str_or("kind", "") {
+        "SessionStarted" => .SessionStarted { native_id: j.str_or("id", "") }
+        "TextDelta" => .TextDelta { item_id: item, text: j.str_or("text", "") }
+        "ReasoningDelta" => .ReasoningDelta { item_id: item, text: j.str_or("text", "") }
+        "Item" => .Item { item_id: item, kind: j.str_or("type", ""), status: j.str_or("status", ""), title: j.str_or("title", ""), data }
+        "Request" => .Request { request_id: item, kind: j.str_or("type", ""), data }
+        "RequestResolved" => .RequestResolved { request_id: item }
+        "Usage" => .Usage { data }
+        "TurnCompleted" => .TurnCompleted
+        "TurnInterrupted" => .TurnInterrupted
+        "TurnFailed" => .TurnFailed { message: j.str_or("text", "") }
+        _ => .Exited { code: j.int_at("code") ?? 0 }
+    }
+}
+
+fn q(s: str) -> str { t3.orch.J.Str(s.clone()).text() }
+
+fn command_line(c: t3.core.ProviderCommand) -> str {
+    match c {
+        .StartTurn(t) => "{\"_tag\":\"StartTurn\",\"thread\":${q(t.thread_id)},\"run\":${q(t.run_id)},\"instance\":${q(t.instance_id)},\"model\":${q(t.model)},\"options\":${t.options},\"cwd\":${q(t.cwd)},\"prompt\":${q(t.prompt)},\"images\":${t.images.len()},\"runtime\":${q(t.runtime_mode)},\"interaction\":${q(t.interaction_mode)},\"resume\":${if t.resume is .Some(r) { q(r) } else { "null" }}}"
+        .Interrupt { thread_id } => "{\"_tag\":\"Interrupt\",\"thread\":${q(thread_id)}}"
+        .Respond { thread_id, request_id, decision } => "{\"_tag\":\"Respond\",\"thread\":${q(thread_id)},\"request\":${q(request_id)},\"decision\":$decision}"
+        .Stop { thread_id } => "{\"_tag\":\"Stop\",\"thread\":${q(thread_id)}}"
+    }
+}
+
+fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n")) }
+
+fn feed(o: t3.orch.Orchestration, events: std.sync.Sink<t3.core.ProviderEvent>, line: str) needs { sqlite.Raw, std.sys.Stdio, std.sys.Clock } {
+    let ask = t3.orch.J.stored(line)
+    let method = ask.str_or("method", "")
+    let input = ask.copy_at("input") ?? t3.orch.J.Null
+    let id = ask.str_or("id", "")
+    if method == "EVENT" {
+        let _ = events.send(t3.core.ProviderEvent { thread_id: input.str_or("thread", ""), run_id: input.str_or("run", ""), kind: event_of(input) })
+        return
+    }
+    let to = t3.core.Target { conn: 1, request: id.clone() }
+    match t3.orch.handle(o, method, input.text(), to) {
+        .Value(v) => say(wire.rpc.success(id, v))
+        .Fail(v) => say(wire.rpc.failure(id, v))
+        .Defect(v) => say(wire.rpc.defect(id, v))
+        .Unknown => { if method != "cancel!" { say(wire.rpc.defect(id, "Unknown request tag: $method")) } }
+        .Streaming => {}
+    }
+}
+
+fn read_lines(o: t3.orch.Orchestration, events: std.sync.Sink<t3.core.ProviderEvent>) needs { sqlite.Raw, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    loop {
+        let more = std.sys.Stdio.read_in(mut input)?
+        let text = (move input).into_str() ?? ""
+        let at: u64 = 0
+        while (try std.text.find(text[at..text.len()], "\n")).ok() is .Some(n) {
+            feed(o, events, text[at..at + n].clone())
+            at = at + n + 1
+        }
+        input = std.bytes.Bytes.new()
+        input.push_str(text[at..text.len()])
+        if more == 0 { return }
+    }
+}
+
+fn run_engine(path: str) needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { sqlite.Error } {
+    let mail: std.sync.Channel<t3.orch.Mail> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move mail)
+    let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move frames)
+    let commands: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move commands)
+    let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move events)
+    let door = t3.orch.Orchestration.open(path, mail)?
+    defer t3.orch.Orchestration.release(move door)
+    let out = frames.sink()
+    defer std.sync.Sink.release(move out)
+    let providers = commands.sink()
+    defer std.sync.Sink.release(move providers)
+    let news = events.sink()
+    defer std.sync.Sink.release(move news)
+    let drivers: Map<str, str> = Map.new()
+    drivers.insert("claude_work", "claudeAgent")
+    let setup = t3.orch.Setup { drivers, home: "/home/test", attachments: "$path.attachments" }
+    scope {
+        let engine = fork { if (try t3.orch.run_orchestration(door, setup, mail, out, providers)) is .Err(e) { std.sys.Stdio.eprintln("the engine did not start: ${e.message}") } }
+        let feeder = fork { t3.orch.forward_events(door, events) }
+        let frame_writer = fork { while (try frames.recv()) is .Ok(f) { say(f.text) } }
+        let command_writer = fork { while (try commands.recv()) is .Ok(c) { say(command_line(c)) } }
+        let _ = try read_lines(door, news)
+        events.close()
+        feeder.join_ok()
+        door.stop()
+        engine.join_ok()
+        frames.close()
+        commands.close()
+        frame_writer.join_ok()
+        command_writer.join_ok()
+    }
+}

@@ -8,7 +8,7 @@ working was run on macOS (arm64), on fresh test homes. Linux was not tried.
 | Area | What was checked against the official server |
 | --- | --- |
 | HTTP | `/`, SPA routes, assets and missing files give the same status, size and content type. The client comes from `T3CODE_CLIENT_DIR`, or `client/` beside the binary. |
-| Web client | The official client loads, pairs, connects and subscribes in headless Chrome. It then waits at "Still connecting", because `orchestration.subscribeShell` belongs to the orchestration area. With a temporary canned answer for that one call it reached the welcome page. |
+| Web client | The official client loads, pairs, connects and reaches the home page in headless Chrome. See `orchestration.md` for what it shows there. |
 | Socket | Effect RPC with numeric and string ids, the Ack window, frame parts, heartbeat, interrupts. |
 | RPC | `server.probe`, `getConfig`, `getSettings`, `updateSettings`, `upsertKeybinding`, `removeKeybinding`, `subscribeServerConfig`, `subscribeServerLifecycle`, `subscribeAuthAccess`, `reportClientActivity`, `setTelemetryTier` (refused as locked off). Edits to `settings.json` and `keybindings.json` by hand reach clients within a second or so. |
 | Auth | 26 requests with valid, missing, forged, expired, revoked, reused and under-scoped credentials get the official statuses and bodies. `tools/auth-probe.mjs` captures them, and `web_tests.blood` replays them. |
@@ -36,7 +36,7 @@ Each of these is refused with a message or an error, except where noted.
 - DPoP, T3 Connect, MCP sign-in, and pairing codes for agents or linked environments. A key-bound credential is always refused.
 - `--lan`, `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `T3CODE_LAN` and `T3CODE_TAILSCALE_SERVE` only print a warning.
 - IPv6 listeners.
-- `project` commands without a running server, and against our own server until `/api/projects` exists. `project add` does not look for nested repositories by itself, and says nothing about it.
+- `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - `doctor --fix`. `status` refuses to describe an installed background service or a T3 Connect link.
 - All other commands (`up`, `connect`, `service`, `update`, `thread`, …).
 - Settings that store secrets or change provider instances, and migrations of settings from old versions.
@@ -53,7 +53,7 @@ Each of these is refused with a message or an error, except where noted.
 
 - `server/src/rpc/areas.blood` offers RPC calls to each area's `handle`, and `server/src/http/areas.blood` does the same for `/api/…`.
 - A handler that streams also gets the tag `t3.core.CANCEL` when a client drops a request or leaves.
-- After load the client still asks for `orchestration.subscribeShell`, `/api/orchestration/shell`, `subscribeProjectClones`, `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
+- After load the client still asks for `subscribeProjectClones`, `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
 
 ## Running the checks
 

@@ -1,0 +1,647 @@
+/// Commands that change a thread itself: creating, organizing, choosing its model, deleting.
+namespace t3.orch
+
+/// Why a command was turned down.
+pub enum Refusal {
+    /// The ordinary refusal, with the sentence the user reads.
+    Reason { message: str }
+    /// A refusal the original gives its own error name.
+    Named { name: str, message: str }
+    /// A project refusal, and how the original stores it in the receipt.
+    Project { name: str, message: str, receipt: str }
+    /// Not refused by the rules but beyond this server; nothing is recorded, so another server
+    /// may still take the command.
+    Unsupported { message: str }
+}
+
+pub fn instance_of(thread: J) -> About { About { run: "", node: "", driver: "", instance: thread.str_or("providerInstanceId", "") } }
+
+pub fn about_run(run: J, node: str) -> About {
+    About { run: run.str_or("id", ""), node: node.clone(), driver: "", instance: run.str_or("providerInstanceId", "") }
+}
+
+/// The thread a command names, refusing a deleted one.
+pub fn live_thread(db: sqlite.Db, id: str) -> J needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let .Some(thread) = read_thread(db, id)? else { fail ReadError.NotFound { thread_id: id.clone() } }
+    if !thread.lacks("deletedAt") { fail Refusal.Reason { message: "Thread $id is deleted." } }
+    thread
+}
+
+fn time_of(j: J, key: str) -> Option<i64> {
+    let .Some(s) = j.str_at(key) else { return .None }
+    parse_iso(s)
+}
+
+fn has_rows(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> bool needs { sqlite.Raw } fails { ReadError } {
+    rows(db, sql, params)?.len() > 0
+}
+
+pub const ACTIVE_RUN: str = "status IN ('preparing', 'starting', 'running', 'waiting')"
+pub const LIVE_RUN: str = "status IN ('preparing', 'queued', 'starting', 'running', 'waiting')"
+pub const OPEN: str = "status IN ('pending', 'running', 'waiting')"
+
+pub fn active_run(db: sqlite.Db, id: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    record(db, "runs", id, ACTIVE_RUN, [])?
+}
+
+/// The keys of a new thread, in the order the original writes them.
+pub fn new_thread(c: J, id: str, now: str) -> J {
+    let model = c.copy_at("modelSelection") ?? .Null
+    let t = obj([
+        ("createdBy", c.copy_at("createdBy") ?? .Str("user")), ("creationSource", c.copy_at("creationSource") ?? .Str("web")),
+        ("id", .Str(id.clone())), ("projectId", c.copy_at("projectId") ?? .Null), ("title", c.copy_at("title") ?? .Str("New thread")),
+        ("providerInstanceId", J.opt(model.str_at("instanceId"))), ("modelSelection", move model),
+        ("runtimeMode", c.copy_at("runtimeMode") ?? .Str("full-access")), ("interactionMode", c.copy_at("interactionMode") ?? .Str("default")),
+        ("branch", c.copy_at("branch") ?? .Null), ("worktreePath", c.copy_at("worktreePath") ?? .Null),
+    ])
+    if c.copy_at("toolOverrides") is .Some(v) { t.set("toolOverrides", v) }
+    t.set("pullRequests", .Arr([]))
+    t.set("activeProviderThreadId", .Null)
+    t.set("lineage", obj([("parentThreadId", .Null), ("relationshipToParent", .Null), ("rootThreadId", .Str(id.clone()))]))
+    t.set("forkedFrom", .Null)
+    t.set("createdAt", .Str(now.clone()))
+    t.set("updatedAt", .Str(now.clone()))
+    for key in ["archivedAt", "settledOverride", "settledAt", "snoozedUntil", "snoozedAt", "lastVisitedAt", "deletedAt"] { t.set(key, .Null) }
+    t
+}
+
+pub fn create_thread(db: sqlite.Db, mut tx: Tx, c: J, id: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    if read_thread(db, id)? is .Some(_) {
+        fail Refusal.Named { name: "OrchestratorThreadAlreadyExistsError", message: "Thread $id already exists. Use a new thread id." }
+    }
+    for key in ["limitRecovery", "group", "forkedFrom"] {
+        if !c.lacks(key) { fail Refusal.Unsupported { message: "This server cannot create a thread with \"$key\" yet." } }
+    }
+    let thread = new_thread(c, id, tx.now)
+    let about = instance_of(thread)
+    emit(db, mut tx, id, "thread.created", about, move thread)?
+}
+
+fn visit_thread(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let at = c.str_or("visitedAt", "")
+    let .Some(ms) = parse_iso(at) else { fail Refusal.Reason { message: "Thread $id visit time $at is not a valid timestamp." } }
+    let before = time_of(thread, "lastVisitedAt")
+    let forward = if before is .Some(b) { ms > b } else { true }
+    let opened = c.is_true("opened")
+    if !forward && !opened { return }
+    let payload = obj([("lastVisitedAt", if forward { .Str(iso(ms)) } else { thread.copy_at("lastVisitedAt") ?? .Null })])
+    if opened { payload.set("opens", record_open(thread.copy_at("opens") ?? .Null, tx.ms, c.str_or("searchQuery", ""))) }
+    emit(db, mut tx, id, "thread.visit-recorded", instance_of(thread), move payload)?
+}
+
+/// Two to the power of `-x`, for `x` of zero or more.
+fn half_power(x: f64) -> f64 {
+    let out: f64 = 1.0
+    let rest = x
+    while rest >= 1.0 && out > 0.0 {
+        out = out / 2.0
+        rest = rest - 1.0
+    }
+    let y = rest * -0.6931471805599453
+    let term: f64 = 1.0
+    let sum: f64 = 1.0
+    for i in 1..20 {
+        term = term * y / i.to_f64()
+        sum = sum + term
+    }
+    out * sum
+}
+
+/// The decaying score that ranks recently opened threads in search.
+fn record_open(previous: J, at: i64, query: str) -> J {
+    let day: i64 = 86400000
+    let picks: Vec<J> = []
+    if previous.get("picks") is .Some(.Arr(old)) {
+        for p in old { if at - (p.int_at("at") ?? 0) <= 21 * day { picks.push(p.clone()) } }
+    }
+    let q = std.text.lower(query.trim())
+    if q.len() > 0 {
+        let kept: Vec<J> = [obj([("query", .Str(q.clone())), ("at", J.int(at))])]
+        for p in picks { if !p.is_str("query", q) && kept.len() < 3 { kept.push(p.clone()) } }
+        picks = kept
+    }
+    if previous.is_null() { return obj([("openedAt", J.int(at)), ("score", J.int(1)), ("picks", .Arr(picks))]) }
+    let last_open = previous.int_at("openedAt") ?? at
+    let last = previous.int_at("scoredAt") ?? last_open
+    let score = previous.copy_at("score") ?? J.int(1)
+    let opened = if last_open > at { last_open } else { at }
+    let scored = last
+    if at - last >= 600000 {
+        let old = std.num.parse_f64(score.text()) ?? 1.0
+        let next = old * half_power((at - last).to_f64() / (14 * day).to_f64()) + 1.0
+        score = .Num("$next")
+        scored = at
+    }
+    let out = obj([("openedAt", J.int(opened)), ("score", move score), ("picks", .Arr(picks))])
+    if scored != opened { out.set("scoredAt", J.int(scored)) }
+    out
+}
+
+/// The commands below leave one event with the whole thread.
+fn event_of(kind: str) -> Option<str> {
+    .Some(match kind {
+        "thread.archive" => "thread.archived"
+        "thread.unarchive" => "thread.unarchived"
+        "thread.settle" => "thread.settled"
+        "thread.unsettle" => "thread.unsettled"
+        "thread.snooze" => "thread.snoozed"
+        "thread.unsnooze" => "thread.unsnoozed"
+        "thread.auto-settle.set" => "thread.auto-settle-set"
+        "thread.pin" => "thread.pinned"
+        "thread.unpin" => "thread.unpinned"
+        "thread.pin.reorder" => "thread.pin-reordered"
+        "thread.active.reorder" => "thread.active-reordered"
+        "thread.tag.set" => "thread.tags-updated"
+        "thread.mark-unread" => "thread.marked-unread"
+        "thread.metadata.update" => "thread.metadata-updated"
+        "thread.runtime-mode.set" => "thread.runtime-mode-updated"
+        "thread.interaction-mode.set" => "thread.interaction-mode-updated"
+        "thread.model-selection.set" => "thread.model-selection-updated"
+        _ => return .None
+    })
+}
+
+/// Runs queued for a message nobody typed, such as a finished delegate's report.
+fn queued_by_user(db: sqlite.Db, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs AS run
+        LEFT JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+        WHERE run.thread_id = ? AND run.status = 'queued'
+          AND json_extract(message.payload_json, '$$.notification') IS NULL
+          AND json_extract(message.payload_json, '$$.delegatedCompletion') IS NULL
+          AND json_extract(message.payload_json, '$$.scheduledTaskId') IS NULL
+        """, [.Text(id.clone())])?
+}
+
+fn settle_blocker(db: sqlite.Db, thread: J, id: str) -> Option<str> needs { sqlite.Raw } fails { ReadError } {
+    if has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'
+          AND NOT (kind = 'user_input' AND json_extract(payload_json, '$$.responseCapability.type') = 'message')
+        """, [.Text(id.clone())])? { return .Some("is waiting on an approval or question. Answer it before settling.") }
+    if active_run(db, id)? is .Some(_) { return .Some("is still running. Stop it before settling.") }
+    if queued_by_user(db, id)? { return .Some("has a queued message. Send it or remove it from the queue before settling.") }
+    if background_work(db, thread, id)? {
+        return .Some("is still running background agents or commands, and settling would end them. Wait for them to finish, or press Stop, then settle.")
+    }
+    .None
+}
+
+/// Whether an ended run left commands or agents working in the provider's process.
+fn background_work(db: sqlite.Db, thread: J, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let latest = record(db, "runs", id, "status <> 'queued'", [])?
+    let .Some(run) = latest else { return false }
+    let items: Vec<OpenItem> = []
+    for r in rows(db, SHELL_PENDING_ITEMS, [.Text(id_list([id.clone()])), .Text("[]")])? {
+        let item = J.stored(r[1].text())
+        if item.is_str("type", "subagent") && item.is_str("origin", "app_owned") { continue }
+        items.push(OpenItem { item, instance: r[2].opt_text(), owed: r[3].int() == 1 })
+    }
+    pending_background(run.str_at("id"), records(db, "provider_threads", id, "1 = 1", [])?, items, thread.str_at("activeProviderThreadId"), false, .Null).len() > 0
+}
+
+fn snooze_blocker(db: sqlite.Db, id: str) -> Option<str> needs { sqlite.Raw } fails { ReadError } {
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending' AND kind <> 'user_input'",
+        [.Text(id.clone())])? { return .Some("has a pending approval") }
+    if queued_by_user(db, id)? { return .Some("has a queued run") }
+    .None
+}
+
+fn without_watches(mut t: J) {
+    let .Some(.Arr(links)) = t.copy_at("pullRequests") else { return }
+    let out: Vec<J> = []
+    for link in links {
+        let next = link.clone()
+        next.remove("watch")
+        out.push(next)
+    }
+    t.set("pullRequests", .Arr(out))
+}
+
+fn disarm(mut t: J, null_if_absent: bool) {
+    if t.lacks("limitRecovery") {
+        if null_if_absent { t.set("limitRecovery", .Null) }
+        return
+    }
+    let r = t.copy_at("limitRecovery") ?? .Null
+    if !null_if_absent { r.set("autoResume", .Bool(false)) }
+    r.set("snooze", .Bool(false))
+    t.set("limitRecovery", r)
+}
+
+fn clear(mut t: J, keys: Vec<str>) { for k in keys { t.set(k, .Null) } }
+
+/// What the command makes of the thread.
+fn changed(mut t: J, c: J, kind: str, ms: i64) {
+    let now: J = .Str(iso(ms))
+    let touched = true
+    match kind {
+        "thread.archive" => {
+            t.set("archivedAt", now.clone())
+            clear(mut t, ["titleRegeneration", "guestShare"])
+            without_watches(mut t)
+        }
+        "thread.unarchive" => t.set("archivedAt", .Null)
+        "thread.settle" => {
+            let already = t.is_str("settledOverride", "settled") && !t.lacks("settledAt") && t.lacks("pinnedAt")
+            touched = !(already && t.lacks("snoozedUntil") && t.lacks("snoozedAt"))
+            t.set("settledOverride", .Str("settled"))
+            if !already { t.set("settledAt", c.copy_at("settledAt") ?? now.clone()) }
+            if !t.lacks("limitRecovery") { disarm(mut t, false) }
+            without_watches(mut t)
+            if t.lacks("unsettledAt") || !t.lacks("activeOrderKey") { t.set("unsettledAt", .Null) }
+            clear(mut t, ["pinnedAt", "pinOrderKey", "activeOrderKey", "activeOrderAt", "snoozedUntil", "snoozedAt"])
+        }
+        "thread.unsettle" => {
+            touched = !t.is_str("settledOverride", "active")
+            t.set("settledOverride", .Str("active"))
+            t.set("settledAt", .Null)
+            if touched { t.set("unsettledAt", c.copy_at("restoreUnsettledAt") ?? now.clone()) } else { t.default("unsettledAt", .Null) }
+        }
+        "thread.snooze" => {
+            t.set("snoozedUntil", .Str(iso(time_of(c, "snoozedUntil") ?? ms)))
+            disarm(mut t, true)
+            t.set("snoozedAt", now.clone())
+        }
+        "thread.unsnooze" => {
+            touched = !t.lacks("snoozedUntil")
+            clear(mut t, ["snoozedUntil", "snoozedAt"])
+            if touched { t.set("lastSnoozeWakeAt", now.clone()) }
+        }
+        "thread.auto-settle.set" => {
+            let enabled = c.is_true("enabled")
+            touched = enabled != t.lacks("autoSettleDisabledAt")
+            if enabled { t.set("autoSettleDisabledAt", .Null) } else if touched { t.set("autoSettleDisabledAt", now.clone()) }
+        }
+        "thread.pin" => {
+            let already = !t.lacks("pinnedAt")
+            let settled = t.is_str("settledOverride", "settled")
+            let snoozed = !t.lacks("snoozedUntil")
+            touched = !already || settled || snoozed
+            if !already {
+                t.set("pinnedAt", now.clone())
+                if c.copy_at("orderKey") is .Some(k) { t.set("pinOrderKey", k) }
+            }
+            if settled {
+                t.set("settledOverride", .Str("active"))
+                t.set("settledAt", .Null)
+                t.set("unsettledAt", now.clone())
+            }
+            clear(mut t, ["snoozedUntil", "snoozedAt"])
+            if snoozed { t.set("lastSnoozeWakeAt", now.clone()) }
+        }
+        "thread.unpin" => {
+            touched = !t.lacks("pinnedAt")
+            clear(mut t, ["pinnedAt", "pinOrderKey"])
+        }
+        "thread.pin.reorder" => {
+            touched = !t.is_str("pinOrderKey", c.str_or("orderKey", ""))
+            t.set("pinOrderKey", c.copy_at("orderKey") ?? .Null)
+        }
+        "thread.active.reorder" => {
+            touched = false
+            t.set("activeOrderKey", c.copy_at("orderKey") ?? .Null)
+            t.set("activeOrderAt", now.clone())
+        }
+        "thread.tag.set" => {
+            touched = false
+            let tag = c.str_or("tag", "")
+            let tags: Vec<J> = []
+            let found = false
+            if t.get("tags") is .Some(.Arr(old)) {
+                for x in old {
+                    let same = match x { .Str(s) => s == tag, _ => false }
+                    if same { found = true }
+                    if !same || c.is_true("tagged") { tags.push(x.clone()) }
+                }
+            }
+            if c.is_true("tagged") && !found { tags.push(.Str(tag)) }
+            t.set("tags", .Arr(tags))
+        }
+        "thread.mark-unread" => {
+            touched = false
+            t.set("lastVisitedAt", c.copy_at("unreadBefore") ?? .Null)
+            if time_of(t, "snoozedUntil") is .Some(until) {
+                if until <= ms {
+                    t.set("lastSnoozeWakeAt", t.copy_at("snoozedUntil") ?? .Null)
+                    clear(mut t, ["snoozedUntil", "snoozedAt"])
+                }
+            }
+        }
+        "thread.metadata.update" => {
+            if c.copy_at("title") is .Some(title) {
+                t.set("title", title)
+                t.set("titleRenamed", .Bool(true))
+            }
+            for key in ["branch", "worktreePath", "limitRecovery"] { if c.copy_at(key) is .Some(v) { t.set(key, v) } }
+            if c.has("title") || c.has("regenerateTitle") { t.set("titleRegeneration", .Null) }
+        }
+        "thread.runtime-mode.set" => t.set("runtimeMode", c.copy_at("runtimeMode") ?? .Null)
+        "thread.interaction-mode.set" => t.set("interactionMode", c.copy_at("interactionMode") ?? .Null)
+        _ => {
+            let model = c.copy_at("modelSelection") ?? .Null
+            t.set("providerInstanceId", J.opt(model.str_at("instanceId")))
+            t.set("modelSelection", model)
+        }
+    }
+    if touched { t.set("updatedAt", now) }
+}
+
+fn refuse(message: str) fails { Refusal } { fail Refusal.Reason { message: message.clone() } }
+
+/// The rules that speak only of the thread.
+fn check_thread(thread: J, c: J, kind: str, id: str) fails { Refusal } {
+    let archived = !thread.lacks("archivedAt")
+    match kind {
+        "thread.metadata.update" => {
+            for (key, field) in [("expectedWorktreePath", "worktreePath"), ("expectedBranch", "branch")] {
+                if c.has(key) && !(c.copy_at(key) ?? J.Null).same(thread.copy_at(field) ?? J.Null) {
+                    let what = if field == "branch" { "branch" } else { "worktree" }
+                    refuse("Thread $id $what changed before the metadata update could be applied.")?
+                }
+            }
+            for key in ["linkedPullRequest", "limitRecovery", "continuation"] {
+                if !c.lacks(key) || (key == "linkedPullRequest" && c.has(key)) {
+                    fail Refusal.Unsupported { message: "This server cannot update \"$key\" of a thread yet." }
+                }
+            }
+            if c.is_true("regenerateTitle") { fail Refusal.Unsupported { message: "This server cannot generate titles yet." } }
+        }
+        "thread.archive" => if archived { refuse("Thread $id is already archived.")? }
+        "thread.unarchive" => if !archived { refuse("Thread $id is not archived.")? }
+        "thread.tag.set" | "thread.mark-unread" | "thread.runtime-mode.set" | "thread.interaction-mode.set" | "thread.model-selection.set" => {}
+        _ => if archived { refuse("Thread $id is archived.")? }
+    }
+    if kind == "thread.pin.reorder" && thread.lacks("pinnedAt") { refuse("Thread $id is not pinned and cannot be reordered.")? }
+    if kind == "thread.active.reorder" && (!thread.lacks("pinnedAt") || thread.is_str("settledOverride", "settled")) {
+        refuse("Thread $id is not active and cannot be reordered.")?
+    }
+}
+
+/// The sessions that would still answer for this thread.
+fn live_sessions(db: sqlite.Db, id: str, errored: bool) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let done = if errored { "('stopped')" } else { "('stopped', 'error')" }
+    parsed_rows(db, """
+        SELECT session.payload_json FROM orchestration_v2_projection_provider_sessions AS session
+        WHERE session.status NOT IN $done AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_provider_session_bindings AS binding
+          WHERE binding.provider_session_id = session.provider_session_id AND binding.thread_id = ?)
+        ORDER BY session.rowid
+        """, [.Text(id.clone())])?
+}
+
+/// Lets go of the thread's sessions and ends their process.
+fn detach(db: sqlite.Db, mut tx: Tx, id: str, sessions: Vec<J>, reason: str, deleted: bool)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for s in sessions {
+        let session = s.str_or("id", "")
+        let about = About { run: "", node: "", driver: s.str_or("driver", ""), instance: s.str_or("providerInstanceId", "") }
+        emit(db, mut tx, id, "provider-session.detached", about,
+            obj([("providerSessionId", .Str(session.clone())), ("detachedAt", .Str(tx.now.clone())), ("reason", .Str(reason.clone()))]))?
+        let request = obj([("type", .Str("provider-session.detach")), ("providerSessionId", .Str(session.clone())), ("detail", .Str(reason.clone()))])
+        if deleted { request.set("revokeMcpCredential", .Bool(true)) }
+        record_effect(db, tx, id, "effect:${tx.command}:provider-session.detach:$session", request)?
+        let ended = s.clone()
+        ended.set("status", .Str("stopped"))
+        ended.set("updatedAt", .Str(tx.now.clone()))
+        ended.set("lastError", .Null)
+        emit(db, mut tx, id, "provider-session.updated", about, move ended)?
+    }
+    if sessions.len() > 0 { tx.provider.push(.Stop { thread_id: id.clone() }) }
+}
+
+/// Everything unfinished in `runs`, ended as `status`.
+pub fn end_runs(db: sqlite.Db, mut tx: Tx, id: str, runs: Vec<J>, status: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for r in runs {
+        let run = r.clone()
+        run.set("status", .Str(status.clone()))
+        run.set("queuePosition", .Null)
+        run.set("completedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "run.updated", about_run(r, ""), move run)?
+    }
+    for r in runs { end_records(db, mut tx, id, r, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", status)? }
+    for r in runs { end_records(db, mut tx, id, r, "nodes", "node.updated", OPEN, status)? }
+}
+
+/// Ends a run's open records of one table.
+pub fn end_records(db: sqlite.Db, mut tx: Tx, id: str, run: J, table: str, event: str, filter: str, status: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for r in records(db, table, id, "run_id = ?2 AND $filter", [.Text(run.str_or("id", ""))])? {
+        let next = r.clone()
+        next.set("status", .Str(status.clone()))
+        next.set("completedAt", .Str(tx.now.clone()))
+        if table == "turn_items" { next.set("updatedAt", .Str(tx.now.clone())) }
+        let node = r.str_or(if table == "run_attempts" { "rootNodeId" } else if table == "turn_items" { "nodeId" } else { "id" }, "")
+        emit(db, mut tx, id, event, about_run(run, node), move next)?
+    }
+}
+
+/// Closes every open question of the thread; nobody can answer them any more.
+pub fn close_requests(db: sqlite.Db, mut tx: Tx, id: str, reason: str, with_items: bool)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for r in records(db, "runtime_requests", id, "status = 'pending'", [])? { close_request(db, mut tx, id, r, reason, with_items)? }
+}
+
+/// Closes one open question, and with `with_items` its card.
+pub fn close_request(db: sqlite.Db, mut tx: Tx, id: str, request: J, reason: str, with_items: bool)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let next = request.clone()
+    next.set("status", .Str("cancelled"))
+    next.set("responseCapability", obj([("type", .Str("not_resumable")), ("reason", .Str(reason.clone()))]))
+    next.set("resolvedAt", .Str(tx.now.clone()))
+    let node = request.str_or("nodeId", "")
+    emit(db, mut tx, id, "runtime-request.updated", About { node: node.clone() }, move next)?
+    if !with_items { return }
+    for n in records(db, "nodes", id, "node_id = ?2 AND $OPEN", [.Text(node.clone())])? {
+        let ended = n.clone()
+        ended.set("status", .Str("cancelled"))
+        ended.set("completedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "node.updated", About { run: n.str_or("runId", ""), node: node.clone() }, move ended)?
+    }
+    for item in records(db, "turn_items", id, "node_id = ?2 AND type IN ('approval_request', 'user_input_request') AND $OPEN", [.Text(node.clone())])? {
+        if !item.is_str("requestId", request.str_or("id", "")) { continue }
+        let ended = item.clone()
+        ended.set("status", .Str("cancelled"))
+        ended.set("completedAt", .Str(tx.now.clone()))
+        ended.set("updatedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "turn-item.updated", About { run: item.str_or("runId", ""), node: node.clone() }, move ended)?
+    }
+}
+
+/// Every command that leaves the thread in a new state.
+pub fn change_thread(db: sqlite.Db, mut tx: Tx, command: J, kind: str, id: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let .Some(event) = event_of(kind) else { fail Refusal.Unsupported { message: "This server does not support the command $kind yet." } }
+    let c = command.clone()
+    let thread = live_thread(db, id)?
+    check_thread(thread, c, kind, id)?
+    let sessions: Vec<J> = []
+    let detail = ""
+    match kind {
+        "thread.metadata.update" => {
+            if c.is_true("expectedEmpty") && has_rows(db, """
+                SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+                UNION ALL SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1
+                """, [.Text(id.clone())])? { refuse("Thread $id is no longer empty.")? }
+            if c.has("worktreePath") && !(c.copy_at("worktreePath") ?? J.Null).same(thread.copy_at("worktreePath") ?? J.Null) {
+                sessions = live_sessions(db, id, false)?
+                detail = "Thread workspace changed."
+                if sessions.len() > 0 && !c.has("expectedWorktreePath") && active_run(db, id)? is .Some(_) {
+                    refuse("Thread $id has an active turn. Stop the current turn to switch worktrees.")?
+                }
+            }
+        }
+        "thread.archive" => {
+            if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND $OPEN", [.Text(id.clone())])? {
+                refuse("Thread $id has running delegated tasks. Wait for them or cancel them before archiving.")?
+            }
+            sessions = live_sessions(db, id, false)?
+            detail = "Thread archived."
+        }
+        "thread.settle" => {
+            if c.str_at("expectedLatestRunId") is .Some(want) {
+                let latest = record(db, "runs", id, "1 = 1", [])? ?? J.Null
+                if !latest.is_str("id", want) { refuse("The thread received another run before settlement.")? }
+            }
+            if settle_blocker(db, thread, id)? is .Some(why) { refuse("Thread $id $why")? }
+            close_requests(db, mut tx, id, "The thread was settled.", true)?
+            let queued = records(db, "runs", id, "status = 'queued'", [])?
+            end_runs(db, mut tx, id, queued, "cancelled")?
+            sessions = live_sessions(db, id, false)?
+            detail = "Thread settled."
+        }
+        "thread.snooze" => {
+            let until = c.str_or("snoozedUntil", "")
+            if (parse_iso(until) ?? 0) <= tx.ms { refuse("Thread $id snooze wake time $until is not in the future.")? }
+            if snooze_blocker(db, id)? is .Some(why) { refuse("Thread $id $why and cannot be snoozed.")? }
+        }
+        "thread.mark-unread" => {
+            let latest = record(db, "runs", id, "completed_at IS NOT NULL", [])? ?? J.Null
+            let .Some(done) = time_of(latest, "completedAt") else { fail Refusal.Reason { message: "Thread $id has no completed run to mark unread." } }
+            c.set("unreadBefore", .Str(iso(done - 1)))
+        }
+        "thread.runtime-mode.set" => {
+            for s in live_sessions(db, id, false)? {
+                if s.path("capabilities", "sessions") is .Some(cap) { if cap.is_true("supportsRuntimeModeSwitchInSession") { continue } }
+                sessions.push(s.clone())
+            }
+            detail = "Thread runtime mode changed."
+            if sessions.len() > 0 && active_run(db, id)? is .Some(_) {
+                refuse("Thread $id has an active turn. Stop the current turn to change the runtime mode.")?
+            }
+        }
+        "thread.model-selection.set" => {
+            let model = c.copy_at("modelSelection") ?? .Null
+            if !model.is_str("instanceId", thread.str_or("providerInstanceId", "")) {
+                event = "thread.provider-switched"
+                if active_run(db, id)? is .Some(_) {
+                    fail Refusal.Named { name: "OrchestratorProviderSelectionBusyError",
+                        message: "Thread $id has an active turn. Wait for it to finish, then retry the provider selection change." }
+                }
+                sessions = live_sessions(db, id, false)?
+                detail = "Thread provider changed."
+            }
+        }
+        _ => {}
+    }
+    if sessions.len() > 0 && kind != "thread.archive" && kind != "thread.settle" && background_work(db, thread, id)? {
+        refuse("The current session is still running background agents or commands, and this change would end them. Wait for them to finish, or press Stop, then try again.")?
+    }
+    let next = thread.clone()
+    changed(mut next, c, kind, tx.ms)
+    let title = next.str_or("title", "")
+    emit(db, mut tx, id, event, instance_of(next), move next)?
+    if kind == "thread.metadata.update" && title != thread.str_or("title", "") {
+        record_effect(db, tx, id, "effect:${tx.command}:provider-session.apply-thread-title",
+            obj([("type", .Str("provider-session.apply-thread-title")), ("title", .Str(title))]))?
+    }
+    if kind == "thread.archive" {
+        let waiting = records(db, "runs", id, "status IN ('queued', 'preparing')", [])?
+        end_runs(db, mut tx, id, waiting, "cancelled")?
+        close_requests(db, mut tx, id, "The thread was archived.", true)?
+        record_effect(db, tx, id, "effect:${tx.command}:terminal.cleanup", obj([("type", .Str("terminal.cleanup"))]))?
+    }
+    detach(db, mut tx, id, sessions, detail, false)?
+}
+
+pub fn delete_thread(db: sqlite.Db, mut tx: Tx, c: J, id: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let .Some(thread) = read_thread(db, id)? else { fail ReadError.NotFound { thread_id: id.clone() } }
+    if c.is_true("onlyIfUnused") && has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1
+        UNION ALL SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ?1
+        """, [.Text(id.clone())])? { return }
+    let next = thread.clone()
+    if next.lacks("deletedAt") { next.set("deletedAt", .Str(tx.now.clone())) }
+    next.set("titleRegeneration", .Null)
+    next.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, id, "thread.deleted", instance_of(thread), move next)?
+    let runs = records(db, "runs", id, LIVE_RUN, [])?
+    end_runs(db, mut tx, id, runs, "cancelled")?
+    for turn in records(db, "provider_turns", id, "status IN ('pending', 'running')", [])? {
+        let ended = turn.clone()
+        ended.set("status", .Str("cancelled"))
+        ended.set("completedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "provider-turn.updated", About { node: turn.str_or("nodeId", ""), instance: thread.str_or("providerInstanceId", "") }, move ended)?
+    }
+    close_requests(db, mut tx, id, "The thread was deleted.", false)?
+    detach(db, mut tx, id, live_sessions(db, id, true)?, "Thread deleted.", true)?
+    record_effect(db, tx, id, "effect:${tx.command}:thread-content.purge", obj([("type", .Str("thread-content.purge"))]))?
+}
+
+/// Side chats and the provider's own subagents, which go where their thread goes.
+pub fn dependents(db: sqlite.Db, id: str, side_only: bool) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let nested = if side_only { "" } else { " OR json_extract(payload_json, '$$.lineage.relationshipToParent') = 'subagent'" }
+    let out: Vec<str> = []
+    for r in rows(db, """
+        SELECT thread_id FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.lineage.parentThreadId') = ?
+          AND (json_extract(payload_json, '$$.lineage.sideChat') = 1$nested) ORDER BY rowid
+        """, [.Text(id.clone())])? { out.push(r[0].text()) }
+    out
+}
+
+const PURGED: str = "Deleted thread"
+
+/// Removes what a deleted thread said, keeping only the record that it was there. A thread that a
+/// live fork still shows is left alone. Runs after the delete has been committed.
+pub fn purge_thread(db: sqlite.Db, id: str) needs { sqlite.Raw } fails { ReadError } {
+    let me: Vec<sqlite.Val> = [.Text(id.clone())]
+    let blocked = has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.forkedFrom.threadId') = ?1
+        UNION ALL SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL
+        UNION ALL SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('pending', 'running')
+        UNION ALL SELECT 1 FROM orchestration_v2_projection_subagents AS task
+          JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+          WHERE task.child_thread_id = ?1 AND task.status IN ('idle', 'pending', 'running', 'waiting') AND parent.deleted_at IS NULL
+        """, me)?
+    if blocked { return }
+    let mine = "application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1"
+    let kept = "(event_type IN ('thread.created', 'thread.deleted') OR (event_type = 'run.updated' AND json_extract(payload_json, '$$.status') = 'running'))"
+    let bare = "json_remove(json_set(payload_json, '$$.title', '$PURGED'), '$$.guestShare')"
+    let _ = rows(db, "UPDATE orchestration_events SET payload_json = $bare WHERE $mine AND event_type IN ('thread.created', 'thread.deleted')", me)?
+    let _ = rows(db, """
+        UPDATE orchestration_events SET event_type = 'thread.deleted', metadata_json = '{}',
+          payload_json = (SELECT $bare FROM orchestration_v2_projection_threads WHERE thread_id = ?1)
+        WHERE sequence = (SELECT MAX(sequence) FROM orchestration_events WHERE $mine) AND NOT $kept
+        """, me)?
+    for table in ["orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages",
+        "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents",
+        "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans",
+        "mcp_app_model_context", "projection_thread_messages"] {
+        let _ = rows(db, "DELETE FROM $table WHERE thread_id = ?1", me)?
+    }
+    let _ = rows(db, "DELETE FROM orchestration_events WHERE $mine AND NOT $kept", me)?
+    let _ = rows(db, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled') AND effect_type <> 'thread-content.purge'", me)?
+    let _ = rows(db, """
+        UPDATE orchestration_v2_effect_outbox SET last_error = NULL, payload_json = CASE
+            WHEN json_type(payload_json, '$$.title') = 'text' THEN json_set(payload_json, '$$.title', '$PURGED')
+            ELSE json_remove(payload_json, '$$.feedback', '$$.answers') END
+        WHERE thread_id = ?1 AND status = 'failed'
+        """, me)?
+    let _ = rows(db, "UPDATE orchestration_v2_legacy_imports SET transcript_imported_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now') WHERE thread_id = ?1 AND transcript_imported_at IS NULL", me)?
+    let _ = rows(db, "UPDATE projection_threads SET title = '$PURGED' WHERE thread_id = ?1", me)?
+    let _ = rows(db, "UPDATE orchestration_v2_projection_threads SET title = '$PURGED', payload_json = $bare WHERE thread_id = ?1 AND deleted_at IS NOT NULL", me)?
+}
