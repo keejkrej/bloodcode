@@ -98,13 +98,36 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   // A check that breaks off must not leave its server behind.
   process.once("exit", () => child.kill("SIGTERM"));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
-  if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
-
-  const { token } = JSON.parse(execFileSync(binary, ["auth", "session", "issue", "--base-dir", home, "--json"], { env, encoding: "utf8" }));
-  const answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
-  const { ticket } = await answer.json();
-  const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
-  await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail; });
+  const signIn = async () => {
+    if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
+    // The official server answers before it has let go of its new database.
+    let why;
+    const issued = await until(() => {
+      try {
+        return execFileSync(binary, ["auth", "session", "issue", "--base-dir", home, "--json"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+      } catch (error) {
+        why = error;
+        return pause(500);
+      }
+    }, 15000);
+    if (!issued) throw why;
+    const { token } = JSON.parse(issued);
+    const answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    if (!answer.ok) throw new Error(`no ticket for the socket: ${answer.status}`);
+    const { ticket } = await answer.json();
+    const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
+    await new Promise((done, fail) => { socket.onopen = done; socket.onerror = () => fail(new Error("the socket did not open")); });
+    return socket;
+  };
+  const socket = await signIn().catch(async (error) => {
+    // The caller gets no server to stop, so it must not be left running.
+    child.kill("SIGTERM");
+    if ((await Promise.race([gone, pause(10000).then(() => "running")])) === "running") {
+      child.kill("SIGKILL");
+      await gone;
+    }
+    throw error;
+  });
 
   const open = new Map();
   let ids = 0;

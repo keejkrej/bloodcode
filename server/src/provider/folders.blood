@@ -1,0 +1,176 @@
+/// What providers offer in one folder: a project can bring skills and commands of its own. Clients
+/// ask when a composer opens, and get an answer kept for some minutes.
+namespace t3.provider
+
+/// A request to look into a folder: from a client, or with `again` from a session that started there.
+struct Scan { instance: str, cwd: str, to: Option<t3.core.Target> = .None, fresh: bool = false, again: bool = false, view: View = View {} }
+
+/// How much of the providers a client wants with its answer.
+@derive(Eq, Show)
+struct View {
+    /// Only this instance, and of its lists only the folder's.
+    demand: bool = false
+    /// The client keeps no lists: what is known everywhere stands in until the folder is scanned.
+    catalogs: bool = false
+    names: bool = false
+}
+
+@derive(Eq, Show)
+struct Folder { by: Instance, cwd: str, at_ms: i64, skills: str, commands: str, pending: bool }
+
+/// A scan under way, and who else waits for it.
+struct Running { instance: str, cwd: str, waiting: Vec<Scan> = [], next: Vec<Scan> = [] }
+
+struct Folders { found: Vec<Folder>, running: Vec<Running> }
+
+const FOLDER_FRESH_MS: i64 = 300000
+/// Folders kept for each instance.
+const FOLDERS_MAX: u64 = 16
+
+/// `text`, a JSON object with at least one field, with one more.
+fn with_field(text: str, key: str, value: str) -> str { "${text[0..text.len() - 1]},${t3.provider.js.q(key)}:$value}" }
+
+/// The object with some of its fields replaced or, if new, added at the end.
+fn with_fields(text: str, fields: Vec<(str, str)>) -> str {
+    let v = t3.provider.js.parse(text) ?? .Null
+    let o = t3.provider.js.Obj.new()
+    if v is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys.get(i).clone()
+            if !fields.any({ f => f.0 == key }) { o.raw(key, t3.provider.js.raw(v, key, "null")) }
+        }
+    }
+    for (key, value) in fields { o.raw(key, value) }
+    o.done()
+}
+
+fn Folder.json(f: Folder) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("cwd", f.cwd)
+    o.text("checkedAt", iso_at(f.at_ms))
+    o.raw("slashCommands", f.commands)
+    if f.pending { o.flag("slashCommandsPending", true) }
+    o.raw("skills", f.skills)
+    o.done()
+}
+
+fn Folders.at(f: Folders, instance: str, cwd: str) -> Option<Folder> {
+    for x in f.found { if x.by.id == instance && x.cwd == cwd { return .Some(x.clone()) } }
+    .None
+}
+
+/// Every provider, with all folders known of it if asked for.
+fn Registry.everything(r: Registry, with_folders: bool) -> str {
+    let out: Vec<str> = []
+    for p in r.listed() {
+        let known: Vec<str> = if with_folders { r.folders.with_mutex({ mut f => f.found.filter({ x => x.by.id == p.id }).map({ x => x.json() }) }) } else { [] }
+        out.push(if known.is_empty() { p.text.clone() } else { with_field(p.text, "workspaceSnapshots", t3.provider.js.array(known)) })
+    }
+    "{\"providers\":${t3.provider.js.array(out)}}"
+}
+
+/// The machine's commands and skills without what a client can do without, and what stands for all.
+fn catalog(p: std.json.Value) -> Vec<(str, str)> {
+    let commands: Vec<str> = t3.provider.js.list(p, "slashCommands").map({ c => "{\"name\":${t3.provider.js.q(t3.provider.js.text(c, "name"))}}" })
+    let skills: Vec<str> = []
+    for s in t3.provider.js.list(p, "skills") {
+        let o = t3.provider.js.Obj.new()
+        if s is .Object { keys, .. } {
+            for i in 0..keys.len() {
+                let key = keys.get(i).clone()
+                if key != "description" && key != "shortDescription" { o.raw(key, t3.provider.js.raw(s, key, "null")) }
+            }
+        }
+        skills.push(o.done())
+    }
+    let all = "[${t3.provider.js.raw(p, "slashCommands", "[]")},${t3.provider.js.raw(p, "skills", "[]")}]"
+    let digest = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(all)))
+    [("slashCommands", t3.provider.js.array(commands)), ("skills", t3.provider.js.array(skills)), ("catalogDigest", t3.provider.js.q(t3.vcs.own(digest[0..16])))]
+}
+
+/// The answer to one client about one folder.
+fn Registry.folder_answer(r: Registry, s: Scan) -> str {
+    if !s.view.demand { return r.everything(true) }
+    for p in r.listed() {
+        if p.id != s.instance { continue }
+        let v = t3.provider.js.parse(p.text) ?? .Null
+        let driver = t3.provider.js.text(v, "driver")
+        let catalogs = s.view.catalogs && DRIVERS.any({ d => d == driver })
+        let folder: Vec<str> = if r.folders.with_mutex({ mut f => f.at(s.instance, s.cwd) }) is .Some(f) { [f.json()] } else if catalogs {
+            ["{\"cwd\":${t3.provider.js.q(s.cwd)},\"checkedAt\":${t3.provider.js.raw(v, "checkedAt", "null")},\"slashCommands\":${t3.provider.js.raw(v, "slashCommands", "[]")},\"slashCommandsPending\":true,\"skills\":${t3.provider.js.raw(v, "skills", "[]")}}"]
+        } else { [] }
+        let fields: Vec<(str, str)> = [("models", "[]")]
+        let lists: Vec<(str, str)> = if catalogs && s.view.names { catalog(v) } else { [("slashCommands", "[]"), ("skills", "[]")] }
+        for (key, value) in lists { fields.push((key.clone(), value.clone())) }
+        fields.push(("workspaceSnapshots", t3.provider.js.array(folder)))
+        return "{\"providers\":[${with_fields(p.text, fields)}]}"
+    }
+    "{\"providers\":[]}"
+}
+
+/// What to do about a request.
+enum Turn { Scan(Instance), Answer, Wait }
+
+/// Joins a scan that is under way, or claims the folder for a new one.
+fn Registry.claim(r: Registry, s: Scan, by: Option<Instance>, now: i64) -> Turn {
+    r.folders.with_mutex({ mut f =>
+        for i in 0..f.running.len() {
+            if f.running[i].instance != s.instance || f.running[i].cwd != s.cwd { continue }
+            // It may have read the folder before the change this one is about.
+            if s.fresh || s.again { f.running[i].next.push(s.clone()) } else { f.running[i].waiting.push(s.clone()) }
+            return .Wait
+        }
+        let .Some(i) = by else { return .Answer }
+        let known = f.at(s.instance, s.cwd)
+        // A session never makes the server keep a folder no client asked for.
+        if s.again && known is .None { return .Answer }
+        if known is .Some(k) { if !s.fresh && !s.again && !k.pending && k.by == i && now - k.at_ms < FOLDER_FRESH_MS { return .Answer } }
+        f.running.push(Running { instance: s.instance.clone(), cwd: s.cwd.clone() })
+        .Scan(i.clone())
+    })
+}
+
+/// Keeps what a scan found. Whether clients who asked before should ask again.
+fn Registry.keep(r: Registry, s: Scan, by: Instance, offer: Offer, now: i64) -> bool {
+    r.folders.with_mutex({ mut f =>
+        let held = f.at(s.instance, s.cwd)
+        // Without an answer from the CLI, what the folder had before is the best guess.
+        let commands = if offer.pending && held is .Some(h) { h.commands.clone() } else { offer.commands.clone() }
+        if s.fresh { f.found.retain({ x => x.cwd != s.cwd }) } else { f.found.retain({ x => x.cwd != s.cwd || x.by.id != s.instance }) }
+        let of_instance = f.found.count({ x => x.by.id == s.instance })
+        if of_instance >= FOLDERS_MAX && f.found.find_index({ x => x.by.id == s.instance }) is .Some(oldest) { let _ = try f.found.remove(oldest) }
+        f.found.push(Folder { by: by.clone(), cwd: s.cwd.clone(), at_ms: now, skills: offer.skills.clone(), commands: commands.clone(), pending: offer.pending })
+        if held is .Some(h) { s.again && (h.skills != offer.skills || h.commands != commands) } else { false }
+    })
+}
+
+/// Looks into folders until `scans` closes. Several threads may run this at once.
+pub fn run_scans(r: Registry, host: Host, scans: std.sync.Channel<Scan>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    while (try scans.recv()) is .Ok(s) {
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let by: Option<Instance> = .None
+        let machine: Vec<std.json.Value> = []
+        for p in r.listed() { if p.id == s.instance && p.enabled { machine = t3.provider.js.list(t3.provider.js.parse(p.text) ?? .Null, "slashCommands") } }
+        for i in load_instances(host.home, host.around.user_home) { if i.id == s.instance && i.enabled && DRIVERS.any({ d => d == i.driver }) { by = .Some(i.clone()) } }
+        let answered: Vec<Scan> = [s.clone()]
+        match r.claim(s, by, now) {
+            .Wait => continue
+            .Answer => {}
+            .Scan(i) => {
+                if scan_folder(host, i, s.cwd, machine) is .Some(offer) { if r.keep(s, i, offer, now) { r.tell_rescanned(i.id, iso_at(now)) } }
+                let next: Vec<Scan> = r.folders.with_mutex({ mut f =>
+                    let later: Vec<Scan> = []
+                    for x in f.running {
+                        if x.instance != s.instance || x.cwd != s.cwd { continue }
+                        for w in x.waiting { answered.push(w.clone()) }
+                        for w in x.next { later.push(w.clone()) }
+                    }
+                    f.running.retain({ x => x.instance != s.instance || x.cwd != s.cwd })
+                    later
+                })
+                for n in next { let _ = r.scans.send(n.clone()) }
+            }
+        }
+        for a in answered { if a.to is .Some(to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, r.folder_answer(a)) }) } }
+    }
+}

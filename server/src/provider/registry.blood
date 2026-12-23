@@ -3,33 +3,61 @@
 namespace t3.provider
 
 /// A client waiting for a check, or nobody when the server itself wants one.
-struct Ask { to: Option<t3.core.Target>, fresh: bool }
+struct Ask { to: Option<t3.core.Target>, fresh: bool, with_folders: bool = false, bare: bool = false }
 
 /// Snapshots of every instance as a JSON array, and a number that grows with each change.
-struct Known { list: str = "[]", revision: u64 = 0 }
+struct Known {
+    list: Vec<Listed> = []
+    revision: u64 = 0
+    /// When a session last turned out to offer something else than clients were told, by instance.
+    rescanned: Map<str, str>
+}
+
+/// One provider as clients see it.
+@derive(Eq, Show)
+pub struct Listed { pub id: str, pub enabled: bool, pub text: str }
 
 /// The way in, for any thread.
-pub struct Registry { home: str, around: Surroundings, known: std.sync.Shared<std.sync.Mutex<Known>>, asks: std.sync.Sink<Ask> }
+pub struct Registry { home: str, around: Surroundings, known: std.sync.Shared<std.sync.Mutex<Known>>, asks: std.sync.Sink<Ask>, folders: std.sync.Shared<std.sync.Mutex<Folders>>, scans: std.sync.Sink<Scan> }
 
 /// An answer this young is good enough unless the client asks for a fresh one.
 const FRESH_MS: i64 = 30000
 
 /// Lists every configured instance at once, before any of them was checked.
-pub fn Registry.new(home: str, around: Surroundings, asks: std.sync.Channel<Ask>) -> Registry needs { std.sys.Fs, std.sys.Clock } {
-    let first: Vec<str> = []
-    for i in all_instances(home, around.user_home) { first.push(pending_snapshot(i, around)) }
-    Registry { home: home.clone(), around: around.clone(), known: std.sync.Shared.new_mutex(Known { list: t3.provider.js.array(first) }), asks: asks.sink() }
+pub fn Registry.new(home: str, around: Surroundings, asks: std.sync.Channel<Ask>, scans: std.sync.Channel<Scan>) -> Registry needs { std.sys.Fs, std.sys.Clock } {
+    let first: Vec<Listed> = []
+    for i in all_instances(home, around.user_home) { first.push(Listed { id: i.id.clone(), enabled: i.enabled, text: pending_snapshot(i, around) }) }
+    let known = std.sync.Shared.new_mutex(Known { list: first, rescanned: Map.new() })
+    Registry { home: home.clone(), around: around.clone(), known, asks: asks.sink(), folders: std.sync.Shared.new_mutex(Folders { found: [], running: [] }), scans: scans.sink() }
 }
 
-pub fn Registry.share(r: Registry) -> Registry { Registry { home: r.home.clone(), around: r.around.clone(), known: r.known.share(), asks: r.asks.share() } }
+pub fn Registry.share(r: Registry) -> Registry { Registry { home: r.home.clone(), around: r.around.clone(), known: r.known.share(), asks: r.asks.share(), folders: r.folders.share(), scans: r.scans.share() } }
 pub fn Registry.release(move r: Registry) {
-    let Registry { known, asks, .. } = move r
+    let Registry { known, asks, folders, scans, .. } = move r
     known.release_mutex()
     asks.release()
+    folders.release_mutex()
+    scans.release()
 }
 
 /// The JSON array for `server.getConfig` and `providerStatuses`.
-pub fn Registry.statuses(r: Registry) -> str { r.known.with_mutex({ mut k => k.list.clone() }) }
+pub fn Registry.statuses(r: Registry) -> str { t3.provider.js.array(r.listed().map({ p => p.text.clone() })) }
+
+/// The providers one by one.
+pub fn Registry.listed(r: Registry) -> Vec<Listed> {
+    r.known.with_mutex({ mut k =>
+        let out: Vec<Listed> = []
+        for p in k.list {
+            let text = p.text.clone()
+            if k.rescanned.lookup(p.id) is .Some(at) { text = with_field(text, "workspaceRescannedAt", t3.provider.js.q(at)) }
+            out.push(Listed { id: p.id.clone(), enabled: p.enabled, text })
+        }
+        out
+    })
+}
+
+/// Tells clients to ask again what an instance offers in their folders.
+fn Registry.tell_rescanned(r: Registry, instance: str, at: str) { r.known.with_mutex({ mut k => k.rescanned.insert(instance.clone(), at.clone()); k.revision += 1 }) }
 
 /// Differs from an earlier value once [[Registry.statuses]] changed.
 pub fn Registry.revision(r: Registry) -> u64 { r.known.with_mutex({ mut k => k.revision }) }
@@ -51,9 +79,8 @@ pub fn run_registry(r: Registry, host: Host, asks: std.sync.Channel<Ask>, out: s
             r.known.with_mutex({ mut k => if k.list != list { k.list = list.clone(); k.revision += 1 } })
             checked = .Some(std.sys.Clock.wall().ns / 1_000_000)
         }
-        let answer = "{\"providers\":${r.statuses()}}"
         for a in batch {
-            if a.to is .Some(to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, answer) }) }
+            if a.to is .Some(to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, if a.bare { "{\"providers\":[]}" } else { r.everything(a.with_folders) }) }) }
         }
     }
 }
@@ -69,7 +96,14 @@ pub fn Registry.handle(r: Registry, tag: str, payload: str, to: t3.core.Target, 
     let id = t3.provider.js.text(v, "instanceId")
     match tag {
         "server.refreshProviders" => {
-            let _ = r.asks.send(Ask { to: .Some(to.clone()), fresh: t3.provider.js.flag(v, "fresh") || t3.provider.js.flag(v, "refreshModels") })
+            let fresh = t3.provider.js.flag(v, "fresh") || t3.provider.js.flag(v, "refreshModels")
+            let cwd = t3.provider.js.word(v, "cwd")
+            let demand = t3.provider.js.flag(v, "workspaceSnapshotsOnDemand")
+            if cwd is .Some(folder) && !id.is_empty() {
+                if fresh { r.refresh() }
+                let view = View { demand, catalogs: t3.provider.js.flag(v, "providerCatalogsOnDemand"), names: t3.provider.js.flag(v, "machineCatalog") }
+                let _ = r.scans.send(Scan { instance: id, cwd: folder, to: .Some(to.clone()), fresh, view })
+            } else { let _ = r.asks.send(Ask { to: .Some(to.clone()), fresh, with_folders: !demand, bare: t3.provider.js.flag(v, "omitProviders") }) }
             .Streaming
         }
         "server.getProviderRuntimeModeLimits" => .Value("{\"limits\":[]}")
