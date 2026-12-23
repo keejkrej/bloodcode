@@ -1,0 +1,956 @@
+/// The Codex app-server protocol: JSON-RPC lines in, provider events and JSON-RPC lines out.
+/// One machine serves one T3 thread for as long as its process lives.
+namespace t3.provider
+
+enum CodexPhase { New, Initializing, Loading, Ready }
+
+/// A question Codex is waiting on. `rpc` is its raw JSON-RPC id.
+struct CodexAsk { rpc: str, method: str, permissions: str }
+
+pub struct Codex {
+    priv phase: CodexPhase = .New
+    priv t3_thread: str
+    priv resume: Option<str> = .None
+    /// The native thread and turn this machine drives.
+    priv thread: str = ""
+    priv thread_model: str = ""
+    priv turn: str = ""
+    /// The run being worked on, and what waits behind it.
+    priv run: Option<t3.core.StartTurn> = .None
+    priv queue: Vec<t3.core.StartTurn> = []
+    priv stopping: bool = false
+    priv interrupt_sent: bool = false
+    priv next_id: i64 = 1
+    priv calls: Map<i64, str>
+    priv calls_since: u64 = 0
+    priv asks: Map<str, CodexAsk>
+    priv open: std.OrderedMap<str, OpenItem>
+    /// Items whose text already streamed, by item id.
+    priv streamed: Set<str>
+    priv plans: Map<str, str>
+    priv outputs: Map<str, str>
+    priv dirty: Set<str>
+    priv flushed_ms: u64 = 0
+    priv processes: Map<str, str>
+    /// Last thing each native child thread said, and what it was asked.
+    priv child_text: Map<str, str>
+    priv child_prompt: Map<str, str>
+    priv allowed: Set<str>
+    priv failure: Option<str> = .None
+    priv retries: i64 = 0
+    priv summary: str = "auto"
+    priv used: CodexUsed
+}
+
+@derive(Copy, Eq, Show)
+struct CodexUsed { input: i64 = 0, cached: i64 = 0, written: i64 = 0, output: i64 = 0, reasoning: i64 = 0, children: bool = false }
+
+/// Codex sends output in small pieces; the merged item goes out at most this often.
+const CODEX_FLUSH_MS: u64 = 400
+/// Only the tail of a running command's output is repeated in its updates.
+const CODEX_OUTPUT_TAIL: u64 = 65536
+const CODEX_START_DEADLINE_MS: u64 = 120000
+
+pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
+    Codex {
+        t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
+        open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
+        dirty: Set.new(), processes: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
+        allowed: Set.new(), used: CodexUsed {}
+    }
+}
+
+pub fn Codex.busy(c: Codex) -> bool { c.run.is_some() }
+pub fn Codex.run_id(c: Codex) -> str { if c.run is .Some(r) { r.run_id.clone() } else { "" } }
+pub fn Codex.is_stopping(c: Codex) -> bool { c.stopping }
+
+/// Why the process must be given up on, when it stopped answering a request that starts work.
+pub fn Codex.overdue(c: Codex, ms: u64) -> Option<str> {
+    if c.calls.len() == 0 || c.run.is_none() || !c.turn.is_empty() { return .None }
+    if ms < c.calls_since + CODEX_START_DEADLINE_MS { return .None }
+    .Some("Codex app-server did not answer within 2 minutes.")
+}
+
+fn codex_call(mut c: Codex, method: str, params: str, mut out: Out) {
+    if c.calls.len() == 0 { c.calls_since = out.ms }
+    let id = c.next_id
+    c.next_id += 1
+    c.calls.insert(id, method.clone())
+    out.send.push("{\"id\":$id,\"method\":${t3.provider.js.q(method)},\"params\":$params}")
+}
+
+fn codex_reply(mut out: Out, rpc: str, result: str) { out.send.push("{\"id\":$rpc,\"result\":$result}") }
+
+/// Starts a run. The same run id while it is active steers the message into the running turn;
+/// another run waits for the active one to end.
+pub fn Codex.start(mut c: Codex, move turn: t3.core.StartTurn, mut out: Out) {
+    if c.run is .Some(active) {
+        if active.run_id == turn.run_id && !c.turn.is_empty() && !c.stopping {
+            let p = t3.provider.js.Obj.new()
+            p.text("threadId", c.thread)
+            p.text("expectedTurnId", c.turn)
+            p.raw("input", codex_input(turn))
+            codex_call(mut c, "turn/steer", p.done(), mut out)
+            return
+        }
+        c.queue.push(move turn)
+        return
+    }
+    c.stopping = false
+    c.interrupt_sent = false
+    c.failure = .None
+    c.retries = 0
+    c.turn = ""
+    c.used = CodexUsed {}
+    c.run = .Some(turn)
+    match c.phase {
+        .New => {
+            c.phase = .Initializing
+            codex_call(mut c, "initialize", CODEX_INITIALIZE, mut out)
+        }
+        .Initializing | .Loading => {}
+        .Ready => codex_send_turn(mut c, mut out)
+    }
+}
+
+const CODEX_INITIALIZE: str = r#"{"capabilities":{"experimentalApi":true,"optOutNotificationMethods":["turn/diff/updated"]},"clientInfo":{"name":"T3 Code","title":"T3 Code","version":"0.1.18"}}"#
+
+fn codex_input(t: t3.core.StartTurn) -> str {
+    let parts: Vec<str> = []
+    if !t.prompt.is_empty() { parts.push("{\"type\":\"text\",\"text\":${t3.provider.js.q(t.prompt)}}") }
+    for path in t.images { parts.push("{\"type\":\"localImage\",\"path\":${t3.provider.js.q(path)}}") }
+    t3.provider.js.array(parts)
+}
+
+/// Approval policy, reviewer and sandbox for a runtime mode, as raw JSON.
+fn codex_permissions(mode: str) -> (str, str, str) {
+    match mode {
+        "approval-required" => ("\"untrusted\"", "user", r#"{"type":"readOnly"}"#)
+        "auto-accept-edits" => ("\"on-request\"", "user", r#"{"type":"workspaceWrite"}"#)
+        "auto" => ("\"on-request\"", "auto_review", r#"{"type":"workspaceWrite"}"#)
+        // `never` would also reject browser and app prompts before the client sees them.
+        "full-access" => (r#"{"granular":{"mcp_elicitations":true,"request_permissions":false,"rules":false,"sandbox_approval":false,"skill_approval":false}}"#, "user", r#"{"type":"dangerFullAccess"}"#)
+        // An unknown mode must not grant more than the strictest one.
+        _ => ("\"untrusted\"", "user", r#"{"type":"readOnly"}"#)
+    }
+}
+
+fn codex_thread_config(c: Codex) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.flag("tools.update_plan.enabled", true)
+    o.int("mcp_optional_startup_grace_ms", 10000)
+    o.flag("features.concurrent_reasoning_summaries", true)
+    o.text("shell_environment_policy.set.T3CODE_THREAD_ID", c.t3_thread)
+    o.done()
+}
+
+fn codex_load_thread(mut c: Codex, mut out: Out) {
+    let .Some(t) = c.run.clone() else {
+        c.phase = .Ready
+        return
+    }
+    let p = t3.provider.js.Obj.new()
+    p.text("cwd", t.cwd)
+    p.opt("model", chosen_model(t.model))
+    p.raw("config", codex_thread_config(c))
+    c.phase = .Loading
+    if c.resume is .Some(id) {
+        let (policy, reviewer, _) = codex_permissions(t.runtime_mode)
+        p.text("threadId", id)
+        p.raw("approvalPolicy", policy)
+        p.text("approvalsReviewer", reviewer)
+        // A load takes a mode, not a policy; anything but full access loads read-only.
+        p.text("sandbox", if t.runtime_mode == "full-access" { "danger-full-access" } else { "read-only" })
+        codex_call(mut c, "thread/resume", p.done(), mut out)
+    } else {
+        codex_call(mut c, "thread/start", p.done(), mut out)
+    }
+}
+
+fn codex_send_turn(mut c: Codex, mut out: Out) {
+    let .Some(t) = c.run.clone() else { return }
+    if c.stopping {
+        codex_finish(mut c, .TurnInterrupted, mut out)
+        return
+    }
+    let (policy, reviewer, sandbox) = codex_permissions(t.runtime_mode)
+    let model = chosen_model(t.model) ?? c.thread_model.clone()
+    let effort = option(t.options, "reasoningEffort")
+    let tier = option(t.options, "serviceTier")
+    if tier.is_none() && option(t.options, "fastMode") == .Some("true") { tier = .Some("fast") }
+    let p = t3.provider.js.Obj.new()
+    p.text("threadId", c.thread)
+    p.raw("input", codex_input(t))
+    p.text("cwd", t.cwd)
+    if !model.is_empty() { p.text("model", model) }
+    p.text("summary", c.summary)
+    p.text("approvalsReviewer", reviewer)
+    p.raw("approvalPolicy", policy)
+    p.raw("sandboxPolicy", sandbox)
+    p.opt("effort", effort)
+    p.opt("serviceTier", tier)
+    if !model.is_empty() {
+        let s = t3.provider.js.Obj.new()
+        s.text("model", model)
+        s.opt("reasoning_effort", effort)
+        // Both modes are sent, so leaving Plan clears it.
+        let m = t3.provider.js.Obj.new()
+        m.text("mode", if t.interaction_mode == "plan" { "plan" } else { "default" })
+        m.raw("settings", s.done())
+        p.raw("collaborationMode", m.done())
+    }
+    codex_call(mut c, "turn/start", p.done(), mut out)
+}
+
+/// Stops the active run. Codex ignores an interrupt before it has announced the turn, so an early
+/// one waits for that.
+pub fn Codex.interrupt(mut c: Codex, mut out: Out) {
+    c.queue.clear()
+    if c.run.is_none() || c.stopping { return }
+    c.stopping = true
+    codex_try_interrupt(mut c, mut out)
+}
+
+fn codex_try_interrupt(mut c: Codex, mut out: Out) {
+    if !c.stopping || c.interrupt_sent || c.turn.is_empty() { return }
+    c.interrupt_sent = true
+    codex_call(mut c, "turn/interrupt", "{\"threadId\":${t3.provider.js.q(c.thread)},\"turnId\":${t3.provider.js.q(c.turn)}}", mut out)
+}
+
+/// Answers an approval or a question. An id nobody asked is ignored.
+pub fn Codex.respond(mut c: Codex, request_id: str, raw: str, mut out: Out) {
+    let .Some(ask) = c.asks.remove(request_id) else { return }
+    let d = approval_decision(raw)
+    let lasting = d == "acceptForSession" || d == "acceptAlways"
+    match ask.method {
+        "item/commandExecution/requestApproval" => {
+            if lasting { c.allowed.insert("command") }
+            codex_reply(mut out, ask.rpc, "{\"decision\":\"${if d == "acceptAlways" { "acceptForSession" } else { d }}\"}")
+        }
+        "item/fileChange/requestApproval" => {
+            if lasting { c.allowed.insert("file") }
+            codex_reply(mut out, ask.rpc, "{\"decision\":\"${if d == "acceptAlways" { "acceptForSession" } else { d }}\"}")
+        }
+        "item/permissions/requestApproval" => {
+            if d == "accept" || d == "acceptForSession" {
+                codex_reply(mut out, ask.rpc, "{\"permissions\":${ask.permissions},\"scope\":\"${if lasting { "session" } else { "turn" }}\"}")
+            } else {
+                codex_reply(mut out, ask.rpc, "{\"permissions\":{},\"scope\":\"turn\"}")
+            }
+        }
+        "mcpServer/elicitation/request" => {
+            let action = if d == "accept" || lasting { "accept" } else if d == "cancel" { "cancel" } else { "decline" }
+            codex_reply(mut out, ask.rpc, if action == "accept" { "{\"action\":\"accept\",\"content\":{}}" } else { "{\"action\":\"$action\",\"content\":null}" })
+        }
+        _ => {
+            let answers = answer_record(raw)
+            let o = t3.provider.js.Obj.new()
+            if answers is .Object { keys, .. } {
+                for i in 0..keys.len() {
+                    let key = keys.get(i).clone()
+                    let texts = answer_texts(t3.provider.js.sub(answers, key))
+                    o.raw(key, "{\"answers\":${t3.provider.js.strings(texts)}}")
+                }
+            }
+            codex_reply(mut out, ask.rpc, "{\"answers\":${o.done()}}")
+        }
+    }
+    out.emit(.RequestResolved { request_id: request_id.clone() })
+}
+
+/// Feeds one line of the app-server's output.
+pub fn Codex.line(mut c: Codex, line: str, mut out: Out) {
+    let .Some(v) = t3.provider.js.parse(line) else { return }
+    let method = t3.provider.js.text(v, "method")
+    if !method.is_empty() {
+        let params = t3.provider.js.sub(v, "params")
+        if t3.provider.js.has(v, "id") {
+            codex_asked(mut c, t3.provider.js.raw(v, "id", "null"), method, params, mut out)
+        } else {
+            codex_notified(mut c, method, params, mut out)
+        }
+        return
+    }
+    let .Some(id) = t3.provider.js.int(v, "id") else { return }
+    let .Some(called) = c.calls.remove(id) else { return }
+    if t3.provider.js.has(v, "error") {
+        codex_refused(mut c, called, t3.provider.js.text(t3.provider.js.sub(v, "error"), "message"), mut out)
+    } else {
+        codex_answered(mut c, called, t3.provider.js.sub(v, "result"), mut out)
+    }
+}
+
+fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
+    match method {
+        "initialize" => {
+            out.send.push("{\"method\":\"initialized\"}")
+            let cwd = if c.run is .Some(t) { t.cwd.clone() } else { "" }
+            codex_call(mut c, "config/read", "{\"cwd\":${t3.provider.js.q(cwd)},\"includeLayers\":false}", mut out)
+        }
+        "config/read" => {
+            let set = t3.provider.js.text(t3.provider.js.sub(r, "config"), "model_reasoning_summary")
+            if !set.is_empty() { c.summary = set }
+            codex_load_thread(mut c, mut out)
+        }
+        "thread/start" | "thread/resume" => {
+            let th = t3.provider.js.sub(r, "thread")
+            c.thread = t3.provider.js.text(th, "id")
+            c.thread_model = t3.provider.js.opt_text(r, "model") ?? t3.provider.js.text(th, "model")
+            c.resume = .Some(c.thread.clone())
+            c.phase = .Ready
+            out.emit(.SessionStarted { native_id: c.thread.clone() })
+            codex_send_turn(mut c, mut out)
+        }
+        "turn/start" => {
+            // The interrupt still waits for `turn/started`.
+            let id = t3.provider.js.text(t3.provider.js.sub(r, "turn"), "id")
+            if c.turn.is_empty() && !c.stopping { c.turn = id }
+        }
+        _ => {}
+    }
+}
+
+fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
+    match method {
+        // An old Codex without `config/read` still runs turns.
+        "config/read" => codex_load_thread(mut c, mut out)
+        "initialize" | "thread/start" | "thread/resume" | "turn/start" => {
+            c.phase = if method == "turn/start" { .Ready } else { .New }
+            if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
+                let m = "Codex refused $method: $message"
+                out.item("${c.run_id()}:error", "error", "failed", "", failure_data("provider_error", m, .None, .None))
+                codex_finish(mut c, .TurnFailed { message: m }, mut out)
+            }
+        }
+        "turn/interrupt" => c.interrupt_sent = false
+        "turn/steer" => out.item("${c.turn}:steer:${c.next_id}", "error", "failed", "", failure_data("provider_error", "Codex did not take the message: $message", .None, .None))
+        _ => {}
+    }
+}
+
+/// Ends the run: settles what is still open, then reports the outcome and starts what waited.
+fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out) {
+    if c.run.is_none() { return }
+    let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
+    let open = std.mem.replace(mut c.open, std.OrderedMap.new())
+    open.for_each { _, item => out.item(item.id, item.kind, settled, item.title, item.data) }
+    if how is .TurnInterrupted {
+        // Codex leaves an interrupted command running in the background.
+        c.processes.for_each { _, pid => c_terminate(mut c.calls, mut c.next_id, c.thread, pid, mut out) }
+    }
+    for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
+    c.asks.clear()
+    c.processes.clear()
+    c.plans.clear()
+    c.outputs.clear()
+    c.dirty.clear()
+    c.streamed.clear()
+    c.child_text.clear()
+    c.child_prompt.clear()
+    c.run = .None
+    c.turn = ""
+    c.stopping = false
+    out.emit(move how)
+    if c.queue.len() > 0 {
+        if (try c.queue.remove(0)).ok() is .Some(next) { c.start(next.clone(), mut out) }
+    }
+}
+
+fn c_terminate(mut calls: Map<i64, str>, mut next_id: i64, thread: str, pid: str, mut out: Out) {
+    let id = next_id
+    next_id += 1
+    calls.insert(id, "thread/backgroundTerminals/terminate")
+    out.send.push("{\"id\":$id,\"method\":\"thread/backgroundTerminals/terminate\",\"params\":{\"threadId\":${t3.provider.js.q(thread)},\"processId\":${t3.provider.js.q(pid)}}}")
+}
+
+/// The process is gone. An active run cannot finish any more.
+pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
+    c.queue.clear()
+    if c.run.is_none() { return }
+    if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
+        out.item("${c.run_id()}:error", "error", "failed", "", failure_data("transport_error", detail, .None, .Some(true)))
+        codex_finish(mut c, .TurnFailed { message: detail.clone() }, mut out)
+    }
+}
+
+/// Sends the merged output and plan text that arrived since the last flush.
+pub fn Codex.tick(mut c: Codex, mut out: Out) {
+    if c.dirty.len() == 0 || out.ms < c.flushed_ms + CODEX_FLUSH_MS { return }
+    c.flushed_ms = out.ms
+    for id in c.dirty.items() {
+        if c.open.get_cloned(id) is .Some(item) {
+            if item.kind == "proposed_plan" {
+                out.item(id, item.kind, "in_progress", "", codex_plan_data(c.plans.lookup(id) ?? ""))
+            } else {
+                let d = item.data[0..item.data.len() - 1]
+                out.item(id, item.kind, "in_progress", item.title, "$d,\"output\":${t3.provider.js.q(c.outputs.lookup(id) ?? "")}}")
+            }
+        }
+    }
+    c.dirty.clear()
+}
+
+fn codex_plan_data(markdown: str) -> str { "{\"markdown\":${t3.provider.js.q(markdown)}}" }
+
+fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
+    let thread = t3.provider.js.text(p, "threadId")
+    if !thread.is_empty() && !c.thread.is_empty() && thread != c.thread {
+        codex_child(mut c, method, thread, p, mut out)
+        return
+    }
+    // A request can settle after its turn, and a session after its last run.
+    if method == "serverRequest/resolved" {
+        let rpc = t3.provider.js.raw(p, "requestId", "")
+        let done: Vec<str> = []
+        c.asks.for_each { id, ask => if ask.rpc == rpc { done.push(id.clone()) } }
+        for id in done {
+            c.asks.remove(id)
+            out.emit(.RequestResolved { request_id: id.clone() })
+        }
+        return
+    }
+    if c.run.is_none() { return }
+    let id = t3.provider.js.text(p, "itemId")
+    match method {
+        "turn/started" => {
+            c.turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
+            codex_try_interrupt(mut c, mut out)
+        }
+        "turn/completed" => codex_turn_completed(mut c, t3.provider.js.sub(p, "turn"), mut out)
+        "item/started" => codex_item(mut c, t3.provider.js.sub(p, "item"), false, mut out)
+        "item/completed" => codex_item(mut c, t3.provider.js.sub(p, "item"), true, mut out)
+        "item/agentMessage/delta" => {
+            c.streamed.insert(id.clone())
+            out.text(id, t3.provider.js.text(p, "delta"))
+        }
+        "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+            c.streamed.insert(id.clone())
+            out.reasoning(id, t3.provider.js.text(p, "delta"))
+        }
+        "item/reasoning/summaryPartAdded" => {
+            if (t3.provider.js.int(p, "summaryIndex") ?? 0) > 0 && c.streamed.contains(id) { out.reasoning(id, "\n\n") }
+        }
+        "item/plan/delta" => {
+            let so_far = c.plans.lookup(id) ?? ""
+            so_far.push(t3.provider.js.text(p, "delta"))
+            c.plans.insert(id.clone(), so_far)
+            let _ = c.dirty.insert(id.clone())
+        }
+        "item/commandExecution/outputDelta" => {
+            let so_far = c.outputs.lookup(id) ?? ""
+            so_far.push(t3.provider.js.text(p, "delta"))
+            c.outputs.insert(id.clone(), if so_far.len() > CODEX_OUTPUT_TAIL * 2 { last_bytes(so_far, CODEX_OUTPUT_TAIL) } else { so_far })
+            let _ = c.dirty.insert(id.clone())
+        }
+        "turn/plan/updated" => codex_todo(mut c, p, mut out)
+        "thread/tokenUsage/updated" => codex_usage(mut c, t3.provider.js.sub(p, "tokenUsage"), mut out)
+        "error" => codex_error(mut c, p, mut out)
+        _ => {}
+    }
+}
+
+/// Work of a native subagent. Its items stay out of the parent's transcript, and its turns never
+/// end the parent's run.
+fn codex_child(mut c: Codex, method: str, thread: str, p: std.json.Value, mut out: Out) {
+    if method == "serverRequest/resolved" || method != "item/completed" { return }
+    let item = t3.provider.js.sub(p, "item")
+    if t3.provider.js.text(item, "type") == "agentMessage" {
+        c.child_text.insert(thread.clone(), t3.provider.js.text(item, "text"))
+    }
+}
+
+fn codex_turn_completed(mut c: Codex, turn: std.json.Value, mut out: Out) {
+    let id = t3.provider.js.text(turn, "id")
+    if !c.turn.is_empty() && !id.is_empty() && id != c.turn { return }
+    match t3.provider.js.text(turn, "status") {
+        "completed" => codex_finish(mut c, .TurnCompleted, mut out)
+        "interrupted" => codex_finish(mut c, .TurnInterrupted, mut out)
+        _ => {
+            let e = t3.provider.js.sub(turn, "error")
+            let message = t3.provider.js.word(e, "message") ?? "Codex ended the turn without an answer."
+            let data = c.failure.clone() ?? codex_failure(e, .None)
+            out.item("$id:error", "error", "failed", "", data)
+            codex_finish(mut c, .TurnFailed { message }, mut out)
+        }
+    }
+}
+
+/// `codexErrorInfo` is a name, or an object with one key that is the name.
+fn codex_error_code(info: std.json.Value) -> Option<str> {
+    if info.as_str() is .Some(s) { return .Some(s) }
+    if info is .Object { keys, .. } {
+        if keys.len() > 0 { return .Some(keys.get(0).clone()) }
+    }
+    .None
+}
+
+fn codex_failure(error: std.json.Value, retryable: Option<bool>) -> str {
+    let info = t3.provider.js.sub(error, "codexErrorInfo")
+    let code = codex_error_code(info)
+    let name = code.clone() ?? ""
+    let status = t3.provider.js.int(t3.provider.js.sub(info, name), "httpStatusCode")
+    let class = if name == "usageLimitExceeded" || name == "rateLimitExceeded" || (name == "responseTooManyFailedAttempts" && status == .Some(429)) {
+        "usage_limit"
+    } else if status.is_none() && (name == "responseStreamDisconnected" || name == "responseStreamConnectionFailed" || name == "httpConnectionFailed") {
+        "transport_error"
+    } else { "provider_error" }
+    let message = t3.provider.js.word(error, "additionalDetails") ?? t3.provider.js.text(error, "message")
+    failure_data(class, message, code, retryable)
+}
+
+fn codex_error(mut c: Codex, p: std.json.Value, mut out: Out) {
+    let e = t3.provider.js.sub(p, "error")
+    if !t3.provider.js.flag(p, "willRetry") {
+        c.failure = .Some(codex_failure(e, .None))
+        return
+    }
+    c.retries += 1
+    let d = codex_failure(e, .Some(true))
+    let head = d[0..d.len() - 1]
+    out.item("${c.turn}:error", "error", "in_progress", "", "$head,\"retry\":{\"attempt\":${c.retries},\"maxAttempts\":null,\"retryDelayMs\":null}}")
+}
+
+fn codex_todo(mut c: Codex, p: std.json.Value, mut out: Out) {
+    let steps: Vec<str> = []
+    let done = true
+    for s in t3.provider.js.list(p, "plan") {
+        let status = match t3.provider.js.text(s, "status") { "completed" => "completed", "inProgress" => "running", _ => "pending" }
+        if status != "completed" { done = false }
+        let text = t3.provider.js.word(s, "step") ?? "Step ${steps.len() + 1}"
+        steps.push("{\"id\":\"step-${steps.len() + 1}\",\"text\":${t3.provider.js.q(text)},\"status\":\"$status\"}")
+    }
+    let o = t3.provider.js.Obj.new()
+    let n = steps.len()
+    o.raw("steps", t3.provider.js.array(steps))
+    o.opt("explanation", t3.provider.js.word(p, "explanation"))
+    out.item("${c.turn}:todo", "todo_list", if done && n > 0 { "completed" } else { "in_progress" }, "", o.done())
+}
+
+fn codex_usage(mut c: Codex, u: std.json.Value, mut out: Out) {
+    let last = t3.provider.js.sub(u, "last")
+    let get = std.num.max(0, t3.provider.js.int(last, "inputTokens") ?? 0)
+    let cached = std.num.max(0, t3.provider.js.int(last, "cachedInputTokens") ?? 0)
+    let output = std.num.max(0, t3.provider.js.int(last, "outputTokens") ?? 0)
+    let reasoning = std.num.max(0, t3.provider.js.int(last, "reasoningOutputTokens") ?? 0)
+    c.used.input += get
+    c.used.cached += cached
+    c.used.written += std.num.max(0, t3.provider.js.int(last, "cacheWriteInputTokens") ?? 0)
+    c.used.output += output
+    c.used.reasoning += reasoning
+    let o = t3.provider.js.Obj.new()
+    o.int("usedTokens", std.num.max(0, t3.provider.js.int(last, "totalTokens") ?? 0))
+    o.raw("maxTokens", t3.provider.js.raw(u, "modelContextWindow", "null"))
+    o.int("inputTokens", get)
+    o.int("cachedInputTokens", cached)
+    o.int("outputTokens", output)
+    o.int("reasoningOutputTokens", reasoning)
+    o.text("updatedAt", out.now)
+    let t = t3.provider.js.Obj.new()
+    t.text("usageScope", "main_agent")
+    t.text("usageStatus", "complete")
+    t.int("inputTokens", c.used.input)
+    t.int("cachedInputTokens", c.used.cached)
+    t.int("cacheCreationTokens", c.used.written)
+    t.int("outputTokens", c.used.output)
+    t.int("reasoningTokens", c.used.reasoning)
+    t.flag("hasSubagents", c.used.children)
+    o.raw("turnTokenUsage", t.done())
+    out.emit(.Usage { data: o.done() })
+}
+
+fn codex_status(native: str, done: bool) -> str {
+    match native {
+        "completed" => "completed"
+        "failed" => "failed"
+        "declined" => "cancelled"
+        "inProgress" => "in_progress"
+        _ => if done { "completed" } else { "in_progress" }
+    }
+}
+
+/// Emits a tool item and remembers it until it settles.
+fn codex_emit(mut c: Codex, id: str, kind: str, status: str, title: str, data: str, mut out: Out) {
+    if status == "in_progress" {
+        c.open.insert(id.clone(), OpenItem { id: id.clone(), kind: kind.clone(), title: title.clone(), data: data.clone() })
+    } else {
+        c.open.remove(id)
+        c.dirty.remove(id)
+        c.outputs.remove(id)
+    }
+    out.item(id, kind, status, title, data)
+}
+
+fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
+    let id = t3.provider.js.text(item, "id")
+    if id.is_empty() { return }
+    let status = codex_status(t3.provider.js.text(item, "status"), done)
+    match t3.provider.js.text(item, "type") {
+        "agentMessage" => {
+            if !done { return }
+            let text = t3.provider.js.text(item, "text")
+            if !c.streamed.contains(id) { out.text(id, text) }
+            let o = t3.provider.js.Obj.new()
+            o.text("text", text)
+            o.opt("phase", t3.provider.js.opt_text(item, "phase"))
+            out.item(id, "assistant_message", "completed", "", o.done())
+        }
+        "reasoning" => {
+            if !done { return }
+            let parts = t3.provider.js.texts(item, "summary")
+            if parts.len() == 0 { parts = t3.provider.js.texts(item, "content") }
+            let text = std.text.join(parts, "\n\n")
+            if text.trim().is_empty() && !c.streamed.contains(id) { return }
+            if !c.streamed.contains(id) { out.reasoning(id, text) }
+            out.item(id, "reasoning", "completed", "", "{\"text\":${t3.provider.js.q(text)}}")
+        }
+        "plan" => {
+            let text = t3.provider.js.text(item, "text")
+            c.plans.insert(id.clone(), text.clone())
+            codex_emit(mut c, id, "proposed_plan", if done { "completed" } else { "in_progress" }, "", codex_plan_data(text), mut out)
+        }
+        "commandExecution" => {
+            let o = t3.provider.js.Obj.new()
+            o.text("input", t3.provider.js.text(item, "command"))
+            if status == "in_progress" {
+                if t3.provider.js.opt_text(item, "processId") is .Some(pid) { c.processes.insert(id.clone(), pid) }
+            } else {
+                c.processes.remove(id)
+                // Codex can finish a command without repeating what it streamed.
+                o.opt("output", if t3.provider.js.has(item, "aggregatedOutput") { t3.provider.js.opt_text(item, "aggregatedOutput") } else { c.outputs.lookup(id) })
+                o.opt_int("exitCode", t3.provider.js.int(item, "exitCode"))
+            }
+            if status == "cancelled" { o.text("toolNonExecutionKind", "declined") }
+            codex_emit(mut c, id, "command_execution", status, "", o.done(), mut out)
+        }
+        "fileChange" => {
+            let changes = t3.provider.js.list(item, "changes")
+            if changes.len() == 0 { return }
+            let data = codex_file_change(changes, status == "cancelled")
+            codex_emit(mut c, id, "file_change", status, "", data, mut out)
+        }
+        "webSearch" => {
+            let patterns = codex_search_patterns(item)
+            let o = t3.provider.js.Obj.new()
+            if patterns.len() > 0 { o.raw("patterns", t3.provider.js.strings(patterns)) }
+            codex_emit(mut c, id, "web_search", if done { "completed" } else { "in_progress" }, "", o.done(), mut out)
+        }
+        "mcpToolCall" => {
+            let o = t3.provider.js.Obj.new()
+            o.text("toolName", "${t3.provider.js.text(item, "server")}.${t3.provider.js.text(item, "tool")}")
+            o.raw("input", t3.provider.js.raw(item, "arguments", "{}"))
+            let error = t3.provider.js.text(t3.provider.js.sub(item, "error"), "message")
+            if !error.is_empty() { o.raw("output", "{\"error\":${t3.provider.js.q(error)}}") } else if t3.provider.js.has(item, "result") {
+                o.raw("output", t3.provider.js.raw(item, "result", "null"))
+            }
+            codex_emit(mut c, id, "dynamic_tool", status, "", o.done(), mut out)
+        }
+        "dynamicToolCall" => {
+            let space = t3.provider.js.word(item, "namespace")
+            let tool = t3.provider.js.text(item, "tool")
+            let o = t3.provider.js.Obj.new()
+            o.text("toolName", if space is .Some(n) { "$n.$tool" } else { tool })
+            o.raw("input", t3.provider.js.raw(item, "arguments", "{}"))
+            if t3.provider.js.has(item, "contentItems") { o.raw("output", t3.provider.js.raw(item, "contentItems", "[]")) }
+            codex_emit(mut c, id, "dynamic_tool", status, "", o.done(), mut out)
+        }
+        "imageView" => {
+            let path = t3.provider.js.text(item, "path")
+            let o = t3.provider.js.Obj.new()
+            o.text("toolName", "view_image")
+            o.opt("viewedImagePath", t3.provider.js.word(item, "path"))
+            o.raw("input", "{\"path\":${t3.provider.js.q(path)}}")
+            codex_emit(mut c, id, "dynamic_tool", if done { "completed" } else { "in_progress" }, "", o.done(), mut out)
+        }
+        "imageGeneration" => {
+            let failed = t3.provider.js.text(item, "status") == "failed" || t3.provider.js.has(item, "failure")
+            let o = t3.provider.js.Obj.new()
+            o.text("toolName", "image_gen.imagegen")
+            o.raw("input", if t3.provider.js.word(item, "revisedPrompt") is .Some(x) { "{\"prompt\":${t3.provider.js.q(x)}}" } else { "{}" })
+            if t3.provider.js.word(item, "savedPath") is .Some(path) { o.raw("output", "{\"path\":${t3.provider.js.q(path)}}") }
+            codex_emit(mut c, id, "dynamic_tool", if !done { "in_progress" } else if failed { "failed" } else { "completed" }, "", o.done(), mut out)
+        }
+        "contextCompaction" => codex_emit(mut c, id, "compaction", if done { "completed" } else { "in_progress" }, "", "{\"driver\":\"codex\"}", mut out)
+        "collabAgentToolCall" => codex_collab(mut c, item, mut out)
+        "subAgentActivity" => {
+            if done { return }
+            let child = t3.provider.js.text(item, "agentThreadId")
+            let name = std.path.file_name(t3.provider.js.text(item, "agentPath")) ?? ""
+            let ended = match t3.provider.js.text(item, "kind") { "completed" => "completed", "interrupted" => "interrupted", "failed" | "errored" => "failed", _ => "in_progress" }
+            codex_subagent(mut c, child, name, ended, mut out)
+        }
+        _ => {}
+    }
+}
+
+fn codex_subagent(mut c: Codex, child: str, name: str, status: str, mut out: Out) {
+    if child.is_empty() { return }
+    c.used.children = true
+    let title = name.clone()
+    if c.open.get_cloned("agent:$child") is .Some(prev) {
+        if title.is_empty() { title = prev.title }
+    }
+    let o = t3.provider.js.Obj.new()
+    o.text("origin", "provider_native")
+    o.text("driver", "codex")
+    o.text("prompt", c.child_prompt.lookup(child) ?? "")
+    o.raw("result", if status != "in_progress" && c.child_text.contains(child) { t3.provider.js.q(c.child_text.lookup(child) ?? "") } else { "null" })
+    codex_emit(mut c, "agent:$child", "subagent", status, title, o.done(), mut out)
+}
+
+/// The older multi-agent tools name their children in the call instead of sending activity.
+fn codex_collab(mut c: Codex, item: std.json.Value, mut out: Out) {
+    let tool = t3.provider.js.text(item, "tool")
+    if tool == "spawnAgent" {
+        for child in t3.provider.js.texts(item, "receiverThreadIds") {
+            c.child_prompt.insert(child.clone(), t3.provider.js.text(item, "prompt"))
+            if !c.open.contains("agent:$child") { codex_subagent(mut c, child, "", "in_progress", mut out) }
+        }
+    }
+    let states = t3.provider.js.sub(item, "agentsStates")
+    if states is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let child = keys.get(i).clone()
+            let state = t3.provider.js.sub(states, child)
+            let status = match t3.provider.js.text(state, "status") {
+                "completed" | "shutdown" => "completed"
+                "errored" | "notFound" => "failed"
+                "interrupted" => "interrupted"
+                _ => ""
+            }
+            if status.is_empty() || !c.open.contains("agent:$child") { continue }
+            if t3.provider.js.word(state, "message") is .Some(m) { c.child_text.insert(child.clone(), m) }
+            codex_subagent(mut c, child, "", status, mut out)
+        }
+    }
+}
+
+fn codex_search_patterns(item: std.json.Value) -> Vec<str> {
+    let a = t3.provider.js.sub(item, "action")
+    let found: Vec<str> = match t3.provider.js.text(a, "type") {
+        "search" => t3.provider.js.texts(a, "queries")
+        "findInPage" => [t3.provider.js.text(a, "pattern")]
+        _ => []
+    }
+    found.push(t3.provider.js.text(a, "query"))
+    found.push(t3.provider.js.text(a, "url"))
+    found.push(t3.provider.js.text(item, "query"))
+    let out: Vec<str> = []
+    for f in found {
+        let t = f.trim()
+        if !t.is_empty() && !out.contains(t) { out.push(t) }
+    }
+    out
+}
+
+fn codex_file_change(changes: Vec<std.json.Value>, declined: bool) -> str {
+    let first = changes[0].clone()
+    let kind = t3.provider.js.sub(first, "kind")
+    let diff = t3.provider.js.text(first, "diff")
+    let update = t3.provider.js.text(kind, "type") == "update"
+    // A lone added or deleted file arrives as its bare contents, which can look like a patch.
+    let rebuild = changes.len() > 1 || (!update && !diff.is_empty()) || t3.provider.js.word(kind, "move_path").is_some()
+    let listed: Vec<str> = []
+    let patch = ""
+    for ch in changes {
+        let path = t3.provider.js.text(ch, "path")
+        let k = t3.provider.js.sub(ch, "kind")
+        let op = t3.provider.js.text(k, "type")
+        let moved: Option<str> = if op == "update" { t3.provider.js.word(k, "move_path") } else { .None }
+        let o = t3.provider.js.Obj.new()
+        o.text("operation", op)
+        if moved is .Some(to) {
+            o.text("path", to)
+            o.text("oldPath", path)
+        } else { o.text("path", path) }
+        listed.push(o.done())
+        if rebuild { patch.push(codex_patch(path, op, moved, t3.provider.js.text(ch, "diff"))) }
+    }
+    let o = t3.provider.js.Obj.new()
+    o.text("fileName", t3.provider.js.text(first, "path"))
+    o.text("diffStr", if rebuild { patch } else { diff })
+    o.raw("changes", t3.provider.js.array(listed))
+    if declined { o.text("toolNonExecutionKind", "declined") }
+    o.done()
+}
+
+/// Quotes a path as Git does in patch headers.
+fn patch_path(prefix: str, path: str) -> str {
+    let s = "\"$prefix"
+    for ch in path.chars() {
+        match ch {
+            '"' => s.push("\\\"")
+            '\\' => s.push("\\\\")
+            '\n' => s.push("\\n")
+            '\t' => s.push("\\t")
+            '\r' => s.push("\\r")
+            _ => s.push_scalar(ch)
+        }
+    }
+    s.push("\"")
+    s
+}
+
+/// One file of a patch with its own Git header, since viewers split at headers.
+fn codex_patch(path: str, op: str, moved: Option<str>, diff: str) -> str {
+    let to = moved.clone() ?? path.clone()
+    let head = "diff --git ${patch_path("a/", path)} ${patch_path("b/", to)}\n"
+    if op == "update" && diff.starts_with("diff --git ") { return codex_newline(diff) }
+    if moved.is_some() {
+        let same = if diff.starts_with("@@") || diff.contains("\n@@") { "0" } else { "100" }
+        head.push("similarity index $same%\nrename from ${patch_path("", path)}\nrename to ${patch_path("", to)}\n")
+    }
+    if op == "update" && diff.starts_with("--- ") { return codex_newline("$head$diff") }
+    let hunks = diff.clone()
+    if op != "update" {
+        head.push("${if op == "add" { "new" } else { "deleted" }} file mode 100644\n")
+        if !diff.is_empty() {
+            let ended = diff.ends_with("\n")
+            let lines = diff.split("\n")
+            if ended { lines.truncate(lines.len() - 1) }
+            let mark = if op == "add" { "+" } else { "-" }
+            let range = "1,${lines.len()}"
+            hunks = if op == "add" { "@@ -0,0 +$range @@\n" } else { "@@ -$range +0,0 @@\n" }
+            for l in lines { hunks.push("$mark$l\n") }
+            if !ended { hunks.push("\\ No newline at end of file\n") }
+        }
+    }
+    let before = if op == "add" { "/dev/null" } else { patch_path("a/", path) }
+    let after = if op == "delete" { "/dev/null" } else { patch_path("b/", to) }
+    codex_newline("$head--- $before\n+++ $after\n$hunks")
+}
+
+fn codex_newline(s: str) -> str { if s.ends_with("\n") { s.clone() } else { "$s\n" } }
+
+/// Handles a request from Codex. Each one gets exactly one answer, now or from `respond`.
+fn codex_asked(mut c: Codex, rpc: str, method: str, p: std.json.Value, mut out: Out) {
+    let mode = if c.run is .Some(t) { t.runtime_mode.clone() } else { "" }
+    let native = t3.provider.js.word(p, "approvalId") ?? t3.provider.js.word(p, "itemId") ?? "rpc-$rpc"
+    let kind = ""
+    let prompt = ""
+    let permissions = "{}"
+    match method {
+        "item/commandExecution/requestApproval" => {
+            let network = t3.provider.js.has(p, "networkApprovalContext") || t3.provider.js.list(p, "proposedNetworkPolicyAmendments").len() > 0
+            if mode == "full-access" && !network {
+                codex_reply(mut out, rpc, "{\"decision\":\"accept\"}")
+                return
+            }
+            if c.allowed.contains("command") {
+                codex_reply(mut out, rpc, "{\"decision\":\"acceptForSession\"}")
+                return
+            }
+            kind = "command"
+            let lines: Vec<str> = []
+            if t3.provider.js.word(p, "command") is .Some(x) { lines.push(x) }
+            if t3.provider.js.word(p, "cwd") is .Some(x) { lines.push("cwd $x") }
+            let n = t3.provider.js.sub(p, "networkApprovalContext")
+            if !n.is_null() { lines.push("network ${t3.provider.js.text(n, "protocol")} ${t3.provider.js.text(n, "host")}") }
+            prompt = std.text.join(lines, "\n")
+        }
+        "item/fileChange/requestApproval" => {
+            if c.allowed.contains("file") {
+                codex_reply(mut out, rpc, "{\"decision\":\"acceptForSession\"}")
+                return
+            }
+            kind = "file-change"
+            let lines: Vec<str> = []
+            if c.open.get_cloned(t3.provider.js.text(p, "itemId")) is .Some(item) {
+                if t3.provider.js.parse(item.data) is .Some(d) {
+                    for ch in t3.provider.js.list(d, "changes") { lines.push("${t3.provider.js.text(ch, "operation")} ${t3.provider.js.text(ch, "path")}") }
+                }
+            }
+            if t3.provider.js.word(p, "grantRoot") is .Some(root) { lines.push("write $root") }
+            prompt = std.text.join(lines, "\n")
+        }
+        "item/permissions/requestApproval" => {
+            permissions = t3.provider.js.raw(p, "permissions", "{}")
+            let (k, text) = codex_permission_prompt(t3.provider.js.sub(p, "permissions"))
+            kind = k
+            prompt = text
+        }
+        "mcpServer/elicitation/request" => {
+            let fields = t3.provider.js.sub(t3.provider.js.sub(p, "requestedSchema"), "properties")
+            let simple = t3.provider.js.text(p, "mode") != "url" && fields.len() == 0
+            if !simple {
+                // Forms and links need an answer this seam cannot carry yet; declining is honest.
+                codex_reply(mut out, rpc, "{\"action\":\"decline\",\"content\":null}")
+                out.item("elicitation-$rpc", "system_notice", "completed", "", "{\"level\":\"warning\",\"message\":${t3.provider.js.q("${t3.provider.js.text(p, "serverName")} asked for a form this server cannot show yet, so the request was declined.")}}")
+                return
+            }
+            kind = "mcp-elicitation"
+            prompt = t3.provider.js.text(p, "message")
+        }
+        "item/tool/requestUserInput" => {
+            let id = codex_remember(mut c, native, rpc, method, "{}")
+            out.emit(.Request { request_id: id, kind: "user_input_request", data: codex_questions(p) })
+            return
+        }
+        _ => {
+            out.send.push("{\"id\":$rpc,\"error\":{\"code\":-32601,\"message\":${t3.provider.js.q("T3 Code does not handle $method")}}}")
+            return
+        }
+    }
+    let id = codex_remember(mut c, native, rpc, method, permissions)
+    let o = t3.provider.js.Obj.new()
+    o.text("requestKind", kind)
+    if !prompt.is_empty() { o.text("prompt", prompt) }
+    o.opt("reason", t3.provider.js.word(p, "reason"))
+    if t3.provider.js.word(p, "serverName") is .Some(app) { o.text("appName", app) }
+    o.opt("nativeItemId", t3.provider.js.word(p, "itemId"))
+    out.emit(.Request { request_id: id, kind: "approval_request", data: o.done() })
+}
+
+/// One item can be asked about twice, so a taken id gets a suffix.
+fn codex_remember(mut c: Codex, native: str, rpc: str, method: str, permissions: str) -> str {
+    let id = if c.asks.contains(native) { "$native:$rpc" } else { native.clone() }
+    c.asks.insert(id.clone(), CodexAsk { rpc: rpc.clone(), method: method.clone(), permissions: permissions.clone() })
+    id
+}
+
+fn codex_questions(p: std.json.Value) -> str {
+    let qs: Vec<str> = []
+    for qn in t3.provider.js.list(p, "questions") {
+        let n = qs.len() + 1
+        let options: Vec<str> = []
+        for x in t3.provider.js.list(qn, "options") {
+            let label = t3.provider.js.word(x, "label") ?? "Option ${options.len() + 1}"
+            options.push("{\"label\":${t3.provider.js.q(label)},\"description\":${t3.provider.js.q(t3.provider.js.word(x, "description") ?? label)}}")
+        }
+        let o = t3.provider.js.Obj.new()
+        o.text("id", t3.provider.js.word(qn, "id") ?? "question-$n")
+        o.text("header", t3.provider.js.word(qn, "header") ?? "Question")
+        o.text("question", t3.provider.js.word(qn, "question") ?? "Choose an answer.")
+        o.raw("options", t3.provider.js.array(options))
+        qs.push(o.done())
+    }
+    let o = t3.provider.js.Obj.new()
+    o.raw("questions", t3.provider.js.array(qs))
+    o.opt("nativeItemId", t3.provider.js.word(p, "itemId"))
+    o.done()
+}
+
+fn codex_permission_prompt(p: std.json.Value) -> (str, str) {
+    let fs = t3.provider.js.sub(p, "fileSystem")
+    let lines: Vec<str> = []
+    let reads = false
+    let writes = false
+    for path in t3.provider.js.texts(fs, "read") {
+        reads = true
+        lines.push("read $path")
+    }
+    for path in t3.provider.js.texts(fs, "write") {
+        writes = true
+        lines.push("write $path")
+    }
+    for e in t3.provider.js.list(fs, "entries") {
+        let access = t3.provider.js.text(e, "access")
+        if access == "read" { reads = true }
+        if access == "write" { writes = true }
+        let at = t3.provider.js.sub(e, "path")
+        let label = t3.provider.js.word(at, "path") ?? t3.provider.js.word(at, "pattern") ?? t3.provider.js.raw(at, "value", "unknown path")
+        let l = "$access $label"
+        if !lines.contains(l) { lines.push(l) }
+    }
+    if t3.provider.js.flag(t3.provider.js.sub(p, "network"), "enabled") { lines.push("network") }
+    (if writes { "file-change" } else if reads { "file-read" } else { "command" }, std.text.join(lines, "\n"))
+}

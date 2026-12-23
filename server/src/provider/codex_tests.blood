@@ -1,0 +1,202 @@
+/// Replays app-server transcripts recorded by T3 Code's own fixture recorder.
+namespace t3.provider
+
+priv struct Replay { events: Vec<t3.core.ProviderEventKind>, sent: Vec<str>, unmatched: u64 }
+
+priv fn fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let near = "src/provider/fixtures/$name.ndjson"
+    if std.sys.Fs.exists(near)? { std.sys.Fs.read_text(near)? } else { std.sys.Fs.read_text("server/$near")? }
+}
+
+/// Answers each recorded request by method, since our ids differ from the recording's.
+priv fn replay_codex(name: str, turns: Vec<t3.core.StartTurn>, resume: Option<str>, answers: Vec<str>, stop_after: str) -> Replay needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let c = Codex.new("thread:t3", resume)
+    let out = Out.new()
+    let r = Replay { events: [], sent: [], unmatched: 0 }
+    for t in turns { c.start(t.clone(), mut out) }
+    let answered: u64 = 0
+    for line in fixture(name)?.lines() {
+        let .Some(v) = t3.provider.js.parse(line) else { continue }
+        if t3.provider.js.text(v, "type") != "emit_inbound" { continue }
+        let frame = t3.provider.js.sub(v, "frame")
+        let label = t3.provider.js.text(v, "label")
+        let feed = frame.encode()
+        if !t3.provider.js.has(frame, "method") {
+            // A response: take the id of our oldest unanswered call of that method.
+            let id: Option<i64> = .None
+            c.calls.for_each { k, m => if m == label && id.is_none() { id = .Some(k) } }
+            let .Some(n) = id else {
+                r.unmatched += 1
+                continue
+            }
+            feed = "{\"id\":$n,\"result\":${t3.provider.js.raw(frame, "result", "null")}}"
+        }
+        out.ms += 500
+        c.line(feed, mut out)
+        c.tick(mut out)
+        while out.events.len() > 0 {
+            let e = out.events[0].clone()
+            out.events = out.events.slice(1, out.events.len())
+            if e is .Request { request_id, .. } {
+                if answered < answers.len() {
+                    c.respond(request_id, answers[answered], mut out)
+                    answered += 1
+                }
+            }
+            if e is .Item { kind, .. } { if kind == stop_after { c.interrupt(mut out) } }
+            r.events.push(move e)
+        }
+        for s in out.send { r.sent.push(s.clone()) }
+        out.send.clear()
+    }
+    r
+}
+
+priv fn turn_for(run: str, prompt: str, mode: str) -> t3.core.StartTurn {
+    t3.core.StartTurn { thread_id: "thread:t3", run_id: run.clone(), instance_id: "codex", model: "gpt-6-luna", cwd: "/w", prompt: prompt.clone(), runtime_mode: mode.clone() }
+}
+
+/// `kind:status` of each item event, and the name of every other event, with repeats folded.
+priv fn outline(events: Vec<t3.core.ProviderEventKind>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events {
+        let s = match e {
+            .SessionStarted { .. } => "session"
+            .TextDelta { .. } => "text"
+            .ReasoningDelta { .. } => "think"
+            .Item { kind, status, .. } => "$kind:$status"
+            .Request { kind, .. } => "ask:$kind"
+            .RequestResolved { .. } => "resolved"
+            .Usage { .. } => "usage"
+            .TurnCompleted => "completed"
+            .TurnInterrupted => "interrupted"
+            .TurnFailed { message } => "failed:$message"
+            .Exited { .. } => "exited"
+        }
+        if out.len() == 0 || out[out.len() - 1] != s { out.push(s) }
+    }
+    out
+}
+
+priv fn item_data(events: Vec<t3.core.ProviderEventKind>, want: str) -> str {
+    let found = ""
+    for e in events {
+        if e is .Item { kind, status, data, .. } { if "$kind:$status" == want { found = data.clone() } }
+        if e is .Request { kind, data, .. } { if kind == want { found = data.clone() } }
+    }
+    found
+}
+
+priv fn sent_with(r: Replay, method: str) -> str {
+    for s in r.sent { if s.contains("\"method\":\"$method\"") { return s.clone() } }
+    ""
+}
+
+test "codex runs two turns on one thread" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_multi_turn", [turn_for("r1", "one", "full-access"), turn_for("r2", "two", "full-access")], .None, [], "")?
+        assert outline(r.events) == ["session", "text", "assistant_message:completed", "usage", "completed", "text", "assistant_message:completed", "usage", "completed"]
+        let full = ""
+        for e in r.events { if e is .TextDelta { text, .. } { full.push(text) } }
+        assert full == "first fixture turn completesecond fixture turn complete"
+        assert item_data(r.events, "assistant_message:completed") == r#"{"text":"second fixture turn complete","phase":"final_answer"}"#
+        assert sent_with(r, "thread/start").contains("\"cwd\":\"/w\",\"model\":\"gpt-6-luna\"")
+        let start = sent_with(r, "turn/start")
+        assert start.contains("\"sandboxPolicy\":{\"type\":\"dangerFullAccess\"}") && start.contains("\"collaborationMode\":{\"mode\":\"default\"")
+    }
+}
+
+test "codex asks before a file change and passes the answer back" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_tool_call_restricted_granular", [turn_for("r1", "write", "approval-required")], .None, ["\"accept\""], "")?
+        let o = outline(r.events)
+        assert o.contains("file_change:in_progress") && o.contains("ask:approval_request") && o.contains("resolved") && o.contains("file_change:completed")
+        assert item_data(r.events, "approval_request").starts_with("{\"requestKind\":\"file-change\",\"prompt\":\"add /home/")
+        assert r.sent.contains("{\"id\":0,\"result\":{\"decision\":\"accept\"}}")
+        let d = item_data(r.events, "file_change:completed")
+        assert d.contains("new file mode 100644") && d.contains("+codex app-server approval fixture.") && d.contains("\"operation\":\"add\"")
+        assert o[o.len() - 1] == "completed"
+    }
+}
+
+test "codex command approval can last for the session" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_tool_call_read_only_on_request", [turn_for("r1", "write", "auto-accept-edits")], .None, ["{\"decision\":\"acceptAlways\"}"], "")?
+        assert item_data(r.events, "approval_request").contains("\"requestKind\":\"command\"")
+        assert r.sent.contains("{\"id\":0,\"result\":{\"decision\":\"acceptForSession\"}}")
+    }
+}
+
+test "codex questions round trip by native id" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_plan_questions", [turn_for("r1", "ask", "full-access")], .None, [r#"{"schema_preference":"Strict schemas (Recommended)"}"#], "")?
+        assert item_data(r.events, "user_input_request").starts_with(r#"{"questions":[{"id":"schema_preference","header":"Fixture""#)
+        assert r.sent.contains(r#"{"id":0,"result":{"answers":{"schema_preference":{"answers":["Strict schemas (Recommended)"]}}}}"#)
+    }
+}
+
+test "codex plans, todo lists, searches and output become their own items" {
+    provide { std.sys.Host } {
+        let plan = replay_codex("codex_proposed_plan", [turn_for("r1", "plan", "full-access")], .None, [], "")?
+        assert outline(plan.events).contains("proposed_plan:in_progress")
+        assert item_data(plan.events, "proposed_plan:completed").starts_with(r#"{"markdown":"1. **Find the replay boundary.**"#)
+        let todo = replay_codex("codex_todo_list", [turn_for("r1", "x", "full-access")], .None, [], "")?
+        assert item_data(todo.events, "todo_list:completed").contains(r#"{"id":"step-1","text":"Inspect package.json","status":"completed"}"#)
+        let web = replay_codex("codex_web_search", [turn_for("r1", "x", "full-access")], .None, [], "")?
+        assert item_data(web.events, "web_search:completed").starts_with("{\"patterns\":[\"")
+        let cmd = replay_codex("codex_command_output_streaming", [turn_for("r1", "x", "full-access")], .None, [], "")?
+        assert item_data(cmd.events, "command_execution:in_progress").contains("\"output\":\"")
+        assert item_data(cmd.events, "command_execution:completed").contains("\"exitCode\":0")
+    }
+}
+
+test "an interrupt settles the running command and its process" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_turn_interrupt_mid_tool", [turn_for("r1", "x", "full-access")], .None, [], "command_execution")?
+        let o = outline(r.events)
+        assert o[o.len() - 2] == "command_execution:interrupted" && o[o.len() - 1] == "interrupted"
+        assert !sent_with(r, "turn/interrupt").is_empty()
+        assert sent_with(r, "thread/backgroundTerminals/terminate").contains("\"processId\":\"87302\"")
+    }
+}
+
+test "a subagent's turn never ends its parent's run" {
+    provide { std.sys.Host } {
+        let r = replay_codex("codex_subagent_v2", [turn_for("r1", "x", "full-access")], .None, [], "")?
+        let o = outline(r.events)
+        assert o.filter({ s => s == "completed" }).len() == 1 && o[o.len() - 1] == "completed"
+        assert item_data(r.events, "subagent:completed").contains("\"result\":\"Hello.\"")
+        let texts = ""
+        for e in r.events { if e is .TextDelta { text, .. } { texts.push(text) } }
+        assert texts == "Hello."
+    }
+}
+
+test "early stop, refusal, resume, steering and process death" {
+    let c = Codex.new("t", .Some("native-1"))
+    let out = Out.new()
+    c.start(turn_for("r1", "hi", "full-access"), mut out)
+    c.line(r#"{"id":1,"result":{}}"#, mut out)
+    c.line(r#"{"id":2,"error":{"code":-32601,"message":"no"}}"#, mut out)
+    assert out.send[out.send.len() - 1].contains("\"method\":\"thread/resume\"") && out.send[out.send.len() - 1].contains("\"threadId\":\"native-1\"")
+    c.interrupt(mut out)
+    c.line(r#"{"id":3,"result":{"thread":{"id":"native-1"},"model":"m"}}"#, mut out)
+    assert outline(out.events) == ["session", "interrupted"] && !c.busy()
+
+    let live = Out.new()
+    c.start(turn_for("r2", "hi", "full-access"), mut live)
+    c.line(r#"{"method":"turn/started","params":{"threadId":"native-1","turn":{"id":"T"}}}"#, mut live)
+    c.start(turn_for("r2", "also", "full-access"), mut live)
+    assert live.send[live.send.len() - 1].contains("\"method\":\"turn/steer\"")
+    c.line("not json", mut live)
+    c.exited("Codex exited with code 1.", mut live)
+    assert outline(live.events) == ["error:failed", "failed:Codex exited with code 1."]
+
+    let d = Codex.new("t", .None)
+    let no = Out.new()
+    d.start(turn_for("r1", "hi", "bogus-mode"), mut no)
+    d.line(r#"{"id":1,"error":{"message":"bad login"}}"#, mut no)
+    assert outline(no.events) == ["error:failed", "failed:Codex refused initialize: bad login"]
+    let (policy, _, sandbox) = codex_permissions("bogus-mode")
+    assert policy == "\"untrusted\"" && sandbox == "{\"type\":\"readOnly\"}"
+}
