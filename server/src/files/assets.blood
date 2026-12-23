@@ -1,0 +1,364 @@
+/// Signed addresses for files that clients show: workspace files, attachments, icons and images from
+/// tools. An address holds for an hour and names one file, or one page and what lies beside it.
+namespace t3.files
+
+const ASSET_MS: i64 = 3_600_000
+/// Icons and pages keep one address for a while, so that a client's cache can keep them too.
+const BUCKET_MS: i64 = 1_800_000
+const NO_ICON: str = "project-favicon-missing"
+/// Files that become part of an answer whole, such as an icon.
+const SMALL_FILE: u64 = 33_554_432
+const TOOL_IMAGE_TEXT: u64 = 13_981_016
+
+/// What an address leads to: a file, or `bytes` that lie in no file of their own.
+pub struct Asset {
+    pub path: str = ""
+    pub device: u64 = 0
+    pub inode: u64 = 0
+    pub len: u64 = 0
+    pub modified_ns: i64 = 0
+    pub bytes: Option<Vec<u8>> = .None
+    /// The type it was signed for. Without one the file's extension says it.
+    pub mime: Option<str> = .None
+    pub download: bool = false
+    pub file_name: Option<str> = .None
+    /// A page or one of its files. The address stays the same while they are edited.
+    pub page: bool = false
+}
+
+fn asset_of(path: str, known: Option<(u64, u64)>) -> Option<Asset> needs { std.sys.Fs } {
+    let st = look(path, known)?
+    .Some(Asset { path: path.clone(), device: st.dev, inode: st.inode, len: st.len, modified_ns: st.modified.ns, mime: shown_type(extension_of(path)) })
+}
+
+/// Why there is no address, as `AssetAccessError`.
+struct NoAsset { tag: str, cause: str = "", checked: Option<str> = .None }
+
+fn NoAsset.json(e: NoAsset, resource: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", e.tag)
+    if e.tag != "AssetGitHubMediaUrlValidationError" { o.raw("resource", resource) }
+    if !e.cause.is_empty() { o.raw("cause", "{\"name\":\"Error\",\"message\":${t3.provider.js.q(e.cause)}}") }
+    o.opt("checkedPath", e.checked)
+    o.done()
+}
+
+fn wrong_type() -> NoAsset { NoAsset { tag: "AssetPreviewTypeValidationError" } }
+fn not_there(path: Option<str>) -> NoAsset { NoAsset { tag: "AssetWorkspaceAssetNotFoundError", checked: path.clone() } }
+
+/// The claims of an address without its end, the name it closes with, and what else to tell.
+struct Signed { claims: t3.provider.js.Obj, name: str, ends: i64, size: Option<(u64, u64)> = .None, revision: Option<str> = .None, source: Option<str> = .None }
+
+fn claims_of(kind: str) -> t3.provider.js.Obj {
+    let c = t3.provider.js.Obj.new()
+    c.int("version", 1)
+    c.text("kind", kind)
+    c
+}
+
+fn name_of(path: str) -> str { t3.vcs.own(std.path.file_name(path) ?? path) }
+
+/// What each kind of asset is asked for with.
+fn asset_keys(tag: str) -> Vec<str> {
+    match tag {
+        "workspace-file" | "media-file" => ["threadId", "path"]
+        "draft-workspace-file" => ["cwd", "path"]
+        "attachment" => ["attachmentId"]
+        "tool-output-image" => ["threadId", "itemId", "index"]
+        "project-favicon" => ["cwd"]
+        "environment-theme-background" => ["themeId"]
+        "native-app-icon" => ["app"]
+        "github-media" => ["url"]
+        _ => ["_tag of a known asset"]
+    }
+}
+
+/// `assets.createUrl`.
+fn asset_url(g: t3.vcs.Git, v: std.json.Value, now: i64) -> t3.core.Reply needs { std.sys.Fs, std.sys.Random, sqlite.Raw } {
+    let resource = t3.provider.js.sub(v, "resource")
+    let tag = t3.provider.js.text(resource, "_tag")
+    for key in asset_keys(tag) { if !t3.provider.js.has(resource, key) { return .Defect("Missing key\n  at [\"resource\"][\"$key\"]") } }
+    let raw = t3.provider.js.raw(v, "resource", "{}")
+    let s = match (try sign_asset(g, tag, resource, now)) { .Ok(s) => s, .Err(e) => return .Fail(e.json(raw)) }
+    let key = asset_key(g.home) ?? return .Fail(NoAsset { tag: "AssetSigningKeyLoadError", cause: "The key cannot be read." }.json(raw))
+    s.claims.int("expiresAt", s.ends)
+    let url = signed_url("/api/assets/", key, s.claims.done())
+    url.push("/")
+    std.enc.push_percent(mut url, s.name, .Component)
+    let o = t3.provider.js.Obj.new()
+    o.text("relativeUrl", url)
+    o.int("expiresAt", s.ends)
+    o.opt("sourcePath", s.source)
+    if s.size is .Some((w, h)) { o.raw("imageDimensions", "{\"width\":$w,\"height\":$h}") }
+    o.opt("fileRevision", s.revision)
+    .Value(o.done())
+}
+
+fn sign_asset(g: t3.vcs.Git, tag: str, r: std.json.Value, now: i64) -> Signed needs { std.sys.Fs, sqlite.Raw } fails { NoAsset } {
+    let ends = now + ASSET_MS
+    let path = t3.provider.js.text(r, "path")
+    if path.starts_with("~/") { path = std.path.join(g.user_home, t3.vcs.own(path[2..path.len()])) }
+    let download = t3.provider.js.text(r, "disposition") == "attachment"
+    match tag {
+        "media-file" => {
+            if !path.starts_with("/") { path = std.path.join(thread_root(g.home, t3.provider.js.text(r, "threadId"))?, path) }
+            sign_file(g.home, std.path.normalize(path), download, ends)?
+        }
+        "workspace-file" => sign_in_workspace(g.home, thread_root(g.home, t3.provider.js.text(r, "threadId"))?, path, false, false, ends)?
+        "draft-workspace-file" => {
+            if path.starts_with("/") { return sign_file(g.home, std.path.normalize(path), download, ends)? }
+            sign_in_workspace(g.home, asset_root(t3.provider.js.text(r, "cwd"))?, path, true, download, ends)?
+        }
+        "attachment" => sign_attachment(g.home, r, ends)?
+        "project-favicon" => sign_icon(g.home, t3.provider.js.text(r, "cwd"), now)?
+        "tool-output-image" => {
+            let index = t3.provider.js.int(r, "index") ?? -1
+            let (mime, bytes) = tool_image(g.home, r) ?? fail not_there(.None)
+            let c = claims_of("tool-output-image")
+            c.text("threadId", t3.provider.js.text(r, "threadId"))
+            c.text("itemId", t3.provider.js.text(r, "itemId"))
+            c.int("index", index)
+            Signed { claims: c, name: "image-${index + 1}.${mime[6..mime.len()]}", ends, size: image_size(bytes.view_of()) }
+        }
+        "environment-theme-background" => {
+            let id = t3.provider.js.text(r, "themeId")
+            let c = claims_of("environment-theme-background")
+            c.text("themeId", id)
+            Signed { claims: c, name: "$id-background", ends }
+        }
+        // Every app without an icon ends the same way: the address answers 404.
+        "native-app-icon" => {
+            let c = claims_of("native-app-icon")
+            c.raw("app", t3.provider.js.raw(r, "app", "{}"))
+            Signed { claims: c, name: "native-app-icon.png", ends }
+        }
+        // Clients then load the original address themselves.
+        _ => fail NoAsset { tag: "AssetGitHubMediaUrlValidationError" }
+    }
+}
+
+fn from_db(home: str, sql: str, params: Vec<sqlite.Val>) -> Option<Vec<Vec<sqlite.Val>>> needs { std.sys.Fs, sqlite.Raw } {
+    let path = wire.Paths.under(home).db
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return .None }
+    let db = (try sqlite.Db.open(path, .ReadOnly)).ok()?
+    let rows: Option<Vec<Vec<sqlite.Val>>> = (try db.query(sql, params)).ok()
+    sqlite.Db.close(move db)
+    rows
+}
+
+/// The folder a thread works in.
+fn thread_root(home: str, thread: str) -> str needs { std.sys.Fs, sqlite.Raw } fails { NoAsset } {
+    let rows = from_db(home, "SELECT coalesce(json_extract(t.payload_json, '$$.worktreePath'), p.workspace_root) FROM orchestration_v2_projection_threads t LEFT JOIN projection_projects p ON p.project_id = t.project_id AND p.deleted_at IS NULL WHERE t.thread_id = ?1 AND p.project_id IS NOT NULL", [.Text(thread.clone())])
+        ?? fail NoAsset { tag: "AssetWorkspaceContextResolutionError", cause: "The database cannot be read." }
+    if rows.is_empty() { fail NoAsset { tag: "AssetWorkspaceContextNotFoundError" } }
+    asset_root(rows[0][0].text())?
+}
+
+fn asset_root(cwd: str) -> str needs { std.sys.Fs } fails { NoAsset } {
+    let root = std.path.normalize(cwd)
+    if !cwd.starts_with("/") || !t3.vcs.is_dir(root) { fail NoAsset { tag: "AssetWorkspaceRootNormalizationError", cause: "Workspace root does not exist: $cwd" } }
+    root
+}
+
+/// The file that `path` really is, unless it holds the server's own secrets.
+fn real_file(home: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.contains("\0") { return .None }
+    let real = (try std.sys.Fs.resolve(path)).ok()?
+    if !is_file(real) || internal(home, real) { .None } else { .Some(real) }
+}
+
+/// One file by its absolute path. The address holds only while that very file stays there.
+fn sign_file(home: str, path: str, download: bool, ends: i64) -> Signed needs { std.sys.Fs } fails { NoAsset } {
+    let real = real_file(home, path) ?? fail not_there(.Some(path.clone()))
+    if !download && shown_type(extension_of(real)).is_none() { fail wrong_type() }
+    let st = look(real, .None) ?? fail not_there(.Some(path.clone()))
+    let c = claims_of("media-file-exact")
+    c.text("filePath", real)
+    if download { c.flag("download", true) }
+    c.text("device", "${st.dev}")
+    c.text("inode", "${st.inode}")
+    Signed { claims: c, name: name_of(real), ends, size: size_in_file(real, st), revision: .Some(file_revision(st)) }
+}
+
+fn sign_in_workspace(home: str, root: str, asked: str, draft: bool, download: bool, ends: i64) -> Signed needs { std.sys.Fs } fails { NoAsset } {
+    let full = if asked.starts_with("/") { std.path.normalize(asked) } else { std.path.normalize("$root/$asked") }
+    if full == root || !within(full, root) || asked.contains("\0") { fail NoAsset { tag: "AssetWorkspacePathValidationError", cause: "Workspace file path must be relative to the project root: $asked" } }
+    let relative = below(full, root)
+    let media = draft && (download || av_type(extension_of(relative)).is_some())
+    if !media && !is_entry(relative) { fail wrong_type() }
+    let real = workspace_file(home, root, relative, .None, false) ?? {
+        // A link out of the workspace gives that one file, as its absolute path would.
+        let linked = real_file(home, full) ?? fail not_there(.None)
+        return sign_file(home, linked, download, ends)?
+    }
+    if media { return sign_file(home, real, download, ends)? }
+    // The answer's type follows the file behind a link.
+    if !is_entry(real) { fail wrong_type() }
+    let top = (try std.sys.Fs.resolve(root)).ok() ?? fail NoAsset { tag: "AssetWorkspaceResolutionError", cause: "The workspace cannot be read." }
+    let ext = extension_of(relative)
+    let page = ext == "html" || ext == "htm"
+    let c = claims_of(if page { "workspace-file" } else { "workspace-file-exact" })
+    c.text("workspaceRoot", top)
+    if page {
+        c.text("baseRelativePath", folder_of(relative))
+        c.text("entryFileName", name_of(relative))
+    } else { c.text("relativePath", relative) }
+    let size: Option<(u64, u64)> = if look(real, .None) is .Some(st) { size_in_file(real, st) } else { .None }
+    Signed { claims: c, name: name_of(relative), ends, size }
+}
+
+/// `path`, which lies in `root`, without it.
+fn below(path: str, root: str) -> str { t3.vcs.own(path[if root == "/" { 1 } else { std.num.min<u64>(root.len() + 1, path.len()) }..path.len()]) }
+
+fn folder_of(relative: str) -> str {
+    let name = name_of(relative)
+    if name.len() == relative.len() { "." } else { t3.vcs.own(relative[0..relative.len() - name.len() - 1]) }
+}
+
+/// The real file at `relative` in a workspace, or nothing when it lies outside. With `base`, the
+/// folder of an open page, it must be one that page may load. The page itself may be a link.
+fn workspace_file(home: str, root: str, relative: str, base: Option<str>, entry: bool) -> Option<str> needs { std.sys.Fs } {
+    if relative.starts_with("/") { return .None }
+    let full = std.path.normalize("$root/$relative")
+    if full == root || !within(full, root) { return .None }
+    let top = (try std.sys.Fs.resolve(root)).ok()?
+    let real = real_file(home, full)?
+    if real == top || !within(real, top) { return .None }
+    if base is .Some(folder) {
+        let from = (try std.sys.Fs.resolve(std.path.normalize("$top/$folder"))).ok() ?? ""
+        let inside = !from.is_empty() && within(real, from) && real != from
+        if !inside && !entry { return .None }
+        if !is_page_file(below(real, if inside { from } else { top })) { return .None }
+    }
+    .Some(real)
+}
+
+fn sign_attachment(home: str, r: std.json.Value, ends: i64) -> Signed needs { std.sys.Fs } fails { NoAsset } {
+    let id = t3.provider.js.text(r, "attachmentId")
+    let path = attachment_file(home, id) ?? fail NoAsset { tag: "AssetAttachmentNotFoundError" }
+    let ext = (attachment_parts(id) ?? ("", "")).1
+    let given = t3.provider.js.word(r, "mimeType")
+    let video = t3.vcs.own(((given ?? "").split(";"))[0].trim())
+    if !std.text.ascii_lower_str(video).starts_with("video/") || !is_type(video) { video = "" }
+    let inline: Option<str> = if ext.is_empty() || t3.provider.js.text(r, "disposition") != "inline" { .None } else { shown_type(ext) }
+    let download = !ext.is_empty() && video.is_empty() && inline.is_none()
+    // A type that a client names is kept only where it cannot turn the file into a page.
+    let mime: Option<str> = if inline.is_some() { inline.clone() } else if !video.is_empty() { .Some(video.clone()) } else if download { given.clone() } else { .None }
+    let until = if mime == .Some("text/html") { (ends + BUCKET_MS - 1) / BUCKET_MS * BUCKET_MS } else { ends }
+    let c = claims_of("attachment")
+    c.text("attachmentId", id)
+    if download { c.flag("download", true) }
+    c.opt("fileName", t3.provider.js.word(r, "fileName"))
+    c.opt("mimeType", mime)
+    let size: Option<(u64, u64)> = if ext.is_empty() && look(path, .None) is .Some(st) { size_in_file(path, st) } else { .None }
+    Signed { claims: c, name: t3.provider.js.word(r, "fileName") ?? name_of(path), ends: until, size }
+}
+
+/// Whether text is a plain `type/subtype`.
+pub fn is_type(s: str) -> bool {
+    let parts = s.split("/")
+    if parts.len() != 2 { return false }
+    for p in parts {
+        if p.is_empty() { return false }
+        for b in std.bytes.of_str(p) { if !(std.text.is_ascii_alnum(b) || "_!#$$&^.+-".contains(std.text.from_utf8_lossy([b][0..1]))) { return false } }
+    }
+    true
+}
+
+/// The images in a tool's result, in order. Only pictures without scripts count.
+fn tool_image(home: str, r: std.json.Value) -> Option<(str, Vec<u8>)> needs { std.sys.Fs, sqlite.Raw } {
+    let index = t3.provider.js.int(r, "index")?
+    if index < 0 || index > 7 { return .None }
+    let rows = from_db(home, "SELECT json_extract(payload_json, '$$.output') FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?1 AND thread_id = ?2 AND type = 'dynamic_tool'", [.Text(t3.provider.js.text(r, "itemId")), .Text(t3.provider.js.text(r, "threadId"))])?
+    if rows.is_empty() { return .None }
+    let output = t3.provider.js.parse(rows[0][0].text())?
+    let blocks: Vec<std.json.Value> = if output.is_array() { t3.provider.js.items(output) } else if t3.provider.js.has(output, "content") { t3.provider.js.list(output, "content") } else { [output.clone()] }
+    let n: i64 = 0
+    for b in blocks {
+        if t3.provider.js.text(b, "type") != "image" { continue }
+        let source = t3.provider.js.sub(b, "source")
+        let nested = !source.is_null()
+        if nested && t3.provider.js.text(source, "type") != "base64" { continue }
+        let mime = std.text.ascii_lower_str(if nested { t3.provider.js.text(source, "media_type") } else { t3.provider.js.text(b, "mimeType") })
+        if !(mime == "image/gif" || mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") { continue }
+        if n < index { n += 1; continue }
+        let data = if nested { t3.provider.js.text(source, "data") } else { t3.provider.js.text(b, "data") }
+        if data.is_empty() || data.len() > TOOL_IMAGE_TEXT { return .None }
+        return .Some((mime, (try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)).ok()?))
+    }
+    .None
+}
+
+fn theme_background(home: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    if id.is_empty() || id.len() > 48 { return .None }
+    for b in std.bytes.of_str(id) { if !(std.text.is_ascii_alnum(b) || b == '-') { return .None } }
+    let dir = (try std.sys.Fs.resolve(std.path.join(wire.Paths.under(home).state_dir, "themes"))).ok()?
+    for ext in ["webp", "png", "jpg", "jpeg"] {
+        if look("$dir/$id.$ext", .None) is .Some(st) { if st.len <= 16_777_216 { return .Some("$dir/$id.$ext") } }
+    }
+    .None
+}
+
+/// What a signed address leads to now. `rest` is its last part, still encoded. Nothing for one that
+/// is not ours, has ended, or whose file has gone, moved or been linked elsewhere.
+pub fn resolve_asset(home: str, token: str, rest: str, now: i64) -> Option<Asset> needs { std.sys.Fs, std.sys.Random, sqlite.Raw } {
+    let c = claims_in(home, token, now)?
+    let root = t3.provider.js.text(c, "workspaceRoot")
+    match t3.provider.js.text(c, "kind") {
+        "attachment" => {
+            let a = asset_of((try std.sys.Fs.resolve(attachment_file(home, t3.provider.js.text(c, "attachmentId"))?)).ok()?, .None)?
+            if t3.provider.js.word(c, "mimeType") is .Some(m) { a.mime = .Some(m) }
+            a.download = t3.provider.js.flag(c, "download")
+            a.file_name = t3.provider.js.word(c, "fileName")
+            return .Some(a)
+        }
+        "project-favicon" => return icon_asset(workspace_file(home, root, t3.provider.js.word(c, "relativePath")?, .None, false)?)
+        "project-favicon-external" => {
+            let path = t3.provider.js.text(c, "filePath")
+            return if real_file(home, path) == .Some(path.clone()) { icon_asset(path) } else { .None }
+        }
+        "tool-output-image" => {
+            let (mime, bytes) = tool_image(home, c)?
+            return .Some(Asset { len: bytes.len(), bytes: .Some(bytes), mime: .Some(mime) })
+        }
+        "environment-theme-background" => return asset_of(theme_background(home, t3.provider.js.text(c, "themeId"))?, .None)
+        "media-file-exact" | "workspace-file-exact" | "workspace-file" => {}
+        _ => return .None
+    }
+    let name = ""
+    if (try std.enc.push_percent_decode(mut name, rest)).is_err() { return .None }
+    match t3.provider.js.text(c, "kind") {
+        "media-file-exact" => {
+            let path = t3.provider.js.text(c, "filePath")
+            if name != name_of(path) || real_file(home, path) != .Some(path.clone()) { return .None }
+            let a = asset_of(path, .Some((number(t3.provider.js.text(c, "device"))?, number(t3.provider.js.text(c, "inode"))?)))?
+            a.download = t3.provider.js.flag(c, "download")
+            if a.download { a.mime = .None; a.file_name = .Some(name) } else if a.mime.is_none() { return .None }
+            .Some(a)
+        }
+        "workspace-file-exact" => {
+            let relative = t3.provider.js.text(c, "relativePath")
+            if name != name_of(relative) { return .None }
+            let real = workspace_file(home, root, relative, .None, false)?
+            if is_entry(real) { asset_of(real, .None) } else { .None }
+        }
+        _ => {
+            if !is_page_file(name) { return .None }
+            let base = t3.provider.js.text(c, "baseRelativePath")
+            let a = asset_of(workspace_file(home, root, if base == "." { name.clone() } else { "$base/$name" }, .Some(base), t3.provider.js.word(c, "entryFileName") == .Some(name.clone()))?, .None)?
+            a.page = true
+            if a.mime.is_none() { a.mime = .Some(if extension_of(a.path) == "css" { "text/css" } else { "text/javascript" }) }
+            .Some(a)
+        }
+    }
+}
+
+fn number(s: str) -> Option<u64> { (try std.text.parse_u64(s)).ok() }
+
+fn icon_asset(path: str) -> Option<Asset> needs { std.sys.Fs } {
+    if !is_icon(path) { return .None }
+    let a = asset_of(path, .None)?
+    if extension_of(path) != "icns" { return .Some(a) }
+    let png = icon_in(read_part(path, (a.device, a.inode), 0, SMALL_FILE)?.view_of())?
+    .Some(Asset { len: png.len(), bytes: .Some(png), mime: .Some("image/png") })
+}

@@ -11,6 +11,9 @@ pub struct Codex {
     priv phase: CodexPhase = .New
     priv t3_thread: str
     priv resume: Option<str> = .None
+    /// While a thread is being rewound: the turn to keep, and the oldest one seen after it.
+    priv keep: str = ""
+    priv drop_from: str = ""
     /// The native thread and turn this machine drives.
     priv thread: str = ""
     priv thread_model: str = ""
@@ -32,6 +35,9 @@ pub struct Codex {
     priv dirty: Set<str>
     priv flushed_ms: u64 = 0
     priv processes: Map<str, str>
+    /// Commands of a stopped turn that may still run, by item id.
+    priv strays: Map<str, CodexStray>
+    priv strays_ms: u64 = 0
     /// Last thing each native child thread said, and what it was asked.
     priv child_text: Map<str, str>
     priv child_prompt: Map<str, str>
@@ -42,6 +48,10 @@ pub struct Codex {
     priv used: CodexUsed
 }
 
+/// `named` when Codex had told the process id, so that its list is known to hold the command.
+@derive(Copy, Eq, Show)
+struct CodexStray { until_ms: u64, named: bool }
+
 @derive(Copy, Eq, Show)
 struct CodexUsed { input: i64 = 0, cached: i64 = 0, written: i64 = 0, output: i64 = 0, reasoning: i64 = 0, children: bool = false }
 
@@ -50,12 +60,15 @@ const CODEX_FLUSH_MS: u64 = 400
 /// Only the tail of a running command's output is repeated in its updates.
 const CODEX_OUTPUT_TAIL: u64 = 65536
 const CODEX_START_DEADLINE_MS: u64 = 120000
+/// How often, and for how long, a stopped command is looked for among the running ones.
+const CODEX_STRAY_EVERY_MS: u64 = 300
+const CODEX_STRAY_FOR_MS: u64 = 5000
 
 pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
     Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
-        dirty: Set.new(), processes: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
+        dirty: Set.new(), processes: Map.new(), strays: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
         allowed: Set.new(), used: CodexUsed {}
     }
 }
@@ -80,6 +93,17 @@ fn codex_call(mut c: Codex, method: str, params: str, mut out: Out) {
 }
 
 fn codex_reply(mut out: Out, rpc: str, result: str) { out.send.push("{\"id\":$rpc,\"result\":$result}") }
+
+/// Forgets what the old process knew. Call before feeding lines from a new one.
+pub fn Codex.launched(mut c: Codex) {
+    c.phase = .New
+    c.calls.clear()
+    c.strays.clear()
+    c.turn = ""
+}
+
+/// Whether the process never got a conversation going, so that another one has to try.
+pub fn Codex.unusable(c: Codex) -> bool { c.run.is_none() && c.phase is .New }
 
 /// Starts a run, or steers the message into the active one when it has the same run id. A
 /// different run must wait until this one is over.
@@ -155,9 +179,13 @@ fn codex_load_thread(mut c: Codex, mut out: Out) {
     p.opt("model", chosen_model(t.model))
     p.raw("config", codex_thread_config(c))
     c.phase = .Loading
+    c.keep = t.resume_at.clone() ?? ""
+    c.drop_from = ""
+    if !c.keep.is_empty() && t.resume.is_some() { c.resume = t.resume.clone() }
     if c.resume is .Some(id) {
         let (policy, reviewer, _) = codex_permissions(t.runtime_mode)
         p.text("threadId", id)
+        p.flag("excludeTurns", true)
         p.raw("approvalPolicy", policy)
         p.text("approvalsReviewer", reviewer)
         // A load takes a mode, not a policy; anything but full access loads read-only.
@@ -297,24 +325,63 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
             c.thread = t3.provider.js.text(th, "id")
             c.thread_model = t3.provider.js.opt_text(r, "model") ?? t3.provider.js.text(th, "model")
             c.resume = .Some(c.thread.clone())
-            c.phase = .Ready
-            out.emit(.SessionStarted { native_id: c.thread.clone() })
-            codex_send_turn(mut c, mut out)
+            if c.keep.is_empty() { codex_loaded(mut c, mut out) } else if legacy_history(th) { codex_refused(mut c, "thread/revert", LEGACY_HISTORY, mut out) } else { codex_list_turns(mut c, "", mut out) }
         }
+        "thread/turns/list" => {
+            // Newest first, so everything before the kept turn goes.
+            for turn in t3.provider.js.list(r, "data") {
+                let id = t3.provider.js.text(turn, "id")
+                if id == c.keep {
+                    if c.drop_from.is_empty() { codex_loaded(mut c, mut out) } else {
+                        codex_call(mut c, "thread/revert", "{\"threadId\":${t3.provider.js.q(c.thread)},\"beforeTurnId\":${t3.provider.js.q(c.drop_from)}}", mut out)
+                    }
+                    return
+                }
+                c.drop_from = id
+            }
+            if t3.provider.js.word(r, "nextCursor") is .Some(next) { codex_list_turns(mut c, next, mut out) } else {
+                codex_refused(mut c, "thread/revert", "the conversation no longer holds the turn to go back to", mut out)
+            }
+        }
+        "thread/revert" => codex_loaded(mut c, mut out)
         "turn/start" => {
             // The interrupt still waits for `turn/started`.
             let id = t3.provider.js.text(t3.provider.js.sub(r, "turn"), "id")
             if c.turn.is_empty() && !c.stopping { c.turn = id }
         }
+        "thread/backgroundTerminals/list" => codex_end_strays(mut c, r, mut out)
         _ => {}
     }
+}
+
+/// Codex can only go back in threads it stores in pages. Ones from before that stay as they are.
+const LEGACY_HISTORY: str = "the thread uses legacy history, which Codex cannot go back in"
+
+fn legacy_history(thread: std.json.Value) -> bool { if t3.provider.js.word(thread, "historyMode") is .Some(mode) { mode != "paginated" } else { false } }
+
+fn codex_loaded(mut c: Codex, mut out: Out) {
+    c.keep = ""
+    c.phase = .Ready
+    out.emit(.SessionStarted { native_id: c.thread.clone() })
+    codex_send_turn(mut c, mut out)
+}
+
+fn codex_list_turns(mut c: Codex, cursor: str, mut out: Out) {
+    let p = t3.provider.js.Obj.new()
+    p.text("threadId", c.thread)
+    if !cursor.is_empty() { p.text("cursor", cursor) }
+    p.int("limit", 100)
+    p.text("sortDirection", "desc")
+    p.text("itemsView", "summary")
+    codex_call(mut c, "thread/turns/list", p.done(), mut out)
 }
 
 fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
     match method {
         // An old Codex without `config/read` still runs turns.
         "config/read" => codex_load_thread(mut c, mut out)
-        "initialize" | "thread/start" | "thread/resume" | "turn/start" => {
+        "initialize" | "thread/start" | "thread/resume" | "thread/turns/list" | "thread/revert" | "turn/start" => {
+            // Without its rewind a turn must not run: the user believes the later part is gone.
             c.phase = if method == "turn/start" { .Ready } else { .New }
             if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
                 let m = "Codex refused $method: $message"
@@ -337,6 +404,12 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
     if how is .TurnInterrupted {
         // Codex leaves an interrupted command running in the background.
         c.processes.for_each { _, pid => c_terminate(mut c.calls, mut c.next_id, c.thread, pid, mut out) }
+        // It announces a command that needs approval before it runs and never tells its process id
+        // later, so such a command has to be found by its item.
+        open.for_each { id, item =>
+            if item.kind == "command_execution" { c.strays.insert(id.clone(), CodexStray { until_ms: out.ms + CODEX_STRAY_FOR_MS, named: c.processes.contains(id) }) }
+        }
+        codex_find_strays(mut c, mut out)
     }
     for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
     c.asks.clear()
@@ -361,6 +434,32 @@ fn c_terminate(mut calls: Map<i64, str>, mut next_id: i64, thread: str, pid: str
     out.send.push("{\"id\":$id,\"method\":\"thread/backgroundTerminals/terminate\",\"params\":{\"threadId\":${t3.provider.js.q(thread)},\"processId\":${t3.provider.js.q(pid)}}}")
 }
 
+fn codex_find_strays(mut c: Codex, mut out: Out) {
+    if c.strays.len() == 0 { return }
+    c.strays_ms = out.ms
+    codex_call(mut c, "thread/backgroundTerminals/list", "{\"threadId\":${t3.provider.js.q(c.thread)}}", mut out)
+}
+
+/// Ends the commands of a stopped turn that Codex still lists, and leaves every other one alone.
+fn codex_end_strays(mut c: Codex, r: std.json.Value, mut out: Out) {
+    let listed: Set<str> = Set.new()
+    for terminal in t3.provider.js.list(r, "data") {
+        let id = t3.provider.js.text(terminal, "itemId")
+        if !c.strays.contains(id) { continue }
+        listed.insert(id.clone())
+        c_terminate(mut c.calls, mut c.next_id, c.thread, t3.provider.js.text(terminal, "processId"), mut out)
+        // Looked for once more, in case it did not end.
+        c.strays.insert(id, CodexStray { until_ms: out.ms + CODEX_STRAY_FOR_MS, named: true })
+    }
+    if t3.provider.js.word(r, "nextCursor") is .Some(next) {
+        codex_call(mut c, "thread/backgroundTerminals/list", "{\"threadId\":${t3.provider.js.q(c.thread)},\"cursor\":${t3.provider.js.q(next)}}", mut out)
+        return
+    }
+    let over: Vec<str> = []
+    c.strays.for_each { id, s => if out.ms > s.until_ms || (s.named && !listed.contains(id)) { over.push(id.clone()) } }
+    for id in over { c.strays.remove(id) }
+}
+
 /// The process is gone. An active run cannot finish any more.
 pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
     if c.run.is_none() { return }
@@ -370,8 +469,9 @@ pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
     }
 }
 
-/// Sends the merged output and plan text that arrived since the last flush.
+/// Sends the merged output and plan text that arrived since the last flush, and looks after stopped commands.
 pub fn Codex.tick(mut c: Codex, mut out: Out) {
+    if c.strays.len() > 0 && out.ms >= c.strays_ms + CODEX_STRAY_EVERY_MS { codex_find_strays(mut c, mut out) }
     if c.dirty.len() == 0 || out.ms < c.flushed_ms + CODEX_FLUSH_MS { return }
     c.flushed_ms = out.ms
     for id in c.dirty.items() {
@@ -411,6 +511,7 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
     match method {
         "turn/started" => {
             c.turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
+            out.emit(.TurnMark { native_id: c.turn.clone() })
             let early = std.mem.replace(mut c.early, [])
             if c.stopping { codex_try_interrupt(mut c, mut out) } else { for t in early { codex_steer(mut c, t, mut out) } }
         }
@@ -585,6 +686,11 @@ fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
     match t3.provider.js.text(item, "type") {
         "agentMessage" => {
             if !done { return }
+            let asked = codex_async_questions(item)
+            if !asked.is_empty() {
+                out.emit(.Request { request_id: "async:$id", kind: "user_input_request", data: asked })
+                return
+            }
             let text = t3.provider.js.text(item, "text")
             if !c.streamed.contains(id) { out.text(id, text) }
             let o = t3.provider.js.Obj.new()
@@ -924,6 +1030,29 @@ fn codex_questions(p: std.json.Value) -> str {
     let o = t3.provider.js.Obj.new()
     o.raw("questions", t3.provider.js.array(qs))
     o.opt("nativeItemId", t3.provider.js.word(p, "itemId"))
+    o.done()
+}
+
+/// Questions that Codex puts in a message and does not wait for: the turn goes on or ends, and the
+/// answer goes to it as the user's next message. `""` for an ordinary message.
+fn codex_async_questions(item: std.json.Value) -> str {
+    let asked = t3.provider.js.list(item, "questions")
+    if t3.provider.js.text(item, "delivery") != "async" || asked.is_empty() { return "" }
+    let qs: Vec<str> = []
+    for qn in asked {
+        let options: Vec<str> = []
+        for label in t3.provider.js.texts(qn, "options") { options.push("{\"label\":${t3.provider.js.q(label)},\"description\":\"\"}") }
+        let o = t3.provider.js.Obj.new()
+        o.text("id", "${qs.len()}")
+        o.text("header", "Question")
+        o.text("question", t3.provider.js.text(qn, "title"))
+        o.raw("options", t3.provider.js.array(options))
+        qs.push(o.done())
+    }
+    let o = t3.provider.js.Obj.new()
+    o.raw("questions", t3.provider.js.array(qs))
+    o.text("responseMode", "message")
+    o.text("nativeItemId", t3.provider.js.text(item, "id"))
     o.done()
 }
 

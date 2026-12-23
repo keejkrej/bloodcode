@@ -1,0 +1,529 @@
+/// Asks a small model for a thread's title or a branch's name, in a call of its own that has no tools
+/// or may only read. The words of the prompts are the original's.
+namespace t3.provider
+
+const TITLE_ASK: str = r#"Generate a title that will help the user recognize this T3 Code thread weeks later.
+Return JSON with keys title and needsRefinement.
+Set needsRefinement to true only if the subject is still unknown, such as an unresolved link, "fix this", or an unexplained attachment. Otherwise set it to false.
+
+Before answering, silently reduce the request to:
+- Subject: What system, feature, or problem is this really about?
+- Outcome: What does the user ultimately want to understand or change?
+- Incidental instructions: What only describes how the agent should do the work?
+
+Title the subject and outcome. Discard incidental instructions.
+
+Editorial rules:
+"#
+const TITLE_STYLE: str = r#"- Write a natural, specific sidebar label in the user's language, in sentence case. Aim for 24 characters and 2-4 words.
+- Before shortening, identify what would make a similar title wrong. Keep that distinction: the affected platform rather than the working one, an exact code name, or both sides of a comparison. Use “vs” for a true comparison.
+- Omit the project even if spaced differently. Cut generic verbs, process words, and redundant modifiers first. Go longer to keep meaning. Never clip a word or use ellipses."#
+const TITLE_STYLE_OWN: str = "- Follow the user's title instructions at the end of this prompt. Where they conflict with these rules, including on length and format, they win."
+const TITLE_RULES: str = r#"
+- Capture the umbrella goal when the request lists several symptoms or steps.
+- When asked about thread behavior, never include the referenced titles' topics. "[Fix login] why didn't this thread start?" means "Thread startup failure". Use linked topics only for requests about that work.
+- Name the product change, not the mock, plan, report, branch, or PR used to produce it.
+- Models, subagents, tools, output formats, and monitoring instructions do not belong in the title unless they are themselves the topic.
+- For reviews, name what is being reviewed and the relevant concern. Avoid generic titles such as "Review PR 123" when linked or attached context reveals the subject.
+- For research, name the question domain rather than the requested research process.
+- Do not claim the work is complete.
+- Do not copy and truncate the user's message.
+"#
+const TITLE_RULES_END: str = r#"
+- Use attached images as primary context for UI issues.
+- When a URL or attachment is the only source of the subject, use available tools to inspect it directly.
+- Local git history is not evidence of what a linked PR or issue is about. Never title the thread after branch names, commit messages, or merged commits found in the checkout.
+- If a linked PR or issue cannot be read, fall back to the user's stated action plus its number, such as "PR 8588 takeover". This is the one case where a PR or issue number belongs in the title."#
+const TITLE_SCHEMA: str = r#"{"type":"object","properties":{"title":{"type":"string"},"needsRefinement":{"type":"boolean"}},"required":["title","needsRefinement"],"additionalProperties":false}"#
+const BRANCH_SCHEMA: str = r#"{"type":"object","properties":{"branch":{"type":"string"}},"required":["branch"],"additionalProperties":false}"#
+const TEXT_LIMIT_S: u64 = 180
+const MCP_LIST_LIMIT_S: u64 = 10
+/// The agent waits for a new branch, so its name must not take long.
+const BRANCH_LIMIT_S: u64 = 20
+
+/// What it takes to ask for names. Plain data, so it can go to any thread.
+pub struct Namer { home: str, around: Surroundings, statuses: str }
+
+/// `home` is T3 Code's home, and `statuses` what [[Registry.statuses]] says.
+pub fn Namer.new(home: str, around: Surroundings, statuses: str) -> Namer { Namer { home: home.clone(), around: around.clone(), statuses: statuses.clone() } }
+
+/// Sees the providers as they are now, so take a new one for each name.
+pub fn Workspace.namer(w: Workspace) -> Namer { Namer.new(w.registry.home, w.registry.around, w.registry.statuses()) }
+
+/// The message that a thread or branch is named after.
+pub struct NameAsk {
+    pub project_id: str
+    /// The project's name, which a title leaves out.
+    pub project_title: str = ""
+    /// The thread's folder. It must exist.
+    pub cwd: str
+    pub message: str
+    /// The message's attachments as it has them, a JSON array.
+    pub attachments: str = "[]"
+}
+
+@derive(Eq, Show)
+pub struct Title {
+    pub text: str
+    /// The message does not say what it is about yet. A later one can give a better title.
+    pub vague: bool = false
+}
+
+@derive(Eq, Show)
+pub struct NoName { pub operation: str, pub detail: str }
+
+/// As `TextGenerationError`.
+pub fn NoName.json(e: NoName) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "TextGenerationError")
+    o.text("operation", e.operation)
+    o.text("detail", e.detail)
+    o.done()
+}
+
+/// A title for a thread's first message. It waits for a model, up to three minutes.
+pub fn Namer.title(n: Namer, a: NameAsk) -> Title needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
+    let settings = project_settings(n.home, a.project_id)
+    let made = n.ask("generateThreadTitle", a, writer_of(settings, false), title_prompt(a, t3.provider.js.text(settings, "threadTitleInstructions")), TITLE_SCHEMA, TEXT_LIMIT_S)?
+    let text = clean_title(t3.provider.js.text(made, "title"))
+    if std.text.ascii_lower_str(text) == "title" { fail NoName { operation: "generateThreadTitle", detail: "The model returned the placeholder title \"title\"." } }
+    Title { text, vague: t3.provider.js.flag(made, "needsRefinement") }
+}
+
+/// A name for the branch of a thread's first message, with the prefix that the settings ask for. It
+/// waits for a model, up to 20 seconds. Whether a branch of that name exists is not checked.
+pub fn Namer.branch(n: Namer, a: NameAsk) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
+    let settings = project_settings(n.home, a.project_id)
+    let made = n.ask("generateBranchName", a, writer_of(settings, true), branch_prompt(a, settings), BRANCH_SCHEMA, BRANCH_LIMIT_S)?
+    let name = finish_branch(t3.provider.js.text(made, "branch"), settings)
+    if name.is_empty() { fail NoName { operation: "generateBranchName", detail: "The model returned no name." } }
+    name
+}
+
+/// The branch name that a title gives by itself, for a title somebody chose. Nothing when the settings
+/// want a model's name, or when the title has letters that a branch name would lose.
+pub fn Namer.branch_from_title(n: Namer, project_id: str, title: str) -> Option<str> needs { std.sys.Fs } {
+    let settings = project_settings(n.home, project_id)
+    if naming_mode(settings) != "static" { return .None }
+    .Some(finish_branch(title_branch(title)?, settings))
+}
+
+/// The settings with what the project overrides.
+fn project_settings(home: str, project: str) -> std.json.Value needs { std.sys.Fs } {
+    let all = t3.provider.js.parse((try std.sys.Fs.read_text(wire.Paths.under(home).settings)).ok() ?? "") ?? .Null
+    let own = t3.provider.js.sub(t3.provider.js.sub(all, "projectSettingsOverrides"), project)
+    let o = t3.provider.js.Obj.new()
+    for key in ["textGenerationModelSelection", "sourceControlWriterModelSelection", "threadTitleInstructions", "branchNamingMode", "branchNamePrefix", "branchNameInstructions"] {
+        o.raw(key, if own.get_view(key) is .Some(x) { x.encode() } else { t3.provider.js.raw(all, key, "null") })
+    }
+    t3.provider.js.parse(o.done()) ?? .Null
+}
+
+struct Writer { instance: str = "codex", model: str = "gpt-6-luna", options: str = r#"[{"id":"reasoningEffort","value":"low"}]"# }
+
+fn writer_of(settings: std.json.Value, branch: bool) -> Writer {
+    for key in if branch { ["sourceControlWriterModelSelection", "textGenerationModelSelection"] } else { ["textGenerationModelSelection", ""] } {
+        let v = t3.provider.js.sub(settings, key)
+        if t3.provider.js.word(v, "instanceId") is .Some(instance) && t3.provider.js.word(v, "model") is .Some(model) { return Writer { instance, model, options: t3.provider.js.raw(v, "options", "[]") } }
+    }
+    Writer {}
+}
+
+fn status_of(statuses: str, id: str) -> std.json.Value {
+    for p in t3.provider.js.items(t3.provider.js.parse(statuses) ?? .Null) { if t3.provider.js.text(p, "instanceId") == id { return p.clone() } }
+    .Null
+}
+
+/// Whether a provider certainly cannot answer. One that was not checked yet gets its chance.
+fn is_out(status: std.json.Value) -> bool {
+    t3.provider.js.text(status, "status") == "error" && (!t3.provider.js.flag(status, "installed") || t3.provider.js.text(t3.provider.js.sub(status, "auth"), "status") == "unauthenticated")
+}
+
+fn is_writer(i: Instance) -> bool { i.enabled && i.missing_secrets.is_empty() && (i.driver == "codex" || i.driver == "claudeAgent") }
+
+/// The chosen writer, or another provider's usual one when the chosen one cannot work.
+fn usable_writer(w: Writer, instances: Vec<Instance>, statuses: str) -> Option<(Instance, Writer)> {
+    for i in instances { if i.id == w.instance && is_writer(i) && !is_out(status_of(statuses, i.id)) { return .Some((i.clone(), Writer { instance: w.instance.clone(), model: listed_model(i, w, statuses), options: w.options.clone() })) } }
+    for i in instances {
+        let s = status_of(statuses, i.id)
+        if i.id == w.instance || !is_writer(i) || t3.provider.js.text(s, "status") == "error" || !t3.provider.js.flag(s, "installed") { continue }
+        let usual = Writer { instance: i.id.clone(), model: if i.driver == "codex" { "gpt-6-luna" } else { "claude-haiku-5-5" }, options: "[]" }
+        return .Some((i.clone(), Writer { instance: usual.instance.clone(), model: listed_model(i, usual, statuses), options: "[]" }))
+    }
+    .None
+}
+
+/// Codex refuses models that the account does not have, so one of those gives way to its default.
+fn listed_model(i: Instance, w: Writer, statuses: str) -> str {
+    let models = t3.provider.js.list(status_of(statuses, i.id), "models")
+    if i.driver != "codex" || models.is_empty() || models.any({ m => t3.provider.js.text(m, "slug") == w.model }) { return w.model.clone() }
+    for m in models { if t3.provider.js.flag(m, "isDefault") { return t3.provider.js.text(m, "slug") } }
+    t3.provider.js.text(models[0], "slug")
+}
+
+fn Namer.ask(n: Namer, operation: str, a: NameAsk, wanted: Writer, prompt: str, schema: str, seconds: u64) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
+    let until = std.sys.Clock.now() + seconds * 1_000_000_000
+    let no = NoName { operation: operation.clone(), detail: "" }
+    let (i, w) = usable_writer(wanted, load_instances(n.home, n.around.user_home), n.statuses)
+        ?? fail no.because("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.")
+    let program = find_binary(i.binary, n.around.path) ?? fail no.because("`${i.binary}` is required but not available on PATH.")
+    let env = instance_env(i, n.around, n.home)
+    if i.driver == "codex" { ask_codex(n.home, program, env, i, a, w, prompt, schema, images_of(n.home, a.attachments), until, no)? }
+    else { ask_claude(n.home, program, env, a, w, prompt, schema, images_of(n.home, a.attachments), until, no)? }
+}
+
+fn NoName.because(e: NoName, detail: str) -> NoName { NoName { operation: e.operation.clone(), detail: detail.clone() } }
+
+fn images_of(home: str, attachments: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for a in t3.provider.js.items(t3.provider.js.parse(attachments) ?? .Null) {
+        if t3.provider.js.text(a, "type") != "image" { continue }
+        let path = t3.orch.attachment_path(wire.Paths.under(home).attachments_dir, t3.orch.J.stored(a.encode()))
+        if (try std.sys.Fs.exists(path)).ok() ?? false { out.push(path) }
+    }
+    out
+}
+
+struct Said { code: Option<i64>, out: str, err: str }
+
+/// Runs a program with `input` until it ends, or stops it with everything it started.
+fn converse_once(program: str, args: Vec<str>, env: Vec<str>, cwd: str, input: str, until: u64) -> Option<Said> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.env = .Some(env.clone())
+    cmd.cwd = cwd.clone()
+    let child = (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())).ok()?
+    let outbox = std.bytes.Bytes.new()
+    outbox.push_str(input)
+    let said = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let sent: u64 = 0
+    let open = true
+    let ended = false
+    while !ended && std.sys.Clock.now() < until && said.len() < 8_000_000 && errors.len() < 8_000_000 {
+        if open {
+            if sent < outbox.len() { match (try child.write_some(outbox.view_of()[sent..outbox.len()])) { .Ok(n) => sent += n, .Err(e) => if e.kind != .WouldBlock && e.kind != .TimedOut { sent = outbox.len() } } }
+            if sent >= outbox.len() { child.close_stdin(); open = false }
+        }
+        match (try child.read_stdout_within(mut said, if open { 1_000_000 } else { 100_000_000 })) {
+            .Ok(n) => if n == 0 { ended = true }
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { ended = true }
+        }
+        let _ = try child.read_stderr_within(mut errors, 0)
+    }
+    if open { child.close_stdin() }
+    let code: Option<i64> = if !ended { .None } else { match (try child.wait_within(3_000_000_000)).ok() ?? .None { .Some(.Code { code }) => .Some(code.to_i64()), .Some(.Signal { number }) => .Some(128 + number.to_i64()), _ => .None } }
+    let _ = try child.read_stderr_within(mut errors, 0)
+    child.abort()
+    .Some(Said { code, out: std.text.from_utf8_lossy(said.view_of()), err: std.text.from_utf8_lossy(errors.view_of()) })
+}
+
+const NO_APPS: [str; 6] = ["--config", "features.connectors=false", "--config", "features.plugins=false", "--config", "features.apps=false"]
+
+/// What of an instance's own launch arguments also suits a single question.
+fn kept_args(all: Vec<str>, switches: Vec<str>, values: Vec<str>) -> Vec<str> {
+    let off = ["apps", "connectors", "plugins", "hooks", "codex_hooks"]
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        let a = all[i]
+        i += 1
+        let split = std.text.splitn(a, "=", 2)
+        if switches.contains(a) { out.push(a.clone()) } else if values.contains(a) {
+            if i >= all.len() || all[i].starts_with("-") { continue }
+            if a != "--enable" || !off.any({ o => o == all[i] }) { out.push(a.clone()); out.push(all[i].clone()) }
+            i += 1
+        } else if split.len() == 2 && values.contains(split[0]) && !(split[0] == "--enable" && off.any({ o => o == split[1] })) { out.push(a.clone()) }
+    }
+    out
+}
+
+/// The flags that turn off `names`. Codex splits keys at dots, so only plain names have a flag each.
+fn servers_off(names: Vec<str>) -> (str, Vec<str>) {
+    let table: Vec<str> = []
+    let flags: Vec<str> = []
+    for n in names {
+        table.push("${t3.provider.js.q(n)}={enabled=false}")
+        if !n.contains(".") && !n.contains("=") { flags.push("--config"); flags.push("mcp_servers.$n.enabled=false") }
+    }
+    ("mcp_servers={${std.text.join(table, ",")}}", flags)
+}
+
+/// The arguments of `codex exec`, which reads the prompt from its input.
+fn codex_exec_args(launch: Vec<str>, servers: Vec<str>, w: Writer, operation: str, schema: str, answer: str, images: Vec<str>) -> Vec<str> {
+    let own = kept_args(launch, ["--strict-config", "--oss"], ["--config", "-c", "--enable", "--disable", "--local-provider", "--profile", "-p"])
+    let (table, flags) = servers_off(servers)
+    let out: Vec<str> = ["exec"]
+    if !servers.is_empty() { out.push("--config"); out.push(table.clone()) }
+    for a in own { out.push(a.clone()) }
+    for a in NO_APPS { out.push(a.clone()) }
+    // A table among the user's own arguments replaces ours and could turn servers back on.
+    if !servers.is_empty() && own.any({ a => a.contains("mcp_servers") }) { out.push("--config"); out.push(table.clone()) }
+    for a in flags { out.push(a.clone()) }
+    for a in ["--ephemeral", "--thread-source", if operation == "generateThreadTitle" { "thread_title" } else { "branch_name" }, "--skip-git-repo-check", "-s", "read-only", "--model"] { out.push(a.clone()) }
+    out.push(w.model.clone())
+    let effort = option(w.options, "reasoningEffort") ?? "low"
+    for c in ["model_reasoning_effort=${t3.provider.js.q(effort)}", "features.codex_hooks=false", "features.hooks=false"] { out.push("--config"); out.push(c.clone()) }
+    if !own.contains("--strict-config") { out.push("--config"); out.push("daybreak=false") }
+    if option(w.options, "serviceTier") is .Some(t) { out.push("--config"); out.push("service_tier=${t3.provider.js.q(t)}") }
+    for a in ["--output-schema", schema.clone(), "--output-last-message", answer.clone()] { out.push(a.clone()) }
+    for i in images { out.push("--image"); out.push(i.clone()) }
+    out.push("-")
+    out
+}
+
+fn ask_codex(home: str, program: str, env: Vec<str>, i: Instance, a: NameAsk, w: Writer, prompt: str, schema: str, images: Vec<str>, until: u64, no: NoName) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
+    // A server of the user's could act on the prompt, so all are turned off by name.
+    let list = kept_args(i.launch_args, [], ["--config", "-c", "--enable", "--disable", "--profile", "-p"])
+    for x in NO_APPS { list.push(x.clone()) }
+    for x in ["mcp", "list", "--json"] { list.push(x.clone()) }
+    let listed = converse_once(program, list, env, a.cwd, "", std.num.min<u64>(until, std.sys.Clock.now() + MCP_LIST_LIMIT_S * 1_000_000_000))
+    let known: Option<std.json.Value> = if listed is .Some(l) && l.code == .Some(0) { t3.provider.js.parse(l.out) } else { .None }
+    let found = known ?? fail no.because("Codex could not list its MCP servers to turn them off for this request.")
+    if !found.is_array() { fail no.because("Codex could not list its MCP servers to turn them off for this request.") }
+    let servers: Vec<str> = []
+    for s in t3.provider.js.items(found) { if t3.provider.js.flag(s, "enabled") { servers.push(t3.provider.js.text(s, "name")) } }
+    // Codex cannot write where a link is on the way, as in some temporary folders.
+    let caches = std.path.join(home, "caches")
+    if (try std.sys.Fs.make_dir_all(caches)).is_err() { fail no.because("Failed to write temp file") }
+    let place = "${(try std.sys.Fs.resolve(caches)).ok() ?? caches}/name-${t3.config.uuid()}"
+    if (try std.sys.Fs.create_dir_mode(place, 0o700)).is_err() { fail no.because("Failed to write temp file") }
+    defer { let _ = try std.sys.Fs.remove_tree(place) }
+    if (try std.sys.Fs.write_atomic("$place/schema.json", std.bytes.of_str(schema))).is_err() { fail no.because("Failed to write temp file") }
+    let args = codex_exec_args(i.launch_args, servers, w, no.operation, "$place/schema.json", "$place/answer.json", images)
+    let said = converse_once(program, args, env, a.cwd, prompt, until) ?? fail no.because("Failed to spawn Codex CLI process")
+    let code = said.code ?? fail no.because("Codex CLI request timed out.")
+    if code != 0 { fail no.because("Codex CLI command failed: ${reason_in(said.err, said.out, code)}") }
+    let text = (try std.sys.Fs.read_text("$place/answer.json")).ok() ?? fail no.because("Failed to read Codex output file.")
+    let v = t3.provider.js.parse(text) ?? fail no.because("Codex returned invalid structured output.")
+    if v.is_object() { v } else { fail no.because("Codex returned invalid structured output.") }
+}
+
+fn reason_in(first: str, second: str, code: i64) -> str {
+    let text = if first.trim().is_empty() { t3.vcs.own(second.trim()) } else { t3.vcs.own(first.trim()) }
+    if text.is_empty() { "exit code $code" } else if text.len() > 2000 { cut_to(text, 2000) } else { text }
+}
+
+fn claude_print_args(w: Writer, schema: str, stream: bool, managed: bool) -> Vec<str> {
+    let out: Vec<str> = ["-p"]
+    for a in if stream { ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].to_vec() } else { ["--output-format", "json"].to_vec() } { out.push(a.clone()) }
+    for a in ["--json-schema", schema.clone(), "--model", w.model.clone()] { out.push(a.clone()) }
+    let effort = option(w.options, "effort") ?? ""
+    let ultra = effort == "ultracode" || option(w.options, "ultracode") == .Some("true")
+    if ultra { effort = "xhigh" }
+    if !effort.is_empty() && effort != "ultrathink" { out.push("--effort"); out.push(effort) }
+    let s = t3.provider.js.Obj.new()
+    s.flag("disableAllHooks", true)
+    if option(w.options, "thinking") is .Some(t) { s.flag("alwaysThinkingEnabled", t == "true") }
+    if option(w.options, "fastMode") == .Some("true") { s.flag("fastMode", true) }
+    if ultra { s.flag("ultracode", true) }
+    for a in ["--settings", s.done(), "--tools", "", "--disable-slash-commands", "--no-session-persistence"] { out.push(a.clone()) }
+    // Claude Code refuses this flag where an administrator manages its servers.
+    if !managed { out.push("--strict-mcp-config") }
+    for a in ["--permission-mode", "dontAsk"] { out.push(a.clone()) }
+    out
+}
+
+fn ask_claude(home: str, program: str, env: Vec<str>, a: NameAsk, w: Writer, prompt: str, schema: str, images: Vec<str>, until: u64, no: NoName) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { NoName } {
+    // Claude Code keeps an entry for every folder it ever ran in, so titles share one.
+    let cwd = if no.operation == "generateThreadTitle" { std.path.join(wire.Paths.under(home).base_dir, "caches/claude-title") } else { a.cwd.clone() }
+    if no.operation == "generateThreadTitle" && (try std.sys.Fs.make_dir_all(cwd)).is_err() { fail no.because("Failed to create title directory") }
+    let managed = ["/Library/Application Support/ClaudeCode/managed-mcp.json", "/etc/claude-code/managed-mcp.json"].any({ p => (try std.sys.Fs.exists(p)).ok() ?? false })
+    let blocks = image_blocks(images)
+    loop {
+        let stream = !blocks.is_empty()
+        let input = if stream { "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${t3.provider.js.q(prompt)}},${std.text.join(blocks, ",")}]}}\n" } else { prompt.clone() }
+        let said = converse_once(program, claude_print_args(w, schema, stream, managed), env, cwd, input, until) ?? fail no.because("Failed to spawn Claude CLI process")
+        let code = said.code ?? fail no.because("Claude CLI request timed out.")
+        let last = claude_print_result(said.out)
+        if code == 0 {
+            let made = t3.provider.js.sub(last, "structured_output")
+            if made.is_object() { return made }
+            fail no.because("Claude returned invalid structured output.")
+        }
+        // Some models take no images. The words alone still give a name.
+        if stream { blocks = []; continue }
+        fail no.because("Claude CLI command failed: ${reason_in(t3.provider.js.text(last, "result"), if said.err.trim().is_empty() { said.out } else { said.err }, code)}")
+    }
+}
+
+/// The result message in what `claude -p` printed: one object, a list, or a message on each line.
+fn claude_print_result(text: str) -> std.json.Value {
+    let lines = t3.vcs.own(text.trim()).split("\n")
+    let last = t3.vcs.own(lines[lines.len() - 1])
+    let whole = if t3.provider.js.parse(text) is .Some(v) { v } else { t3.provider.js.parse(last) ?? .Null }
+    if !whole.is_array() { return whole }
+    let found: std.json.Value = .Null
+    for m in t3.provider.js.items(whole) { if t3.provider.js.text(m, "type") == "result" { found = m.clone() } }
+    found.clone()
+}
+
+fn title_prompt(a: NameAsk, instructions: str) -> str {
+    let own = t3.vcs.own(instructions.trim())
+    let name = t3.vcs.own(a.project_title.trim())
+    let avoid = "quotes, labels, filler, and trailing punctuation"
+    let project = if name.is_empty() { "- Avoid project names already visible in the UI, $avoid." } else { "- Never include the project name (${t3.provider.js.q(name)}); the UI already shows it next to the title. Avoid $avoid." }
+    let out = "$TITLE_ASK${if own.is_empty() { TITLE_STYLE } else { TITLE_STYLE_OWN }}$TITLE_RULES$project$TITLE_RULES_END\n\nUser message:\n${middle_cut(a.message, 8000)}"
+    if !own.is_empty() { out = "$out\n\nTitle instructions from the user:\n${end_cut(own, 20_000)}" }
+    let files = file_lines(a.attachments)
+    if files.is_empty() { out } else { "$out\n\nAttachment metadata:\n$files" }
+}
+
+fn file_lines(attachments: str) -> str {
+    let out: Vec<str> = []
+    for f in t3.provider.js.items(t3.provider.js.parse(attachments) ?? .Null) { out.push("- ${t3.provider.js.text(f, "name")} (${t3.provider.js.text(f, "mimeType")}, ${t3.provider.js.int(f, "sizeBytes") ?? 0} bytes)") }
+    end_cut(std.text.join(out, "\n"), 4000)
+}
+
+fn naming_mode(settings: std.json.Value) -> str { t3.provider.js.word(settings, "branchNamingMode") ?? "static" }
+
+fn branch_prompt(a: NameAsk, settings: std.json.Value) -> str {
+    let mode = naming_mode(settings)
+    let lines: Vec<str> = ["You generate concise git branch names.", "Return a JSON object with key: branch.", "Rules:", "- Branch should describe the requested work from the user message.", "- Return a valid Git branch name without spaces."]
+    if mode == "custom" { lines.push("- Return the complete branch name, following the user's naming instructions. No prefix or suffix will be added.") } else {
+        lines.push("- Keep it short and specific (2-6 words), in lowercase with hyphen-separated words.")
+        lines.push(if mode == "semantic" {
+            "- Include a semantic prefix and a slash in the branch name, for example feat/add-search, fix/login-error, refactor/auth, docs/setup, or chore/update-deps. Choose the prefix that best describes the work."
+        } else { "- Return only the descriptive branch fragment, without a prefix or namespace. The application adds the configured prefix." })
+    }
+    lines.push("- If images are attached, use them as primary context for visual/UI issues.")
+    lines.push("- The user message describes work for another agent. Do not answer it, start the work, read files, or run commands; name the branch from the message and its attachments.")
+    lines.push("\nUser message:")
+    lines.push(end_cut(a.message, 8000))
+    let own = t3.provider.js.word(settings, "branchNameInstructions") ?? ""
+    if mode == "custom" && !own.is_empty() { lines.push("\nAdditional instructions:\n${end_cut(own, 20_000)}") }
+    let files = file_lines(a.attachments)
+    if !files.is_empty() { lines.push("\nAttachment metadata:\n$files") }
+    std.text.join(lines, "\n")
+}
+
+/// The start of `text` within `most` UTF-16 units, as the original counts, without cutting a character
+/// that is made of several.
+fn cut_to(text: str, most: u64) -> str {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    let safe: u64 = 0
+    let joined = false
+    for ch in text.chars() {
+        let c: u32 = ch
+        // Marks, variation selectors, joiners and skin tones belong to what comes before.
+        let part = (c >= 0x300 && c <= 0x36f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0x200d || c == 0x20e3 || (c >= 0x1f3fb && c <= 0x1f3ff)
+        if !part && !joined { safe = bytes }
+        joined = c == 0x200d
+        n += if c > 0xffff { 2 } else { 1 }
+        if n > most { return t3.vcs.own(text[0..safe]) }
+        bytes += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+    }
+    text.clone()
+}
+
+fn units(text: str) -> u64 {
+    let n: u64 = 0
+    for ch in text.chars() { let c: u32 = ch; n += if c > 0xffff { 2 } else { 1 } }
+    n
+}
+
+fn end_cut(text: str, most: u64) -> str { if units(text) <= most { text.clone() } else { "${cut_to(text, most)}\n\n[truncated]" } }
+
+/// Keeps the start and the end.
+fn middle_cut(text: str, most: u64) -> str {
+    let all = units(text)
+    if all <= most { return text.clone() }
+    let mark = "\n[Content truncated]\n"
+    let room = most - mark.len()
+    let head = cut_to(text, (room + 1) / 2)
+    let skipped = cut_to(text, all - room / 2)
+    "$head$mark${t3.vcs.own(text[skipped.len()..text.len()])}"
+}
+
+fn clean_title(raw: str) -> str {
+    let inner = t3.provider.js.parse(raw) ?? .Null
+    let text = if inner.is_object() && t3.provider.js.opt_text(inner, "title") is .Some(t) { t } else { raw.clone() }
+    let line = t3.vcs.own(t3.vcs.own(text.trim()).split("\n")[0].trim())
+    for quote in ["'", "\"", "`"] {
+        if line.len() >= 2 && line.starts_with(quote) && line.ends_with(quote) && !line[1..line.len() - 1].contains(quote) { line = t3.vcs.own(line[1..line.len() - 1].trim()); break }
+    }
+    let words: Vec<str> = []
+    for w in std.text.replace(line, "\t", " ").split(" ") { if !w.is_empty() { words.push(t3.vcs.own(w)) } }
+    let done = std.text.join(words, " ")
+    if done.is_empty() { "New thread" } else if units(done) <= 120 { done } else { "${t3.vcs.own(cut_to(done, 117).trim())}..." }
+}
+
+const LATIN: str = "AAAAAA.CEEEEIIIIDNOOOOO.OUUUUY..aaaaaa.ceeeeiiiidnooooo.ouuuuy.yAaAaAaCcCcCcCcDdDdEeEeEeEeEeGgGgGgGgHhHhIiIiIiIiIi..JjKkqLlLlLl..LlNnNnNn.NnOoOoOo..RrRrRrSsSsSsSsTtTtTtUuUuUuUuUuUuWwYyYZzZzZzs"
+
+/// Latin letters without their marks, in lower case. Other letters stay.
+fn plain_letters(text: str) -> str {
+    let out = ""
+    for ch in text.chars() {
+        let c: u32 = ch
+        let at = if c >= 0xc0 && c < 0xc0 + LATIN.len().to_u32() { (c - 0xc0).to_u64() } else { LATIN.len() }
+        let two = match c { 0xc6 | 0xe6 => "ae", 0xde | 0xfe => "th", 0xdf | 0x1e9e => "ss", 0x152 | 0x153 => "oe", 0x132 | 0x133 => "ij", 0x149 => "n", _ => "" }
+        if !two.is_empty() { out.push(two) } else if c >= 0x300 && c <= 0x36f { continue } else if at < LATIN.len() && LATIN.byte(at) != '.' { out.push(LATIN[at..at + 1]) }
+        else if c == 0x1a0 || c == 0x1a1 { out.push("o") } else if c == 0x1af || c == 0x1b0 { out.push("u") }
+        // Vietnamese
+        else if c >= 0x1ea0 && c <= 0x1ef9 { out.push(if c <= 0x1eb7 { "a" } else if c <= 0x1ec7 { "e" } else if c <= 0x1ecb { "i" } else if c <= 0x1ee3 { "o" } else if c <= 0x1ef1 { "u" } else { "y" }) }
+        else { out.push_scalar(ch) }
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// A branch name's descriptive part out of any text.
+fn branch_words(raw: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(plain_letters(t3.vcs.own(raw.trim()))) {
+        if b == '\'' || b == '"' || b == '`' { continue }
+        let keep = std.text.is_ascii_alnum(b) || b == '/' || b == '_' || b == '-'
+        let c: u8 = if keep { b } else { '-' }
+        // Runs of slashes or of dashes count as one, and none may lead.
+        let last: u8 = if out.len() == 0 { 0 } else { out.view_of()[out.len() - 1] }
+        if (c == '/' || c == '-') && c == last { continue }
+        if out.len() == 0 && !std.text.is_ascii_alnum(c) { continue }
+        out.push_byte(c)
+    }
+    let text = trim_separators(out.into_str_lossy())
+    let short = trim_separators(t3.vcs.own(text[0..std.num.min<u64>(text.len(), 64)]))
+    if short.is_empty() { "update" } else { short }
+}
+
+fn trim_separators(s: str) -> str {
+    let end = s.len()
+    while end > 0 && (s.byte(end - 1) == '/' || s.byte(end - 1) == '_' || s.byte(end - 1) == '-') { end -= 1 }
+    t3.vcs.own(s[0..end])
+}
+
+fn finish_branch(raw: str, settings: std.json.Value) -> str {
+    let mode = naming_mode(settings)
+    if mode == "custom" { return t3.vcs.own(raw.trim()) }
+    let name = branch_words(raw)
+    if mode != "static" { return name }
+    let parts: Vec<str> = []
+    for part in (t3.provider.js.opt_text(settings, "branchNamePrefix") ?? "t3").split("/") {
+        let clean = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(part) {
+            let c: u8 = if std.text.is_ascii_alnum(b) || b == '_' { b } else { '-' }
+            if c != '-' || (clean.len() > 0 && clean.view_of()[clean.len() - 1] != '-') { clean.push_byte(c) }
+        }
+        let text = clean.into_str_lossy()
+        if text.ends_with("-") { text = t3.vcs.own(text[0..text.len() - 1]) }
+        if !text.is_empty() { parts.push(text) }
+    }
+    parts.push(name)
+    std.text.join(parts, "/")
+}
+
+/// At most 40 characters, cut after a whole word.
+fn title_branch(title: str) -> Option<str> {
+    let any = false
+    for ch in plain_letters(title).chars() {
+        let c: u32 = ch
+        if c >= 'a' && c <= 'z' { any = true }
+        // Beyond ASCII, dashes, quotes and arrows are no letters; most else is.
+        if c > 0xff && !(c >= 0x2000 && c <= 0x2bff) && !(c >= 0x3000 && c <= 0x3004) && c < 0x1f000 { return .None }
+    }
+    if !any { return .None }
+    let name = std.text.replace(branch_words(title), "/", "-")
+    if name.len() <= 40 { return .Some(name) }
+    let end: u64 = 40
+    while end > 0 && name.byte(end) != '-' { end -= 1 }
+    .Some(t3.vcs.own(name[0..if end == 0 { 40 } else { end }]))
+}
