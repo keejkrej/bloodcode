@@ -34,6 +34,11 @@ against the other side's assumptions.
 4. Never print or commit tokens or secrets. Real provider calls: only a trivial prompt, in a temp
    directory, on the cheapest model, a few times at most.
 5. Don't push, publish, or change files outside your checkout and temp directories.
+6. A check with a real provider approves only the exact command it asked for and declines every
+   other request. It never runs with full access. Agents read this machine's own instructions and
+   can reach its open terminals and apps: one check approved everything, and the agent typed into
+   a live terminal pane. If an agent looks for terminals, sessions or apps outside the test
+   folder, stop the turn.
 
 ## Areas
 
