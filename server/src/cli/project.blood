@@ -1,0 +1,167 @@
+/// `t3 project`: adds, removes and renames projects through the running server.
+namespace t3.cli
+
+const TRACKED_MAX: u64 = 128
+const NAME_MAX: u64 = 128
+
+struct Project { id: str, title: str, root: str, archived: bool, folders: Vec<std.json.Value> }
+
+fn stop(message: str) -> Failed { Failed { message: message.clone() } }
+
+pub fn run_project(args: Args) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { Failed } {
+    if args.get("dev-url") is .Some(_) { fail stop("--dev-url is not implemented in this t3.") }
+    let word = args.rest[0]
+    if args.command == "project add" {
+        // An empty path would mean the current folder, which nobody named.
+        if word.trim().is_empty() { fail stop("Project path cannot be empty.") }
+        for folder in args.all("track") { if folder.trim().is_empty() { fail stop("--track folder path cannot be empty.") } }
+    }
+    let paths = wire.Paths.under(base_dir_of(args, .None))
+    let offline = "is not implemented without a running server in this t3 yet. Nothing was changed. Start the server, then run this again."
+    if t3.config.running(paths) is .None { fail stop("t3 ${args.command} $offline") }
+    let db = open_home(paths)?
+    defer sqlite.Db.close(move db)
+    let v = visit(paths, db, t3.auth.standard_scopes())? ?? fail stop("t3 ${args.command} $offline")
+    defer leave(db, v)
+    let projects = active_projects(v)?
+    say(match args.command {
+        "project add" => add(v, projects, word, args)?
+        "project remove" => remove(v, projects, word, args.has("force"))?
+        _ => rename(v, projects, word, args.rest[1])?
+    })
+    0
+}
+
+/// Sends a request that must be answered, and returns what a refusal says.
+fn answer_of(v: Visit, move request: http.ClientRequest) -> (u16, std.json.Value) needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    match v.ask(move request)? {
+        .Answer { status, body } => (status, body)
+        .Refused => fail stop("The T3 Code server at ${v.origin} is running but refused the connection, so nothing was changed. Retry, or restart the server and retry.")
+    }
+}
+
+fn active_projects(v: Visit) -> Vec<Project> needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let (status, body) = answer_of(v, http.ClientRequest.get("${v.origin}/api/projects"))?
+    if status != 200 { fail turned_down(status, body) }
+    let out: Vec<Project> = []
+    for p in t3.config.items_of(t3.config.get(body, "projects") ?? .Null) {
+        if t3.config.get_str(p, "deletedAt") is .Some(_) { continue }
+        out.push(Project {
+            id: t3.config.get_str(p, "id") ?? "", title: t3.config.get_str(p, "title") ?? "", root: t3.config.get_str(p, "workspaceRoot") ?? ""
+            archived: t3.config.get_str(p, "archivedAt") is .Some(_)
+            folders: t3.config.items_of(t3.config.get(p, "trackedFolders") ?? .Null)
+        })
+    }
+    out
+}
+
+fn mutate(v: Visit, kind: str, project: str, fields: str) -> (u16, std.json.Value) needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let command = "{\"type\":\"$kind\",\"commandId\":\"${t3.config.uuid()}\",\"projectId\":${json_text(project)}$fields}"
+    answer_of(v, http.ClientRequest.post("${v.origin}/api/projects/mutate").with_json_body(command))?
+}
+
+fn title_for(root: str, given: Option<str>) -> str fails { Failed } {
+    if given is .Some(t) {
+        if t.trim().is_empty() { fail stop("Project title cannot be empty.") }
+        return t.trim().clone()
+    }
+    nonblank(.Some(std.path.file_name(root) ?? "")) ?? "project"
+}
+
+fn folder_name(path: str) -> str {
+    let name = nonblank(.Some(std.path.file_name(path) ?? path)) ?? "folder"
+    let out = ""
+    let n: u64 = 0
+    for c in name.chars() { if n == NAME_MAX { break }; std.text.push_char(mut out, c); n += 1 }
+    out.trim().clone()
+}
+
+fn add(v: Visit, projects: Vec<Project>, word: str, args: Args) -> str needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let root = absolute(word)
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(root)
+    let stat = found ?? fail stop("Workspace root does not exist: $root")
+    if !(stat.kind is .Dir) { fail stop("Workspace root is not a directory: $root") }
+    if root.trim_end().len() != root.len() { fail stop("Project paths cannot end in whitespace. Rename the folder before adding it.") }
+    let named: Vec<(str, str)> = []
+    for folder in args.all("track") {
+        let path = absolute(folder)
+        if named.find_index(|n| n.0 == path) is .None { named.push((path.clone(), folder_name(path))) }
+    }
+    if projects.find_index(|p| p.root == root) is .Some(i) {
+        if !projects[i].archived { fail stop("An active project already exists for '$root'.") }
+        return restore(v, projects[i], root, named, args.get("title"))?
+    }
+    let title = title_for(root, args.get("title"))?
+    let folders = folder_list([], named)?
+    let id = t3.config.uuid()
+    let tail = if named.is_empty() { "" } else { ",\"trackedFolders\":$folders" }
+    let (status, body) = mutate(v, "project.create", id, ",\"title\":${json_text(title)},\"workspaceRoot\":${json_text(root)}$tail")?
+    if status != 200 { fail turned_down(status, body) }
+    let also = if named.is_empty() { "" } else { " It also covers ${named.len()} other ${folders_word(named.len())}." }
+    "Added project $id ($title) at $root.$also"
+}
+
+/// Adding an archived project's folder brings the project back, with the folders it already had.
+fn restore(v: Visit, p: Project, root: str, named: Vec<(str, str)>, title: Option<str>) -> str needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let kept: Vec<(str, str)> = []
+    for f in p.folders {
+        if t3.config.get_bool(f, "discovered") != .Some(true) { kept.push((t3.config.get_str(f, "path") ?? "", t3.config.get_str(f, "name") ?? "")) }
+    }
+    let fresh: Vec<(str, str)> = []
+    for n in named { if kept.find_index(|k| k.0 == n.0) is .None { fresh.push(n.clone()) } }
+    let new_title: Option<str> = if title is .Some(_) { .Some(title_for(root, title)?) } else { .None }
+    let fields = ",\"archived\":false"
+    if new_title is .Some(t) { fields = "$fields,\"title\":${json_text(t)}" }
+    let folders = folder_list(kept, fresh)?
+    if !fresh.is_empty() { fields = "$fields,\"trackedFolders\":$folders" }
+    let (status, body) = mutate(v, "project.update", p.id, fields)?
+    if status != 200 { fail turned_down(status, body) }
+    let also = if fresh.is_empty() { "" } else { " It now also covers ${fresh.len()} more ${folders_word(fresh.len())}." }
+    "Unarchived project ${p.id} (${new_title ?? p.title}) at $root.$also"
+}
+
+fn folders_word(n: u64) -> str { if n == 1 { "folder" } else { "folders" } }
+
+fn folder_list(kept: Vec<(str, str)>, added: Vec<(str, str)>) -> str fails { Failed } {
+    let count = kept.len() + added.len()
+    if count > TRACKED_MAX { fail stop("--track names $count folders, but a project tracks at most $TRACKED_MAX.") }
+    let out: Vec<str> = []
+    for (path, name) in kept { out.push("{\"path\":${json_text(path)},\"name\":${json_text(name)}}") }
+    for (path, name) in added { out.push("{\"path\":${json_text(path)},\"name\":${json_text(name)}}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The project `word` names, by id or by folder. A folder that is gone still names its project.
+fn target(projects: Vec<Project>, word: str) -> Project needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    if word.trim().is_empty() { fail stop("Project identifier cannot be empty.") }
+    for p in projects { if p.id == word.trim() { return p.clone() } }
+    let root = absolute(word)
+    for p in projects { if p.root == root { return p.clone() } }
+    // A project may have been added through a symlink, while a shell reports the real folder.
+    let real = std.sys.Fs.resolve(root) ?? root
+    let same: Vec<Project> = []
+    let roots: Vec<str> = []
+    for p in projects { if (std.sys.Fs.resolve(p.root) ?? p.root.clone()) == real { same.push(p.clone()); roots.push(p.root.clone()) } }
+    if same.is_empty() { fail stop("No active project found for '$word'.") }
+    if same.len() > 1 { fail stop("'${word.trim()}' matches several projects (${std.text.join(roots, ", ")}). Use a project id or one of those paths.") }
+    same[0].clone()
+}
+
+fn remove(v: Visit, projects: Vec<Project>, word: str, force: bool) -> str needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let p = target(projects, word)?
+    let (status, body) = mutate(v, "project.delete", p.id, ",\"force\":$force")?
+    if t3.config.get_str(body, "reason") == .Some("project_not_empty") {
+        fail stop("Project ${p.id} (${p.title}) is not empty. Pass --force to remove it and its threads.")
+    }
+    if status != 200 { fail turned_down(status, body) }
+    "Removed project ${p.id} (${p.title})."
+}
+
+fn rename(v: Visit, projects: Vec<Project>, word: str, title: str) -> str needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let p = target(projects, word)?
+    let next = title_for(p.root, .Some(title.clone()))?
+    if next == p.title { return "Project ${p.id} is already named $next." }
+    let (status, body) = mutate(v, "project.update", p.id, ",\"title\":${json_text(next)}")?
+    if status != 200 { fail turned_down(status, body) }
+    "Renamed project ${p.id} to $next."
+}

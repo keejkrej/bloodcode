@@ -1,0 +1,105 @@
+/// What the short commands share: opening a home, and changing it through the server that owns it.
+namespace t3.cli
+
+const CLI_SESSION_TTL_MS: i64 = 120_000
+
+/// Prints a value as the original does: two spaces a level, and a blank line after.
+fn say_json(compact: str) needs { std.sys.Stdio } { say("${std.json.format_pretty(compact) ?? compact}\n") }
+
+fn refused_by(e: t3.auth.Refusal) -> Failed {
+    let why = match e { .Internal(detail) => detail.clone(), _ => "$e" }
+    Failed { message: "Cannot read or change access: $why" }
+}
+
+/// Opens the home's database, creating a new home first. One this build does not know is refused.
+fn open_home(paths: wire.Paths) -> sqlite.Db needs { sqlite.Raw, std.sys.Fs } fails { Failed } {
+    try {
+        t3.config.prepare_home(paths)?
+        t3.config.prepare_database(paths)?
+    } catch {
+        t3.config.Refused { message, code } => fail Failed { message, code }
+        std.sys.IoError { kind, .. } => fail Failed { message: "Cannot prepare ${paths.base_dir}: $kind" }
+    }
+    let db = sqlite.Db.open(paths.db, .ReadWrite) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
+    let _ = try db.script("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+    move db
+}
+
+fn signing_key(paths: wire.Paths) -> Vec<u8> needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    t3.config.secret(paths, "server-signing-key") catch { _ => fail Failed { message: "Cannot read the signing key in ${paths.secrets_dir}." } }
+}
+
+/// A short session on the home's running server, for one change.
+struct Visit { origin: str, token: str, session: str }
+
+enum Reply {
+    Answer { status: u16, body: std.json.Value }
+    /// The request reached no server, so it changed nothing.
+    Refused
+}
+
+/// Signs in to the home's running server, or `None` when it has none.
+fn visit(paths: wire.Paths, db: sqlite.Db, scopes: Vec<str>) -> Option<Visit>
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failed }
+{
+    let running = t3.config.running(paths) ?? return .None
+    let key = signing_key(paths)?
+    let client = t3.auth.Client { label: .Some("t3 cli"), device: "bot" }
+    let made = t3.auth.issue_session(db, key, "cli", "bearer-access-token", scopes, client, .Nothing, t3.config.now_ms(), CLI_SESSION_TTL_MS) catch { e => fail refused_by(e) }
+    .Some(Visit { origin: running.origin, token: made.token, session: made.session.id })
+}
+
+fn leave(db: sqlite.Db, v: Visit) needs { sqlite.Raw, std.sys.Clock } { let _ = try t3.auth.revoke_session(db, .None, v.session, t3.config.now_ms()) }
+
+/// Sends a request to a T3 server on this machine or network, which speaks plain HTTP. The
+/// program's own client refuses both, so nothing else can send credentials in the clear.
+fn fetch(move request: http.ClientRequest) -> Result<http.ClientResponse, http.ClientError> needs { std.sys.Host, http.HostLookup } {
+    provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        try http.Client.execute(request)
+    }
+}
+
+/// Sends one request. Without an answer the change may have been made, so that is an error.
+fn Visit.ask(v: Visit, move request: http.ClientRequest) -> Reply needs { std.sys.Host, http.HostLookup } fails { Failed } {
+    let silent = Failed { message: "The T3 Code server at ${v.origin} did not reply, so the change may or may not have been made. Check the current state before you retry." }
+    let signed = (move request).with_bearer(v.token) catch { _ => fail Failed { message: "Cannot sign in to the T3 Code server." } }
+    let sent = fetch(signed.with_timeout(http.ClientTimeout { total_ms: 30_000 }))
+    let answer = match sent {
+        .Ok(r) => r
+        .Err(e) => match e {
+            .Request { kind, .. } => match kind {
+                .Connect { .. } | .Dns { .. } => return Reply.Refused
+                .Timeout { phase } if phase is .Connect => return Reply.Refused
+                _ => fail silent
+            }
+            _ => fail silent
+        }
+    }
+    let text = answer.text() ?? ""
+    Reply.Answer { status: answer.status, body: t3.config.parse(text) ?? .Null }
+}
+
+/// Takes the home for a change made without a server, so that none starts midway.
+/// `refused` is the origin of a server that is recorded but did not answer.
+fn hold_home(paths: wire.Paths, refused: Option<str>) -> sqlite.Db needs { sqlite.Raw, std.sys.Fs, std.sys.Process } fails { Failed } {
+    t3.config.own_home(paths) catch { t3.config.Refused { message, code } => {
+        if refused is .Some(origin) {
+            fail Failed { message: "The T3 Code server at $origin is running but refused the connection, so nothing was changed. Retry, or restart the server and retry." }
+        }
+        fail Failed { message, code }
+    } }
+}
+
+/// Lets the home go again. Holding it proved that a recorded server is gone, so its record goes too.
+fn release_home(paths: wire.Paths, move lock: sqlite.Db) needs { sqlite.Raw, std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(paths.runtime_state)
+    sqlite.Db.close(move lock)
+}
+
+/// Why a server turned a request down.
+fn turned_down(status: u16, body: std.json.Value) -> Failed {
+    match t3.config.get_str(body, "code") {
+        .Some(code) => Failed { message: "Server request failed ($code, trace ${t3.config.get_str(body, "traceId") ?? "unknown"})." }
+        .None => Failed { message: "Server request failed with undeclared status $status." }
+    }
+}
