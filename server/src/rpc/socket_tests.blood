@@ -1,0 +1,121 @@
+namespace t3.rpc
+
+fn open_socket(ack_window: u64, parts: bool) -> Socket {
+    let session = t3.auth.Session { id: "s", subject: "one-time-token", method: "bearer-access-token", scopes: [], issued_ms: 0, expires_ms: 1 }
+    Socket.new(7, Upgrade { session, ack_window, parts }, 0)
+}
+
+fn from_client(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let mask: [u8; 4] = [1u8, 2u8, 3u8, 4u8]
+    http.ws_encode_frame_into(mut out, true, http.WS_OPCODE_TEXT, std.bytes.of_str(text), .Some(mask))
+    out
+}
+
+/// Texts written since the last call.
+fn written(mut s: Socket) -> Vec<str> {
+    let out: Vec<str> = []
+    while (http.ws_decode_frame(s.tx.view_of(), MAX_MESSAGE)) is .Frame { frame, consumed } {
+        out.push(std.text.from_utf8(frame.payload.clone()) ?? "?")
+        s.tx.consume(consumed)
+    }
+    out
+}
+
+fn tell(mut s: Socket, text: str) -> Vec<Arrived> { s.receive(from_client(text).view_of(), 0) }
+
+test "requests are read from fragments and split reads" {
+    let s = open_socket(1, false)
+    let bytes = from_client(wire.rpc.request("1", "server.probe", "{}"))
+    assert s.receive(bytes.view_range(0, 5), 0).is_empty()
+    assert s.receive(bytes.view_range(5, bytes.len()), 0) == [Arrived.Request { id: "1", tag: "server.probe", payload: "{}" }]
+    let mask: [u8; 4] = [9u8, 8u8, 7u8, 6u8]
+    let text = wire.rpc.ping()
+    let cut = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut cut, false, http.WS_OPCODE_TEXT, std.bytes.of_str(text[0..4]), .Some(mask))
+    http.ws_encode_frame_into(mut cut, true, http.WS_OPCODE_CONTINUATION, std.bytes.of_str(text[4..text.len()]), .Some(mask))
+    assert s.receive(cut.view_of(), 0).is_empty()
+    assert written(mut s) == [wire.rpc.pong()]
+}
+
+test "a stream sends one chunk per Ack unless a window was agreed" {
+    let s = open_socket(1, false)
+    let _ = tell(mut s, wire.rpc.request("1", "terminal.list", "{}"))
+    for n in 0..3 { assert s.send("1", wire.rpc.chunk("1", "[$n]"), 0) }
+    assert s.send("1", wire.rpc.success("1", "null"), 0)
+    assert written(mut s) == [wire.rpc.chunk("1", "[0]")]
+    let _ = tell(mut s, wire.rpc.ack("1"))
+    assert written(mut s) == [wire.rpc.chunk("1", "[1]")]
+    let _ = tell(mut s, wire.rpc.ack("1"))
+    // The Exit needs no Ack of its own.
+    assert written(mut s) == [wire.rpc.chunk("1", "[2]"), wire.rpc.success("1", "null")]
+    assert !s.send("1", wire.rpc.chunk("1", "[9]"), 0)
+}
+
+test "an agreed window lets eight chunks out and frees four per Ack" {
+    let s = open_socket(4, false)
+    let _ = tell(mut s, wire.rpc.request("1", "terminal.list", "{}"))
+    for n in 0..20 { let _ = s.send("1", wire.rpc.chunk("1", "[$n]"), 0) }
+    assert written(mut s).len() == 8
+    let _ = tell(mut s, wire.rpc.ack("1"))
+    assert written(mut s).len() == 4
+}
+
+test "terminal output is limited by its size and one Ack frees one chunk" {
+    let s = open_socket(4, false)
+    let _ = tell(mut s, wire.rpc.request("1", "terminal.attach", "{}"))
+    let big = std.text.repeat("x", 40_000)
+    for _ in 0..4 { let _ = s.send("1", big, 0) }
+    assert written(mut s).len() == 2
+    let _ = tell(mut s, wire.rpc.ack("1"))
+    assert written(mut s).len() == 1
+}
+
+test "an interrupt ends the request as the original does" {
+    let s = open_socket(1, false)
+    let _ = tell(mut s, wire.rpc.request("5", "subscribeServerConfig", "{}"))
+    assert tell(mut s, wire.rpc.interrupt("5")) == [Arrived.Interrupt { id: "5", tag: "subscribeServerConfig" }]
+    assert written(mut s) == [r#"{"_tag":"Exit","requestId":"5","exit":{"_tag":"Failure","cause":[{"_tag":"Interrupt","fiberId":0}]}}"#]
+    assert !s.send("5", wire.rpc.chunk("5", "[]"), 0)
+    assert tell(mut s, wire.rpc.interrupt("5")).is_empty()
+}
+
+test "large messages go out in marked parts that never cut a character" {
+    let s = open_socket(1, true)
+    let _ = tell(mut s, wire.rpc.request("1", "a", "{}"))
+    let text = wire.rpc.success("1", "\"${std.text.repeat("é漢", 30_000)}\"")
+    assert s.send("1", text, 0)
+    let parts = written(mut s)
+    assert parts.len() == 4
+    let whole = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        assert parts[i].len() <= PART_BYTES && parts[i] != "?"
+        let marked = std.bytes.of_str(parts[i])[0] == PART_MARK
+        assert marked == (i + 1 < parts.len())
+        whole.push_str(if marked { parts[i][1..parts[i].len()] } else { parts[i] })
+    }
+    assert whole.into_str_lossy() == text
+}
+
+test "nonsense is answered or refused without ending the server" {
+    let s = open_socket(1, false)
+    assert tell(mut s, "{nope").is_empty()
+    assert tell(mut s, r#"{"_tag":"Bogus"}"#).is_empty()
+    let said = written(mut s)
+    assert said.len() == 2 && said[0].contains("\"Defect\"") && said[1].contains("Unknown request tag: Bogus")
+    assert !s.closing
+    // Unmasked frames are a protocol error.
+    let bare = std.bytes.Bytes.new()
+    http.ws_encode_frame_into(mut bare, true, http.WS_OPCODE_TEXT, std.bytes.of_str("{}"), .None)
+    assert s.receive(bare.view_of(), 0).is_empty()
+    assert s.closing
+}
+
+test "a quiet socket gets a heartbeat after twenty seconds" {
+    let s = open_socket(1, false)
+    s.heartbeat(19_999)
+    assert written(mut s).is_empty()
+    s.heartbeat(20_000)
+    s.heartbeat(20_001)
+    assert written(mut s) == [wire.rpc.pong()]
+}

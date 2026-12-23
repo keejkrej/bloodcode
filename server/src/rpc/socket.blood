@@ -1,0 +1,241 @@
+/// One client's `/ws` connection as a value: bytes in, requests out, replies back to bytes. The
+/// hub does the reading and writing, so all of the protocol is testable without a socket.
+namespace t3.rpc
+
+/// The longest message a client may send.
+const MAX_MESSAGE: u64 = 104_857_600
+/// Unsent output a slow client may pile up before it is dropped. It reconnects and resyncs.
+const MAX_HELD: u64 = 134_217_728
+/// Chunks a stream may have in flight before it waits for an Ack.
+const MAX_PENDING_CHUNKS: u64 = 8
+const MAX_PENDING_BYTES: u64 = 65_536
+/// A message is cut into parts of this size, so a slow link shows signs of life between them.
+const PART_BYTES: u64 = 49_152
+const PART_MARK: u8 = 0x1e
+const HEARTBEAT_MS: i64 = 20_000
+
+/// What the upgrade request settled.
+pub struct Upgrade {
+    pub session: t3.auth.Session
+    /// Chunks one Ack covers, 1 to 4.
+    pub ack_window: u64 = 1
+    pub parts: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Arrived {
+    Request { id: str, tag: str, payload: str }
+    /// The client no longer wants this request's output.
+    Interrupt { id: str, tag: str }
+}
+
+/// How much of a stream may be in flight.
+@derive(Copy, Eq)
+enum Window { One, Chunks, Bytes }
+
+struct Stream {
+    request: str
+    tag: str
+    window: Window
+    sent: std.VecDeque<u64> = std.VecDeque.new()
+    in_flight: u64 = 0
+    waiting: std.VecDeque<str> = std.VecDeque.new()
+}
+
+pub struct Socket {
+    pub id: u64
+    pub session: t3.auth.Session
+    ack_window: u64
+    parts: bool
+    rx: std.bytes.Bytes
+    /// The pieces of a fragmented message so far.
+    text: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `tx` the socket took.
+    pub taken: u64 = 0
+    streams: Vec<Stream> = []
+    held: u64 = 0
+    wrote_ms: i64
+    /// Set when the connection must end once `tx` is out.
+    pub closing: bool = false
+}
+
+pub fn Socket.new(id: u64, move up: Upgrade, now: i64) -> Socket {
+    let Upgrade { session, ack_window, parts } = move up
+    Socket { id, session, ack_window, parts, rx: std.bytes.Bytes.new(), wrote_ms: now }
+}
+
+fn window_of(tag: str, ack_window: u64) -> Window {
+    match tag {
+        "terminal.attach" | "terminal.observe" => .Bytes
+        "subscribeServerConfig" | "orchestration.subscribeShell" | "orchestration.subscribeThread" => .Chunks
+        _ => if ack_window > 1 { .Chunks } else { .One }
+    }
+}
+
+fn Stream.is_full(s: Stream) -> bool {
+    match s.window {
+        .One => s.sent.len() >= 1
+        .Chunks => s.sent.len() >= MAX_PENDING_CHUNKS
+        .Bytes => s.sent.len() >= 64 || s.in_flight >= MAX_PENDING_BYTES
+    }
+}
+
+/// Requests still open here, for telling their handlers that the client left.
+pub fn Socket.open_requests(s: Socket) -> Vec<Arrived> {
+    let out: Vec<Arrived> = []
+    for stream in s.streams { out.push(.Interrupt { id: stream.request.clone(), tag: stream.tag.clone() }) }
+    out
+}
+
+fn Socket.close_with(mut s: Socket, code: u16) {
+    if s.closing { return }
+    let body: [u8; 2] = [(code / 256).to_u8(), (code % 256).to_u8()]
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_CLOSE, body[0..2], .None)
+    s.closing = true
+}
+
+/// Ends the connection because its session did.
+pub fn Socket.end(mut s: Socket) { s.close_with(1000) }
+
+/// Takes bytes the client sent and returns the requests they complete.
+pub fn Socket.receive(mut s: Socket, bytes: [u8], now: i64) -> Vec<Arrived> {
+    let out: Vec<Arrived> = []
+    if s.closing { return out }
+    s.rx.push_bytes(bytes)
+    let at: u64 = 0
+    while !s.closing {
+        match http.ws_decode_frame(s.rx.view_range(at, s.rx.len()), MAX_MESSAGE) {
+            .Incomplete => break
+            .TooLarge { .. } => s.close_with(1009)
+            .Malformed => s.close_with(1002)
+            .Frame { frame, consumed } => {
+                at += consumed
+                s.frame(frame, mut out, now)
+            }
+        }
+    }
+    s.rx.consume(std.num.min(at, s.rx.len()))
+    out
+}
+
+fn Socket.frame(mut s: Socket, frame: http.WsFrame, mut out: Vec<Arrived>, now: i64) {
+    // RFC 6455 has a server refuse a client that does not mask.
+    if !frame.masked { s.close_with(1002); return }
+    match frame.opcode {
+        8 => s.close_with(1000)
+        9 => { http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None); s.wrote_ms = now }
+        10 => ()
+        _ => {
+            if s.text.len() + frame.payload.len() > MAX_MESSAGE { s.close_with(1009); return }
+            s.text.push_bytes(frame.payload.view_of())
+            if frame.fin {
+                let text = (try std.bytes.to_str(s.text.view_of())).ok()
+                s.text.clear()
+                match text {
+                    .Some(t) => s.message(t, mut out, now)
+                    .None => s.close_with(1007)
+                }
+            }
+        }
+    }
+}
+
+fn Socket.message(mut s: Socket, text: str, mut out: Vec<Arrived>, now: i64) {
+    let messages: Result<Vec<wire.rpc.FromClient>, std.json.Bad> = try wire.rpc.decode_client(text)
+    match messages {
+        .Err(_) => s.write("{\"_tag\":\"Defect\",\"defect\":{\"name\":\"SyntaxError\",\"message\":\"The message is not an RPC message\"}}", now)
+        .Ok(list) => for m in list {
+            match m {
+                .Request { id, tag, payload } => {
+                    s.forget(id)
+                    s.streams.push(Stream { request: id.clone(), tag: tag.clone(), window: window_of(tag, s.ack_window) })
+                    out.push(.Request { id: id.clone(), tag: tag.clone(), payload: payload.clone() })
+                }
+                .Ack { id } => s.acked(id, now)
+                .Interrupt { id } => {
+                    if s.find(id) is .Some(i) {
+                        out.push(.Interrupt { id: id.clone(), tag: s.streams[i].tag.clone() })
+                        s.forget(id)
+                        s.write("{\"_tag\":\"Exit\",\"requestId\":${std.json.encode<str>(id)},\"exit\":{\"_tag\":\"Failure\",\"cause\":[{\"_tag\":\"Interrupt\",\"fiberId\":0}]}}", now)
+                    }
+                }
+                .Ping => s.write(wire.rpc.pong(), now)
+                .Other { tag } => if tag != "Eof" { s.write("{\"_tag\":\"Defect\",\"defect\":${std.json.encode<str>("Unknown request tag: $tag")}}", now) }
+            }
+        }
+    }
+}
+
+fn Socket.find(s: Socket, request: str) -> Option<u64> {
+    for i in 0..s.streams.len() { if s.streams[i].request == request { return .Some(i) } }
+    .None
+}
+
+fn Socket.forget(mut s: Socket, request: str) {
+    if s.find(request) is .Some(i) {
+        while s.streams[i].waiting.pop_front() is .Some(text) { s.held -= text.len() }
+        let _ = s.streams.try_remove(i)
+    }
+}
+
+fn Socket.acked(mut s: Socket, request: str, now: i64) {
+    let i = s.find(request) ?? return
+    // Byte-counted streams take one Ack per chunk, so a big chunk cannot free too much.
+    let covers = if s.streams[i].window is .Chunks { s.ack_window } else { 1 }
+    for _ in 0..covers {
+        if s.streams[i].sent.pop_front() is .Some(size) { s.streams[i].in_flight -= size }
+    }
+    s.pump(i, now)
+}
+
+fn is_exit(text: str) -> bool { text.starts_with("{\"_tag\":\"Exit\"") }
+
+/// Writes what the window allows. An Exit takes no Ack, so it only waits its turn.
+fn Socket.pump(mut s: Socket, i: u64, now: i64) {
+    while s.streams[i].waiting.front() is .Some(next) {
+        let last = is_exit(next)
+        if !last && s.streams[i].is_full() { return }
+        let text = s.streams[i].waiting.pop_front() ?? return
+        s.held -= text.len()
+        s.write(text, now)
+        if last { s.forget(s.streams[i].request.clone()); return }
+        s.streams[i].sent.push_back(text.len())
+        s.streams[i].in_flight += text.len()
+    }
+}
+
+/// Queues a handler's message. `false` means the client is not waiting for this request, so its
+/// handler should stop.
+pub fn Socket.send(mut s: Socket, request: str, text: str, now: i64) -> bool {
+    if s.closing { return true }
+    let i = s.find(request) ?? return false
+    s.held += text.len()
+    s.streams[i].waiting.push_back(text.clone())
+    s.pump(i, now)
+    if s.held + s.tx.len() - s.taken > MAX_HELD { s.close_with(1013) }
+    true
+}
+
+pub fn Socket.heartbeat(mut s: Socket, now: i64) {
+    if !s.closing && now - s.wrote_ms >= HEARTBEAT_MS { s.write(wire.rpc.pong(), now) }
+}
+
+fn Socket.write(mut s: Socket, text: str, now: i64) {
+    if s.closing { return }
+    s.wrote_ms = now
+    let bytes = std.bytes.of_str(text)
+    if !s.parts { http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, bytes, .None); return }
+    let from: u64 = 0
+    while bytes.len() - from > PART_BYTES - 1 {
+        let to = from + PART_BYTES - 1
+        // Back up to where a character starts.
+        while (bytes[to] & 0xc0) == 0x80 { to -= 1 }
+        let part = std.bytes.Bytes.new()
+        part.push_byte(PART_MARK)
+        part.push_bytes(bytes[from..to])
+        http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, part.view_of(), .None)
+        from = to
+    }
+    http.ws_encode_frame_into(mut s.tx, true, http.WS_OPCODE_TEXT, bytes[from..bytes.len()], .None)
+}

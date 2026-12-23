@@ -1,0 +1,180 @@
+/// Owns every open socket on one thread. RPC threads and handlers reach it through `Mail`.
+namespace t3.rpc
+
+const WAKE: u64 = 0
+const READ_BYTES: u64 = 262_144
+const TICK_NS: u64 = 1_000_000_000
+
+/// Queues for the RPC threads. Calls whose order matters each keep to one thread.
+pub linear struct Lanes {
+    pub any: std.sync.Sink<Job>
+    pub typing: std.sync.Sink<Job>
+    pub commands: std.sync.Sink<Job>
+}
+
+pub fn Lanes.release(move l: Lanes) {
+    let Lanes { any, typing, commands } = move l
+    std.sync.Sink.release(move any)
+    std.sync.Sink.release(move typing)
+    std.sync.Sink.release(move commands)
+}
+
+fn Lanes.send(l: Lanes, tag: str, move job: Job) {
+    let _ = match tag {
+        "terminal.write" | "terminal.resize" | "terminal.clear" => l.typing.send(move job)
+        "orchestration.dispatchCommand" | "orchestration.launchThread" => l.commands.send(move job)
+        _ => l.any.send(move job)
+    }
+}
+
+struct Wired { fd: i32, socket: Socket, writing: bool = false, gone: bool = false }
+
+pub fn run_hub(live: std.sync.Shared<std.sync.Mutex<Live>>, mail: std.sync.Channel<Mail>, lanes: Lanes, mut poller: std.sys.Poller)
+    needs { sqlite.Raw, std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError }
+{
+    let wired: Vec<Wired> = []
+    let events: Vec<std.sys.PollEvent> = []
+    let running = true
+    let ticked: i64 = 0
+    while running {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+        let now = t3.config.now_ms()
+        while mail.try_recv() is .Ok(m) {
+            match m {
+                .Open { id, fd, early, up } => open_socket_here(live, mut poller, lanes, mut wired, id, fd, early, up.clone(), now)
+                .Send(frame) => deliver(lanes, mut wired, frame, now)
+                .EndSessions(ids) => for i in 0..wired.len() { if ids.contains(wired[i].socket.session.id) { wired[i].socket.end() } }
+                .Stop => {
+                    for i in 0..wired.len() { wired[i].socket.end() }
+                    running = false
+                }
+            }
+        }
+        for event in events {
+            if event.token.raw == WAKE { continue }
+            let i = wired.find_index(|w| w.socket.id == event.token.raw) ?? continue
+            if event.readable || event.hangup { read_socket(lanes, mut wired, i, now) }
+        }
+        if now - ticked >= 1000 {
+            ticked = now
+            for i in 0..wired.len() {
+                wired[i].socket.heartbeat(now)
+                if wired[i].socket.session.expires_ms <= now { wired[i].socket.end() }
+            }
+        }
+        let i: u64 = 0
+        while i < wired.len() {
+            flush(mut poller, mut wired, i)
+            if !wired[i].gone { i += 1; continue }
+            let lost = wired.try_remove(i) ?? break
+            let _ = try std.sys.Poll.deregister(mut poller, lost.fd)
+            std.sys.Net.close_quiet(std.os.from_raw(lost.fd))
+            let none = t3.core.Target { conn: lost.socket.id, request: "" }
+            lanes.send("", Job.Cancel { to: none })
+            std.sync.Shared.with_mutex(live, |mut l| l.left(lost.socket.id, lost.socket.session.id, now))
+        }
+    }
+    for w in wired { std.sys.Net.close_quiet(std.os.from_raw(w.fd)) }
+}
+
+fn open_socket_here(live: std.sync.Shared<std.sync.Mutex<Live>>, mut poller: std.sys.Poller, lanes: Lanes, mut wired: Vec<Wired>, id: u64, fd: i32, early: std.bytes.Bytes, move up: Upgrade, now: i64)
+    needs { sqlite.Raw, std.sys.Poll, std.sys.Net }
+{
+    let session = up.session.id.clone()
+    if (try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) {
+        std.sys.Net.close_quiet(std.os.from_raw(fd))
+        return
+    }
+    wired.push(Wired { fd, socket: Socket.new(id, move up, now) })
+    std.sync.Shared.with_mutex(live, |mut l| l.arrived(id, session, now))
+    let last = wired.len() - 1
+    let arrived = wired[last].socket.receive(early.view_of(), now)
+    dispatch(lanes, wired[last].socket, arrived)
+}
+
+fn dispatch(lanes: Lanes, socket: Socket, arrived: Vec<Arrived>) {
+    for a in arrived {
+        match a {
+            .Request { id, tag, payload } => lanes.send(tag, Job.Call {
+                session: socket.session.clone(), to: t3.core.Target { conn: socket.id, request: id.clone() }, tag: tag.clone(), payload: payload.clone()
+            })
+            .Interrupt { id, tag } => lanes.send(tag, Job.Cancel { to: t3.core.Target { conn: socket.id, request: id.clone() } })
+        }
+    }
+}
+
+fn deliver(lanes: Lanes, mut wired: Vec<Wired>, frame: t3.core.Frame, now: i64) {
+    let found = wired.find_index(|w| w.socket.id == frame.to.conn)
+    let wanted = match found { .Some(i) => wired[i].socket.send(frame.to.request, frame.text, now), .None => false }
+    // A cancel can overtake the call it cancels. Whatever still streams is told again.
+    if !wanted && !is_exit(frame.text) { lanes.send("", Job.Cancel { to: frame.to.clone() }) }
+}
+
+fn read_socket(lanes: Lanes, mut wired: Vec<Wired>, i: u64, now: i64) needs { std.sys.Net } {
+    let fd = std.os.from_raw(wired[i].fd)
+    let bytes = std.bytes.Bytes.new()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut bytes, READ_BYTES)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => {
+            if n == 0 { wired[i].gone = true; return }
+            let arrived = wired[i].socket.receive(bytes.view_of(), now)
+            dispatch(lanes, wired[i].socket, arrived)
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { wired[i].gone = true }
+    }
+}
+
+/// Writes what the socket takes now, and asks to hear when it takes more.
+fn flush(mut poller: std.sys.Poller, mut wired: Vec<Wired>, i: u64) needs { std.sys.Net, std.sys.Poll } {
+    if wired[i].gone { return }
+    let fd = std.os.from_raw(wired[i].fd)
+    let blocked = false
+    while !blocked && !wired[i].gone && wired[i].socket.taken < wired[i].socket.tx.len() {
+        let took: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(fd, wired[i].socket.tx, wired[i].socket.taken)
+        match took {
+            .Ok(n) => { wired[i].socket.taken += n }
+            .Err(e) => if e.kind is .WouldBlock || e.is_interrupted() { blocked = true } else { wired[i].gone = true }
+        }
+    }
+    let raw = std.os.into_raw(move fd)
+    if wired[i].socket.taken == wired[i].socket.tx.len() {
+        wired[i].socket.tx.clear()
+        wired[i].socket.taken = 0
+        if wired[i].socket.closing { wired[i].gone = true }
+    } else if wired[i].socket.taken > READ_BYTES {
+        wired[i].socket.tx.consume(wired[i].socket.taken)
+        wired[i].socket.taken = 0
+    }
+    if blocked != wired[i].writing {
+        wired[i].writing = blocked
+        let interest = std.sys.Interest.of(.Readable)
+        if blocked { interest = interest.with(.Writable) }
+        if (try std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: wired[i].socket.id }, interest)) is .Err(_) { wired[i].gone = true }
+    }
+}
+
+/// Passes handlers' messages on and wakes the hub for them. Ends when every sender is gone.
+pub fn run_forwarder(frames: std.sync.Channel<t3.core.Frame>, mail: std.sync.Sink<Mail>, waker: std.sys.Waker) {
+    while (try frames.recv()) is .Ok(frame) {
+        let _ = mail.send(Mail.Send(frame))
+        waker.wake()
+    }
+}
+
+/// One RPC thread.
+pub fn run_worker(live: std.sync.Shared<std.sync.Mutex<Live>>, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>)
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock }
+{
+    while (try jobs.recv()) is .Ok(job) {
+        match job {
+            .Call { session, to, tag, payload } => {
+                if run_call(live, out, session, to, tag, payload) is .Some(text) { let _ = out.send(t3.core.Frame { to: to.clone(), text }) }
+            }
+            .Cancel { to } => {
+                std.sync.Shared.with_mutex(live, |mut l| l.unsubscribe(to))
+                let _ = call_areas(t3.core.CANCEL, "null", to, out)
+            }
+        }
+    }
+}

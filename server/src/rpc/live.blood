@@ -1,0 +1,253 @@
+/// Everything a running server shares between its HTTP, socket and worker threads. All of it sits
+/// behind one mutex, so a subscriber's snapshot and the changes after it can never be reordered.
+namespace t3.rpc
+
+/// The version this build stands in for. Clients and the desktop app compare it.
+pub const SERVER_VERSION: str = "0.1.18-nightly.20261222.6627"
+pub const PROTOCOL: i64 = 2
+
+/// What was decided at startup and never changes.
+pub struct Setup {
+    pub paths: wire.Paths
+    pub cwd: str
+    /// As given with `--host`. Without one the server listens on 127.0.0.1 only.
+    pub host: Option<str> = .None
+    pub port: u16
+    pub origin: str
+    pub desktop: bool = false
+    pub environment_id: str
+    pub machine: Machine
+    pub cookie: str
+    /// Where older servers kept the browser session, read but never written.
+    pub old_cookie: Option<str> = .None
+    pub policy: str
+    pub client_dir: Option<str> = .None
+    pub readiness_secret: Option<str> = .None
+    pub started_ms: i64 = 0
+}
+
+/// The computer, as clients show it.
+pub struct Machine {
+    pub hostname: str
+    pub label: str
+    pub user: str
+    pub home: str
+    pub os: str
+    pub arch: str
+    pub kind: Option<str> = .None
+}
+
+/// A stream this module itself serves.
+@derive(Copy, Eq)
+pub enum Topic { Config, Lifecycle, Access }
+
+struct Subscriber { to: t3.core.Target, topic: Topic, session: str, revision: i64 = 1 }
+struct Presence { conn: u64, session: str }
+
+pub linear struct Live {
+    pub setup: Setup
+    pub db: sqlite.Db
+    pub key: Vec<u8>
+    pub desktop: t3.auth.Desktop
+    pub settings: std.json.Value
+    subscribers: Vec<Subscriber>
+    present: Vec<Presence>
+    upgrades: Vec<(u64, Upgrade)>
+    last_flight: u64
+    out: std.sync.Sink<t3.core.Frame>
+    mail: std.sync.Sink<Mail>
+    waker: std.sys.Waker
+}
+
+pub fn Live.new(move setup: Setup, move db: sqlite.Db, move key: Vec<u8>, move desktop: t3.auth.Desktop, move settings: std.json.Value, move out: std.sync.Sink<t3.core.Frame>, move mail: std.sync.Sink<Mail>, move waker: std.sys.Waker) -> Live {
+    Live { setup, db, key, desktop, settings, subscribers: [], present: [], upgrades: [], last_flight: 0, out, mail, waker }
+}
+
+pub fn Live.close(move l: Live) needs { sqlite.Raw } {
+    let Live { db, out, mail, waker, .. } = move l
+    sqlite.Db.close(move db)
+    std.sync.Sink.release(move out)
+    std.sync.Sink.release(move mail)
+    std.sys.Waker.release(move waker)
+}
+
+fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+/// The environment as clients see it before and after they connect.
+pub fn Live.environment(l: Live) -> str {
+    let s = l.setup
+    let name = (t3.config.get_str(l.settings, "environmentName") ?? "").trim().clone()
+    let label = if name.is_empty() { s.machine.label.clone() } else { name }
+    let kind = match s.machine.kind { .Some(k) => ",\"machine\":${json_str(k)}", .None => "" }
+    "{\"environmentId\":${json_str(s.environment_id)},\"label\":${json_str(label)},\"platform\":{\"os\":${json_str(s.machine.os)},\"arch\":${json_str(s.machine.arch)}$kind},\"serverVersion\":\"$SERVER_VERSION\",\"orchestrationProtocolVersion\":$PROTOCOL,\"databaseMigration\":${t3.config.MIGRATION},\"capabilities\":{$CAPABILITIES}}"
+}
+
+/// How clients may sign in here.
+pub fn Live.auth(l: Live) -> str {
+    let bootstrap = if l.setup.desktop { "desktop-bootstrap" } else { "one-time-token" }
+    "{\"policy\":\"${l.setup.policy}\",\"bootstrapMethods\":[\"$bootstrap\"],\"sessionMethods\":[\"browser-session-cookie\",\"bearer-access-token\",\"dpop-access-token\"],\"sessionCookieName\":${json_str(l.setup.cookie)},\"serverUpdateScope\":\"environment:maintain\"}"
+}
+
+pub fn Live.redacted_settings(l: Live) -> str { t3.config.text_of(t3.config.redact_settings(l.settings)) }
+
+/// The `server.getConfig` answer.
+pub fn Live.config(l: Live, now: i64) -> str needs { std.sys.Fs } {
+    let s = l.setup
+    let keys = t3.config.load_keybindings(s.paths)
+    let host = s.machine.hostname
+    let base = s.paths.base_dir
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"environment\":${l.environment()},\"auth\":${l.auth()},\"cwd\":${json_str(s.cwd)}")
+    out.push_str(",\"hostname\":${json_str(host)},\"homeDirectory\":${json_str(s.machine.home)}")
+    out.push_str(",\"keybindingsConfigPath\":${json_str(s.paths.keybindings)},\"keybindings\":${keys.keybindings},\"issues\":${keys.issues}")
+    out.push_str(",\"providers\":${t3.rpc.provider_statuses()},\"availableEditors\":[],\"remoteOpenTargets\":[],\"directEndpoints\":[]")
+    out.push_str(",\"observability\":{\"logsDirectoryPath\":${json_str(s.paths.logs_dir)},\"localTracingEnabled\":false,\"otlpTracesEnabled\":false,\"otlpMetricsEnabled\":false,\"otlpLogsEnabled\":false,\"relayTracingAllowed\":false,\"telemetry\":{\"effectiveTier\":\"off\",\"configuredTier\":\"off\",\"lockedBy\":\"environment\",\"lockDetail\":\"This server sends no telemetry\"}}")
+    out.push_str(",\"settings\":${l.redacted_settings()}$CONFIG_FLAGS")
+    out.push_str(",\"scratchWorkspaceRoot\":${json_str(std.path.join(base, "scratch"))},\"newProjectsRoot\":${json_str(std.path.join(base, "projects"))},\"serverTime\":\"${t3.config.iso(now)}\"}")
+    out.into_str_lossy()
+}
+
+/// Sends to a client that is not waiting anymore are dropped by the hub.
+fn Live.emit(l: Live, to: t3.core.Target, values: str) {
+    let _ = l.out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, values) })
+}
+
+fn lifecycle_events(l: Live) -> str {
+    let environment = l.environment()
+    let cwd = l.setup.cwd
+    let project = std.path.file_name(cwd) ?? "project"
+    "[{\"version\":1,\"sequence\":1,\"type\":\"welcome\",\"payload\":{\"environment\":$environment,\"cwd\":${json_str(cwd)},\"projectName\":${json_str(project)}}},{\"version\":1,\"sequence\":2,\"type\":\"ready\",\"payload\":{\"at\":\"${t3.config.iso(l.setup.started_ms)}\",\"environment\":$environment}}]"
+}
+
+fn Live.connected(l: Live) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in l.present { if !out.contains(p.session) { out.push(p.session.clone()) } }
+    out
+}
+
+/// Pairing links, sessions and trusted devices as `session` sees them.
+fn Live.access(l: Live, session: str, now: i64) -> str needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    let links: Vec<str> = []
+    for link in t3.auth.list_pairing_links(l.db, now)? { links.push(link.json()) }
+    let connected = l.connected()
+    let sessions: Vec<str> = []
+    for row in t3.auth.list_sessions(l.db, connected, now)? {
+        sessions.push(row.json(connected.contains(row.session.id), row.session.id == session))
+    }
+    let devices = t3.auth.list_connect_devices(l.db)?
+    "{\"pairingLinks\":[${std.text.join(links, ",")}],\"clientSessions\":[${std.text.join(sessions, ",")}],\"connectDevices\":[${std.text.join(devices, ",")}]}"
+}
+
+/// Starts a stream: its snapshot goes out before any change that follows.
+pub fn Live.subscribe(mut l: Live, to: t3.core.Target, topic: Topic, session: str, now: i64) needs { sqlite.Raw, std.sys.Fs } fails { t3.auth.Refusal } {
+    let first = match topic {
+        .Config => "[{\"version\":1,\"type\":\"snapshot\",\"config\":${l.config(now)}}]"
+        .Lifecycle => lifecycle_events(l)
+        .Access => "[{\"version\":1,\"revision\":1,\"type\":\"snapshot\",\"payload\":${l.access(session, now)?}}]"
+    }
+    l.emit(to, first)
+    l.subscribers.push(Subscriber { to: to.clone(), topic, session: session.clone() })
+}
+
+/// The client left a stream, or left altogether when `to.request` is empty.
+pub fn Live.unsubscribe(mut l: Live, to: t3.core.Target) {
+    l.subscribers.retain(|s| s.to.conn != to.conn || (!to.request.is_empty() && s.to.request != to.request))
+}
+
+fn Live.publish_config(l: Live, kind: str, payload: str) {
+    for s in l.subscribers {
+        if s.topic is .Config { l.emit(s.to, "[{\"version\":1,\"type\":\"$kind\",\"payload\":$payload}]") }
+    }
+}
+
+pub fn Live.keybindings_changed(l: Live, keys: t3.config.Resolved) { l.publish_config("keybindingsUpdated", keys.json()) }
+
+/// Replaces the settings in memory and tells every client.
+pub fn Live.settings_changed(mut l: Live, settings: std.json.Value) {
+    l.settings = settings.clone()
+    l.publish_config("settingsUpdated", "{\"settings\":${l.redacted_settings()}}")
+}
+
+/// Tells everyone watching sign-ins about one change. `payload` depends on who watches only for
+/// `current`, which marks the watcher's own session.
+fn Live.publish_access(mut l: Live, kind: str, payload: |str| -> str) {
+    for i in 0..l.subscribers.len() {
+        if !(l.subscribers[i].topic is .Access) { continue }
+        l.subscribers[i].revision += 1
+        let s = l.subscribers[i].clone()
+        l.emit(s.to, "[{\"version\":1,\"revision\":${s.revision},\"type\":\"$kind\",\"payload\":${payload(s.session)}}]")
+    }
+}
+
+pub fn Live.link_added(mut l: Live, link: t3.auth.PairingLink) {
+    if link.subject == t3.auth.STARTUP_SUBJECT { return }
+    let json = link.json()
+    l.publish_access("pairingLinkUpserted", |_: str| -> str { json.clone() })
+}
+
+pub fn Live.link_removed(mut l: Live, id: str) {
+    let json = "{\"id\":${json_str(id)}}"
+    l.publish_access("pairingLinkRemoved", |_: str| -> str { json.clone() })
+}
+
+pub fn Live.session_changed(mut l: Live, id: str, now: i64) needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    let connected = l.connected()
+    for row in t3.auth.list_sessions(l.db, connected, now)? {
+        if row.session.id != id { continue }
+        l.publish_access("clientUpserted", |own: str| -> str { row.json(connected.contains(id), own == id) })
+    }
+}
+
+/// Ends sessions everywhere: watchers hear of it and the hub closes their sockets.
+pub fn Live.sessions_ended(mut l: Live, ids: Vec<str>) {
+    if ids.is_empty() { return }
+    for id in ids {
+        let json = "{\"sessionId\":${json_str(id)}}"
+        l.publish_access("clientRemoved", |_: str| -> str { json.clone() })
+    }
+    let _ = l.mail.send(Mail.EndSessions(ids.clone()))
+    l.waker.wake()
+}
+
+/// Resends the whole picture, for changes older clients have no event for.
+pub fn Live.access_resync(mut l: Live, now: i64) needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    for i in 0..l.subscribers.len() {
+        if !(l.subscribers[i].topic is .Access) { continue }
+        l.subscribers[i].revision += 1
+        let s = l.subscribers[i].clone()
+        l.emit(s.to, "[{\"version\":1,\"revision\":${s.revision},\"type\":\"snapshot\",\"payload\":${l.access(s.session, now)?}}]")
+    }
+}
+
+pub fn Live.arrived(mut l: Live, conn: u64, session: str, now: i64) needs { sqlite.Raw } {
+    l.present.push(Presence { conn, session: session.clone() })
+    let _: Option<()> = try {
+        t3.auth.mark_connected(l.db, session, now)?
+        l.session_changed(session, now)?
+    }
+}
+
+pub fn Live.left(mut l: Live, conn: u64, session: str, now: i64) needs { sqlite.Raw } {
+    l.present.retain(|p| p.conn != conn)
+    l.unsubscribe(t3.core.Target { conn, request: "" })
+    let _: Option<()> = try l.session_changed(session, now)
+}
+
+/// Remembers what an upgrade settled until its socket is handed over.
+pub fn Live.expect_socket(mut l: Live, move up: Upgrade) -> u64 {
+    l.last_flight += 1
+    l.upgrades.push((l.last_flight, move up))
+    l.last_flight
+}
+
+/// Hands an upgraded socket to the hub. `false` leaves closing it to the caller.
+pub fn Live.socket_ready(mut l: Live, flight: u64, fd: i32, early: std.bytes.Bytes) -> bool {
+    for i in 0..l.upgrades.len() {
+        if l.upgrades[i].0 != flight { continue }
+        let (_, up) = l.upgrades.try_remove(i) ?? return false
+        let sent = l.mail.send(Mail.Open { id: flight, fd, early: early.clone(), up }) is .Ok(_)
+        l.waker.wake()
+        return sent
+    }
+    false
+}
