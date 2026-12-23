@@ -1,0 +1,512 @@
+/// The thread list: one shell row per thread, with its latest run, pending request and counts.
+namespace t3.orch
+
+fn opt_at(r: Vec<sqlite.Val>, i: u64) -> J { J.opt(r[i].opt_text()) }
+
+struct Fork { source: str, count: i64 }
+
+/// Rows each fork inherits from its direct source.
+fn fork_counts(db: sqlite.Db, ids: Vec<str>) -> Map<str, Fork> needs { sqlite.Raw } fails { ReadError } {
+    let out: Map<str, Fork> = Map.new()
+    if ids.len() == 0 { return out }
+    let forks = rows(db, SHELL_FORKS, [.Text(id_list(ids))])?
+    let limits: Map<str, i64> = Map.new()
+    for f in forks {
+        if f[4] is .Int(n) {
+            let source = f[3].text()
+            let known = limits.lookup(source) ?? 0
+            limits.insert(source, std.num.max(known, n))
+        }
+    }
+    let limit_json = J.Obj([])
+    for source in limits.keys() { limit_json.set(source, J.int(limits.lookup(source) ?? 0)) }
+    let runs = rows(db, SHELL_FORK_RUNS, [.Text(limit_json.text())])?
+    for f in forks {
+        // A fork still shows its marker when the chosen run is empty or gone.
+        let count: i64 = 1
+        if f[4] is .Int(cut) {
+            count += f[5].int()
+            let recorded = J.stored(f[1].text())
+            for r in runs {
+                if r[0].text() != f[3].text() || r[2].int() > cut { continue }
+                let inherited = match recorded {
+                    .Arr(ids) => ids.any({ id => id is .Str(s) && s == r[1].text() })
+                    _ => if r[3] is .Text(at) { at >= f[2].text() } else { true }
+                }
+                if inherited { count += r[4].int() }
+            }
+        }
+        out.insert(f[0].text(), Fork { source: f[3].text(), count })
+    }
+    out
+}
+
+fn id_list(ids: Vec<str>) -> str { J.Arr(ids.map({ s => J.Str(s.clone()) })).text() }
+
+/// The error a thread shows, from its failed turn item and its session's own last error.
+fn error_summary(failure: J, session_error: Option<str>) -> (J, J, J, J) {
+    let message = failure.str_at("message")
+    let current = session_error is .None || session_error == message
+    let class = if current { failure.copy_at("class") ?? J.Null } else { J.Null }
+    let code = if current { failure.copy_at("code") ?? J.Null } else { J.Null }
+    let resets = if current && failure.is_str("class", "usage_limit") { failure.copy_at("resetAt") ?? J.Null } else { J.Null }
+    let text = match session_error { .Some(s) => J.Str(s.clone()), .None => J.opt(message) }
+    (text, class, code, resets)
+}
+
+fn failure_of(payload: sqlite.Val) -> J {
+    let .Text(text) = payload else { return .Null }
+    let item = J.stored(text)
+    if !item.is_str("type", "error") { return .Null }
+    item.copy_at("failure") ?? J.Null
+}
+
+/// The request a thread waits on: a provider's question, or a secret or link card asking the user.
+fn pending_request(r: Vec<sqlite.Val>) -> J {
+    let request = J.Null
+    if r[29] is .Text(text) {
+        let stored = J.stored(text)
+        request = J.Obj([])
+        for key in ["id", "kind", "createdAt"] { request.set(key, stored.copy_at(key) ?? J.Null) }
+        let by_message = stored.path("responseCapability", "type") is .Some(t) && t is .Str(s) && s == "message"
+        request.set("blocking", .Bool(!by_message))
+    }
+    let card = J.Null
+    for i in [30u64, 31] {
+        let .Text(text) = r[i] else { continue }
+        let item = J.stored(text)
+        let asked = item.str_at("startedAt") ?? item.str_or("updatedAt", "")
+        if item.is_str("type", "link_request") && r[33] is .Text(user) && user > asked { continue }
+        if card.is_null() || item.str_or("updatedAt", "") > card.str_or("updatedAt", "") { card = item }
+    }
+    if card.is_null() || card.lacks("nodeId") { return request }
+    if !request.is_null() && !request.is_str("kind", "user_input") { return request }
+    let asked = card.str_at("startedAt") ?? card.str_or("updatedAt", "")
+    if !request.is_null() && asked < request.str_or("createdAt", "") { return request }
+    let out = J.Obj([])
+    out.set("id", card.copy_at("id") ?? J.Null)
+    out.set("kind", .Str("user_input"))
+    out.set("createdAt", .Str(asked))
+    out.set("blocking", .Bool(true))
+    out.set("userOnly", .Bool(true))
+    out
+}
+
+/// A scheduled run that finished without telling the user anything.
+fn is_quiet(tools: sqlite.Val) -> bool {
+    let .Text(text) = tools else { return false }
+    let .Arr(items) = J.stored(text) else { return false }
+    for tool in items {
+        let name = tool.str_or("toolName", "")
+        let output = tool.copy_at("output") ?? J.Null
+        let .Some(shown) = compact_tool_output(output, "") else { continue }
+        if shown.is_true("isError") { continue }
+        let id = t3_tool(name)
+        if (name == "execute" || id == "send_to_user") && shown.has("sentMessage") { return false }
+        if (name == "execute" || id == "html_render") && shown.has("htmlRender") { return false }
+    }
+    true
+}
+
+fn instance_history(id: str, provider_threads: Vec<J>) -> J {
+    let own = provider_threads.filter({ t => t.is_str("appThreadId", id) && t.lacks("ownerNodeId") })
+    own.sort_by_key({ t => "${t.str_or("createdAt", "")} ${t.str_or("id", "")}" })
+    let seen: Vec<str> = []
+    for t in own {
+        let instance = t.str_or("providerInstanceId", "")
+        if !seen.contains(instance) { seen.push(instance) }
+    }
+    .Arr(seen.map({ s => J.Str(s.clone()) }))
+}
+
+fn pull_requests_of(thread: J) -> J {
+    if thread.copy_at("pullRequests") is .Some(list) { return list }
+    if thread.lacks("linkedPullRequest") { return .Arr([]) }
+    let linked = thread.copy_at("linkedPullRequest") ?? J.Null
+    let url = linked.str_or("url", "")
+    let host = ""
+    for scheme in ["https://", "http://"] {
+        if after(url, scheme) is .Some(rest) {
+            let end = try { std.text.find(rest, "/")? } catch { _ => rest.len() }
+            host = std.text.ascii_lower_str(rest[0..end].clone())
+        }
+    }
+    let out = J.Obj([])
+    out.set("host", .Str(host))
+    out.set("repository", .Str(std.text.ascii_lower_str(linked.str_or("repository", ""))))
+    out.set("number", linked.copy_at("number") ?? J.int(0))
+    out.set("url", .Str(url))
+    out.set("source", .Str("manual"))
+    out.set("linkedAt", .Str("1970-01-01T00:00:00.000Z"))
+    out.set("snapshot", .Null)
+    out.set("stack", .Null)
+    .Arr([out])
+}
+
+struct Around { items: i64, visible: i64, provider_threads: Vec<J>, open: Vec<OpenItem> }
+
+fn shell_row(r: Vec<sqlite.Val>, around: Around) -> J {
+    let thread = J.stored(r[1].text())
+    thread_defaults(mut thread, r[2].text())
+    let id = r[0].text()
+    // A usage limit blocks the queue behind it, so that run stays the one shown.
+    let last_error = r[20].opt_text()
+    let blocking = failure_of(r[28])
+    let (_, block_class, _, _) = error_summary(blocking, last_error)
+    let blocked = r[22] is .Text(_) && block_class is .Str(c) && c == "usage_limit"
+    let at: u64 = if blocked { 22 } else { 5 }
+    let run_status: Option<str> = if blocked { .Some("failed") } else { r[6].opt_text() }
+    let requested = if blocked { opt_at(r, 23) } else { opt_at(r, 7) }
+    let started = if blocked { opt_at(r, 24) } else { opt_at(r, 8) }
+    let completed = if blocked { opt_at(r, 25) } else { opt_at(r, 9) }
+    let stopped = if blocked { r[26].int() == 1 } else { r[10].int() == 1 }
+    let woke = if blocked { r[27].int() == 1 } else { r[11].int() == 1 }
+    let (error, class, code, resets) = error_summary(if blocked { blocking } else { failure_of(r[21]) }, last_error)
+    let run_activity = r[16].opt_text()
+    let runless: Option<str> = match r[18].opt_text() {
+        .Some(s) => if s == "pending" { .Some("starting") } else if s is "running" | "waiting" { .Some(s) } else { .None }
+        .None => .None
+    }
+    let activity: Option<str> = match run_activity { .Some(s) => .Some(s.clone()), .None => runless }
+    let activity_at = if run_activity is .None && runless is .Some(_) { opt_at(r, 19) } else { opt_at(r, 17) }
+    let active_run = r[13].opt_text()
+    let waits = match active_run {
+        .Some(run) => r[14].text() == "running" && waits_on_threads(run, around.open)
+        .None => false
+    }
+    let active_provider = thread.str_at("activeProviderThreadId")
+    let pull_requests = pull_requests_of(thread)
+    let tasks = pending_background(run_status, around.provider_threads, around.open, active_provider, active_run is .Some(_),
+        thread.copy_at("pullRequests") ?? J.Null)
+    let agents = running_subagents(run_status, around.provider_threads, around.open, active_provider)
+    let goal = J.Null
+    for t in around.provider_threads {
+        if active_provider is .Some(p) && t.is_str("id", p) { goal = t.copy_at("goal") ?? J.Null }
+    }
+
+    let out = J.Obj([])
+    for key in ["createdBy", "creationSource", "id", "projectId", "title", "providerInstanceId", "modelSelection",
+        "runtimeMode", "interactionMode", "branch", "worktreePath"] { out.set(key, thread.copy_at(key) ?? J.Null) }
+    out.set("pullRequests", pull_requests)
+    for key in ["linkedPullRequest", "branchPullRequest", "issues", "activeOrderKey"] {
+        if thread.copy_at(key) is .Some(v) { out.set(key, v) }
+    }
+    if !thread.lacks("activeOrderKey") { out.set("activeOrderAt", thread.copy_at("activeOrderAt") ?? J.Null) }
+    for key in ["lineage", "forkedFrom", "activeProviderThreadId"] { out.set(key, thread.copy_at(key) ?? J.Null) }
+    for key in ["historyOrigin", "linkOrigin", "delegatedFrom", "workflowRun", "handoff"] {
+        if thread.copy_at(key) is .Some(v) { out.set(key, v) }
+    }
+    out.set("latestRunId", opt_at(r, at))
+    out.set("latestRunRequestedAt", requested)
+    out.set("latestRunStartedAt", started)
+    out.set("latestRunCompletedAt", completed)
+    out.set("latestRunStopRequested", .Bool(stopped))
+    out.set("latestRunBackgroundWake", .Bool(woke))
+    out.set("latestRunQuiet", .Bool(!blocked && is_quiet(r[12])))
+    out.set("activeRunId", J.opt(active_run))
+    out.set("blockedOnThreadWait", .Bool(waits))
+    if r[15].int() == 1 { out.set("handoffBlocked", .Bool(true)) }
+    out.set("activityRunStatus", J.opt(activity))
+    out.set("activityRunStartedAt", activity_at)
+    out.set("status", .Str(run_status ?? "idle"))
+    out.set("lastError", error)
+    out.set("lastErrorClass", class)
+    out.set("lastErrorCode", code)
+    out.set("usageLimitResetAt", resets)
+    out.set("pendingRuntimeRequest", pending_request(r))
+    let guests: i64 = 0
+    if thread.path("guestShare", "messages") is .Some(m) && m is .Arr(messages) {
+        for message in messages { if message.is_str("status", "pending") { guests += 1 } }
+    }
+    out.set("pendingGuestMessageCount", J.int(guests))
+    out.set("latestVisibleMessage", .Null)
+    out.set("latestUserMessageAt", opt_at(r, 32))
+    out.set("latestUserAuthoredMessageAt", opt_at(r, 33))
+    out.set("hasActionableProposedPlan", .Bool(r[34].int() == 1))
+    let holds_agent = tasks.any({ t => t.is_str("kind", "subagent") })
+    out.set("pendingBackgroundTasks", .Arr(tasks))
+    if agents > 0 || holds_agent { out.set("runningSubagentCount", J.int(agents.to_i64())) }
+    out.set("providerInstanceHistory", instance_history(id, around.provider_threads))
+    out.set("goal", goal)
+    out.set("itemCount", J.int(around.items))
+    out.set("visibleItemCount", J.int(around.visible))
+    for key in ["createdAt", "updatedAt", "archivedAt", "settledOverride", "settledAt", "unsettledAt", "snoozedUntil",
+        "snoozedAt", "pinnedAt", "autoSettleDisabledAt", "pinOrderKey"] { out.set(key, thread.copy_at(key) ?? J.Null) }
+    if !thread.lacks("group") { out.set("group", thread.copy_at("group") ?? J.Null) }
+    if thread.len_at("tags") > 0 { out.set("tags", thread.copy_at("tags") ?? J.Null) }
+    if thread.copy_at("toolOverrides") is .Some(v) { out.set("toolOverrides", v) }
+    for key in ["lastVisitedAt", "opens", "titleRegeneration", "lastTitleRegeneration", "limitRecovery", "deletedAt"] {
+        out.set(key, thread.copy_at(key) ?? J.Null)
+    }
+    out
+}
+
+fn build_shells(db: sqlite.Db, found: Vec<Vec<sqlite.Val>>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    if found.len() == 0 { return out }
+    let ids = found.map({ r => r[0].text() })
+    let forks: Vec<str> = []
+    let running: Vec<str> = []
+    for r in found {
+        if r[3].int() == 1 { forks.push(r[0].text()) }
+        if r[14].text() == "running" { running.push(r[13].text()) }
+    }
+    let inherited = fork_counts(db, forks)?
+    let counts: Map<str, i64> = Map.new()
+    for c in rows(db, SHELL_ITEM_COUNTS, [.Text(id_list(ids))])? { counts.insert(c[0].text(), c[1].int()) }
+    let provider_threads: Map<str, Vec<J>> = Map.new()
+    for p in rows(db, SHELL_PROVIDER_THREADS, [.Text(id_list(ids))])? { provider_threads.push_entry(p[0].text(), J.stored(p[1].text())) }
+    let open: Map<str, Vec<OpenItem>> = Map.new()
+    for i in rows(db, SHELL_PENDING_ITEMS, [.Text(id_list(ids)), .Text(id_list(running))])? {
+        open.push_entry(i[0].text(), OpenItem { item: J.stored(i[1].text()), instance: i[2].opt_text(), owed: i[3].int() == 1 })
+    }
+    for r in found {
+        let id = r[0].text()
+        let items = counts.lookup(id) ?? 0
+        let visible = items
+        let seen: Vec<str> = []
+        let at = id.clone()
+        while !seen.contains(at) {
+            let .Some(fork) = inherited.lookup(at) else { break }
+            seen.push(at)
+            visible += fork.count
+            at = fork.source
+        }
+        out.push(shell_row(r, Around {
+            items, visible, provider_threads: provider_threads.lookup(id) ?? [], open: open.lookup(id) ?? [],
+        }))
+    }
+    out
+}
+
+/// The shells of every thread that is not deleted, least recently updated first.
+pub fn read_shells(db: sqlite.Db) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    build_shells(db, rows(db, SHELL_THREADS, [])?)?
+}
+
+/// The shells of some threads. Missing and deleted ones are left out.
+pub fn read_shells_of(db: sqlite.Db, ids: Vec<str>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let one = SHELL_THREADS.replace("WHERE t.deleted_at IS NULL", "WHERE t.deleted_at IS NULL AND t.thread_id IN (SELECT value FROM json_each(?1))")
+    build_shells(db, rows(db, one, [.Text(id_list(ids))])?)?
+}
+
+/// The newest committed sequence.
+pub fn latest_sequence(db: sqlite.Db) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    rows(db, "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2", [])?[0][0].int()
+}
+
+/// Threads whose tasks run in a linked environment. The list keeps them even when idle.
+fn remote_parents(db: sqlite.Db) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let sql = """
+        SELECT DISTINCT thread_id FROM orchestration_v2_projection_subagents
+        WHERE origin = 'app_owned' AND child_thread_id IS NULL
+          AND json_valid(payload_json) AND json_type(payload_json, '$$.remoteChild') = 'object'
+        """
+    rows(db, sql, [])?.map({ r => r[0].text() })
+}
+
+fn lineage_str(t: J, key: str) -> str { if t.get("lineage") is .Some(l) { l.str_or(key, "") } else { "" } }
+fn is_subagent(t: J) -> bool { lineage_str(t, "relationshipToParent") == "subagent" }
+
+fn is_listed(t: J) -> bool {
+    if is_subagent(t) { return false }
+    if t.get("lineage") is .Some(l) { !l.is_true("sideChat") && !l.is_true("workflowStep") } else { true }
+}
+
+fn is_live(t: J) -> bool {
+    !t.lacks("activityRunStatus") || t.str_or("status", "") is "queued" | "preparing" | "starting" | "running" | "waiting"
+        || !t.lacks("pendingRuntimeRequest") || t.len_at("pendingBackgroundTasks") > 0
+}
+
+fn is_older_settled(t: J, before: str) -> bool {
+    is_listed(t) && t.lacks("delegatedFrom") && t.is_str("settledOverride", "settled") && t.str_at("settledAt") is .Some(at) && at < before
+}
+
+/// Subagents worth sending and every subagent above them.
+fn kept_subagents(threads: Vec<J>, remote: Vec<str>) -> Map<str, bool> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..threads.len() { places.insert(threads[i].str_or("id", ""), i) }
+    let kept: Map<str, bool> = Map.new()
+    for t in threads {
+        let id = t.str_or("id", "")
+        if !is_subagent(t) || !(is_live(t) || remote.contains(id)) { continue }
+        let at = places.lookup(id)
+        while at is .Some(i) {
+            let row = threads[i]
+            let row_id = row.str_or("id", "")
+            if !is_subagent(row) || kept.contains(row_id) { break }
+            kept.insert(row_id, true)
+            at = places.lookup(lineage_str(row, "parentThreadId"))
+        }
+    }
+    kept
+}
+
+/// The settle time below which a top-level thread counts as older: the 25th newest.
+fn settled_cut(threads: Vec<J>) -> Option<str> {
+    let times: Vec<str> = []
+    for t in threads {
+        if is_listed(t) && t.is_str("settledOverride", "settled") && t.str_at("settledAt") is .Some(at) { times.push(at) }
+    }
+    times.sort_by({ a, b => std.text.cmp(b, a) })
+    if times.len() == 0 { return .None }
+    .Some(times[std.num.min(times.len(), 25) - 1].clone())
+}
+
+/// What a subscriber asked to leave out.
+@derive(Copy)
+pub struct Trim { pub idle_subagents: bool, pub older_settled: bool }
+
+/// Leaves out what the subscriber opted out of. Older settled threads are counted per project.
+fn trim_threads(threads: Vec<J>, trim: Trim, remote: Vec<str>, sequence: i64, now: str) -> (Vec<J>, Option<J>) {
+    let kept = if trim.idle_subagents {
+        let keep = kept_subagents(threads, remote)
+        threads.filter({ t => !is_subagent(t) || keep.contains(t.str_or("id", "")) })
+    } else { threads.clone() }
+    if !trim.older_settled { return (kept, .None) }
+    let before = settled_cut(threads) ?? now.clone()
+    let counts: Map<str, i64> = Map.new()
+    let above: Vec<str> = []
+    let subagent_parents: Vec<str> = []
+    for t in threads {
+        if is_older_settled(t, before) {
+            let project = t.str_or("projectId", "")
+            counts.insert(project.clone(), (counts.lookup(project) ?? 0) + 1)
+        }
+        if is_subagent(t) { subagent_parents.push(lineage_str(t, "parentThreadId")) }
+    }
+    for t in threads {
+        if is_subagent(t) && subagent_parents.contains(t.str_or("id", "")) {
+            above.push(lineage_str(t, "parentThreadId"))
+            above.push(lineage_str(t, "rootThreadId"))
+        }
+    }
+    for t in kept {
+        if !is_listed(t) {
+            above.push(lineage_str(t, "parentThreadId"))
+            above.push(lineage_str(t, "rootThreadId"))
+        }
+    }
+    let shown = kept.filter({ t =>
+        let id = t.str_or("id", "")
+        !is_older_settled(t, before) || !t.lacks("pinnedAt") || id.starts_with("thread:import:")
+            || t.str_or("snoozedUntil", "") > now || is_live(t) || above.contains(id) || remote.contains(id)
+    })
+    let entries: Vec<J> = []
+    for project in counts.keys() {
+        let entry = J.Obj([])
+        entry.set("projectId", .Str(project.clone()))
+        entry.set("count", J.int(counts.lookup(project) ?? 0))
+        entries.push(entry)
+    }
+    let older = J.Obj([])
+    older.set("before", .Str(before))
+    older.set("asOfSequence", J.int(sequence))
+    older.set("counts", .Arr(entries))
+    (shown, .Some(older))
+}
+
+fn snapshot_head(sequence: i64) -> J {
+    let out = J.Obj([])
+    out.set("schemaVersion", J.int(SCHEMA_VERSION))
+    out.set("snapshotSequence", J.int(sequence))
+    out
+}
+
+/// The thread list as a subscription starts with it: active threads and live projects.
+pub fn read_shell_snapshot(db: sqlite.Db, trim: Trim, now: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let sequence = latest_sequence(db)?
+    let active = read_shells(db)?.filter({ t => t.lacks("archivedAt") })
+    let (threads, older) = trim_threads(active, trim, remote_parents(db)?, sequence, now)
+    let out = snapshot_head(sequence)
+    out.set("threads", .Arr(threads))
+    out.set("archivedThreads", .Arr([]))
+    out.set("projects", .Arr(read_project_shells(db)?))
+    if older is .Some(o) { out.set("olderSettled", o) }
+    out
+}
+
+pub fn read_archived_snapshot(db: sqlite.Db) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out = snapshot_head(latest_sequence(db)?)
+    out.set("projects", .Arr(read_project_shells(db)?))
+    out.set("threads", .Arr(read_shells(db)?.filter({ t => !t.lacks("archivedAt") })))
+    out
+}
+
+/// A page of settled threads below `settled_at` (and after `after_id` on a tie), newest first.
+/// With no `limit` it counts them per project instead.
+pub fn read_older_settled(db: sqlite.Db, settled_at: str, after_id: Option<str>, projects: Option<J>, limit: i64) -> J
+    needs { sqlite.Raw } fails { ReadError } {
+    let field = """
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+          AND json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent'
+          AND json_extract(t.payload_json, '$$.lineage.sideChat') IS NOT 1
+          AND json_extract(t.payload_json, '$$.lineage.workflowStep') IS NOT 1
+          AND json_extract(t.payload_json, '$$.settledOverride') = 'settled'
+          AND json_extract(t.payload_json, '$$.delegatedFrom') IS NULL
+          AND (?1 IS NULL OR t.project_id IN (SELECT value FROM json_each(?1)))
+          AND (json_extract(t.payload_json, '$$.settledAt') < ?2
+            OR (?3 IS NOT NULL AND json_extract(t.payload_json, '$$.settledAt') = ?2 AND t.thread_id > ?3))
+        """
+    let filter: Vec<sqlite.Val> = [
+        match projects { .Some(p) => sqlite.Val.Text(p.text()), .None => .Null }
+        .Text(settled_at.clone())
+        match after_id { .Some(id) => sqlite.Val.Text(id.clone()), .None => .Null }
+    ]
+    let threads: Vec<J> = []
+    let counts: Vec<J> = []
+    if limit == 0 {
+        for r in rows(db, "SELECT t.project_id, COUNT(*) $field GROUP BY t.project_id", filter)? {
+            let entry = J.Obj([])
+            entry.set("projectId", .Str(r[0].text()))
+            entry.set("count", J.int(r[1].int()))
+            counts.push(entry)
+        }
+    } else {
+        let page = rows(db, "SELECT t.thread_id $field ORDER BY json_extract(t.payload_json, '$$.settledAt') DESC, t.thread_id ASC LIMIT $limit", filter)?
+        let ids = page.map({ r => r[0].text() })
+        let shells = read_shells_of(db, ids)?
+        for id in ids {
+            for s in shells { if s.is_str("id", id) { threads.push(s.clone()) } }
+        }
+    }
+    let out = J.Obj([])
+    out.set("snapshotSequence", J.int(latest_sequence(db)?))
+    out.set("threads", .Arr(threads))
+    out.set("counts", .Arr(counts))
+    out
+}
+
+/// Titles by thread id. Missing and deleted threads are left out.
+pub fn read_titles(db: sqlite.Db, ids: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out = J.Obj([])
+    let sql = "SELECT thread_id, title FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id IN (SELECT value FROM json_each(?))"
+    for r in rows(db, sql, [.Text(ids.text())])? { out.set(r[0].text(), .Str(r[1].text())) }
+    out
+}
+
+fn test_thread(id: str, extra: str) -> J {
+    J.stored("{\"id\":\"$id\",\"projectId\":\"p\",\"status\":\"idle\",\"lineage\":{\"relationshipToParent\":null,\"parentThreadId\":null,\"rootThreadId\":\"$id\"}$extra}")
+}
+
+test "older settled threads are counted, not sent, unless pinned" {
+    let threads: Vec<J> = []
+    for i in 10..40 { threads.push(test_thread("t$i", ",\"settledOverride\":\"settled\",\"settledAt\":\"2026-01-01T00:00:$i.000Z\"")) }
+    threads.push(test_thread("open", ""))
+    threads.push(test_thread("pin", ",\"settledOverride\":\"settled\",\"settledAt\":\"2025-01-01T00:00:00.000Z\",\"pinnedAt\":\"x\""))
+    let (kept, older) = trim_threads(threads, Trim { idle_subagents: false, older_settled: true }, [], 9, "2026-02-01T00:00:00.000Z")
+    assert(kept.len() == 27)
+    let summary = older ?? J.Null
+    assert(summary.text() == "{\"before\":\"2026-01-01T00:00:15.000Z\",\"asOfSequence\":9,\"counts\":[{\"projectId\":\"p\",\"count\":6}]}")
+}
+
+fn test_child(id: str, parent: str, status: str) -> J {
+    J.stored("{\"id\":\"$id\",\"status\":\"$status\",\"lineage\":{\"relationshipToParent\":\"subagent\",\"parentThreadId\":\"$parent\",\"rootThreadId\":\"root\"}}")
+}
+
+test "idle subagents go, a busy one keeps the subagents above it" {
+    let threads: Vec<J> = [test_thread("root", ""), test_child("a", "root", "completed"), test_child("b", "a", "running"), test_child("c", "root", "completed")]
+    let (kept, _) = trim_threads(threads, Trim { idle_subagents: true, older_settled: false }, [], 9, "now")
+    assert(kept.map({ t => t.str_or("id", "") }) == ["root", "a", "b"])
+}

@@ -1,0 +1,362 @@
+/// Answers to the orchestration read methods and HTTP routes.
+namespace t3.orch
+
+/// How far back a dropped connection may resume before it gets a whole snapshot again.
+const SHELL_REPLAY_GAP: i64 = 1000
+const THREAD_REPLAY_EVENTS: i64 = 128
+const THREAD_REPLAY_BYTES: i64 = 1000000
+
+fn obj(move members: Vec<(str, J)>) -> J {
+    let out = J.Obj([])
+    for (key, value) in members { out.set(key, value.clone()) }
+    out
+}
+
+fn cause(name: str, message: str, inner: J) -> J {
+    let out = obj([("name", .Str(name.clone())), ("message", .Str(message.clone()))])
+    if !inner.is_null() { out.set("cause", inner.clone()) }
+    out
+}
+
+/// The typed error of a thread read.
+fn thread_error(thread_id: str, message: str, e: ReadError) -> str {
+    let inner = match e {
+        .NotFound { thread_id: id } => cause("ProjectionStoreThreadNotFoundError", "No orchestration projection exists for thread $id.", .Null)
+        .Store { message: text } => cause("ProjectionStoreReadError", text, .Null)
+    }
+    obj([
+        ("_tag", .Str("OrchestrationV2GetThreadProjectionError")), ("threadId", .Str(thread_id.clone())), ("message", .Str(message.clone())),
+        ("cause", cause("OrchestratorProjectionError", "Failed to load orchestration projection for thread $thread_id.", inner)),
+    ]).text()
+}
+
+fn shell_error(message: str, e: ReadError) -> str {
+    obj([
+        ("_tag", .Str("OrchestrationV2GetShellSnapshotError")), ("message", .Str(message.clone())),
+        ("cause", cause("ProjectionStoreReadError", "$e", .Null)),
+    ]).text()
+}
+
+fn compaction(input: J) -> Compaction { Compaction { rows: input.is_true("compactShell"), ids: input.is_true("compactIds") } }
+fn trims(input: J) -> Trim { Trim { idle_subagents: input.is_true("omitIdleSubagents"), older_settled: input.is_true("omitOlderSettled") } }
+
+fn is_text(j: J, key: str) -> bool { j.str_at(key) is .Some(_) }
+
+/// One whole turn item, for a client that opens a trimmed one.
+fn read_item(db: sqlite.Db, thread_id: str, item_id: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let found = rows(db, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ? AND thread_id = ?",
+        [.Text(item_id.clone()), .Text(thread_id.clone())])?
+    let .Some(r) = found.get_view(0) else { return .Null }
+    let item = J.stored(r[0].text())
+    detail_item(mut item)
+    item
+}
+
+/// Answers a one-shot read. `Unknown` for every other method.
+pub fn read_answer(db: sqlite.Db, method: str, input: J, now: str) -> t3.core.Reply needs { sqlite.Raw } {
+    match method {
+        "orchestration.getThreadProjection" => {
+            let .Some(id) = input.str_at("threadId") else { return .Defect("Missing key\n  at [\"threadId\"]") }
+            try { .Value(read_projection(db, id)?.text()) } catch { e => .Fail(thread_error(id, "Failed to load orchestration V2 thread $id", e)) }
+        }
+        "orchestration.getTurnItem" => {
+            let .Some(id) = input.str_at("threadId") else { return .Defect("Missing key\n  at [\"threadId\"]") }
+            let .Some(item) = input.str_at("itemId") else { return .Defect("Missing key\n  at [\"itemId\"]") }
+            try { .Value(obj([("item", read_item(db, id, item)?)]).text()) } catch { e => .Fail(thread_error(id, "Failed to load turn item", e)) }
+        }
+        "orchestration.getArchivedShellSnapshot" => {
+            try {
+                let snapshot = read_archived_snapshot(db)?
+                compact_answer(mut snapshot, compaction(input))
+                .Value(snapshot.text())
+            } catch { e => .Fail(shell_error("Failed to load the archived shell snapshot", e)) }
+        }
+        "orchestration.getOlderSettledThreads" => {
+            let before = input.copy_at("before") ?? J.Null
+            let .Some(at) = before.str_at("settledAt") else { return .Defect("Missing key\n  at [\"before\"][\"settledAt\"]") }
+            let limit = input.int_at("limit") ?? 50
+            if limit < 0 || limit > 50 { return .Defect("Expected a value between 0 and 50\n  at [\"limit\"]") }
+            let projects: Option<J> = if input.lacks("projectIds") { .None } else { input.copy_at("projectIds") }
+            try {
+                let page = read_older_settled(db, at, before.str_at("threadId"), projects, limit)?
+                compact_answer(mut page, compaction(input))
+                .Value(page.text())
+            } catch { e => .Fail(shell_error("Failed to load older settled threads", e)) }
+        }
+        "orchestration.getThreadTitles" => {
+            let .Some(ids) = input.copy_at("threadIds") else { return .Defect("Missing key\n  at [\"threadIds\"]") }
+            try { .Value(read_titles(db, ids)?.text()) } catch { e => .Fail(shell_error("Failed to load thread titles", e)) }
+        }
+        "orchestration.searchThreads" => {
+            let .Some(query) = input.str_at("query") else { return .Defect("Missing key\n  at [\"query\"]") }
+            try { .Value(search_threads(db, query, input.copy_at("projectIds") ?? J.Null, input.int_at("limit") ?? 50)?.text()) } catch {
+                e => .Fail(obj([("_tag", .Str("OrchestrationSearchThreadsError")), ("message", .Str("Failed to search threads")),
+                    ("cause", cause("ThreadSearchError", "$e", .Null))]).text())
+            }
+        }
+        _ => .Unknown
+    }
+}
+
+/// What a stream sends first, and the sequence its live part continues from.
+pub struct Opening { pub items: Vec<J>, pub sequence: i64 }
+
+fn marker() -> J { obj([("kind", .Str("synchronized"))]) }
+
+fn pruned_through(db: sqlite.Db) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let found = rows(db, "SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = 'event-log-pruned-through'", [])?
+    if found.get_view(0) is .Some(r) { r[0].int() } else { 0 }
+}
+
+/// Repository identities are not looked up here, so every root is confirmed as having none stored.
+fn enrichment(db: sqlite.Db, sequence: i64) -> J needs { sqlite.Raw } fails { ReadError } {
+    let projects = read_project_shells(db)?
+    let roots: Vec<str> = []
+    for p in projects {
+        let root = p.str_or("workspaceRoot", "")
+        if !roots.contains(root) { roots.push(root) }
+    }
+    obj([
+        ("kind", .Str("snapshot")),
+        ("snapshot", obj([
+            ("schemaVersion", J.int(SCHEMA_VERSION)), ("snapshotSequence", J.int(sequence)), ("projects", .Arr(projects)),
+            ("threads", .Arr([])), ("archivedThreads", .Arr([])),
+        ])),
+        ("resolvedRepositoryIdentityRoots", .Arr(roots.map({ r => J.Str(r.clone()) }))),
+    ])
+}
+
+/// The list item for one changed thread. An archived, deleted or missing thread leaves the list.
+pub fn thread_change(db: sqlite.Db, thread_id: str, sequence: i64) -> J needs { sqlite.Raw } fails { ReadError } {
+    let found = read_shells_of(db, [thread_id.clone()])?
+    let out = J.Obj([])
+    let listed = found.len() > 0 && found[0].lacks("archivedAt")
+    out.set("kind", .Str(if listed { "thread.updated" } else { "thread.removed" }))
+    out.set("sequence", J.int(sequence))
+    out.set("location", .Str("active"))
+    if listed { out.set("thread", found[0].clone()) } else { out.set("threadId", .Str(thread_id.clone())) }
+    out
+}
+
+pub fn project_change(db: sqlite.Db, project_id: str, sequence: i64) -> J needs { sqlite.Raw } fails { ReadError } {
+    match read_project_shell(db, project_id)? {
+        .Some(p) => obj([("kind", .Str("project.updated")), ("sequence", J.int(sequence)), ("project", p)])
+        .None => obj([("kind", .Str("project.removed")), ("sequence", J.int(sequence)), ("projectId", .Str(project_id.clone()))])
+    }
+}
+
+/// Changes to a subagent's transcript that its list row does not show.
+const HIDDEN_CHANGE: str = r#"
+    (e.event_type IN ('provider-turn.updated', 'message.updated')
+     OR (e.event_type = 'turn-item.updated' AND json_extract(e.payload_json, '$.type') NOT IN ('secret_request', 'link_request'))
+     OR (e.event_type = 'node.updated' AND (json_extract(e.payload_json, '$.kind') <> 'root_turn' OR json_extract(e.payload_json, '$.runId') IS NOT NULL)))
+"#
+
+/// The aggregates changed after `after`, once each, by their newest change.
+fn shell_changes(db: sqlite.Db, after: i64) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let sql = "
+        SELECT e.aggregate_kind, e.stream_id, MAX(e.sequence) AS newest FROM orchestration_events e
+        LEFT JOIN orchestration_v2_projection_threads t ON e.aggregate_kind = 'thread' AND t.thread_id = e.stream_id
+        WHERE e.application_event_version = 2 AND e.sequence > ?1
+          AND NOT (json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS 'subagent' AND $HIDDEN_CHANGE)
+        GROUP BY e.aggregate_kind, e.stream_id ORDER BY newest"
+    let out: Vec<J> = []
+    for r in rows(db, sql, [.Int(after)])? {
+        out.push(if r[0].text() == "project" { project_change(db, r[1].text(), r[2].int())? } else { thread_change(db, r[1].text(), r[2].int())? })
+    }
+    out
+}
+
+/// The first items of a thread list subscription.
+pub fn open_shell(db: sqlite.Db, input: J, now: str) -> Opening needs { sqlite.Raw } fails { ReadError } {
+    let head = latest_sequence(db)?
+    let items: Vec<J> = []
+    let resumes = match input.int_at("afterSequence") {
+        .Some(after) => input.lacks("eventLogId") && after <= head && head - after <= SHELL_REPLAY_GAP && (after == head || after >= pruned_through(db)?)
+        .None => false
+    }
+    if resumes {
+        items.push(enrichment(db, head)?)
+        for item in shell_changes(db, input.int_at("afterSequence") ?? head)? { items.push(item.clone()) }
+    } else if input.has("afterSequence") && input.is_true("httpSnapshotFallback") {
+        items.push(obj([("kind", .Str("snapshot-required"))]))
+        return Opening { items, sequence: head }
+    } else {
+        let snapshot = read_shell_snapshot(db, trims(input), now)?
+        let confirm = enrichment(db, head)?
+        if snapshot.copy_at("olderSettled") is .Some(older) && confirm.copy_at("snapshot") is .Some(inner) {
+            let edited = inner
+            edited.set("olderSettled", older)
+            confirm.set("snapshot", edited)
+        }
+        items.push(obj([("kind", .Str("snapshot")), ("snapshot", snapshot)]))
+        items.push(confirm)
+    }
+    if input.is_true("requestCompletionMarker") {
+        let last = marker()
+        if resumes && (input.int_at("afterSequence") ?? head) < head { last.set("throughSequence", J.int(head)) }
+        items.push(last)
+    }
+    for item in mut items { compact_item(mut item, compaction(input)) }
+    Opening { items, sequence: head }
+}
+
+/// A stored event as the wire has it: the stored columns around the payload.
+pub fn event_item(r: Vec<sqlite.Val>) -> J {
+    let event = J.Obj([])
+    event.set("id", .Str(r[1].text()))
+    event.set("type", .Str(r[2].text()))
+    event.set("threadId", .Str(r[3].text()))
+    let meta = J.stored(r[6].text())
+    for key in ["providerInstanceId", "driver", "runId", "nodeId", "rawEventId", "causationEventId"] {
+        if meta.copy_at(key) is .Some(v) { event.set(key, v) }
+    }
+    event.set("occurredAt", .Str(r[4].text()))
+    event.set("payload", J.stored(r[5].text()))
+    wire_event(mut event)
+    obj([("kind", .Str("event")), ("sequence", J.int(r[0].int())), ("event", event)])
+}
+
+/// The thread's events after `after`, or none when a snapshot serves better.
+fn thread_replay(db: sqlite.Db, thread_id: str, after: i64, through: i64) -> Option<Vec<J>> needs { sqlite.Raw } fails { ReadError } {
+    let stored = rows(db, """
+        SELECT sequence, event_id, event_type, stream_id, occurred_at, payload_json, metadata_json FROM orchestration_events
+        WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1 AND sequence > ?2 AND sequence <= ?3
+        ORDER BY sequence LIMIT ?4
+        """, [.Text(thread_id.clone()), .Int(after), .Int(through), .Int(THREAD_REPLAY_EVENTS + 1)])?
+    if stored.len().to_i64() > THREAD_REPLAY_EVENTS { return .None }
+    let bytes: i64 = 0
+    let out: Vec<J> = []
+    for r in stored {
+        bytes += r[5].text().len().to_i64()
+        if bytes > THREAD_REPLAY_BYTES { return .None }
+        if r[2].text() == "thread.created" && read_thread(db, thread_id)? is .Some(t) && t.lacks("deletedAt") { return .None }
+        // A deleted thread reads as gone, so its replay starts at the deletion.
+        if r[2].text() == "thread.deleted" { out = [] }
+        out.push(event_item(r))
+    }
+    .Some(out)
+}
+
+/// The first items of a thread subscription.
+pub fn open_thread(db: sqlite.Db, input: J) -> Opening needs { sqlite.Raw } fails { ReadError } {
+    let id = input.str_or("threadId", "")
+    let items: Vec<J> = []
+    let newest = thread_sequence(db, id)?
+    let replay: Option<Vec<J>> = match input.int_at("afterSequence") {
+        .Some(after) => if !input.lacks("eventLogId") || after > newest || (after < newest && after < pruned_through(db)?) { .None }
+            else { thread_replay(db, id, after, newest)? }
+        .None => .None
+    }
+    let sequence = newest
+    match replay {
+        .Some(events) => { for e in events { items.push(e.clone()) } }
+        .None => {
+            let (at, projection) = read_snapshot(db, id)?
+            sequence = at
+            items.push(obj([("kind", .Str("snapshot")), ("snapshotSequence", J.int(at)), ("projection", projection)]))
+        }
+    }
+    if input.is_true("requestCompletionMarker") { items.push(marker()) }
+    Opening { items, sequence }
+}
+
+/// An HTTP answer. An empty body is sent without a content type.
+@derive(Eq, Show)
+pub struct HttpAnswer { pub status: i64, pub body: str, pub etag: Option<str> = .None }
+
+fn ok_json(j: J) -> HttpAnswer { HttpAnswer { status: 200, body: j.text() } }
+
+fn parsed_int(s: str) -> Option<i64> { try { .Some(std.text.parse_i64(s)?) } catch { _ => .None } }
+
+fn query_params(query: str) -> J {
+    let out = J.Obj([])
+    let parts = query.split("&")
+    for part in parts {
+        let end = try { std.text.find(part, "=")? } catch { _ => part.len() }
+        let value = if end < part.len() { part[end + 1..part.len()].clone() } else { "" }
+        out.set(part[0..end].clone(), .Str(value))
+    }
+    out
+}
+
+fn percent_decoded(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    out
+}
+
+/// base64url of the sha256 of every project's id and repository identity.
+fn identities_digest(projects: J) -> str {
+    let hash = std.crypto.Sha256.new()
+    if projects is .Arr(list) {
+        for p in list { hash.update(std.bytes.of_str(J.Arr([p.copy_at("id") ?? J.Null, p.copy_at("repositoryIdentity") ?? J.Null]).text())) }
+    }
+    std.enc.base64_str(hash.finish(), .UrlNoPad)
+}
+
+fn http_shell(db: sqlite.Db, query: J, now: str) -> HttpAnswer needs { sqlite.Raw } fails { ReadError } {
+    if query.str_at("resumeFrom") is .Some(from) && parsed_int(from) is .Some(after) && query.lacks("eventLogId") {
+        let head = latest_sequence(db)?
+        if after >= 0 && after <= head && head - after <= SHELL_REPLAY_GAP && after >= pruned_through(db)? { return ok_json(obj([("resumable", .Bool(true))])) }
+    }
+    let trim = Trim { idle_subagents: query.is_str("omitIdleSubagents", "1"), older_settled: query.is_str("omitOlderSettled", "1") }
+    let snapshot = read_shell_snapshot(db, trim, now)?
+    snapshot.set("projectIdentities", .Str(identities_digest(snapshot.copy_at("projects") ?? J.Null)))
+    compact_answer(mut snapshot, Compaction { rows: query.is_str("compactShell", "1"), ids: query.is_str("compactIds", "1") })
+    ok_json(snapshot)
+}
+
+fn latest_local(projection: J) -> J {
+    let best: Option<i64> = .None
+    if projection.get("turnItems") is .Some(items) && items is .Arr(list) {
+        for item in list {
+            let ordinal = J.stored(item.text()).int_at("ordinal") ?? 0
+            if ordinal > (best ?? 0) { best = .Some(ordinal) }
+        }
+    }
+    match best { .Some(n) => J.int(n), .None => .Null }
+}
+
+fn http_thread(db: sqlite.Db, rest: str) -> HttpAnswer needs { sqlite.Raw } fails { ReadError } {
+    let cut = try { std.text.find(rest, "/")? } catch { _ => rest.len() }
+    let id = percent_decoded(rest[0..cut].clone())
+    let view = if cut < rest.len() { rest[cut + 1..rest.len()].clone() } else { "" }
+    if view == "transcript" { return ok_json(read_transcript(db, id)?) }
+    if view != "" && view != "bounded" { return HttpAnswer { status: 404, body: "" } }
+    let (sequence, projection) = read_snapshot(db, id)?
+    let out = obj([("snapshotSequence", J.int(sequence))])
+    if view == "" {
+        out.set("projection", projection)
+        return ok_json(out)
+    }
+    // The whole thread, as a window that has nothing before it.
+    out.set("historyCursor", .Null)
+    out.set("hasMoreHistory", .Bool(false))
+    out.set("latestLocalTurnOrdinal", latest_local(projection))
+    out.set("projection", projection)
+    let body = out.text()
+    let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
+    HttpAnswer { status: 200, body, etag: .Some("W/\"tbs-${hash[0..32]}\"") }
+}
+
+/// Answers a GET below `/api/orchestration/` or `/api/projects`. None when the path is not one of those.
+/// `trace` identifies the request in an error body. The caller has already checked access.
+pub fn read_http(db: sqlite.Db, path: str, query: str, trace: str, now: str) -> Option<HttpAnswer> needs { sqlite.Raw } {
+    try {
+        if path == "/api/projects" { return .Some(ok_json(read_project_list(db, now)?)) }
+        if path == "/api/orchestration/shell" { return .Some(http_shell(db, query_params(query), now)?) }
+        if after(path, "/api/orchestration/threads/") is .Some(rest) { return .Some(http_thread(db, rest)?) }
+        .None
+    } catch {
+        ReadError.NotFound { .. } => .Some(http_error(404, "EnvironmentResourceNotFoundError", "not_found", "thread_not_found", trace))
+        _ => .Some(http_error(500, "EnvironmentInternalError", "internal_error", "orchestration_snapshot_failed", trace))
+    }
+}
+
+fn http_error(status: i64, tag: str, code: str, reason: str, trace: str) -> HttpAnswer {
+    HttpAnswer {
+        status
+        body: obj([("_tag", .Str(tag.clone())), ("code", .Str(code.clone())), ("reason", .Str(reason.clone())), ("traceId", .Str(trace.clone()))]).text()
+    }
+}

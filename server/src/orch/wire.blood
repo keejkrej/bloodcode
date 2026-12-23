@@ -1,0 +1,226 @@
+/// Stored rows to wire JSON. Rows are already in wire form; these are the few differences:
+/// large bodies are left out or cut, and fields that older rows lack get their defaults.
+namespace t3.orch
+
+const MAX_DETAIL_BYTES: u64 = 32768
+const MAX_ON_DEMAND_BYTES: u64 = 262144
+const MAX_DYNAMIC_BYTES: u64 = 16384
+const MAX_CHECKPOINT_FILES: u64 = 200
+const TRUNCATED: str = "\n… output truncated for transport"
+
+fn truncated(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let out = cut(s, max - TRUNCATED.len())
+    out.push(TRUNCATED)
+    out
+}
+
+/// Cuts the string at `key` in place.
+fn cut_at(mut j: J, key: str, max: u64) {
+    if j.str_at(key) is .Some(s) && s.len() > max { j.set(key, .Str(truncated(s, max))) }
+}
+
+fn files_total(files: Vec<J>) -> J {
+    let additions: i64 = 0
+    let deletions: i64 = 0
+    for f in files {
+        additions += f.int_at("additions") ?? 0
+        deletions += f.int_at("deletions") ?? 0
+    }
+    let out = J.Obj([])
+    out.set("count", J.int(files.len().to_i64()))
+    out.set("additions", J.int(additions))
+    out.set("deletions", J.int(deletions))
+    out
+}
+
+fn cap_files(mut j: J) {
+    if j.len_at("files") <= MAX_CHECKPOINT_FILES || j.has("filesTotal") { return }
+    let .Some(list) = j.copy_at("files") else { return }
+    let .Arr(files) = list else { return }
+    let total = files_total(files)
+    let kept = files
+    kept.truncate(MAX_CHECKPOINT_FILES)
+    j.set("files", .Arr(kept))
+    j.set("filesTotal", total)
+}
+
+/// A checkpoint record. A later runless baseline rewinds the conversation only.
+pub fn wire_checkpoint(mut j: J) {
+    cap_files(mut j)
+    let baseline = j.lacks("runId") && j.lacks("appRunOrdinal") && (j.int_at("ordinalWithinScope") ?? 0) > 0
+    if baseline && !j.is_true("conversationOnly") { j.set("conversationOnly", .Bool(true)) }
+}
+
+pub fn wire_handoff(mut j: J) {
+    j.remove("history")
+    j.remove("bodyOmitted")
+    j.set("summaryText", .Str(""))
+    if j.copy_at("delivery") is .Some(d) {
+        let kept = J.Obj([])
+        kept.set("nativeThreadId", d.copy_at("nativeThreadId") ?? J.Null)
+        kept.set("status", d.copy_at("status") ?? J.Null)
+        kept.set("itemIds", .Arr([]))
+        j.set("delivery", kept)
+    }
+}
+
+fn is_blank(s: str) -> bool { s.trim_view().len() == 0 }
+
+fn first_line(text: str) -> str {
+    let body = text.trim_start()
+    if body.len() == 0 { return "Large tool output" }
+    let end = try { std.text.find(body, "\n")? } catch { _ => body.len() }
+    let line = ""
+    let first = body[0..end].clone()
+    for word in first.split(" ") {
+        let w = word.trim()
+        if w.len() == 0 { continue }
+        if line.len() > 0 { line.push(" ") }
+        line.push(w)
+        if line.len() > 160 { break }
+    }
+    if line.len() <= 160 { return line }
+    let out = cut(line, 159).trim_end()
+    out.push("…")
+    out
+}
+
+/// Tool input over 16 KB becomes its first line.
+fn summarize(v: J) -> Option<J> {
+    let text = if v is .Str(s) { s.clone() } else { v.text() }
+    if text.len() <= MAX_DYNAMIC_BYTES { return .None }
+    let out = J.Obj([])
+    out.set("summary", .Str(first_line(text)))
+    out.set("truncated", .Bool(true))
+    .Some(out)
+}
+
+fn has_value(v: J) -> bool {
+    match v {
+        .Null => false
+        .Str(s) => !is_blank(s)
+        .Arr(items) => items.len() > 0
+        .Obj(members) => members.len() > 0
+        _ => true
+    }
+}
+
+/// Whether `wire_item` can change an item of this type, so others pass through unparsed.
+pub fn item_needs_wire(kind: str) -> bool {
+    kind is "notification" | "checkpoint" | "handoff" | "command_execution" | "file_change" | "subagent" | "dynamic_tool"
+}
+
+/// A turn item as thread streams and projections send it.
+pub fn wire_item(mut j: J) {
+    match j.str_or("type", "") {
+        "notification" => {
+            let from_command = if j.path("source", "kind") is .Some(k) && k is .Str(s) { s == "command" } else { false }
+            if from_command && j.str_or("detail", "").len() > MAX_DETAIL_BYTES {
+                cut_at(mut j, "detail", MAX_DETAIL_BYTES)
+                j.set("detailTruncated", .Bool(true))
+            }
+        }
+        "checkpoint" => cap_files(mut j)
+        "handoff" => j.remove("summary")
+        "command_execution" => {
+            let failed = command_failed(j)
+            let hidden = !is_blank(j.str_or("output", "")) || j.has("savedOutputPath")
+            j.remove("output")
+            j.remove("savedOutputPath")
+            if failed { j.set("outputIndicatesFailure", .Bool(true)) }
+            if hidden { j.set("outputOmitted", .Bool(true)) }
+        }
+        "file_change" => {
+            let keep = j.is_str("status", "failed") && !is_blank(j.str_or("diffStr", ""))
+            j.remove("oldStr")
+            j.remove("newStr")
+            if keep { cut_at(mut j, "diffStr", MAX_DETAIL_BYTES) } else { j.remove("diffStr") }
+        }
+        "subagent" => {
+            j.default("progress", .Null)
+            for key in ["prompt", "progress", "result"] { cut_at(mut j, key, MAX_DETAIL_BYTES) }
+        }
+        "dynamic_tool" => {
+            let output = j.copy_at("output") ?? J.Null
+            let hidden = has_value(output) || j.is_true("outputExpired")
+            match compact_tool_output(output, j.str_or("toolName", "")) {
+                .Some(small) => j.set("output", small)
+                .None => j.remove("output")
+            }
+            if j.get("input") is .Some(input) && summarize(input) is .Some(small) { j.set("input", small) }
+            if hidden { j.set("outputOmitted", .Bool(true)) }
+        }
+        _ => {}
+    }
+}
+
+/// A turn item as `getTurnItem` sends it: whole bodies, up to 256 KB each.
+pub fn detail_item(mut j: J) {
+    match j.str_or("type", "") {
+        "notification" => cut_at(mut j, "detail", MAX_ON_DEMAND_BYTES)
+        "command_execution" => {
+            j.default("output", .Null)
+            for key in ["input", "output"] { cut_at(mut j, key, MAX_ON_DEMAND_BYTES) }
+        }
+        "dynamic_tool" => {
+            j.default("output", .Null)
+            for key in ["input", "output"] {
+                let .Some(v) = j.copy_at(key) else { continue }
+                match v {
+                    .Str(_) => cut_at(mut j, key, MAX_ON_DEMAND_BYTES)
+                    _ => {
+                        let text = v.text()
+                        if text.len() > MAX_ON_DEMAND_BYTES { j.set(key, .Str(truncated(text, MAX_ON_DEMAND_BYTES))) }
+                    }
+                }
+            }
+        }
+        "reasoning" => j.remove("textOmitted")
+        "checkpoint" => j.remove("filesOmitted")
+        "subagent" => {
+            j.remove("promptOmitted")
+            j.remove("resultOmitted")
+            j.default("progress", .Null)
+            for key in ["prompt", "progress", "result"] { cut_at(mut j, key, MAX_ON_DEMAND_BYTES) }
+        }
+        "file_change" => {
+            let has_diff = !is_blank(j.str_or("diffStr", ""))
+            if has_diff { j.remove("oldStr"); j.remove("newStr") }
+            for key in ["diffStr", "oldStr", "newStr"] { cut_at(mut j, key, MAX_ON_DEMAND_BYTES) }
+        }
+        "handoff" => j.remove("summary")
+        _ => {}
+    }
+}
+
+/// A stored event as streams send it.
+pub fn wire_event(mut event: J) {
+    let kind = event.str_or("type", "")
+    if !(kind is "turn-item.updated" | "context-handoff.updated" | "checkpoint.captured") { return }
+    let .Some(payload) = event.copy_at("payload") else { return }
+    match kind {
+        "turn-item.updated" => wire_item(mut payload)
+        "context-handoff.updated" => wire_handoff(mut payload)
+        _ => wire_checkpoint(mut payload)
+    }
+    event.set("payload", payload)
+}
+
+test "a command item drops its output and says so" {
+    let j = J.stored(r#"{"type":"command_execution","output":"hi","exitCode":1}"#)
+    wire_item(mut j)
+    assert j.text() == r#"{"type":"command_execution","exitCode":1,"outputIndicatesFailure":true,"outputOmitted":true}"#
+}
+
+test "long bodies are cut on a character" {
+    let long = "é".repeat(20000)
+    let j = J.Obj([])
+    j.set("type", .Str("subagent"))
+    j.set("prompt", .Str(long))
+    wire_item(mut j)
+    let got = j.str_or("prompt", "")
+    assert got.len() <= MAX_DETAIL_BYTES && got.ends_with(TRUNCATED)
+    wire_item(mut j)
+    assert j.str_or("prompt", "") == got
+}
