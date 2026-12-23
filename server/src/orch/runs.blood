@@ -1,0 +1,452 @@
+/// Turns what a provider reports into the records of its run.
+namespace t3.orch
+
+/// Text a provider is still writing. The database gets it in steps, not letter by letter.
+struct Stream { thread: str, run: str, item: str, reasoning: bool, text: str, stored: u64, due: i64, started: str }
+
+/// Every text being written, by run and item.
+pub struct Streams { priv open: Map<str, Stream> = Map.new() }
+
+pub fn Streams.new() -> Streams { Streams {} }
+
+/// How long text may wait before it is stored and shown.
+const TEXT_WAIT_MS: i64 = 400
+
+/// When the next text is due.
+pub fn Streams.due(s: Streams) -> Option<i64> {
+    let first: Option<i64> = .None
+    for key in s.open.keys() {
+        let .Some(t) = s.open.lookup(key) else { continue }
+        if t.text.len() > t.stored && (first.is_none() || t.due < (first ?? 0)) { first = .Some(t.due) }
+    }
+    first
+}
+
+fn is_over(status: str) -> bool { status is "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back" }
+
+/// The records an event of a run touches.
+struct Turn { thread: J, run: J, owner: J, id: str, run_id: str, node: str, driver: str, instance: str, provider_turn: str }
+
+fn Turn.about(t: Turn, node: str) -> About { About { run: t.run_id.clone(), node: node.clone(), driver: t.driver.clone(), instance: t.instance.clone() } }
+
+fn turn_of(db: sqlite.Db, thread: str, run: str) -> Option<Turn> needs { sqlite.Raw } fails { ReadError } {
+    let .Some(r) = record(db, "runs", thread, "run_id = ?2", [.Text(run.clone())])? else { return .None }
+    let .Some(t) = read_thread(db, thread)? else { return .None }
+    let owner = record(db, "provider_threads", thread, "provider_thread_id = ?2", [.Text(r.str_or("providerThreadId", ""))])? ?? J.Null
+    let driver = owner.str_or("driver", r.str_or("providerInstanceId", ""))
+    let node = r.str_or("rootNodeId", "")
+    let instance = r.str_or("providerInstanceId", "")
+    let turn = provider_turn_id(driver, "turn:${r.str_or("activeAttemptId", "")}")
+    .Some(Turn { thread: t, run: r, owner, id: thread.clone(), run_id: run.clone(), node, driver, instance, provider_turn: turn })
+}
+
+/// Marks a run as taken up by its provider: its session, conversation and turn exist from now on.
+fn begin_run(db: sqlite.Db, mut tx: Tx, mut t: Turn, native: Option<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let at: J = .Str(tx.now.clone())
+    let session = t.owner.str_or("providerSessionId", "")
+    let loose = About { driver: t.driver.clone(), instance: t.instance.clone() }
+    if session.len() > 0 && !session_is_live(db, session)? {
+        let model = t.run.copy_at("modelSelection") ?? .Null
+        emit(db, mut tx, t.id, "provider-session.attached", loose, obj([("id", .Str(session)), ("driver", .Str(t.driver.clone())), ("providerInstanceId", .Str(t.instance.clone())),
+            ("status", .Str("ready")), ("cwd", .Str(thread_cwd(db, t.thread)?)), ("model", model.copy_at("model") ?? .Null), ("capabilities", capabilities(t.driver)),
+            ("createdAt", at.clone()), ("updatedAt", at.clone()), ("lastError", .Null)]))?
+    }
+    let owner = t.owner.clone()
+    if native is .Some(id) { owner.set("nativeThreadRef", obj([("driver", .Str(t.driver.clone())), ("nativeId", .Str(id.clone())), ("strength", .Str("strong"))])) }
+    owner.set("status", .Str("active"))
+    owner.default("contextUsage", .Null)
+    owner.set("nativeMetadata", obj([("title", t.thread.copy_at("title") ?? .Null)]))
+    owner.set("updatedAt", at.clone())
+    t.owner = owner.clone()
+    emit(db, mut tx, t.id, "provider-thread.updated", loose, move owner)?
+    let run = t.run.clone()
+    run.set("status", .Str("running"))
+    run.set("startedAt", at.clone())
+    t.run = run.clone()
+    let about = about_run(run, t.node)
+    emit(db, mut tx, t.id, "run.updated", about, move run)?
+    let native_id = if t.owner.get("nativeThreadRef") is .Some(r) { r.copy_at("nativeId") ?? J.Null } else { J.Null }
+    if record(db, "run_attempts", t.id, "attempt_id = ?2", [.Text(t.run.str_or("activeAttemptId", ""))])? is .Some(a) {
+        let attempt = a.clone()
+        if !native_id.is_null() { attempt.set("nativeThreadId", native_id) }
+        attempt.set("status", .Str("running"))
+        attempt.set("startedAt", at.clone())
+        attempt.set("startedModes", obj([("runtimeMode", t.thread.copy_at("runtimeMode") ?? .Null), ("interactionMode", t.thread.copy_at("interactionMode") ?? .Null)]))
+        emit(db, mut tx, t.id, "run-attempt.updated", about, move attempt)?
+    }
+    if record(db, "nodes", t.id, "node_id = ?2", [.Text(t.node.clone())])? is .Some(n) {
+        let node = n.clone()
+        node.set("status", .Str("running"))
+        node.set("startedAt", at.clone())
+        emit(db, mut tx, t.id, "node.updated", about, move node)?
+    }
+    let place = rows(db, "SELECT COALESCE(MAX(ordinal), 0) + 1 FROM orchestration_v2_projection_provider_turns WHERE provider_thread_id = ?",
+        [.Text(t.owner.str_or("id", ""))])?[0][0].int()
+    let attempt = t.run.str_or("activeAttemptId", "")
+    emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), obj([("id", .Str(t.provider_turn.clone())), ("providerThreadId", t.owner.copy_at("id") ?? .Null),
+        ("nodeId", .Str(t.node.clone())), ("runAttemptId", .Str(attempt.clone())),
+        ("nativeTurnRef", obj([("driver", .Str(t.driver.clone())), ("nativeId", .Str("turn:$attempt")), ("strength", .Str("weak"))])),
+        ("ordinal", J.int(place)), ("status", .Str("running")), ("startedAt", at), ("completedAt", .Null)]))?
+}
+
+/// What the records of one provider item have in common.
+fn item_base(t: Turn, id: str, node: str, native: str, status: str, title: str, now: str) -> J {
+    obj([("id", .Str(id.clone())), ("threadId", .Str(t.id.clone())), ("runId", .Str(t.run_id.clone())), ("nodeId", .Str(node.clone())),
+        ("providerThreadId", t.owner.copy_at("id") ?? .Null), ("providerTurnId", .Str(t.provider_turn.clone())),
+        ("nativeItemRef", native_ref(t.driver, native)), ("parentItemId", .Null), ("ordinal", J.int(0)), ("status", .Str(status.clone())),
+        ("title", if title.len() == 0 { J.Null } else { .Str(title.clone()) }), ("startedAt", .Str(now.clone())),
+        ("completedAt", if is_over(status) { J.Str(now.clone()) } else { .Null }), ("updatedAt", .Str(now.clone()))])
+}
+
+fn native_ref(driver: str, id: str) -> J { obj([("driver", .Str(driver.clone())), ("nativeId", .Str(id.clone())), ("strength", .Str("strong"))]) }
+
+fn node_record(t: Turn, id: str, parent: str, kind: str, native: str, status: str, started: J, now: str) -> J {
+    obj([("id", .Str(id.clone())), ("threadId", .Str(t.id.clone())), ("runId", .Str(t.run_id.clone())), ("parentNodeId", .Str(parent.clone())), ("rootNodeId", .Str(t.node.clone())),
+        ("kind", .Str(kind.clone())), ("status", .Str(status.clone())), ("countsForRun", .Bool(false)), ("providerThreadId", t.owner.copy_at("id") ?? .Null),
+        ("providerTurnId", .Str(t.provider_turn.clone())), ("nativeItemRef", native_ref(t.driver, native)), ("runtimeRequestId", .Null), ("checkpointScopeId", .Null),
+        ("startedAt", started.clone()), ("completedAt", if is_over(status) { J.Str(now.clone()) } else { .Null })])
+}
+
+/// Stores the text of an answer or of reasoning, finished or not.
+fn write_text(db: sqlite.Db, mut tx: Tx, t: Turn, item: str, reasoning: bool, text: str, started: str, status: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let live = !is_over(status)
+    let id = provided_id("turn-item", t.driver, item)
+    if reasoning {
+        let row = item_base(t, id, t.node, item, status, "Thinking", tx.now)
+        row.set("startedAt", .Str(started.clone()))
+        row.set("type", .Str("reasoning"))
+        row.set("text", .Str(text.clone()))
+        row.set("streaming", .Bool(live))
+        emit(db, mut tx, t.id, "turn-item.updated", t.about(t.node), move row)?
+        return
+    }
+    let node = provided_id("node", t.driver, item)
+    let about = t.about(node)
+    if !live { emit(db, mut tx, t.id, "node.updated", about, node_record(t, node, t.node, "assistant_message", item, status, .Str(started.clone()), tx.now))? }
+    let message = provided_id("message", t.driver, item)
+    emit(db, mut tx, t.id, "message.updated", about, obj([("createdBy", .Str("agent")), ("creationSource", .Str("provider")), ("id", .Str(message.clone())),
+        ("threadId", .Str(t.id.clone())), ("runId", .Str(t.run_id.clone())), ("nodeId", .Str(node.clone())), ("role", .Str("assistant")), ("text", .Str(text.clone())),
+        ("attachments", .Arr([])), ("streaming", .Bool(live)), ("createdAt", .Str(started.clone())), ("updatedAt", .Str(tx.now.clone()))]))?
+    let row = item_base(t, id, node, item, status, "", tx.now)
+    row.set("startedAt", .Str(started.clone()))
+    row.set("type", .Str("assistant_message"))
+    row.set("messageId", .Str(message))
+    row.set("text", .Str(text.clone()))
+    row.set("streaming", .Bool(live))
+    emit(db, mut tx, t.id, "turn-item.updated", about, move row)?
+}
+
+fn stream_key(run: str, item: str) -> str { "$run\n$item" }
+
+/// Stores the texts that are due, or every text when `all`.
+pub fn store_text(db: sqlite.Db, mut tx: Tx, mut s: Streams, all: bool) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for key in s.open.keys() {
+        let .Some(w) = s.open.lookup(key) else { continue }
+        if w.text.len() == w.stored || (!all && w.due > tx.ms) { continue }
+        let .Some(t) = turn_of(db, w.thread, w.run)? else {
+            s.open.remove(key)
+            continue
+        }
+        write_text(db, mut tx, t, w.item, w.reasoning, w.text, w.started, "running")?
+        let next = w.clone()
+        next.stored = next.text.len()
+        s.open.insert(key.clone(), next)
+    }
+}
+
+/// Ends the texts a finished run left open.
+fn close_text(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for key in s.open.keys() {
+        let .Some(w) = s.open.lookup(key) else { continue }
+        if w.run != t.run_id { continue }
+        write_text(db, mut tx, t, w.item, w.reasoning, w.text, w.started, status)?
+        s.open.remove(key)
+    }
+}
+
+fn add_text(mut s: Streams, tx: Tx, t: Turn, item: str, reasoning: bool, text: str) {
+    let key = stream_key(t.run_id, item)
+    let w = s.open.lookup(key) ?? Stream { thread: t.id.clone(), run: t.run_id.clone(), item: item.clone(), reasoning, text: "", stored: 0, due: 0, started: tx.now.clone() }
+    if w.stored == w.text.len() { w.due = tx.ms + TEXT_WAIT_MS }
+    w.text.push(text)
+    s.open.insert(key, w)
+}
+
+/// One item as the provider last described it.
+fn write_item(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, item: str, kind: str, given: str, title: str, data: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let status = if given == "in_progress" { "running" } else { given.clone() }
+    let more = J.stored(data)
+    if kind == "assistant_message" || kind == "reasoning" {
+        let key = stream_key(t.run_id, item)
+        let started = if s.open.lookup(key) is .Some(w) { w.started.clone() } else { tx.now.clone() }
+        if is_over(status) { s.open.remove(key) }
+        write_text(db, mut tx, t, item, kind == "reasoning", more.str_or("text", ""), started, status)?
+        return
+    }
+    let agent = kind == "subagent"
+    let plan = kind == "proposed_plan" || kind == "todo_list"
+    let quiet = kind == "error" || kind == "system_notice"
+    let node = if quiet { t.node.clone() } else { provided_id("node", t.driver, item) }
+    let id = provided_id("turn-item", t.driver, if agent { "$item:subagent" } else { item })
+    let before = record(db, "turn_items", t.id, "turn_item_id = ?2", [.Text(id.clone())])? ?? J.Null
+    let started = before.copy_at("startedAt") ?? .Str(tx.now.clone())
+    let row = item_base(t, id, node, item, status, title, tx.now)
+    row.set("startedAt", started.clone())
+    row.set("type", .Str(kind.clone()))
+    let about = t.about(node)
+    if !quiet {
+        let role = if agent { "subagent" } else if kind == "todo_list" { "todo_list" } else if plan { "plan" } else { "tool_call" }
+        emit(db, mut tx, t.id, "node.updated", about, node_record(t, node, t.node, role, item, status, started, tx.now))?
+    }
+    if agent {
+        let model = t.run.copy_at("modelSelection") ?? .Null
+        let record = obj([("id", .Str(node.clone())), ("threadId", .Str(t.id.clone())), ("runId", .Str(t.run_id.clone())), ("parentNodeId", .Str(t.node.clone())),
+            ("origin", .Str("provider_native")), ("createdBy", .Str("agent")), ("driver", .Str(t.driver.clone())), ("providerInstanceId", .Str(t.instance.clone())),
+            ("providerThreadId", .Null), ("childThreadId", .Null), ("nativeTaskRef", native_ref(t.driver, item)), ("prompt", more.copy_at("prompt") ?? .Str("")),
+            ("title", row.copy_at("title") ?? .Null), ("model", model.copy_at("model") ?? .Null), ("modelSelection", model.clone()), ("status", .Str(status.clone())),
+            ("result", more.copy_at("result") ?? .Null), ("startedAt", started), ("completedAt", row.copy_at("completedAt") ?? .Null), ("updatedAt", .Str(tx.now.clone()))])
+        if more.copy_at("progress") is .Some(p) { record.set("progress", p) }
+        emit(db, mut tx, t.id, "subagent.updated", about, move record)?
+        row.set("subagentId", .Str(node.clone()))
+        row.set("origin", .Str("provider_native"))
+        row.set("driver", .Str(t.driver.clone()))
+        row.set("providerInstanceId", .Str(t.instance.clone()))
+        row.set("childThreadId", .Null)
+    }
+    if plan {
+        let name = "plan:$id"
+        for p in records(db, "plans", t.id, "plan_id <> ?2 AND kind = ?3 AND status = 'active'", [.Text(name.clone()), .Text(kind.clone())])? {
+            let old = p.clone()
+            old.set("status", .Str("superseded"))
+            emit(db, mut tx, t.id, "plan.updated", About { run: p.str_or("runId", ""), node: p.str_or("nodeId", ""), driver: t.driver.clone() }, move old)?
+        }
+        let record = obj([("id", .Str(name.clone())), ("threadId", .Str(t.id.clone())), ("runId", .Str(t.run_id.clone())), ("nodeId", .Str(node.clone())), ("kind", .Str(kind.clone())),
+            ("status", .Str(if kind == "todo_list" && status == "completed" { "completed" } else { "active" }))])
+        for key in ["steps", "markdown", "explanation"] { if more.copy_at(key) is .Some(v) { record.set(key, v) } }
+        emit(db, mut tx, t.id, "plan.updated", about, move record)?
+        row.set("planId", .Str(name))
+        if kind == "proposed_plan" { row.set("streaming", .Bool(!is_over(status))) }
+    }
+    if more is .Obj(members) { for m in members {
+        // The record's own names win; what names the provider's item is already said.
+        if m.key != "nativeItemId" && !row.has(m.key) { row.set(m.key, m.value.clone()) }
+    } }
+    emit(db, mut tx, t.id, "turn-item.updated", about, move row)?
+}
+
+/// The provider asks the user something.
+fn write_request(db: sqlite.Db, mut tx: Tx, t: Turn, native: str, kind: str, data: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let more = J.stored(data)
+    let id = "runtime-request:provider:${t.driver}:provider-turn:${encode_part(t.provider_turn)}:native-request:${encode_part(native)}:${uuid4()?}"
+    let node = join_id("node:runtime-request", [id.clone()])
+    let about = t.about(node)
+    let item = more.str_or("nativeItemId", native)
+    let parent = provided_id("node", t.driver, item)
+    let known = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_nodes WHERE node_id = ?", [.Text(parent.clone())])?
+    let asked = node_record(t, node, if known { parent } else { t.node.clone() }, kind, item, "waiting", .Str(tx.now.clone()), tx.now)
+    asked.set("runtimeRequestId", .Str(id.clone()))
+    emit(db, mut tx, t.id, "node.updated", about, move asked)?
+    let approval = kind == "approval_request"
+    let capability = obj([("type", .Str("live")), ("providerSessionId", t.owner.copy_at("providerSessionId") ?? .Null)])
+    emit(db, mut tx, t.id, "runtime-request.updated", about, obj([("id", .Str(id.clone())), ("nodeId", .Str(node.clone())), ("providerTurnId", .Str(t.provider_turn.clone())),
+        ("nativeRequestRef", native_ref(t.driver, native)), ("kind", if approval { more.copy_at("requestKind") ?? .Str("command") } else { .Str("user_input") }),
+        ("status", .Str("pending")), ("responseCapability", move capability), ("createdAt", .Str(tx.now.clone())), ("resolvedAt", .Null)]))?
+    let row = item_base(t, join_id("turn-item:runtime-request", [id.clone()]), node, item, "waiting", "", tx.now)
+    row.set("type", .Str(kind.clone()))
+    row.set("requestId", .Str(id))
+    if more is .Obj(members) { for m in members { if m.key != "nativeItemId" && !row.has(m.key) { row.set(m.key, m.value.clone()) } } }
+    if !approval {
+        row.default("questions", .Arr([]))
+        row.set("streaming", .Bool(false))
+    }
+    emit(db, mut tx, t.id, "turn-item.updated", about, move row)?
+}
+
+fn write_usage(db: sqlite.Db, mut tx: Tx, t: Turn, data: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(old) = record(db, "provider_turns", t.id, "provider_turn_id = ?2", [.Text(t.provider_turn.clone())])? else { return }
+    let usage = J.stored(data)
+    let next = old.clone()
+    if usage.copy_at("turnTokenUsage") is .Some(whole) {
+        next.set("turnTokenUsage", whole)
+        usage.remove("turnTokenUsage")
+    }
+    next.set("model", (t.run.copy_at("modelSelection") ?? J.Null).copy_at("model") ?? .Null)
+    next.set("tokenUsage", usage)
+    emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), move next)?
+}
+
+/// Ends a run with everything it left open.
+fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, message: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let cut = status != "completed"
+    close_text(db, mut tx, mut s, t, status)?
+    let about = about_run(t.run, t.node)
+    if record(db, "provider_turns", t.id, "provider_turn_id = ?2", [.Text(t.provider_turn.clone())])? is .Some(p) {
+        let done = p.clone()
+        done.set("status", .Str(status.clone()))
+        done.set("completedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), move done)?
+    }
+    for r in records(db, "runtime_requests", t.id, "status = 'pending' AND provider_turn_id = ?2", [.Text(t.provider_turn.clone())])? {
+        close_request(db, mut tx, t.id, r, "The turn ended before this request was answered.", true)?
+    }
+    if cut {
+        for a in records(db, "subagents", t.id, "run_id = ?2 AND origin = 'provider_native' AND $OPEN", [.Text(t.run_id.clone())])? {
+            let ended = a.clone()
+            ended.set("status", .Str(status.clone()))
+            ended.set("completedAt", .Str(tx.now.clone()))
+            ended.set("updatedAt", .Str(tx.now.clone()))
+            emit(db, mut tx, t.id, "subagent.updated", t.about(a.str_or("id", "")), move ended)?
+        }
+        end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "$OPEN AND kind <> 'root_turn'", status)?
+        end_records(db, mut tx, t.id, t.run, "turn_items", "turn-item.updated", OPEN, status)?
+    }
+    if status == "failed" && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id = ? AND type = 'error' AND status = 'failed'",
+        [.Text(t.id.clone()), .Text(t.run_id.clone())])? {
+        let row = item_base(t, signal_item_id(t.run_id, "provider-failure"), t.node, "", "failed", "", tx.now)
+        row.set("nativeItemRef", .Null)
+        row.set("type", .Str("error"))
+        row.set("failure", obj([("class", .Str("provider_error")), ("message", .Str(if message.trim().len() == 0 { "The provider stopped without a reason." } else { message.clone() })), ("code", .Null), ("retryable", .Null)]))
+        emit(db, mut tx, t.id, "turn-item.updated", about, move row)?
+    }
+    end_records(db, mut tx, t.id, t.run, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", status)?
+    if status == "interrupted" {
+        let asked = signal_item_id(t.run_id, "interrupt-request")
+        let known = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?", [.Text(asked.clone())])?
+        emit(db, mut tx, t.id, "turn-item.updated", about, signal_item(t.run, "interrupt-result", "run_interrupt_result", "interrupted", "Interrupted",
+            if known { "Stopped by user" } else { "The provider stopped the turn." }, .Null, if known { J.Str(asked) } else { .Null }, tx.now))?
+    }
+    let run = t.run.clone()
+    run.set("status", .Str(status.clone()))
+    run.set("queuePosition", .Null)
+    run.set("completedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, t.id, "run.updated", about, move run)?
+    end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "$OPEN AND kind = 'root_turn'", status)?
+    let owner = t.owner.clone()
+    owner.set("status", .Str("idle"))
+    owner.default("pendingBackgroundTasks", .Arr([]))
+    owner.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, t.id, "provider-thread.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move owner)?
+    if status == "failed" {
+        // What waits was written for a turn that worked; the user decides what happens to it.
+        for q in records(db, "runs", t.id, "status = 'queued'", [])? {
+            if q.is_true("queueHeld") { continue }
+            let held = q.clone()
+            held.set("queueHeld", .Bool(true))
+            emit(db, mut tx, t.id, "run.updated", about_run(q, ""), move held)?
+        }
+    }
+}
+
+/// Notes that the process behind a run's session is gone.
+fn end_session(db: sqlite.Db, mut tx: Tx, t: Turn) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let id = t.owner.str_or("providerSessionId", "")
+    let .Some(old) = record(db, "provider_sessions", t.id, "provider_session_id = ?2 AND status NOT IN ('stopped', 'error')", [.Text(id)])? else { return }
+    let gone = old.clone()
+    gone.set("status", .Str("stopped"))
+    gone.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, t.id, "provider-session.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move gone)?
+}
+
+/// Applies one provider event. An event of a run or thread that no longer exists changes nothing.
+fn apply_event(db: sqlite.Db, mut tx: Tx, mut s: Streams, e: t3.core.ProviderEvent) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(t) = turn_of(db, e.thread_id, e.run_id)? else { return }
+    if !t.thread.lacks("deletedAt") { return }
+    let state = t.run.str_or("status", "")
+    if state is "interrupted" | "cancelled" | "rolled_back" {
+        if e.kind is .Exited { .. } { end_session(db, mut tx, t)? }
+        // Stopped before the provider took it up, or already settled: only what is still open may end.
+        if e.kind is .Item { item_id, kind, status, title, data } {
+            let open = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE turn_item_id IN (?1, ?2) AND $OPEN",
+                [.Text(provided_id("turn-item", t.driver, item_id)), .Text(provided_id("turn-item", t.driver, "$item_id:subagent"))])?
+            if open { write_item(db, mut tx, mut s, t, item_id, kind, status, title, data)? }
+        }
+        return
+    }
+    let over = is_over(state)
+    if state == "queued" || state == "preparing" { return }
+    if state == "starting" && !(e.kind is .Exited { .. }) {
+        begin_run(db, mut tx, mut t, if e.kind is .SessionStarted { native_id } { .Some(native_id.clone()) } else { .None })?
+    } else if e.kind is .SessionStarted { native_id } {
+        let same = if t.owner.get("nativeThreadRef") is .Some(r) { r.is_str("nativeId", native_id) } else { false }
+        if !same {
+            let owner = t.owner.clone()
+            owner.set("nativeThreadRef", native_ref(t.driver, native_id))
+            owner.set("updatedAt", .Str(tx.now.clone()))
+            emit(db, mut tx, t.id, "provider-thread.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move owner)?
+        }
+    }
+    match e.kind {
+        .SessionStarted { .. } => {}
+        .TextDelta { item_id, text } => add_text(mut s, tx, t, item_id, false, text)
+        .ReasoningDelta { item_id, text } => add_text(mut s, tx, t, item_id, true, text)
+        .Item { item_id, kind, status, title, data } => write_item(db, mut tx, mut s, t, item_id, kind, status, title, data)?
+        .Request { request_id, kind, data } => if !over { write_request(db, mut tx, t, request_id, kind, data)? }
+        .RequestResolved { request_id } => {
+            for r in records(db, "runtime_requests", t.id, "status = 'pending' AND provider_turn_id = ?2", [.Text(t.provider_turn.clone())])? {
+                if provider_request_of(r) == request_id { close_request(db, mut tx, t.id, r, "The provider withdrew this request.", true)? }
+            }
+        }
+        .Usage { data } => write_usage(db, mut tx, t, data)?
+        .TurnCompleted => if over { close_text(db, mut tx, mut s, t, "completed")? } else { finish_run(db, mut tx, mut s, t, "completed", "")? }
+        .TurnInterrupted => if over { close_text(db, mut tx, mut s, t, "interrupted")? } else { finish_run(db, mut tx, mut s, t, "interrupted", "")? }
+        .TurnFailed { message } => if over { close_text(db, mut tx, mut s, t, "failed")? } else { finish_run(db, mut tx, mut s, t, "failed", message)? }
+        .Exited { code } => {
+            if !over && state != "starting" { finish_run(db, mut tx, mut s, t, "failed", "The provider process ended unexpectedly (exit code $code).")? }
+            end_session(db, mut tx, t)?
+        }
+    }
+}
+
+fn apply_all(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, events: Vec<t3.core.ProviderEvent>)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    begin(db)?
+    let ended: Vec<str> = []
+    for e in events {
+        apply_event(db, mut tx, mut s, e)?
+        if e.kind is .TurnCompleted | .TurnInterrupted | .TurnFailed { .. } | .Exited { .. } { ended.push(e.thread_id.clone()) }
+    }
+    store_text(db, mut tx, mut s, false)?
+    for thread in ended {
+        tx.command = ""
+        start_queued(db, setup, mut tx, thread)?
+    }
+    mark_projected(db, tx)?
+    commit(db)?
+}
+
+/// Records what providers reported, in one transaction. Should that fail, each event gets its own,
+/// so that one bad event cannot take the others with it; the second value says what was lost.
+pub fn record_events(db: sqlite.Db, setup: Setup, mut s: Streams, events: Vec<t3.core.ProviderEvent>, ms: i64) -> (Tx, Vec<str>)
+    needs { sqlite.Raw, std.sys.Random } {
+    let lost: Vec<str> = []
+    let tx = Tx.new("", ms)
+    let before = s.clone()
+    let done = try apply_all(db, setup, mut tx, mut s, events)
+    let .Err(e) = done else { return (tx, lost) }
+    rollback(db)
+    s = before.clone()
+    if events.len() < 2 { return (Tx.new("", ms), ["$e"]) }
+    let whole = Tx.new("", ms)
+    for one in events {
+        let (part, bad) = record_events(db, setup, mut s, [one.clone()], ms)
+        absorb(mut whole, move part)
+        lost.append_cloned(bad)
+    }
+    (whole, lost)
+}
+
+/// Stores the text that is due when no event comes to carry it, and all of it when `all`.
+pub fn record_text(db: sqlite.Db, mut s: Streams, all: bool, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } {
+    let tx = Tx.new("", ms)
+    let done = try {
+        begin(db)?
+        store_text(db, mut tx, mut s, all)?
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Ok(_) { return tx }
+    rollback(db)
+    Tx.new("", ms)
+}

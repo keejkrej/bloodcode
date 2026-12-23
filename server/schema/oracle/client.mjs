@@ -7,7 +7,7 @@ const TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 
 /** Trades a pairing token for a bearer token and keeps it in `tokenFile` for later calls. */
 export async function bearer(origin, tokenFile, pairing) {
-  if (origin.startsWith("driver:")) return "";
+  if (/^(driver|engine):/.test(origin)) return "";
   if (!pairing) return readFileSync(tokenFile, "utf8").trim();
   const response = await fetch(origin + "/oauth/token", {
     method: "POST",
@@ -38,8 +38,29 @@ function connectDriver(origin) {
   return { call, close: () => child.stdin.end() };
 }
 
-export async function connect(origin, token) {
-  if (origin.startsWith("driver:")) return connectDriver(origin);
+/** `engine:BINARY:DB_FILE` is our engine without a socket: the same messages, one per line. */
+function engineSocket(origin) {
+  const [, binary, file] = origin.split(":");
+  const child = spawn(binary, ["engine", file], { stdio: ["pipe", "pipe", "inherit"] });
+  const socket = { onmessage: null, onprovider: null };
+  createInterface({ input: child.stdout }).on("line", (data) => {
+    if (JSON.parse(data).requestId) socket.onmessage({ data });
+    else socket.onprovider?.(JSON.parse(data));
+  });
+  const write = (line) => child.stdin.write(JSON.stringify(line) + "\n");
+  socket.send = (text) => {
+    const m = JSON.parse(text);
+    if (m._tag === "Request") write({ id: m.id, method: m.tag, input: m.payload });
+    if (m._tag === "Interrupt") write({ id: m.requestId, method: "cancel!" });
+  };
+  socket.event = (input) => write({ method: "EVENT", input });
+  const gone = new Promise((resolve) => child.on("exit", resolve));
+  socket.close = () => (child.stdin.end(), gone);
+  socket.kill = () => (child.kill("SIGKILL"), gone);
+  return socket;
+}
+
+async function openSocket(origin, token) {
   const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },
@@ -52,6 +73,12 @@ export async function connect(origin, token) {
     socket.onopen = resolve;
     socket.onerror = () => reject(new Error("socket failed"));
   });
+  return socket;
+}
+
+export async function connect(origin, token) {
+  if (origin.startsWith("driver:")) return connectDriver(origin);
+  const socket = origin.startsWith("engine:") ? engineSocket(origin) : await openSocket(origin, token);
   let next = 1;
   const pending = new Map();
   socket.onmessage = (event) => {
@@ -83,5 +110,9 @@ export async function connect(origin, token) {
     interrupt: (stream) =>
       socket.send(JSON.stringify({ _tag: "Interrupt", requestId: stream.id })),
     close: () => socket.close(),
+    /** With `engine:` only: hears provider commands, and speaks for the provider. */
+    onProvider: (hear) => (socket.onprovider = hear),
+    event: (input) => socket.event(input),
+    kill: () => socket.kill(),
   };
 }
