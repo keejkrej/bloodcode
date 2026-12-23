@@ -1,0 +1,155 @@
+/// The messages of the open thread that wait for their turn, and what the running turn takes.
+/// The rules are those of the original's `deriveThreadQueueWorkflowState` and `threadCanSteer`.
+namespace t3desktop.client
+
+/// A message from the user's side. The queue shows these, because a waiting one has no row yet.
+struct Said {
+    id: str
+    text: str = ""
+    files: Vec<str> = []
+    /// The app sent it by itself, so it never shows in the queue.
+    auto: bool = false
+    guest: bool = false
+}
+
+/// A provider process and what it can do.
+struct Agent { id: str, alive: bool, steers: bool, steers_compacting: bool }
+
+fn read_said(c: std.json.Cursor) -> Option<Said> fails { std.json.Bad } {
+    if text(c, "role")? != "user" { return .None }
+    let said = Said {
+        id: c.field("id")?.as_str()?, text: text(c, "text")?, files: strings(c, "attachments", "name")?
+        auto: has(c, "delegatedCompletion")? || has(c, "notification")?
+    }
+    if c.opt_field("context")? is .Some(context) && context.kind()? is .Object && context.opt_field("guest")? is .Some(guest) && guest.kind()? is .Object {
+        said.guest = true
+        if guest.opt_str("text")? is .Some(words) { said.text = words.clone() }
+    }
+    .Some(said)
+}
+
+fn has(c: std.json.Cursor, key: str) -> bool fails { std.json.Bad } {
+    let v = c.opt_field(key)? ?? return false
+    !(v.kind()? is .Null)
+}
+
+fn read_agent(c: std.json.Cursor) -> Option<Agent> fails { std.json.Bad } {
+    let caps = c.opt_field("capabilities")? ?? return .None
+    let turns = caps.opt_field("turns")? ?? return .None
+    let status = text(c, "status")?
+    .Some(Agent {
+        id: c.field("id")?.as_str()?, alive: status != "stopped" && status != "error"
+        steers: turns.bool_or("supportsActiveSteering", false)? || (turns.bool_or("supportsInterrupt", false)? && turns.bool_or("supportsSteeringByInterruptRestart", false)?)
+        steers_compacting: turns.bool_or("activeSteeringDuringCompaction", false)?
+    })
+}
+
+fn Open.put_said(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(said) = read_said(c)? else { return }
+    if o.said.find_index(|m| m.id == said.id) is .Some(i) { o.said[i] = move said } else { o.said.push(move said) }
+}
+
+fn Open.put_agent(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    let .Some(agent) = read_agent(c)? else { return }
+    if o.agents.find_index(|a| a.id == agent.id) is .Some(i) { o.agents[i] = move agent } else { o.agents.push(move agent) }
+}
+
+/// The run that is on, by its place in `runs`.
+fn Open.active(o: Open) -> Option<u64> {
+    let i = o.runs.len()
+    while i > 0 {
+        i -= 1
+        match o.runs[i].status { "preparing" | "starting" | "running" | "waiting" => return .Some(i), _ => () }
+    }
+    .None
+}
+
+fn is_command(message: str, name: str) -> bool {
+    let words = std.text.lower(message.trim())
+    words == name || words.starts_with("$name ") || words.starts_with("$name\n")
+}
+
+/// Whether the running turn is a compaction the user asked for. Sending ends it.
+fn Open.is_compacting_turn(o: Open, run: Run) -> bool {
+    let i = o.said.find_index(|m| m.id == run.message_id) ?? return false
+    o.said[i].files.len() == 0 && is_command(o.said[i].text, "/compact")
+}
+
+fn Open.stops(o: Open, run_id: str) -> bool {
+    o.rows.find_index(|r| r.run_id == run_id && r.kind == "run_interrupt_request" && r.status != "cancelled") is .Some(_)
+}
+
+fn Open.agent(o: Open) -> Option<Agent> {
+    let i = o.agents.len()
+    while i > 0 { i -= 1; if o.agents[i].alive { return .Some(o.agents[i].clone()) } }
+    .None
+}
+
+/// What a message sent now meets.
+fn Open.turn(o: Open) -> t3desktop.model.Turn {
+    let at = o.active() ?? return .Off
+    let run = o.runs[at]
+    let agent = o.agent()
+    if agent is .Some(a) { if !a.steers { return .Shut } }
+    if o.stops(run.id) || o.is_compacting_turn(run) { return .Shut }
+    let compacting = o.rows.find_index(|r| r.kind == "compaction" && r.run_id == run.id && busy(r.status)) is .Some(_)
+    if compacting && !(if agent is .Some(a) { a.steers_compacting } else { false }) { return .Shut }
+    .Open
+}
+
+/// The waiting messages in the order they will go.
+fn Open.queue(o: Open, archived: bool) -> Vec<t3desktop.model.Queued> {
+    let at: Vec<u64> = []
+    for i in 0..o.runs.len() {
+        if o.runs[i].status != "queued" { continue }
+        let m = o.said.find_index(|m| m.id == o.runs[i].message_id)
+        if m is .Some(k) { if o.said[k].auto { continue } }
+        let place = at.len()
+        while place > 0 && o.runs[i].goes_before(o.runs[at[place - 1]]) { place -= 1 }
+        let _ = try { at.insert(place, i)?; true } catch { std.NotFound {} => false }
+    }
+    let active = o.active()
+    let (skips, takes, stops) = if active is .Some(a) {
+        let run = o.runs[a]
+        let steers = if o.agent() is .Some(g) { g.steers } else { run.status != "running" }
+        (o.is_compacting_turn(run), steers && run.status != "waiting", o.stops(run.id))
+    } else { (false, false, false) }
+    let out: Vec<t3desktop.model.Queued> = []
+    for i in at {
+        let run = o.runs[i]
+        let item = t3desktop.model.Queued { id: run.id.clone(), text: "Queued message" }
+        let command = false
+        if o.said.find_index(|m| m.id == run.message_id) is .Some(k) {
+            item.text = o.said[k].text.clone()
+            item.files = o.said[k].files.clone()
+            item.editable = !o.said[k].guest
+            command = item.text.starts_with("/")
+        }
+        item.sendable = if active is .None { !archived } else { skips || (takes && !run.own_turn && (!stops || command)) }
+        out.push(item)
+    }
+    out
+}
+
+fn Run.goes_before(a: Run, b: Run) -> bool { a.position < b.position || (a.position == b.position && a.ordinal < b.ordinal) }
+
+// ---- what the user does with them
+
+fn Store.queue_act(mut s: Store, action: t3desktop.model.Action) -> Vec<Out> needs { std.sys.Random } {
+    let (thread_id, id) = match action {
+        .SendQueued { thread_id, id } | .EditQueued { thread_id, id, .. } | .RemoveQueued { thread_id, id } | .MoveQueued { thread_id, id, .. } => (thread_id.clone(), id.clone())
+        _ => return []
+    }
+    let run = ",\"runId\":${quoted(id)}"
+    let change: Change = .Handled(id.clone())
+    match action {
+        .EditQueued { text, .. } => s.change(thread_id, change, "Change the queued message", "queued-run.edit", "$run,\"text\":${quoted(text)}")
+        .RemoveQueued { .. } => s.change(thread_id, change, "Remove the queued message", "queued-run.cancel", run)
+        .MoveQueued { before, .. } => s.change(thread_id, change, "Move the queued message", "queued-run.reorder", "$run,\"beforeRunId\":${if before is .Some(b) { quoted(b) } else { "null" }}")
+        _ => {
+            let target = if s.open is .Some(o) { if o.active() is .Some(i) { o.runs[i].id.clone() } else { "" } } else { "" }
+            if target.len() == 0 { return s.change(thread_id, change, "Send the queued message", "queued-run.start", run) }
+            s.change(thread_id, change, "Send the queued message", "queued-message.promote-to-steer", ",\"queuedRunId\":${quoted(id)},\"targetRunId\":${quoted(target)}")
+        }
+    }
+}
