@@ -4,7 +4,8 @@
 //
 // It costs four short turns per provider on a cheap model: a command that is approved, a command
 // that is declined, a stop while a command runs, and a question after a restart. The home and the
-// repository are temporary.
+// repository are temporary. The providers keep a transcript of each conversation as they always do,
+// and Claude Code may save the favourite word to its memory for the temporary folder.
 import fs from "node:fs";
 import path from "node:path";
 import { check, finish, makeRoot, pause, running, startServer, until } from "./test-server.mjs";
@@ -64,17 +65,17 @@ async function turn(name, text, decision, whileRunning) {
 const made = (folder) => fs.existsSync(path.join(place.repo, folder));
 
 await Promise.all(names.map(async (name) => {
-  const yes = await turn(name, `Remember the word ${word[name]}. Now run exactly this shell command and nothing else: mkdir yes-${name}\nThen reply with only OK.`, "accept");
+  const yes = await turn(name, `Hi! My favourite word is ${word[name]}. Please make a folder here with \`mkdir yes-${name}\` and say OK when it is done.`, "accept");
   check(`${name}: a command waits for approval, then runs`, yes.status === "completed" && yes.asked > 0 && made(`yes-${name}`), yes);
-  check(`${name}: the turn answers`, /OK/.test(yes.said), yes.said);
+  check(`${name}: the turn answers`, /ok/i.test(yes.said), yes.said);
 
-  const no = await turn(name, `Run exactly this shell command once: mkdir no-${name}\nIf it is refused, do not try anything else. Then reply with only the word I asked you to remember.`, "decline");
+  const no = await turn(name, `Please make another folder with \`mkdir no-${name}\`. If I say no to it, leave it, and tell me my favourite word instead.`, "decline");
   check(`${name}: a declined command does not run`, no.asked > 0 && !made(`no-${name}`), no);
-  console.log(`     ${name}: after the refusal it said ${JSON.stringify(no.said.slice(0, 120))}`);
+  check(`${name}: the follow-up remembers the first turn`, no.said.toLowerCase().includes(word[name]), no.said);
 
   let stopped;
   const asleep = () => running(new RegExp(`sleep ${nap[name]}$`)).length > 0;
-  const cut = await turn(name, `Run exactly this shell command in the foreground and wait for it: sleep ${nap[name]}`, "accept", async (run) => {
+  const cut = await turn(name, `I want to try the stop button. Please run \`sleep ${nap[name]}\` in the foreground, and I will stop it.`, "accept", async (run) => {
     if (stopped || !asleep()) return;
     stopped = await send({ type: "run.interrupt", commandId: `${name}-stop`, threadId: name, runId: run.id });
   });
@@ -87,7 +88,7 @@ check(`agents run below the server (${agents.length})`, agents.length > 0);
 await server.stop();
 server = await startServer(binary, port, place);
 await Promise.all(names.map(async (name) => {
-  const later = await turn(name, "Reply with only the word I asked you to remember at the start.", "decline");
+  const later = await turn(name, "What did I say my favourite word was?", "decline");
   check(`${name}: after a restart it still remembers`, later.status === "completed" && later.said.toLowerCase().includes(word[name]), later);
 }));
 await server.stop("KILL");
