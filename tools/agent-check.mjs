@@ -18,7 +18,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { check, finish, inconclusive, makeRoot, pause, running, startServer, until } from "./test-server.mjs";
+import { check, finish, inconclusive, makeRoot, pause, running, startServer, twoColours, until } from "./test-server.mjs";
 
 const [binary, port, who = "both", list = "command,decline,stop,resume"] = process.argv.slice(2);
 const steps = new Set(list.split(","));
@@ -209,6 +209,17 @@ const parts = {
     const what = `${name}: a message during the turn is part of its answer`;
     if (usable(what, seen, seen.asked > 0 || !!steered)) check(what, steered?._tag === "Success" && seen.status === "completed" && /dog/i.test(seen.said), { steered, ...seen });
   },
+  /** An uploaded image that comes with a message is seen by the agent. */
+  async image(name) {
+    const id = `${name}-image`;
+    await thread(id, name);
+    const all = { red: [230, 20, 20], green: [20, 170, 40], blue: [20, 60, 230], yellow: [250, 225, 20] };
+    const [left, right] = Object.keys(all).sort(() => Math.random() - 0.5);
+    const attachments = [await server.upload("image", "flag.png", "image/png", twoColours(all[left], all[right]))];
+    const seen = await turn(name, "Which two colours does the attached picture show, from left to right? Just answer with the two words, without any tool.", { threadId: id, attachments });
+    const what = `${name}: it sees an uploaded picture (${left}, ${right})`;
+    if (usable(what, seen, true)) check(what, seen.status === "completed" && new RegExp(`${left}[^]*${right}`, "i").test(seen.said), seen);
+  },
   /** A question of the agent waits for an answer, and the agent gets it. */
   async question(name) {
     const id = `${name}-question`;
@@ -229,7 +240,7 @@ const parts = {
     check(what, seen.status === "completed" && drink.test(seen.said), { picked, ...seen });
   },
 };
-for (const step of ["command", "decline", "stop", "steer", "question"]) {
+for (const step of ["command", "decline", "stop", "steer", "image", "question"]) {
   if (steps.has(step)) await Promise.all(names.map((name) => parts[step](name)));
 }
 

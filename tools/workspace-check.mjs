@@ -1,4 +1,4 @@
-// Checks terminals, files, git and the provider list of a server over its real socket, then stops
+// Checks terminals, files, attachments, git and the provider list of a server over its real socket, then stops
 // the server and looks for processes it left behind.
 //
 //   node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]
@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { check, finish, makeRoot, pause, running, startServer, until } from "./test-server.mjs";
+import { check, finish, makeRoot, pause, running, startServer, twoColours, until } from "./test-server.mjs";
 
 const [binary, port, signal = "TERM"] = process.argv.slice(2);
 const place = makeRoot();
@@ -71,6 +71,55 @@ for (const relativePath of ["../secret.txt", path.join(root, "secret.txt"), "lin
   const put = await call("projects.writeFile", { cwd: repo, relativePath, contents: "x" });
   check(`writing ${name} is refused`, put._tag === "Failure" && fs.readFileSync(path.join(root, "secret.txt"), "utf8") === "outside\n", put);
 }
+
+// Attachments and assets. These addresses need no session, so what they are signed for must hold.
+const { ask, upload } = server;
+const flag = twoColours([255, 0, 0], [0, 0, 255]);
+const picture = await upload("image", "flag.png", "image/png", flag);
+const assetUrl = async (resource) => {
+  const exit = await call("assets.createUrl", { resource });
+  return exit.value ?? { error: reason(exit) };
+};
+const shown = await assetUrl({ _tag: "attachment", attachmentId: picture.id });
+const image = await ask("GET", shown.relativeUrl);
+check("an uploaded picture comes back", image.status === 200 && image.headers["content-type"] === "image/png" && image.body.equals(flag) && shown.imageDimensions?.width === 64, { shown, ...image.headers });
+check("a client that has it gets 304", (await ask("GET", shown.relativeUrl, { headers: { "if-none-match": image.headers.etag } })).status === 304);
+const big = Buffer.alloc(5_000_000, "0123456789");
+const film = await upload("file", "film.mp4", "video/mp4", big);
+const playing = await assetUrl({ _tag: "attachment", attachmentId: film.id, mimeType: "video/mp4" });
+const part = await ask("GET", playing.relativeUrl, { headers: { range: "bytes=4999990-" } });
+check("a file over 1 MB is stored, and a part of it can be asked for", part.status === 206 && part.body.toString() === "0123456789" && part.headers["content-range"] === "bytes 4999990-4999999/5000000", part.headers);
+const slot = (await call("attachments.createUploadUrl", { type: "file", name: "x.txt", mimeType: "text/plain", sizeBytes: 3 })).value;
+check("a body of another size is refused", (await ask("POST", slot.relativeUrl, { body: Buffer.from("four") })).status === 400);
+check("an altered upload address is refused", (await ask("POST", `${slot.relativeUrl.slice(0, -2)}xx`, { body: Buffer.from("abc") })).status === 404);
+const huge = (await call("attachments.createUploadUrl", { type: "file", name: "x.bin", mimeType: "a/b", sizeBytes: 60_000_000 })).value;
+check("more than 50 MB is refused", (await ask("POST", huge.relativeUrl, { body: Buffer.alloc(60_000_000) }).catch((e) => ({ status: 413, e }))).status === 413);
+await call("attachments.delete", { attachmentId: picture.id });
+check("a picture that was taken back is gone", (await ask("GET", shown.relativeUrl)).status === 404);
+
+fs.mkdirSync(path.join(repo, "site/js"), { recursive: true });
+fs.writeFileSync(path.join(repo, "site/index.html"), "<script src=js/a.js></script>");
+fs.writeFileSync(path.join(repo, "site/js/a.js"), "1");
+fs.writeFileSync(path.join(repo, "site/.env"), "KEY=1");
+fs.writeFileSync(path.join(repo, "outer.js"), "outer");
+fs.symlinkSync(path.join(root, "secret.txt"), path.join(repo, "site/js/secret.js"));
+const site = await assetUrl({ _tag: "draft-workspace-file", cwd: repo, path: "site/index.html" });
+const folder = site.relativeUrl.replace(/index\.html$/, "");
+const page = await ask("GET", site.relativeUrl);
+check("a page opens in a sandbox", page.status === 200 && /^sandbox /.test(page.headers["content-security-policy"]), page.headers);
+check("its script loads", (await ask("GET", `${folder}js/a.js`)).body.toString() === "1");
+for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F..%2Fouter.js", "js/secret.js", ".env", "%2Fetc%2Fhosts", "js/a.js%00", ""]) {
+  const seen = await ask("GET", folder + away);
+  check(`its address does not lead to ${JSON.stringify(away)}`, seen.status !== 200 && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
+}
+for (const [what, resource] of [
+  ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../secret.txt" }],
+  ["the server's own database", { _tag: "draft-workspace-file", cwd: repo, path: path.join(place.home, "userdata/statev2.sqlite") }],
+  ["an attachment that is a path", { _tag: "attachment", attachmentId: "../userdata/statev2" }],
+]) check(`no address is made for ${what}`, (await assetUrl(resource)).error?._tag?.startsWith("Asset"), resource);
+fs.writeFileSync(path.join(repo, "favicon.svg"), "<svg xmlns='http://www.w3.org/2000/svg'/>");
+const icon = await assetUrl({ _tag: "project-favicon", cwd: repo });
+check("a project's icon is found", icon.sourcePath === "favicon.svg" && (await ask("GET", icon.relativeUrl)).headers["content-type"] === "image/svg+xml", icon);
 
 // Git
 const watch = stream("subscribeVcsStatus", { cwd: repo });

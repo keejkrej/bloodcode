@@ -3,7 +3,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
+import http from "node:http";
 import path from "node:path";
+import zlib from "node:zlib";
 
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 /** Waits long enough for a login shell: on a busy Mac one can take ten seconds to start. */
@@ -13,6 +15,25 @@ export async function until(test, ms = 25000) {
     if (got) return got;
   }
   return undefined;
+}
+
+/** A PNG whose left half has one colour and whose right half has the other, each as [r, g, b]. */
+export function twoColours(left, right, size = 64) {
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const out = Buffer.alloc(body.length + 8);
+    out.writeUInt32BE(data.length, 0);
+    body.copy(out, 4);
+    out.writeUInt32BE(zlib.crc32(body), body.length + 4);
+    return out;
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(size, 0);
+  head.writeUInt32BE(size, 4);
+  head.set([8, 2, 0, 0, 0], 8);
+  const row = Buffer.from([0, ...Array.from({ length: size }, (_, x) => (x < size / 2 ? left : right)).flat()]);
+  const rows = Buffer.concat(Array(size).fill(row));
+  return Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), chunk("IHDR", head), chunk("IDAT", zlib.deflateSync(rows)), chunk("IEND", Buffer.alloc(0))]);
 }
 
 let failures = 0;
@@ -107,6 +128,8 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     return request;
   };
 
+  const call = (tag, payload) => stream(tag, payload).ended;
+
   const family = () => {
     const rows = table();
     const found = new Set([String(child.pid)]);
@@ -125,9 +148,29 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   const leftovers = () =>
     table().filter((p) => p.pid !== String(process.pid) && p.pid !== String(child.pid) &&
       (seen.has(`${p.pid} ${p.command}`) || p.command.includes(root) || marks.some((mark) => mark.test(p.command))));
+  /** Sends a request with its path exactly as given, dots and all, and without a session. */
+  const ask = (method, where, { headers = {}, body } = {}) =>
+    new Promise((done, failed) => {
+      const request = http.request({ host: "127.0.0.1", port, method, path: where, headers: { ...headers, ...(body && { "content-length": body.length }) } }, (answer) => {
+        const parts = [];
+        answer.on("data", (part) => parts.push(part));
+        answer.on("end", () => done({ status: answer.statusCode, headers: answer.headers, body: Buffer.concat(parts) }));
+      });
+      request.on("error", failed);
+      request.end(body);
+    });
+  /** Stores a file as a client does, and gives what a message says about it. */
+  const upload = async (type, name, mimeType, bytes) => {
+    const made = (await call("attachments.createUploadUrl", { type, name, mimeType, sizeBytes: bytes.length })).value;
+    const sent = await ask("POST", made.relativeUrl, { body: bytes });
+    if (sent.status !== 204) throw new Error(`The upload was answered with ${sent.status} ${sent.body}`);
+    return { type, id: made.attachmentId, name, mimeType, sizeBytes: bytes.length };
+  };
   return {
     stream,
-    call: (tag, payload) => stream(tag, payload).ended,
+    ask,
+    upload,
+    call,
     /** Every process below the server. */
     family,
     /** Stops the server and checks that nothing it started is left anywhere. */

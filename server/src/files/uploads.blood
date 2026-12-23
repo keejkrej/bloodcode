@@ -1,0 +1,241 @@
+/// Files that clients send with a message. A client asks for an address, posts the file there and
+/// names its id in the message, which takes its own copy.
+namespace t3.files
+
+pub const FILE_LIMIT: u64 = 52_428_800
+const IMAGE_LIMIT: i64 = 10_485_760
+/// The most the protocol lets a client ask for. Only the original's direct route takes that much.
+const ASK_LIMIT: i64 = 2_147_483_648
+const UPLOAD_MS: i64 = 600_000
+const SWEEP_EVERY_MS: i64 = 900_000
+const PENDING_MS: i64 = 86_400_000
+const PART_MS: i64 = 3_600_000
+
+fn attachments_dir(home: str) -> str { wire.Paths.under(home).attachments_dir }
+
+/// The key that signs the addresses of uploads and assets, shared with the original.
+fn asset_key(home: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Random } {
+    (try t3.config.secret(wire.Paths.under(home), "asset-access-signing-key")).ok()
+}
+
+fn signed_url(route: str, key: Vec<u8>, claims: str) -> str { "$route${t3.auth.sign(key, claims)}" }
+
+/// What an address was signed for, if it still holds.
+fn claims_in(home: str, token: str, now: i64) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Random } {
+    let v = t3.auth.signed_claims(asset_key(home)?, token)?
+    if (t3.provider.js.int(v, "expiresAt") ?? 0) <= now || t3.provider.js.int(v, "version") != .Some(1) { return .None }
+    .Some(v)
+}
+
+/// A file's extension as its id carries it. `.part` marks an upload that has not finished.
+fn upload_extension(name: str) -> str {
+    let ext = extension_of(name)
+    if ext.is_empty() || ext.len() > 10 || ext == "part" { return "bin" }
+    for b in std.bytes.of_str(ext) { if !std.text.is_ascii_alnum(b) { return "bin" } }
+    ext
+}
+
+/// `attachments.createUploadUrl`.
+fn upload_url(home: str, v: std.json.Value, now: i64) -> t3.core.Reply needs { std.sys.Fs, std.sys.Random } {
+    let name = t3.provider.js.text(v, "name").trim()
+    let mime = t3.provider.js.text(v, "mimeType").trim()
+    let size = t3.provider.js.int(v, "sizeBytes") ?? 0
+    let kind = t3.provider.js.opt_text(v, "type") ?? "image"
+    if name.is_empty() || name.len() > 1020 { return .Defect("Expected a name of 1 to 255 characters\n  at [\"name\"]") }
+    if kind == "image" {
+        if !(mime == "image/gif" || mime == "image/jpeg" || mime == "image/png" || mime == "image/webp") { return .Defect("Expected a GIF, JPEG, PNG or WebP image\n  at [\"mimeType\"]") }
+    } else if kind != "file" || mime.is_empty() || mime.len() > 100 { return .Defect("Expected a file with a type\n  at [\"mimeType\"]") }
+    if size < 1 || size > if kind == "image" { IMAGE_LIMIT } else { ASK_LIMIT } { return .Defect("Expected a smaller file\n  at [\"sizeBytes\"]") }
+    if kind == "file" && std.text.ascii_lower_str(mime) == "image/svg+xml" && extension_of(name) != "svg" { name = "$name.svg" }
+    let key = asset_key(home) ?? return .Fail("{\"_tag\":\"AttachmentUploadSigningKeyError\",\"cause\":{\"message\":\"The key cannot be read.\"},\"message\":\"Failed to load the attachment upload signing key.\"}")
+    let id = "pending-${t3.config.uuid()}"
+    if kind == "file" { id = "$id-${upload_extension(name)}" }
+    let ends = now + UPLOAD_MS
+    let c = t3.provider.js.Obj.new()
+    c.int("version", 1)
+    c.text("kind", "attachment-upload")
+    c.text("type", kind)
+    c.text("attachmentId", id)
+    c.text("name", name)
+    c.text("mimeType", mime)
+    c.int("sizeBytes", size)
+    c.int("expiresAt", ends)
+    let o = t3.provider.js.Obj.new()
+    o.text("attachmentId", id)
+    o.text("relativeUrl", signed_url("/api/attachments/upload/", key, c.done()))
+    o.int("expiresAt", ends)
+    .Value(o.done())
+}
+
+/// How an upload ended: an HTTP status, and what to say with it.
+@derive(Eq, Show)
+pub struct Stored { pub status: u16, pub detail: str = "" }
+
+/// `POST /api/attachments/upload/<token>`. The token is all the sign-in it needs.
+pub fn store_upload(home: str, token: str, length: Option<str>, body: [u8], now: i64) -> Stored needs { std.sys.Fs, std.sys.Random } {
+    let v = claims_in(home, token, now) ?? return Stored { status: 404, detail: "Not Found" }
+    let id = t3.provider.js.text(v, "attachmentId")
+    let size = t3.provider.js.int(v, "sizeBytes") ?? -1
+    if t3.provider.js.text(v, "kind") != "attachment-upload" || !is_attachment_id(id) { return Stored { status: 404, detail: "Not Found" } }
+    if length is .Some(l) { if l.trim() != "$size" { return Stored { status: 400, detail: "Content-Length must match the upload size." } } }
+    if size > FILE_LIMIT.to_i64() { return Stored { status: 413, detail: "This connection accepts files up to 50 MB." } }
+    if body.len.to_i64() != size { return Stored { status: 400, detail: "Body was ${body.len} bytes, expected $size." } }
+    let a = t3.orch.J.stored("{\"type\":${t3.provider.js.raw(v, "type", "\"image\"")},\"id\":${t3.provider.js.q(id)},\"name\":${t3.provider.js.raw(v, "name", "\"\"")},\"mimeType\":${t3.provider.js.raw(v, "mimeType", "\"\"")}}")
+    let path = t3.orch.attachment_path(attachments_dir(home), a)
+    match put_new(path, body) {
+        .New | .Same => Stored { status: 204 }
+        .Taken => Stored { status: 409, detail: "Attachment already uploaded." }
+        .Failed => Stored { status: 500, detail: "Failed to persist upload." }
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Put { New, Same, Taken, Failed }
+
+/// Stores a file under a name that nothing has yet. A file once stored never changes.
+fn put_new(path: str, body: [u8]) -> Put needs { std.sys.Fs, std.sys.Random } {
+    let part = "$path.${t3.config.uuid()}.part"
+    if (try std.sys.Fs.make_dir_all(std.path.normalize("$path/.."))).is_err() { return .Failed }
+    let wrote: Result<(), std.sys.IoError> = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(part), .CreateNew, 0o644)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, body)?
+    }
+    let done: Put = match wrote {
+        .Err(_) => .Failed
+        .Ok(_) => match (try std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(path))) {
+            .Ok(_) => .New
+            .Err(e) => if !(e.kind is .Exists) { .Failed } else {
+                match (try std.sys.Fs.read(path)) { .Ok(old) => if std.bytes.eq(old.view_of(), body) { .Same } else { .Taken }, .Err(_) => .Failed }
+            }
+        }
+    }
+    let _ = try std.sys.Fs.remove(part)
+    done
+}
+
+fn is_uuid(s: str) -> bool {
+    if s.len() != 36 { return false }
+    for i in 0..36 {
+        let b = std.text.ascii_lower(s.byte(i))
+        let dash = i == 8 || i == 13 || i == 18 || i == 23
+        if dash != (b == '-') || !(dash || (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+/// The thread part, and the extension a file's id ends with, of `<thread>-<uuid>[-<extension>]`.
+/// Nothing for any other text, so an id can never name a path.
+fn attachment_parts(id: str) -> Option<(str, str)> {
+    if id.len() > 256 { return .None }
+    let parts = id.split("-")
+    for p in parts {
+        if p.is_empty() { return .None }
+        for b in std.bytes.of_str(p) { if !(std.text.is_ascii_alnum(b) || b == '_') { return .None } }
+    }
+    let n = parts.len()
+    // The extension could itself look like the end of a uuid, so the longer reading comes first.
+    for tail in [0u64, 1] {
+        if n < 6 + tail { continue }
+        let uuid = std.text.join(parts.slice(n - tail - 5, n - tail), "-")
+        if !is_uuid(uuid) { continue }
+        let ext = if tail == 1 { std.text.ascii_lower_str(parts[n - 1]) } else { "" }
+        if ext.len() > 10 || ext.contains("_") { return .None }
+        return .Some((std.text.join(parts.slice(0, n - tail - 5), "-"), ext))
+    }
+    .None
+}
+
+fn is_attachment_id(id: str) -> bool { attachment_parts(id).is_some() }
+
+/// Where the attachment with this id is stored.
+fn attachment_file(home: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let (_, ext) = attachment_parts(id)?
+    let dir = attachments_dir(home)
+    let exts: Vec<str> = if ext.is_empty() { ["png", "jpg", "jpeg", "gif", "webp", "svg", "avif", "bmp", "heic", "heif", "ico", "tiff", "bin"] } else { [ext] }
+    for e in exts {
+        let path = "$dir/$id.$e"
+        if is_file(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// `attachments.delete`. Only an upload that no message has taken goes.
+fn delete_upload(home: str, id: str) needs { std.sys.Fs } {
+    if attachment_parts(id) is .Some((thread, _)) && thread == "pending" {
+        if attachment_file(home, id) is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+/// Removes uploads that no message took within a day, and halves of uploads after an hour.
+fn sweep(dir: str, now: i64) needs { std.sys.Fs } {
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] {
+        if !e.name.starts_with("pending-") { continue }
+        let path = "$dir/${e.name}"
+        let st = (try std.sys.Fs.stat(path)).ok() ?? continue
+        let age = now - st.modified.ns / 1_000_000
+        if st.kind is .File && age > if e.name.ends_with(".part") { PART_MS } else { PENDING_MS } { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+
+fn not_kept(message: str) -> t3.core.Reply { .Fail("{\"_tag\":\"PersistChatAttachmentsError\",\"message\":${t3.provider.js.q(message)}}") }
+
+/// `assets.persistChatAttachments`, for clients that send images inside the call. Sending the same
+/// image for the same message again gives the same id.
+fn persist(home: str, v: std.json.Value) -> t3.core.Reply needs { std.sys.Fs, std.sys.Random } {
+    let thread = t3.provider.js.text(v, "threadId")
+    let out: Vec<str> = []
+    let index: u64 = 0
+    for a in t3.provider.js.list(v, "attachments") {
+        let name = t3.provider.js.text(a, "name")
+        let mime = t3.provider.js.text(a, "mimeType")
+        let (kind, data) = data_url(t3.provider.js.text(a, "dataUrl")) ?? return not_kept("Attachment $name has an invalid image payload.")
+        if kind != std.text.ascii_lower_str(mime) || !kind.starts_with("image/") { return not_kept("Attachment $name has an invalid image payload.") }
+        let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(data), .Standard)).ok() ?? return not_kept("Attachment $name is not valid base64.")
+        if bytes.len().to_i64() != (t3.provider.js.int(a, "sizeBytes") ?? -1) { return not_kept("Attachment $name size does not match its payload.") }
+        if bytes.len().to_i64() > IMAGE_LIMIT { return not_kept("Attachment $name is too large.") }
+        let segment = t3.orch.thread_segment(thread)
+        if segment.is_empty() { return not_kept("Could not allocate an attachment identifier.") }
+        let stable = "${t3.provider.js.text(v, "messageId")}:$index:${std.enc.hex_str(std.crypto.sha256(bytes.view_of()))}"
+        let h = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(t3.provider.js.strings([thread.clone(), stable]))))
+        let o = t3.provider.js.Obj.new()
+        o.text("type", "image")
+        o.text("id", "$segment-${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}")
+        o.text("name", name)
+        o.text("mimeType", mime)
+        o.int("sizeBytes", bytes.len().to_i64())
+        let made = o.done()
+        match put_new(t3.orch.attachment_path(attachments_dir(home), t3.orch.J.stored(made)), bytes.view_of()) {
+            .New | .Same => out.push(made)
+            _ => return not_kept("Could not persist attachment $name.")
+        }
+        index += 1
+    }
+    .Value("{\"attachments\":${t3.provider.js.array(out)}}")
+}
+
+/// Type and base64 text of `data:<type>;…;base64,<text>`.
+fn data_url(url: str) -> Option<(str, str)> {
+    let s = url.trim()
+    let comma = std.bytes.find_byte(std.bytes.of_str(s), 0, s.len(), ',')
+    if comma >= s.len() || comma > 1000 || !std.text.ascii_lower_str(t3.vcs.own(s[0..comma])).starts_with("data:") { return .None }
+    let parts = std.text.ascii_lower_str(t3.vcs.own(s[5..comma])).split(";")
+    let kind = parts[0].trim()
+    if parts.len() < 2 || parts[parts.len() - 1].trim() != "base64" || kind.is_empty() || kind.contains("=") { return .None }
+    // Line breaks may split long base64.
+    let text = t3.vcs.own(s[comma + 1..s.len()])
+    if text.contains("\n") || text.contains("\r") { text = std.text.replace(std.text.replace(text, "\n", ""), "\r", "") }
+    .Some((t3.vcs.own(kind), text))
+}
+
+test "an attachment id is a thread, a uuid and sometimes an extension, and never a path" {
+    let u = "0b0e7a52-93a5-4d7f-8f6a-0123456789ab"
+    assert attachment_parts("pending-$u") == .Some(("pending", ""))
+    assert attachment_parts("thread-a_1-$u-MD") == .Some(("thread-a_1", "md"))
+    for bad in [u, "pending", "../x-$u", "a/b-$u", "a--$u", "a-$u.png", "a-$u-..", "a-$u-abcdefghijk", ""] { assert attachment_parts(bad) is .None }
+}
+
+test "a data url gives its type and data" {
+    assert data_url(" data:IMAGE/png;base64,QUJD ") == .Some(("image/png", "QUJD"))
+    assert data_url("data:image/png,QUJD") is .None && data_url("http://x,y") is .None && data_url("data:") is .None && data_url("data:;base64,QQ==") is .None
+}

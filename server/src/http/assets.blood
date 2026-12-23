@@ -1,0 +1,146 @@
+/// Attachment uploads and signed addresses for files. Their token is all the sign-in they need.
+namespace t3.web
+
+/// A larger file goes out only in parts, which players and most viewers ask for by themselves.
+const WHOLE_FILE: u64 = 209_715_200
+/// How much an open-ended range gets at once. Clients ask for the rest when they need it.
+const OPEN_PART: u64 = 16_777_216
+const CLOSED_PART: u64 = 67_108_864
+const PRIVATE_HOUR: str = "private, max-age=3600"
+
+fn upload(home: str, path: str, req: http.Request, now: i64) -> http.Response needs { std.sys.Fs, std.sys.Random } {
+    let token = after(path, "/api/attachments/upload/") ?? ""
+    let done = t3.files.store_upload(home, token, req.header("content-length"), req.body_bytes(), now)
+    if done.status == 204 { http.Response.empty(204) } else { http.Response.text(done.status, done.detail) }
+}
+
+/// `GET /api/assets/<token>/<name>`. Whatever is wrong with it, the answer is the same 404.
+fn asset(home: str, path: str, req: http.Request, now: i64) -> http.Response needs { std.sys.Fs, std.sys.Random, sqlite.Raw } {
+    let rest = after(path, "/api/assets/") ?? ""
+    let cut = std.bytes.find_byte(std.bytes.of_str(rest), 0, rest.len(), '/')
+    if cut >= rest.len() { return no_asset() }
+    let a = t3.files.resolve_asset(home, rest[0..cut].clone(), rest[cut + 1..rest.len()].clone(), now) ?? return no_asset()
+    asset_response(a, req.header("range"), req.header("if-range").is_some(), req.header("if-none-match"))
+}
+
+/// Which part of a file a `Range` header asks for, as a start and the end after it.
+@derive(Copy, Eq, Show)
+enum Part { Whole, From(u64, u64), Beyond }
+
+/// One range in bytes. Anything else, such as several at once, gets the whole file.
+fn part_of(header: str, size: u64) -> Part {
+    let ends = (after(header.trim(), "bytes=") ?? return .Whole).split("-")
+    if ends.len() != 2 { return .Whole }
+    let a = number(ends[0])
+    let b = number(ends[1])
+    if (a is .None && !ends[0].trim().is_empty()) || (b is .None && !ends[1].trim().is_empty()) { return .Whole }
+    match a {
+        .Some(start) => {
+            if b is .Some(last) && last < start { return .Whole }
+            if start >= size { .Beyond } else { .From(start, std.num.min<u64>(size - 1, b ?? size) + 1) }
+        }
+        .None => match b {
+            .None => .Whole
+            .Some(n) => if n == 0 || size == 0 { .Beyond } else { .From(size - std.num.min<u64>(n, size), size) }
+        }
+    }
+}
+
+fn number(s: str) -> Option<u64> { (try std.text.parse_u64(s.trim())).ok() }
+
+fn no_asset() -> http.Response { http.Response.text(404, "Not Found") }
+
+fn asset_response(a: t3.files.Asset, range: Option<str>, if_range: bool, if_none_match: Option<str>) -> http.Response needs { std.sys.Fs } {
+    let mime = a.mime ?? "application/octet-stream"
+    if a.bytes is .Some(bytes) {
+        return kept(http.Response.bytes(200, bytes.clone()), 200, "W/\"b-${fingerprint(bytes.view_of())}\"", if_none_match).with_content_type(mime).with_header("cache-control", PRIVATE_HOUR).with_header("x-content-type-options", "nosniff")
+    }
+    let page = mime.starts_with("text/html") && !a.download
+    if page { mime = "text/html; charset=utf-8" }
+    // A name says what a download is. Its type must not make a browser open it.
+    if a.download && !is_harmless(mime) { mime = "application/octet-stream" }
+    let film = !a.download && (mime.starts_with("audio/") || mime.starts_with("video/"))
+    let ranged = part_of(if if_range { "" } else { range ?? "" }, a.len)
+    let status: u16 = 200
+    let from: u64 = 0
+    let len = a.len
+    match ranged {
+        .From(start, end) => {
+            let most = if (range ?? "").trim().ends_with("-") { OPEN_PART } else { CLOSED_PART }
+            status = 206
+            from = start
+            len = std.num.min<u64>(end - start, most)
+        }
+        .Beyond => return http.Response.empty(416).with_header("content-range", "bytes */${a.len}").with_header("cache-control", PRIVATE_HOUR)
+        .Whole => {}
+    }
+    if len > WHOLE_FILE { return http.Response.text(413, "File is too large to preview.") }
+    let bytes = t3.files.read_part(a.path, (a.device, a.inode), from, len) ?? return no_asset()
+    // Shorter means that the file was cut meanwhile. The client asks again.
+    if bytes.len() != len { return no_asset() }
+    let modified = std.time.Timestamp { ns: a.modified_ns }
+    let etag = if a.page && status == 200 { "W/\"fp-${fingerprint(bytes.view_of())}\"" } else { "W/\"${hex(a.len)}-${hex((a.modified_ns / 1_000_000).to_u64())}\"" }
+    let out = kept(http.Response.bytes(status, bytes), status, etag, if_none_match)
+        .with_content_type(mime)
+        .with_header("x-content-type-options", "nosniff")
+        .with_header("accept-ranges", "bytes")
+        .with_header("last-modified", http_date(modified))
+        .with_header("cache-control", if a.page { "private, no-cache" } else if film { "private, no-store" } else { PRIVATE_HOUR })
+    let ranged_out = if status == 206 { out.with_header("content-range", "bytes $from-${from + len - 1}/${a.len}") } else { out }
+    if a.download {
+        ranged_out.with_header("content-disposition", disposition(a.file_name ?? std.path.file_name(a.path) ?? "file")).with_header("content-security-policy", "default-src 'none'; sandbox")
+    } else if page {
+        ranged_out.with_header("content-security-policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads")
+    } else if mime.contains("xml") {
+        ranged_out.with_header("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    } else { ranged_out }
+}
+
+/// `full`, or 304 when the client already has it.
+fn kept(move full: http.Response, status: u16, etag: str, if_none_match: Option<str>) -> http.Response {
+    let known = status == 200 && if_none_match.is_some() && is_unchanged(etag, std.time.Timestamp { ns: 0 }, if_none_match, .None)
+    if known { http.Response.empty(304).with_header("etag", etag) } else { full.with_header("etag", etag) }
+}
+
+fn fingerprint(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes))[0..32].clone() }
+
+fn is_harmless(mime: str) -> bool {
+    let kind = std.text.ascii_lower_str(mime)
+    t3.files.is_type(kind) && !kind.contains("html") && !kind.contains("xml")
+}
+
+/// `Content-Disposition` for a download, with the real name beside a plain one for old clients.
+fn disposition(name: str) -> str {
+    let real = ""
+    let plain = ""
+    let odd = false
+    for c in name.chars() {
+        let n: u32 = c
+        let bad = n < 0x20 || n == 0x7f || c == '"' || c == '\\'
+        if bad { real.push("_") } else { real.push_char(c) }
+        // Some clients decode `%41` in the plain name.
+        let away = n > 0x7e || c == '%'
+        if away { odd = true }
+        if bad || away { plain.push("_") } else { plain.push_char(c) }
+    }
+    if !odd { return "attachment; filename=\"$plain\"" }
+    let encoded = ""
+    std.enc.push_percent(mut encoded, real, .Component)
+    // These may stand in an address but not in a header's value.
+    for c in ["'", "(", ")", "*"] { encoded = std.text.replace(encoded, c, "%${std.enc.hex_str(std.bytes.of_str(c))}") }
+    "attachment; filename=\"$plain\"; filename*=UTF-8''$encoded"
+}
+
+test "a download keeps its name without breaking the header" {
+    assert disposition("a b.txt") == "attachment; filename=\"a b.txt\""
+    assert disposition("a\"\r\nSet-Cookie: x\\.txt") == "attachment; filename=\"a___Set-Cookie: x_.txt\""
+    assert disposition("é%41(1).pdf") == "attachment; filename=\"__41(1).pdf\"; filename*=UTF-8''%C3%A9%2541%281%29.pdf"
+    assert is_harmless("application/pdf") && !is_harmless("Text/HTML") && !is_harmless("image/svg+xml") && !is_harmless("a/b\r\nx: y") && !is_harmless("text")
+}
+
+test "one range of bytes is understood" {
+    assert part_of("bytes=2-4", 10) == .From(2, 5) && part_of("bytes=2-", 10) == .From(2, 10) && part_of("bytes=-3", 10) == .From(7, 10)
+    assert part_of("bytes=0-99", 10) == .From(0, 10) && part_of("bytes=-99", 10) == .From(0, 10) && part_of("bytes=0-18446744073709551615", 10) == .From(0, 10)
+    for odd in ["", "bytes=", "bytes=-", "bytes=4-2", "bytes=1-2,4-5", "lines=1-2", "bytes=x-2", "bytes=1-99999999999999999999999"] { assert part_of(odd, 10) == .Whole }
+    assert part_of("bytes=10-", 10) == .Beyond && part_of("bytes=-0", 10) == .Beyond && part_of("bytes=0-", 0) == .Beyond
+}
