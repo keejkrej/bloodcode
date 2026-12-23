@@ -3,6 +3,7 @@
 // a right click arrives as a normal pointer press with the right button set.
 #import <AppKit/AppKit.h>
 #include <stdint.h>
+#include <string.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 
@@ -116,6 +117,79 @@ int32_t t3_shell_system_dark(void) {
 // The height of the screen whose bottom-left corner is AppKit's origin; window files count from its top.
 float t3_shell_screen_height(void) {
     @autoreleasepool { return (float)NSScreen.screens.firstObject.frame.size.height; }
+}
+
+// Whether a window with this AppKit frame would have its title bar on some screen.
+int32_t t3_shell_on_screen(float x, float y, float w, float h) {
+    @autoreleasepool {
+        NSRect bar = NSMakeRect(x, y + h - 40.0, w, 40.0);
+        for (NSScreen *s in NSScreen.screens) {
+            NSRect seen = NSIntersectionRect(s.visibleFrame, bar);
+            if (seen.size.width >= 120.0 && seen.size.height >= 20.0) return 1;
+        }
+        return 0;
+    }
+}
+
+int32_t t3_shell_full_screen(void) {
+    @autoreleasepool {
+        for (NSWindow *w in NSApp.windows) if (w.styleMask & NSWindowStyleMaskFullScreen) return 1;
+        return 0;
+    }
+}
+
+// Links the system asks us to open wait here until the main loop takes them.
+enum { MAX_LINKS = 16, EV_WAKE_LINK = 7011 };
+static NSMutableArray<NSData *> *g_links;
+
+@interface T3ShellLinks : NSObject
+@end
+
+@implementation T3ShellLinks
+- (void)open:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSData *url = [[event paramDescriptorForKeyword:keyDirectObject].stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    if (url.length == 0 || g_links.count == MAX_LINKS) return;
+    [g_links addObject:url];
+    if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_LINK, 0);
+}
+@end
+
+static T3ShellLinks *g_opener;
+
+// A link that starts the app is delivered while AppKit finishes launching, before there is a window,
+// so the handler goes in from AppKit's own "will finish launching" notice.
+__attribute__((constructor)) static void watch_links(void) {
+    @autoreleasepool {
+        g_links = [NSMutableArray array];
+        g_opener = [[T3ShellLinks alloc] init];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_opener andSelector:@selector(open:reply:) forEventClass:kInternetEventClass andEventID:kAEGetURL];
+        }];
+    }
+}
+
+uint64_t t3_shell_take_link(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        while (g_links.count > 0) {
+            NSData *url = g_links.firstObject;
+            [g_links removeObjectAtIndex:0];
+            if (url.length > cap) continue;
+            memcpy(out, url.bytes, url.length);
+            return url.length;
+        }
+        return 0;
+    }
+}
+
+int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding];
+        NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kInternetEventClass eventID:kAEGetURL targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+        [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithString:text] forKeyword:keyDirectObject];
+        return [event sendEventWithOptions:NSAppleEventSendNoReply timeout:1.0 error:nil] ? 1 : 0;
+    }
 }
 
 // For the live self-test: real mouse events at content points, and a menu item picked by title.
