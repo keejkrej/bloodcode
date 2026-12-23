@@ -107,6 +107,18 @@ void t3_shell_install(uint64_t host) {
     }
 }
 
+// Window > Close holds Cmd+W, and AppKit looks in the menu before the view. While the app has a use
+// for that key the menu gives it up.
+void t3_shell_close_key(uint32_t ours) {
+    @autoreleasepool {
+        for (NSMenuItem *top in NSApp.mainMenu.itemArray) for (NSMenuItem *item in top.submenu.itemArray) {
+            if (item.action != @selector(performClose:)) continue;
+            NSString *want = ours ? @"" : @"w";
+            if (![item.keyEquivalent isEqualToString:want]) item.keyEquivalent = want;
+        }
+    }
+}
+
 int32_t t3_shell_system_dark(void) {
     @autoreleasepool {
         NSString *style = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"];
