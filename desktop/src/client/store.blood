@@ -29,6 +29,10 @@ pub enum Change {
     InteractionMode(str)
     Message(t3desktop.model.Entry)
     Answered(str)
+    /// A message that will wait for its turn.
+    Queued(t3desktop.model.Queued)
+    /// Something is happening to the waiting message with this id.
+    Handled(str)
 }
 
 /// A change shown before the server confirms it. `done_ns` is when it did; the change stays a
@@ -40,12 +44,24 @@ const SETTLE_NS: u64 = 5_000_000_000
 /// A new thread that exists only here until its first message launches it.
 pub struct Draft { pub thread: t3desktop.model.Thread, pub selection: str, pub launching: bool = false }
 
-struct Run { id: str, status: str, started: bool }
+struct Run {
+    id: str
+    status: str
+    started: bool
+    message_id: str = ""
+    ordinal: i64 = 0
+    /// Its place in the queue.
+    position: i64 = 0
+    /// It asked for a turn of its own, so it cannot join the running one.
+    own_turn: bool = false
+}
 
 pub struct Open {
     pub id: str
     rows: Vec<Row> = []
     runs: Vec<Run> = []
+    said: Vec<Said> = []
+    agents: Vec<Agent> = []
     /// Requests no longer waiting for an answer.
     settled: Vec<str> = []
     pub sequence: Option<u64> = .None
@@ -364,6 +380,16 @@ fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
             let p = c.field("projection")?
             o.rows.clear()
             o.runs.clear()
+            o.said.clear()
+            o.agents.clear()
+            if p.opt_field("messages")? is .Some(list) {
+                let all = list
+                while all.next_elem()? is .Some(m) { o.put_said(m)? }
+            }
+            if p.opt_field("providerSessions")? is .Some(list) {
+                let all = list
+                while all.next_elem()? is .Some(a) { o.put_agent(a)? }
+            }
             o.settled.clear()
             let runs = p.field("runs")?
             while runs.next_elem()? is .Some(r) { o.put_run(r)? }
@@ -388,6 +414,8 @@ fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
                     "turn-item.updated" => { if read_row(payload, false) is .Some(row) { o.put_row(row.clone()) } }
                     "run.created" | "run.updated" => o.put_run(payload)?
                     "runtime-request.updated" => o.put_request(payload)?
+                    "message.updated" => o.put_said(payload)?
+                    "provider-session.attached" | "provider-session.updated" => o.put_agent(payload)?
                     _ => ()
                 }
             }
@@ -412,7 +440,12 @@ fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
 }
 
 fn Open.put_run(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
-    let run = Run { id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0 }
+    let ordinal = c.i64_or("ordinal", 0)?
+    let run = Run {
+        id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0
+        message_id: text(c, "userMessageId")?, ordinal, position: c.opt_i64("queuePosition")? ?? ordinal
+        own_turn: c.bool_or("freshContext", false)? || has(c, "outputSchema")?
+    }
     if o.runs.find_index(|r| r.id == run.id) is .Some(i) { o.runs[i] = move run } else { o.runs.push(move run) }
 }
 
@@ -537,6 +570,11 @@ fn Store.shows(s: Store, p: Pending) -> bool {
         if s.open is .Some(o) { return o.id != p.thread_id || o.rows.find_index(|r| r.message_id == entry.id) is .Some(_) }
         return true
     }
+    if p.change is .Queued(m) {
+        if s.open is .Some(o) { return o.id != p.thread_id || o.said.find_index(|x| x.id == m.id) is .Some(_) }
+        return true
+    }
+    if p.change is .Handled(_) { return true }
     if p.change is .Answered(ref) {
         if s.open is .Some(o) { return o.settled.find_index(|r| ref.starts_with(r)) is .Some(_) }
         return true
@@ -563,7 +601,7 @@ pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
         .Selection { instance_id, model } => { t.provider = instance_id.clone(); t.model = model.clone() }
         .RuntimeMode(mode) => t.runtime_mode = mode.clone()
         .InteractionMode(mode) => t.interaction_mode = mode.clone()
-        .Deleted | .Message(_) | .Answered(_) => ()
+        .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) => ()
     }
 }
 
@@ -576,10 +614,19 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
     }
     let entries: Vec<t3desktop.model.Entry> = if s.open is .Some(o) { o.entries(s.details) } else { [] }
     let open_id = if s.open is .Some(o) { o.id.clone() } else { "" }
+    let queue: Vec<t3desktop.model.Queued> = if s.open is .Some(o) { o.queue(find(s.archived, o.id) is .Some(_)) } else { [] }
     for p in s.pending {
         if p.change is .Deleted { threads.retain(|t| t.id != p.thread_id); continue }
         if p.change is .Message(entry) {
             if p.thread_id == open_id && !s.shows(p) { entries.push(entry.clone()) }
+            continue
+        }
+        if p.change is .Queued(m) {
+            if p.thread_id == open_id && !s.shows(p) { queue.push(m.clone()) }
+            continue
+        }
+        if p.change is .Handled(id) {
+            for i in 0..queue.len() { if queue[i].id == id { queue[i].busy = true } }
             continue
         }
         if p.change is .Answered(ref) {
@@ -594,7 +641,7 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
     t3desktop.model.Data {
         connection: s.connection.clone(), projects: s.projects.clone(), threads
         open_thread: if open_id.len() > 0 { .Some(open_id) } else { .None }
-        entries, models: s.models.clone()
+        entries, queue, turn: if s.open is .Some(o) { o.turn() } else { .Off }, models: s.models.clone()
         has_older: if s.open is .Some(o) { o.older is .Some(_) } else { false }
         terminals: s.terminals.view(), terminals_from: s.terminals.manager.clone()
         error: s.error.clone(), settings: s.settings.clone(), rev

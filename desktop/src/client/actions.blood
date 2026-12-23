@@ -22,6 +22,7 @@ pub struct Message {
     pub thread_id: str
     pub text: str
     pub files: Vec<Attachment> = []
+    pub mode: t3desktop.model.SendMode = .Auto
     pub sent: bool = false
 }
 
@@ -124,9 +125,14 @@ fn Store.send_message(s: Store, m: Message) -> Out {
             payload: "{\"commandId\":${quoted(m.key)},\"creationSource\":\"web\",\"threadId\":${quoted(m.thread_id)},\"projectId\":${quoted(t.project_id)},\"title\":${quoted(title)},\"generateTitle\":${!named},\"modelSelection\":${d.selection},\"runtimeMode\":${quoted(t.runtime_mode)},\"interactionMode\":${quoted(t.interaction_mode)},\"workspaceStrategy\":{\"type\":\"root\"},\"initialMessage\":{\"messageId\":${quoted(m.message_id)},\"text\":${quoted(m.text)},\"attachments\":$attachments}}"
         }
     }
+    let delivery = match m.mode {
+        .Queue => "\"dispatchMode\":{\"type\":\"queue_after_active\"}"
+        .Steer => "\"deliveryIntent\":\"steer\",\"dispatchMode\":{\"type\":\"start_immediately\"}"
+        .Auto => "\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}"
+    }
     .Rpc {
         topic, tag: DISPATCH
-        payload: command("message.dispatch", m.key, m.thread_id, ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":${quoted(m.message_id)},\"text\":${quoted(m.text)},\"attachments\":$attachments,\"deliveryIntent\":\"auto\",\"dispatchMode\":{\"type\":\"start_immediately\"}")
+        payload: command("message.dispatch", m.key, m.thread_id, ",\"createdBy\":\"user\",\"creationSource\":\"web\",\"messageId\":${quoted(m.message_id)},\"text\":${quoted(m.text)},\"attachments\":$attachments,$delivery")
     }
 }
 
@@ -142,7 +148,7 @@ pub fn Store.act(mut s: Store, action: t3desktop.model.Action, online: bool) -> 
         .DismissError => return []
         .ShowDetail { thread_id, entries } => { s.show_detail(thread_id, entries); return if online { s.load_details() } else { [] } }
         .WatchTerminals(_) | .WriteTerminal { .. } | .ClearTerminal { .. } | .CloseTerminal { .. } => return s.terminal_act(action, online)
-        .Send { thread_id, text, attachments } => { s.compose(thread_id, text, attachments); return if online { s.flush() } else { [] } }
+        .Send { thread_id, text, attachments, mode } => { s.compose(thread_id, text, attachments, mode); return if online { s.flush() } else { [] } }
         _ => ()
     }
     if s.edit_draft(action) { return s.terminals.step() }
@@ -175,6 +181,7 @@ pub fn Store.act(mut s: Store, action: t3desktop.model.Action, online: bool) -> 
         .SetInteractionMode { thread_id, mode } => s.change(thread_id, .InteractionMode(mode.clone()), "Change the mode", "thread.interaction-mode.set", ",\"interactionMode\":${quoted(mode)}")
         .AddProject { path } => s.add_project(path)
         .PatchSettings { patch } => s.patch_settings(patch)
+        .SendQueued { .. } | .EditQueued { .. } | .RemoveQueued { .. } | .MoveQueued { .. } => s.queue_act(action)
         _ => []
     }
 }
@@ -237,7 +244,7 @@ fn Store.edit_draft(mut s: Store, action: t3desktop.model.Action) -> bool {
     true
 }
 
-fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>) needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
+fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>, mode: t3desktop.model.SendMode) needs { std.sys.Random, std.sys.Clock, std.sys.Fs } {
     if message.trim().len() == 0 && paths.len() == 0 { return }
     let files: Vec<Attachment> = []
     let names: Vec<str> = []
@@ -255,9 +262,12 @@ fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>) ne
     s.pending.retain(|p| !(p.thread_id == thread_id && p.key == "unsent"))
     let key = new_id()
     let message_id = new_id()
-    let entry = t3desktop.model.Entry { id: message_id.clone(), at_ms: std.sys.Clock.wall().ns / 1_000_000, body: .User { text: message.clone(), attachments: names } }
-    s.begin(key, thread_id, .Message(entry))
-    s.outbox.push(Message { key, message_id, thread_id: thread_id.clone(), text: message.clone(), files })
+    if mode is .Queue { s.begin(key, thread_id, .Queued(t3desktop.model.Queued { id: message_id.clone(), text: message.clone(), files: names, busy: true })) } else {
+        // A message into the running turn belongs to it.
+        let run_id = if mode is .Steer && s.open is .Some(o) { if o.active() is .Some(i) { o.runs[i].id.clone() } else { "" } } else { "" }
+        s.begin(key, thread_id, .Message(t3desktop.model.Entry { id: message_id.clone(), run_id, at_ms: std.sys.Clock.wall().ns / 1_000_000, body: .User { text: message.clone(), attachments: names } }))
+    }
+    s.outbox.push(Message { key, message_id, thread_id: thread_id.clone(), text: message.clone(), files, mode })
 }
 
 fn Store.interrupt(mut s: Store, id: str) -> Vec<Out> needs { std.sys.Random } {
@@ -350,7 +360,11 @@ pub fn Store.failed(mut s: Store, key: str, what: str, why: str) {
     s.outbox.retain(|o| o.key != key)
     if s.draft(m.thread_id) is .Some(d) { s.drafts[d].launching = false; s.drafts[d].thread.status = .Idle }
     // The words stay on screen, so they can be copied and sent again.
-    for p in 0..s.pending.len() { if s.pending[p].key == key { s.pending[p].key = "unsent" } }
+    for p in 0..s.pending.len() {
+        if s.pending[p].key != key { continue }
+        s.pending[p].key = "unsent"
+        if s.pending[p].change.clone() is .Queued(q) { s.pending[p].change = .Message(t3desktop.model.Entry { id: q.id, body: .User { text: q.text, attachments: q.files } }) }
+    }
     let note = t3desktop.model.Entry { id: "${m.message_id}/unsent", body: .Notice { text: "Not sent. $why", error: true } }
     s.begin("unsent", m.thread_id, .Message(note))
 }
