@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-export async function until(test, ms = 8000) {
+/** Waits long enough for a login shell: on a busy Mac one can take ten seconds to start. */
+export async function until(test, ms = 25000) {
   for (const end = Date.now() + ms; Date.now() < end; await pause(25)) {
     const got = await test();
     if (got) return got;
