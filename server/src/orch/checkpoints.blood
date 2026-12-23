@@ -1,0 +1,184 @@
+/// The records of the snapshots around each run.
+namespace t3.orch
+
+/// `checkpoint:scope:<scope>:name:<ordinal>`.
+pub fn checkpoint_id(scope: str, ordinal: i64) -> str { join_id("checkpoint:scope", [scope.clone(), "name", "$ordinal"]) }
+
+/// Side chats share their parent's folder, so a snapshot there would show the parent's changes.
+fn is_side_chat(thread: J) -> bool { if thread.get("lineage") is .Some(l) { l.is_true("sideChat") } else { false } }
+
+fn capture_effect_id(run: str) -> str { "effect:checkpoint.capture:$run" }
+
+/// The folder and kind of a scope, as last recorded.
+fn scope_of(db: sqlite.Db, id: str, scope: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    record(db, "checkpoint_scopes", id, "scope_id = ?2", [.Text(scope.clone())])?
+}
+
+/// The snapshot a run waits for.
+fn baseline_of(db: sqlite.Db, thread: J, run: J) -> Chore needs { sqlite.Raw } fails { ReadError } {
+    let id = thread.str_or("id", "")
+    let scope = root_scope_id(id)
+    let known = scope_of(db, id, scope)? ?? J.Null
+    let name = if is_side_chat(thread) || !run.lacks("startedAt") { "" } else { ordinal_ref(scope, (run.int_at("ordinal") ?? 1) - 1) }
+    .Baseline { thread: id, run: run.str_or("id", ""), cwd: known.str_or("cwd", ""), name }
+}
+
+fn capture_of(db: sqlite.Db, id: str, run: J, scope: str, effect: str) -> Chore needs { sqlite.Raw } fails { ReadError } {
+    let known = scope_of(db, id, scope)? ?? J.Null
+    let thread = read_thread(db, id)? ?? J.Null
+    .Capture(Capture { thread: id.clone(), run: run.str_or("id", ""), effect: effect.clone(), scope: scope.clone(), cwd: known.str_or("cwd", ""),
+        ordinal: run.int_at("ordinal") ?? 1, never: is_side_chat(thread) })
+}
+
+/// Every run that began and ended owes a snapshot, a stopped or failed one too.
+fn owe_capture(db: sqlite.Db, mut tx: Tx, id: str, run: J) needs { sqlite.Raw } fails { ReadError } {
+    let root = record(db, "nodes", id, "node_id = ?2", [.Text(run.str_or("rootNodeId", ""))])? ?? J.Null
+    let .Some(scope) = root.str_at("checkpointScopeId") else { return }
+    let name = run.str_or("id", "")
+    let effect = capture_effect_id(name)
+    let request = obj([("type", .Str("checkpoint.capture")), ("runId", .Str(name.clone())), ("scopeId", .Str(scope.clone()))])
+    if owe_effect(db, tx, id, "command:$effect", effect, request)? { tx.chores.push(capture_of(db, id, run, scope, effect)?) }
+}
+
+/// Whether the thread's last run still waits for its snapshot. The next one must not start before.
+fn owes_capture(db: sqlite.Db, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND effect_type = 'checkpoint.capture' AND status IN ('pending', 'running') LIMIT 1", [.Text(id.clone())])?
+}
+
+/// What an earlier server still owed: snapshots and rewinds, oldest first.
+fn owed_chores(db: sqlite.Db) -> Vec<Chore> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<Chore> = []
+    for r in rows(db, """
+        SELECT effect_id, thread_id, payload_json, command_id FROM orchestration_v2_effect_outbox
+        WHERE status IN ('pending', 'running') AND effect_type IN ('checkpoint.capture', 'provider-thread.rollback') ORDER BY rowid
+        """, [])? {
+        let effect = r[0].text()
+        let id = r[1].text()
+        let request = J.stored(r[2].text())
+        let scope = request.str_or("scopeId", "")
+        if request.is_str("type", "checkpoint.capture") {
+            let run = record(db, "runs", id, "run_id = ?2", [.Text(request.str_or("runId", ""))])? ?? J.Null
+            run.set("id", request.copy_at("runId") ?? .Null)
+            out.push(capture_of(db, id, run, scope, effect)?)
+        } else {
+            let known = scope_of(db, id, scope)? ?? J.Null
+            out.push(.Turn(Rewind { thread: id, request: r[3].text(), effect, owner: request.str_or("providerThreadId", ""), checkpoint: request.str_or("checkpointId", ""),
+                scope, cwd: known.str_or("cwd", ""), files: !(request.get("restoreFiles") is .Some(.Bool(false))) }))
+        }
+    }
+    out
+}
+
+fn checkpoint_record(id: str, scope: str, run: J, node: J, ordinal: i64, status: str, files: Vec<J>, at: str) -> J {
+    let own = !run.is_null()
+    obj([("id", .Str(checkpoint_id(scope, ordinal))), ("threadId", .Str(id.clone())), ("scopeId", .Str(scope.clone())), ("runId", run.clone()), ("nodeId", node.clone()),
+        ("parentCheckpointId", if own && ordinal > 0 { J.Str(checkpoint_id(scope, ordinal - 1)) } else { .Null }), ("ordinalWithinScope", J.int(ordinal)),
+        ("appRunOrdinal", if own { J.int(ordinal) } else { .Null }), ("ref", .Str(ordinal_ref(scope, ordinal))), ("status", .Str(status.clone())), ("files", .Arr(files.clone())),
+        ("capturedAt", .Str(at.clone()))])
+}
+
+/// Stores what a worker found after a run. A run that is gone or was rewound meanwhile gets nothing.
+fn record_capture(db: sqlite.Db, c: Capture, at_ms: i64, start: str, before: str, after: str, files: Vec<t3.vcs.FileStat>, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } {
+    let tx = Tx.new("command:${c.effect}", ms)
+    let done = try {
+        begin(db)?
+        let kept = store_capture(db, mut tx, c, iso(at_ms), start, before, after, files)?
+        settle_effect(db, tx, c.effect, if kept { "succeeded" } else { "cancelled" }, "")?
+        if kept { write_receipt(db, tx.command, "checkpoint.capture", false, c.thread, tx.now, tx.last(), .None)? }
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Ok(_) { return tx }
+    rollback(db)
+    Tx.new("", ms)
+}
+
+fn store_capture(db: sqlite.Db, mut tx: Tx, c: Capture, at: str, start: str, before: str, after: str, files: Vec<t3.vcs.FileStat>) -> bool
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let id = c.thread.clone()
+    let thread = read_thread(db, id)? ?? J.Null
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(c.run.clone())])? ?? J.Null
+    if thread.is_null() || !thread.lacks("deletedAt") || !run.lacks("checkpointId") || !(run.str_or("status", "") is "completed" | "interrupted" | "failed" | "cancelled") { return false }
+    let owner = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+    let root = record(db, "nodes", id, "node_id = ?2", [.Text(run.str_or("rootNodeId", ""))])? ?? J.Null
+    let node = root.str_or("id", "")
+    let driver = owner.str_or("driver", "")
+    let instance = run.str_or("providerInstanceId", "")
+    let own = About { run: c.run.clone(), node: node.clone(), driver: driver.clone(), instance: instance.clone() }
+    let kept: Vec<i64> = []
+    for r in rows(db, """
+        SELECT ordinal_within_scope FROM orchestration_v2_projection_checkpoints
+        WHERE scope_id = ? AND (status = 'ready' OR (status IN ('missing', 'error') AND run_id IS NOT NULL))
+        """, [.Text(c.scope.clone())])? { kept.push(r[0].int()) }
+    let asked = run.str_or("requestedAt", at)
+    // The start of the thread and the state before the run, where no run left a snapshot of them.
+    if c.ordinal > 1 && !kept.contains(0) {
+        emit(db, mut tx, id, "checkpoint.captured", About { run: "", node: node.clone(), driver: driver.clone(), instance: instance.clone() },
+            checkpoint_record(id, c.scope, .Null, .Str(node.clone()), 0, start, [], asked))?
+    }
+    if !kept.contains(c.ordinal - 1) {
+        emit(db, mut tx, id, "checkpoint.captured", About { run: "", node: node.clone(), driver: driver.clone(), instance },
+            checkpoint_record(id, c.scope, .Null, .Str(node.clone()), c.ordinal - 1, before, [], asked))?
+    }
+    let changed = changed_files(files)
+    let name = checkpoint_id(c.scope, c.ordinal)
+    emit(db, mut tx, id, "checkpoint.captured", own, checkpoint_record(id, c.scope, .Str(c.run.clone()), .Str(node.clone()), c.ordinal, after, changed, at))?
+    emit(db, mut tx, id, "turn-item.updated", own, obj([("id", .Str(provided_id("turn-item", driver, "checkpoint:$name"))), ("threadId", .Str(id.clone())), ("runId", .Str(c.run.clone())),
+        ("nodeId", .Str(node.clone())), ("providerThreadId", owner.copy_at("id") ?? .Null), ("providerTurnId", root.copy_at("providerTurnId") ?? .Null), ("nativeItemRef", .Null),
+        ("parentItemId", .Null), ("ordinal", J.int(0)), ("status", .Str("completed")), ("title", .Null), ("startedAt", .Str(at.clone())), ("completedAt", .Str(at.clone())),
+        ("updatedAt", .Str(at.clone())), ("type", .Str("checkpoint")), ("checkpointId", .Str(name.clone())), ("scopeId", .Str(c.scope.clone())), ("files", .Arr(changed.clone()))]))?
+    let next = run.clone()
+    next.set("checkpointId", .Str(name))
+    emit(db, mut tx, id, "run.updated", about_run(run, node), move next)?
+    true
+}
+
+/// Files whose contents are not text, whatever git thinks of them: their line counts mean nothing.
+const BINARY_FORMATS: str = " pdf png apng jfif jpg jpeg gif webp avif bmp ico tif tiff heic heif mp4 m4v mov webm mkv avi ogv m2t m2ts mp3 wav ogg oga m4a aac flac opus aiff weba woff woff2 ttf otf zip jar tar gz tgz dmg sqlite sqlite3 docx xlsx pptx odt ods odp epub "
+
+fn is_binary_format(path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    let parts = name.split(".")
+    parts.len() > 1 && BINARY_FORMATS.contains(" ${std.text.lower(parts[parts.len() - 1])} ")
+}
+
+fn changed_files(files: Vec<t3.vcs.FileStat>) -> Vec<J> {
+    let order: Map<str, str> = Map.new()
+    for f in files { order.insert(f.path.clone(), sort_key(f.path)) }
+    let sorted = files.clone()
+    sorted.sort_by({ a, b => (order.lookup(a.path) ?? "").cmp(order.lookup(b.path) ?? "") })
+    sorted.map({ f => obj([("path", .Str(f.path.clone())), ("kind", .Str("modified")), ("additions", J.int(if is_binary_format(f.path) { 0 } else { f.added })),
+        ("deletions", J.int(if is_binary_format(f.path) { 0 } else { f.removed }))]) })
+}
+
+/// Where the original's `localeCompare` puts each printable ASCII sign before the letters.
+const SIGNS: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$0123456789"
+
+/// Orders names as JavaScript's `localeCompare` does: signs, digits, then letters, where capitals
+/// only decide between names that are otherwise the same.
+fn sort_key(name: str) -> str {
+    let key = std.bytes.Bytes.new()
+    let small = std.text.lower(name)
+    for i in 0..small.len() {
+        let b = small.byte(i)
+        let place: Option<u64> = .None
+        for k in 0..SIGNS.len() { if SIGNS.byte(k) == b { place = .Some(k) } }
+        key.push_byte(if place is .Some(k) { (k + 2).to_u8() } else { b })
+    }
+    key.push_byte(1)
+    // Small letters come first, and "~" follows every letter.
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        key.push_byte(if b >= 65 && b <= 90 { 50 } else { 49 })
+    }
+    (move key).into_str() ?? small
+}
+
+test "files are listed in the original's order, without counts for binary formats" {
+    let names: Vec<str> = ["b.txt", "B.txt", "a/z.txt", "a-b.txt", "a.txt", "_x", "9.txt", "A.txt", "ab.txt", "a_b.txt", "logo.PNG", ".env", "a b", "10.txt"]
+    let files = changed_files(names.map({ n => t3.vcs.FileStat { path: n.clone(), added: 3, removed: 1 } }))
+    // Printed by Node: names.sort((a, b) => a.localeCompare(b)).
+    assert files.map({ f => f.str_or("path", "") }) == ["_x", ".env", "10.txt", "9.txt", "a b", "a_b.txt", "a-b.txt", "a.txt", "A.txt", "a/z.txt", "ab.txt", "b.txt", "B.txt", "logo.PNG"]
+    assert files[13].text() == r#"{"path":"logo.PNG","kind":"modified","additions":0,"deletions":0}"#
+    assert is_binary_format("x/y.sqlite") && !is_binary_format("x/pdf") && !is_binary_format("a.svg") && !is_binary_format("a.db")
+}

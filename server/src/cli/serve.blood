@@ -2,6 +2,8 @@
 namespace t3.cli
 
 const RPC_THREADS: u64 = 6
+/// Folders whose checkpoints are taken at the same time.
+const CHORE_THREADS: u64 = 3
 /// Threads that answer HTTP requests which read much or wait.
 const HTTP_WORKERS: u64 = 3
 const HTTP_WAITING: u64 = 64
@@ -201,10 +203,10 @@ fn run_hub_logged(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, mail: std.
 }
 
 /// Runs orchestration. Without it nothing can be stored, so the server stops with it.
-fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.sync.Channel<t3.orch.Mail>, out: std.sync.Sink<t3.core.Frame>, turns: std.sync.Sink<t3.core.ProviderCommand>, stop: http.ServerHandle)
+fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.sync.Channel<t3.orch.Mail>, ways: t3.orch.Ways, stop: http.ServerHandle)
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
 {
-    if (try t3.orch.run_orchestration(door, setup, requests, out, turns)) is .Err(e) {
+    if (try t3.orch.run_orchestration(door, setup, requests, ways)) is .Err(e) {
         log("The database cannot be opened, so the server stops: ${e.message}")
         stop.shutdown()
     }
@@ -246,6 +248,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer std.sync.Channel.release(move turns)
     let news = std.sync.Channel.unbounded<t3.core.ProviderEvent>()
     defer std.sync.Channel.release(move news)
+    let chores = std.sync.Channel.unbounded<t3.orch.Job>()
+    defer std.sync.Channel.release(move chores)
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: HTTP_WORKERS, offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, max_response_bytes: t3.web.AREA_RESPONSE_BYTES }) catch {
         _ => fail Failed { message: "This machine allows too few threads." }
     }
@@ -257,8 +261,6 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer t3.provider.Wiring.release(move wiring)
     let areas = t3.rpc.Areas.new(move orchestration, t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around))
     defer t3.rpc.Areas.release(move areas)
-    let turn_sink = turns.sink()
-    defer std.sync.Sink.release(move turn_sink)
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
     // Nothing after this line may fail: the listener and the database would stay open.
@@ -300,6 +302,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer std.sync.Sink.release(move out)
     let post = mail.sink()
     defer std.sync.Sink.release(move post)
+    let ways = t3.orch.Ways { clients: out.share(), providers: turns.sink(), chores: chores.sink() }
+    defer t3.orch.Ways.release(move ways)
 
     let owner = t3.config.uuid()
     let record = t3.config.Runtime {
@@ -317,8 +321,10 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         let typing_task = fork { t3.rpc.run_worker(live, areas, typing, out) }
         let commands_task = fork { t3.rpc.run_worker(live, areas, commands, out) }
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let chore_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..RPC_THREADS { tasks.push_linear(fork { t3.rpc.run_worker(live, areas, any, out) }) }
-        let engine_task = fork { run_engine(areas.orchestration, orchestration_setup, requests, out, turn_sink, handle) }
+        let engine_task = fork { run_engine(areas.orchestration, orchestration_setup, requests, ways, handle) }
+        for _ in 0..CHORE_THREADS { chore_tasks.push_linear(fork { t3.orch.run_chores(areas.orchestration, areas.workspace.repos.git, chores) }) }
         let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
         let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live) } { http.WorkerPool.run(pool) } }
@@ -338,6 +344,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         news_task.join_ok()
         areas.orchestration.stop()
         engine_task.join_ok()
+        std.sync.Channel.close(chores)
+        Vec.drain_with(move chore_tasks) { move t => t.join_ok() }
         let _ = post.send(t3.rpc.Mail.Stop)
         waker.wake()
         std.sync.Channel.close(any)

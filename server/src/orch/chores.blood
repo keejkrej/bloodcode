@@ -1,0 +1,284 @@
+/// Git work around runs, away from the engine: a snapshot of the folder before and after each run,
+/// and putting files back. The engine decides what is due and stores what comes of it; workers only
+/// touch the folder. Work in one folder, or in folders inside one another, is done one at a time
+/// and in the order it was asked for.
+namespace t3.orch
+
+pub enum Chore {
+    /// Keeps how the folder is before a run starts. Without a `name` it only waits for its turn.
+    Baseline { thread: str, run: str, cwd: str, name: str }
+    /// Keeps how a settled run left the folder.
+    Capture(Capture)
+    /// Waits until earlier work in the folder is done, so that a rewind can be checked once more.
+    Turn(Rewind)
+    Restore { rewind: Rewind, name: str, aside: str }
+    /// Deletes snapshots a rewind made worthless.
+    Forget { cwd: str, names: Vec<str> }
+}
+
+/// The snapshot after a run, with the two before it that its records name.
+pub struct Capture { thread: str, run: str, effect: str, scope: str, cwd: str, ordinal: i64, never: bool }
+
+/// A rewind somebody asked for with the command `request`.
+pub struct Rewind { thread: str, request: str, effect: str, owner: str, checkpoint: str, scope: str, cwd: str, files: bool }
+
+pub enum Report {
+    Done
+    /// Each status is `ready`, `missing` or `error`: the thread's start, before the run, after it.
+    Captured { at: i64, start: str, before: str, after: str, files: Vec<t3.vcs.FileStat> }
+    /// Nothing was lost, but the folder is not at the checkpoint. The text is for the log.
+    Failed { why: str, locked: bool }
+}
+
+/// One chore for a worker. `ticket` comes back with the report.
+pub struct Job { ticket: u64, folder: str, chore: Chore }
+
+/// Longest a run waits for the snapshot before it.
+const BASELINE_SECONDS: u64 = 5
+
+fn ordinal_ref(scope: str, ordinal: i64) -> str { t3.vcs.checkpoint_ref(scope, std.num.max(ordinal, 0i64).to_u64()) }
+
+/// Where a rewind keeps what it is about to replace.
+fn aside_ref(scope: str) -> str {
+    let first = ordinal_ref(scope, 0)
+    "${first[0..first.len() - "/ordinal/0".len()]}/pre-rewind"
+}
+
+/// Does chores until the channel closes.
+pub fn run_chores(door: Orchestration, git: t3.vcs.Git, jobs: std.sync.Channel<Job>) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    while (try jobs.recv()) is .Ok(j) {
+        let report = match j.chore {
+            .Baseline { cwd, name, .. } => take_baseline(git, cwd, name)
+            .Capture(c) => take_capture(git, c)
+            .Turn(_) => Report.Done
+            .Restore { rewind, name, aside } => restore_files(git, rewind.cwd, name, aside)
+            .Forget { cwd, names } => {
+                if (try git.delete_checkpoints(cwd, names)) is .Err(e) { std.sys.Stdio.eprintln("orchestration: old checkpoints were kept: ${e.message}") }
+                Report.Done
+            }
+        }
+        let _ = door.mail.send(.Finished { ticket: j.ticket, report })
+    }
+}
+
+fn take_baseline(git: t3.vcs.Git, cwd: str, name: str) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if name.len() == 0 || git.place(cwd) is .None || git.has_checkpoint(cwd, name) { return .Done }
+    if (try git.capture_checkpoint_within(cwd, name, BASELINE_SECONDS)) is .Err(e) {
+        std.sys.Stdio.eprintln("orchestration: a run starts without a checkpoint before it: ${e.message}")
+    }
+    .Done
+}
+
+fn take_capture(git: t3.vcs.Git, c: Capture) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let at = now_ms()
+    if c.never || git.place(c.cwd) is .None { return .Captured { at, start: "missing", before: "missing", after: "missing", files: [] } }
+    let start = if git.has_checkpoint(c.cwd, ordinal_ref(c.scope, 0)) { "ready" } else { "missing" }
+    let before = if git.has_checkpoint(c.cwd, ordinal_ref(c.scope, c.ordinal - 1)) { "ready" } else { "missing" }
+    let name = ordinal_ref(c.scope, c.ordinal)
+    if (try git.capture_checkpoint(c.cwd, name)) is .Err(e) {
+        std.sys.Stdio.eprintln("orchestration: no checkpoint after a run: ${e.message}")
+        return .Captured { at, start, before, after: "error", files: [] }
+    }
+    let files: Vec<t3.vcs.FileStat> = []
+    if before == "ready" {
+        match (try git.checkpoint_files(c.cwd, ordinal_ref(c.scope, c.ordinal - 1), name)) {
+            .Ok(found) => files = found.clone()
+            .Err(e) => std.sys.Stdio.eprintln("orchestration: a run's changed files could not be listed: ${e.message}")
+        }
+    }
+    .Captured { at, start, before, after: "ready", files }
+}
+
+/// Puts the folder back as it was at `name`. When that fails halfway, it is put back as it was before,
+/// with what was staged; only if that fails too does the snapshot at `aside` stay.
+fn restore_files(git: t3.vcs.Git, cwd: str, name: str, aside: str) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let .Some(place) = git.place(cwd) else { return .Failed { why: "The folder is not in a Git repository.", locked: false } }
+    if !git.has_checkpoint(cwd, name) { return .Failed { why: "Checkpoint ref is unavailable.", locked: false } }
+    let index = std.path.join(place.git_dir, "index")
+    // One that an earlier rewind could not put back is still the only copy of how the folder was.
+    let kept = git.has_checkpoint(cwd, aside)
+    let staged: Option<std.Vec<u8>> = .None
+    if !kept {
+        if (try std.sys.Fs.read(index)) is .Ok(bytes) { staged = .Some(bytes) }
+        if (try git.capture_checkpoint(cwd, aside)) is .Err(e) { return .Failed { why: e.message.clone(), locked: is_locked(e.message) } }
+    }
+    let why = match (try git.restore_checkpoint(cwd, name, false)) {
+        .Ok(true) => {
+            let _ = try git.delete_checkpoints(cwd, [aside.clone()])
+            return .Done
+        }
+        .Ok(false) => "Checkpoint ref is unavailable."
+        .Err(e) => e.message.clone()
+    }
+    if is_locked(why) && !kept {
+        // Git takes the lock before it touches any file, so everything is still as it was.
+        let _ = try git.delete_checkpoints(cwd, [aside.clone()])
+        return .Failed { why, locked: true }
+    }
+    match (try git.restore_checkpoint(cwd, aside, false)) {
+        .Ok(true) => {
+            if staged is .Some(bytes) { let _ = try std.sys.Fs.write_atomic(index, bytes) }
+            let _ = try git.delete_checkpoints(cwd, [aside.clone()])
+        }
+        _ => std.sys.Stdio.eprintln("orchestration: a failed rewind left $cwd partly restored; how it was before is kept at $aside")
+    }
+    .Failed { why, locked: is_locked(why) }
+}
+
+/// Whether another git command held the folder's index.
+fn is_locked(words: str) -> bool { words.contains("index.lock") }
+
+/// The engine's list of chores: what waits, what a worker has, the turns that wait for theirs, and
+/// which of those were stopped meanwhile.
+struct Crew { waiting: Vec<Job>, busy: Vec<Job>, held: Vec<t3.core.StartTurn>, stopped: Vec<str>, last: u64 }
+
+fn Crew.new() -> Crew { Crew { waiting: [], busy: [], held: [], stopped: [], last: 0 } }
+
+fn cwd_of(c: Chore) -> str {
+    match c {
+        .Baseline { cwd, .. } | .Forget { cwd, .. } => cwd.clone()
+        .Capture(c) => c.cwd.clone()
+        .Turn(r) => r.cwd.clone()
+        .Restore { rewind, .. } => rewind.cwd.clone()
+    }
+}
+
+fn within(parent: str, child: str) -> bool { parent == child || parent == "/" || child.starts_with("$parent/") }
+fn overlap(a: str, b: str) -> bool { within(a, b) || within(b, a) }
+
+fn Crew.add(mut c: Crew, chore: Chore) needs { std.sys.Fs } {
+    c.last += 1
+    c.waiting.push(Job { ticket: c.last, folder: real_folder(cwd_of(chore)), chore: chore.clone() })
+}
+
+fn starts(j: Job, run: str) -> bool { if j.chore is .Baseline { run: waits, .. } { waits == run } else { false } }
+
+/// Whether a run still waits for the snapshot before it.
+fn Crew.holds(c: Crew, run: str) -> bool {
+    c.waiting.any({ j => starts(j, run) }) || c.busy.any({ j => starts(j, run) })
+}
+
+/// The jobs that may begin now: nothing asked for earlier touches their folder.
+fn Crew.ready(mut c: Crew) -> Vec<Job> {
+    let out: Vec<Job> = []
+    let later: Vec<Job> = []
+    for j in c.waiting {
+        if c.busy.any({ b => overlap(b.folder, j.folder) }) || later.any({ b => overlap(b.folder, j.folder) }) { later.push(j.clone()) } else {
+            out.push(j.clone())
+            c.busy.push(j.clone())
+        }
+    }
+    c.waiting = later
+    out
+}
+
+/// Takes a finished job off the list.
+fn Crew.finish(mut c: Crew, ticket: u64) -> Option<Job> {
+    let done: Option<Job> = .None
+    for j in c.busy { if j.ticket == ticket { done = .Some(j.clone()) } }
+    c.busy.retain({ j => j.ticket != ticket })
+    done
+}
+
+/// Puts more work in a folder before everything that waits for it.
+fn Crew.follow(mut c: Crew, after: Job, chore: Chore) {
+    c.last += 1
+    let next: Vec<Job> = [Job { ticket: c.last, folder: after.folder.clone(), chore: chore.clone() }]
+    next.append_cloned(c.waiting)
+    c.waiting = next
+}
+
+/// Stops a thread's turn that no provider knows of yet. False when there is none.
+fn Crew.halt(mut c: Crew, thread: str) -> bool {
+    let found = false
+    for t in c.held { if t.thread_id == thread {
+        c.stopped.push(t.run_id.clone())
+        found = true
+    } }
+    found
+}
+
+/// What a run waited to send: its message and those that were added to it. True when it was stopped.
+fn Crew.release(mut c: Crew, run: str) -> (Vec<t3.core.StartTurn>, bool) {
+    let out = c.held.filter({ t => t.run_id == run })
+    let halted = c.stopped.contains(run)
+    c.held.retain({ t => t.run_id != run })
+    c.stopped.retain({ r => r != run })
+    (out, halted)
+}
+
+/// The folder a path names, through links. Parts that do not exist stay as they are written.
+fn real_folder(path: str) -> str needs { std.sys.Fs } {
+    let at = std.path.normalize(path)
+    let rest = ""
+    loop {
+        if (try std.sys.Fs.resolve(at)) is .Ok(found) { return if rest.len() == 0 { found } else { std.path.normalize("$found$rest") } }
+        let up = std.path.normalize("$at/..")
+        if up == at { return std.path.normalize("$at$rest") }
+        rest = "/${std.path.file_name(at) ?? ""}$rest"
+        at = up
+    }
+}
+
+priv fn forget(cwd: str) -> Chore { .Forget { cwd: cwd.clone(), names: [] } }
+priv fn sh(g: t3.vcs.Git, repo: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } { g.run(t3.vcs.Ask { op: "test", cwd: repo.clone(), args: args.clone() }).out }
+priv fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+priv fn look(g: t3.vcs.Git, repo: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    "${sh(g, repo, ["status", "--porcelain=v2"])}${sh(g, repo, ["diff"])}${sh(g, repo, ["diff", "--cached"])}${sh(g, repo, ["for-each-ref"])}"
+}
+
+test "chores in one folder keep their order, others run beside them" {
+    provide { std.sys.Host } {
+        let c = Crew.new()
+        for cwd in ["/nowhere/a", "/nowhere/a/b", "/nowhere/ab", "/nowhere/a"] { c.add(forget(cwd)) }
+        let first = c.ready()
+        assert first.map({ j => j.folder.clone() }) == ["/nowhere/a", "/nowhere/ab"]
+        assert c.ready().len() == 0
+        let done = c.finish(first[0].ticket) ?? first[1].clone()
+        c.follow(done, forget("/nowhere/a"))
+        let second = c.ready()
+        assert second.map({ j => j.ticket }) == [5]
+        let _ = c.finish(5)
+        assert c.ready().map({ j => j.ticket }) == [2]
+        let _ = c.finish(2)
+        assert c.ready().map({ j => j.ticket }) == [4]
+        assert overlap("/", "/x") && !overlap("/x/a", "/x/ab")
+    }
+}
+
+test "files go back, and a failed way back changes nothing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo = "${std.sys.Fs.resolve(dir.path())?}/repo"
+        std.sys.Fs.make_dir_all("$repo/keep")?
+        let g = t3.vcs.new_git("$repo-home", t3.provider.read_surroundings())
+        let _ = sh(g, repo, ["init", "-q"])
+        put("$repo/a.txt", "one\n")
+        let _ = sh(g, repo, ["add", "."])
+        let _ = sh(g, repo, ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "first"])
+        let scope = "checkpoint-scope:thread:x:name:root"
+        assert take_baseline(g, repo, ordinal_ref(scope, 0)) is .Done
+        put("$repo/a.txt", "one\ntwo\n")
+        put("$repo/keep/new.txt", "new\n")
+        let shot = take_capture(g, Capture { thread: "x", run: "r", effect: "e", scope: scope.clone(), cwd: repo.clone(), ordinal: 1, never: false })
+        let .Captured { start, before, after, files, .. } = shot else { assert false; return }
+        assert start == "ready" && before == "ready" && after == "ready"
+        assert files.map({ f => "${f.path} +${f.added} -${f.removed}" }) == ["a.txt +1 -0", "keep/new.txt +1 -0"]
+        let _ = sh(g, repo, ["add", "a.txt"])
+        put("$repo/a.txt", "one\ntwo\nthree\n")
+        let was = look(g, repo)
+        // No such snapshot, then a lock that stops git on the way.
+        assert restore_files(g, repo, ordinal_ref(scope, 7), aside_ref(scope)) is .Failed { .. }
+        assert look(g, repo) == was
+        put("$repo/.git/index.lock", "")
+        let .Failed { locked, .. } = restore_files(g, repo, ordinal_ref(scope, 0), aside_ref(scope)) else { assert false; return }
+        assert locked
+        let _ = try std.sys.Fs.remove("$repo/.git/index.lock")
+        assert std.sys.Fs.read_text("$repo/a.txt")? == "one\ntwo\nthree\n" && std.sys.Fs.read_text("$repo/keep/new.txt")? == "new\n"
+        assert look(g, repo) == was
+        assert restore_files(g, repo, ordinal_ref(scope, 0), aside_ref(scope)) is .Done
+        assert std.sys.Fs.read_text("$repo/a.txt")? == "one\n" && !t3.vcs.is_dir("$repo/keep")
+        assert !g.has_checkpoint(repo, aside_ref(scope))
+    }
+}

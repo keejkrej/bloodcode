@@ -4,6 +4,7 @@
 #           missing thread's stream fails at once.
 #   writes  the same commands on an empty database, up to the first message handed to a provider
 #   turns   whole turns with a scripted provider
+#   rewinds checkpoints, turn diffs and rewinds in Git repositories, with the same provider
 # The parts run at the same time, each on its own copy. Their output is in WORK_DIR/*.log.
 set -e
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +14,7 @@ work=$(cd "$1" && pwd)
 driver=$work/orch-driver
 "$here/build.sh" "$work" "$driver"
 for file in reads.sqlite reads.jsonl writes.jsonl; do gunzip -c "$here/../fixtures/$file.gz" > "$work/$file"; done
-for part in writes turns; do
+for part in writes turns rewinds; do
     rm -rf "$work/$part"
     mkdir -p "$work/$part/files"
     python3 "$oracle/empty.py" "$work/reads.sqlite" "$work/$part/state.sqlite"
@@ -32,8 +33,9 @@ writes() {
 python3 "$oracle/compare.py" "$work/reads.jsonl" "$driver" "$work/reads.sqlite" > "$work/reads.log" 2>&1 & reads=$!
 writes > "$work/writes.log" 2>&1 & writes=$!
 node "$oracle/turns.mjs" "$driver" "$work/turns/state.sqlite" "$work/turns/files" > "$work/turns.log" 2>&1 & turns=$!
+node "$oracle/turns.mjs" "$driver" "$work/rewinds/state.sqlite" "$work/rewinds/files" rewinds > "$work/rewinds.log" 2>&1 & rewinds=$!
 status=0
-for part in "reads $reads" "writes $writes" "turns $turns"; do
+for part in "reads $reads" "writes $writes" "turns $turns" "rewinds $rewinds"; do
     set -- $part
     if wait "$2"; then said=ok; else said=FAILED; status=1; fi
     echo "== $1: $said"

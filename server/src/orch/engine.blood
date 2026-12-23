@@ -12,6 +12,8 @@ pub enum Mail {
     Ask { id: u64, tag: str, payload: str }
     /// The settings changed.
     Configure(Setup)
+    /// A worker finished a chore.
+    Finished { ticket: u64, report: Report }
     Stop
 }
 
@@ -84,7 +86,7 @@ pub fn forward_events(o: Orchestration, events: std.sync.Channel<t3.core.Provide
 }
 
 /// Takes an orchestration call. Reads answer at once, on the caller's thread; the engine answers the rest.
-pub fn handle(o: Orchestration, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock } {
+pub fn handle(o: Orchestration, git: t3.vcs.Git, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     match tag {
         x if x == t3.core.CANCEL => {
             let _ = o.mail.send(.Cancel { to: to.clone() })
@@ -100,6 +102,13 @@ pub fn handle(o: Orchestration, tag: str, payload: str, to: t3.core.Target) -> t
             let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => return .Defect("The database cannot be opened: ${e.message}") }
             hold_still(db)
             let answer = read_answer(db, tag, input, iso(now_ms()))
+            sqlite.Db.close(move db)
+            answer
+        }
+        "orchestration.getTurnDiff" | "orchestration.getFullThreadDiff" => {
+            let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => return .Defect("The database cannot be opened: ${e.message}") }
+            patient(db)
+            let answer = turn_diff(db, git, tag, J.stored(payload))
             sqlite.Db.close(move db)
             answer
         }
@@ -133,19 +142,36 @@ struct Viewer { to: t3.core.Target, thread: str, input: J, sent: i64 }
 /// Events stored in one transaction, at most.
 const BATCH: u64 = 256
 
+/// What the engine keeps in memory.
+struct State { setup: Setup, streams: Streams, viewers: Vec<Viewer>, crew: Crew }
+
+/// The ways out: to clients, to providers and to the workers that touch folders.
+pub struct Ways { pub clients: std.sync.Sink<t3.core.Frame>, pub providers: std.sync.Sink<t3.core.ProviderCommand>, pub chores: std.sync.Sink<Job> }
+
+/// Closes the ways. The channels stay with who made them.
+pub fn Ways.release(move w: Ways) {
+    let Ways { clients, providers, chores } = move w
+    clients.release()
+    providers.release()
+    chores.release()
+}
+
 /// Runs until [[Orchestration.stop]]. `mail` is the channel given to [[Orchestration.open]].
-pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Channel<Mail>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Channel<Mail>, ways: Ways)
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sqlite.Error } {
     // A connection belongs to the thread that opened it.
     let db = sqlite.Db.open(door.path, .ReadWrite)?
     defer sqlite.Db.close(move db)
     patient(db)
-    let settings = setup.clone()
-    let viewers: Vec<Viewer> = []
-    let streams = Streams.new()
+    let s = State { setup: setup.clone(), streams: Streams.new(), viewers: [], crew: Crew.new() }
+    match (try owed_chores(db)) {
+        .Ok(owed) => { for c in owed { s.crew.add(c) } }
+        .Err(e) => std.sys.Stdio.eprintln("orchestration: the work an earlier server left could not be read: $e")
+    }
+    hand_out(mut s, ways)
     let running = true
     while running {
-        let wait: u64 = if streams.due() is .Some(at) { (std.num.max(at - now_ms(), 0i64) * 1000000).to_u64() } else { 60000000000 }
+        let wait: u64 = if s.streams.due() is .Some(at) { (std.num.max(at - now_ms(), 0i64) * 1000000).to_u64() } else { 60000000000 }
         let post: Vec<Mail> = []
         let got = mail.recv_timeout(wait)
         if got is .Err(.Closed) { running = false }
@@ -163,44 +189,109 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
                 continue
             }
             // What the provider said before a request is stored before it is answered.
-            take_events(db, settings, mut streams, mut events, mut viewers, out, providers)
+            take_events(db, mut s, mut events, ways)
             match m {
-                .Call { tag, payload, to } => answer_call(db, settings, mut streams, tag, payload, to, mut viewers, out, providers)
+                .Call { tag, payload, to } => answer_call(db, mut s, tag, payload, to, ways)
                 .Ask { id, tag, payload } => {
-                    let reply = take_command(db, settings, mut streams, tag, J.stored(payload), mut viewers, out, providers)
+                    let reply = take_command(db, mut s, tag, J.stored(payload), ways)
                     let _ = door.answers.send(Answer { id, reply })
-                    after_command(db, settings, J.stored(payload), mut viewers, out, providers)
+                    after_command(db, mut s, J.stored(payload), ways)
                 }
-                .Cancel { to } => viewers.retain({ v => v.to.conn != to.conn || (to.request.len() > 0 && v.to.request != to.request) })
-                .Configure(next) => { settings = next.clone() }
+                .Cancel { to } => s.viewers.retain({ v => v.to.conn != to.conn || (to.request.len() > 0 && v.to.request != to.request) })
+                .Configure(next) => { s.setup = next.clone() }
+                .Finished { ticket, report } => take_report(db, mut s, ticket, report, ways)
                 .Stop => { running = false }
                 .Event(_) => {}
             }
         }
-        take_events(db, settings, mut streams, mut events, mut viewers, out, providers)
-        if streams.due() is .Some(at) { if at <= now_ms() { publish(db, record_text(db, mut streams, false, now_ms()), mut viewers, out, providers) } }
+        take_events(db, mut s, mut events, ways)
+        if s.streams.due() is .Some(at) { if at <= now_ms() { flush_text(db, mut s, false, ways) } }
     }
-    publish(db, record_text(db, mut streams, true, now_ms()), mut viewers, out, providers)
+    flush_text(db, mut s, true, ways)
 }
 
-fn take_events(db: sqlite.Db, setup: Setup, mut streams: Streams, mut events: Vec<t3.core.ProviderEvent>, mut viewers: Vec<Viewer>,
-    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
-    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+/// Stores the text that is due, or all of it.
+fn flush_text(db: sqlite.Db, mut s: State, all: bool, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let tx = record_text(db, mut s.streams, all, now_ms())
+    publish(db, mut s, tx, ways)
+}
+
+fn take_events(db: sqlite.Db, mut s: State, mut events: Vec<t3.core.ProviderEvent>, ways: Ways)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if events.len() == 0 { return }
-    let (tx, lost) = record_events(db, setup, mut streams, events, now_ms())
+    let (tx, lost) = record_events(db, s.setup, mut s.streams, events, now_ms())
     events.clear()
     for why in lost { std.sys.Stdio.eprintln("orchestration: a provider event could not be stored: $why") }
-    publish(db, tx, mut viewers, out, providers)
+    publish(db, mut s, tx, ways)
 }
 
-/// Tells the provider and every viewer what a transaction did.
-fn publish(db: sqlite.Db, tx: Tx, mut viewers: Vec<Viewer>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
-    needs { sqlite.Raw, std.sys.Stdio } {
-    for p in tx.provider { let _ = providers.send(p.clone()) }
+/// Gives workers what may begin now.
+fn hand_out(mut s: State, ways: Ways) { for j in s.crew.ready() { let _ = ways.chores.send(j.clone()) } }
+
+/// Stores what came of a chore and starts what waited for it.
+fn take_report(db: sqlite.Db, mut s: State, ticket: u64, report: Report, ways: Ways)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let .Some(job) = s.crew.finish(ticket) else { return }
+    match job.chore {
+        .Baseline { thread, run, .. } => {
+            let (turns, halted) = s.crew.release(run)
+            if halted {
+                let ended: Vec<t3.core.ProviderEvent> = [t3.core.ProviderEvent { thread_id: thread.clone(), run_id: run.clone(), kind: .TurnInterrupted }]
+                take_events(db, mut s, mut ended, ways)
+            } else {
+                for t in turns { if (try begin_held(db, thread, t)).ok() is .Some(.Some(fresh)) { let _ = ways.providers.send(.StartTurn(fresh.clone())) } }
+            }
+        }
+        .Capture(c) => {
+            if report is .Captured { at, start, before, after, files } {
+                publish(db, mut s, record_capture(db, c, at, start, before, after, files, now_ms()), ways)
+            }
+            publish(db, mut s, start_next(db, s.setup, c.thread, now_ms()), ways)
+        }
+        .Turn(r) => match may_rewind(db, s.setup, r) {
+            .Ok(.Some(next)) => s.crew.follow(job, next)
+            .Ok(.None) => end_rewind(db, mut s, job, r, ways)
+            .Err(why) => refuse_rewind(db, mut s, r, false, why, ways)
+        }
+        .Restore { rewind, .. } => if report is .Failed { why, locked } { refuse_rewind(db, mut s, rewind, locked, why, ways) } else { end_rewind(db, mut s, job, rewind, ways) }
+        .Forget { .. } => {}
+    }
+    hand_out(mut s, ways)
+}
+
+fn end_rewind(db: sqlite.Db, mut s: State, job: Job, r: Rewind, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let (tx, stale) = finish_rewind(db, s.setup, r, now_ms())
+    match stale {
+        .Ok(names) => {
+            publish(db, mut s, tx, ways)
+            // Before the next run in this folder takes its first snapshot under one of these names.
+            if names.len() > 0 { s.crew.follow(job, .Forget { cwd: r.cwd.clone(), names: names.clone() }) }
+        }
+        .Err(why) => refuse_rewind(db, mut s, r, false, why, ways)
+    }
+}
+
+fn refuse_rewind(db: sqlite.Db, mut s: State, r: Rewind, locked: bool, why: str, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("orchestration: a rewind did not happen: $why")
+    publish(db, mut s, fail_rewind(db, r, locked, why, now_ms()), ways)
+}
+
+/// Tells the provider, the workers and every viewer what a transaction did.
+fn publish(db: sqlite.Db, mut s: State, tx: Tx, ways: Ways) needs { sqlite.Raw, std.sys.Fs, std.sys.Stdio } {
+    for c in tx.chores { s.crew.add(c) }
+    for p in tx.provider {
+        if p is .StartTurn(t) { if s.crew.holds(t.run_id) {
+            s.crew.held.push(t.clone())
+            continue
+        } }
+        if p is .Interrupt { thread_id } { if s.crew.halt(thread_id) { continue } }
+        let _ = ways.providers.send(p.clone())
+    }
+    if tx.chores.len() > 0 { hand_out(mut s, ways) }
     if tx.sent.len() == 0 { return }
     let shown = try {
         let changes: Option<Vec<J>> = .None
-        for v in mut viewers {
+        for v in mut s.viewers {
             let items: Vec<J> = []
             if v.thread.len() > 0 {
                 if !tx.sent.any({ s => !s.project && s.stream == v.thread && s.sequence > v.sent }) { continue }
@@ -215,7 +306,7 @@ fn publish(db: sqlite.Db, tx: Tx, mut viewers: Vec<Viewer>, out: std.sync.Sink<t
                 }
             }
             v.sent = std.num.max(v.sent, tx.last())
-            if items.len() > 0 { let _ = out.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.chunk(v.to.request, J.Arr(items).text()) }) }
+            if items.len() > 0 { let _ = ways.clients.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.chunk(v.to.request, J.Arr(items).text()) }) }
         }
     }
     if shown is .Err(e) { std.sys.Stdio.eprintln("orchestration: viewers could not be told of a change: $e") }
@@ -232,8 +323,7 @@ fn list_changes(db: sqlite.Db, tx: Tx) -> Vec<J> needs { sqlite.Raw } fails { Re
     out
 }
 
-fn answer_call(db: sqlite.Db, setup: Setup, mut streams: Streams, tag: str, payload: str, to: t3.core.Target, mut viewers: Vec<Viewer>,
-    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
+fn answer_call(db: sqlite.Db, mut s: State, tag: str, payload: str, to: t3.core.Target, ways: Ways)
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let input = J.stored(payload)
     let ms = now_ms()
@@ -241,46 +331,45 @@ fn answer_call(db: sqlite.Db, setup: Setup, mut streams: Streams, tag: str, payl
         let thread = if tag == "orchestration.subscribeThread" { input.str_or("threadId", "") } else { "" }
         let opened = try { if thread.len() > 0 { open_thread(db, input)? } else { open_shell(db, input, iso(ms))? } }
         match opened {
-            .Err(e) => { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request,
+            .Err(e) => { let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request,
                 if thread.len() > 0 { thread_error(thread, "Failed to load orchestration V2 thread $thread", e) } else { shell_error("Failed to load the thread list", e) }) }) }
             .Ok(o) => {
-                viewers.push(Viewer { to: to.clone(), thread, input: input.clone(), sent: o.sequence })
-                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr(o.items.clone()).text()) })
+                s.viewers.push(Viewer { to: to.clone(), thread, input: input.clone(), sent: o.sequence })
+                let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr(o.items.clone()).text()) })
             }
         }
         return
     }
-    let text = match take_command(db, setup, mut streams, tag, input, mut viewers, out, providers) {
+    let text = match take_command(db, mut s, tag, input, ways) {
         .Value(v) => wire.rpc.success(to.request, v)
         .Fail(e) => wire.rpc.failure(to.request, e)
         .Defect(e) => wire.rpc.defect(to.request, e)
         _ => wire.rpc.defect(to.request, "The command was not answered.")
     }
-    let _ = out.send(t3.core.Frame { to: to.clone(), text })
-    after_command(db, setup, input, mut viewers, out, providers)
+    let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text })
+    after_command(db, mut s, input, ways)
 }
 
 /// Stores what a command does and tells everyone who watches, before its sender is answered.
-fn take_command(db: sqlite.Db, setup: Setup, mut streams: Streams, tag: str, input: J, mut viewers: Vec<Viewer>,
-    out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>) -> t3.core.Reply
+fn take_command(db: sqlite.Db, mut s: State, tag: str, input: J, ways: Ways) -> t3.core.Reply
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let ms = now_ms()
     // A command sees all the text the provider wrote before it.
-    if streams.due() is .Some(_) { publish(db, record_text(db, mut streams, true, ms), mut viewers, out, providers) }
+    if s.streams.due() is .Some(_) { flush_text(db, mut s, true, ways) }
     let done = match tag {
-        "projects.mutate" => mutate_project(db, setup, input, ms)
-        "orchestration.launchThread" => launch_thread(db, setup, input, ms)
-        _ => dispatch_command(db, setup, input, ms)
+        "projects.mutate" => mutate_project(db, s.setup, input, ms)
+        "orchestration.launchThread" => launch_thread(db, s.setup, input, ms)
+        _ => dispatch_command(db, s.setup, input, ms)
     }
-    publish(db, done.tx, mut viewers, out, providers)
+    publish(db, mut s, done.tx, ways)
     done.reply
 }
 
 /// Stopping or cancelling a run can let the next one start.
-fn after_command(db: sqlite.Db, setup: Setup, input: J, mut viewers: Vec<Viewer>, out: std.sync.Sink<t3.core.Frame>, providers: std.sync.Sink<t3.core.ProviderCommand>)
-    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+fn after_command(db: sqlite.Db, mut s: State, input: J, ways: Ways)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     if input.str_or("type", "") is "message.dispatch" | "run.interrupt" | "queued-run.cancel" {
-        publish(db, start_next(db, setup, input.str_or("threadId", ""), now_ms()), mut viewers, out, providers)
+        publish(db, mut s, start_next(db, s.setup, input.str_or("threadId", ""), now_ms()), ways)
     }
 }
 
@@ -296,4 +385,17 @@ pub fn start_next(db: sqlite.Db, setup: Setup, id: str, ms: i64) -> Tx needs { s
     if done is .Ok(_) { return tx }
     rollback(db)
     Tx.new("", ms)
+}
+
+/// A turn that waited for its snapshot, as it is to begin now. Nothing when its run was stopped or
+/// deleted meanwhile. A rewind may have changed where the conversation continues.
+fn begin_held(db: sqlite.Db, id: str, t: t3.core.StartTurn) -> Option<t3.core.StartTurn> needs { sqlite.Raw } fails { ReadError } {
+    let thread = read_thread(db, id)? ?? J.Null
+    let run = record(db, "runs", id, "run_id = ?2 AND status = 'starting'", [.Text(t.run_id.clone())])? ?? J.Null
+    if run.is_null() || !thread.lacks("deletedAt") { return .None }
+    let owner = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+    let next = t.clone()
+    next.resume = if owner.get("nativeThreadRef") is .Some(r) { r.str_at("nativeId") } else { .None }
+    next.resume_at = resume_mark(owner)
+    .Some(next)
 }
