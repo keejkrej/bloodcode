@@ -1,0 +1,180 @@
+/// Drives the session worker with a shell script that speaks just enough of Claude Code's protocol.
+namespace t3.provider
+
+const FAKE_CLAUDE: str = r#"#!/bin/sh
+echo "$@" >> "$FAKE_LOG"
+while read -r line; do
+  case "$line" in
+    *'"subtype":"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"t3-1","response":{}}}' ;;
+    *'"subtype":"interrupt"'*) ;;
+    *hang*)
+      sleep 7654 & echo $! > "$FAKE_LOG.pid"
+      echo '{"type":"assistant","session_id":"s-1","message":{"id":"m","content":[{"type":"tool_use","id":"u","name":"Bash","input":{"command":"sleep"}}]}}' ;;
+    *crash*) echo 'boom' >&2; exit 3 ;;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","session_id":"s-1","model":"m"}'
+      echo '{"type":"assistant","session_id":"s-1","message":{"id":"m","content":[{"type":"text","text":"done"}]}}'
+      echo '{"type":"result","subtype":"success","is_error":false}' ;;
+  esac
+done
+"#
+
+priv struct Fake { log: str, home: str }
+
+priv fn fake_provider(dir: str) -> Fake needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let bin = std.path.join(dir, "claude")
+    let log = std.path.join(dir, "args.log")
+    std.sys.Fs.write_atomic(bin, FAKE_CLAUDE)?
+    let chmod = std.sys.command("/bin/chmod")
+    chmod.args = ["755", bin.clone()]
+    std.sys.Process.run(chmod)?
+    std.sys.Fs.make_dir_all(std.path.join(dir, "userdata"))?
+    std.sys.Fs.write_atomic(std.path.join(dir, "userdata/settings.json"), "{\"providerInstances\":{\"claudeAgent\":{\"driver\":\"claudeAgent\",\"environment\":[{\"name\":\"FAKE_LOG\",\"value\":${t3.provider.js.q(log)}}],\"config\":{\"binaryPath\":${t3.provider.js.q(bin)}}},\"off\":{\"driver\":\"codex\",\"enabled\":false}}}")?
+    Fake { log, home: dir.clone() }
+}
+
+priv fn fake_turn(run: str, prompt: str, cwd: str) -> t3.core.StartTurn {
+    t3.core.StartTurn { thread_id: "th", run_id: run.clone(), instance_id: "claudeAgent", model: "claude-haiku-4-5", cwd: cwd.clone(), prompt: prompt.clone() }
+}
+
+/// Sends each command, then waits until the outline reaches its cue. An empty cue waits for nothing.
+priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand>, cues: Vec<str>) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+    let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.new(1024)
+    let asked: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.new(16)
+    let watched: std.sync.Channel<str> = std.sync.Channel.new(64)
+    let news = events.sink()
+    let guard = watched.sink()
+    let asks = asked.sink()
+    let host = Host.new(home, read_surroundings(), move news, move guard)
+    host.interrupt_limit_ms = limit_ms
+    let seen: Vec<str> = []
+    scope {
+        let watch = fork { run_guard(watched) }
+        let work = fork { run_sessions(host, asked) }
+        for i in 0..commands.len() {
+            let _ = asks.send(commands[i].clone())
+            while !cues[i].is_empty() {
+                match events.recv_timeout(20_000_000_000) {
+                    .Ok(e) => {
+                        let step = "${e.run_id} ${outline([e.kind])[0]}"
+                        let hit = step == cues[i]
+                        seen.push(step)
+                        if hit { break }
+                    }
+                    .Err(_) => {
+                        seen.push("timeout waiting for ${cues[i]}")
+                        break
+                    }
+                }
+            }
+        }
+        asked.close()
+        work.join_ok()
+        watched.close()
+        watch.join_ok()
+    }
+    host.close()
+    events.close()
+    while (try events.recv()) is .Ok(e) { seen.push("${e.run_id} ${outline([e.kind])[0]}") }
+    asks.release()
+    asked.release()
+    events.release()
+    watched.release()
+    seen
+}
+
+priv fn alive(pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/kill")
+    cmd.args = ["-0", pid.trim()]
+    let out: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    out.is_some()
+}
+
+test "a changed option restarts the process and resumes the conversation" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let second = fake_turn("r2", "two", fake.home)
+        let third = fake_turn("r3", "three", fake.home)
+        third.options = r#"[{"id":"effort","value":"high"}]"#
+        let seen = converse(fake.home, 1000, [.StartTurn(fake_turn("r1", "one", fake.home)), .StartTurn(second), .StartTurn(third)], ["r1 completed", "r2 completed", "r3 completed"])
+        assert seen == ["r1 session", "r1 text", "r1 assistant_message:completed", "r1 usage", "r1 completed",
+            "r2 text", "r2 assistant_message:completed", "r2 usage", "r2 completed", "r2 exited",
+            "r3 text", "r3 assistant_message:completed", "r3 usage", "r3 completed", "r3 exited"]
+        let launches = std.sys.Fs.read_text(fake.log)?.trim().split("\n")
+        assert launches.len() == 2
+        assert !launches[0].contains("--resume") && launches[1].contains("--effort high") && launches[1].ends_with("--resume s-1")
+    }
+}
+
+test "an ignored interrupt kills the provider and what it started" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let seen = converse(fake.home, 100, [.StartTurn(fake_turn("r1", "hang", fake.home)), .StartTurn(fake_turn("r2", "queued", fake.home)), .Interrupt { thread_id: "th" }], ["r1 command_execution:in_progress", "", "r1 exited"])
+        assert seen.contains("r2 interrupted") && seen.contains("r1 command_execution:interrupted") && seen.contains("r1 interrupted")
+        assert !alive(std.sys.Fs.read_text("${fake.log}.pid")?)
+    }
+}
+
+test "shutdown mid-turn leaves no process behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let seen = converse(fake.home, 1000, [.StartTurn(fake_turn("r1", "hang", fake.home))], ["r1 command_execution:in_progress"])
+        assert seen[seen.len() - 2] == "r1 interrupted" && seen[seen.len() - 1] == "r1 exited"
+        assert !alive(std.sys.Fs.read_text("${fake.log}.pid")?)
+    }
+}
+
+test "a crash, a disabled instance and an unknown one fail the turn with a reason" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let off = fake_turn("r2", "x", fake.home)
+        off.instance_id = "off"
+        let none = fake_turn("r3", "x", fake.home)
+        none.instance_id = "nope"
+        let lost = fake_turn("r4", "x", "/no/such/dir")
+        let seen = converse(fake.home, 1000, [.StartTurn(fake_turn("r1", "crash", fake.home)), .StartTurn(off), .StartTurn(none), .StartTurn(lost)],
+            ["r1 failed:claude stopped before finishing: boom", "r2 failed:The provider instance off is turned off in settings.", "r3 failed:There is no provider instance named nope.", "r4 failed:The working directory /no/such/dir does not exist."])
+        assert seen.contains("r1 error:failed") && seen.contains("r1 exited") && !seen.any({ s => s.starts_with("timeout") })
+    }
+}
+
+/// Registers two sleepers, takes one back, closes the pipe: whether each still runs afterwards.
+priv fn guarded(mut kept: std.sys.IoChild, mut lost: std.sys.IoChild) -> (bool, Option<std.sys.Exit>) needs { std.sys.Process, std.tasks.Tasks } {
+    let watched: std.sync.Channel<str> = std.sync.Channel.new(8)
+    let guard = watched.sink()
+    scope {
+        let watch = fork { run_guard(watched) }
+        guard_add(guard, kept.pid())
+        guard_add(guard, lost.pid())
+        guard_drop(guard, kept.pid())
+        watched.close()
+        watch.join_ok()
+    }
+    guard.release()
+    watched.release()
+    (alive("${kept.pid()}"), (try lost.wait_within(3_000_000_000)).ok() ?? .None)
+}
+
+test "the guard stops a registered group when its pipe closes, and only that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let sleep = std.sys.command("/bin/sleep")
+        sleep.args = ["7654"]
+        let result: Option<(bool, Option<std.sys.Exit>)> = .None
+        if (try std.sys.spawn_io(sleep, std.sys.SpawnOptions.piped())) is .Ok(kept) {
+            if (try std.sys.spawn_io(sleep, std.sys.SpawnOptions.piped())) is .Ok(lost) {
+                result = .Some(guarded(mut kept, mut lost))
+                lost.abort()
+            }
+            kept.abort()
+        }
+        assert result == .Some((true, .Some(std.sys.Exit.Signal { number: 15 })))
+    }
+}
