@@ -1,0 +1,177 @@
+/// The live window: opens it where it was, feeds it data, and carries out what the views asked for.
+namespace t3desktop.shell
+
+priv fn declare(a: App, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, "T3 Code", ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.app.Size.new(a.open_w, a.open_h), initial_origin: a.open_at
+            min: .Some(ui.app.Size.new(MIN_W, MIN_H)), toolbar: .Unified { sidebar_w: a.sidebar_width() }
+        }
+        theme: a.palette_of().theme()
+        capacity: 1024
+    })
+    sh.on_change { info => Msg.Sized { w: info.w, h: info.h, focused: info.focused } }
+    sh.every("minute", std.time.seconds(60), .Minute)
+    if a.wake_fd >= 0 { sh.fd(a.wake_fd, .News) }
+    if a.self_test != "" { sh.every("self-test", std.time.millis(250), .TestTick) }
+}
+
+priv fn draw_main_window(_id: ui.app.Main, a: App, mut v: ui.View<Msg>) { draw(a, mut v) }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+priv fn note(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("t3desktop: ${text}")
+}
+
+/// Tells the native side which parts of the title bar's strip hold controls. While something floats
+/// above the window, all of it does, so a click there closes the menu or dialog.
+priv fn share_strip(a: App, scene: ui.Scene<Msg>) needs { ShellSys } {
+    ShellSys.strip_clear(TOPBAR_H)
+    if a.menu.len() > 0 || a.palette_open || !(a.dialog is .Closed) { ShellSys.strip_add(76.0, a.w); return }
+    let app = root_id().child("app")
+    let head = app.child("side").child("head")
+    let bar = app.child("main").child("bar")
+    for id in [head.child("back"), head.child("forward"), bar.child("toggle"), bar.child("more"), bar.child("close")] {
+        if scene.rect_of(id) is .Some(r) { ShellSys.strip_add(r.x, r.x + r.w) }
+    }
+}
+
+/// Keeps `editing` and the theme current; both come from outside `update`. True when one changed.
+priv fn refresh(mut a: App, mut r: ui.app.Runner<ui.app.Main, Msg>) -> bool needs { ShellSys } {
+    let editing = a.editing
+    if r.find_slot(ui.app.MAIN) is .Some(ix) {
+        if r.take_slot(ix) is .Some(slot) {
+            let at = slot.session.scene.focused()
+            editing = at == search_id() || at == palette_id() || at == dialog_field_id() || (a.rename_id != "" && at == rename_field_id(a.rename_id))
+            share_strip(a, slot.session.scene)
+            r.restore_slot(ix, move slot)
+        }
+    }
+    let dark = ShellSys.system_dark() != 0i32
+    let moved = editing != a.editing || dark != a.system_dark
+    a.editing = editing
+    a.system_dark = dark
+    moved
+}
+
+/// The window's place as `desktop-settings.json` counts it, from the screen's top left.
+priv fn bounds_of(a: App, mut r: ui.app.Runner<ui.app.Main, Msg>, screen_h: f32) -> Option<Bounds> needs { ui.WindowHost } {
+    let at: Option<(f32, f32)> = .None
+    let _ = r.with_window(ui.app.MAIN) { mut w => at = w.panel_origin() }
+    let .Some((x, y)) = at else { return .None }
+    .Some(Bounds { x, y: screen_h - y - a.h, w: a.w, h: a.h })
+}
+
+priv fn carry_out(mut a: App, fx: Fx, paths: wire.Paths, mut r: ui.app.Runner<ui.app.Main, Msg>) needs { ui.WindowHost, ui.desktop.Host, std.sys.Fs, std.sys.Stdio } {
+    let failed = ""
+    match fx {
+        .Copy(text) => {
+            let ok = false
+            let _ = r.with_window(ui.app.MAIN) { mut w => ok = w.clipboard_write(text) }
+            if !ok { failed = "Could not copy to the clipboard" }
+        }
+        .Reveal(path) => {
+            ui.desktop.reveal_file(path) catch { _ => { failed = "Could not show ${path} in Finder" } }
+        }
+        .PickFolder => {
+            let got = ui.desktop.open_files(ui.desktop.OpenFileOptions { can_choose_files: false, can_choose_directories: true, prompt: .Some("Add project") }) catch { _ => { failed = "Could not open the folder picker"; .None } }
+            if got is .Some(list) { if list.len() > 0 { a.dialog_text.set(list[0]) } }
+        }
+        .SavePrefs => { save_prefs(paths, a.prefs) catch { std.sys.IoError { .. } => { failed = "Could not save the window's settings" } } }
+        .SetClient { key, raw } => {
+            save_client(paths, key, raw) catch {
+                std.sys.IoError { .. } => { failed = "Could not save client-settings.json" }
+                std.Malformed { .. } => { failed = "client-settings.json is damaged, so it was left as it is" }
+            }
+        }
+        .FullScreen => {}
+    }
+    if failed != "" {
+        note(failed)
+        a.toast = failed
+        a.toast_error = true
+        a.toast_server = false
+        a.toast_seq += 1
+    }
+}
+
+/// Reads what the user or another app may have edited: at start, and when the window gets focus back.
+priv fn load_user_files(mut a: App, paths: wire.Paths) needs { std.sys.Fs } {
+    a.client = load_client(paths)
+    a.environment = load_environment(paths)
+    let keys = load_keys(paths)
+    a.rules = keys.rules.clone()
+    a.keys_note = keys.note()
+    a.relist()
+}
+
+/// Runs until the window closes. `live` is what the live self-tests need, and empty otherwise.
+pub fn run_window(c: t3desktop.client.Client, paths: wire.Paths, version: str, live: LiveTest) -> u8 needs { ui.WindowHost, ui.desktop.Host, ShellSys, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let a = App.new(t3desktop.model.Data {}, load_prefs(paths), now_ms())
+    load_user_files(mut a, paths)
+    a.version = version.clone()
+    a.keys_path = paths.keybindings.clone()
+    a.self_test = live.shots.clone()
+    a.wake_fd = c.wake_fd()
+    let screen_h = ShellSys.screen_height()
+    let last = load_bounds(paths)
+    if last is .Some(b) {
+        a.open_w = b.w
+        a.open_h = b.h
+        // A monitor that is gone would leave the window unreachable; then AppKit picks the place.
+        let y = screen_h - b.y - b.h
+        if ShellSys.on_screen(b.x, y, b.w, b.h) != 0i32 { a.open_at = .Some(ui.app.Point { x: b.x, y }) }
+    }
+    a.w = a.open_w
+    a.h = a.open_h
+    a.system_dark = ShellSys.system_dark() != 0i32
+    a.set_data(c.data())
+
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    let installed = false
+    let saved = last
+    let tested: u64 = 0
+    while r.next(mut a, declare, draw_main_window, update) {
+        if !installed && r.is_open(ui.app.MAIN) {
+            ShellSys.install(r.window_handle(ui.app.MAIN))
+            installed = true
+        }
+        let changed = refresh(mut a, mut r)
+        if a.now_ms / 60_000 != now_ms() / 60_000 { a.now_ms = now_ms(); changed = true }
+        let acts = a.out.clone()
+        a.out = []
+        for x in acts { c.send(x.clone()) }
+        let effects = a.fx.clone()
+        a.fx = []
+        for x in effects { carry_out(mut a, x, paths, mut r); changed = true }
+        // `data` copies everything, so it is read only when the client says there is something new.
+        if a.news { a.news = false; a.set_data(c.data()); changed = true }
+        if changed { r.invalidate(ui.app.MAIN) }
+        if ShellSys.full_screen() == 0i32 { if bounds_of(a, mut r, screen_h) is .Some(b) { last = .Some(b) } }
+        if a.reload_due { a.reload_due = false; load_user_files(mut a, paths); r.invalidate(ui.app.MAIN) }
+        loop {
+            let buf: Vec<u8> = Vec.filled(4096, 0u8)
+            let n = ShellSys.take_link(mut buf)
+            if n == 0 { break }
+            let act = a.act_for_link(str.from_utf8_lossy(buf[0..n]))
+            a.run(.Do(move act))
+            r.invalidate(ui.app.MAIN)
+        }
+        if a.test_tick != tested { tested = a.test_tick; if live.project != "" { server_test_step(mut a, mut r, live.project) } else { self_test_step(mut a, mut r) } }
+        if a.minute_due { a.minute_due = false; saved = keep_bounds(paths, last, saved) }
+    }
+    let _ = keep_bounds(paths, last, saved)
+    0u8
+}
+
+priv fn keep_bounds(paths: wire.Paths, now: Option<Bounds>, saved: Option<Bounds>) -> Option<Bounds> needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(b) = now else { return saved }
+    if saved is .Some(s) { if s.x == b.x && s.y == b.y && s.w == b.w && s.h == b.h { return saved } }
+    save_bounds(paths, b) catch {
+        std.sys.IoError { .. } => note("could not save the window's place")
+        std.Malformed { .. } => note("desktop-settings.json is damaged, so the window's place was not saved")
+    }
+    now
+}

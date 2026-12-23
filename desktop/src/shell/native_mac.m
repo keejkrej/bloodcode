@@ -1,0 +1,221 @@
+// What the `ui` host does not offer on the Mac: File and View menu items, "Settings…" and "About",
+// and right clicks. Menu items arrive in the app as `KeyIn.Hotkey` with the ids in frame.blood;
+// a right click arrives as a normal pointer press with the right button set.
+#import <AppKit/AppKit.h>
+#include <stdint.h>
+#include <string.h>
+
+extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+
+enum { EV_MOVE = 3, EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, BUTTON_RIGHT = 1 << 16 };
+
+@interface T3ShellMenu : NSObject
+@property(nonatomic) uint64_t host;
+@end
+
+@implementation T3ShellMenu
+- (void)run:(NSMenuItem *)item {
+    blood_ui_post_event(self.host, EV_HOTKEY, 0, item.tag, 0);
+}
+@end
+
+static T3ShellMenu *g_target;
+static id g_monitor;
+
+static void add(NSMenu *menu, NSInteger at, NSString *title, NSInteger tag, NSString *key) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(run:) keyEquivalent:key];
+    item.target = g_target;
+    item.tag = tag;
+    if (at < 0) [menu addItem:item]; else [menu insertItem:item atIndex:at];
+}
+
+// The top bar lies under AppKit's title bar, which takes every press there to drag the window. These
+// are the horizontal spans holding our controls; presses on them go to the view instead.
+enum { MAX_SPANS = 8 };
+static struct { float height, x0[MAX_SPANS], x1[MAX_SPANS]; uint32_t n; } g_strip;
+
+void t3_shell_strip_clear(float height) { g_strip.height = height; g_strip.n = 0; }
+
+void t3_shell_strip_add(float x0, float x1) {
+    if (g_strip.n == MAX_SPANS) return;
+    g_strip.x0[g_strip.n] = x0;
+    g_strip.x1[g_strip.n++] = x1;
+}
+
+static bool in_strip_control(NSPoint top_left) {
+    if (top_left.y < 0.0 || top_left.y >= g_strip.height) return false;
+    for (uint32_t i = 0; i < g_strip.n; i++) if (top_left.x >= g_strip.x0[i] && top_left.x < g_strip.x1[i]) return true;
+    return false;
+}
+
+static NSPoint content_point(NSWindow *win, NSPoint at) {
+    NSPoint pt = [win.contentView convertPoint:at fromView:nil];
+    return NSMakePoint(pt.x, win.contentView.isFlipped ? pt.y : win.contentView.bounds.size.height - pt.y);
+}
+
+// Posts the press at the pointer's place in the content view, in the host's 1/16-point units.
+static void post_press(NSPoint pt, bool right) {
+    int64_t x16 = llround(pt.x * 16.0), y16 = llround(pt.y * 16.0);
+    blood_ui_post_event(g_target.host, EV_MOVE, 0, x16, y16);
+    blood_ui_post_event(g_target.host, EV_DOWN, right ? BUTTON_RIGHT : 0, x16, y16);
+    // The host reports a left release itself, wherever it happens.
+    if (right) blood_ui_post_event(g_target.host, EV_UP, BUTTON_RIGHT, x16, y16);
+}
+
+void t3_shell_install(uint64_t host) {
+    @autoreleasepool {
+        if (g_target || !NSApp.mainMenu) return;
+        g_target = [[T3ShellMenu alloc] init];
+        g_target.host = host;
+        NSMenu *bar = NSApp.mainMenu;
+        NSMenu *app = bar.itemArray.firstObject.submenu;
+        add(app, 0, @"About T3 Code", 7010, @"");
+        [app insertItem:[NSMenuItem separatorItem] atIndex:1];
+        add(app, 2, @"Settings…", 7001, @",");
+        [app insertItem:[NSMenuItem separatorItem] atIndex:3];
+
+        NSMenuItem *fileItem = [[NSMenuItem alloc] init];
+        NSMenu *file = [[NSMenu alloc] initWithTitle:@"File"];
+        // No key equivalents here: keybindings.json decides those, and AppKit would win over it.
+        add(file, -1, @"New Thread", 7002, @"");
+        add(file, -1, @"Add Project…", 7003, @"");
+        fileItem.submenu = file;
+        [bar insertItem:fileItem atIndex:1];
+
+        for (NSMenuItem *top in bar.itemArray) {
+            if (![top.submenu.title isEqualToString:@"View"]) continue;
+            NSMenu *view = top.submenu;
+            add(view, 0, @"Command Palette…", 7005, @"");
+            add(view, 1, @"Toggle Sidebar", 7004, @"");
+            [view insertItem:[NSMenuItem separatorItem] atIndex:2];
+            add(view, 3, @"Back", 7006, @"");
+            add(view, 4, @"Forward", 7007, @"");
+            add(view, 5, @"Next Thread", 7008, @"");
+            add(view, 6, @"Previous Thread", 7009, @"");
+            [view insertItem:[NSMenuItem separatorItem] atIndex:7];
+        }
+        g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+            // Panels such as the folder picker keep their own clicks.
+            if (!e.window.contentView || !e.window.toolbar || [e.window isKindOfClass:NSPanel.class]) return e;
+            NSPoint pt = content_point(e.window, e.locationInWindow);
+            bool right = e.type == NSEventTypeRightMouseDown;
+            if (!right && !in_strip_control(pt)) return e;
+            if (!right && !e.window.isKeyWindow) [e.window makeKeyAndOrderFront:nil];
+            post_press(pt, right);
+            return nil;
+        }];
+    }
+}
+
+int32_t t3_shell_system_dark(void) {
+    @autoreleasepool {
+        NSString *style = [NSUserDefaults.standardUserDefaults stringForKey:@"AppleInterfaceStyle"];
+        return [style isEqualToString:@"Dark"] ? 1 : 0;
+    }
+}
+
+// The height of the screen whose bottom-left corner is AppKit's origin; window files count from its top.
+float t3_shell_screen_height(void) {
+    @autoreleasepool { return (float)NSScreen.screens.firstObject.frame.size.height; }
+}
+
+// Whether a window with this AppKit frame would have its title bar on some screen.
+int32_t t3_shell_on_screen(float x, float y, float w, float h) {
+    @autoreleasepool {
+        NSRect bar = NSMakeRect(x, y + h - 40.0, w, 40.0);
+        for (NSScreen *s in NSScreen.screens) {
+            NSRect seen = NSIntersectionRect(s.visibleFrame, bar);
+            if (seen.size.width >= 120.0 && seen.size.height >= 20.0) return 1;
+        }
+        return 0;
+    }
+}
+
+int32_t t3_shell_full_screen(void) {
+    @autoreleasepool {
+        for (NSWindow *w in NSApp.windows) if (w.styleMask & NSWindowStyleMaskFullScreen) return 1;
+        return 0;
+    }
+}
+
+// Links the system asks us to open wait here until the main loop takes them.
+enum { MAX_LINKS = 16, EV_WAKE_LINK = 7011 };
+static NSMutableArray<NSData *> *g_links;
+
+@interface T3ShellLinks : NSObject
+@end
+
+@implementation T3ShellLinks
+- (void)open:(NSAppleEventDescriptor *)event reply:(NSAppleEventDescriptor *)reply {
+    (void)reply;
+    NSData *url = [[event paramDescriptorForKeyword:keyDirectObject].stringValue dataUsingEncoding:NSUTF8StringEncoding];
+    if (url.length == 0 || g_links.count == MAX_LINKS) return;
+    [g_links addObject:url];
+    if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_LINK, 0);
+}
+@end
+
+static T3ShellLinks *g_opener;
+
+// A link that starts the app is delivered while AppKit finishes launching, before there is a window,
+// so the handler goes in from AppKit's own "will finish launching" notice.
+__attribute__((constructor)) static void watch_links(void) {
+    @autoreleasepool {
+        g_links = [NSMutableArray array];
+        g_opener = [[T3ShellLinks alloc] init];
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationWillFinishLaunchingNotification object:nil queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            [NSAppleEventManager.sharedAppleEventManager setEventHandler:g_opener andSelector:@selector(open:reply:) forEventClass:kInternetEventClass andEventID:kAEGetURL];
+        }];
+    }
+}
+
+uint64_t t3_shell_take_link(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        while (g_links.count > 0) {
+            NSData *url = g_links.firstObject;
+            [g_links removeObjectAtIndex:0];
+            if (url.length > cap) continue;
+            memcpy(out, url.bytes, url.length);
+            return url.length;
+        }
+        return 0;
+    }
+}
+
+int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) {
+    @autoreleasepool {
+        NSString *text = [[NSString alloc] initWithBytes:url length:len encoding:NSUTF8StringEncoding];
+        NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kInternetEventClass eventID:kAEGetURL targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
+        [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithString:text] forKeyword:keyDirectObject];
+        return [event sendEventWithOptions:NSAppleEventSendNoReply timeout:1.0 error:nil] ? 1 : 0;
+    }
+}
+
+// For the live self-test: real mouse events at content points, and a menu item picked by title.
+int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) {
+    @autoreleasepool {
+        if (!g_target || g_target.host != host) return 0;
+        NSWindow *win = NSApp.windows.firstObject;
+        if (!win) return 0;
+        NSPoint at = NSMakePoint(x, win.contentView.bounds.size.height - y);
+        NSEventType down = right ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown;
+        NSEventType up = right ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
+        for (int i = 0; i < 2; i++) {
+            [NSApp postEvent:[NSEvent mouseEventWithType:i ? up : down location:at modifierFlags:0
+                                              timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber
+                                                context:nil eventNumber:0 clickCount:1 pressure:i ? 0.0f : 1.0f] atStart:NO];
+        }
+        return 1;
+    }
+}
+
+int32_t t3_shell_test_menu(uint32_t tag) {
+    @autoreleasepool {
+        for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+            NSInteger at = [top.submenu indexOfItemWithTag:(NSInteger)tag];
+            if (at >= 0) { [top.submenu performActionForItemAtIndex:at]; return 1; }
+        }
+        return 0;
+    }
+}

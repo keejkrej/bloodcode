@@ -1,0 +1,457 @@
+/// settings.json: read over the defaults, patched, and written back with only what differs.
+///
+/// Values stay raw JSON, so keys from a newer T3 Code survive a write here.
+namespace t3.config
+
+@derive(Eq, Show)
+pub struct SettingsError { pub operation: str, pub path: str, pub detail: str }
+
+/// The `ServerSettingsError` a client decodes.
+pub fn SettingsError.json(e: SettingsError) -> str {
+    let v = std.json.object()
+    v.push("_tag", string("ServerSettingsError"))
+    v.push("settingsPath", string(e.path))
+    v.push("operation", string(e.operation))
+    v.push("cause", string(e.detail))
+    text_of(v.finish())
+}
+
+/// What a client sees in place of a saved credential, and sends back to keep it.
+const REDACTED: str = "••••••"
+
+/// Keys stored and compared as one value.
+const ATOMIC: [str; 24] = [
+    "backgroundActivity", "defaultModelSelection", "fallbackModelSelection", "textGenerationModelSelection"
+    "sourceControlWriterModelSelection", "reviewGuideModelSelection", "speechPostProcessingModelSelection"
+    "pullRequestMergeMethod", "providerInstances", "projectSettingsOverrides", "favorites"
+    "providerModelPreferences", "worktreeCleanup", "environmentIcon", "worktreeSubmodules"
+    "defaultSidebarRowLayout", "projectAgentBrowserAccessOverrides", "projectAutoPullOverrides"
+    "projectScriptOverrides", "mcpServers", "usageLimitSources", "textGenerators", "secretProviders"
+    "sourceControlHosts"
+]
+
+/// Objects a patch edits entry by entry, where `null` removes one and anything else replaces it.
+const BY_ENTRY: [str; 6] = [
+    "usageLimitSources", "textGenerators", "secretProviders", "usagePriceOverrides", "usageModelAliases", "mcpServers"
+]
+
+/// Objects a patch replaces whole.
+const REPLACED: [str; 9] = [
+    "providerInstances", "defaultSidebarRowLayout", "defaultModelSelection", "fallbackModelSelection"
+    "speechPostProcessingModelSelection", "sourceControlWriterModelSelection", "reviewGuideModelSelection"
+    "favorites", "providerModelPreferences"
+]
+
+/// Settings the original derives from others; storing them would freeze a derived value.
+const DERIVED: [str; 3] = ["projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides"]
+
+/// Patch operations and legacy forms this server cannot carry out yet. Refused, never dropped.
+const UNSUPPORTED: [str; 8] = [
+    "removeProjectMcpServer", "rememberCodexMcpToolApproval", "revokeCodexMcpToolApprovals", "providers"
+    "projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides", "telemetryTier"
+]
+
+fn listed(names: [str], key: str) -> bool {
+    for name in names { if name == key { return true } }
+    false
+}
+
+fn atomic_keys() -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ATOMIC { out.push(key.clone()) }
+    out
+}
+
+pub fn default_settings() -> std.json.Value { parse(DEFAULT_SETTINGS) ?? .Null }
+
+/// Every setting with its value, and whether settings.json could be read. A file that cannot be
+/// read is served as defaults and refused for writing, so nobody's file is overwritten.
+pub struct Settings { pub value: std.json.Value, pub problem: Option<str> = .None }
+
+pub fn load_settings(paths: wire.Paths) -> Settings needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(paths.settings) ?? true) { return Settings { value: default_settings() } }
+    try {
+        let file = parse(relax(std.sys.Fs.read_text(paths.settings)?))?
+        if !is_object(file) { return Settings { value: default_settings(), problem: .Some("expected a JSON object") } }
+        Settings { value: complete(file) }
+    } catch {
+        std.sys.IoError { path, .. } => Settings { value: default_settings(), problem: .Some("cannot read $path") }
+        std.json.Bad { at, .. } => Settings { value: default_settings(), problem: .Some("invalid JSON at byte $at") }
+        std.Malformed { .. } => Settings { value: default_settings(), problem: .Some("not UTF-8") }
+    }
+}
+
+/// `file` over the defaults, with the fields the original computes from the others.
+fn complete(file: std.json.Value) -> std.json.Value {
+    let out = merge(default_settings(), file)
+    for key in REPLACED { if get(file, key) is .Some(own) { out = with(out, key, own) } }
+    if get(file, "idleCompaction") is .None && get(file, "compactIdleThreads") is .Some(legacy) {
+        let mode = match legacy {
+            .Str { value } => value.clone()
+            .Bool { value } => if value { "beforeCacheExpires" } else { "onReturn" }
+            _ => "onReturn"
+        }
+        out = with(out, "idleCompaction", string(mode))
+    }
+    derive_legacy(out)
+}
+
+fn derive_legacy(settings: std.json.Value) -> std.json.Value {
+    let out = settings.clone()
+    let mode = get_str(out, "idleCompaction") ?? "onReturn"
+    out = with(out, "compactIdleThreads", .Bool { value: mode == "beforeCacheExpires" })
+    let overrides = get(out, "projectSettingsOverrides") ?? .Null
+    for pair in [
+        ("projectAgentBrowserAccessOverrides", "enableAgentBrowserAccess")
+        ("projectAutoPullOverrides", "defaultAutoPull")
+        ("projectScriptOverrides", "defaultProjectScripts")
+    ] {
+        let map = std.json.object()
+        for project in keys_of(overrides) {
+            if get(get(overrides, project) ?? .Null, pair.1) is .Some(v) { map.push(project, v) }
+        }
+        out = with(out, pair.0, map.finish())
+    }
+    out
+}
+
+pub fn save_settings(paths: wire.Paths, value: std.json.Value) needs { std.sys.Fs, std.sys.Random } fails { SettingsError } {
+    let stored = value.clone()
+    for key in DERIVED { stored = without(stored, key) }
+    stored = without(stored, "compactIdleThreads")
+    let sparse = strip_defaults(stored, default_settings(), atomic_keys()) ?? std.json.object().finish()
+    let text = std.json.format_pretty(text_of(sparse)) ?? text_of(sparse)
+    if (try write_atomic(paths.settings, "$text\n")) is .Err(e) {
+        fail SettingsError { operation: "write-file", path: paths.settings.clone(), detail: "$e" }
+    }
+}
+
+fn same_kind(a: std.json.Value, b: std.json.Value) -> bool {
+    match a {
+        .Null => true
+        .Bool { .. } => b is .Bool { .. }
+        .Number { .. } => b is .Number { .. }
+        .Str { .. } => b is .Str { .. }
+        .List { .. } => b is .List { .. }
+        .Object { .. } => b is .Object { .. }
+    }
+}
+
+fn entry_merge(current: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let out = current.clone()
+    for id in keys_of(patch) {
+        let entry = get(patch, id) ?? .Null
+        out = if entry is .Null { without(out, id) } else { with(out, id, entry) }
+    }
+    out
+}
+
+fn membership(list: std.json.Value, name: str, include: bool) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    for item in items_of(list) { if item != string(name) { out.push(item.clone()) } }
+    if include { out.push(string(name)) }
+    list_of(out)
+}
+
+fn apply_favorites(current: std.json.Value, changes: std.json.Value) -> std.json.Value {
+    let out = items_of(current)
+    for change in items_of(changes) {
+        let (provider, model) = (get(change, "provider") ?? .Null, get(change, "model") ?? .Null)
+        let kept: Vec<std.json.Value> = []
+        let found = false
+        for f in out {
+            if get(f, "provider") == .Some(provider.clone()) && get(f, "model") == .Some(model.clone()) { found = true }
+            else { kept.push(f.clone()) }
+        }
+        if get_bool(change, "favorite") ?? false {
+            if !found {
+                let f = std.json.object()
+                f.push("provider", provider)
+                f.push("model", model)
+                out.push(f.finish())
+            }
+        } else { out = move kept }
+    }
+    list_of(out)
+}
+
+fn preferences_of(all: std.json.Value, provider: str) -> std.json.Value {
+    if get(all, provider) is .Some(own) { return own }
+    let empty = std.json.object()
+    empty.push("hiddenModels", list_of([]))
+    empty.push("modelOrder", list_of([]))
+    empty.finish()
+}
+
+/// Free text that is stored without the spaces around it.
+const TRIMMED: [str; 7] = [
+    "environmentName", "addProjectBaseDirectory", "threadTitleInstructions", "branchNamePrefix"
+    "branchNameInstructions", "reviewGuideInstructions", "worktreesDirectory"
+]
+
+/// `current` with a client's patch applied the way the original applies it.
+pub fn patch_settings(paths: wire.Paths, current: std.json.Value, patch: std.json.Value) -> std.json.Value fails { SettingsError } {
+    let refuse = SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "expected a settings object" }
+    if !is_object(patch) { fail refuse }
+    let defaults = default_settings()
+    let out = current.clone()
+    if get(patch, "migrateModelPreferences") is .Some(legacy) {
+        for key in ["favorites", "providerModelPreferences"] {
+            if (get(out, key) ?? .Null) is .Null && get(legacy, key) is .Some(v) { out = with(out, key, v) }
+        }
+    }
+    for key in keys_of(patch) {
+        let given = get(patch, key) ?? .Null
+        let value = if listed(TRIMMED, key) && given is .Str { value: s } { string(s.trim().clone()) } else { given }
+        if listed(UNSUPPORTED, key) {
+            fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "This T3 Code build cannot change $key yet." }
+        }
+        match key {
+            "migrateModelPreferences" => {}
+            "setModelFavorites" => { out = with(out, "favorites", apply_favorites(get(out, "favorites") ?? .Null, value)) }
+            "setModelsHidden" => {
+                let all = get(out, "providerModelPreferences") ?? .Null
+                if !is_object(all) { all = std.json.object().finish() }
+                for change in items_of(value) {
+                    let provider = get_str(change, "provider") ?? fail refuse
+                    let own = preferences_of(all, provider)
+                    let hidden = membership(get(own, "hiddenModels") ?? .Null, get_str(change, "model") ?? fail refuse, get_bool(change, "hidden") ?? false)
+                    all = with(all, provider, with(own, "hiddenModels", hidden))
+                }
+                out = with(out, "providerModelPreferences", all)
+            }
+            "setProviderModelOrder" => {
+                let all = get(out, "providerModelPreferences") ?? .Null
+                if !is_object(all) { all = std.json.object().finish() }
+                let provider = get_str(value, "provider") ?? fail refuse
+                let own = with(preferences_of(all, provider), "modelOrder", get(value, "modelOrder") ?? fail refuse)
+                out = with(out, "providerModelPreferences", with(all, provider, own))
+            }
+            "setAgentMcpServerOff" => {
+                out = with(out, "disabledAgentMcpServers", membership(get(out, "disabledAgentMcpServers") ?? .Null, get_str(value, "name") ?? fail refuse, get_bool(value, "off") ?? false))
+            }
+            "setMcpServerEager" => {
+                out = with(out, "eagerMcpServers", membership(get(out, "eagerMcpServers") ?? .Null, get_str(value, "name") ?? fail refuse, get_bool(value, "eager") ?? false))
+            }
+            "worktreesDirectory" => {
+                let old = get_str(out, key) ?? ""
+                let next = match value { .Str { value: s } => s.clone(), _ => fail refuse }
+                if old != next {
+                    let previous = membership(get(out, "previousWorktreesDirectories") ?? .Null, next, false)
+                    if old != "" { previous = membership(previous, old, true) }
+                    out = with(out, "previousWorktreesDirectories", previous)
+                }
+                out = with(out, key, value)
+            }
+            "compactIdleThreads" => {
+                let off = get_str(out, "idleCompaction") == .Some("off")
+                let mode = match value {
+                    .Str { value: s } => s.clone()
+                    .Bool { value: on } => if on { "beforeCacheExpires" } else if off { "off" } else { "onReturn" }
+                    _ => fail refuse
+                }
+                if get(patch, "idleCompaction") is .None { out = with(out, "idleCompaction", string(mode)) }
+            }
+            "backgroundActivity" => {
+                let next = merge(get(out, key) ?? .Null, value)
+                if get(value, "overrides") is .Some(own) { next = with(next, "overrides", own) }
+                out = with(out, key, next)
+            }
+            "projectSettingsOverrides" => {
+                // Each project's entry replaces the old one; an empty entry means none.
+                let next = entry_merge(get(out, key) ?? .Null, value)
+                for project in keys_of(next) {
+                    if keys_of(get(next, project) ?? .Null).is_empty() { next = without(next, project) }
+                }
+                out = with(out, key, next)
+            }
+            "sourceControlHosts" => {
+                let next = get(out, key) ?? .Null
+                for kind in keys_of(value) {
+                    let own = get(next, kind) ?? std.json.object().finish()
+                    let fields = get(value, kind) ?? .Null
+                    for field in keys_of(fields) { own = with(own, field, get(fields, field) ?? .Null) }
+                    next = with(next, kind, own)
+                }
+                out = with(out, key, next)
+            }
+            _ => {
+                // The original's decoder ignores keys it does not know.
+                if get(defaults, key) is .Some(usual) {
+                    if !same_kind(usual, value) {
+                        fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "$key has the wrong type" }
+                    }
+                    let old = get(out, key) ?? .Null
+                    let next = if listed(BY_ENTRY, key) { entry_merge(old, value) }
+                        else if listed(REPLACED, key) { value }
+                        else { merge(old, value) }
+                    out = with(out, key, next)
+                }
+            }
+        }
+    }
+    keep_secrets(paths, current, derive_legacy(out))?
+}
+
+fn secret_name(field: str) -> bool {
+    let name = std.text.ascii_lower_str(field)
+    for part in ["key", "token", "secret", "password", "credential"] { if name.contains(part) { return true } }
+    false
+}
+
+const SECRET_GROUPS: [str; 8] = [
+    "providerInstances", "usageLimitSources", "textGenerators", "cloudSpeechCredentials"
+    "sourceControlHosts", "secretProviders", "easDeviceHosts", "simlockDeviceHosts"
+]
+
+/// Every field of this group is a credential, whatever its name.
+const ALL_SECRET: str = "cloudSpeechCredentials"
+
+/// A copy fit for clients: saved credentials become markers.
+pub fn redact_settings(settings: std.json.Value) -> std.json.Value {
+    let out = settings.clone()
+    for group in SECRET_GROUPS { if get(out, group) is .Some(v) { out = with(out, group, redact(v, group == ALL_SECRET)) } }
+    for group in ["mcpServers", "projectSettingsOverrides"] {
+        if get(out, group) is .Some(v) { out = with(out, group, redact_variables(v)) }
+    }
+    out
+}
+
+fn redact(v: std.json.Value, secret: bool) -> std.json.Value {
+    match v {
+        .Str { value } => if secret && value != "" { string(REDACTED) } else { v.clone() }
+        .List { .. } => list_of(items_of(v).map({ item => redact(item, false) }))
+        .Object { .. } => {
+            if get_bool(v, "sensitive") is .Some(_) { return redact_variables(v) }
+            let out = std.json.object()
+            for key in keys_of(v) {
+                let value = get(v, key) ?? .Null
+                out.push(key, redact(value, secret || secret_name(key)))
+            }
+            out.finish()
+        }
+        _ => v.clone()
+    }
+}
+
+/// Clears the value of every variable marked `sensitive`, at any depth.
+fn redact_variables(v: std.json.Value) -> std.json.Value {
+    match v {
+        .List { .. } => list_of(items_of(v).map({ item => redact_variables(item) }))
+        .Object { .. } => {
+            let out = v.clone()
+            if get_bool(v, "sensitive") is .Some(true) {
+                let had = (get_str(v, "value") ?? "") != "" || (get_bool(v, "valueRedacted") ?? false)
+                if (get(v, "value") ?? .Null) is .Str { .. } { out = with(out, "value", string("")) }
+                return if had { with(out, "valueRedacted", .Bool { value: true }) } else { out }
+            }
+            for key in keys_of(v) { out = with(out, key, redact_variables(get(v, key) ?? .Null)) }
+            out
+        }
+        _ => v.clone()
+    }
+}
+
+/// Credentials belong in the secret store, which this server does not write yet. An echoed marker
+/// keeps the saved value; a new credential is refused rather than written in plain text.
+fn keep_secrets(paths: wire.Paths, before: std.json.Value, after: std.json.Value) -> std.json.Value fails { SettingsError } {
+    let out = after.clone()
+    for group in SECRET_GROUPS {
+        if get(out, group) is .Some(v) { out = with(out, group, restore(paths, get(before, group) ?? .Null, v, group == ALL_SECRET)?) }
+    }
+    for group in ["mcpServers", "projectSettingsOverrides"] {
+        if get(out, group) is .Some(v) { out = with(out, group, restore(paths, get(before, group) ?? .Null, v, false)?) }
+    }
+    out
+}
+
+fn restore(paths: wire.Paths, before: std.json.Value, after: std.json.Value, secret: bool) -> std.json.Value fails { SettingsError } {
+    if same(before, after) { return after.clone() }
+    let refused = SettingsError {
+        operation: "write-secret", path: paths.settings.clone()
+        detail: "This T3 Code build cannot save new credentials yet. Set them with the original T3 Code."
+    }
+    match after {
+        .Str { value } => {
+            if !secret || value == "" { return after.clone() }
+            if value == REDACTED && before is .Str { .. } { return before.clone() }
+            fail refused
+        }
+        .List { .. } => {
+            let old = items_of(before)
+            let out: Vec<std.json.Value> = []
+            for item in items_of(after) {
+                let id = get(item, "name") ?? get(item, "id") ?? .Null
+                let was: std.json.Value = .Null
+                for o in old { if (get(o, "name") ?? get(o, "id") ?? .Null) == id { was = o.clone() } }
+                out.push(restore(paths, was, item, secret)?)
+            }
+            list_of(out)
+        }
+        .Object { .. } => {
+            if get_bool(after, "sensitive") is .Some(true) {
+                if (get_str(after, "value") ?? "") != "" { fail refused }
+                if get_bool(after, "valueRedacted") ?? false {
+                    if get(before, "value") is .Some(kept) && !same(kept, string("")) { return with(without(after, "valueRedacted"), "value", kept) }
+                    if !(get_bool(before, "valueRedacted") ?? false) { fail refused }
+                }
+                return after.clone()
+            }
+            let out = std.json.object()
+            for key in keys_of(after) {
+                out.push(key, restore(paths, get(before, key) ?? .Null, get(after, key) ?? .Null, secret || secret_name(key))?)
+            }
+            out.finish()
+        }
+        _ => after.clone()
+    }
+}
+
+/// Scopes a settings patch needs, as `requiredScopesForServerSettingsPatch` decides them.
+pub fn settings_patch_scopes(patch: std.json.Value) -> Vec<str> {
+    let (providers, settings, access, scripts) = (false, false, false, false)
+    for key in keys_of(patch) {
+        match key {
+            "requireConnectDeviceApproval" | "enablePreviewTunnel" => { access = true }
+            "removeProjectMcpServer" | "providers" | "providerInstances" | "usageLimitSources" | "textGenerators" | "autoUpdateProviders" | "mcpServers" => { providers = true }
+            "secretProviders" => {
+                providers = true
+                let entries = get(patch, key) ?? .Null
+                for id in keys_of(entries) { if (get(entries, id) ?? .Null) is .Null { settings = true } }
+            }
+            _ => { settings = true }
+        }
+        let value = get(patch, key) ?? .Null
+        if has_reference(value) { providers = true }
+        if key == "defaultProjectScripts" { scripts = true }
+        if key == "projectScriptOverrides" {
+            for project in keys_of(value) { if !((get(value, project) ?? .Null) is .Null) { scripts = true } }
+        }
+        if key == "projectSettingsOverrides" {
+            for project in keys_of(value) {
+                let entry = get(value, project) ?? .Null
+                if get(entry, "defaultProjectScripts") is .Some(_) { scripts = true }
+                let servers = get(entry, "mcpServers") ?? .Null
+                for name in keys_of(servers) {
+                    if get(get(servers, name) ?? .Null, "transport") is .Some(_) { providers = true }
+                }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    if settings || (!providers && !access) { out.push("settings:write") }
+    if providers { out.push("providers:manage") }
+    if access { out.push("access:write") }
+    if scripts { out.push("orchestration:operate") }
+    out
+}
+
+/// Whether a value names a secret of a secret provider, `{provider, reference}`, anywhere in it.
+pub fn has_reference(v: std.json.Value) -> bool {
+    if v is .Object { .. } {
+        if get_str(v, "provider") is .Some(_) && get(v, "reference") is .Some(_) { return true }
+        for key in keys_of(v) { if has_reference(get(v, key) ?? .Null) { return true } }
+        return false
+    }
+    items_of(v).any({ item => has_reference(item) })
+}
