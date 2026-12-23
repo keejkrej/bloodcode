@@ -1,0 +1,235 @@
+/// Files in a T3 home: atomic writes, secrets, the environment id and the ownership lock.
+namespace t3.config
+
+/// Why the server cannot use a home. `code` is the process exit code a supervisor reads.
+@derive(Eq, Show)
+pub struct Refused { pub message: str, pub code: u8 = 1 }
+
+/// Another server holds the home. A supervisor must not restart into it.
+pub const EXIT_HOME_OWNED: u8 = 78
+/// The database's migrations are not the ones this build knows.
+pub const EXIT_INCOMPATIBLE_DATABASE: u8 = 76
+pub const MIGRATION: i64 = 178
+
+/// `2026-01-02T03:04:05.678Z`, the only timestamp text T3 stores and sends.
+pub fn iso(ms: i64) -> str {
+    let secs = floor_div(ms, 1000)
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: secs * 1_000_000_000 })
+    let rest = ms - secs * 1000
+    let digits = "$rest"
+    while digits.len() < 3 { digits = "0$digits" }
+    "${whole[0..19]}.${digits}Z"
+}
+
+fn floor_div(a: i64, b: i64) -> i64 { if a < 0 { (a - b + 1) / b } else { a / b } }
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+
+/// Milliseconds since the epoch, or `None` for text that is not a timestamp.
+pub fn from_iso(s: str) -> Option<i64> {
+    if (try std.time.parse_rfc3339(s)) is .Ok(t) { return .Some(floor_div(t.ns, 1_000_000)) }
+    .None
+}
+
+pub fn uuid() -> str needs { std.sys.Random } { std.Uuid.text(std.Uuid.v4() ?? std.Uuid.nil()) }
+
+/// Replaces `path` in one step, following a symlink to the file people really edit.
+pub fn write_atomic(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    write_private(path, std.bytes.of_str(text))?
+}
+
+fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let target = std.sys.Fs.resolve(path) ?? path.clone()
+    let temp = "$target.${uuid()}.tmp"
+    try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+        let wrote: Option<()> = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, .Data)?
+        }
+        std.sys.Fs.close(move fd)?
+        if wrote is .None { fail std.sys.io(.Invalid, path) }
+        std.sys.Fs.rename(temp, target)?
+    } catch {
+        e => { let _ = try std.sys.Fs.remove(temp); fail e }
+    }
+}
+
+fn private_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { std.sys.Fs.create_dir_mode(path, 0o700)? }
+}
+
+/// Creates the directories the original creates for a new home. Existing ones are left alone.
+pub fn prepare_home(paths: wire.Paths) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.base_dir)?
+    private_dir(paths.state_dir)?
+    private_dir(paths.secrets_dir)?
+    for dir in [
+        paths.attachments_dir.clone()
+        paths.logs_dir.clone()
+        std.path.join(paths.logs_dir, "terminals")
+        std.path.join(paths.logs_dir, "provider")
+        std.path.join(paths.state_dir, "themes")
+        std.path.join(paths.base_dir, "worktrees")
+        std.path.join(paths.base_dir, "caches")
+    ] { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// The 32-byte secret `<name>.bin`, created the first time it is asked for.
+pub fn secret(paths: wire.Paths, name: str) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno }
+{
+    let path = std.path.join(paths.secrets_dir, "$name.bin")
+    if std.sys.Fs.exists(path)? { return std.sys.Fs.read(path)? }
+    let made = std.sys.Random.bytes(32)?
+    // Two processes may race here, as the CLI and a starting server do: the first link wins.
+    let temp = "$path.${uuid()}.tmp"
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
+    let wrote: Option<()> = try std.sys.Fs.write_all(fd, made.view_of())
+    std.sys.Fs.close(move fd)?
+    if wrote is .Some(_) { let _ = try std.sys.Fs.link_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(path)) }
+    let _ = try std.sys.Fs.remove(temp)
+    std.sys.Fs.read(path)?
+}
+
+/// The id clients know this machine by. A new home gets a random one.
+pub fn environment_id(paths: wire.Paths) -> str
+    needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.Malformed }
+{
+    if std.sys.Fs.exists(paths.environment_id)? {
+        let id = std.sys.Fs.read_text(paths.environment_id)?.trim()
+        if id.len() > 0 { return id.clone() }
+    }
+    let id = uuid()
+    std.sys.write_text(paths.environment_id, "$id\n")?
+    id
+}
+
+/// Takes the home's ownership lock, the same exclusive SQLite transaction the official server
+/// holds, so the two never run on one home. Keep the returned handle until the process exits:
+/// closing it, or opening the file a second time in this process, gives the lock up.
+pub fn own_home(paths: wire.Paths) -> sqlite.Db needs { sqlite.Raw, std.sys.Fs, std.sys.Process } fails { Refused } {
+    let path = std.path.join(paths.state_dir, "server-owner.sqlite")
+    let owned = Refused {
+        message: "A T3 Code server already owns ${paths.state_dir}. Stop that server, or use a separate T3 home and pair with it, then retry. No server was stopped. server-owner.sqlite is the ownership lock; do not delete it while a server is running."
+        code: EXIT_HOME_OWNED
+    }
+    // Servers from before the lock existed leave a record without an owner.
+    if read_runtime(paths) is .Some(state) && state.owner_id is .None && pid_alive(state.pid) { fail owned }
+    let db = try { sqlite.Db.open(path, .ReadWrite)? } catch { e => fail Refused { message: e.message } }
+    match (try db.script("PRAGMA busy_timeout = 250; BEGIN EXCLUSIVE;")) {
+        .Ok(_) => move db
+        .Err(e) => {
+            sqlite.Db.close(move db)
+            if e.message.contains("lock") { fail owned }
+            fail Refused { message: "cannot take the ownership lock at $path: ${e.message}" }
+        }
+    }
+}
+
+/// Whether some server holds the home's lock now.
+pub fn home_is_owned(paths: wire.Paths) -> bool needs { sqlite.Raw, std.sys.Fs } {
+    let path = std.path.join(paths.state_dir, "server-owner.sqlite")
+    if !(std.sys.Fs.exists(path) ?? false) { return false }
+    let opened: Option<bool> = try {
+        let db = sqlite.Db.open(path, .ReadOnly)?
+        defer sqlite.Db.close(move db)
+        db.script("PRAGMA busy_timeout = 0")?
+        let probe: Result<Vec<Vec<sqlite.Val>>, sqlite.Error> = try db.query("SELECT 1 FROM sqlite_schema", [])
+        match probe { .Ok(_) => false, .Err(e) => e.message.contains("lock") }
+    }
+    opened ?? false
+}
+
+fn pid_alive(pid: i64) -> bool needs { std.sys.Process } {
+    if pid <= 0 { return false }
+    match (try std.sys.Process.kill(pid.to_u64(), 0)) {
+        .Ok(_) => true
+        .Err(e) => e.code == std.os.EPERM
+    }
+}
+
+/// `server-runtime.json`, which tells the CLI and the desktop app where the server listens.
+@derive(Eq, Show)
+pub struct Runtime {
+    pub pid: i64
+    pub host: Option<str>
+    pub port: i64
+    pub origin: str
+    pub started_at: str
+    pub version: str
+    pub owner_id: Option<str>
+}
+
+pub fn read_runtime(paths: wire.Paths) -> Option<Runtime> needs { std.sys.Fs } {
+    try {
+        let v = parse(std.sys.Fs.read_text(paths.runtime_state)?)?
+        Runtime {
+            pid: get_i64(v, "pid") ?? 0
+            host: get_str(v, "host")
+            port: get_i64(v, "port") ?? 0
+            origin: get_str(v, "origin") ?? ""
+            started_at: get_str(v, "startedAt") ?? ""
+            version: get_str(v, "serverVersion") ?? ""
+            owner_id: get_str(v, "ownerId")
+        }
+    }
+}
+
+/// The running server's record, or `None` when it is stale.
+pub fn running(paths: wire.Paths) -> Option<Runtime> needs { sqlite.Raw, std.sys.Fs, std.sys.Process } {
+    let state = read_runtime(paths) ?? return .None
+    let live = pid_alive(state.pid) && (state.owner_id is .None || home_is_owned(paths))
+    if live { .Some(state) } else { .None }
+}
+
+pub fn write_runtime(paths: wire.Paths, r: Runtime) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let v = std.json.object()
+    v.push("version", .Number { value: std.json.Number { text: "1" } })
+    v.push("pid", .Number { value: std.json.Number { text: "${r.pid}" } })
+    if r.host is .Some(host) { v.push("host", string(host)) }
+    v.push("port", .Number { value: std.json.Number { text: "${r.port}" } })
+    v.push("origin", string(r.origin))
+    v.push("startedAt", string(r.started_at))
+    v.push("serverVersion", string(r.version))
+    v.push("managedPolicy", .Null)
+    if r.owner_id is .Some(owner) { v.push("ownerId", string(owner)) }
+    write_atomic(paths.runtime_state, "${text_of(v.finish())}\n")?
+}
+
+/// Removes the record only while it is still ours.
+pub fn clear_runtime(paths: wire.Paths, owner_id: str) needs { std.sys.Fs } {
+    if read_runtime(paths) is .Some(state) && state.owner_id == .Some(owner_id.clone()) {
+        let _ = try std.sys.Fs.remove(paths.runtime_state)
+    }
+}
+
+/// Creates the database of a new home, or refuses one whose migrations this build does not know.
+/// An existing database is only read, never migrated.
+pub fn prepare_database(paths: wire.Paths) needs { sqlite.Raw, std.sys.Fs } fails { Refused, std.sys.IoError } {
+    let missing = !std.sys.Fs.exists(paths.db)? || std.sys.Fs.stat(paths.db)?.len == 0
+    try {
+        if missing {
+            let db = sqlite.Db.open(paths.db, .ReadWrite)?
+            defer sqlite.Db.close(move db)
+            db.script("PRAGMA journal_mode = WAL; BEGIN;")?
+            db.script(SCHEMA_178)?
+            db.script("COMMIT;")?
+            return
+        }
+        let db = sqlite.Db.open(paths.db, .ReadOnly)?
+        defer sqlite.Db.close(move db)
+        let found = db.query("SELECT coalesce(max(migration_id), 0) FROM effect_sql_migrations", [])?[0][0].int()
+        if found != MIGRATION { fail incompatible(paths, "it is at migration $found") }
+    } catch {
+        sqlite.Error { message } => fail incompatible(paths, message)
+        Refused { message, code } => fail Refused { message, code }
+    }
+}
+
+fn incompatible(paths: wire.Paths, why: str) -> Refused {
+    Refused {
+        message: "Cannot use the database at ${paths.db}: $why, and this t3 only supports migration $MIGRATION. The database was not changed. Use the T3 Code version that last opened it, or a separate --base-dir."
+        code: EXIT_INCOMPATIBLE_DATABASE
+    }
+}
