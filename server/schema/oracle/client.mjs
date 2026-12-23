@@ -1,10 +1,13 @@
 // A small RPC client for differential tests, against the official server or ours.
+import { spawn } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
 
 const TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
 
 /** Trades a pairing token for a bearer token and keeps it in `tokenFile` for later calls. */
 export async function bearer(origin, tokenFile, pairing) {
+  if (origin.startsWith("driver:")) return "";
   if (!pairing) return readFileSync(tokenFile, "utf8").trim();
   const response = await fetch(origin + "/oauth/token", {
     method: "POST",
@@ -22,7 +25,21 @@ export async function bearer(origin, tokenFile, pairing) {
   return access_token;
 }
 
+/** `driver:BINARY:DB_FILE` stands for our code without a server around it. */
+function connectDriver(origin) {
+  const [, binary, file] = origin.split(":");
+  const child = spawn(binary, [file], { stdio: ["pipe", "pipe", "inherit"] });
+  const waiting = [];
+  createInterface({ input: child.stdout }).on("line", (line) => waiting.shift()(JSON.parse(line).output));
+  const call = (method, input = {}) => {
+    child.stdin.write(JSON.stringify({ method, input }) + "\n");
+    return new Promise((resolve) => waiting.push(resolve));
+  };
+  return { call, close: () => child.stdin.end() };
+}
+
 export async function connect(origin, token) {
+  if (origin.startsWith("driver:")) return connectDriver(origin);
   const ticketResponse = await fetch(origin + "/api/auth/websocket-ticket/rpc", {
     method: "POST",
     headers: { authorization: `Bearer ${token}` },

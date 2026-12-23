@@ -1,0 +1,242 @@
+/// Appends domain events and keeps the projection tables in step, inside the caller's transaction.
+namespace t3.orch
+
+/// One transaction's work. Everything here reaches others only after the commit.
+pub struct Tx {
+    /// The command the events belong to; empty for what a provider or the server itself did.
+    pub command: str = ""
+    pub now: str
+    pub ms: i64
+    pub sent: Vec<Sent> = []
+    pub provider: Vec<t3.core.ProviderCommand> = []
+}
+
+/// A stored event, for telling subscribers.
+pub struct Sent { pub sequence: i64, pub project: bool, pub stream: str }
+
+pub fn Tx.new(command: str, ms: i64) -> Tx { Tx { command: command.clone(), now: iso(ms), ms, sent: [], provider: [] } }
+pub fn Tx.last(tx: Tx) -> i64 { if tx.sent.len() == 0 { 0 } else { tx.sent[tx.sent.len() - 1].sequence } }
+
+/// What an event is about, for its metadata. Empty means not said.
+pub struct About { pub run: str = "", pub node: str = "", pub driver: str = "", pub instance: str = "" }
+
+fn metadata(a: About) -> str {
+    let out: Vec<Member> = []
+    for (key, value) in [("runId", a.run.clone()), ("nodeId", a.node.clone()), ("driver", a.driver.clone()), ("providerInstanceId", a.instance.clone())] {
+        if value.len() > 0 { out.push(Member { key: key.clone(), value: .Str(value.clone()) }) }
+    }
+    J.Obj(out).text()
+}
+
+fn opt_val(s: str) -> sqlite.Val { if s.len() == 0 { .Null } else { .Text(s.clone()) } }
+
+fn json_val(j: J, key: str) -> sqlite.Val {
+    let .Some(v) = j.get(key) else { return .Null }
+    match v {
+        .Str(s) => .Text(s.clone())
+        .Num(_) => match j.int_at(key) { .Some(n) => .Int(n), .None => .Null }
+        .Bool(b) => .Int(if b { 1 } else { 0 })
+        _ => .Null
+    }
+}
+
+fn append(db: sqlite.Db, mut tx: Tx, project: bool, stream: str, kind: str, payload: str, meta: str) -> i64
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let aggregate = if project { "project" } else { "thread" }
+    let actor = if project && tx.command.len() > 0 { "client" } else { "server" }
+    let made = rows(db, """
+        INSERT INTO orchestration_events (event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version)
+        VALUES (?1, ?2, ?3, (SELECT COALESCE(MAX(stream_version) + 1, 0) FROM orchestration_events WHERE aggregate_kind = ?2 AND stream_id = ?3),
+          ?4, ?5, ?6, NULL, ?6, ?7, ?8, ?9, 2)
+        RETURNING sequence
+        """, [
+        .Text("event:${uuid7(tx.ms)?}"), .Text(aggregate), .Text(stream.clone()), .Text(kind.clone()), .Text(tx.now.clone()),
+        opt_val(tx.command), .Text(actor), .Text(payload.clone()), .Text(meta.clone()),
+    ])?
+    let sequence = made[0][0].int()
+    tx.sent.push(Sent { sequence, project, stream: stream.clone() })
+    sequence
+}
+
+/// A projection table: its key column and which payload field each column copies. The field `@`
+/// is the event's thread.
+struct Table { name: str, key: str, columns: Vec<(str, str)> }
+
+fn table_of(kind: str) -> Option<Table> {
+    let cut = try { std.text.find(kind, ".")? } catch { _ => kind.len() }
+    let (name, key, columns): (str, str, Vec<(str, str)>) = match kind[0..cut] {
+        "thread" => ("threads", "thread_id", [("project_id", "projectId"), ("title", "title"), ("default_provider", "providerInstanceId"),
+            ("provider_instance_id", "providerInstanceId"), ("runtime_mode", "runtimeMode"), ("interaction_mode", "interactionMode"),
+            ("active_provider_thread_id", "activeProviderThreadId"), ("created_at", "createdAt"), ("updated_at", "updatedAt"),
+            ("archived_at", "archivedAt"), ("deleted_at", "deletedAt")])
+        "run" => ("runs", "run_id", [("thread_id", "threadId"), ("ordinal", "ordinal"), ("provider", "providerInstanceId"),
+            ("provider_instance_id", "providerInstanceId"), ("provider_thread_id", "providerThreadId"), ("status", "status"),
+            ("requested_at", "requestedAt"), ("completed_at", "completedAt")])
+        "run-attempt" => ("run_attempts", "attempt_id", [("thread_id", "@"), ("run_id", "runId"), ("attempt_ordinal", "attemptOrdinal"),
+            ("root_node_id", "rootNodeId"), ("provider", "providerInstanceId"), ("provider_instance_id", "providerInstanceId"),
+            ("provider_thread_id", "providerThreadId"), ("provider_turn_id", "providerTurnId"), ("status", "status")])
+        "node" => ("nodes", "node_id", [("thread_id", "threadId"), ("run_id", "runId"), ("parent_node_id", "parentNodeId"),
+            ("root_node_id", "rootNodeId"), ("kind", "kind"), ("status", "status"), ("started_at", "startedAt"), ("completed_at", "completedAt")])
+        "subagent" => ("subagents", "subagent_id", [("thread_id", "threadId"), ("run_id", "runId"), ("parent_node_id", "parentNodeId"),
+            ("provider", "providerInstanceId"), ("driver", "driver"), ("provider_instance_id", "providerInstanceId"),
+            ("provider_thread_id", "providerThreadId"), ("child_thread_id", "childThreadId"), ("origin", "origin"), ("status", "status"),
+            ("started_at", "startedAt"), ("completed_at", "completedAt"), ("updated_at", "updatedAt")])
+        "provider-session" => ("provider_sessions", "provider_session_id", [("thread_id", "@"), ("provider", "providerInstanceId"),
+            ("driver", "driver"), ("provider_instance_id", "providerInstanceId"), ("status", "status"), ("updated_at", "updatedAt")])
+        "provider-thread" => ("provider_threads", "provider_thread_id", [("thread_id", "appThreadId"), ("owner_node_id", "ownerNodeId"),
+            ("provider", "providerInstanceId"), ("driver", "driver"), ("provider_instance_id", "providerInstanceId"),
+            ("provider_session_id", "providerSessionId"), ("status", "status"), ("first_run_ordinal", "firstRunOrdinal"),
+            ("last_run_ordinal", "lastRunOrdinal"), ("updated_at", "updatedAt")])
+        "provider-turn" => ("provider_turns", "provider_turn_id", [("thread_id", "@"), ("provider_thread_id", "providerThreadId"),
+            ("node_id", "nodeId"), ("run_attempt_id", "runAttemptId"), ("ordinal", "ordinal"), ("status", "status"),
+            ("started_at", "startedAt"), ("completed_at", "completedAt")])
+        "runtime-request" => ("runtime_requests", "runtime_request_id", [("thread_id", "@"), ("node_id", "nodeId"),
+            ("provider_turn_id", "providerTurnId"), ("kind", "kind"), ("status", "status"), ("created_at", "createdAt"), ("resolved_at", "resolvedAt")])
+        "message" => ("messages", "message_id", [("thread_id", "threadId"), ("run_id", "runId"), ("node_id", "nodeId"), ("role", "role"),
+            ("streaming", "streaming"), ("created_at", "createdAt"), ("updated_at", "updatedAt")])
+        "plan" => ("plans", "plan_id", [("thread_id", "threadId"), ("run_id", "runId"), ("node_id", "nodeId"), ("kind", "kind"), ("status", "status")])
+        "turn-item" => ("turn_items", "turn_item_id", [("thread_id", "threadId"), ("run_id", "runId"), ("node_id", "nodeId"),
+            ("provider_thread_id", "providerThreadId"), ("provider_turn_id", "providerTurnId"), ("parent_item_id", "parentItemId"),
+            ("ordinal", "ordinal"), ("type", "type"), ("status", "status"), ("updated_at", "updatedAt")])
+        "checkpoint-scope" => ("checkpoint_scopes", "scope_id", [("thread_id", "threadId"), ("run_id", "runId"), ("node_id", "nodeId"),
+            ("provider_thread_id", "providerThreadId"), ("kind", "kind"), ("ordinal_within_parent", "ordinalWithinParent"),
+            ("advances_app_run_count", "advancesAppRunCount"), ("created_at", "createdAt")])
+        _ => return .None
+    }
+    .Some(Table { name: "orchestration_v2_projection_$name", key, columns })
+}
+
+
+fn upsert(db: sqlite.Db, t: Table, thread_id: str, payload: J, text: str) needs { sqlite.Raw } fails { ReadError } {
+    let names = t.key.clone()
+    let marks = "?1"
+    let sets: Vec<str> = []
+    let values: Vec<sqlite.Val> = [json_val(payload, "id")]
+    for (column, field) in t.columns {
+        values.push(if field == "@" { .Text(thread_id.clone()) } else { json_val(payload, field) })
+        names = "$names, $column"
+        marks = "$marks, ?${values.len()}"
+        sets.push("$column = excluded.$column")
+    }
+    values.push(.Text(text.clone()))
+    let sql = "INSERT INTO ${t.name} ($names, payload_json) VALUES ($marks, ?${values.len()}) ON CONFLICT(${t.key}) DO UPDATE SET ${std.text.join(sets, ", ")}, payload_json = excluded.payload_json"
+    let _ = rows(db, sql, values)?
+}
+
+/// Copies the members `keys` that `next` leaves out from the row stored under its id.
+fn keep_recorded(db: sqlite.Db, t: Table, mut next: J, keys: Vec<str>) needs { sqlite.Raw } fails { ReadError } {
+    let missing = false
+    for k in keys { if !next.has(k) { missing = true } }
+    if !missing { return }
+    let found = rows(db, "SELECT payload_json FROM ${t.name} WHERE ${t.key} = ?", [json_val(next, "id")])?
+    let .Some(r) = found.get_view(0) else { return }
+    let old = J.stored(r[0].text())
+    for k in keys { if !next.has(k) && old.copy_at(k) is .Some(v) { next.set(k, v) } }
+}
+
+/// The place of a turn item in its thread: after the run's earlier items, and the same on every update.
+fn allocate_ordinal(db: sqlite.Db, item: J) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let thread = item.str_or("threadId", "")
+    let id = item.str_or("id", "")
+    let base = rows(db, "SELECT ordinal * 1000000 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND run_id = ?2",
+        [.Text(thread.clone()), .Text(item.str_or("runId", ""))])?
+    let lo = if base.get_view(0) is .Some(r) { r[0].int() } else { 0 }
+    let at = rows(db, "SELECT ordinal FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND turn_item_id = ?2", [.Text(thread.clone()), .Text(id.clone())])?
+    if at.get_view(0) is .Some(r) {
+        let known = r[0].int()
+        if item.is_str("status", "pending") || item.lacks("runId") || (known >= lo && known < lo + 1000000) { return known }
+    }
+    let next = rows(db, "SELECT COALESCE(MAX(ordinal), ?2) + 1 FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND ordinal BETWEEN ?2 AND ?2 + 999999",
+        [.Text(thread.clone()), .Int(lo)])?[0][0].int()
+    let _ = rows(db, """
+        INSERT INTO orchestration_v2_turn_item_positions (thread_id, turn_item_id, ordinal) VALUES (?1, ?2, ?3)
+        ON CONFLICT (thread_id, turn_item_id) DO UPDATE SET ordinal = excluded.ordinal
+        """, [.Text(thread), .Text(id), .Int(next)])?
+    next
+}
+
+/// Stores one event of a thread and applies it.
+pub fn emit(db: sqlite.Db, mut tx: Tx, thread_id: str, kind: str, about: About, move payload: J)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    if kind == "turn-item.updated" { payload.set("ordinal", J.int(allocate_ordinal(db, payload)?)) }
+    let _ = append(db, mut tx, false, thread_id, kind, payload.text(), metadata(about))?
+    if kind == "provider-session.detached" {
+        let _ = rows(db, "DELETE FROM orchestration_v2_projection_provider_session_bindings WHERE provider_session_id = ? AND thread_id = ?",
+            [json_val(payload, "providerSessionId"), .Text(thread_id.clone())])?
+        return
+    }
+    if kind == "thread.visit-recorded" {
+        let .Some(thread) = read_thread(db, thread_id)? else { fail ReadError.NotFound { thread_id: thread_id.clone() } }
+        for key in ["lastVisitedAt", "opens"] { if payload.copy_at(key) is .Some(v) { thread.set(key, v) } }
+        payload = thread
+    }
+    if kind == "run.background-work-cancelled" {
+        let _ = rows(db, "UPDATE orchestration_v2_projection_runs SET payload_json = json_set(payload_json, '$$.restartCancelledBackgroundWork', json(?2)) WHERE run_id = ?1",
+            [json_val(payload, "runId"), .Text((payload.copy_at("restartCancelledBackgroundWork") ?? J.Null).text())])?
+        return
+    }
+    let .Some(t) = table_of(kind) else { fail ReadError.Store { message: "No projection for the event $kind." } }
+    if t.key == "run_id" { keep_recorded(db, t, mut payload, ["delegatedCompletion", "restartCancelledBackgroundWork", "explicitQueue", "output"])? }
+    if t.key == "provider_turn_id" { keep_recorded(db, t, mut payload, ["tokenUsage"])? }
+    if t.key == "subagent_id" { keep_recorded(db, t, mut payload, ["completionDelivery"])? }
+    upsert(db, t, thread_id, payload, payload.text())?
+    if kind == "provider-session.attached" {
+        let _ = rows(db, "INSERT OR IGNORE INTO orchestration_v2_projection_provider_session_bindings (provider_session_id, thread_id) VALUES (?, ?)",
+            [json_val(payload, "id"), .Text(thread_id.clone())])?
+    }
+    if t.key == "provider_thread_id" && payload.str_at("appThreadId") is .Some(owner) {
+        // A placeholder a queued run reserved is not the conversation yet.
+        let waiting = payload.is_str("status", "not_loaded") && payload.lacks("firstRunOrdinal") && payload.lacks("nativeThreadRef")
+        if !waiting && read_thread(db, owner)? is .Some(thread) {
+            thread.set("activeProviderThreadId", payload.copy_at("id") ?? .Null)
+            thread.set("updatedAt", payload.copy_at("updatedAt") ?? .Null)
+            let _ = rows(db, "UPDATE orchestration_v2_projection_threads SET active_provider_thread_id = ?2, updated_at = ?3, payload_json = ?4 WHERE thread_id = ?1",
+                [.Text(owner), json_val(payload, "id"), json_val(payload, "updatedAt"), .Text(thread.text())])?
+        }
+    }
+    if t.key != "thread_id" && t.key != "provider_session_id" {
+        let _ = rows(db, "UPDATE orchestration_v2_projection_threads SET updated_at = ? WHERE thread_id = ?", [.Text(tx.now.clone()), .Text(thread_id.clone())])?
+    }
+}
+
+/// Stores one event of a project. The caller applies it to the project's row.
+pub fn emit_project(db: sqlite.Db, mut tx: Tx, project_id: str, kind: str, payload: J)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let _ = append(db, mut tx, true, project_id, kind, payload.text(), "{}")?
+}
+
+/// Records how far the projections have come, as every commit of the original does.
+pub fn mark_projected(db: sqlite.Db, tx: Tx) needs { sqlite.Raw } fails { ReadError } {
+    if tx.sent.len() == 0 { return }
+    let _ = rows(db, """
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at)
+        VALUES ('thread-projections', ?1, ?2, ?3)
+        ON CONFLICT (projection_name) DO UPDATE SET schema_version = excluded.schema_version, last_sequence = excluded.last_sequence, updated_at = excluded.updated_at
+        """, [.Int(SCHEMA_VERSION), .Int(tx.last()), .Text(tx.now.clone())])?
+}
+
+/// Notes a side effect of the command that this server has handled, so that no later server
+/// believes it is still owed.
+pub fn record_effect(db: sqlite.Db, tx: Tx, thread_id: str, id: str, request: J) needs { sqlite.Raw } fails { ReadError } {
+    let _ = rows(db, """
+        INSERT OR IGNORE INTO orchestration_v2_effect_outbox (effect_id, command_id, thread_id, effect_type, payload_json, status,
+          attempt_count, available_at, lease_owner, lease_expires_at, created_at, updated_at, completed_at, last_error)
+        VALUES (?1, ?2, ?3, ?4, ?5, 'succeeded', 1, ?6, NULL, NULL, ?6, ?6, ?6, NULL)
+        """, [.Text(id.clone()), .Text(tx.command.clone()), .Text(thread_id.clone()), .Text(request.str_or("type", "")), .Text(request.text()), .Text(tx.now.clone())])?
+}
+
+/// The stored records of one kind for a thread, oldest first. `filter` is SQL over the table's columns.
+pub fn records(db: sqlite.Db, kind: str, thread_id: str, filter: str, params: Vec<sqlite.Val>) -> Vec<J>
+    needs { sqlite.Raw } fails { ReadError } {
+    let bound: Vec<sqlite.Val> = [.Text(thread_id.clone())]
+    for p in params { bound.push(p.clone()) }
+    let order = if kind == "runs" || kind == "turn_items" || kind == "provider_turns" { "ordinal, rowid" } else { "rowid" }
+    parsed_rows(db, "SELECT payload_json FROM orchestration_v2_projection_$kind WHERE thread_id = ?1 AND ($filter) ORDER BY $order", bound)?
+}
+
+pub fn record(db: sqlite.Db, kind: str, thread_id: str, filter: str, params: Vec<sqlite.Val>) -> Option<J>
+    needs { sqlite.Raw } fails { ReadError } {
+    let found = records(db, kind, thread_id, filter, params)?
+    if found.len() == 0 { .None } else { .Some(found[found.len() - 1].clone()) }
+}

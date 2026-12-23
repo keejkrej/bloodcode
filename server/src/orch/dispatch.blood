@@ -1,0 +1,216 @@
+/// Runs a command in one transaction: its events, their projections, its receipt and its side
+/// effects either all happen or none does, and a repeated command id answers as it did before.
+namespace t3.orch
+
+/// What the engine knows that the database does not.
+pub struct Setup {
+    /// The driver of each configured provider instance; an instance not listed is its own driver.
+    pub drivers: Map<str, str> = Map.new()
+    /// The user's home folder, for `~/`.
+    pub home: str = ""
+}
+
+pub fn Setup.driver(s: Setup, instance: str) -> str { s.drivers.lookup(instance) ?? instance.clone() }
+
+pub struct Outcome { pub reply: t3.core.Reply, pub tx: Tx }
+
+fn begin(db: sqlite.Db) needs { sqlite.Raw } fails { ReadError } { let _ = rows(db, "BEGIN IMMEDIATE", [])? }
+
+/// Ends the open transaction; what cannot be committed is undone.
+fn commit(db: sqlite.Db) needs { sqlite.Raw } fails { ReadError } {
+    let done = try rows(db, "COMMIT", [])
+    if done is .Err(e) {
+        rollback(db)
+        fail e.clone()
+    }
+}
+
+fn rollback(db: sqlite.Db) needs { sqlite.Raw } { let _ = try rows(db, "ROLLBACK", []) }
+
+struct Receipt { stream: str, sequence: i64, accepted: bool, error: str }
+
+fn read_receipt(db: sqlite.Db, command: str, project: bool) -> Option<Receipt> needs { sqlite.Raw } fails { ReadError } {
+    let found = rows(db, "SELECT aggregate_id, result_sequence, status, error FROM orchestration_command_receipts WHERE command_id = ? AND aggregate_kind = ?",
+        [.Text(command.clone()), .Text(if project { "project" } else { "thread" })])?
+    let .Some(r) = found.get_view(0) else { return .None }
+    .Some(Receipt { stream: r[0].text(), sequence: r[1].int(), accepted: r[2].text() == "accepted", error: r[3].opt_text() ?? "Previously rejected." })
+}
+
+fn write_receipt(db: sqlite.Db, command: str, kind: str, project: bool, stream: str, now: str, sequence: i64, error: Option<str>)
+    needs { sqlite.Raw } fails { ReadError } {
+    let _ = rows(db, """
+        INSERT OR IGNORE INTO orchestration_command_receipts (command_id, aggregate_kind, aggregate_id, accepted_at, result_sequence, status, error, command_type)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        """, [.Text(command.clone()), .Text(if project { "project" } else { "thread" }), .Text(stream.clone()), .Text(now.clone()), .Int(sequence),
+        .Text(if error.is_none() { "accepted" } else { "rejected" }), if error is .Some(e) { .Text(e.clone()) } else { .Null }, .Text(kind.clone())])?
+}
+
+/// One command's work, inside its transaction.
+fn plan(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    match kind {
+        "thread.create" => create_thread(db, mut tx, c, id)?
+        "thread.visit" => visit_thread(db, mut tx, c, id)?
+        "thread.delete" => delete_thread(db, mut tx, c, id)?
+        _ => change_thread(db, mut tx, c, kind, id)?
+    }
+}
+
+fn may_do_nothing(c: J, kind: str) -> bool {
+    kind == "thread.visit" || (kind == "thread.delete" && c.is_true("onlyIfUnused"))
+}
+
+/// What a refused thread command answers and what its receipt remembers.
+fn refused(c: J, kind: str, id: str, name: str, message: str, inner: J) -> J {
+    let command = c.str_or("commandId", "")
+    let outer = if name == "OrchestratorDispatchError" { "Failed to dispatch orchestration command $kind ($command)." }
+        else if name == "OrchestratorProjectionError" { "Failed to load orchestration projection for thread $id." } else { message.clone() }
+    let why = obj([("name", .Str(name.clone())), ("message", .Str(outer))])
+    if !inner.is_null() { why.set("cause", inner.clone()) }
+    obj([("_tag", .Str("OrchestrationV2DispatchCommandError")), ("commandId", .Str(command)), ("commandType", .Str(kind.clone())),
+        ("message", .Str(message.clone())), ("detail", .Str(message.clone())), ("cause", move why)])
+}
+
+fn attempt(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str) -> i64
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let command = tx.command.clone()
+    begin(db)?
+    if read_receipt(db, command, false)? is .Some(r) {
+        if !r.accepted { fail Refusal.Named { name: REJECTED_BEFORE, message: "Command $command was previously rejected: ${r.error}" } }
+        if r.stream != id { fail Refusal.Named { name: ID_CONFLICT,
+            message: "Command $command was already handled for thread ${r.stream} and cannot be replayed for $id." } }
+        rollback(db)
+        return r.sequence
+    }
+    plan(db, setup, mut tx, c, kind, id)?
+    if tx.sent.len() == 0 && !may_do_nothing(c, kind) { fail Refusal.Reason { message: "Command produced no domain events." } }
+    let sequence = if tx.sent.len() == 0 { thread_sequence(db, id)? } else { tx.last() }
+    write_receipt(db, command, kind, false, id, tx.now, sequence, .None)?
+    mark_projected(db, tx)?
+    commit(db)?
+    sequence
+}
+
+const REJECTED_BEFORE: str = "OrchestratorCommandPreviouslyRejectedError"
+const ID_CONFLICT: str = "OrchestratorCommandIdConflictError"
+
+/// A turned-down command: its answer, and what its receipt says, if it gets one.
+struct Turned { error: J, stored: str }
+
+/// Runs one thread command. Success carries the sequence of its last event.
+pub fn run_command(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> (Result<i64, J>, Tx) needs { sqlite.Raw, std.sys.Random } {
+    let kind = c.str_or("type", "")
+    let command = c.str_or("commandId", "")
+    let id = command_thread(c)
+    let tx = Tx.new(command, ms)
+    let turned = try { return (.Ok(attempt(db, setup, mut tx, c, kind, id)?), tx) } catch {
+        Refusal.Reason { message } => Turned { error: refused(c, kind, id, "OrchestratorDispatchError", message, .Str(message.clone())), stored: message.clone() }
+        Refusal.Named { name, message } => Turned { error: refused(c, kind, id, name, message, .Null),
+            stored: if name == REJECTED_BEFORE || name == ID_CONFLICT { "" } else { message.clone() } }
+        Refusal.Project { name, message, receipt: _ } => Turned { error: refused(c, kind, id, name, message, .Null), stored: message.clone() }
+        Refusal.Unsupported { message } => Turned { error: refused(c, kind, id, "OrchestratorDispatchError", message, .Str(message.clone())), stored: "" }
+        ReadError.NotFound { thread_id } => {
+            let message = "No orchestration projection exists for thread $thread_id."
+            Turned { error: refused(c, kind, thread_id, "OrchestratorProjectionError", message, cause("ProjectionStoreThreadNotFoundError", message, .Null)), stored: message }
+        }
+        ReadError.Store { message } => Turned { stored: "",
+            error: refused(c, kind, id, "OrchestratorDispatchError", "The database refused the command: $message", .Str(message.clone())) }
+    }
+    rollback(db)
+    if turned.stored.len() > 0 {
+        let _ = try { write_receipt(db, command, kind, false, id, tx.now, thread_sequence(db, id)?, .Some(turned.stored.clone()))? }
+    }
+    (.Err(turned.error.clone()), Tx.new(command, ms))
+}
+
+/// The thread a command belongs to.
+fn command_thread(c: J) -> str { c.str_or("threadId", "") }
+
+fn absorb(mut into: Tx, move more: Tx) {
+    into.sent.append_cloned(more.sent)
+    for p in more.provider { into.provider.push(p.clone()) }
+}
+
+/// `orchestration.dispatchCommand`, with what follows from it on dependent threads.
+pub fn dispatch_command(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random } {
+    let kind = c.str_or("type", "")
+    let id = command_thread(c)
+    let command = c.str_or("commandId", "")
+    let followers: Vec<str> = []
+    if kind == "thread.delete" || kind == "thread.archive" {
+        if (try dependents(db, id, kind == "thread.archive")).ok() is .Some(found) { followers = found.clone() }
+    }
+    let (result, tx) = run_command(db, setup, c, ms)
+    let sequence = match result {
+        .Err(e) => return Outcome { reply: .Fail(e.text()), tx }
+        .Ok(n) => n
+    }
+    if tx.sent.len() > 0 {
+        for child in followers {
+            let label = if kind == "thread.delete" { "cascade" } else { "side-chat" }
+            let next = obj([("type", .Str(kind.clone())), ("commandId", .Str("$command:$label:$child")), ("threadId", .Str(child.clone()))])
+            let done = dispatch_command(db, setup, next, ms)
+            absorb(mut tx, move done.tx)
+        }
+        if kind == "thread.delete" { let _ = try purge_thread(db, id) }
+    }
+    Outcome { reply: .Value("{\"sequence\":$sequence}"), tx }
+}
+
+fn project_failure(c: J, name: str, message: str) -> J {
+    obj([("_tag", .Str("ProjectMutationError")), ("commandId", .Str(c.str_or("commandId", ""))), ("message", .Str("Failed to mutate project.")),
+        ("cause", obj([("name", .Str(name.clone())), ("message", .Str(message.clone()))]))])
+}
+
+fn attempt_project(db: sqlite.Db, setup: Setup, mut all: Tx, c: J, kind: str, id: str) -> str
+    needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError, Refusal } {
+    let command = all.command.clone()
+    if read_receipt(db, command, true)? is .Some(r) {
+        if !r.accepted { fail Refusal.Project { name: "ProjectInvalidError", message: "Command $command was previously rejected: ${r.error}", receipt: "" } }
+        if r.stream != id { fail Refusal.Project { name: "ProjectInvalidError", message: "Command $command was already handled for project ${r.stream}.", receipt: "" } }
+    } else {
+        if kind == "project.delete" {
+            // Threads go first, each in its own transaction, so that a failure can be retried.
+            for t in threads_to_delete(db, c, id)? {
+                let gone = dispatch_command(db, setup, obj([("type", .Str("thread.delete")), ("commandId", .Str("$command:delete-thread:$t")), ("threadId", .Str(t.clone()))]), all.ms)
+                if gone.reply is .Fail(_) { fail failed("Failed to delete a thread of the project.") }
+                absorb(mut all, move gone.tx)
+            }
+        }
+        let tx = Tx.new(command, all.ms)
+        begin(db)?
+        match kind {
+            "project.create" => create_project(db, mut tx, c, id, setup.home)?
+            "project.meta.update" => update_project(db, mut tx, c, id, setup.home)?
+            "project.delete" => delete_project(db, mut tx, id)?
+            _ => fail failed("This server does not support the project command $kind yet.")
+        }
+        write_receipt(db, command, kind, true, id, tx.now, tx.last(), .None)?
+        mark_projected(db, tx)?
+        commit(db)?
+        absorb(mut all, move tx)
+    }
+    let .Some(record) = read_project(db, id)? else { fail missing_project(id, kind) }
+    record.text()
+}
+
+/// `projects.mutate`.
+pub fn mutate_project(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let command = c.str_or("commandId", "")
+    let id = c.str_or("projectId", "")
+    let kind = if c.is_str("type", "project.update") { "project.meta.update" } else { c.str_or("type", "") }
+    let all = Tx.new(command, ms)
+    let turned = try { return Outcome { reply: .Value(attempt_project(db, setup, mut all, c, kind, id)?), tx: all } } catch {
+        Refusal.Project { name, message, receipt } => Turned { error: project_failure(c, name, message), stored: if name == "ProjectNotFoundError" { "" } else { receipt.clone() } }
+        Refusal.Reason { message } => Turned { error: project_failure(c, "ProjectOperationError", message), stored: "" }
+        Refusal.Unsupported { message } => Turned { error: project_failure(c, "ProjectOperationError", message), stored: "" }
+        Refusal.Named { name, message } => Turned { error: project_failure(c, name, message), stored: "" }
+        ReadError.Store { message } => Turned { error: project_failure(c, "ProjectOperationError", message), stored: "" }
+        ReadError.NotFound { thread_id } => Turned { error: project_failure(c, "ProjectOperationError", "Thread $thread_id was not found."), stored: "" }
+    }
+    rollback(db)
+    if turned.stored.len() > 0 {
+        let _ = try { write_receipt(db, command, kind, true, id, iso(ms), latest_sequence(db)?, .Some(turned.stored.clone()))? }
+    }
+    Outcome { reply: .Fail(turned.error.text()), tx: all }
+}
