@@ -38,6 +38,20 @@ check("server.getConfig lists providers", config.providers.some((p) => p.driver 
 const refreshed = (await call("server.refreshProviders", {})).value.providers;
 console.log("     " + refreshed.map((p) => `${p.instanceId} ${p.status} ${p.version ?? "-"} (${p.models.length} models)`).join(", "));
 check("server.refreshProviders reports versions", refreshed.some((p) => p.version), refreshed);
+const skill = (name) => {
+  fs.mkdirSync(path.join(repo, ".claude/skills", name), { recursive: true });
+  fs.writeFileSync(path.join(repo, ".claude/skills", name, "SKILL.md"), "---\ndescription: Use when: checking\n---\n");
+};
+skill("check-skill");
+for (const { instanceId } of refreshed.filter((p) => p.status === "ready")) {
+  const of = (await call("server.refreshProviders", { instanceId, cwd: repo, workspaceSnapshotsOnDemand: true })).value.providers;
+  const [folder] = of[0]?.workspaceSnapshots ?? [];
+  console.log(`     ${instanceId} in the repository: ${folder?.slashCommands.length} commands, ${folder?.skills.length} skills`);
+  const found = folder?.skills.find((s) => s.name === "check-skill");
+  const right = instanceId !== "claudeAgent" || (found?.scope === "project" && found.description === "Use when: checking");
+  check(`${instanceId} answers for one folder${instanceId === "claudeAgent" ? ", with the skill it adds" : ""}`, of.length === 1 && folder?.cwd === repo && right, of);
+}
+fs.rmSync(path.join(repo, ".claude"), { recursive: true });
 
 // Terminals
 const at = { threadId: "t", terminalId: "one" };
