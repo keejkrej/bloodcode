@@ -1,0 +1,96 @@
+/// The output of one command, for a client that has its row open: what there is now, what changes
+/// while it runs, and all of it when it ends.
+namespace t3.orch
+
+/// A client reading a command that still runs.
+struct Reader { to: t3.core.Target, thread: str, item: str, seen: str }
+
+/// Before this day Claude's results were stored as the tool gave them.
+const PLAIN_RESULTS_SINCE: str = "2026-10-08T00:00:00.000Z"
+
+/// The output a row shows.
+fn output_of(item: J) -> Option<str> {
+    let .Some(output) = item.str_at("output") else { return .None }
+    let started = item.str_at("startedAt") ?? item.str_or("updatedAt", "")
+    if !(item.path("nativeItemRef", "driver") is .Some(.Str("claudeAgent"))) || started >= PLAIN_RESULTS_SINCE || !output.trim_start().starts_with("{\"stdout\"") { return .Some(output) }
+    let result = J.stored(output)
+    let .Some(said) = result.str_at("stdout") else { return .Some(output) }
+    let .Some(complained) = result.str_at("stderr") else { return .Some(output) }
+    if !(result.get("interrupted") is .Some(.Bool(_))) { return .Some(output) }
+    let out = if said.trim().len() > 0 { said } else { "" }
+    let err = if complained.trim().len() > 0 { complained } else { "" }
+    .Some(if out.len() > 0 && err.len() > 0 && !out.ends_with("\n") { "$out\n$err" } else { "$out$err" })
+}
+
+fn is_busy(item: J) -> bool { item.str_or("status", "") is "pending" | "running" | "waiting" }
+
+/// Everything known of the output, as one frame.
+fn output_frame(item: J) -> J {
+    let shown = screen_text(output_of(item) ?? "")
+    let frame = obj([("kind", .Str("replace")), ("text", .Str(shown.text)), ("truncated", .Bool(shown.truncated))])
+    if !is_busy(item) { if item.copy_at("savedOutputPath") is .Some(path) { frame.set("savedOutputPath", path) } }
+    frame.set("running", .Bool(is_busy(item)))
+    frame
+}
+
+fn command_row(db: sqlite.Db, thread: str, item: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    record(db, "turn_items", thread, "turn_item_id = ?2 AND type = 'command_execution'", [.Text(item.clone())])?
+}
+
+/// Answers `orchestration.subscribeCommandOutput`. A command that ended needs no reader.
+fn open_output(db: sqlite.Db, input: J, to: t3.core.Target, ways: Ways) -> Option<Reader> needs { sqlite.Raw } {
+    let thread = input.str_or("threadId", "")
+    let id = input.str_or("itemId", "")
+    let (found, why) = match (try command_row(db, thread, id)) {
+        .Ok(row) => (row, "No such command.")
+        .Err(_) => (Option<J>.None, "Failed to read command output.")
+    }
+    let .Some(item) = found else {
+        let e = obj([("_tag", .Str("OrchestrationV2CommandOutputError")), ("threadId", .Str(thread)), ("message", .Str(why))])
+        let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request, e.text()) })
+        return .None
+    }
+    let reader = Reader { to: to.clone(), thread, item: id, seen: item.str_or("output", "") }
+    if show_output(reader, item, ways) { .Some(reader) } else { .None }
+}
+
+/// Sends the output, and the stream's end when the command is over. Returns whether it goes on.
+fn show_output(r: Reader, item: J, ways: Ways) -> bool {
+    let _ = ways.clients.send(t3.core.Frame { to: r.to.clone(), text: wire.rpc.chunk(r.to.request, J.Arr([output_frame(item)]).text()) })
+    if is_busy(item) { return true }
+    let _ = ways.clients.send(t3.core.Frame { to: r.to.clone(), text: wire.rpc.success(r.to.request, "null") })
+    false
+}
+
+/// Tells the readers of commands that a transaction may have changed.
+fn refresh_outputs(db: sqlite.Db, mut readers: Vec<Reader>, tx: Tx, ways: Ways) needs { sqlite.Raw } {
+    if readers.len() == 0 { return }
+    let kept: Vec<Reader> = []
+    for r in readers {
+        let next = r.clone()
+        if tx.sent.any({ s => !s.project && s.stream == r.thread }) {
+            if (try command_row(db, r.thread, r.item)) is .Ok(.Some(item)) {
+                let output = item.str_or("output", "")
+                if (output != r.seen || !is_busy(item)) && !show_output(r, item, ways) { continue }
+                next.seen = output
+            }
+        }
+        kept.push(next)
+    }
+    readers = kept
+}
+
+priv fn early_row(started: str) -> J {
+    J.stored("{\"nativeItemRef\":{\"driver\":\"claudeAgent\"},\"startedAt\":\"$started\",\"output\":\"{\\\"stdout\\\":\\\"a\\\",\\\"stderr\\\":\\\"b\\\",\\\"interrupted\\\":false}\"}")
+}
+
+test "early Claude results are unwrapped, later ones are what they are" {
+    assert (output_of(early_row("2026-10-04T00:00:00.000Z")) ?? "") == "a\nb"
+    assert (output_of(early_row("2026-10-08T00:00:00.000Z")) ?? "").starts_with("{\"stdout\"")
+}
+
+test "a finished command answers in one frame" {
+    let row = J.stored(r#"{"status":"completed","output":"done\n","savedOutputPath":"/tmp/x"}"#)
+    assert output_frame(row).text() == r#"{"kind":"replace","text":"done\n","truncated":false,"savedOutputPath":"/tmp/x","running":false}"#
+    assert output_frame(J.stored(r#"{"status":"running"}"#)).text() == r#"{"kind":"replace","text":"","truncated":false,"running":true}"#
+}

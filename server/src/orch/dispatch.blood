@@ -63,6 +63,10 @@ fn plan(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str)
         "message.dispatch" => dispatch_message(db, setup, mut tx, c, id)?
         "run.interrupt" => interrupt_run(db, mut tx, c, id)?
         "queued-run.cancel" => cancel_queued(db, mut tx, c, id)?
+        "queued-run.reorder" => reorder_queued(db, mut tx, c, id)?
+        "queued-run.edit" => edit_queued(db, mut tx, c, id)?
+        "queued-run.start" | "queue.resume" => resume_queue(db, mut tx, c, id)?
+        "queued-message.promote-to-steer" => promote_queued(db, setup, mut tx, c, id)?
         "runtime-request.respond" => respond(db, setup, mut tx, c, id)?
         "checkpoint.rollback" => ask_rewind(db, setup, mut tx, c, id)?
         _ => change_thread(db, mut tx, c, kind, id)?
@@ -77,13 +81,13 @@ fn first_message(c: J, message: J) -> J {
 }
 
 fn may_do_nothing(c: J, kind: str) -> bool {
-    kind == "thread.visit" || (kind == "run.interrupt" && c.is_true("allowAlreadySettled")) || (kind == "thread.delete" && c.is_true("onlyIfUnused"))
+    kind == "thread.visit" || kind == "queued-run.reorder" || (kind == "run.interrupt" && c.is_true("allowAlreadySettled")) || (kind == "thread.delete" && c.is_true("onlyIfUnused"))
 }
 
 /// What a refused thread command answers and what its receipt remembers.
 fn refused(c: J, kind: str, id: str, name: str, message: str, inner: J) -> J {
     let command = c.str_or("commandId", "")
-    let outer = if name == "OrchestratorDispatchError" { "Failed to dispatch orchestration command $kind ($command)." }
+    let outer = if name == TURNED_DOWN { "Orchestration command $kind ($command) was rejected before commit." } else if name == "OrchestratorDispatchError" { "Failed to dispatch orchestration command $kind ($command)." }
         else if name == "OrchestratorProjectionError" { "Failed to load orchestration projection for thread $id." } else { message.clone() }
     let why = obj([("name", .Str(name.clone())), ("message", .Str(outer))])
     if !inner.is_null() { why.set("cause", inner.clone()) }
@@ -111,6 +115,8 @@ fn attempt(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str) ->
     sequence
 }
 
+/// The name of a refusal of a command that may carry files, which tells clients that the files are theirs again.
+const TURNED_DOWN: str = "OrchestratorCommandRejectedError"
 const REJECTED_BEFORE: str = "OrchestratorCommandPreviouslyRejectedError"
 const ID_CONFLICT: str = "OrchestratorCommandIdConflictError"
 
@@ -123,8 +129,9 @@ pub fn run_command(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> (Result<i64, J
     let command = c.str_or("commandId", "")
     let id = command_thread(c)
     let tx = Tx.new(command, ms)
+    let refusal = if kind == "queued-run.edit" || (kind == "message.dispatch" && c.len_at("attachments") > 0) { TURNED_DOWN } else { "OrchestratorDispatchError" }
     let turned = try { return (.Ok(attempt(db, setup, mut tx, c, kind, id)?), tx) } catch {
-        Refusal.Reason { message } => Turned { error: refused(c, kind, id, "OrchestratorDispatchError", message, .Str(message.clone())), stored: message.clone() }
+        Refusal.Reason { message } => Turned { error: refused(c, kind, id, refusal, message, .Str(message.clone())), stored: message.clone() }
         Refusal.Named { name, message } => Turned { error: refused(c, kind, id, name, message, .Null),
             stored: if name == REJECTED_BEFORE || name == ID_CONFLICT { "" } else { message.clone() } }
         Refusal.Project { name, message, receipt: _ } => Turned { error: refused(c, kind, id, name, message, .Null), stored: message.clone() }
@@ -150,6 +157,8 @@ fn absorb(mut into: Tx, move more: Tx) {
     into.sent.append_cloned(more.sent)
     for p in more.provider { into.provider.push(p.clone()) }
     for c in more.chores { into.chores.push(c.clone()) }
+    for b in more.began { into.began.push(b.clone()) }
+    for f in more.dropped { into.dropped.push(f.clone()) }
 }
 
 /// A message with uploads takes copies of them first, unless it is a repeat.
@@ -157,21 +166,29 @@ fn dispatch_with_files(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome ne
     let command = c.str_or("commandId", "")
     let ready = try { if read_receipt(db, command, false)? is .Some(_) { c.clone() } else { claim_attachments(setup.attachments, c)? } } catch {
         Refusal.Reason { message } => {
-            let e = refused(c, "message.dispatch", command_thread(c), "AttachmentClaimError", message, .Null)
+            let e = refused(c, c.str_or("type", ""), command_thread(c), "AttachmentClaimError", message, .Null)
             return Outcome { reply: .Fail(e.text()), tx: Tx.new(command, ms) }
         }
         _ => {
-            let e = refused(c, "message.dispatch", command_thread(c), "OrchestratorDispatchError", "The attachments could not be read.", .Null)
+            let e = refused(c, c.str_or("type", ""), command_thread(c), "OrchestratorDispatchError", "The attachments could not be read.", .Null)
             return Outcome { reply: .Fail(e.text()), tx: Tx.new(command, ms) }
         }
     }
     let (result, tx) = run_command(db, setup, ready, ms)
+    if result is .Err(_) {
+        // The copies made for a refused message are nobody's.
+        let copies: Vec<J> = []
+        if ready.get("attachments") is .Some(.Arr(files)) { if c.get("attachments") is .Some(.Arr(sent)) {
+            for i in 0..files.len() { if !files[i].is_str("id", sent[i].str_or("id", "")) { copies.push(files[i].clone()) } }
+        } }
+        remove_dropped(db, setup.attachments, copies)
+    }
     Outcome { reply: match result { .Err(e) => .Fail(e.text()), .Ok(n) => .Value("{\"sequence\":$n}") }, tx }
 }
 
 /// `orchestration.dispatchCommand`, with what follows from it on dependent threads.
 pub fn dispatch_command(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
-    if c.is_str("type", "message.dispatch") && c.len_at("attachments") > 0 { return dispatch_with_files(db, setup, c, ms) }
+    if (c.is_str("type", "message.dispatch") || c.is_str("type", "queued-run.edit")) && c.len_at("attachments") > 0 { return dispatch_with_files(db, setup, c, ms) }
     let kind = c.str_or("type", "")
     let id = command_thread(c)
     let command = c.str_or("commandId", "")

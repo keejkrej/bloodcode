@@ -150,6 +150,40 @@ export async function rewinds({ client, file, work, restart, next, quiet, ok, re
   assert.equal(last(p.runs).status, "completed");
   passed("going back to the start without the files");
 
+  // Codex is asked how it keeps the conversation before any file changes. This one only says that.
+  const mode = join(home, "codex-mode");
+  const fake = join(home, "codex-cli");
+  writeFileSync(fake, `#!${process.execPath}
+const mode = require("fs").readFileSync(${JSON.stringify(mode)}, "utf8");
+require("readline").createInterface({ input: process.stdin }).on("line", (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === "initialize") console.log(JSON.stringify({ id, result: {} }));
+  if (method === "thread/read" && mode === "unknown") console.log(JSON.stringify({ id, error: { code: -1, message: "thread not loaded" } }));
+  else if (method === "thread/read") console.log(JSON.stringify({ id, result: { thread: { id: params.threadId, historyMode: mode } } }));
+}).on("close", () => process.exit(0));
+`, { mode: 0o755 });
+  mkdirSync(`${file}.home/userdata`, { recursive: true });
+  writeFileSync(`${file}.home/userdata/settings.json`, JSON.stringify({ providers: { codex: { binaryPath: fake } } }));
+  const codex = worktree("codex");
+  await create("codex", { projectId: "repo", branch: "codex", worktreePath: codex, modelSelection: { instanceId: "codex", model: "gpt-test" } });
+  p = await turn("codex", "go", () => writeFileSync(join(codex, "a.txt"), "by codex\n"), "mark-c");
+  const untouched = [files(codex), refs(codex), git(codex, "status", "--porcelain=v2")];
+  for (const how of ["legacy", "unknown"]) {
+    writeFileSync(mode, how);
+    ok(await rewind("codex", p, 0));
+    p = await settled("codex", (x) => x.thread.rollbackFailure && x.thread.rollbackFailure.requestId === x.thread.rollbackRequestId && rows("SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = 'codex' AND effect_type = 'provider-thread.rollback' AND status = 'failed'").length === ["legacy", "unknown"].indexOf(how) + 1, 200);
+    assert.deepEqual([files(codex), refs(codex), git(codex, "status", "--porcelain=v2")], untouched, "nothing changed");
+    assert.deepEqual(stored("codex"), ["completed"]);
+    await quiet();
+  }
+  assert.match(rows("SELECT last_error FROM orchestration_v2_effect_outbox WHERE thread_id = 'codex' AND status = 'failed' ORDER BY rowid")[0].last_error, /uses legacy history/);
+  writeFileSync(mode, "paginated");
+  ok(await rewind("codex", p, 0));
+  p = await rewound("codex", 1);
+  await next("Stop", { thread: "codex" });
+  assert.equal(readFileSync(join(codex, "a.txt"), "utf8"), "one\n");
+  passed("a Codex conversation that cannot go back keeps its files too");
+
   // A slow filter shows that nobody waits for git but the thread itself.
   const slow = worktree("slow");
   git(repo, "config", "filter.slow.clean", "sh -c 'sleep 1.5; cat'");

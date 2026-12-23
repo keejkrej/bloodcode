@@ -2,7 +2,7 @@
 // usage: node turns.mjs BINARY DB_FILE WORK_DIR [rewinds]    (DB_FILE: a T3 database without threads)
 // With `rewinds` it runs the checks of rewinds.mjs instead.
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connect } from "./client.mjs";
@@ -341,6 +341,47 @@ async function turns() {
     await new Promise((resolve) => setTimeout(resolve, 300));
     assert(!shell.items[0].snapshot.threads.some((t) => t.id === "gone"));
     passed("deleting a thread while it runs");
+  }
+
+  {
+    // Uploads as they wait in the server's folder until a message takes them.
+    const store = `${file}.attachments`;
+    mkdirSync(store, { recursive: true });
+    const upload = (n) => {
+      const id = `pending-00000000-0000-4000-8000-00000000000${n}`;
+      writeFileSync(join(store, `${id}.txt`), `file ${n}`);
+      return { type: "file", id, name: `${n}.txt`, mimeType: "text/plain", sizeBytes: 6 };
+    };
+    const own = () => readdirSync(store).filter((f) => f.startsWith("files-")).sort();
+    const names = (p, id) => p.messages.find((m) => m.id === id).attachments.map((a) => a.name);
+    await create("files");
+    ok(await send("files", "one"));
+    const c = await next("StartTurn", { thread: "files" });
+    voice(c).started();
+    await settled("files", (p) => p.runs[0].status === "running");
+    const message = `m-${step + 1}`;
+    ok(await send("files", "with files", { attachments: [upload(1), upload(2)] }));
+    let p = await read("files");
+    const waiting = p.messages.find((m) => m.id === message);
+    assert.equal(own().length, 2);
+    const change = (text, more) => thread("files", { type: "queued-run.edit", runId: waiting.runId, text, ...more });
+    ok(await change("only words"));
+    assert.deepEqual(names(await read("files"), message), ["1.txt", "2.txt"], "an edit that names no files keeps them");
+    const kept = waiting.attachments[1];
+    ok(await change("other files", { attachments: [kept, upload(3)] }));
+    assert.deepEqual(names(await read("files"), message), ["2.txt", "3.txt"]);
+    await settled("files", () => own().length === 2);
+    assert(existsSync(join(store, `${kept.id}.txt`)), "a kept file stays");
+    const before = own();
+    refused(await change("", { attachments: [upload(4)], runId: "nope" }), /OrchestratorCommandRejectedError/);
+    refused(await change("gone", { attachments: [{ ...upload(5), sizeBytes: 9 }] }), /stored size does not match/);
+    assert.deepEqual(own(), before, "a refused edit leaves no copies behind");
+    ok(await change("no files", { attachments: [] }));
+    await settled("files", () => own().length === 0);
+    voice(c).say("TurnCompleted");
+    voice(await next("StartTurn", { thread: "files", prompt: "no files" })).say("TurnCompleted");
+    await calm(await settled("files", (x) => x.runs.every((r) => r.status === "completed")));
+    passed("editing a waiting message's files");
   }
 }
 
