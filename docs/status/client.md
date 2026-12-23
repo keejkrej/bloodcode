@@ -34,12 +34,35 @@ blood build t3probe.main -o probe
 | Failures | Bad JSON, a folder that does not exist, an action while offline: all in `Data.error` |
 | Idle cost | About 0 % CPU while connected |
 
+## Added for the app, seen live in its window
+
+| What | Calls | Seen |
+| --- | --- | --- |
+| Terminals (`terminals.blood`) | `terminal.open`, `attach`, `write`, `resize`, `clear`, `close`, `subscribeTerminalMetadata` | Input in order, resize reaches the shell, output intact and not doubled after a reconnect, no shell left |
+| Left-out output (`details.blood`) | `orchestration.subscribeCommandOutput` while it runs, `orchestration.getTurnItem` for the rest | Live command output and the full text afterwards; diffs only in tests |
+| Queue (`queue.blood`) | Queue, steer, edit, remove, reorder | All of them, and the next message starting by itself |
+| Commands and skills (`menus.blood`) | `server.refreshProviders` for the thread's folder; asked again after 5 minutes | 80 commands and skills, 15 of them skills |
+| Files (`menus.blood`) | `projects.searchEntries`, one at a time, in the worktree or else the project | The file is found, best match first |
+| Approvals | | Approve; decline only through the checks' guard |
+
+`model.blood` gained for this:
+
+- Terminals: `Terminal`, `TerminalView`, `TerminalEvent`, `TerminalNews`, `Data.terminals`,
+  `Data.terminals_from`, `Thread.worktree`; actions `WatchTerminals`, `WriteTerminal`, `ClearTerminal`,
+  `CloseTerminal`.
+- Output: `Entry.detail`, `Detail`; action `ShowDetail`.
+- Queue: `Queued`, `Turn`, `SendMode`, `Data.queue`, `Data.turn`, `Send.mode`; actions `SendQueued`,
+  `EditQueued`, `RemoveQueued`, `MoveQueued`.
+- Menus: `Offer`, `Found`, `FoundFile`, `Data.offers`, `Data.offering`, `Data.found`; actions
+  `ListOffers`, `FindFiles`.
+- Drafts: `Thread.unsent`; action `ResumeThread`. `NewThread` opens the project's unsent thread again,
+  as the original does, instead of replacing it.
+
 ## Tested only with fixtures or by hand-made input
 
-- Approvals and questions, both showing and answering. The payloads follow the original's contracts;
-  no live request was raised, because that needs more than a trivial prompt.
+- Questions, both showing and answering. The payloads follow the original's contracts.
 - `LoadOlder`: paging and merging. No live thread was long enough to have older entries.
-- Items other than user, assistant, reasoning, command and notice: file changes, tools, plans,
+- Items other than user, assistant, reasoning, command and notice: file changes and their diffs, tools, plans,
   errors and the rest follow the contracts.
 - Sending while offline: messages wait and go out on reconnect.
 - `Options.remote`: never tried live.
@@ -52,11 +75,11 @@ blood build t3probe.main -o probe
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
-- Command and tool output the server leaves out of the stream (`getTurnItem`). Those entries say
-  "The server holds this output."; workspace preparation shows up this way.
 - New threads run in the project root. There is no worktree or branch choice in `model.Action`.
-- Snooze, thread groups, goals, forks, queued-message editing, provider sign-in, terminals, files
-  and git: not in the model contract yet.
+- Snooze, thread groups, goals, forks, provider sign-in, a file browser and git: not in the model
+  contract yet.
+- Terminals: an attach that failed is tried again only on reconnect, and very long pastes go in one write.
+- With several provider sessions in a thread, the last one alive is taken as the current one.
 - Subagent threads are hidden from the list, not nested.
 - Visits are marked for whichever thread is open, even when the window is in the background.
 - A message that fails to send stays as an entry with a "Not sent" notice. It does not return to

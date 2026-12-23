@@ -1,0 +1,213 @@
+/// What the server keeps out of a thread's rows until someone opens them: the output of commands
+/// and tools, and the text of file changes. The view names the entries it shows open; `step`
+/// compares that with what is here and asks for the rest. A command's output comes as a stream,
+/// so a running one is seen live. Everything else is one question, asked again when the item
+/// changes. No I/O.
+namespace t3desktop.client
+
+/// Questions out at once. "All changes in this thread" can want hundreds.
+const DETAILS_AT_ONCE: u64 = 4
+/// A command's output is cut to its last half when it grows past this.
+const OUTPUT_MAX: u64 = 524_288
+
+struct Detail {
+    /// The row's revision this was asked for.
+    revision: str = ""
+    asked: bool = false
+    /// The entries as the server holds them, once they came.
+    entries: Vec<t3desktop.model.Entry> = []
+    /// Why there is nothing to show, as a sentence.
+    trouble: str = ""
+    /// A command's output: `began` once the first of it came, `ended` when no more will.
+    stream: bool = false
+    began: bool = false
+    ended: bool = false
+    output: str = ""
+    cut: bool = false
+    /// Where the provider keeps the whole output, when it handed over a part.
+    log: Option<str> = .None
+}
+
+pub struct Details {
+    thread: str = ""
+    wanted: Vec<str> = []
+    items: Map<str, Detail> = Map.new()
+    /// Streams of rows that are closed or in a thread that is.
+    ending: Vec<Topic> = []
+}
+
+/// The entries of `thread_id` whose detail is on screen now.
+pub fn Store.show_detail(mut s: Store, thread_id: str, entries: Vec<str>) {
+    let open_id = if s.open is .Some(o) { o.id.clone() } else { "" }
+    if open_id != thread_id { return }
+    s.details.enter(thread_id)
+    s.details.wanted = entries.clone()
+}
+
+/// Forgets the thread before this one.
+fn Details.enter(mut d: Details, thread_id: str) {
+    if d.thread == thread_id { return }
+    for id in d.items.keys() {
+        if d.items.get_view_str(id) is .Some(i) { if i.stream && i.asked { d.ending.push(.Output { thread_id: d.thread.clone(), id: id.clone() }) } }
+    }
+    d.items.clear()
+    d.wanted.clear()
+    d.thread = thread_id.clone()
+}
+
+/// What has to be asked or ended now. Call it whenever something changed; it repeats nothing.
+pub fn Store.load_details(mut s: Store) -> Vec<Out> {
+    let open_id = if s.open is .Some(o) { o.id.clone() } else { "" }
+    s.details.enter(open_id)
+    let out: Vec<Out> = []
+    for topic in std.mem.replace(mut s.details.ending, []) { out.push(.End(topic.clone())) }
+    if s.details.wanted.len() == 0 && s.details.items.len() == 0 { return out }
+    let .Some(open) = s.open else { return out }
+    let held: Map<str, u64> = Map.new()
+    for i in 0..open.rows.len() { if open.rows[i].held { held.insert(open.rows[i].id.clone(), i) } }
+    let wanted: Vec<(str, u64)> = []
+    let names: Map<str, bool> = Map.new()
+    for entry in s.details.wanted {
+        let id = entry.clone()
+        // One file of several: the row is named by what comes before the last slash.
+        if !held.contains_str(id) { id = entry[..entry.rfind("/") ?? continue].clone() }
+        let at = held.lookup_str(id) ?? continue
+        if names.contains_str(id) { continue }
+        names.insert(id.clone(), true)
+        wanted.push((id, at))
+    }
+    let busy: u64 = 0
+    for id in s.details.items.keys() {
+        let (asked, stream, trouble, ended) = if s.details.items.get_view_str(id) is .Some(i) { (i.asked, i.stream, i.trouble.len() > 0, i.ended) } else { continue }
+        if names.contains_str(id) { if asked && !stream { busy += 1 }; continue }
+        if stream && asked { out.push(.End(.Output { thread_id: open_id.clone(), id: id.clone() })) }
+        // Closing and opening again is how a person retries. Finished output is kept.
+        if trouble || (stream && !ended) { let _ = s.details.items.remove(id) ?? continue } else if asked && !stream { busy += 1 }
+    }
+    for (id, at) in wanted {
+        let row = open.rows[at]
+        let have = s.details.items.lookup_str(id)
+        if have is .Some(d) { if d.asked || d.ended || d.revision == row.revision { continue } }
+        let place = "\"threadId\":${quoted(row.source_thread)},\"itemId\":${quoted(row.source_item)}"
+        let next = have ?? Detail {}
+        if row.kind == "command_execution" && s.output_streams {
+            next.stream = true
+            out.push(.Rpc { topic: .Output { thread_id: open_id.clone(), id: id.clone() }, tag: "orchestration.subscribeCommandOutput", payload: "{$place}" })
+        } else {
+            if busy >= DETAILS_AT_ONCE { continue }
+            busy += 1
+            next.revision = row.revision.clone()
+            out.push(.Rpc { topic: .Detail { thread_id: open_id.clone(), id: id.clone() }, tag: "orchestration.getTurnItem", payload: "{$place,\"revision\":${quoted(row.revision)}}" })
+        }
+        next.asked = true
+        next.trouble = ""
+        s.details.items.insert(id.clone(), move next)
+    }
+    out
+}
+
+/// The server's answer about one row.
+pub fn Details.answered(mut d: Details, thread_id: str, id: str, value: str) {
+    if d.thread != thread_id { return }
+    let item: Detail = d.items.lookup_str(id) ?? return
+    item.asked = false
+    let row: Option<Row> = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(value))
+        if c.opt_field("item")? is .Some(i) { read_row(i, false) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+    if row is .Some(r) { item.entries = r.entries.clone(); item.trouble = "" } else { item.entries = []; item.trouble = "Output is no longer available." }
+    d.items.insert(id.clone(), item)
+}
+
+pub fn Details.failed(mut d: Details, thread_id: str, id: str, why: str) {
+    if d.thread != thread_id { return }
+    let item: Detail = d.items.lookup_str(id) ?? return
+    item.asked = false
+    item.ended = item.stream
+    item.trouble = "The output could not be loaded. $why"
+    d.items.insert(id.clone(), item)
+}
+
+/// One chunk of a command's output.
+pub fn Details.output(mut d: Details, thread_id: str, id: str, values: str) {
+    if d.thread != thread_id { return }
+    let i = d.items.index_of_str_opt(id) ?? return
+    let slots = d.items.values_view_mut()
+    let read = try { slots[i].take(std.json.Cursor.new(std.bytes.of_str(values)))?; true } catch { std.json.Bad { .. } => false }
+    if !read { slots[i].trouble = "The output could not be read." }
+}
+
+fn Detail.take(mut d: Detail, c: std.json.Cursor) fails { std.json.Bad } {
+    let frames = c
+    while frames.next_elem()? is .Some(f) {
+        let new = text(f, "text")?
+        if text(f, "kind")? == "replace" { d.output = new; d.cut = f.bool_or("truncated", false)? } else {
+            d.output.push(new)
+            if f.bool_or("truncated", false)? { d.cut = true }
+        }
+        if d.output.len() > OUTPUT_MAX {
+            let from = d.output.floor_char_boundary(d.output.len() - OUTPUT_MAX / 2)
+            while from < d.output.len() && d.output.byte(from) != '\n' { from += 1 }
+            // One endless line is cut where it is.
+            if from + 1 >= d.output.len() { from = d.output.floor_char_boundary(d.output.len() - OUTPUT_MAX / 2) } else { from += 1 }
+            d.output = d.output[from..].clone()
+            d.cut = true
+        }
+        // Null says that a part is missing and nobody knows where the rest is.
+        d.log = if f.opt_field("savedOutputPath")? is .Some(_) { .Some(text(f, "savedOutputPath")?) } else { .None }
+        d.began = true
+        if !f.bool_or("running", true)? { d.ended = true }
+    }
+}
+
+/// The server closed a command's stream.
+pub fn Details.closed(mut d: Details, thread_id: str, id: str) {
+    if d.thread != thread_id { return }
+    let i = d.items.index_of_str_opt(id) ?? return
+    let slots = d.items.values_view_mut()
+    slots[i].asked = false
+    slots[i].began = true
+    slots[i].ended = true
+}
+
+/// A lost socket: what was on its way is asked again, and shown output stays until it comes.
+pub fn Details.disconnected(mut d: Details) {
+    d.ending.clear()
+    for id in d.items.keys() {
+        let item: Detail = d.items.lookup_str(id) ?? continue
+        if !item.asked && item.trouble.len() == 0 { continue }
+        let empty = item.entries.len() == 0 && !item.began
+        item.asked = false
+        item.revision = "-"
+        if empty || item.trouble.len() > 0 { let _ = d.items.remove(id) ?? continue } else { d.items.insert(id.clone(), move item) }
+    }
+}
+
+fn Detail.whole_output(d: Detail) -> str {
+    let out = if d.cut { "Earlier output not shown\n${d.output}" } else { d.output.clone() }
+    if d.log is .Some(path) {
+        if out.len() > 0 && !out.ends_with("\n") { out.push("\n") }
+        out.push(if path.len() > 0 { "Output truncated. The whole output is in $path" } else { "Output truncated" })
+    }
+    out
+}
+
+/// Puts what is here into an entry of a held row.
+fn Details.fill(d: Details, row_id: str, mut e: t3desktop.model.Entry) {
+    let .Some(item) = d.items.get_view_str(row_id) else { e.detail = .Held; return }
+    if item.trouble.len() > 0 { e.detail = .Failed(item.trouble.clone()); return }
+    if item.stream {
+        if !item.began { e.detail = .Loading; return }
+        e.detail = .Loaded
+        if e.body.clone() is .Command { command, running, exit_code, .. } { e.body = .Command { command, output: item.whole_output(), running, exit_code } }
+        return
+    }
+    let i = item.entries.find_index(|x| x.id == e.id) ?? { e.detail = if item.asked { .Loading } else { .Loaded }; return }
+    e.detail = .Loaded
+    match (e.body.clone(), item.entries[i].body.clone()) {
+        (.Command { command, running, exit_code, .. }, .Command { output, .. }) => e.body = .Command { command, output, running, exit_code }
+        (.Tool { name, running, failed, .. }, .Tool { input, output, .. }) => e.body = .Tool { name, input, output, running, failed }
+        (.FileChange { path, running, .. }, .FileChange { diff, .. }) => e.body = .FileChange { path, diff, running }
+        _ => ()
+    }
+}
