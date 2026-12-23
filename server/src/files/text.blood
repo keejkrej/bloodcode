@@ -1,0 +1,181 @@
+/// Reads and writes the text files of a workspace, and nothing outside it.
+namespace t3.files
+
+const READ_LIMIT: u64 = 1048576
+const COMPARE_LIMIT: u64 = 8388608
+
+/// Why a file call failed, as `ProjectFileFailure` and the error behind it.
+@derive(Eq, Show)
+struct Trouble { failure: str, name: str, message: str, resolved: Option<str> = .None, root: Option<str> = .None, step: str = "", at: str = "" }
+
+fn Trouble.json(t: Trouble, writing: bool, cwd: str, path: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", if writing { "ProjectWriteFileError" } else { "ProjectReadFileError" })
+    o.text("cwd", cwd)
+    o.text("relativePath", path)
+    o.text("failure", t.failure)
+    o.opt("resolvedPath", t.resolved)
+    o.opt("resolvedWorkspaceRoot", t.root)
+    if !t.step.is_empty() { o.text("operation", t.step); o.text("operationPath", t.at) }
+    o.text("message", "Failed to ${if writing { "write" } else { "read" }} workspace file '$path' in '$cwd'.")
+    let cause = t3.provider.js.Obj.new()
+    cause.text("name", t.name)
+    cause.text("message", t.message)
+    o.raw("cause", cause.done())
+    o.done()
+}
+
+fn outside(path: str) -> Trouble { Trouble { failure: "workspace_path_outside_root", name: "WorkspacePathOutsideRootError", message: "Workspace file path must be relative to the project root: $path" } }
+
+fn broken(step: str, at: str, resolved: str, path: str, cwd: str) -> Trouble {
+    Trouble { failure: "operation_failed", name: "WorkspaceFileSystemOperationError", message: "Workspace file operation '$step' failed at '$at' for resolved path '$resolved' (requested as '$path' in '$cwd').", resolved: .Some(resolved.clone()), step: step.clone(), at: at.clone() }
+}
+
+/// Whether `path` is `root` or lies below it. Both must be free of links and `..`.
+pub fn within(path: str, root: str) -> bool { path == root || root == "/" || path.starts_with("$root/") }
+
+/// Where a path of a workspace really is.
+@derive(Eq, Show)
+struct Spot { root: str, relative: str, real: str, named: str, exists: bool }
+
+/// Files of the server that hold credentials: no client may read them, whatever their path.
+fn internal(home: str, real: str) -> bool needs { std.sys.Fs } {
+    let state = (try std.sys.Fs.resolve(std.path.join(home, "userdata"))).ok() ?? return false
+    if within(real, "$state/secrets") || within(real, "/dev/fd") { return true }
+    real.starts_with("$state/") && real[state.len() + 1..real.len()].contains(".sqlite") && !real[state.len() + 1..real.len()].contains("/")
+}
+
+/// Finds `path` in the workspace `cwd`. A path that leaves it fails, by `..`, by being absolute
+/// or by a link on the way.
+fn locate(cwd: str, path: str) -> Spot needs { std.sys.Fs } fails { Trouble } {
+    let base = std.path.normalize(cwd)
+    // A client can hold the absolute path of a workspace file, such as one from an agent's message.
+    let wanted = if path.starts_with("/") { std.path.normalize(path) } else { std.path.normalize("$base/$path") }
+    if !cwd.starts_with("/") || path.contains("\0") || wanted == base || !within(wanted, base) { fail outside(path) }
+    let relative = t3.vcs.own(wanted[if base == "/" { 1 } else { base.len() + 1 }..wanted.len()])
+    let root = (try std.sys.Fs.resolve(base)).ok() ?? ""
+    if root.is_empty() || !t3.vcs.is_dir(root) { fail broken("realpath-workspace-root", cwd, wanted, path, cwd) }
+    let named = std.path.join(root, relative)
+    let real = match (try std.sys.Fs.resolve(named)) { .Ok(r) => r, .Err(_) => fail broken("realpath-target", wanted, wanted, path, cwd) }
+    if !within(real, root) || real == root {
+        fail Trouble { failure: "resolved_path_outside_root", name: "WorkspaceFilePathEscapeError", message: "Workspace file '$path' resolves outside workspace root '$cwd': $real", resolved: .Some(real.clone()), root: .Some(root.clone()) }
+    }
+    Spot { root, relative, real, named, exists: (try std.sys.Fs.exists(real)).ok() ?? false }
+}
+
+/// A file's text, or why it has none. `whole` is false when it was longer than `limit`.
+struct Text { text: str, size: u64, whole: bool }
+
+fn load(real: str, limit: u64) -> Option<Text> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(real, .ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = std.sys.Fs.stat_fd(fd)?
+    let into = std.bytes.Bytes.new()
+    while into.len() < limit + 1 {
+        if std.sys.Fs.read_at(fd, into.len(), std.num.min<u64>(limit + 1 - into.len(), 262144), mut into)? == 0 { break }
+    }
+    let bytes = into.view_of()
+    let whole = bytes.len <= limit
+    let end = std.num.min<u64>(bytes.len, limit)
+    if !whole { while end > 0 && (bytes[end] & 0xC0) == 0x80 { end -= 1 } }
+    for b in bytes[0..end] { if b == 0 { return .None } }
+    let text = (try std.text.from_utf8_slice(bytes[0..end])).ok() ?? return .None
+    .Some(Text { text: t3.vcs.own(text), size: if whole { end } else { std.num.max<u64>(st.len, end) }, whole })
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(s) { s.kind is .File } else { false } }
+
+const BOM: str = "\u{feff}"
+
+fn without_bom(s: str) -> str { if s.starts_with(BOM) { t3.vcs.own(s[BOM.len()..s.len()]) } else { s.clone() } }
+
+/// `projects.readFile`.
+fn read_file(home: str, v: std.json.Value) -> str needs { std.sys.Fs } fails { Trouble } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let path = t3.provider.js.text(v, "relativePath")
+    let optional = t3.provider.js.flag(v, "allowMissing")
+    let missing = "{\"relativePath\":${t3.provider.js.q(path)},\"contents\":\"\",\"byteLength\":0,\"truncated\":false,\"exists\":false}"
+    if optional && !((try std.sys.Fs.exists(cwd)).ok() ?? true) && !path.contains("..") { return missing }
+    let spot = locate(cwd, path)?
+    if internal(home, spot.real) { fail outside(path) }
+    if !spot.exists {
+        if optional { return missing }
+        fail broken("realpath-target", spot.named, spot.named, path, cwd)
+    }
+    if !is_file(spot.real) { fail Trouble { failure: "path_not_file", name: "WorkspacePathNotFileError", message: "Workspace path '$path' in '$cwd' is not a file: ${spot.real}", resolved: .Some(spot.real.clone()) } }
+    let got = match (try load(spot.real, READ_LIMIT)) { .Ok(t) => t, .Err(_) => fail broken("open", spot.real, spot.real, path, cwd) }
+    let t = got ?? fail Trouble { failure: "binary_file", name: "WorkspaceBinaryFileError", message: "Workspace file '$path' in '$cwd' is binary and cannot be previewed as text.", resolved: .Some(spot.real.clone()) }
+    let o = t3.provider.js.Obj.new()
+    o.text("relativePath", if path.starts_with("/") { path } else { spot.relative })
+    o.text("contents", without_bom(t.text))
+    o.int("byteLength", t.size.to_i64())
+    o.flag("truncated", !t.whole)
+    o.done()
+}
+
+fn has(dir: str, name: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists("$dir/$name")).ok() ?? true }
+
+/// Whether writing at `path` could change what git runs or stores: anything in a `.git`, and in a
+/// bare repository under any name.
+fn in_git_folder(path: str) -> bool needs { std.sys.Fs } {
+    for part in path.split("/") { if std.text.lower(part) == ".git" { return true } }
+    let dir = std.path.normalize("$path/..")
+    while true {
+        if has(dir, "HEAD") && (has(dir, "commondir") || (has(dir, "objects") && has(dir, "refs"))) { return true }
+        if dir == "/" || is_file("$dir/.git") { return false }
+        dir = std.path.normalize("$dir/..")
+    }
+    false
+}
+
+/// Names a file's text, so that a save can say which one it was made from. JavaScript counts
+/// UTF-16 units.
+fn revision(s: str) -> str { "${units(s)}:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(s)))}" }
+
+fn units(s: str) -> u64 {
+    let n: u64 = 0
+    for ch in s.chars() { n += if ch > 0xffff { 2 } else { 1 } }
+    n
+}
+
+/// `projects.writeFile`, for a `cwd` already known to be a workspace.
+fn write_file(v: std.json.Value) -> str needs { std.sys.Fs } fails { Trouble } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let path = t3.provider.js.text(v, "relativePath")
+    if path.starts_with("/") { fail outside(path) }
+    let spot = locate(cwd, path)?
+    if in_git_folder(spot.real) || in_git_folder(spot.named) {
+        fail Trouble { failure: "resolved_path_outside_root", name: "WorkspaceFilePathEscapeError", message: "Workspace file '$path' resolves outside workspace root '$cwd': ${spot.real}", resolved: .Some(spot.real.clone()), root: .Some(spot.root.clone()) }
+    }
+    if spot.exists && !is_file(spot.real) { fail broken("write-file", spot.real, spot.real, path, cwd) }
+    let contents = t3.provider.js.text(v, "contents")
+    let old: Option<str> = .None
+    if spot.exists { if (try load(spot.real, COMPARE_LIMIT)) is .Ok(.Some(t)) { if t.whole { old = .Some(t.text.clone()) } } }
+    if t3.provider.js.has(v, "ifRevisions") {
+        let accepted = t3.provider.js.texts(v, "ifRevisions")
+        accepted.push(revision(contents))
+        let ok = if old is .Some(o) { let now = revision(without_bom(o)); accepted.any({ a => a == now }) } else { false }
+        if !ok { fail Trouble { failure: "changed_on_disk", name: "WorkspaceFileChangedError", message: "Workspace file '$path' in '$cwd' changed on disk and was not written: ${spot.real}", resolved: .Some(spot.real.clone()) } }
+    }
+    let keep = if old is .Some(o) { o.starts_with(BOM) && !contents.starts_with(BOM) } else { false }
+    let parent = std.path.normalize("${spot.real}/..")
+    if (try std.sys.Fs.make_dir_all(parent)).is_err() { fail broken("make-directory", parent, spot.real, path, cwd) }
+    // Folders made meanwhile by someone else could be links; look again before writing.
+    if (try std.sys.Fs.resolve(parent)).ok() is .Some(p) { if p != parent { fail broken("realpath-target", parent, spot.real, path, cwd) } }
+    match (try save(spot.real, if keep { "$BOM$contents" } else { contents })) { .Ok(_) => {}, .Err(_) => fail broken("write-file", spot.real, spot.real, path, cwd) }
+    "{\"relativePath\":${t3.provider.js.q(spot.relative)}}"
+}
+
+/// Overwrites in place, so that the file keeps its mode and its other names.
+fn save(real: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(real, .ReadWriteCreateNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.of_str(text)
+    let _ = std.sys.Fs.write_at(fd, 0, bytes)?
+    std.sys.Fs.truncate(fd, text.len())?
+}
+
+test "a revision counts UTF-16 units" {
+    assert revision("a😀").starts_with("3:") && revision("").starts_with("0:e3b0c442")
+    assert within("/a/b", "/a") && within("/a", "/a") && !within("/ab", "/a") && within("/x", "/")
+}

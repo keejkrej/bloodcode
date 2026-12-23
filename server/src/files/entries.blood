@@ -1,0 +1,237 @@
+/// Lists and searches the files of a workspace by name.
+namespace t3.files
+
+const MOST_ENTRIES: u64 = 25000
+const MOST_IGNORED: u64 = 200
+
+@derive(Eq, Show)
+struct Entry { path: str, dir: bool = false, ignored: bool = false }
+
+fn Entry.json(e: Entry) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("path", e.path)
+    o.text("kind", if e.dir { "directory" } else { "file" })
+    if e.ignored { o.flag("ignored", true) }
+    o.done()
+}
+
+fn entries_json(list: Vec<Entry>, truncated: bool) -> str {
+    let all: Vec<str> = []
+    for e in list { all.push(e.json()) }
+    "{\"entries\":${t3.provider.js.array(all)},\"truncated\":$truncated}"
+}
+
+/// A failure to use the workspace itself.
+@derive(Eq, Show)
+struct NoRoot { failure: str, root: str, name: str, message: str, detail: str = "" }
+
+fn NoRoot.json(n: NoRoot, tag: str, v: std.json.Value) -> str {
+    let o = t3.provider.js.Obj.new()
+    let cwd = t3.provider.js.text(v, "cwd")
+    o.text("_tag", tag)
+    o.text("cwd", cwd)
+    if tag != "ProjectListEntriesError" {
+        o.int("queryLength", units(t3.provider.js.text(v, "query")).to_i64())
+        o.int("limit", t3.provider.js.int(v, "limit") ?? 0)
+    }
+    o.text("failure", n.failure)
+    o.text("normalizedCwd", n.root)
+    if !n.detail.is_empty() { o.text("detail", n.detail) }
+    let what = match tag { "ProjectListEntriesError" => "list workspace entries", "ProjectSearchContentsError" => "search workspace contents", _ => "search workspace entries" }
+    o.text("message", "Failed to $what in '$cwd'.")
+    let cause = t3.provider.js.Obj.new()
+    cause.text("name", n.name)
+    cause.text("message", n.message)
+    o.raw("cause", cause.done())
+    o.done()
+}
+
+fn root_of(g: t3.vcs.Git, cwd: str) -> str needs { std.sys.Fs } fails { NoRoot } {
+    let root = std.path.normalize(if cwd == "~" { g.user_home.clone() } else if cwd.starts_with("~/") { std.path.join(g.user_home, t3.vcs.own(cwd[2..cwd.len()])) } else { cwd.clone() })
+    if !root.starts_with("/") || !((try std.sys.Fs.exists(root)).ok() ?? false) { fail NoRoot { failure: "workspace_root_not_found", root: root.clone(), name: "WorkspaceRootNotExistsError", message: "Workspace root does not exist: $root" } }
+    if !t3.vcs.is_dir(root) { fail NoRoot { failure: "workspace_root_not_directory", root: root.clone(), name: "WorkspaceRootNotDirectoryError", message: "Workspace root is not a directory: $root" } }
+    root
+}
+
+fn ls_files(g: t3.vcs.Git, root: str, more: Vec<str>) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs } {
+    let args = t3.vcs.hardened(["ls-files", "-z"])
+    for a in more { args.push(a.clone()) }
+    g.run(t3.vcs.Ask { op: "WorkspaceEntries.list", cwd: root.clone(), args, limit: 67108864 })
+}
+
+/// Every file git tracks or would track and the folders above them. Outside a repository, every
+/// file but those in `node_modules`.
+fn all_entries(g: t3.vcs.Git, root: str) -> (Vec<Entry>, bool) needs { std.sys.Process, std.sys.Fs } {
+    let tracked = ls_files(g, root, ["--stage"])
+    let found: Map<str, bool> = Map.new()
+    let cut = false
+    if tracked.ok() {
+        for r in t3.vcs.records(tracked.out) {
+            let parts = std.text.splitn(r, "\t", 2)
+            if parts.len() < 2 { continue }
+            // A link can lead to a folder, and a submodule is one.
+            let dir = if parts[0].starts_with("160000") { true } else if parts[0].starts_with("120000") {
+                let kind = link_kind(root, std.path.join(root, parts[1])) ?? continue
+                kind
+            } else { false }
+            found.insert(t3.vcs.own(parts[1]), dir)
+        }
+        let more = ls_files(g, root, ["--others", "--exclude-standard"])
+        for path in t3.vcs.records(more.out) { if path.ends_with("/") { found.insert(t3.vcs.own(path[0..path.len() - 1]), true) } else { found.insert(path.clone(), false) } }
+        for path in t3.vcs.records(ls_files(g, root, ["--deleted"]).out) { found.remove(path) }
+        cut = tracked.cut || more.cut
+    } else {
+        let waiting: Vec<str> = [""]
+        let next: u64 = 0
+        while next < waiting.len() && found.len() <= MOST_ENTRIES {
+            let at = waiting[next].clone()
+            next += 1
+            for e in (try std.sys.Fs.list(std.path.join(root, at))).ok() ?? [] {
+                if e.name == ".git" || e.name == "node_modules" { continue }
+                let path = if at.is_empty() { e.name.clone() } else { "$at/${e.name}" }
+                match e.kind {
+                    .File => { found.insert(path, false) }
+                    .Dir => { found.insert(path.clone(), true); waiting.push(path.clone()) }
+                    .Symlink => { if link_kind(root, std.path.join(root, path)) is .Some(d) { found.insert(path, d) } }
+                    .Other => {}
+                }
+            }
+        }
+    }
+    let out: Vec<Entry> = []
+    let seen: Map<str, bool> = Map.new()
+    for path in found.keys() {
+        out.push(Entry { path: path.clone(), dir: found.lookup(path) ?? false })
+        let up = t3.vcs.own(path)
+        while (try up.rfind("/")).ok() is .Some(cut_at) {
+            up = t3.vcs.own(up[0..cut_at])
+            if seen.contains(up) { break }
+            seen.insert(up.clone(), true)
+            if found.lookup(up) is .None { out.push(Entry { path: up.clone(), dir: true }) }
+        }
+    }
+    out.sort_by({ a, b => match std.text.lower(a.path).cmp(std.text.lower(b.path)) { .Equal => a.path.cmp(b.path), o => o } })
+    if out.len() > MOST_ENTRIES { out.truncate(MOST_ENTRIES); cut = true }
+    (out, cut)
+}
+
+/// Whether a link leads to a folder, or nothing for one that leads out of the workspace or nowhere.
+fn link_kind(root: str, path: str) -> Option<bool> needs { std.sys.Fs } {
+    let real_root = (try std.sys.Fs.resolve(root)).ok() ?? return .None
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? return .None
+    if !within(real, real_root) || real.contains("/.git/") || real.ends_with("/.git") { return .None }
+    let st = (try std.sys.Fs.stat(real)).ok() ?? return .None
+    match st.kind { .Dir => .Some(true), .File => .Some(false), _ => .None }
+}
+
+/// `projects.listEntries`: everything, or one folder with its ignored files marked.
+fn list_entries(g: t3.vcs.Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { NoRoot } {
+    let root = root_of(g, t3.provider.js.text(v, "cwd"))?
+    let asked = t3.provider.js.opt_text(v, "directoryPath")
+    if asked is .None {
+        let (all, cut) = all_entries(g, root)
+        return entries_json(all, cut)
+    }
+    let folder = asked ?? ""
+    let full = std.path.normalize("$root/$folder")
+    let refuse = NoRoot { failure: "directory_list_failed", root: root.clone(), name: "WorkspaceEntriesReadDirectoryError", message: "Failed to read workspace directory '$full' while browsing '$folder' from '$root'.", detail: "Failed to read workspace directory '$full' while browsing '$folder' from '$root'." }
+    let real = (try std.sys.Fs.resolve(full)).ok() ?? ""
+    let real_root = (try std.sys.Fs.resolve(root)).ok() ?? ""
+    let hidden = false
+    for part in folder.split("/") { if part == ".git" { hidden = true } }
+    if folder.starts_with("/") || !within(full, root) || !within(real, real_root) || hidden || !t3.vcs.is_dir(real) { fail refuse }
+    let children = match (try std.sys.Fs.list(real)) { .Ok(c) => c, .Err(_) => fail refuse }
+    let at = if full == root { "" } else { "${full[root.len() + 1..full.len()]}/" }
+    let out: Vec<Entry> = []
+    let names = ""
+    for c in children {
+        if c.name == ".git" { continue }
+        let dir = match c.kind { .Dir => true, .File => false, .Other => continue, .Symlink => {
+            let kind = link_kind(root, std.path.join(real, c.name)) ?? continue
+            // A link to a folder above it would let "expand all" go round forever.
+            if kind { let to = (try std.sys.Fs.resolve(std.path.join(real, c.name))).ok() ?? continue; if within(real, to) { continue } }
+            kind
+        } }
+        out.push(Entry { path: "$at${c.name}", dir })
+        names.push("./$at${c.name}\0")
+    }
+    if !names.is_empty() {
+        let r = g.run(t3.vcs.Ask { op: "WorkspaceEntries.list", cwd: root.clone(), args: t3.vcs.hardened(["check-ignore", "-z", "--stdin"]), input: .Some(names) })
+        if r.ok() {
+            let ignored: Map<str, bool> = Map.new()
+            for p in t3.vcs.records(r.out) { ignored.insert(if p.starts_with("./") { t3.vcs.own(p[2..p.len()]) } else { p.clone() }, true) }
+            for n in 0..out.len() { if ignored.contains(out[n].path) { out[n].ignored = true } }
+        }
+    }
+    entries_json(out, false)
+}
+
+/// `projects.listIgnoredFiles`: files such as `.env` that a new worktree would lack. Folders that
+/// hold nothing but ignored files stay out.
+fn list_ignored(g: t3.vcs.Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { NoRoot } {
+    let root = root_of(g, t3.provider.js.text(v, "cwd"))?
+    let query = std.text.lower(t3.provider.js.text(v, "query").trim())
+    let r = g.run(t3.vcs.Ask { op: "WorkspaceEntries.listIgnoredFiles", cwd: root.clone(), args: t3.vcs.hardened(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "--no-empty-directory", "-z"]), seconds: 10 })
+    let paths: Vec<str> = []
+    if r.ok() { for p in t3.vcs.records(r.out) { if !p.ends_with("/") && std.text.lower(p).contains(query) { paths.push(p.clone()) } } }
+    paths.sort_by({ a, b => a.cmp(b) })
+    let cut = r.cut || paths.len() > MOST_IGNORED
+    if paths.len() > MOST_IGNORED { paths.truncate(MOST_IGNORED) }
+    let files: Vec<str> = []
+    for p in paths {
+        if (try std.sys.Fs.stat(std.path.join(root, p))).ok() is .Some(s) { if s.kind is .File { files.push("{\"path\":${t3.provider.js.q(p)},\"byteLength\":${s.len}}") } }
+    }
+    "{\"files\":${t3.provider.js.array(files)},\"truncated\":$cut}"
+}
+
+/// How well a path answers a query, higher is better, or `None` when it does not. Every word of
+/// the query has to occur; letters of a single word may be apart, as in `srvmain`.
+fn rank(path: str, words: Vec<str>) -> Option<i64> {
+    let low = std.text.lower(path)
+    let name = if (try low.rfind("/")).ok() is .Some(i) { t3.vcs.own(low[i + 1..low.len()]) } else { low.clone() }
+    let score: i64 = 0
+    for w in words {
+        score += if name == w { 1000 } else if name.starts_with(w) { 700 } else if name.contains(w) { 500 } else if low.contains(w) { 300 } else {
+            let rest = w.chars()
+            let want = rest.next()
+            for ch in low.chars() { if want is .Some(x) { if ch == x { want = rest.next() } } else { break } }
+            if want is .Some(_) || w.len() < 3 { return .None }
+            50
+        }
+    }
+    .Some(score - std.num.min<i64>(low.len().to_i64(), 200) / 4)
+}
+
+fn is_image(path: str) -> bool {
+    let low = std.text.lower(path)
+    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg", ".ico", ".bmp"].any({ e => low.ends_with(e) })
+}
+
+/// `projects.searchEntries`.
+fn search_entries(g: t3.vcs.Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { NoRoot } {
+    let root = root_of(g, t3.provider.js.text(v, "cwd"))?
+    let query = std.text.lower(t3.provider.js.text(v, "query").trim())
+    for start in ["@", "./"] { if query.starts_with(start) { query = t3.vcs.own(query[start.len()..query.len()]) } }
+    let words: Vec<str> = []
+    for w in query.split(" ") { if !w.is_empty() { words.push(t3.vcs.own(w)) } }
+    let limit = std.num.max<i64>(t3.provider.js.int(v, "limit") ?? 50, 1).to_u64()
+    let kind = t3.provider.js.text(v, "kind")
+    let images = t3.provider.js.flag(v, "imageOnly")
+    let (all, cut) = all_entries(g, root)
+    let hits: Vec<(i64, Entry)> = []
+    for e in all {
+        if (kind == "file" && e.dir) || (kind == "directory" && !e.dir) || (images && (e.dir || !is_image(e.path))) { continue }
+        if rank(e.path, words) is .Some(score) { hits.push((score, e.clone())) }
+    }
+    hits.sort_by({ a, b => match b.0.cmp(a.0) { .Equal => a.1.path.cmp(b.1.path), o => o } })
+    let out: Vec<Entry> = []
+    for h in hits { if out.len() < limit { out.push(h.1.clone()) } }
+    entries_json(out, cut || hits.len() > limit)
+}
+
+test "names match by word, start and letters" {
+    assert (rank("server/src/main.blood", ["main"]) ?? 0) > (rank("server/main/x.txt", ["main"]) ?? 0)
+    assert (rank("a.txt", ["a.txt"]) ?? 0) > (rank("aa.txt", ["a.txt"]) ?? 0)
+    assert rank("server/main.rs", ["srvmain"]) is .Some(_) && rank("server/main.rs", ["zz"]) is .None && rank("a", []) is .Some(_)
+    assert rank("src/a b/c.rs", ["src", "c.rs"]) is .Some(_)
+}

@@ -1,0 +1,148 @@
+/// `projects.searchContents`, by `git grep`, which also searches folders without a repository.
+namespace t3.files
+
+const LINE_UNITS: u64 = 512
+const MOST_PER_FILE: u64 = 100
+
+struct Hit { path: str, line: u64, column: u64, text: str }
+
+/// Reads `path NUL line NUL column NUL match` records of `git grep -z -o --column`.
+fn parse_hits(out: str) -> Vec<Hit> {
+    let hits: Vec<Hit> = []
+    for row in out.split("\n") {
+        let parts = std.text.splitn(row, "\0", 4)
+        // A match can hold no newline, so any other row is the rest of an unusual file name.
+        if parts.len() != 4 || parts[3].is_empty() { continue }
+        let line = (try std.num.parse_i64(parts[1])).ok() ?? continue
+        let column = (try std.num.parse_i64(parts[2])).ok() ?? continue
+        if line < 1 || column < 1 { continue }
+        hits.push(Hit { path: t3.vcs.own(parts[0]), line: line.to_u64(), column: column.to_u64() - 1, text: t3.vcs.own(parts[3]) })
+    }
+    hits
+}
+
+/// The lines asked for, which are in order, from a file that may be long.
+fn lines_of(path: str, wanted: Vec<u64>) -> Map<u64, str> needs { std.sys.Fs } {
+    let out: Map<u64, str> = Map.new()
+    let text = if (try load(path, 10485760)) is .Ok(.Some(t)) { t.text } else { return out }
+    let n: u64 = 0
+    let at: u64 = 0
+    for line in text.split("\n") {
+        n += 1
+        if at >= wanted.len() { break }
+        if n == wanted[at] {
+            out.insert(n, t3.vcs.own(if line.ends_with("\r") { line[0..line.len() - 1] } else { line }))
+            at += 1
+        }
+    }
+    out
+}
+
+/// The rest of a line, or nothing where the file changed meanwhile and `at` splits a letter.
+fn own_from(line: str, at: u64) -> str { if at >= line.len() || (std.bytes.of_str(line)[at] & 0xC0) == 0x80 { "" } else { t3.vcs.own(line[at..line.len()]) } }
+
+/// UTF-16 units before byte `end` of a line, which is how the client counts.
+fn units_before(line: str, end: u64) -> u64 {
+    let n: u64 = 0
+    let at: u64 = 0
+    for ch in line.chars() {
+        if at >= end { break }
+        let c = ch
+        at += if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+        n += if c > 0xffff { 2 } else { 1 }
+    }
+    n
+}
+
+fn first_units(line: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for ch in line.chars() {
+        n += if ch > 0xffff { 2 } else { 1 }
+        if n > most { break }
+        out.push_scalar(ch)
+    }
+    out
+}
+
+fn grep(g: t3.vcs.Git, root: str, v: std.json.Value, regex: bool) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs } {
+    let repo = g.place(root) is .Some(_)
+    let args = t3.vcs.hardened(["-c", "grep.patternType=default", "-c", "grep.fullName=false", "grep", "-n", "-I", "-z", "-o", "--column", "--no-color", "--threads=2"])
+    if repo { args.push("--untracked") } else { args.push("--no-index"); args.push("--exclude-standard") }
+    if !t3.provider.js.flag(v, "caseSensitive") { args.push("-i") }
+    if t3.provider.js.flag(v, "wholeWord") { args.push("-w") }
+    args.push(if regex { "-P" } else { "-F" })
+    args.push("-e")
+    args.push(t3.provider.js.text(v, "query"))
+    args.push("--")
+    args.push(".")
+    g.run(t3.vcs.Ask { op: "WorkspaceSearchIndex.searchContents", cwd: root.clone(), args, limit: 4194304, seconds: 20 })
+}
+
+fn search_contents(g: t3.vcs.Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { NoRoot } {
+    let root = root_of(g, t3.provider.js.text(v, "cwd"))?
+    let query = t3.provider.js.text(v, "query")
+    let limit = std.num.max<i64>(t3.provider.js.int(v, "limit") ?? 100, 1).to_u64()
+    let regex = t3.provider.js.flag(v, "useRegex")
+    // A line break cannot be in a line; git would take it for a second pattern.
+    if query.contains("\n") || query.contains("\0") { return "{\"matches\":[],\"truncated\":false}" }
+    let r = grep(g, root, v, regex)
+    let fallback: Option<str> = .None
+    if regex && r.code > 1 {
+        fallback = .Some(t3.vcs.own(std.text.replace(std.text.splitn(r.err, "\n", 2)[0], "fatal: ", "").trim()))
+        r = grep(g, root, v, false)
+    }
+    if r.code > 1 || (r.code < 0 && !r.cut) {
+        fail NoRoot { failure: "search_index_search_failed", root: root.clone(), name: "WorkspaceSearchIndexSearchFailed", message: "Failed to search workspace contents in '$root'.", detail: "git grep failed." }
+    }
+    let hits = parse_hits(r.out)
+    let cut = r.cut
+    let matches: Vec<str> = []
+    let n: u64 = 0
+    while n < hits.len() {
+        if matches.len() >= limit { cut = true; break }
+        let path = hits[n].path.clone()
+        let end = n
+        let numbers: Vec<u64> = []
+        while end < hits.len() && hits[end].path == path {
+            if numbers.is_empty() || numbers[numbers.len() - 1] != hits[end].line { numbers.push(hits[end].line) }
+            end += 1
+        }
+        let lines = lines_of(std.path.join(root, path), numbers)
+        let taken: u64 = 0
+        for number in numbers {
+            if matches.len() >= limit || taken >= MOST_PER_FILE { cut = true; break }
+            taken += 1
+            let line = lines.lookup(number) ?? ""
+            let ranges: Vec<str> = []
+            let done: Option<u64> = .None
+            for h in hits[n..end] {
+                if h.line != number { continue }
+                // Git counts the column right only for a line's first match.
+                let at = if done is .Some(d) { d + ((try own_from(line, d).find(h.text)).ok() ?? break) } else { h.column }
+                done = .Some(at + h.text.len())
+                let from = units_before(line, at)
+                let to = units_before(line, at + h.text.len())
+                if to <= LINE_UNITS && to > from { ranges.push("{\"start\":$from,\"end\":$to}") }
+            }
+            let o = t3.provider.js.Obj.new()
+            o.text("path", path)
+            o.int("lineNumber", number.to_i64())
+            o.text("lineContent", first_units(line, LINE_UNITS))
+            o.raw("matchRanges", t3.provider.js.array(ranges))
+            matches.push(o.done())
+        }
+        n = end
+    }
+    let o = t3.provider.js.Obj.new()
+    o.raw("matches", t3.provider.js.array(matches))
+    o.flag("truncated", cut)
+    o.opt("regexFallbackError", fallback)
+    o.done()
+}
+
+test "grep output and UTF-16 columns" {
+    let hits = parse_hits("a b.txt\0002\0003\0xy\na b.txt\0002\0009\0xy\nweird\nc\0\0001\0z\n")
+    assert hits.len() == 2 && hits[0].line == 2 && hits[0].column == 2 && hits[1].column == 8 && hits[0].text == "xy"
+    assert units_before("é😀x", 2) == 1 && units_before("é😀x", 6) == 3 && first_units("a😀b", 2) == "a"
+}
