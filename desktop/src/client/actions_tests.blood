@@ -1,0 +1,179 @@
+namespace t3desktop.client
+
+fn world() -> Store fails { std.json.Bad } {
+    let s = seen()?
+    s.shell_values(SHELL_TURN)?
+    s
+}
+
+fn act(mut s: Store, action: t3desktop.model.Action) -> Vec<Out>
+    needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } { s.act(action, true) }
+
+fn payload(out: Vec<Out>, i: u64) -> str {
+    if i < out.len() { if out[i] is .Rpc { payload: p, .. } { return p.clone() } }
+    "{}"
+}
+fn tag(out: Vec<Out>, i: u64) -> str {
+    if i < out.len() { if out[i] is .Rpc { tag: t, .. } { return t.clone() } }
+    ""
+}
+fn key(out: Vec<Out>, i: u64) -> str {
+    if i < out.len() { if out[i] is .Rpc { topic: .Command { key: k, .. }, .. } { return k.clone() } }
+    ""
+}
+fn member(json: str, name: str) -> str fails { std.json.Bad } { loose(std.json.Cursor.new(std.bytes.of_str(json)), name)? }
+
+test "each thread action is the original's command, shown before it is confirmed" {
+    provide { std.sys.Host } {
+        let s = world()?
+        let cases: Vec<(t3desktop.model.Action, str)> = [
+            (.Rename { thread_id: "thread-1", title: " New \"name\" " }, "thread.metadata.update"),
+            (.Pin { thread_id: "thread-1", on: true }, "thread.pin"),
+            (.Pin { thread_id: "thread-1", on: false }, "thread.unpin"),
+            (.Settle { thread_id: "thread-1", on: true }, "thread.settle"),
+            (.Settle { thread_id: "thread-1", on: false }, "thread.unsettle"),
+            (.SetModel { thread_id: "thread-1", instance_id: "codex", model: "m" }, "thread.model-selection.set"),
+            (.SetRuntimeMode { thread_id: "thread-1", mode: "approval-required" }, "thread.runtime-mode.set"),
+            (.SetInteractionMode { thread_id: "thread-1", mode: "plan" }, "thread.interaction-mode.set"),
+            (.Interrupt("thread-1"), "thread.stop"),
+            (.Archive("thread-1"), "thread.archive"),
+            (.Unarchive("thread-1"), "thread.unarchive"),
+        ]
+        let ids: Vec<str> = []
+        for (action, kind) in cases {
+            let out = act(mut s, action)
+            assert out.len() == 1 && tag(out, 0) == "orchestration.dispatchCommand"
+            assert member(payload(out, 0), "type")? == kind && member(payload(out, 0), "threadId")? == "thread-1"
+            ids.push(member(payload(out, 0), "commandId")?)
+        }
+        for i in 0..ids.len() { for j in 0..i { assert ids[i] != ids[j] } }
+        let t = s.view(1).threads[0].clone()
+        assert t.title == "New \"name\"" && t.model == "m" && t.provider == "codex" && t.interaction_mode == "plan" && !t.archived
+        assert act(mut s, .Delete("thread-1")).len() == 1 && s.view(2).threads.len() == 0
+    }
+}
+
+test "a refused command goes back and says why" {
+    provide { std.sys.Host } {
+        let s = world()?
+        let out = act(mut s, .Rename { thread_id: "thread-1", title: "X" })
+        s.failed(key(out, 0), "Rename", "No.")
+        assert s.view(1).threads[0].title == "New thread" && s.view(1).error == .Some("Rename failed. No.")
+        assert act(mut s, .DismissError).len() == 0 && s.view(2).error is .None
+    }
+}
+
+test "a new thread is a draft until its first message launches it" {
+    provide { std.sys.Host } {
+        let s = world()?
+        assert act(mut s, .NewThread { project_id: "project-1" }).len() == 0
+        let data = s.view(1)
+        let id = data.open_thread.clone() ?? ""
+        let draft = data.threads[0].clone()
+        assert draft.id == id && draft.model == "claude-haiku-4-5"
+        assert act(mut s, .SetModel { thread_id: id.clone(), instance_id: "codex", model: "gpt" }).len() == 0
+        let out = act(mut s, .Send { thread_id: id.clone(), text: "Fix  the\nbug", attachments: [] })
+        assert tag(out, 0) == "orchestration.launchThread"
+        let p = payload(out, 0)
+        assert member(p, "title")? == "Fix the bug" && member(p, "modelSelection")? == selection_json("codex", "gpt")
+        assert member(p, "threadId")? == id && member(p, "projectId")? == "project-1"
+        assert member(member(p, "initialMessage")?, "text")? == "Fix  the\nbug"
+        assert s.view(2).entries.len() == 1
+        s.failed(key(out, 0), "Send", "No.")
+        assert s.view(3).entries.len() == 2 && s.outbox.len() == 0
+        let again = act(mut s, .Send { thread_id: id.clone(), text: "Again", attachments: [] })
+        assert tag(again, 0) == "orchestration.launchThread" && s.view(4).entries.len() == 1
+    }
+}
+
+test "a message keeps its command id across a lost socket, and other commands are not repeated" {
+    provide { std.sys.Host } {
+        let s = world()?
+        let sent = act(mut s, .Send { thread_id: "thread-1", text: "hi", attachments: [] })
+        assert member(payload(sent, 0), "type")? == "message.dispatch" && member(payload(sent, 0), "deliveryIntent")? == "auto"
+        let renamed = act(mut s, .Rename { thread_id: "thread-1", title: "X" })
+        s.disconnected([.Shell, .Command { key: key(sent, 0), what: "Send" }, .Command { key: key(renamed, 0), what: "Rename" }])
+        assert s.view(1).threads[0].title == "New thread" && s.view(1).error is .Some(_)
+        let again = s.flush()
+        assert again == sent
+        assert s.flush().len() == 0
+        s.succeeded(key(sent, 0), 1)
+        s.disconnected([])
+        assert s.flush().len() == 0
+    }
+}
+
+test "offline, messages wait and other changes are refused" {
+    provide { std.sys.Host } {
+        let s = world()?
+        assert s.act(.Send { thread_id: "thread-1", text: "hi", attachments: [] }, false).len() == 0
+        assert s.act(.Archive("thread-1"), false).len() == 0
+        assert s.view(1).error is .Some(_) && !s.view(1).threads[0].archived
+        assert s.flush().len() == 1
+    }
+}
+
+test "answers wait for every question, and labels become values" {
+    provide { std.sys.Host } {
+        let s = Store { open: .Some(Open { id: "t" }) }
+        s.thread_values("t", r#"[{"kind":"snapshot","snapshotSequence":1,"projection":{"runs":[],"visibleTurnItems":[{"visibility":"local","item":{"id":"q","ordinal":1,"type":"user_input_request","status":"waiting","requestId":"r","questions":[{"id":"a","question":"Which?","options":[{"label":"One","value":"1"},{"label":"Two","value":"2"}],"multiSelect":true},{"id":"b","question":"Why?","options":[]}]}}]}}]"#)?
+        assert act(mut s, .Answer { thread_id: "t", request_id: "r\na", text: "One\nTwo" }).len() == 0
+        assert s.view(0).entries[0].body is .Question { resolved: true, .. }
+        let out = act(mut s, .Answer { thread_id: "t", request_id: "r\nb", text: "Because" })
+        assert member(payload(out, 0), "requestId")? == "r"
+        assert member(payload(out, 0), "answers")? == r#"{"a":["1","2"],"b":"Because"}"#
+        s.failed(key(out, 0), "Answer", "No.")
+        assert s.view(0).entries[0].body is .Question { resolved: false, .. }
+        let yes = act(mut s, .Approve { thread_id: "t", request_id: "z", decision: "acceptForSession" })
+        assert member(payload(yes, 0), "decision")? == "acceptForSession" && member(payload(yes, 0), "requestId")? == "z"
+    }
+}
+
+test "an attached file is uploaded before its message goes" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("attach")?
+        defer dir.close_quiet()
+        let path = dir.join("a b.png")?
+        std.sys.write_text(path, "xyz")?
+        let s = world()?
+        let first = s.act(.Send { thread_id: "thread-1", text: "look", attachments: [path] }, true)
+        assert first == [.Rpc { topic: .Upload { key: s.outbox[0].key.clone() }, tag: "attachments.createUploadUrl", payload: r#"{"type":"image","name":"a b.png","mimeType":"image/png","sizeBytes":3}"# }]
+        assert s.flush().len() == 0
+        s.outbox[0].files[0].id = "att-1"
+        s.outbox[0].sent = false
+        assert member(payload(s.flush(), 0), "attachments")? == r#"[{"type":"image","id":"att-1","name":"a b.png","mimeType":"image/png","sizeBytes":3}]"#
+        assert s.act(.Send { thread_id: "thread-1", text: "", attachments: ["/no/such"] }, true).len() == 0
+        assert s.view(0).error is .Some(_)
+    }
+}
+
+test "adding a project needs a real folder" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("proj")?
+        defer dir.close_quiet()
+        let s = Store {}
+        let out = s.act(.AddProject { path: "${dir.path()}/" }, true)
+        assert tag(out, 0) == "projects.mutate" && member(payload(out, 0), "workspaceRoot")? == dir.path()
+        assert s.act(.AddProject { path: "/no/such/folder" }, true).len() == 0 && s.view(0).error is .Some(_)
+        assert s.act(.PatchSettings { patch: "nope" }, true).len() == 0
+        assert payload(s.act(.PatchSettings { patch: "{\"a\":1}" }, true), 0) == "{\"patch\":{\"a\":1}}"
+    }
+}
+
+test "opening a thread marks it seen" {
+    provide { std.sys.Host } {
+        let s = world()?
+        assert s.view(0).threads[0].unread
+        let out = act(mut s, .OpenThread("thread-1"))
+        assert member(payload(out, 0), "type")? == "thread.visit" && member(payload(out, 0), "opened")? == "true"
+        assert !s.view(1).threads[0].unread && s.view(1).open_thread == .Some("thread-1")
+        assert s.visit(false).len() == 0
+    }
+}
+
+test "titles are cut at fifty characters" {
+    assert title_seed(" a\n b ") == "a b" && title_seed("") == "New thread"
+    let long = ""
+    for _i in 0..60 { long.push("é") }
+    assert title_seed(long).len() == 50 * 2 + 3
+}

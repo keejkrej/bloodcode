@@ -1,0 +1,145 @@
+/// One-time pairing credentials, kept in the original's `auth_pairing_links` rows.
+namespace t3.auth
+
+/// The subject of the link a starting server prints, which grants everything.
+pub const STARTUP_SUBJECT: str = "administrative-bootstrap"
+pub const PAIRING_SUBJECT: str = "one-time-token"
+pub const DESKTOP_SUBJECT: str = "desktop-bootstrap"
+pub const PAIRING_TTL_MS: i64 = 300_000
+const DESKTOP_WINDOW_MS: i64 = 43_200_000
+const DESKTOP_TOKEN_TTL_MS: i64 = 86_400_000
+
+const ALPHABET: str = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+const CODE_LENGTH: u64 = 12
+
+@derive(Eq, Show)
+pub struct PairingLink {
+    pub id: str
+    pub credential: str
+    pub scopes: Vec<str>
+    pub subject: str
+    pub label: Option<str>
+    pub created_ms: i64
+    pub expires_ms: i64
+}
+
+/// What a spent credential lets its holder do.
+@derive(Eq, Show)
+pub struct Grant {
+    pub method: str
+    pub subject: str
+    pub scopes: Vec<str>
+    pub label: Option<str> = .None
+    /// The link this spent, which clients then drop from their lists.
+    pub link_id: Option<str> = .None
+}
+
+/// Credentials the desktop app hands its own server at launch. They may be used again and again.
+@derive(Eq)
+pub struct Desktop { pub token: Option<str> = .None, pub secret: Option<str> = .None, pub started_ms: i64 = 0 }
+
+fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let letters = std.bytes.of_str(ALPHABET)
+    let out = std.bytes.Bytes.new()
+    // 256 is a multiple of the 32 letters, so no byte is favoured.
+    for b in std.sys.Random.bytes(CODE_LENGTH)? { out.push_byte(letters[b.to_u64() % 32]) }
+    out.into_str_lossy()
+}
+
+pub fn create_pairing_link(db: sqlite.Db, scopes: Vec<str>, subject: str, label: Option<str>, ttl_ms: i64, now: i64) -> PairingLink
+    needs { sqlite.Raw, std.sys.Random } fails { Refusal }
+{
+    let credential = try { new_code()? } catch { _ => fail Refusal.Internal("no randomness") }
+    let link = PairingLink {
+        id: t3.config.uuid(), credential, scopes: scopes.clone(), subject: subject.clone(), label: label.clone()
+        created_ms: now, expires_ms: now + ttl_ms
+    }
+    let _ = changed(
+        db
+        "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, created_at, expires_at) VALUES (?, ?, 'one-time-token', ?, ?, ?, ?, ?) RETURNING id"
+        [text(link.id), text(link.credential), .Text(json_list(scopes)), text(subject), opt(link.label), at(now), at(link.expires_ms)]
+    )?
+    link
+}
+
+/// Links clients may see: not the startup link, and not the codes that approve an agent.
+pub fn list_pairing_links(db: sqlite.Db, now: i64) -> Vec<PairingLink> needs { sqlite.Raw } fails { Refusal } {
+    let sql = "SELECT id, credential, scopes, subject, label, created_at, expires_at FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? AND subject <> '$STARTUP_SUBJECT' AND subject NOT LIKE 'mcp-approval:%' ORDER BY created_at DESC, id DESC"
+    let rows = rows_of(db, sql, [at(now)])?
+    let out: Vec<PairingLink> = []
+    for row in rows {
+        out.push(PairingLink {
+            id: row[0].text(), credential: row[1].text(), scopes: scopes_in(row[2].text()), subject: row[3].text(), label: row[4].opt_text()
+            created_ms: t3.config.from_iso(row[5].text()) ?? 0, expires_ms: t3.config.from_iso(row[6].text()) ?? 0
+        })
+    }
+    out
+}
+
+/// What clients see of a link. The credential itself is only ever in the answer that created it.
+pub fn PairingLink.json(l: PairingLink) -> str {
+    "{\"id\":${json_str(l.id)},${scope_fields(l.scopes)},\"subject\":${json_str(l.subject)},${field("label", l.label)}\"createdAt\":\"${t3.config.iso(l.created_ms)}\",\"expiresAt\":\"${t3.config.iso(l.expires_ms)}\"}"
+}
+
+pub fn revoke_pairing_link(db: sqlite.Db, id: str, now: i64) -> bool needs { sqlite.Raw } fails { Refusal } {
+    !changed(db, "UPDATE auth_pairing_links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id", [at(now), text(id)])?.is_empty()
+}
+
+pub fn revoke_connect_device(db: sqlite.Db, thumbprint: str, now: i64) -> bool needs { sqlite.Raw } fails { Refusal } {
+    let _ = changed(db, "UPDATE auth_pairing_links SET revoked_at = ? WHERE proof_key_thumbprint = ? AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id", [at(now), text(thumbprint)])?
+    !changed(db, "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint = ? RETURNING proof_key_thumbprint", [text(thumbprint)])?.is_empty()
+}
+
+/// People type codes in groups and in lower case. Anything not shaped like a code is left as is.
+fn normal_code(credential: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(credential) {
+        if !(b == '-' || b == ' ' || b == '\t' || b == '\n' || b == '\r') { out.push_byte(b) }
+    }
+    let code = std.text.ascii_upper_str(out.into_str_lossy())
+    if code.len() != CODE_LENGTH { return credential.clone() }
+    for b in std.bytes.of_str(code) { if !std.text.contains(ALPHABET, std.bytes.to_str([b][0..1]) ?? "?") { return credential.clone() } }
+    code
+}
+
+fn desktop_token(secret: str, window: i64) -> str {
+    let mac = std.crypto.hmac_sha256(std.bytes.of_str(secret), std.bytes.of_str("t3-desktop-bootstrap:$window"))
+    std.enc.hex_str(mac[0..32])
+}
+
+fn is_desktop_token(d: Desktop, credential: str, now: i64) -> bool {
+    let given = std.bytes.of_str(credential)
+    if d.secret is .Some(secret) {
+        let window = now / DESKTOP_WINDOW_MS
+        // The next window too, for a clock that runs behind the app's.
+        for w in window - 1..window + 2 { if std.crypto.ct_eq(std.bytes.of_str(desktop_token(secret, w)), given) { return true } }
+        return false
+    }
+    if d.token is .Some(token) { return now < d.started_ms + DESKTOP_TOKEN_TTL_MS && std.crypto.ct_eq(std.bytes.of_str(token), given) }
+    false
+}
+
+/// Spends a pairing credential once. `requested` is checked in the same statement, so asking for
+/// scopes the link does not carry leaves the link usable.
+pub fn consume(db: sqlite.Db, desktop: Desktop, credential: str, requested: Option<Vec<str>>, now: i64) -> Grant
+    needs { sqlite.Raw } fails { Refusal }
+{
+    if is_desktop_token(desktop, credential, now) {
+        return Grant { method: DESKTOP_SUBJECT.clone(), subject: DESKTOP_SUBJECT.clone(), scopes: admin_scopes() }
+    }
+    let code = normal_code(credential)
+    let wanted: sqlite.Val = match requested { .Some(list) => .Text(json_list(list)), .None => .Null }
+    let sql = "UPDATE auth_pairing_links SET consumed_at = ?1 WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 AND subject NOT LIKE 'mcp-approval:%' AND proof_key_thumbprint IS NULL AND requires_connect_approval = 0 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(auth_pairing_links.scopes) held JOIN json_each(?3) want ON held.value = want.value)) RETURNING method, subject, scopes, label, id"
+    let rows = rows_of(db, sql, [at(now), text(code), wanted])?
+    if !rows.is_empty() {
+        return Grant { method: rows[0][0].text(), subject: rows[0][1].text(), scopes: scopes_in(rows[0][2].text()), label: rows[0][3].opt_text(), link_id: rows[0][4].opt_text() }
+    }
+    let why = rows_of(db, "SELECT consumed_at, revoked_at, expires_at, proof_key_thumbprint, subject, requires_connect_approval FROM auth_pairing_links WHERE credential = ?", [text(code)])?
+    if why.is_empty() { fail Refusal.Invalid }
+    let row = why[0]
+    let usable = row[0] is .Null && row[1] is .Null && (t3.config.from_iso(row[2].text()) ?? 0) > now && !row[4].text().starts_with("mcp-approval:")
+    if !usable { fail Refusal.Invalid }
+    if !(row[3] is .Null) { fail Refusal.ProofRequired }
+    if row[5].int() != 0 { fail Refusal.ApprovalPending }
+    fail Refusal.ScopeNotGranted
+}

@@ -23,8 +23,11 @@ against the other side's assumptions.
 
 ## Safety
 
-1. `~/.t3` is live: the T3 server running these agents uses it. Never write there, never start any
-   server against it, never open its database. Always pass an explicit test home.
+1. `~/.t3` is live: the T3 server running these agents uses it. Start every shell command with
+   `. tools/dev-env.sh AREA` (`b1` to `f3`). It sets `T3CODE_HOME` to an isolated home, which both
+   the official T3 and ours use when `--base-dir` is missing. Never unset it, never point it or
+   `--base-dir` at `~/.t3`, and never touch `~/.t3/userdata`. Your own checkout may sit under
+   `~/.t3/worktrees`; working inside it is fine. For more homes, use `$T3CODE_HOME-NAME`.
 2. Never run a server that executes work (ours or the official one) on a copy of the fixture. It
    could resume real threads in real checkouts. Use a fresh home; the fixture is for reads.
 3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name.
@@ -62,7 +65,7 @@ open thread. Views never do I/O.
 
 ## Working in Blood
 
-- `export PATH=$HOME/.blood/bin:$PATH BLOOD_JOBS=2`. Six agents share 10 cores and 16 GB.
+- `tools/dev-env.sh` also sets `PATH` and `BLOOD_JOBS=2`. Six agents share 10 cores and 16 GB.
 - Iterate with `blood test -k NAME path`, then `blood check` and `blood lint` on your area once at
   the end. Split independent slow commands and run them side by side, each with its own `--db`.
 - `blood map --sig 'pkg.*'` and `blood show NAME` answer most API questions.

@@ -1,0 +1,595 @@
+/// What the server has told us, and the view of it: applies stream values, then lays our own
+/// unconfirmed changes on top. No I/O.
+namespace t3desktop.client
+
+pub struct Shell {
+    pub thread: t3desktop.model.Thread
+    /// Raw JSON, passed back unchanged so provider options survive.
+    pub selection: str = "null"
+    pub active_run: str = ""
+    status: str = ""
+    activity: str = ""
+    request_kind: str = ""
+    latest_run: str = ""
+    quiet: bool = false
+    completed_ms: i64 = 0
+    visited_ms: i64 = 0
+    subagent: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Change {
+    Title(str)
+    Archived(bool)
+    Deleted
+    Pinned(bool)
+    Settled(bool)
+    Selection { instance_id: str, model: str }
+    RuntimeMode(str)
+    InteractionMode(str)
+    Message(t3desktop.model.Entry)
+    Answered(str)
+}
+
+/// A change shown before the server confirms it. `done_ns` is when it did; the change stays a
+/// little longer because the update that carries it can arrive after the reply.
+pub struct Pending { pub key: str, pub thread_id: str, pub change: Change, pub done_ns: Option<u64> = .None }
+
+const SETTLE_NS: u64 = 5_000_000_000
+
+/// A new thread that exists only here until its first message launches it.
+pub struct Draft { pub thread: t3desktop.model.Thread, pub selection: str, pub launching: bool = false }
+
+struct Run { id: str, status: str, started: bool }
+
+pub struct Open {
+    pub id: str
+    rows: Vec<Row> = []
+    runs: Vec<Run> = []
+    /// Requests no longer waiting for an answer.
+    settled: Vec<str> = []
+    pub sequence: Option<u64> = .None
+    pub log_id: str = ""
+    pub older: Option<str> = .None
+    /// The stream no longer matches what we hold, so it must start over.
+    pub stale: bool = false
+}
+
+pub struct Store {
+    pub connection: t3desktop.model.Connection = .Starting
+    pub projects: Vec<t3desktop.model.Project> = []
+    /// Raw `defaultModelSelection` by project id.
+    defaults: Vec<(str, str)> = []
+    pub shells: Vec<Shell> = []
+    pub archived: Vec<Shell> = []
+    pub models: Vec<t3desktop.model.Model> = []
+    /// The model each ready provider starts with, best first, as raw selections.
+    first_model: str = "null"
+    pub settings: str = "{}"
+    pub thread_stop: bool = true
+    pub open: Option<Open> = .None
+    pub pending: Vec<Pending> = []
+    pub drafts: Vec<Draft> = []
+    pub outbox: Vec<Message> = []
+    /// Answers given so far to requests with several questions, by question reference.
+    pub answers: Vec<(str, str)> = []
+    pub error: Option<str> = .None
+    pub shell_sequence: Option<u64> = .None
+    pub shell_log: str = ""
+    /// The archived list changed and should be read again.
+    pub archive_stale: bool = false
+    pub config_stale: bool = false
+    pub shell_stale: bool = false
+}
+
+fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
+
+// ---- threads
+
+/// Takes the fields present in `c`, so one function serves whole threads and patches.
+fn Shell.apply(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
+    let fields = c
+    while fields.next_field()? is .Some(f) {
+        let v = f.value
+        let word = if v.kind()? is .Str { v.as_str()? } else { "" }
+        match f.key_str()? {
+            "id" => s.thread.id = word
+            "projectId" => s.thread.project_id = word
+            "title" => s.thread.title = word
+            "branch" => s.thread.branch = if word.len() > 0 { .Some(word) } else { .None }
+            "providerInstanceId" => s.thread.provider = word
+            "modelSelection" => {
+                if v.kind()? is .Object {
+                    s.selection = raw_text(v)?
+                    s.thread.model = text(v, "model")?
+                    s.thread.provider = text(v, "instanceId")?
+                }
+            }
+            "runtimeMode" => s.thread.runtime_mode = word
+            "interactionMode" => s.thread.interaction_mode = word
+            "updatedAt" => s.thread.updated_ms = millis(word)
+            "archivedAt" => s.thread.archived = word.len() > 0
+            "pinnedAt" => s.thread.pinned = word.len() > 0
+            "settledOverride" => s.thread.settled = word == "settled"
+            "lastVisitedAt" => s.visited_ms = millis(word)
+            "latestRunId" => s.latest_run = word
+            "latestRunCompletedAt" => s.completed_ms = millis(word)
+            "latestRunQuiet" => s.quiet = v.kind()? is .Bool && v.as_bool()?
+            "activeRunId" => s.active_run = word
+            "status" => s.status = word
+            "activityRunStatus" => s.activity = word
+            "pendingRuntimeRequest" => s.request_kind = if v.kind()? is .Object { text(v, "kind")? } else { "" }
+            "lineage" => s.subagent = v.kind()? is .Object && text(v, "relationshipToParent")? == "subagent"
+            _ => ()
+        }
+    }
+    s.thread.status = s.derive_status()
+    s.thread.unread = s.is_unread()
+}
+
+fn Shell.derive_status(s: Shell) -> t3desktop.model.Status {
+    if s.request_kind == "user_input" { return .NeedsInput }
+    if s.request_kind.len() > 0 && s.request_kind != "auth_refresh" { return .NeedsApproval }
+    if s.latest_run.len() == 0 && s.activity.len() == 0 { return .Idle }
+    match if s.activity.len() > 0 { s.activity.clone() } else { s.status.clone() } {
+        "preparing" | "starting" | "running" | "waiting" => .Running
+        "queued" => .Queued
+        "failed" => .Failed
+        _ => .Idle
+    }
+}
+
+/// A finished turn nobody has looked at. A thread never visited has nothing to compare with.
+fn Shell.is_unread(s: Shell) -> bool {
+    if s.quiet || s.thread.archived || s.status == "interrupted" || s.status == "cancelled" { return false }
+    s.completed_ms > 0 && s.visited_ms > 0 && s.completed_ms > s.visited_ms
+}
+
+fn find(shells: Vec<Shell>, id: str) -> Option<u64> { shells.find_index(|s| s.thread.id == id) }
+
+fn read_shell(c: std.json.Cursor) -> Shell fails { std.json.Bad } {
+    let s = Shell { thread: t3desktop.model.Thread { id: "", project_id: "", title: "" } }
+    s.apply(c)?
+    s
+}
+
+fn put(mut shells: Vec<Shell>, move shell: Shell) {
+    if find(shells, shell.thread.id) is .Some(i) { shells[i] = move shell } else { shells.push(move shell) }
+}
+
+fn drop_thread(mut shells: Vec<Shell>, id: str) { shells.retain(|s| s.thread.id != id) }
+
+fn read_shells(list: std.json.Cursor, archived: bool) -> Vec<Shell> fails { std.json.Bad } {
+    let out: Vec<Shell> = []
+    let items = list
+    while items.next_elem()? is .Some(e) {
+        // One thread this build cannot read must not hide the others.
+        let shell = read_shell(e) ?? continue
+        if archived { shell.thread.archived = true }
+        out.push(move shell)
+    }
+    out
+}
+
+pub fn Store.shell(s: Store, id: str) -> Option<Shell> {
+    if find(s.shells, id) is .Some(i) { return .Some(s.shells[i].clone()) }
+    if find(s.archived, id) is .Some(i) { return .Some(s.archived[i].clone()) }
+    .None
+}
+
+pub fn Store.draft(s: Store, id: str) -> Option<u64> { s.drafts.find_index(|d| d.thread.id == id) }
+
+// ---- projects
+
+fn Store.put_project(mut s: Store, c: std.json.Cursor) fails { std.json.Bad } {
+    let id = c.field("id")?.as_str()?
+    s.drop_project(id)
+    if text(c, "archivedAt")?.len() > 0 { return }
+    s.projects.push(t3desktop.model.Project { id: id.clone(), title: text(c, "title")?, root: text(c, "workspaceRoot")?, pinned: text(c, "pinnedAt")?.len() > 0 })
+    if c.opt_field("defaultModelSelection")? is .Some(m) { s.defaults.push((id, raw_text(m)?)) }
+}
+
+fn Store.drop_project(mut s: Store, id: str) {
+    s.projects.retain(|p| p.id != id)
+    s.defaults.retain(|d| d.0 != id)
+}
+
+/// The model a new thread in `project_id` starts with: the project's own, then the one its most
+/// recent thread uses, then the first ready provider's default.
+pub fn Store.default_selection(s: Store, project_id: str) -> str {
+    for (id, selection) in s.defaults { if id == project_id { return selection.clone() } }
+    let best: Option<u64> = .None
+    for i in 0..s.shells.len() {
+        let t = s.shells[i]
+        if t.thread.project_id == project_id && !t.subagent && t.selection != "null" {
+            if best is .Some(b) { if s.shells[b].thread.updated_ms >= t.thread.updated_ms { continue } }
+            best = .Some(i)
+        }
+    }
+    if best is .Some(b) { s.shells[b].selection.clone() } else { s.first_model.clone() }
+}
+
+// ---- streams
+
+/// Applies one chunk of `subscribeShell`.
+pub fn Store.shell_values(mut s: Store, values: str) fails { std.json.Bad } {
+    let items = std.json.Cursor.new(std.bytes.of_str(values))
+    while items.next_elem()? is .Some(e) { s.shell_item(e)? }
+}
+
+fn Store.shell_item(mut s: Store, c: std.json.Cursor) fails { std.json.Bad } {
+    let archive = text(c, "location")? == "archive"
+    match text(c, "kind")? {
+        "snapshot" => {
+            // A follow-up that only adds repository identities to projects. It lists no threads.
+            if c.opt_field("resolvedRepositoryIdentityRoots")? is .Some(_) { return }
+            let snap = c.field("snapshot")?
+            s.projects.clear()
+            s.defaults.clear()
+            let projects = snap.field("projects")?
+            while projects.next_elem()? is .Some(p) { s.put_project(p)? }
+            s.shells = read_shells(snap.field("threads")?, false)?
+            if snap.opt_field("archivedThreads")? is .Some(list) {
+                for shell in move read_shells(list, true)? { put(mut s.archived, move shell) }
+            }
+            s.shell_sequence = snap.opt_u64("snapshotSequence")?
+            if snap.opt_str("eventLogId")? is .Some(id) { s.shell_log = id.clone() }
+            s.archive_stale = true
+        }
+        "synchronized" => {
+            if c.opt_u64("throughSequence")? is .Some(n) { s.shell_sequence = .Some(n) }
+            if c.opt_str("eventLogId")? is .Some(id) { s.shell_log = id.clone() }
+        }
+        "snapshot-required" => s.shell_stale = true
+        "project.updated" => s.put_project(c.field("project")?)?
+        "project.removed" => s.drop_project(c.field("projectId")?.as_str()?)
+        "thread.updated" => {
+            let shell = read_shell(c.field("thread")?)?
+            let id = shell.thread.id.clone()
+            s.drafts.retain(|d| d.thread.id != id)
+            if archive {
+                shell.thread.archived = true
+                drop_thread(mut s.shells, id)
+                put(mut s.archived, move shell)
+            } else {
+                drop_thread(mut s.archived, id)
+                put(mut s.shells, move shell)
+            }
+        }
+        "thread.patched" => {
+            let id = c.field("threadId")?.as_str()?
+            let patch = c.field("patch")?
+            if archive {
+                if find(s.archived, id) is .Some(i) { s.archived[i].apply(patch)? } else { s.archive_stale = true }
+            } else {
+                if find(s.shells, id) is .Some(i) { s.shells[i].apply(patch)? } else { s.shell_stale = true }
+            }
+        }
+        "thread.removed" => {
+            let id = c.field("threadId")?.as_str()?
+            if archive { drop_thread(mut s.archived, id) } else {
+                // Archiving also reads as a removal, so the archived list decides which it was.
+                if find(s.shells, id) is .Some(i) {
+                    if s.has_change(id, .Archived(true)) {
+                        let kept = s.shells[i].clone()
+                        kept.thread.archived = true
+                        put(mut s.archived, move kept)
+                    }
+                }
+                drop_thread(mut s.shells, id)
+                s.archive_stale = true
+            }
+        }
+        _ => ()
+    }
+    if c.opt_u64("sequence")? is .Some(n) { s.shell_sequence = .Some(n) }
+}
+
+pub fn Store.archived_list(mut s: Store, value: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(value))
+    let list = if c.opt_field("threads")? is .Some(l) { l } else { c.field("archivedThreads")? }
+    s.archived = read_shells(list, true)?
+}
+
+/// Applies one chunk of `subscribeServerConfig`. True once a full config has arrived.
+pub fn Store.config_values(mut s: Store, values: str) -> bool fails { std.json.Bad } {
+    let ready = false
+    let items = std.json.Cursor.new(std.bytes.of_str(values))
+    while items.next_elem()? is .Some(e) {
+        match text(e, "type")? {
+            "snapshot" => {
+                let config = e.field("config")?
+                s.read_models(config.field("providers")?)?
+                if config.opt_field("settings")? is .Some(v) { s.settings = raw_text(v)? }
+                if config.opt_field("environment")? is .Some(env) {
+                    if env.opt_field("capabilities")? is .Some(caps) { s.thread_stop = caps.bool_or("threadStop", false)? }
+                }
+                ready = true
+            }
+            "providerStatuses" => s.read_models(e.field("payload")?.field("providers")?)?
+            "settingsUpdated" => s.settings = raw_text(e.field("payload")?.field("settings")?)?
+            // Forms this client never asked for: read the whole config again.
+            "settingsPatched" | "providerStatusDeltas" => s.config_stale = true
+            _ => ()
+        }
+    }
+    ready
+}
+
+fn Store.read_models(mut s: Store, providers: std.json.Cursor) fails { std.json.Bad } {
+    s.models.clear()
+    s.first_model = "null"
+    let list = providers
+    while list.next_elem()? is .Some(p) {
+        if !p.bool_or("enabled", false)? || !p.bool_or("installed", true)? { continue }
+        let instance = p.field("instanceId")?.as_str()?
+        let provider = p.opt_str("displayName")? ?? text(p, "driver")?
+        let ready = text(p, "status")? == "ready"
+        let listed = p.opt_field("models")? ?? continue
+        let models = listed
+        while models.next_elem()? is .Some(m) {
+            let id = m.field("slug")?.as_str()?
+            if ready && s.first_model == "null" && m.bool_or("isDefault", false)? { s.first_model = selection_json(instance, id) }
+            s.models.push(t3desktop.model.Model { instance_id: instance.clone(), provider: provider.clone(), id: id.clone(), label: m.opt_str("name")? ?? id })
+        }
+    }
+    if s.first_model == "null" && s.models.len() > 0 { s.first_model = selection_json(s.models[0].instance_id, s.models[0].id) }
+}
+
+pub fn selection_json(instance_id: str, model: str) -> str {
+    "{\"instanceId\":${std.json.encode<str>(instance_id)},\"model\":${std.json.encode<str>(model)}}"
+}
+
+// ---- the open thread
+
+/// Applies one chunk of `subscribeThread` to the thread it was asked for.
+pub fn Store.thread_values(mut s: Store, id: str, values: str) fails { std.json.Bad } {
+    let open = std.mem.replace(mut s.open, .None) ?? return
+    if open.id == id {
+        let items = std.json.Cursor.new(std.bytes.of_str(values))
+        let bad = try { while items.next_elem()? is .Some(e) { open.item(e)? }; false } catch { std.json.Bad { .. } => true }
+        if bad { open.stale = true }
+    }
+    s.open = .Some(move open)
+}
+
+fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    match text(c, "kind")? {
+        "snapshot" => {
+            let p = c.field("projection")?
+            o.rows.clear()
+            o.runs.clear()
+            o.settled.clear()
+            let runs = p.field("runs")?
+            while runs.next_elem()? is .Some(r) { o.put_run(r)? }
+            if p.opt_field("runtimeRequests")? is .Some(list) {
+                let requests = list
+                while requests.next_elem()? is .Some(r) { o.put_request(r)? }
+            }
+            let rows = p.field("visibleTurnItems")?
+            while rows.next_elem()? is .Some(r) {
+                if read_row(r.field("item")?, text(r, "visibility")? == "inherited") is .Some(row) { o.rows.push(row.clone()) }
+            }
+            o.sequence = c.opt_u64("snapshotSequence")?
+            if c.opt_str("eventLogId")? is .Some(log) { o.log_id = log.clone() }
+            o.older = if c.bool_or("hasMoreHistory", false)? { c.opt_str("historyCursor")? } else { .None }
+            o.stale = false
+        }
+        "synchronized" => { if c.opt_str("eventLogId")? is .Some(log) { o.log_id = log.clone() } }
+        "event" => {
+            let e = c.field("event")?
+            if e.opt_field("payload")? is .Some(payload) {
+                match text(e, "type")? {
+                    "turn-item.updated" => { if read_row(payload, false) is .Some(row) { o.put_row(row.clone()) } }
+                    "run.created" | "run.updated" => o.put_run(payload)?
+                    "runtime-request.updated" => o.put_request(payload)?
+                    _ => ()
+                }
+            }
+        }
+        "text-delta" => {
+            let id = c.field("id")?.as_str()?
+            let mirror = text(c, "mirrorItemId")?
+            let target = text(c, "target")?
+            let at = o.rows.find_index(|r| {
+                if mirror.len() > 0 { r.id == mirror } else {
+                    match target { "message" => r.message_id == id, "plan" => r.plan_id == id, _ => r.id == id }
+                }
+            })
+            if at is .Some(i) {
+                if !o.rows[i].append(c.field("offset")?.as_u64()?, text(c, "chunk")?, c.bool_or("done", false)?) { o.stale = true }
+            }
+        }
+        "snapshot-required" => o.stale = true
+        _ => ()
+    }
+    if c.opt_u64("sequence")? is .Some(n) { o.sequence = .Some(n) }
+}
+
+fn Open.put_run(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    let run = Run { id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0 }
+    if o.runs.find_index(|r| r.id == run.id) is .Some(i) { o.runs[i] = move run } else { o.runs.push(move run) }
+}
+
+fn Open.put_request(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    let id = c.field("id")?.as_str()?
+    o.settled.retain(|r| r != id)
+    if text(c, "status")? != "pending" { o.settled.push(id) }
+}
+
+fn Open.put_row(mut o: Open, move row: Row) {
+    if o.rows.find_index(|r| r.id == row.id && !r.inherited) is .Some(i) { o.rows[i] = move row; return }
+    // An old entry changed that is not loaded: it comes with its page.
+    if o.older is .Some(_) {
+        for r in o.rows { if !r.inherited { if row.ordinal < r.ordinal { return }; break } }
+    }
+    let at = o.rows.len()
+    while at > 0 {
+        let before = o.rows[at - 1]
+        if before.inherited || before.ordinal < row.ordinal || (before.ordinal == row.ordinal && before.id < row.id) { break }
+        at -= 1
+    }
+    let _ = try { o.rows.insert(at, move row)?; true } catch { std.NotFound {} => false }
+}
+
+/// The open thread has been asked for again from the start.
+pub fn Store.fresh_thread(mut s: Store) {
+    let open = std.mem.replace(mut s.open, .None) ?? return
+    open.stale = false
+    s.open = .Some(move open)
+}
+
+/// Adds a page of older entries in front of the ones held. False when it cannot be read.
+pub fn Store.older_page(mut s: Store, id: str, page: str) -> bool {
+    let open = std.mem.replace(mut s.open, .None) ?? return true
+    let read = try { if open.id == id { open.page(std.json.Cursor.new(std.bytes.of_str(page)))? }; true } catch { std.json.Bad { .. } => false }
+    s.open = .Some(move open)
+    read
+}
+
+fn Open.page(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
+    let rows: Vec<Row> = []
+    let items = c.field("items")?
+    while items.next_elem()? is .Some(r) {
+        if read_row(r.field("item")?, text(r, "visibility")? == "inherited") is .Some(row) {
+            if o.rows.find_index(|have| have.id == row.id && have.inherited == row.inherited) is .None { rows.push(row.clone()) }
+        }
+    }
+    for row in o.rows { rows.push(row.clone()) }
+    o.rows = move rows
+    o.older = if c.bool_or("hasMoreHistory", false)? { c.opt_str("nextCursor")? } else { .None }
+}
+
+fn Open.hides(o: Open, row: Row) -> bool {
+    if row.inherited || row.run_id.len() == 0 { return false }
+    let i = o.runs.find_index(|r| r.id == row.run_id) ?? return false
+    let run = o.runs[i]
+    if run.status == "rolled_back" { return true }
+    row.queued && (run.status == "queued" || (run.status == "cancelled" && !run.started))
+}
+
+fn Open.entries(o: Open) -> Vec<t3desktop.model.Entry> {
+    let out: Vec<t3desktop.model.Entry> = []
+    for row in o.rows {
+        if o.hides(row) { continue }
+        let answered = row.request_id.len() > 0 && o.settled.find_index(|r| r == row.request_id) is .Some(_)
+        for entry in row.entries {
+            let e = entry.clone()
+            if answered { resolve(mut e) }
+            out.push(e)
+        }
+    }
+    out
+}
+
+fn resolve(mut e: t3desktop.model.Entry) {
+    match e.body.clone() {
+        .Approval { request_id, title, detail, .. } => e.body = .Approval { request_id, title, detail, resolved: true }
+        .Question { request_id, text, options, .. } => e.body = .Question { request_id, text, options, resolved: true }
+        _ => ()
+    }
+}
+
+/// The questions of a request, in order.
+pub fn Store.asks(s: Store, request_id: str) -> Vec<Ask> {
+    if s.open is .Some(open) {
+        for row in open.rows { if row.request_id == request_id { return row.asks.clone() } }
+    }
+    []
+}
+
+// ---- our own changes
+
+pub fn Store.begin(mut s: Store, key: str, thread_id: str, change: Change) {
+    s.pending.push(Pending { key: key.clone(), thread_id: thread_id.clone(), change: change.clone() })
+}
+
+pub fn Store.confirm(mut s: Store, key: str, now: u64) {
+    for i in 0..s.pending.len() { if s.pending[i].key == key { s.pending[i].done_ns = .Some(now) } }
+}
+
+pub fn Store.revert(mut s: Store, key: str) { s.pending.retain(|p| p.key != key) }
+
+fn Store.has_change(s: Store, id: str, change: Change) -> bool {
+    s.pending.find_index(|p| p.thread_id == id && p.change == change) is .Some(_)
+}
+
+/// Drops confirmed changes the server's state now shows, and any confirmed long enough ago.
+/// True while some are still waiting, so the caller comes back.
+pub fn Store.settle(mut s: Store, now: u64) -> bool {
+    let i: u64 = 0
+    while i < s.pending.len() {
+        let done = s.pending[i].done_ns
+        let over = if done is .Some(at) { now >= at + SETTLE_NS || s.shows(s.pending[i]) } else { false }
+        if over { let _ = s.pending.remove(i) ?? break } else { i += 1 }
+    }
+    s.pending.find_index(|p| p.done_ns is .Some(_)) is .Some(_)
+}
+
+fn Store.shows(s: Store, p: Pending) -> bool {
+    if p.change is .Message(entry) {
+        if s.open is .Some(o) { return o.id != p.thread_id || o.rows.find_index(|r| r.message_id == entry.id) is .Some(_) }
+        return true
+    }
+    if p.change is .Answered(ref) {
+        if s.open is .Some(o) { return o.settled.find_index(|r| ref.starts_with(r)) is .Some(_) }
+        return true
+    }
+    let live = find(s.shells, p.thread_id)
+    match p.change {
+        .Archived(on) => (live is .None) == on
+        .Deleted => live is .None && find(s.archived, p.thread_id) is .None
+        _ => {
+            let i = live ?? return true
+            let changed = s.shells[i].thread.clone()
+            apply_change(mut changed, p.change)
+            changed == s.shells[i].thread
+        }
+    }
+}
+
+pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
+    match change {
+        .Title(title) => t.title = title.clone()
+        .Archived(on) => t.archived = on
+        .Pinned(on) => t.pinned = on
+        .Settled(on) => t.settled = on
+        .Selection { instance_id, model } => { t.provider = instance_id.clone(); t.model = model.clone() }
+        .RuntimeMode(mode) => t.runtime_mode = mode.clone()
+        .InteractionMode(mode) => t.interaction_mode = mode.clone()
+        .Deleted | .Message(_) | .Answered(_) => ()
+    }
+}
+
+/// Everything the views draw.
+pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
+    let threads: Vec<t3desktop.model.Thread> = []
+    for d in s.drafts { threads.push(d.thread.clone()) }
+    for list in [s.shells.view_of(), s.archived.view_of()] {
+        for shell in list { if !shell.subagent { threads.push(shell.thread.clone()) } }
+    }
+    let entries: Vec<t3desktop.model.Entry> = if s.open is .Some(o) { o.entries() } else { [] }
+    let open_id = if s.open is .Some(o) { o.id.clone() } else { "" }
+    for p in s.pending {
+        if p.change is .Deleted { threads.retain(|t| t.id != p.thread_id); continue }
+        if p.change is .Message(entry) {
+            if p.thread_id == open_id && !s.shows(p) { entries.push(entry.clone()) }
+            continue
+        }
+        if p.change is .Answered(ref) {
+            for i in 0..entries.len() {
+                let asked = match entries[i].body { .Approval { request_id, .. } => request_id.clone(), .Question { request_id, .. } => request_id.clone(), _ => "" }
+                if asked == ref { resolve(mut entries[i]) }
+            }
+            continue
+        }
+        if threads.find_index(|t| t.id == p.thread_id) is .Some(i) { apply_change(mut threads[i], p.change) }
+    }
+    t3desktop.model.Data {
+        connection: s.connection.clone(), projects: s.projects.clone(), threads
+        open_thread: if open_id.len() > 0 { .Some(open_id) } else { .None }
+        entries, models: s.models.clone()
+        has_older: if s.open is .Some(o) { o.older is .Some(_) } else { false }
+        error: s.error.clone(), settings: s.settings.clone(), rev
+    }
+}

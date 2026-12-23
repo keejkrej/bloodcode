@@ -1,0 +1,123 @@
+/// Works out who is asking: which credential a request carries and what its client looks like.
+namespace t3.web
+
+/// Pages of the desktop app, which are not on this server's own origin.
+fn is_app_origin(origin: str) -> bool { origin == "t3code://app" || origin == "t3code-dev://app" }
+
+enum Source { Cookie, Bearer, Dpop, OldCookie }
+
+/// What follows `prefix`, if `s` starts with it.
+fn after(s: str, prefix: str) -> Option<str> { if s.starts_with(prefix) { .Some(s[prefix.len()..s.len()].clone()) } else { .None } }
+
+fn param(query: str, name: str) -> Option<str> { try std.url.query_param(query, name) }
+
+fn cookie(req: http.Request, name: str) -> Option<str> {
+    let header = req.header("cookie")?
+    for part in std.text.split(header, ";") {
+        let pair = part.trim()
+        if after(pair, "$name=") is .Some(value) { return .Some(std.text.replace(value, "\"", "")) }
+    }
+    .None
+}
+
+fn after_scheme(header: str, scheme: str) -> Option<str> {
+    if header.len() <= scheme.len() || std.text.ascii_lower_str(header[0..scheme.len()].clone()) != scheme { return .None }
+    let token = header[scheme.len()..header.len()].trim()
+    if token.is_empty() { .None } else { .Some(token.clone()) }
+}
+
+fn credential(setup: t3.rpc.Setup, req: http.Request) -> Option<(str, Source)> {
+    if cookie(req, setup.cookie) is .Some(token) && !token.is_empty() { return .Some((token, .Cookie)) }
+    let header = req.header("authorization") ?? ""
+    if after_scheme(header, "bearer ") is .Some(token) { return .Some((token, .Bearer)) }
+    if after_scheme(header, "dpop ") is .Some(token) { return .Some((token, .Dpop)) }
+    if setup.old_cookie is .Some(name) && cookie(req, name) is .Some(token) { return .Some((token, .OldCookie)) }
+    .None
+}
+
+fn first_value(header: Option<str>) -> str {
+    let all = std.text.split(header ?? "", ",")
+    if all.is_empty() { "" } else { std.text.ascii_lower_str(all[0].trim().clone()) }
+}
+
+/// Browsers send cookies to every port of a host, so a cookie counts only from our own pages.
+/// Clients that are not browsers send no Origin.
+fn origin_allowed(origin: Option<str>, fetch_site: Option<str>, host: Option<str>, forwarded_host: Option<str>) -> bool {
+    let from = match origin { .Some(o) => o.clone(), .None => return true }
+    if fetch_site == .Some("same-origin") || is_app_origin(from) { return true }
+    let i = std.text.find(from, "://") ?? return false
+    let their_host = std.text.ascii_lower_str(from[i + 3..from.len()].clone())
+    !their_host.is_empty() && (their_host == first_value(host) || their_host == first_value(forwarded_host))
+}
+
+fn is_same_site(req: http.Request) -> bool {
+    origin_allowed(req.header("origin"), req.header("sec-fetch-site"), req.header("host"), req.header("x-forwarded-host"))
+}
+
+/// The session of a request's own credential.
+fn session_of(l: t3.rpc.Live, req: http.Request, now: i64) -> t3.auth.Session needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    let (token, source) = credential(l.setup, req) ?? fail t3.auth.Refusal.Missing
+    if (source is .Cookie || source is .OldCookie) && !is_same_site(req) { fail t3.auth.Refusal.Invalid }
+    let session = t3.auth.verify_session(l.db, l.key, token, now)?
+    if source is .Dpop { fail t3.auth.Refusal.ProofRequired }
+    session
+}
+
+/// The session of an upgrade or media request, which may carry a ticket instead.
+fn socket_session(l: t3.rpc.Live, req: http.Request, query: str, use_for: str, now: i64) -> t3.auth.Session needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    if param(query, "wsTicket") is .Some(ticket) { return t3.auth.verify_ticket(l.db, l.key, ticket, use_for, now)? }
+    session_of(l, req, now)?
+}
+
+fn has_any(text: str, words: Vec<str>) -> bool { words.any({ w => text.contains(w) }) }
+
+/// What the sign-in list shows about a client, from its request.
+fn describe_client(setup: t3.rpc.Setup, req: http.Request) -> t3.auth.Client {
+    let agent = (req.header("user-agent") ?? "").trim().clone()
+    let c = t3.auth.Client { ip: client_address(setup, req.header("x-forwarded-for")) }
+    if agent.is_empty() { return c }
+    let ua = std.text.ascii_lower_str(agent)
+    c.device =
+        if has_any(ua, ["bot", "crawler", "spider", "slurp", "curl", "wget"]) { "bot" }
+        else if has_any(ua, ["ipad", "tablet"]) { "tablet" }
+        else if has_any(ua, ["iphone", "mobile"]) { "mobile" }
+        else { "desktop" }
+    c.os =
+        if has_any(ua, ["iphone", "ipad", "ipod"]) { .Some("iOS") }
+        else if ua.contains("android") { .Some("Android") }
+        else if has_any(ua, ["mac os x", "macintosh"]) { .Some("macOS") }
+        else if ua.contains("windows nt") { .Some("Windows") }
+        else if ua.contains("linux") { .Some("Linux") }
+        else { .None }
+    c.browser =
+        if has_any(ua, ["edg/", "edge/", "edga/", "edgios/"]) { .Some("Edge") }
+        else if has_any(ua, ["opr/", "opios/"]) { .Some("Opera") }
+        else if has_any(ua, ["firefox/", "fxios/"]) { .Some("Firefox") }
+        else if ua.contains("electron/") { .Some("Electron") }
+        else if has_any(ua, ["chrome/", "crios/"]) { .Some("Chrome") }
+        else if ua.contains("safari/") { .Some("Safari") }
+        else { .None }
+    c.user_agent = .Some(agent)
+    c
+}
+
+/// Behind a loopback listener the peer is this machine or its proxy, and the proxy names the
+/// client last. Elsewhere pkg/http does not say who connected, and a client could lie, so none.
+fn client_address(setup: t3.rpc.Setup, forwarded: Option<str>) -> Option<str> {
+    if setup.policy == "remote-reachable" { return .None }
+    let hops = std.text.split(forwarded ?? "", ",")
+    let last = hops[hops.len() - 1].trim()
+    let ip = after(last, "::ffff:") ?? last.clone()
+    if (try std.sys.Ipv4Addr.parse(ip)) is .Ok(_) { .Some(ip.clone()) } else { .Some("127.0.0.1") }
+}
+
+test "a browser cookie counts only from our own pages" {
+    let host: Option<str> = .Some("127.0.0.1:48801")
+    assert origin_allowed(.None, .None, host.clone(), .None)
+    assert origin_allowed(.Some("http://127.0.0.1:48801"), .None, host.clone(), .None)
+    assert !origin_allowed(.Some("http://127.0.0.1:9999"), .Some("same-site"), host.clone(), .None)
+    assert !origin_allowed(.Some("null"), .None, host.clone(), .None)
+    assert !origin_allowed(.Some("https://"), .None, .Some(""), .None)
+    assert origin_allowed(.Some("https://box.ts.net"), .Some("none"), host.clone(), .Some("box.ts.net"))
+    assert origin_allowed(.Some("t3code://app"), .None, host, .None)
+}
