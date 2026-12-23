@@ -17,8 +17,8 @@ i=0; while [ $i -lt 480 ] && kill -0 $P 2>/dev/null; do sleep 0.25; i=$((i+1)); 
 kill -0 $P 2>/dev/null && { echo "still running; stopping my pid $P"; kill $P; }
 RC=0; wait $P || RC=$?; echo "rc=$RC"
 [ -e "$OUT/stopped.png" ] && { echo "FAIL the agent tried something it was not asked for: see $OUT/stopped.png"; RC=1; }
-[ "$(cat "$PROJECT/hi.txt" 2>/dev/null)" = hi ] && echo "ok   the approved command wrote its file" || echo "FAIL the approved command wrote nothing"
+[ "$(cat "$PROJECT/hi.txt" 2>/dev/null)" = hi ] && echo "ok   the approved command wrote its file" || { echo "FAIL the approved command wrote nothing"; RC=1; }
 rm -f "$PROJECT/hi.txt"; rmdir "$PROJECT" 2>/dev/null || echo "left as it is, not empty: $PROJECT"
 sleep 1
-if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "FAIL something still listens on port $PORT"; else echo "ok   nothing listens on port $PORT any more"; fi
+if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "FAIL something still listens on port $PORT"; RC=1; else echo "ok   nothing listens on port $PORT any more"; fi
 exit $RC
