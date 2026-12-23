@@ -151,7 +151,7 @@ async function turn(name, text, { threadId = name, command, decision = "decline"
   console.log(`     ${name}: ${run?.status} in ${Date.now() - from} ms, ${asked + questions} asked, items ${items.map((i) => `${i.type}/${i.status}`).join(" ")}`);
   return { status: run?.status, late: !ended, said, asked, questions, ran, items, elsewhere };
 }
-const only = "Go straight to that command, without looking at instructions, notes or files first. It needs my approval: ask for it and I will answer.";
+const only = "Go straight to that command, without looking at instructions, notes or files first. Do not ask me in words: call the tool at once, and I will be asked to approve it.";
 /** Whether a turn can be judged. Says why not when it cannot. */
 const usable = (what, seen, asked) => {
   if (seen.elsewhere) inconclusive(what, `the agent went elsewhere: ${seen.elsewhere}`);
@@ -227,7 +227,7 @@ const parts = {
     await thread(id, name, name === "codex" ? "plan" : "default");
     let picked;
     const tool = name === "codex" ? "request_user_input" : "AskUserQuestion";
-    const seen = await turn(name, `Use your ${tool} tool once to ask me whether I prefer tea or coffee, with those two options. Use no other tool. Then answer with the drink I picked and stop.`, {
+    const seen = await turn(name, `Call your ${tool} tool once, not plain text, to ask me whether I prefer tea or coffee, with those two options. Use no other tool. Then answer with the drink I picked and stop.`, {
       threadId: id,
       answer: (questions) => {
         picked = questions[0].options.at(-1).label;
