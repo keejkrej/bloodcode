@@ -1,0 +1,156 @@
+/// The app's connection to T3. `start` makes a `Client` for the UI thread; `serve` is the work
+/// behind it and runs on another thread for as long as the client is open:
+///
+///     let c = client.start(client.Options { program })?
+///     let link = c.link()
+///     scope {
+///         let worker = fork { client.serve(link.share()) }
+///         // ... run the UI: declare `c.wake_fd()` as a read wake (`ui.app.Shell.fd`), and on
+///         // each wake replace the state with `c.data()`. Views pass actions to `c.send`.
+///         c.close()
+///         std.tasks.Task.join_ok(move worker)
+///     }
+///     std.sync.Shared.release_mutex<Vec<client.Hub>>(move link)
+///
+/// `data` answers the latest state and re-arms the wake. `rev` tells cheaply whether it changed.
+/// `send` never blocks and never fails: an action that cannot be carried out sets `Data.error`.
+/// `close` ends the connection and stops the server when we started it, so join takes up to
+/// five seconds. `start` and `serve` need real threads (`std.tasks.PoolTasks`).
+///
+/// Two texts from the server are references, to pass back unread: a `Question`'s `request_id`
+/// and an `Approval`'s. Answer a multiple choice with its labels, one per line.
+///
+/// For tests and design work, `Fake.start` makes a `Client` that plays a script and needs no
+/// `serve`.
+namespace t3desktop.client
+
+pub struct Options {
+    /// The `t3` program, to start a server and to pair with one already running.
+    pub program: str
+    /// The T3 home. By default `T3CODE_HOME`, then `~/.t3`, as T3 Code chooses it.
+    pub home: Option<str> = .None
+    /// The first port to try for a server of our own.
+    pub port: u16 = 3773
+    /// Connect to this server instead of looking after a local one.
+    pub remote: Option<Remote> = .None
+}
+
+pub struct Remote { pub origin: str, pub pairing_token: str }
+
+/// `env` is a copy, because reading the process environment is not safe on a second thread.
+struct Setup { options: Options, env: std.sys.EnvMap, poller: std.sys.Poller, wake_tx: i32 }
+
+/// What the two threads share. The mutex is held only to copy in or out.
+pub struct Hub {
+    data: t3desktop.model.Data = t3desktop.model.Data {}
+    actions: Vec<t3desktop.model.Action> = []
+    closing: bool = false
+    /// A wake byte is on its way that the UI has not read.
+    woken: bool = false
+    setup: Option<Setup> = .None
+    /// A fake's states still to come.
+    script: Vec<t3desktop.model.Data> = []
+}
+
+pub linear struct Client {
+    hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>
+    waker: Option<std.sys.Waker>
+    wake_rx: std.os.Fd
+    /// A fake writes its own wakes.
+    wake_tx: Option<std.os.Fd>
+}
+
+pub fn start(move options: Options) -> Client needs { std.sys.Poll, std.sys.Unix, std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let (rx, tx) = std.sys.Unix.pair_nonblocking()?
+    let waker = try { poller.waker(std.sys.Token { raw: WAKE })? } catch { e => {
+        std.sys.Net.close_quiet(move rx)
+        std.sys.Net.close_quiet(move tx)
+        fail e
+    } }
+    let hub = Hub { setup: .Some(Setup { options: move options, env: std.sys.Env.snapshot(), poller: move poller, wake_tx: std.os.into_raw(move tx) }) }
+    Client { hub: std.sync.Shared.new_mutex<Vec<Hub>>([move hub]), waker: .Some(move waker), wake_rx: move rx, wake_tx: .None }
+}
+
+/// The worker's end. A bare `Shared`, because that is what a `fork` can take across.
+pub fn Client.link(c: Client) -> std.sync.Shared<std.sync.Mutex<Vec<Hub>>> { c.hub.share() }
+
+/// Readable when there is news.
+pub fn Client.wake_fd(c: Client) -> i32 { c.wake_rx.borrow().raw_fd() }
+
+pub fn Client.rev(c: Client) -> u64 { std.sync.Shared.with_mutex<Vec<Hub>, u64>(c.hub, |mut h: Vec<Hub>| h[0].data.rev) }
+
+pub fn Client.data(c: Client) -> t3desktop.model.Data needs { std.sys.Net } {
+    let sink = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(c.wake_rx, mut sink) ?? 0
+    std.sync.Shared.with_mutex<Vec<Hub>, t3desktop.model.Data>(c.hub, |mut h: Vec<Hub>| {
+        h[0].woken = false
+        h[0].data.clone()
+    })
+}
+
+pub fn Client.send(c: Client, move action: t3desktop.model.Action) needs { std.sys.Net } {
+    let step = std.sync.Shared.with_mutex<Vec<Hub>, bool>(c.hub, |mut h: Vec<Hub>| {
+        h[0].actions.push(action.clone())
+        if h[0].script.len() == 0 { return false }
+        let rev = h[0].data.rev + 1
+        h[0].data = h[0].script.remove(0) ?? return false
+        h[0].data.rev = rev
+        let first = !h[0].woken
+        h[0].woken = true
+        first
+    })
+    if c.waker is .Some(w) { w.wake() }
+    if step { if c.wake_tx is .Some(tx) { ring(tx) } }
+}
+
+pub fn Client.close(move c: Client) needs { std.sys.Net } {
+    let Client { hub, waker, wake_rx, wake_tx } = move c
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { h[0].closing = true })
+    if move waker is .Some(w) { w.wake(); std.sys.Waker.release(move w) }
+    std.sys.Net.close_quiet(move wake_rx)
+    if move wake_tx is .Some(tx) { std.sys.Net.close_quiet(move tx) }
+    std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+}
+
+fn ring(fd: std.os.Fd) needs { std.sys.Net } {
+    // Full or closed both mean there is nobody left to tell.
+    let _ = try { std.sys.Net.send(fd, [1u8])?; true } catch { _ => false }
+}
+
+/// A client that plays a script: it starts on the first state and moves to the next with each
+/// action, keeping the actions for a test to read.
+@derive(Copy) pub struct Fake {}
+
+pub fn Fake.start(move script: Vec<t3desktop.model.Data>) -> Client needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (rx, tx) = std.sys.Unix.pair_nonblocking()?
+    let first = script.remove(0) ?? t3desktop.model.Data {}
+    Client {
+        hub: std.sync.Shared.new_mutex<Vec<Hub>>([Hub { data: first, script: move script }])
+        waker: .None, wake_rx: move rx, wake_tx: .Some(move tx)
+    }
+}
+
+/// What the UI has sent so far.
+pub fn Fake.actions(c: Client) -> Vec<t3desktop.model.Action> {
+    std.sync.Shared.with_mutex<Vec<Hub>, Vec<t3desktop.model.Action>>(c.hub, |mut h: Vec<Hub>| h[0].actions.clone())
+}
+
+test "a fake plays its script and keeps the actions" {
+    provide { std.sys.Host } {
+        let online = t3desktop.model.Data { connection: .Online }
+        let poller = std.sys.Poll.open()?
+        let c = Fake.start([t3desktop.model.Data {}, online])?
+        defer c.close()
+        assert c.data().connection is .Starting && c.rev() == 0
+        c.send(.Reconnect)
+        std.sys.Poll.register(mut poller, c.wake_fd(), std.sys.Token { raw: 7 }, std.sys.Interest.of(.Readable))?
+        let events: Vec<std.sys.PollEvent> = []
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))? == 1
+        assert c.data().connection is .Online && c.rev() == 1
+        assert std.sys.Poll.wait(mut poller, mut events, .Some(0))? == 0
+        c.send(.DismissError)
+        assert c.rev() == 1 && Fake.actions(c) == [t3desktop.model.Action.Reconnect, t3desktop.model.Action.DismissError]
+        std.sys.Poll.close(mut poller)?
+    }
+}
