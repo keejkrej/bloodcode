@@ -20,6 +20,8 @@ struct Work {
     shown_ns: u64 = 0
     reconnect: bool = false
     closing: bool = false
+    /// Something other than terminal output came in since the last look at the view.
+    changed: bool = true
     bearer: Option<str> = .None
 }
 
@@ -196,6 +198,7 @@ fn Work.session(mut w: Work, mut socket: Wire, origin: str)
     let s = Session.new(std.sys.Clock.now())
     s.request(.Config, "subscribeServerConfig", "{\"workspaceSnapshotsOnDemand\":true}", std.sys.Clock.now())
     s.request(.Shell, "orchestration.subscribeShell", resume("\"requestCompletionMarker\":true", w.store.shell_sequence, w.store.shell_log), std.sys.Clock.now())
+    s.request(.Terminals, "subscribeTerminalMetadata", "{}", std.sys.Clock.now())
     let online = false
     let watching = ""
     let retry_ns: u64 = 0
@@ -212,19 +215,20 @@ fn Work.session(mut w: Work, mut socket: Wire, origin: str)
                 .Frame(frame) => {
                     let now = std.sys.Clock.now()
                     let events = try { s.receive(frame, now)? } catch { std.json.Bad { .. } => { open = false; [] } }
-                    for e in move events { if !w.event(mut s, e, origin, mut online, mut retry_ns) { open = false } }
+                    for e in move events { if !(e is .Values { topic: .Terminal { .. }, .. }) { w.changed = true }; if !w.event(mut s, e, origin, mut online, mut retry_ns) { open = false } }
                     frames += 1
                     more = frames >= 64
                 }
             }
         }
         let now = std.sys.Clock.now()
-        for e in move s.expire(now) { let _ = w.event(mut s, e, origin, mut online, mut retry_ns) }
+        for e in move s.expire(now) { w.changed = true; let _ = w.event(mut s, e, origin, mut online, mut retry_ns) }
         w.actions(online, mut s, origin)
         if online && open {
             for out in move w.store.visit(false) { w.send(mut s, out, origin) }
             for out in move w.store.flush() { w.send(mut s, out, origin) }
             if now >= retry_ns { w.watch(mut s, mut watching) }
+            if w.changed { for out in move w.store.load_details() { w.send(mut s, out, origin) }; for out in move w.store.look_up(now) { w.send(mut s, out, origin) } }
             if w.store.archive_stale && !s.waiting(.Archived) {
                 w.store.archive_stale = false
                 s.request(.Archived, "orchestration.getArchivedShellSnapshot", "{}", now)
@@ -242,7 +246,9 @@ fn Work.session(mut w: Work, mut socket: Wire, origin: str)
         }
         if !s.tick(now) { open = false }
         for frame in std.mem.replace(mut s.out, []) { if open && !socket.send(frame) { open = false } }
+        if settling { w.changed = true }
         settling = w.store.settle(now)
+        if !w.hand_over() { for out in move w.store.terminals.step() { w.send(mut s, out, origin) }; more = true }
         let due = w.publish_when_due(now)
         if !open || w.closing || w.reconnect { break }
         if more { continue }
@@ -295,6 +301,23 @@ fn Work.event(mut w: Work, mut s: Session, e: Event, origin: str, mut online: bo
         // A value we cannot read must not end the session: start the list over instead.
         .Values { topic: .Shell, values } => { if !(try { w.store.shell_values(values)?; true } catch { _ => false }) { w.store.shell_stale = true; w.store.shell_sequence = .None } }
         .Values { topic: .Thread(id), values } => { let _ = try { w.store.thread_values(id, values)?; true } catch { _ => false } }
+        .Values { topic: .Terminals, values } => {
+            let _ = try { w.store.terminals.metadata(values)?; true } catch { std.json.Bad { .. } => false }
+            for out in move w.store.terminals.step() { w.send(mut s, out, origin) }
+        }
+        .Values { topic: .Terminal { thread_id, id }, values } => { for out in move w.store.terminals.values(thread_id, id, values) { w.send(mut s, out, origin) } }
+        .Done { topic: .Terminal { thread_id, id }, .. } => w.store.terminals.ended(thread_id, id, "")
+        .Failed { topic: .Terminal { thread_id, id }, message } => w.store.terminals.ended(thread_id, id, message)
+        .Done { topic: .TerminalCall { thread_id, id, call }, .. } => w.answered(mut s, thread_id, id, call, "", origin)
+        .Failed { topic: .TerminalCall { thread_id, id, call }, message } => w.answered(mut s, thread_id, id, call, message, origin)
+        .Values { topic: .Output { thread_id, id }, values } => w.store.details.output(thread_id, id, values)
+        .Done { topic: .Output { thread_id, id }, .. } => w.store.details.closed(thread_id, id)
+        .Failed { topic: .Output { thread_id, id }, message } | .Failed { topic: .Detail { thread_id, id }, message } => w.store.details.failed(thread_id, id, message)
+        .Done { topic: .Detail { thread_id, id }, value } => w.store.details.answered(thread_id, id, value)
+        .Done { topic: .Files { thread_id, cwd, query }, value } => w.store.menus.found(thread_id, cwd, query, value)
+        .Failed { topic: .Files { thread_id, query, .. }, message } => w.store.menus.not_found(thread_id, query, message)
+        .Done { topic: .Scan { instance, cwd }, value } => w.store.menus.scanned(instance, cwd, value, std.sys.Clock.now())
+        .Failed { topic: .Scan { instance, cwd }, .. } => w.store.menus.not_scanned(instance, cwd, std.sys.Clock.now())
         .Done { topic: .Archived, value } => { let _ = try { w.store.archived_list(value)?; true } catch { _ => false } }
         .Done { topic: .Command { key, .. }, .. } => w.store.succeeded(key, std.sys.Clock.now())
         .Done { topic: .Upload { key }, value } => w.place_file(key, value, origin)
@@ -315,6 +338,11 @@ fn Work.event(mut w: Work, mut s: Session, e: Event, origin: str, mut online: bo
     true
 }
 
+fn Work.answered(mut w: Work, mut s: Session, thread_id: str, id: str, call: TerminalCall, why: str, origin: str) needs { http.Client, std.sys.Clock } {
+    if w.store.terminals.answered(thread_id, id, call, why) is .Some(trouble) { w.store.error = .Some(trouble) }
+    for out in move w.store.terminals.step() { w.send(mut s, out, origin) }
+}
+
 fn Work.place_file(mut w: Work, key: str, place: str, origin: str) needs { http.Client, std.sys.Fs } {
     let i = w.store.outbox.find_index(|m| m.key == key) ?? return
     let n = w.store.outbox[i].files.find_index(|f| f.id.len() == 0) ?? return
@@ -331,6 +359,7 @@ fn Work.place_file(mut w: Work, key: str, place: str, origin: str) needs { http.
 fn Work.send(mut w: Work, mut s: Session, out: Out, origin: str) needs { http.Client, std.sys.Clock } {
     match out {
         .Rpc { topic, tag, payload } => s.request(topic, tag, payload, std.sys.Clock.now())
+        .End(topic) => s.cancel(topic)
         .Reconnect => w.reconnect = true
         .LoadOlder(id) => {
             let page = ""
@@ -345,6 +374,7 @@ fn Work.send(mut w: Work, mut s: Session, out: Out, origin: str) needs { http.Cl
 /// Carries out what the UI asked for since last time.
 fn Work.actions(mut w: Work, online: bool, mut s: Session, origin: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
     for action in move w.take() {
+        if !(action is .WriteTerminal { .. }) { w.changed = true }
         for out in move w.store.act(action, online) { w.send(mut s, out, origin) }
     }
 }
@@ -369,6 +399,7 @@ fn Work.pause(mut w: Work, ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.C
         for action in move w.take() {
             for out in move w.store.act(action, false) { if out is .Reconnect { w.reconnect = true } }
         }
+        let _ = w.hand_over()
         w.publish()
         let now = std.sys.Clock.now()
         if w.closing || w.reconnect || now >= until { return }
@@ -386,8 +417,32 @@ fn Work.show(mut w: Work, connection: t3desktop.model.Connection) needs { std.sy
     w.publish()
 }
 
+/// More than this waiting for the UI means it has stopped reading.
+const HELD_MAX: u64 = 8_388_608
+
+/// Gives the UI the terminal output as it comes; the view of everything else has its own pace.
+/// False when the UI is too far behind and the terminals have to start over.
+fn Work.hand_over(mut w: Work) -> bool needs { std.sys.Net } {
+    if w.store.terminals.news.len() == 0 { return true }
+    let news = std.mem.replace(mut w.store.terminals.news, [])
+    let size: u64 = 0
+    for n in news { size += match n.what { .Reset(t) | .Output(t) => t.len(), _ => 1 } }
+    let (first, full) = std.sync.Shared.with_mutex<Vec<Hub>, (bool, bool)>(w.hub, |mut h: Vec<Hub>| {
+        if h[0].held + size > HELD_MAX && h[0].held > 0 { h[0].output.clear(); h[0].held = 0; return (false, true) }
+        h[0].output.append_cloned(news)
+        h[0].held += size
+        let quiet = !h[0].woken
+        h[0].woken = true
+        (quiet, false)
+    })
+    if full { w.store.terminals.restart() }
+    if first { ring(w.wake_tx) }
+    !full
+}
+
 /// Publishes now, or says how long until it may.
 fn Work.publish_when_due(mut w: Work, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+    if !w.changed { return .None }
     if now < w.shown_ns + PUBLISH_NS { return .Some(w.shown_ns + PUBLISH_NS - now) }
     w.publish()
     .None
@@ -395,6 +450,7 @@ fn Work.publish_when_due(mut w: Work, now: u64) -> Option<u64> needs { std.sys.N
 
 /// Hands the UI the current view when it differs from the last one.
 fn Work.publish(mut w: Work) needs { std.sys.Net, std.sys.Clock } {
+    w.changed = false
     let next = w.store.view(w.shown.rev)
     if next == w.shown { return }
     next.rev += 1

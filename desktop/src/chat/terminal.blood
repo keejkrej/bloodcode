@@ -26,6 +26,8 @@ pub enum TermMsg {
 pub enum TermOut {
     /// Input for the shell.
     Bytes(std.bytes.Bytes)
+    /// The terminal's own answer to a question a program asked it.
+    Reply(std.bytes.Bytes)
     /// The shell's window has this size now.
     Resize { rows: u64, cols: u64 }
     Copy(str)
@@ -89,7 +91,11 @@ pub fn Term.sync(mut t: Term, w: f32, h: f32, env: Env, mut out: Vec<TermOut>) n
     let acts: Vec<ui.terminal.PaneAction> = []
     t.pane.handle_input(.Resize { width_pt: w, height_pt: h }, at_ns(env), mut acts)
     // Resizes wait for a drag to end; the first one does not have to.
-    if first { t.pane.tick(at_ns(env) + 1_000_000_000, mut acts) }
+    if first {
+        t.pane.tick(at_ns(env) + 1_000_000_000, mut acts)
+        // The pane starts out believing it has the keys.
+        if !t.focused { t.pane.handle_input(.Focus(false), at_ns(env), mut acts) }
+    }
     t.pass(move acts, true, mut out)
 }
 
@@ -102,11 +108,19 @@ pub fn Term.feed(mut t: Term, bytes: [u8], env: Env, mut out: Vec<TermOut>) {
     t.pass(move acts, false, mut out)
 }
 
+/// Forgets everything and shows `old`, output from before. Whatever it asks for was dealt with then.
+pub fn Term.reset(mut t: Term, old: str, env: Env) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(std.bytes.of_str("\u{1b}c"), at_ns(env), mut acts)
+    t.pane.clear_scrollback()
+    t.pane.feed(std.bytes.of_str(old), at_ns(env), mut acts)
+}
+
 /// Hands on what the pane asks for. `asked` says the user did something, not a program.
 priv fn Term.pass(mut t: Term, move acts: Vec<ui.terminal.PaneAction>, asked: bool, mut out: Vec<TermOut>) {
     for a in acts {
         match a {
-            .SendBytes(b) => out.push(.Bytes(b.clone()))
+            .SendBytes(b) => out.push(if asked { .Bytes(b.clone()) } else { .Reply(b.clone()) })
             .ResizePty { size, .. } => out.push(.Resize { rows: size.rows, cols: size.cols })
             .CopyText(text) => { if asked { out.push(.Copy(text.clone())) } }
             .RequestPaste => { if asked { out.push(.Paste) } }
@@ -150,6 +164,15 @@ priv fn vt_key(k: ui.KeyIn) -> Option<vt.Key> {
     }
 }
 
+/// The Mac's editing keys, as the shell's line editor knows them. Cmd+K clears the screen.
+priv fn line_key(key: ui.KeyIn, m: ui.Mods) -> str {
+    if m.ctrl || m.shift || m.cmd == m.opt { return "" }
+    if m.cmd {
+        return match key { .Char { ch } => if ch == 'k' { "\u{c}" } else { "" }, .Backspace => "\u{15}", .Left => "\u{1}", .Right => "\u{5}", _ => "" }
+    }
+    match key { .Left => "\u{1b}b", .Right => "\u{1b}f", _ => "" }
+}
+
 /// What a key means to the pane. Command keys it does not know stay with the window.
 fn Term.input_of(t: Term, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option<ui.terminal.PaneInput> {
     let find = t.pane.overlay is .Find(_)
@@ -170,7 +193,8 @@ fn Term.input_of(t: Term, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option<
     .Some(.Key(vt.KeyEvent { key: k, mods: vt_mods(mods), action: if repeat { .Repeat } else { .Press }, text }))
 }
 
-pub fn Term.on(mut t: Term, move msg: TermMsg, env: Env, mut out: Vec<TermOut>, mut cmds: ui.Cmds<TermMsg>) needs { ui.WindowHost } {
+/// `schedule` says when the pane next has something to do by itself.
+pub fn Term.on(mut t: Term, move msg: TermMsg, env: Env, mut out: Vec<TermOut>) needs { ui.WindowHost } {
     let now = at_ns(env)
     let acts: Vec<ui.terminal.PaneAction> = []
     let size = t.pane.term.size()
@@ -198,26 +222,39 @@ pub fn Term.on(mut t: Term, move msg: TermMsg, env: Env, mut out: Vec<TermOut>, 
             // The pane counts up as positive.
             .Some(.Scroll { delta_lines: -lines.to_i64(), mods: vt_mods(mods), col, row, x_pt: x, y_pt: y })
         }
-        .Key { key, mods, repeat } => t.input_of(key, mods, repeat)
+        .Key { key, mods, repeat } => {
+            let line = line_key(key, mods)
+            if line != "" { out.push(.Bytes(std.bytes.Bytes.from_vec(std.bytes.of_str(line)))); return }
+            t.input_of(key, mods, repeat)
+        }
         .Text(text) => .Some(.Commit { text: text.clone(), composed: false })
         .Compose { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
         .Focus(gained) => {
+            if gained == t.focused { return }
             t.focused = gained
             if !gained { quiet_ime(env) }
             .Some(.Focus(gained))
         }
         .Pasted(text) => .Some(.Paste(text.clone()))
-        .Tick { n } => { if n != t.beat { return }; .None }
+        .Tick { .. } => .None
     }
     if input is .Some(i) { t.pane.handle_input(i, now, mut acts) }
     t.pane.tick(now, mut acts)
     t.pass(move acts, true, mut out)
     t.tell_ime(env)
+}
+
+/// Whether `msg` is a tick that a later `schedule` has replaced. Drop it: scheduling again after it
+/// would replace the good one too, and nothing would ever be due.
+pub fn Term.is_stale(t: Term, msg: TermMsg) -> bool { msg is .Tick { n } && n != t.beat }
+
+/// How many milliseconds from now to send the message, if any. It replaces the one before.
+pub fn Term.schedule(mut t: Term, env: Env) -> Option<(i64, TermMsg)> {
+    let now = at_ns(env)
     t.beat += 1
-    if t.pane.next_tick_deadline_ns(now) is .Some(at) {
-        let wait = (if at > now { at - now } else { 0 }) / 1_000_000
-        cmds.after(std.time.millis(min_u64(max_u64(wait, 10), 10_000).to_i64()), .Tick { n: t.beat })
-    }
+    let at = t.pane.next_tick_deadline_ns(now) ?? return .None
+    let wait = (if at > now { at - now } else { 0 }) / 1_000_000
+    .Some((min_u64(max_u64(wait, 10), 10_000).to_i64(), .Tick { n: t.beat }))
 }
 
 priv fn Term.tell_ime(t: Term, env: Env) needs { ui.WindowHost } {
@@ -241,7 +278,7 @@ pub fn Term.draw(t: Term, mut v: ui.View<TermMsg>) {
             .Move => .Send(.Move { x, y, mods })
             .Up { button } => .Send(.Up { x, y, button, mods })
             .Wheel { dy, .. } => .Send(.Wheel { x, y, dy, mods })
-            .Key { key, repeat } => if t.input_of(key, mods, repeat) is .Some(_) { .Send(.Key { key, mods, repeat }) } else { .Pass }
+            .Key { key, repeat } => if line_key(key, mods) != "" || t.input_of(key, mods, repeat) is .Some(_) { .Send(.Key { key, mods, repeat }) } else { .Pass }
             .Text { text } => .Send(.Text(text.clone()))
             .Composing { text, caret } => .Send(.Compose { text: text.clone(), caret })
             .Focus => .Send(.Focus(true))

@@ -1,0 +1,211 @@
+/// What the composer's menus offer: the slash commands and skills of the thread's provider, and
+/// the files that match an `@` word. The server knows both for the folder the thread works in.
+/// The rules are the original's `useComposerMenuItems` and `providerSkills`.
+namespace t3desktop.client
+
+/// The commands and skills of a provider, everywhere or in one folder.
+struct Catalog { instance: str, cwd: str = "", offers: Vec<t3desktop.model.Offer> = [], at_ns: u64 = 0, partial: bool = false, rescanned: str = "" }
+
+/// A folder's list being asked for, or one that failed and may be asked again from `at_ns` on.
+struct Scan { instance: str, cwd: str, busy: bool = true, at_ns: u64 = 0, failures: u64 = 0 }
+
+pub struct Menus {
+    /// Of each provider, everywhere.
+    catalogs: Vec<Catalog> = []
+    folders: Vec<Catalog> = []
+    scans: Vec<Scan> = []
+    /// The thread whose offers the view carries.
+    thread_id: str = ""
+    finding: t3desktop.model.Found = t3desktop.model.Found {}
+    cwd: str = ""
+    /// The files asked for last, and what is still to be asked.
+    want: Option<str> = .None
+    busy: bool = false
+}
+
+const FOLDER_FRESH_NS: u64 = 300_000_000_000
+const SCAN_AGAIN_NS: u64 = 10_000_000_000
+const SCAN_TRIES: u64 = 3
+const FILES_MAX: u64 = 80
+const QUERY_MAX: u64 = 256
+/// Descriptions of skills can be pages long, and a menu shows one line.
+const DETAIL_MAX: u64 = 240
+
+fn short(s: str) -> str {
+    if s.len() <= DETAIL_MAX { return s.clone() }
+    "${s[0..s.floor_char_boundary(DETAIL_MAX)]}…"
+}
+
+fn read_offers(c: std.json.Cursor, driver: str) -> Vec<t3desktop.model.Offer> fails { std.json.Bad } {
+    let skills: Vec<t3desktop.model.Offer> = []
+    let names: Vec<str> = []
+    if c.opt_field("skills")? is .Some(all) {
+        let list = all
+        while list.next_elem()? is .Some(k) {
+            if !k.bool_or("enabled", false)? || !k.bool_or("userInvocable", true)? { continue }
+            let name = text(k, "name")?
+            let low = std.text.lower(name.trim())
+            if name.len() == 0 || names.contains(low) { continue }
+            names.push(low)
+            let title = text(k, "displayName")?.trim()
+            let scope = text(k, "scope")?
+            let detail = k.opt_str("shortDescription")? ?? k.opt_str("description")? ?? (if scope.len() > 0 { "$scope skill" } else { "" })
+            skills.push(t3desktop.model.Offer { name: name.clone(), title: if title.len() > 0 { title } else { name.clone() }, detail: short(detail), skill: true })
+        }
+    }
+    let out: Vec<t3desktop.model.Offer> = []
+    // Antigravity runs its commands itself, so there they stand in for skills of the same name.
+    let native = driver == "antigravity"
+    if c.opt_field("slashCommands")? is .Some(all) {
+        let list = all
+        while list.next_elem()? is .Some(k) {
+            let name = text(k, "name")?
+            let low = std.text.lower(name.trim())
+            // `/fork` and `/clear` would act behind the server's back.
+            if name.len() == 0 || name == "fork" || name == "clear" { continue }
+            if names.contains(low) { if native { skills.retain(|o| std.text.lower(o.name.trim()) != low) } else { continue } }
+            let detail = k.opt_str("description")? ?? ""
+            if detail.len() == 0 { if k.opt_field("input")? is .Some(input) && input.kind()? is .Object { detail = text(input, "hint")? } }
+            out.push(t3desktop.model.Offer { name: name.clone(), title: name, detail: short(if detail.len() > 0 { detail } else { "Run provider command" }) })
+        }
+    }
+    for s in skills { out.push(s.clone()) }
+    out
+}
+
+/// Takes what every provider offers from the server's config.
+fn Menus.read_providers(mut m: Menus, providers: std.json.Cursor) fails { std.json.Bad } {
+    let was = std.mem.replace(mut m.catalogs, [])
+    let list = providers
+    while list.next_elem()? is .Some(p) {
+        let instance = p.field("instanceId")?.as_str()?
+        let rescanned = text(p, "workspaceRescannedAt")?
+        // The server found other skills in a folder: ask again.
+        let old = was.find_index(|c| c.instance == instance)
+        if old is .Some(i) && was[i].rescanned != rescanned { m.folders.retain(|f| f.instance != instance); m.scans.retain(|f| f.instance != instance || f.busy) }
+        m.catalogs.push(Catalog { instance: instance.clone(), offers: read_offers(p, text(p, "driver")?)?, rescanned })
+    }
+}
+
+fn Store.thread_named(s: Store, id: str) -> Option<t3desktop.model.Thread> {
+    if s.draft(id) is .Some(d) { return .Some(s.drafts[d].thread.clone()) }
+    if s.shell(id) is .Some(found) { .Some(found.thread) } else { .None }
+}
+
+/// The provider of a thread and the folder it works in, or nothing for both.
+fn Store.works_in(s: Store, id: str) -> (str, str) {
+    let thread = s.thread_named(id) ?? return ("", "")
+    if thread.worktree is .Some(path) { return (thread.provider, path) }
+    let p = s.projects.find_index(|p| p.id == thread.project_id) ?? return (thread.provider, "")
+    (thread.provider, s.projects[p].root.clone())
+}
+
+fn Store.menu_act(mut s: Store, action: t3desktop.model.Action) {
+    match action {
+        .ListOffers(id) => s.menus.thread_id = id.clone()
+        .FindFiles { thread_id, query } => {
+            let (_, cwd) = s.works_in(thread_id)
+            // Another folder's files are never shown while the answer is on its way.
+            if s.menus.finding.thread_id != thread_id || s.menus.cwd != cwd { s.menus.finding = t3desktop.model.Found { thread_id: thread_id.clone() } }
+            s.menus.cwd = cwd.clone()
+            let q = query.trim()
+            s.menus.want = if cwd.len() > 0 { .Some(if q.len() > QUERY_MAX { q[0..q.floor_char_boundary(QUERY_MAX)].clone() } else { q.clone() }) } else { .None }
+            s.menus.finding.busy = s.menus.want is .Some(_)
+        }
+        _ => ()
+    }
+}
+
+/// What to ask the server for next: one search at a time, and the folder's commands when they are
+/// not here or older than the original lets them get.
+fn Store.look_up(mut s: Store, now: u64) -> Vec<Out> {
+    let out: Vec<Out> = []
+    if !s.menus.busy {
+        if s.menus.want.clone() is .Some(q) {
+            s.menus.want = .None
+            s.menus.busy = true
+            let (thread_id, cwd) = (s.menus.finding.thread_id.clone(), s.menus.cwd.clone())
+            out.push(.Rpc { topic: .Files { thread_id, cwd: cwd.clone(), query: q.clone() }, tag: "projects.searchEntries", payload: "{\"cwd\":${quoted(cwd)},\"query\":${quoted(q)},\"limit\":$FILES_MAX}" })
+        }
+    }
+    let id = s.menus.thread_id.clone()
+    if id.len() == 0 || !(s.open is .Some(o) && o.id == id) { return out }
+    let (instance, cwd) = s.works_in(id)
+    if instance.len() == 0 || cwd.len() == 0 { return out }
+    if s.menus.folders.find_index(|f| f.instance == instance && f.cwd == cwd) is .Some(i) { if !s.menus.folders[i].partial && now - s.menus.folders[i].at_ns < FOLDER_FRESH_NS { return out } }
+    let failures: u64 = 0
+    if s.menus.scans.find_index(|f| f.instance == instance && f.cwd == cwd) is .Some(i) {
+        let old = s.menus.scans[i]
+        if old.busy || now < old.at_ns { return out }
+        if old.failures >= SCAN_TRIES { if now - old.at_ns < FOLDER_FRESH_NS { return out } } else { failures = old.failures }
+        let _ = s.menus.scans.remove(i) ?? return out
+    }
+    s.menus.scans.push(Scan { instance: instance.clone(), cwd: cwd.clone(), failures })
+    out.push(.Rpc { topic: .Scan { instance: instance.clone(), cwd: cwd.clone() }, tag: "server.refreshProviders", payload: "{\"instanceId\":${quoted(instance)},\"cwd\":${quoted(cwd)},\"workspaceSnapshotsOnDemand\":true}" })
+    out
+}
+
+fn Menus.found(mut m: Menus, thread_id: str, cwd: str, query: str, value: str) {
+    m.busy = false
+    if m.finding.thread_id != thread_id || m.cwd != cwd { return }
+    let files: Vec<t3desktop.model.FoundFile> = []
+    let ok = try {
+        let list = std.json.Cursor.new(std.bytes.of_str(value)).field("entries")?
+        while list.next_elem()? is .Some(e) { files.push(t3desktop.model.FoundFile { path: e.field("path")?.as_str()?, folder: text(e, "kind")? == "directory" }) }
+        true
+    } catch { std.json.Bad { .. } => false }
+    m.finding = t3desktop.model.Found { thread_id: thread_id.clone(), query: query.clone(), files, busy: m.want is .Some(_), error: if ok { "" } else { "The files could not be read." } }
+}
+
+fn Menus.not_found(mut m: Menus, thread_id: str, query: str, why: str) {
+    m.busy = false
+    if m.finding.thread_id != thread_id { return }
+    m.finding = t3desktop.model.Found { thread_id: thread_id.clone(), query: query.clone(), busy: m.want is .Some(_), error: why.clone() }
+}
+
+fn Menus.scanned(mut m: Menus, instance: str, cwd: str, value: str, now: u64) {
+    let got: Option<Catalog> = try {
+        let found: Option<Catalog> = .None
+        let list = std.json.Cursor.new(std.bytes.of_str(value)).field("providers")?
+        while list.next_elem()? is .Some(p) {
+            if text(p, "instanceId")? != instance { continue }
+            let folders = p.opt_field("workspaceSnapshots")? ?? break
+            while folders.next_elem()? is .Some(f) {
+                if text(f, "cwd")? != cwd { continue }
+                found = .Some(Catalog { instance: instance.clone(), cwd: cwd.clone(), offers: read_offers(f, text(p, "driver")?)?, at_ns: now, partial: f.bool_or("slashCommandsPending", false)? })
+            }
+        }
+        found
+    } catch { std.json.Bad { .. } => .None }
+    let .Some(folder) = got else { m.not_scanned(instance, cwd, now); return }
+    let partial = folder.partial
+    m.folders.retain(|f| !(f.instance == instance && f.cwd == cwd))
+    m.folders.push(folder.clone())
+    if partial { m.not_scanned(instance, cwd, now) } else { m.scans.retain(|f| !(f.instance == instance && f.cwd == cwd)) }
+}
+
+fn Menus.not_scanned(mut m: Menus, instance: str, cwd: str, now: u64) {
+    let i = m.scans.find_index(|f| f.instance == instance && f.cwd == cwd) ?? return
+    m.scans[i].busy = false
+    m.scans[i].failures += 1
+    m.scans[i].at_ns = now + SCAN_AGAIN_NS
+}
+
+/// Nothing asked for will be answered any more.
+fn Menus.disconnected(mut m: Menus) {
+    m.busy = false
+    m.want = .None
+    m.finding.busy = false
+    m.scans.clear()
+}
+
+/// Puts the offers for the open thread and the files found into the view.
+fn Store.show_menus(s: Store, mut d: t3desktop.model.Data) {
+    let id = d.open_thread.clone() ?? return
+    if s.menus.finding.thread_id == id { d.found = s.menus.finding.clone() }
+    if s.menus.thread_id != id { return }
+    let (instance, cwd) = s.works_in(id)
+    if s.menus.folders.find_index(|f| f.instance == instance && f.cwd == cwd) is .Some(i) { d.offers = s.menus.folders[i].offers.clone(); return }
+    if s.menus.catalogs.find_index(|c| c.instance == instance) is .Some(i) { d.offers = s.menus.catalogs[i].offers.clone() }
+    d.offering = s.menus.scans.find_index(|f| f.instance == instance && f.cwd == cwd && f.busy) is .Some(_)
+}

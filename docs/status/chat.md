@@ -12,13 +12,18 @@ blood build chatdemo.main -o out/chatdemo
 out/chatdemo --headless-render chat.png --state timeline    # add --light or --size 900x860
 out/chatdemo --measure                                      # frame times on 5,000 entries
 blood build desktop -o out/t3desktop
-desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48900 out/chat   # real window, real provider
+desktop/src/shell/menu_check.sh out/t3desktop T3_PROGRAM 48906 out/chat   # menus and drafts, no message sent
+desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48904 out/chat   # real provider, two short turns
+desktop/src/shell/work_check.sh out/t3desktop T3_PROGRAM 48905 out/chat   # queue, steer, live output; real provider
 ```
 
 States: `timeline running steps scrolled others draft long files commands models modes approval answers
-question chosen several offline diff split unfolded nowrap terminal`.
+question chosen several offline diff split unfolded nowrap terminal queue editing skills`.
 
-`chat_check.sh` spends two short turns on Claude Haiku. It uses its own home and a temp project.
+The checks use homes of their own and a temp project. The two with a provider run on Claude Haiku and
+keep to rule 6 of the plan (`shell/live_guard.blood`): the thread is supervised before anything is
+sent, only the exact expected command is approved, and anything else is declined, stops the turn and
+fails the check. The guard has stopped a run for real: Claude reached for a T3 tool outside the test.
 
 ## How it fits together
 
@@ -27,9 +32,11 @@ question chosen several offline diff split unfolded nowrap terminal`.
 - `rows.blood` turns entries into rows, `timeline.blood` lays out and draws only the rows in view,
   `entries.blood` and `markdown.blood` draw one row.
 - `dock.blood` is everything below the timeline: composer, menus, approvals, questions. `editor.blood`
-  is the text field, `trigger.blood` finds `@` and `/`.
+  is the text field, `trigger.blood` finds `@`, `/` and `$` and ranks what they offer.
+- `queue.blood` is the list of waiting messages, `keep.blood` what a draft is made of on disk.
 - `diffs.blood` is the diff panel, `terminal.blood` the terminal pane.
 - The shell holds one `State` for all threads; drafts, open rows and scroll places are kept per thread in it.
+  `shell/drafts.blood` writes the drafts to disk.
 - The shell binds the keys. With `Env.host_keys` the chat leaves stop, model and permission keys to it.
 
 ## Works
@@ -39,12 +46,19 @@ question chosen several offline diff split unfolded nowrap terminal`.
 | New thread with the caret in the composer, typing, model menu by keyboard, send, answer, idle again | Real window, official server, Claude Haiku |
 | Supervised mode: approval card, Approve clicked, the command ran and wrote its file | Real window, official server |
 | Timeline: grouped work, folding, "Scroll to end", older pages keep the visible entry in place | Tests and PNGs |
-| Streaming text, staying at the end, not moving when scrolled up | Tests, `--measure` |
+| Streaming: one answer arrived in 7 pieces, from 272 to 1,987 characters | Real window, official server |
+| Staying at the end, not moving when scrolled up | Tests, `--measure` |
+| While a turn runs: queue or steer (`followUpBehavior`, Cmd+Enter for the other), move, edit, remove, send first; the next one starts by itself | Real window, official server; tests and PNGs |
+| Command output grows while the command runs, and is complete afterwards | Real window, official server |
+| Output and diffs the server leaves out load when opened | Output: real server. Diffs: tests only |
+| `/` offers the provider's commands and skills, `$` the skills, `@` the files of the thread's own folder | Real window, official server |
+| Drafts, and threads never sent, survive quitting with text, mentions, model and permissions | Real window, two runs of the app |
+| Typing while nothing has focus goes to the composer | Real window; tests |
 | Markdown: lists, tasks, tables, quotes, links, highlighted code, copy | Tests and PNGs |
-| Composer: wrapping, selection, undo, input methods, paste, attachments, `@` files, `/` commands | Tests and PNGs |
+| Composer: wrapping, selection, undo, input methods, paste, attachments | Tests and PNGs |
 | Questions: one choice, several, own text | Tests and PNGs |
 | Diff panel: unified, split, wrapped, folded; opens from a file or with its key | Tests and PNGs |
-| Terminal pane: colors, wide characters, keys, paste, scrolling | Tests and PNGs, invented output |
+| Terminal pane: colors, wide characters, keys, paste, scrolling | Real shells (see [shell.md](shell.md)); tests and PNGs |
 | Light and dark equal the shell's palette; narrow window; sidebar collapsed | Tests and PNGs |
 
 Times on 5,000 entries (1,878 rows), 900 x 860 pt at 2x, plain `blood build`:
@@ -58,30 +72,33 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
 
 ## Not checked
 
-- Text arriving piece by piece from a live server: the live answer was "OK", which came whole.
-- Declining an approval, and questions, on a live server.
+- Questions on a live server. Declining is seen only through the guard, not as a step of its own.
+- Opening a left-out diff on a live server: the guard allows no file edits.
+- `chat_check.sh` and `work_check.sh` passed before the server's menus and the drafts were added. They
+  were not run again, to keep the number of turns small; `menu_check.sh` covers what was added.
 - Dictation and input methods by hand, VoiceOver.
 
 ## Needed from other areas
 
-- Client: set `Question.multi` from the server's `multiSelect`. Until then every question takes one choice.
-- Model and client: a terminal. The pane is finished but only the demo shows it.
 - Model: an approval's own options. The card offers the standard four decisions.
 
 ## Missing compared with the original
 
-- Provider slash commands, `$` skills and `#` pull requests in the composer: not in the model.
-- Choosing between queueing and steering while a turn runs.
-- Output the server leaves out shows "(The server holds this output.)" and cannot be loaded.
+- Menus: `#` pull requests; threads, machines, models and projects under `@`; `:` to insert a skill's
+  text; the original's own `/secret`, `/side`, `/btw`, `/fork` and `/clear`. Skills stay plain text
+  instead of chips. Models that only one folder has are ignored.
+- Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
+- "Changes in this thread" shows each edit, not the difference between checkpoints, and titles have no
+  "+N −M". A log has no "copy path" button. A subagent's long prompt and result stay cut off.
+- Drafts of answers to questions, and of edits to waiting messages, are not kept. A new thread's draft
+  keeps its provider and model but not further model options. Drafts of the official app are not taken over.
 - Attached images show as named chips, not as thumbnails. Files cannot be dropped on the window.
-- Drafts are lost when the app quits.
-- Typing while nothing has focus does not go to the composer.
 - Text in the diff panel cannot be selected; a file's path can be copied.
 
 ## Known limits
 
-- `@` lists the project's folder, not a thread's worktree, up to 30,000 files. It skips well-known
-  generated folders instead of reading `.gitignore`.
+- `@` shows the server's best 80 files. Its search forgives typing mistakes, so loose matches can follow.
+- Typing without focus works for ASCII only.
 - Unchanged lines in a diff open only when the whole file is known, which the model does not carry yet.
 - The caret can sit in the wrong place in right-to-left text.
 - For a frame after switching threads, a late update can show the old thread's entries.

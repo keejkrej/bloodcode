@@ -1,0 +1,115 @@
+namespace t3desktop.client
+
+const STEERS: str = r#"{"id":"s","status":"running","capabilities":{"turns":{"supportsActiveSteering":true,"supportsInterrupt":true,"supportsSteeringByInterruptRestart":false,"activeSteeringDuringCompaction":false}}}"#
+
+fn run_json(id: str, status: str, ordinal: u64, more: str) -> str { "{\"id\":\"$id\",\"status\":\"$status\",\"ordinal\":$ordinal,\"userMessageId\":\"m-$id\"$more}" }
+fn said_json(run: str, words: str, more: str) -> str { "{\"id\":\"m-$run\",\"role\":\"user\",\"text\":\"$words\",\"attachments\":[]$more}" }
+
+fn queued_store(runs: Vec<str>, messages: Vec<str>, session: str) -> Store fails { std.json.Bad } {
+    let s = world()?
+    s.open = .Some(Open { id: "thread-1" })
+    s.thread_values("thread-1", "[{\"kind\":\"snapshot\",\"snapshotSequence\":4,\"projection\":{\"runs\":[${std.text.join(runs, ",")}],\"messages\":[${std.text.join(messages, ",")}],\"providerSessions\":[$session],\"runtimeRequests\":[],\"visibleTurnItems\":[]}}]")?
+    s
+}
+
+fn waiting(s: Store) -> str {
+    let all: Vec<str> = []
+    for q in s.view(1).queue { all.push("${q.text}${if q.sendable { "+" } else { "" }}${if q.busy { "~" } else { "" }}${if q.editable { "" } else { "!" }}") }
+    std.text.join(all, " ")
+}
+
+fn busy_queue() -> Store fails { std.json.Bad } {
+    queued_store(
+        [run_json("r1", "running", 1, ""), run_json("r2", "queued", 2, ",\"queuePosition\":9"), run_json("r3", "queued", 3, ",\"queuePosition\":5"), run_json("r4", "queued", 4, ""), run_json("r5", "queued", 5, ",\"queuePosition\":12,\"freshContext\":true")]
+        [said_json("r1", "go", ""), said_json("r2", "second", ""), said_json("r3", "first", ""), said_json("r4", "auto", ",\"notification\":{\"kind\":\"x\"}"), said_json("r5", "alone", "")]
+        STEERS)?
+}
+
+test "the queue shows waiting messages in their order, without the app's own" {
+    provide { std.sys.Host } {
+        let s = busy_queue()?
+        assert waiting(s) == "first+ second+ alone"
+        assert s.view(1).turn == .Open
+        // The user asks the turn to stop: nothing can join it any more.
+        s.thread_values("thread-1", event(5, "turn-item.updated", r#"{"id":"i","threadId":"thread-1","runId":"r1","type":"run_interrupt_request","status":"completed","updatedAt":"2026-12-23T10:00:00.000Z","ordinal":3}"#))?
+        assert s.view(1).turn == .Shut
+        assert waiting(s) == "first second alone"
+        // Its end leaves them to be started by hand.
+        s.thread_values("thread-1", event(6, "run.updated", run_json("r1", "interrupted", 1, "")))?
+        assert s.view(1).turn == .Off
+        assert waiting(s) == "first+ second+ alone+"
+        s.thread_values("thread-1", event(7, "message.updated", said_json("r3", "changed", "")))?
+        s.thread_values("thread-1", event(8, "run.updated", run_json("r2", "cancelled", 2, "")))?
+        assert waiting(s) == "changed+ alone+"
+    }
+}
+
+test "a provider that cannot be steered leaves only the queue" {
+    provide { std.sys.Host } {
+        let s = queued_store([run_json("r1", "running", 1, ""), run_json("r2", "queued", 2, "")], [said_json("r1", "go", ""), said_json("r2", "later", "")], r#"{"id":"s","status":"running","capabilities":{"turns":{"supportsActiveSteering":false,"supportsInterrupt":true,"supportsSteeringByInterruptRestart":false}}}"#)?
+        assert s.view(1).turn == .Shut
+        assert waiting(s) == "later"
+        // A compaction the user asked for is cut short by the next message, but steering must wait.
+        let c = queued_store([run_json("r1", "running", 1, ""), run_json("r2", "queued", 2, "")], [said_json("r1", "/compact", ""), said_json("r2", "later", "")], STEERS)?
+        assert c.view(1).turn == .Shut
+        assert waiting(c) == "later+"
+    }
+}
+
+test "each change to a waiting message is the original's command and marks it busy" {
+    provide { std.sys.Host } {
+        let s = busy_queue()?
+        let sent = act(mut s, .SendQueued { thread_id: "thread-1", id: "r3" })
+        let p = payload(sent, 0)
+        assert member(p, "type")? == "queued-message.promote-to-steer"
+        assert member(p, "queuedRunId")? == "r3"
+        assert member(p, "targetRunId")? == "r1"
+        assert waiting(s) == "first+~ second+ alone"
+        let edit = payload(act(mut s, .EditQueued { thread_id: "thread-1", id: "r2", text: "new \"words\"" }), 0)
+        assert member(edit, "type")? == "queued-run.edit"
+        assert member(edit, "runId")? == "r2"
+        assert member(edit, "text")? == "new \"words\""
+        let moved = payload(act(mut s, .MoveQueued { thread_id: "thread-1", id: "r5", before: .Some("r3") }), 0)
+        assert member(moved, "type")? == "queued-run.reorder"
+        assert member(moved, "beforeRunId")? == "r3"
+        assert payload(act(mut s, .MoveQueued { thread_id: "thread-1", id: "r5", before: .None }), 0).contains("\"beforeRunId\":null")
+        assert member(payload(act(mut s, .RemoveQueued { thread_id: "thread-1", id: "r2" }), 0), "type")? == "queued-run.cancel"
+        // Without a turn, sending one starts it.
+        let idle = queued_store([run_json("r2", "queued", 2, "")], [said_json("r2", "later", "")], "")?
+        let start = payload(act(mut idle, .SendQueued { thread_id: "thread-1", id: "r2" }), 0)
+        assert member(start, "type")? == "queued-run.start"
+        assert member(start, "runId")? == "r2"
+    }
+}
+
+test "queue and steer go out as the original sends them" {
+    provide { std.sys.Host } {
+        let s = busy_queue()?
+        let q = payload(act(mut s, .Send { thread_id: "thread-1", text: "last", attachments: [], mode: .Queue }), 0)
+        assert q.contains(r#""dispatchMode":{"type":"queue_after_active"}"#)
+        assert !q.contains("deliveryIntent")
+        // It shows in the queue at once, and only once when the server has it.
+        assert waiting(s) == "first+ second+ alone last~"
+        let id = member(q, "messageId")?
+        s.thread_values("thread-1", event(5, "message.updated", "{\"id\":\"$id\",\"role\":\"user\",\"text\":\"last\",\"attachments\":[]}"))?
+        s.thread_values("thread-1", event(6, "run.created", "{\"id\":\"r9\",\"status\":\"queued\",\"ordinal\":20,\"userMessageId\":\"$id\"}"))?
+        assert waiting(s) == "first+ second+ alone last+"
+        let steer = payload(act(mut s, .Send { thread_id: "thread-1", text: "now", attachments: [], mode: .Steer }), 0)
+        assert steer.contains(r#""deliveryIntent":"steer""#)
+        let e = s.view(1).entries
+        assert e.len() == 1 && e[0].run_id == "r1"
+    }
+}
+
+test "a message the server does not queue comes back as unsent" {
+    provide { std.sys.Host } {
+        let s = busy_queue()?
+        let out = act(mut s, .Send { thread_id: "thread-1", text: "last", attachments: [], mode: .Queue })
+        s.failed(key(out, 0), "Send the message", "Full")
+        let v = s.view(1)
+        assert waiting(s) == "first+ second+ alone"
+        assert v.entries.len() == 2
+        assert v.entries[0].body == .User { text: "last", attachments: [] }
+        assert v.entries[1].body == .Notice { text: "Not sent. Full", error: true }
+    }
+}
