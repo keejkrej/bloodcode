@@ -5,80 +5,32 @@
 //
 // It makes its own home and repository in a temporary folder and removes them at the end. Provider
 // CLIs are started to read their version and account, but no turn runs.
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
+import net from "node:net";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { check, finish, makeRoot, pause, running, startServer, until } from "./test-server.mjs";
 
 const [binary, port, signal = "TERM"] = process.argv.slice(2);
-const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-")));
-const home = path.join(root, "home");
-const repo = path.join(root, "repo");
-const origin = `http://127.0.0.1:${port}`;
-const env = { ...process.env, T3CODE_HOME: home };
+const place = makeRoot();
+const { root, repo } = place;
+const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 // Distinct for each port, so that two runs side by side do not see each other's programs.
 const nap = (n) => `9${port}${n}`;
-const pause = (ms) => new Promise((done) => setTimeout(done, ms));
-const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
+const sleeper = (n) => running(new RegExp(`^sleep ${nap(n)}$`)).length > 0;
 
-let failures = 0;
-function check(what, ok, seen) {
-  if (!ok) failures += 1;
-  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${JSON.stringify(seen).slice(0, 400)}`}`);
-}
-async function until(test, ms = 8000) {
-  for (const end = Date.now() + ms; Date.now() < end; await pause(25)) {
-    const got = await test();
-    if (got) return got;
-  }
-  return undefined;
-}
-
-fs.mkdirSync(repo, { recursive: true });
-execFileSync("git", ["init", "-q", "-b", "main", repo]);
 fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
 fs.writeFileSync(path.join(root, "secret.txt"), "outside\n");
 fs.symlinkSync(path.join(root, "secret.txt"), path.join(repo, "link.txt"));
 git("add", "a.txt");
 git("-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit", "-qm", "first");
 
-const server = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore" });
-const gone = new Promise((done) => server.on("exit", (code, sig) => done(sig ?? code)));
-await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false));
-
-// Only a registered project may be written to; registering one belongs to orchestration.
-const db = new DatabaseSync(path.join(home, "userdata/statev2.sqlite"));
-db.prepare("INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at) VALUES ('p', 'p', ?, '[]', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')").run(repo);
-db.close();
-
-const { token } = JSON.parse(execFileSync(binary, ["auth", "session", "issue", "--base-dir", home, "--json"], { env, encoding: "utf8" }));
-const { ticket } = await (await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).json();
-const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
-await new Promise((done, fail) => { socket.onopen = done; socket.onerror = fail; });
-
-const waiting = new Map();
-const values = new Map();
-let ids = 0;
-socket.onmessage = ({ data }) => {
-  const parsed = JSON.parse(data);
-  for (const m of Array.isArray(parsed) ? parsed : [parsed]) {
-    if (m._tag === "Chunk") {
-      values.get(m.requestId)?.push(...m.values);
-      socket.send(JSON.stringify({ _tag: "Ack", requestId: m.requestId }));
-    } else if (m._tag === "Exit") waiting.get(m.requestId)?.(m.exit);
-  }
-};
-function stream(tag, payload = {}) {
-  const id = String(++ids);
-  const got = [];
-  values.set(id, got);
-  const ended = new Promise((done) => waiting.set(id, done));
-  socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
-  return { id, got, ended, stop: () => socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id })) };
-}
-const call = (tag, payload) => stream(tag, payload).ended;
+const server = await startServer(binary, port, place);
+const { call, stream } = server;
 const reason = (exit) => exit.cause?.[0]?.error ?? exit.cause?.[0]?.defect;
+// Only a registered project may be written to.
+const project = await call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Check", workspaceRoot: repo });
+check("the repository becomes a project", project._tag === "Success", project);
 
 // Providers
 const config = (await call("server.getConfig")).value;
@@ -102,10 +54,9 @@ check("terminal.resize reaches the shell", await until(() => screen().includes("
 await typed("pwd -P\r");
 check("the shell starts in the asked folder", await until(() => screen().includes(`${repo}\r\n`)), screen());
 await typed(`sleep ${nap(1)}\r`);
-const sleeper = (n) => { try { return execFileSync("pgrep", ["-f", `^sleep ${nap(n)}$`], { encoding: "utf8" }).trim(); } catch { return ""; } };
 check("a program runs in the terminal", await until(() => sleeper(1)));
 await call("terminal.close", { ...at, deleteHistory: true });
-check("terminal.close ends the shell and its program", await until(() => !sleeper(1)), sleeper(1));
+check("terminal.close ends the shell and its program", await until(() => !sleeper(1)));
 
 // Files
 const file = { cwd: repo, relativePath: "notes/new.txt" };
@@ -137,30 +88,18 @@ git("switch", "-q", "main");
 await pause(1500);
 check("a dropped subscription goes quiet", watch.got.length === count, watch.got.slice(count));
 
-// Stopping
+// Stopping, with programs running and a fetch that never gets an answer
+const silent = net.createServer(() => {}).listen(0, "127.0.0.1");
+await new Promise((done) => silent.on("listening", done));
+const stalled = path.join(root, "stalled");
+execFileSync("git", ["clone", "-q", repo, stalled]);
+execFileSync("git", ["-C", stalled, "remote", "set-url", "origin", `git://127.0.0.1:${silent.address().port}/x`]);
+stream("subscribeVcsStatus", { cwd: stalled });
+check("a fetch waits for its server", await until(() => server.family().some((p) => / fetch /.test(p.command))));
 for (const [n, line] of [["two", `sleep ${nap(2)}\r`], ["three", `sleep ${nap(3)} &\r`]]) {
   await call("terminal.open", { ...at, terminalId: n, cwd: repo, cols: 80, rows: 24 });
   await typed(line, n);
 }
 check("programs run in two terminals", await until(() => sleeper(2) && sleeper(3)));
-const table = () => execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" }).trim().split("\n").map((l) => l.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/)).filter(Boolean);
-const family = () => {
-  const rows = table();
-  const found = new Set([String(server.pid)]);
-  for (let grew = true; grew; ) { grew = false; for (const [, pid, parent] of rows) if (found.has(parent) && !found.has(pid)) { found.add(pid); grew = true; } }
-  found.delete(String(server.pid));
-  return rows.filter(([, pid]) => found.has(pid)).map(([, pid, , command]) => ({ pid, command }));
-};
-const children = family();
-const stopping = Date.now();
-server.kill(`SIG${signal}`);
-const how = await Promise.race([gone, pause(15000).then(() => "still running")]);
-check(`the server ends on SIG${signal} (${how}, ${Date.now() - stopping} ms)`, how !== "still running");
-const left = () => { const now = table(); return children.filter((c) => now.some(([, pid, , command]) => pid === c.pid && command === c.command)); };
-await until(() => left().length === 0, 5000);
-check(`none of its ${children.length} child processes is left`, left().length === 0, left());
-
-if (how === "still running") server.kill("SIGKILL");
-fs.rmSync(root, { recursive: true, force: true });
-console.log(failures === 0 ? "all passed" : `${failures} failed`);
-process.exit(failures === 0 ? 0 : 1);
+await server.stop(signal);
+finish(place.root);
