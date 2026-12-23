@@ -1,0 +1,189 @@
+/// Getting a socket to a T3 server: trade a pairing token for a session, a session for a
+/// one-use ticket, and a ticket for a WebSocket. `session` owns everything said over it.
+namespace t3desktop.client
+
+@derive(Eq, Show)
+pub enum DialError {
+    /// Nothing answered, or the line broke: worth another try.
+    Unreachable { why: str }
+    /// The server refused this credential, so trying it again is pointless.
+    Unauthorized { why: str }
+    /// It answered something a T3 server would not.
+    Refused { status: u16, why: str }
+}
+
+pub fn DialError.message(e: DialError) -> str {
+    match e {
+        .Unreachable { why } => why.clone()
+        .Unauthorized { why } => why.clone()
+        .Refused { status, why } => "The server answered $status. $why"
+    }
+}
+
+/// A connected socket and its descriptor, which the worker polls beside its own wake.
+pub linear struct Wire { pub conn: http.WsConn, pub fd: i32 }
+
+const GRANT: str = "urn:ietf:params:oauth:grant-type:token-exchange"
+const PAIRING: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
+const ACCESS: str = "urn:ietf:params:oauth:token-type:access_token"
+const WS_PATH: str = "/ws?orchestrationProtocol=2&frameParts=1&wsTicket="
+/// Large thread snapshots come as one message, or as parts of one when the server splits them.
+const MAX_MESSAGE: u64 = 268_435_456
+const OPEN_TIMEOUT_MS: u64 = 15_000
+const SEND_TIMEOUT_MS: u64 = 15_000
+
+fn form(pairs: [(str, str)]) -> str {
+    let out = ""
+    for (key, value) in pairs {
+        if out.len() > 0 { out.push("&") }
+        std.enc.push_percent(mut out, key, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    out
+}
+
+pub fn pairing_form(token: str) -> str {
+    form([
+        ("grant_type", GRANT), ("subject_token", token.clone()), ("subject_token_type", PAIRING),
+        ("requested_token_type", ACCESS), ("client_label", "T3 Code Desktop"), ("client_device_type", "desktop"),
+    ])
+}
+
+fn send_http(move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { DialError } {
+    let res = try { http.Client.execute(req)? } catch {
+        http.ClientError.Request { .. } => fail .Unreachable { why: "The T3 server is not answering." }
+        http.ClientError.Response { .. } => fail .Unreachable { why: "The T3 server broke off its answer." }
+    }
+    if res.status == 401 || res.status == 403 {
+        fail .Unauthorized { why: "The T3 server did not accept this session." }
+    }
+    if res.status >= 502 && res.status <= 504 { fail .Unreachable { why: "The T3 server is still starting." } }
+    if res.status >= 300 {
+        let text = res.text() ?? ""
+        fail .Refused { status: res.status, why: text.clone() }
+    }
+    res
+}
+
+fn string_field(res: http.ClientResponse, key: str) -> str fails { DialError } {
+    let found: Option<str> = try { std.json.Cursor.new(res.bytes()).opt_str(key)? } catch { std.json.Bad { .. } => .None }
+    found ?? fail .Refused { status: res.status, why: "Its answer had no $key." }
+}
+
+/// Trades a pairing or desktop bootstrap token for a bearer token.
+pub fn pair(origin: str, token: str) -> str needs { http.Client } fails { DialError } {
+    let req = http.ClientRequest.post("$origin/oauth/token").with_text_body(pairing_form(token))
+        .with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The pairing request is malformed." }
+    let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
+    string_field(res, "access_token")?
+}
+
+pub fn ticket(origin: str, bearer: str) -> str needs { http.Client } fails { DialError } {
+    let req = http.ClientRequest.post("$origin/api/auth/websocket-ticket/rpc").with_bearer(bearer)
+        ?? fail .Unauthorized { why: "The saved session is malformed." }
+    let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
+    string_field(res, "ticket")?
+}
+
+/// Whether a T3 server answers at `origin`.
+pub fn ready(origin: str) -> bool needs { http.Client } {
+    let req = http.ClientRequest.get("$origin/.well-known/t3/environment").with_timeout(http.ClientTimeout { total_ms: 1000 })
+    let res = http.Client.execute(req) ?? return false
+    res.status == 200
+}
+
+/// Puts one file where `attachments.createUploadUrl` said.
+pub fn upload(origin: str, relative_url: str, path: str) needs { http.Client, std.sys.Fs } fails { DialError } {
+    let body = std.sys.Fs.read_regular_bounded(path, 52_428_800) ?? fail .Refused { status: 0, why: "$path could not be read, or is over 50 MB." }
+    let req = http.ClientRequest.post("$origin$relative_url").with_bytes_body(body.view_of().to_vec())
+        .with_timeout(http.ClientTimeout { total_ms: 120_000 })
+    let _ = send_http(req)?
+}
+
+/// One page of a thread's older entries, as raw JSON.
+pub fn history(origin: str, bearer: str, thread_id: str, cursor: str) -> str needs { http.Client } fails { DialError } {
+    let url = "$origin/api/orchestration/threads/"
+    std.enc.push_percent(mut url, thread_id, .Component)
+    url.push("/history?")
+    url.push(form([("cursor", cursor.clone())]))
+    let req = http.ClientRequest.get(url).with_bearer(bearer) ?? fail .Unauthorized { why: "The saved session is malformed." }
+    let versioned = req.with_header("x-t3-orchestration-protocol", "2") ?? fail .Unreachable { why: "The history request is malformed." }
+    let res = send_http(move versioned.with_timeout(http.ClientTimeout { total_ms: 30_000 }).with_max_response_bytes(MAX_MESSAGE))?
+    res.text() ?? fail .Refused { status: res.status, why: "Its answer was not text." }
+}
+
+/// `http://127.0.0.1:3773` as the address to dial. Only cleartext IPv4 literals and localhost.
+pub fn address(origin: str) -> Option<(str, std.sys.SocketAddr)> {
+    if !origin.starts_with("http://") { return .None }
+    let host = origin[7..].clone()
+    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
+    let literal = if host.starts_with("localhost:") { "127.0.0.1${host[9..]}" } else { host.clone() }
+    let addr = std.sys.SocketAddr.parse(literal) ?? return .None
+    .Some((host, addr))
+}
+
+pub fn Wire.open(origin: str, wsTicket: str) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DialError }
+{
+    let .Some((host, addr)) = address(origin) else { fail .Refused { status: 0, why: "$origin is not a local T3 address." } }
+    let nonce: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16) ?? fail .Unreachable { why: "No random bytes for the socket." }
+    for i in 0..16 { nonce[i] = random[i] }
+    let target = WS_PATH.clone()
+    std.enc.push_percent(mut target, wsTicket, .Component)
+    let client = http.WsClient.connect(host, target, nonce, [], .None, http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE })
+        ?? fail .Refused { status: 0, why: "The socket address is malformed." }
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15, nsec: 0 })) ?? fail .Unreachable { why: "The T3 server is not answering." }
+    let raw = fd.borrow().raw_fd()
+    let sock = http.Socket.from_fd(move fd) ?? fail .Unreachable { why: "The socket could not be set up." }
+    let deadline = http.read_deadline(std.sys.Clock.now(), OPEN_TIMEOUT_MS)
+    let conn = try { http.WsConn.from_socket(move sock, move client, deadline)? } catch {
+        http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }) => fail .Refused { status, why: "It did not open the socket." }
+        http.WsConnError.Protocol(_e) => fail .Unreachable { why: "The T3 server refused the socket." }
+        http.WsConnError.Transport(_e) => fail .Unreachable { why: "The T3 server did not open the socket." }
+    }
+    Wire { conn: move conn, fd: raw }
+}
+
+pub fn Wire.send(mut w: Wire, frame: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try { w.conn.send_text(frame, http.read_deadline(std.sys.Clock.now(), SEND_TIMEOUT_MS))?; true } catch { _ => false }
+}
+
+@derive(Eq, Show)
+pub enum Heard { Frame(str), Nothing, Closed }
+
+/// The next text frame already here. A deadline that has passed reads nothing at all, so this
+/// allows a millisecond.
+pub fn Wire.next(mut w: Wire) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        let event = try { w.conn.next_event(std.sys.Clock.now() + 1_000_000)? } catch {
+            http.WsConnError.Transport(http.FetchError.Timeout) => return .Nothing
+            _ => return .Closed
+        }
+        match move event {
+            .Some(http.WsEvent.Message(http.WsMessage.Text(text))) => return .Frame(text)
+            .Some(http.WsEvent.Closed(_)) => return .Closed
+            .Some(_) => ()
+            .None => return .Closed
+        }
+    }
+}
+
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let Wire { conn, .. } = move w
+    http.WsConn.close(move conn, http.WsClose.normal(), 200)
+}
+
+test "the pairing form matches what the original desktop posts" {
+    assert pairing_form("a b") == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=a+b&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_label=T3+Code+Desktop&client_device_type=desktop"
+}
+
+test "only local cleartext origins are dialed" {
+    let .Some((host, addr)) = address("http://127.0.0.1:48860") else { assert false; return }
+    assert host == "127.0.0.1:48860" && addr == std.sys.SocketAddr.localhost(48860)
+    assert address("http://localhost:1/") is .Some(_)
+    assert address("https://example.com:443") is .None
+    assert address("http://127.0.0.1") is .None
+    assert address("http://127.0.0.1:99999") is .None
+}
