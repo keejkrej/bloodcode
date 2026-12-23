@@ -1,0 +1,431 @@
+/// The terminals: the server's list of them, and the streams and calls that keep the ones on
+/// screen connected. No I/O; `step` says what to send, and what to show collects in `news`.
+///
+/// Per terminal at most one write and one resize wait for an answer, so input keeps its order and
+/// what piles up behind a slow shell goes out together. After a lost socket a terminal picks up
+/// at the last output it showed. Input that was not answered by then is dropped, because sending
+/// it again could run a command twice.
+namespace t3desktop.client
+
+@derive(Copy, Eq, Show)
+enum Stage {
+    /// Nothing asked for yet on this connection.
+    Idle
+    Opening
+    Attached
+    /// The server refused; the next connection or the user tries again.
+    Refused
+}
+
+struct Input { data: Vec<u8>, reply: bool }
+
+struct Pane {
+    thread_id: str
+    id: str
+    /// Where its shell starts, as raw members of an open or attach request.
+    place: str
+    cols: u64
+    rows: u64
+    stage: Stage = .Idle
+    /// It has shown output before, so it is resumed and never started a second time.
+    known: bool = false
+    /// The run of the server it was last connected to.
+    manager: str = ""
+    /// It is being picked up on a new connection.
+    back: bool = false
+    /// The shell ended before we came and has been started again, once.
+    reopened: bool = false
+    ended: bool = false
+    /// The stream cannot be read further: start it over from the beginning.
+    stale: bool = false
+    generation: str = ""
+    sequence: u64 = 0
+    /// The size the server was told last.
+    told_cols: u64 = 0
+    told_rows: u64 = 0
+    resizing: bool = false
+    input: Vec<Input> = []
+    writing: bool = false
+    closing: bool = false
+    close_sent: bool = false
+}
+
+pub struct Terminals {
+    /// The server's list, and which run of the server it is from.
+    list: Vec<t3desktop.model.Terminal> = []
+    pub manager: str = ""
+    /// The list came on this connection.
+    listed: bool = false
+    panes: Vec<Pane> = []
+    /// For the UI, in order; the worker hands them over.
+    pub news: Vec<t3desktop.model.TerminalEvent> = []
+}
+
+const HISTORY: u64 = 524_288
+/// The server takes 65,536 UTF-16 units; this many bytes never exceed that.
+const WRITE_MAX: u64 = 65_536
+/// Input nobody reads must not grow without end.
+const INPUT_MAX: u64 = 16_777_216
+
+fn Terminals.pane(t: Terminals, thread_id: str, id: str) -> Option<u64> { t.panes.find_index(|p| p.id == id && p.thread_id == thread_id) }
+
+fn Terminals.tell(mut t: Terminals, i: u64, what: t3desktop.model.TerminalNews) {
+    t.news.push(t3desktop.model.TerminalEvent { thread_id: t.panes[i].thread_id.clone(), id: t.panes[i].id.clone(), what: what.clone() })
+}
+
+/// The list as the views see it: a terminal being closed is gone from it.
+fn Terminals.view(t: Terminals) -> Vec<t3desktop.model.Terminal> {
+    let out: Vec<t3desktop.model.Terminal> = []
+    for x in t.list {
+        if t.pane(x.thread_id, x.id) is .Some(i) { if t.panes[i].closing { continue } }
+        out.push(x.clone())
+    }
+    out
+}
+
+// ---- what the user does
+
+fn Store.terminal_act(mut s: Store, action: t3desktop.model.Action, online: bool) -> Vec<Out> {
+    match action {
+        .WatchTerminals(views) => {
+            let ended: Vec<Out> = []
+            for p in s.terminals.panes {
+                if !p.closing && views.find_index(|w| w.id == p.id && w.thread_id == p.thread_id) is .None { ended.push(.End(.Terminal { thread_id: p.thread_id.clone(), id: p.id.clone() })) }
+            }
+            s.terminals.panes.retain(|p| p.closing || views.find_index(|w| w.id == p.id && w.thread_id == p.thread_id) is .Some(_))
+            for w in views {
+                let cols = std.num.clamp(w.cols, 1, 1000)
+                let rows = std.num.clamp(w.rows, 1, 500)
+                if s.terminals.pane(w.thread_id, w.id) is .Some(i) { s.terminals.panes[i].cols = cols; s.terminals.panes[i].rows = rows; continue }
+                let place = s.place_of(w.thread_id)
+                s.terminals.panes.push(Pane { thread_id: w.thread_id.clone(), id: w.id.clone(), place: place.clone(), cols, rows })
+                if place.len() == 0 {
+                    let i = s.terminals.panes.len() - 1
+                    s.terminals.panes[i].stage = .Refused
+                    s.terminals.tell(i, .Trouble("This thread has no folder to open a terminal in."))
+                }
+            }
+            if online { for o in move s.terminals.step() { ended.push(move o) }; return ended }
+            return []
+        }
+        .WriteTerminal { thread_id, id, data, reply } => {
+            let i = s.terminals.pane(thread_id, id) ?? return []
+            if !online || data.len() == 0 { return [] }
+            return s.terminals.write(i, data, reply)
+        }
+        .ClearTerminal { thread_id, id } => {
+            if !online { s.error = .Some("Not connected to the T3 server, so nothing was changed."); return [] }
+            return [call(thread_id, id, .Clear, "")]
+        }
+        .CloseTerminal { thread_id, id } => {
+            if !online { s.error = .Some("Not connected to the T3 server, so nothing was changed."); return [] }
+            s.terminals.close(thread_id, id)
+            return s.terminals.step()
+        }
+        _ => ()
+    }
+    []
+}
+
+/// The folder a thread's terminals start in and what the original tells them about it, as
+/// members of a request that already has some. Opening a terminal that runs with other values
+/// would restart its shell, so every request about one carries the same.
+fn Store.place_of(s: Store, thread_id: str) -> str {
+    let project = ""
+    let worktree: Option<str> = .None
+    if s.draft(thread_id) is .Some(i) { project = s.drafts[i].thread.project_id.clone() } else if s.shell(thread_id) is .Some(shell) {
+        project = shell.thread.project_id.clone()
+        worktree = shell.thread.worktree.clone()
+    }
+    let i = s.projects.find_index(|p| p.id == project) ?? return ""
+    let root = s.projects[i].root.clone()
+    if worktree is .Some(tree) { return ",\"cwd\":${quoted(tree)},\"worktreePath\":${quoted(tree)},\"env\":{\"T3CODE_PROJECT_ROOT\":${quoted(root)},\"T3CODE_WORKTREE_PATH\":${quoted(tree)}}" }
+    ",\"cwd\":${quoted(root)},\"env\":{\"T3CODE_PROJECT_ROOT\":${quoted(root)}}"
+}
+
+fn Terminals.close(mut t: Terminals, thread_id: str, id: str) {
+    if t.pane(thread_id, id) is .Some(i) { t.panes[i].closing = true; return }
+    t.panes.push(Pane { thread_id: thread_id.clone(), id: id.clone(), place: "", cols: 0, rows: 0, closing: true })
+}
+
+/// Closes every terminal of a thread that goes away without the server knowing it.
+fn Terminals.close_thread(mut t: Terminals, thread_id: str) {
+    let ids: Vec<str> = []
+    for x in t.list { if x.thread_id == thread_id { ids.push(x.id.clone()) } }
+    for p in t.panes { if p.thread_id == thread_id && !ids.contains(p.id) { ids.push(p.id.clone()) } }
+    for id in ids { t.close(thread_id, id) }
+}
+
+fn Terminals.write(mut t: Terminals, i: u64, data: Vec<u8>, reply: bool) -> Vec<Out> {
+    if t.panes[i].closing || t.panes[i].stage is .Refused { return [] }
+    // Ctrl+C and Ctrl+D do not wait behind input the program is not reading.
+    if !reply && data.len() == 1 && (data[0] == 3 || data[0] == 4) && t.panes[i].stage is .Attached {
+        t.panes[i].input.clear()
+        t.panes[i].writing = true
+        return [t.write_out(i, data, false)]
+    }
+    let held: u64 = 0
+    for x in t.panes[i].input { held += x.data.len() }
+    if held + data.len() > INPUT_MAX { return [] }
+    let n = t.panes[i].input.len()
+    if n > 0 && t.panes[i].input[n - 1].reply == reply { t.panes[i].input[n - 1].data.append_copy(data) } else { t.panes[i].input.push(Input { data: data.clone(), reply }) }
+    t.step()
+}
+
+fn Terminals.write_out(t: Terminals, i: u64, data: Vec<u8>, reply: bool) -> Out {
+    let more = if reply { ",\"reply\":true" } else { "" }
+    // A mouse report can hold bytes that are not UTF-8; those go one byte to a character.
+    let body = std.text.from_utf8_slice(data) catch { std.Malformed { .. } => {
+        more.push(",\"binary\":true")
+        let wide = ""
+        for b in data { std.text.push_scalar(mut wide, b.to_u32()) }
+        wide
+    } }
+    call(t.panes[i].thread_id, t.panes[i].id, .Write, ",\"data\":${quoted(body)}$more")
+}
+
+/// The input to send next, cut where a character ends.
+fn take_input(mut p: Pane) -> Option<Input> {
+    let first = p.input.remove(0) ?? return .None
+    if first.data.len() <= WRITE_MAX { return .Some(first) }
+    let end = WRITE_MAX
+    while end > WRITE_MAX - 4 && first.data[end] & 0xc0 == 0x80 { end -= 1 }
+    let rest: Vec<u8> = first.data.slice(end, first.data.len())
+    let head: Vec<u8> = first.data.slice(0, end)
+    let _ = try { p.input.insert(0, Input { data: rest, reply: first.reply })?; true } catch { std.NotFound {} => false }
+    .Some(Input { data: head, reply: first.reply })
+}
+
+// ---- requests
+
+fn call(thread_id: str, id: str, what: TerminalCall, more: str) -> Out {
+    let tag = match what { .Open => "terminal.open", .Write => "terminal.write", .Resize => "terminal.resize", .Clear => "terminal.clear", .Close => "terminal.close" }
+    .Rpc { topic: .TerminalCall { thread_id: thread_id.clone(), id: id.clone(), call: what }, tag, payload: "{\"threadId\":${quoted(thread_id)},\"terminalId\":${quoted(id)}$more}" }
+}
+
+fn Pane.topic(p: Pane) -> Topic { .Terminal { thread_id: p.thread_id.clone(), id: p.id.clone() } }
+
+fn Pane.size(p: Pane) -> str { ",\"cols\":${p.cols},\"rows\":${p.rows}" }
+
+fn Pane.attach(p: Pane) -> Out {
+    let more = "${p.place}${p.size()},\"maxHistoryBytes\":$HISTORY"
+    if p.known { more.push(",\"resume\":true") }
+    if p.generation.len() > 0 { more.push(",\"sessionGeneration\":${quoted(p.generation)},\"afterSequence\":${p.sequence}") }
+    .Rpc { topic: p.topic(), tag: "terminal.attach", payload: "{\"threadId\":${quoted(p.thread_id)},\"terminalId\":${quoted(p.id)}$more}" }
+}
+
+/// What to send now. Safe to call at any time while connected; it never asks twice.
+pub fn Terminals.step(mut t: Terminals) -> Vec<Out> {
+    let out: Vec<Out> = []
+    if !t.listed { return out }
+    for i in 0..t.panes.len() {
+        let p = t.panes[i].clone()
+        if p.closing {
+            // The server must have made it before it can close it.
+            if p.close_sent || p.stage is .Opening { continue }
+            t.panes[i].close_sent = true
+            if p.stage is .Attached { out.push(.End(p.topic())) }
+            out.push(call(p.thread_id, p.id, .Close, ",\"deleteHistory\":true"))
+            continue
+        }
+        if p.stale {
+            t.panes[i].stale = false
+            t.panes[i].generation = ""
+            t.panes[i].sequence = 0
+            if p.stage is .Attached { out.push(.End(p.topic())); t.panes[i].stage = .Idle }
+        }
+        if t.panes[i].stage is .Idle {
+            let there = t.list.find_index(|x| x.id == p.id && x.thread_id == p.thread_id) is .Some(_)
+            // A server that has not restarted would still list it, had nobody closed it.
+            if !there && p.known && p.back && p.manager == t.manager { t.panes[i].stage = .Refused; t.tell(i, .Closed); continue }
+            if !there && !p.known {
+                t.panes[i].stage = .Opening
+                out.push(call(p.thread_id, p.id, .Open, "${p.place}${p.size()}"))
+                continue
+            }
+            t.attach(i, mut out)
+            continue
+        }
+        if !(p.stage is .Attached) { continue }
+        if !p.resizing && (p.cols != p.told_cols || p.rows != p.told_rows) {
+            t.panes[i].resizing = true
+            t.panes[i].told_cols = p.cols
+            t.panes[i].told_rows = p.rows
+            out.push(call(p.thread_id, p.id, .Resize, p.size()[..]))
+        }
+        if !p.writing {
+            let next = take_input(mut t.panes[i])
+            if next is .Some(x) { t.panes[i].writing = true; out.push(t.write_out(i, x.data, x.reply)) }
+        }
+    }
+    out
+}
+
+fn Terminals.attach(mut t: Terminals, i: u64, mut out: Vec<Out>) {
+    t.panes[i].back = false
+    t.panes[i].stage = .Attached
+    t.panes[i].told_cols = t.panes[i].cols
+    t.panes[i].told_rows = t.panes[i].rows
+    out.push(t.panes[i].attach())
+}
+
+// ---- answers
+
+/// Applies one chunk of `subscribeTerminalMetadata`.
+fn Terminals.metadata(mut t: Terminals, values: str) fails { std.json.Bad } {
+    let items = std.json.Cursor.new(std.bytes.of_str(values))
+    while items.next_elem()? is .Some(e) {
+        match text(e, "type")? {
+            "snapshot" => {
+                let fresh: Vec<t3desktop.model.Terminal> = []
+                let list = e.field("terminals")?
+                while list.next_elem()? is .Some(x) { fresh.push(read_terminal(x)?) }
+                t.list = move fresh
+                t.manager = text(e, "managerId")?
+                if t.manager.len() == 0 { t.manager = "server" }
+                t.listed = true
+            }
+            "upsert" => {
+                let one = read_terminal(e.field("terminal")?)?
+                if t.list.find_index(|x| x.id == one.id && x.thread_id == one.thread_id) is .Some(i) { t.list[i] = move one } else { t.list.push(move one) }
+            }
+            "remove" => {
+                let (thread_id, id) = (text(e, "threadId")?, text(e, "terminalId")?)
+                t.list.retain(|x| x.id != id || x.thread_id != thread_id)
+            }
+            _ => ()
+        }
+    }
+}
+
+fn read_terminal(c: std.json.Cursor) -> t3desktop.model.Terminal fails { std.json.Bad } {
+    let status = text(c, "status")?
+    t3desktop.model.Terminal {
+        thread_id: c.field("threadId")?.as_str()?, id: c.field("terminalId")?.as_str()?, label: text(c, "label")?, cwd: text(c, "cwd")?
+        running: status == "running" || status == "starting", busy: c.bool_or("hasRunningSubprocess", false)?
+    }
+}
+
+/// Applies one chunk of a `terminal.attach` stream.
+fn Terminals.values(mut t: Terminals, thread_id: str, id: str, values: str) -> Vec<Out> {
+    let i = t.pane(thread_id, id) ?? return []
+    if t.panes[i].closing { return [] }
+    let out: Vec<Out> = []
+    let items = std.json.Cursor.new(std.bytes.of_str(values))
+    let bad = try { while items.next_elem()? is .Some(e) { t.item(i, e, mut out)? }; false } catch { std.json.Bad { .. } => true }
+    if bad { t.panes[i].stale = true }
+    for o in move t.step() { out.push(move o) }
+    out
+}
+
+fn Terminals.item(mut t: Terminals, i: u64, c: std.json.Cursor, mut out: Vec<Out>) fails { std.json.Bad } {
+    match text(c, "type")? {
+        "snapshot" | "restarted" => {
+            let s = c.field("snapshot")?
+            let old = text(s, "history")?
+            let generation = text(s, "sessionGeneration")?
+            let sequence = s.opt_u64("sequence")? ?? 0
+            let same = generation.len() > 0 && generation == t.panes[i].generation
+            if same && s.bool_or("incremental", false)? {
+                if sequence > t.panes[i].sequence && old.len() > 0 { t.tell(i, .Output(old)) }
+            } else { t.tell(i, .Reset(old)) }
+            t.panes[i].known = true
+            t.panes[i].manager = t.manager.clone()
+            t.panes[i].generation = generation
+            t.panes[i].sequence = sequence
+            if s.opt_str("error")? is .Some(why) { t.tell(i, .Trouble(why)) }
+            let status = text(s, "status")?
+            if status == "running" || status == "starting" { t.panes[i].ended = false }
+            if status == "exited" {
+                if t.panes[i].reopened { t.end(i) } else {
+                    // Coming back to a shell that ended starts a new one under its old output.
+                    t.panes[i].reopened = true
+                    let p = t.panes[i].clone()
+                    out.push(call(p.thread_id, p.id, .Open, "${p.place}${p.size()}"))
+                }
+            }
+        }
+        "output" => {
+            let at = c.opt_u64("sequence")?
+            if at is .Some(n) { if t.panes[i].generation.len() > 0 && n <= t.panes[i].sequence { return }; t.panes[i].sequence = n }
+            t.tell(i, .Output(text(c, "data")?))
+        }
+        "cleared" => {
+            t.panes[i].generation = ""
+            t.panes[i].sequence = 0
+            t.tell(i, .Reset(text(c, "pendingControlSequence")?))
+        }
+        "exited" => t.end(i)
+        "closed" => { t.panes[i].generation = ""; t.panes[i].sequence = 0; t.tell(i, .Closed) }
+        "error" => t.tell(i, .Trouble(text(c, "message")?))
+        _ => ()
+    }
+}
+
+fn Terminals.end(mut t: Terminals, i: u64) { if !t.panes[i].ended { t.panes[i].ended = true; t.tell(i, .Exited) } }
+
+/// A stream ended by the server: nothing more to come, or it could not start.
+fn Terminals.ended(mut t: Terminals, thread_id: str, id: str, why: str) {
+    let i = t.pane(thread_id, id) ?? return
+    if t.panes[i].closing { return }
+    t.panes[i].stage = .Refused
+    if why.len() > 0 { t.tell(i, .Trouble(readable(why))) } else { t.tell(i, .Closed) }
+}
+
+/// The answer to one of our calls; `why` is empty when it worked. What the user should hear about
+/// comes back as a sentence.
+fn Terminals.answered(mut t: Terminals, thread_id: str, id: str, what: TerminalCall, why: str) -> Option<str> {
+    let i = t.pane(thread_id, id) ?? return .None
+    match what {
+        .Open => {
+            if !(t.panes[i].stage is .Opening) { if why.len() > 0 { t.tell(i, .Trouble(readable(why))) }; return .None }
+            t.panes[i].stage = .Idle
+            if why.len() == 0 { t.panes[i].known = true; return .None }
+            t.panes[i].stage = .Refused
+            t.tell(i, .Trouble(readable(why)))
+        }
+        .Write => {
+            t.panes[i].writing = false
+            // A shell that has ended says so itself.
+            if why.len() > 0 { t.panes[i].input.clear() }
+        }
+        .Resize => t.panes[i].resizing = false
+        .Clear => if why.len() > 0 { return .Some("Clear the terminal failed. ${readable(why)}") }
+        .Close => {
+            let _ = t.panes.remove(i) ?? return .None
+            if why.len() > 0 && why != "TerminalSessionLookupError" { return .Some("Close the terminal failed. ${readable(why)}") }
+            t.list.retain(|x| x.id != id || x.thread_id != thread_id)
+        }
+    }
+    .None
+}
+
+/// Several of the server's terminal errors carry only their name.
+fn readable(why: str) -> str {
+    match why {
+        "TerminalCwdNotFoundError" => "The folder of this thread does not exist."
+        "TerminalCwdNotDirectoryError" => "The folder of this thread is a file."
+        "TerminalSessionLookupError" => "The terminal is gone."
+        "TerminalNotRunningError" => "The terminal has ended."
+        _ => why.clone()
+    }
+}
+
+/// The socket is gone. Panes stay, to pick up where they were on the next one.
+fn Terminals.disconnected(mut t: Terminals) {
+    t.listed = false
+    t.panes.retain(|p| !p.closing)
+    for i in 0..t.panes.len() {
+        t.panes[i].stage = if t.panes[i].place.len() == 0 { .Refused } else { .Idle }
+        t.panes[i].back = true
+        t.panes[i].input.clear()
+        t.panes[i].writing = false
+        t.panes[i].resizing = false
+    }
+}
+
+/// The UI is too far behind: what it has not read is thrown away, and every pane starts over.
+pub fn Terminals.restart(mut t: Terminals) {
+    t.news.clear()
+    for i in 0..t.panes.len() { t.panes[i].stale = true }
+}
