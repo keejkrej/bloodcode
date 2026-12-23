@@ -1,0 +1,209 @@
+/// Replays Agent SDK transcripts recorded by T3 Code's own fixture recorder. The SDK's messages are
+/// the CLI's lines; its permission callback is rebuilt here as the `can_use_tool` request it wraps.
+namespace t3.provider
+
+priv fn replay_claude(name: str, mode: str, runs: u64, answer: str, stop_after: str) -> Replay needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let c = Claude.new(.None)
+    let out = Out.new()
+    let r = Replay { events: [], sent: [], unmatched: 0 }
+    let begun: u64 = 0
+    for line in fixture(name)?.lines() {
+        if !c.busy() && begun < runs {
+            let t = turn_for("r${begun + 1}", "prompt $begun", mode)
+            t.model = "claude-haiku-4-5"
+            c.start(t, [], mut out)
+            begun += 1
+        }
+        let .Some(v) = t3.provider.js.parse(line) else { continue }
+        if t3.provider.js.text(v, "type") != "emit_inbound" { continue }
+        let frame = t3.provider.js.sub(v, "frame")
+        out.ms += 500
+        if t3.provider.js.text(frame, "type") == "permission.request" {
+            let opts = t3.provider.js.sub(frame, "options")
+            let q = t3.provider.js.Obj.new()
+            q.text("subtype", "can_use_tool")
+            q.text("tool_name", t3.provider.js.text(frame, "toolName"))
+            q.raw("input", t3.provider.js.raw(frame, "input", "{}"))
+            q.raw("permission_suggestions", t3.provider.js.raw(opts, "suggestions", "[]"))
+            q.text("tool_use_id", t3.provider.js.text(opts, "toolUseID"))
+            c.line("{\"type\":\"control_request\",\"request_id\":\"ask-1\",\"request\":${q.done()}}", mut out)
+        } else {
+            c.line(frame.encode(), mut out)
+        }
+        while out.events.len() > 0 {
+            let e = out.events[0].clone()
+            out.events = out.events.slice(1, out.events.len())
+            if e is .Request { request_id, .. } { c.respond(request_id, answer, mut out) }
+            if e is .Item { kind, .. } { if kind == stop_after { c.interrupt(mut out) } }
+            r.events.push(move e)
+        }
+        for s in out.send { r.sent.push(s.clone()) }
+        out.send.clear()
+    }
+    r
+}
+
+priv fn claude_asks(tool: str, input: str, more: str) -> str {
+    "{\"type\":\"control_request\",\"request_id\":\"c1\",\"request\":{\"subtype\":\"can_use_tool\",\"tool_name\":\"$tool\",\"tool_use_id\":\"u1\",\"input\":$input$more}}"
+}
+
+priv fn claude_running(mode: str) -> Claude {
+    let c = Claude.new(.None)
+    let out = Out.new()
+    c.start(turn_for("r1", "hi", mode), [], mut out)
+    c
+}
+
+test "claude answers and reports usage" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_simple", "full-access", 1, "", "")?
+        assert outline(r.events) == ["session", "text", "assistant_message:completed", "usage", "completed"]
+        assert item_data(r.events, "assistant_message:completed") == r#"{"text":"fixture simple ok"}"#
+        assert r.sent[0].contains("\"subtype\":\"initialize\"") && r.sent[1].contains(r#""message":{"role":"user","content":"prompt 0"},"parent_tool_use_id":null"#)
+        let usage = ""
+        for e in r.events { if e is .Usage { data } { usage = data.clone() } }
+        assert usage.starts_with("{\"usedTokens\":11797,") && usage.contains("\"usageStatus\":\"complete\",\"inputTokens\":11796")
+    }
+}
+
+test "claude waits for an approval and runs the command after it" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_tool_call_restricted_granular", "approval-required", 1, "\"accept\"", "")?
+        assert outline(r.events) == ["session", "think", "reasoning:completed", "command_execution:in_progress", "ask:approval_request", "resolved", "command_execution:completed", "text", "assistant_message:completed", "usage", "completed"]
+        assert item_data(r.events, "approval_request").starts_with("{\"requestKind\":\"command\",\"prompt\":\"printf ")
+        let last = r.sent[r.sent.len() - 1]
+        assert last.starts_with("{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"ask-1\",\"response\":{\"behavior\":\"allow\",\"updatedInput\":{\"command\":\"printf")
+        assert last.contains("\"decisionClassification\":\"user_temporary\"")
+        let d = item_data(r.events, "command_execution:completed")
+        assert d.contains("\"description\":\"Write exact text") && d.contains("\"output\":\"(Bash completed with no output)\"")
+    }
+}
+
+test "a declined claude tool is cancelled, not failed" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_tool_call_denied_write", "approval-required", 1, "\"decline\"", "")?
+        let o = outline(r.events)
+        assert o.contains("ask:approval_request") && o.contains("file_change:cancelled") && o[o.len() - 1] == "completed"
+        assert item_data(r.events, "file_change:cancelled").contains("\"toolNonExecutionKind\":\"declined\"")
+        assert r.sent[r.sent.len() - 1].contains("\"behavior\":\"deny\"")
+    }
+}
+
+test "streamed claude text is not repeated by its whole message" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_command_output_streaming", "full-access", 1, "", "")?
+        let texts = ""
+        for e in r.events { if e is .TextDelta { text, .. } { texts.push(text) } }
+        assert texts == "Running the specified command now.command output fixture complete"
+        assert item_data(r.events, "command_execution:completed").contains("stream line 4")
+        let ids: Vec<str> = []
+        for e in r.events { if e is .Item { item_id, kind, .. } { if kind == "assistant_message" { ids.push(item_id.clone()) } } }
+        for e in r.events { if e is .TextDelta { item_id, .. } { assert ids.contains(item_id) } }
+    }
+}
+
+test "claude searches and subagents become their own items" {
+    provide { std.sys.Host } {
+        let web = replay_claude("claude_web_search", "full-access", 1, "", "")?
+        let d = item_data(web.events, "web_search:completed")
+        assert d.starts_with("{\"patterns\":[\"FIFA World Cup 2026 ticket pricing\"],\"results\":[{\"title\":\"Tickets")
+        let sub = replay_claude("claude_subagent", "full-access", 1, "", "")?
+        let o = outline(sub.events)
+        assert o.contains("subagent:in_progress") && o.contains("subagent:completed") && !o.contains("dynamic_tool:in_progress")
+        assert item_data(sub.events, "subagent:completed").contains("Here are the full contents of `package.json`")
+    }
+}
+
+test "claude failures carry their class and do not poison the next run" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_result_is_error", "full-access", 2, "", "")?
+        assert outline(r.events) == ["session", "usage", "error:failed", "failed:Failed to authenticate. API Error: 401 Invalid authentication credentials", "text", "assistant_message:completed", "usage", "completed"]
+        assert item_data(r.events, "error:failed").contains("\"class\":\"provider_error\"") && item_data(r.events, "error:failed").contains("\"code\":\"401\"")
+        let limit = replay_claude("claude_usage_limit", "full-access", 1, "", "")?
+        assert item_data(limit.events, "error:in_progress").contains("\"retry\":{\"attempt\":10,\"maxAttempts\":10,\"retryDelayMs\":35131}")
+        assert item_data(limit.events, "error:failed").contains("\"class\":\"usage_limit\"")
+    }
+}
+
+test "an interrupted claude tool settles as interrupted" {
+    provide { std.sys.Host } {
+        let r = replay_claude("claude_turn_interrupt_mid_tool", "full-access", 1, "", "command_execution")?
+        assert r.sent[r.sent.len() - 1].contains("\"subtype\":\"interrupt\"")
+        let c = claude_running("full-access")
+        let out = Out.new()
+        c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"u1","name":"Bash","input":{"command":"sleep 9"}}]}}"#, mut out)
+        c.interrupt(mut out)
+        c.line(r#"{"type":"result","subtype":"error_during_execution","is_error":true}"#, mut out)
+        assert outline(out.events) == ["command_execution:in_progress", "usage", "command_execution:interrupted", "interrupted"] && !c.busy()
+    }
+}
+
+test "claude questions, plans and removals" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(claude_asks("AskUserQuestion", r#"{"questions":[{"question":"Which?","options":[{"label":"A"},{"label":"B","description":"bee"}],"multiSelect":true}]}"#, ""), mut out)
+    assert item_data(out.events, "user_input_request") == r#"{"questions":[{"id":"Which?","header":"Question 1","question":"Which?","options":[{"label":"A","description":"A"},{"label":"B","description":"bee"}],"multiSelect":true}],"nativeItemId":"u1"}"#
+    c.respond("u1", r#"{"Which?":["A","B"]}"#, mut out)
+    assert out.send[0].contains(r#""answers":{"Which?":"A, B"}},"toolUseID":"u1""#)
+
+    let p = claude_running("full-access")
+    let planned = Out.new()
+    p.line(claude_asks("ExitPlanMode", r#"{"plan":" 1. Go "}"#, ""), mut planned)
+    assert item_data(planned.events, "proposed_plan:completed") == r#"{"markdown":"1. Go"}"#
+    assert planned.send[0].contains("\"behavior\":\"deny\"")
+    p.line(claude_asks("Bash", r#"{"command":"rm -rf /"}"#, r#","decision_reason":"Dangerous rm operation""#), mut planned)
+    assert planned.send[1].contains("removal safety check denied") && !outline(planned.events).contains("ask:approval_request")
+
+    let s = claude_running("approval-required")
+    let kept = Out.new()
+    s.line(claude_asks("Bash", r#"{"command":"ls"}"#, r#","permission_suggestions":[{"type":"addRules","destination":"localSettings"}]"#), mut kept)
+    s.respond("u1", "\"acceptForSession\"", mut kept)
+    assert kept.send[0].contains(r#""updatedPermissions":[{"type":"addRules","destination":"session"}]"#)
+    s.respond("u1", "\"accept\"", mut kept)
+    assert kept.send.len() == 1
+    s.line(claude_asks("Read", r#"{"file_path":"/x"}"#, ""), mut kept)
+    s.line(r#"{"type":"control_cancel_request","request_id":"c1"}"#, mut kept)
+    assert outline(kept.events).filter({ e => e == "resolved" }).len() == 2
+}
+
+test "claude steers inside a run, and a background agent outlives its call" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.start(turn_for("r1", "also", "full-access"), [], mut out)
+    assert out.send[0].contains("\"priority\":\"next\"")
+    c.line(r#"{"type":"result","subtype":"success","is_error":false}"#, mut out)
+    assert c.busy()
+    let id = t3.provider.js.text(t3.provider.js.parse(out.send[0]) ?? .Null, "uuid")
+    c.line("{\"type\":\"command_lifecycle\",\"command_uuid\":\"$id\",\"state\":\"started\"}", mut out)
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"u1","name":"Agent","input":{"description":"Look","prompt":"p","run_in_background":true}}]}}"#, mut out)
+    c.line(r#"{"type":"user","tool_use_result":{"isAsync":true,"status":"async_launched"},"message":{"content":[{"type":"tool_result","tool_use_id":"u1","content":"started"}]}}"#, mut out)
+    c.line(r#"{"type":"result","subtype":"success","is_error":false}"#, mut out)
+    assert !c.busy() && c.run_id() == "r1"
+    c.line(r#"{"type":"system","subtype":"task_notification","tool_use_id":"u1","status":"completed","summary":"Found it"}"#, mut out)
+    assert item_data(out.events, "subagent:completed").contains("\"result\":\"Found it\"")
+    c.line("not json", mut out)
+}
+
+test "claude keeps task lists, file diffs and exit codes" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"t1","name":"TaskCreate","input":{"subject":"One"}},{"type":"tool_use","id":"t2","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}},{"type":"tool_use","id":"e1","name":"Edit","input":{"file_path":"/w/a"}},{"type":"tool_use","id":"b1","name":"Bash","input":{"command":"false"}}]}}"#, mut out)
+    c.line(r#"{"type":"user","tool_use_result":{"task":{"id":"1","subject":"One"}},"message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]}}"#, mut out)
+    c.line(r#"{"type":"user","tool_use_result":{"success":true},"message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":"ok"}]}}"#, mut out)
+    assert item_data(out.events, "todo_list:in_progress") == r#"{"steps":[{"id":"1","text":"One","status":"running"}]}"#
+    c.line(r#"{"type":"user","tool_use_result":{"filePath":"/w/a","structuredPatch":[{"oldStart":1,"oldLines":1,"newStart":1,"newLines":1,"lines":["-a","+b"]}]},"message":{"content":[{"type":"tool_result","tool_use_id":"e1","content":"ok"}]}}"#, mut out)
+    assert item_data(out.events, "file_change:completed").contains("@@ -1,1 +1,1 @@\\n-a\\n+b\\n")
+    c.line(r#"{"type":"user","tool_use_result":"Error: Exit code 1","message":{"content":[{"type":"tool_result","tool_use_id":"b1","is_error":true,"content":"Exit code 1\nno"}]}}"#, mut out)
+    assert item_data(out.events, "command_execution:failed").contains("\"exitCode\":1")
+}
+
+test "claude launch arguments follow the turn" {
+    let t = turn_for("r", "x", "auto-accept-edits")
+    t.model = "claude-opus-5"
+    t.options = r#"[{"id":"effort","value":"high"},{"id":"contextWindow","value":"1m"},{"id":"fastMode","value":true}]"#
+    let a = std.text.join(claude_args(t), " ")
+    assert a.contains("--permission-mode acceptEdits --model claude-opus-5[1m] --effort high --thinking-display summarized") && a.contains("\"fastMode\":true")
+    t.interaction_mode = "plan"
+    assert claude_permission_mode(t) == "plan"
+    assert claude_permission_mode(turn_for("r", "x", "nope")) == "default"
+}

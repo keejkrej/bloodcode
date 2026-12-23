@@ -1,0 +1,139 @@
+/// Drives the git area as the RPC layer does: calls in, frames out.
+namespace t3.vcs
+
+fn ask(r: Repos, id: str, tag: str, payload: str, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw } {
+    handle(r, tag, payload, t3.core.Target { conn: 1, request: id.clone() }, out)
+}
+
+/// Waits for a frame of request `id` that contains `part`, and answers all of that request's
+/// frames up to it.
+fn until(frames: std.sync.Channel<t3.core.Frame>, id: str, part: str) -> str {
+    let all = ""
+    while frames.recv_timeout(20_000_000_000) is .Ok(f) {
+        if f.to.request != id { continue }
+        all.push(f.text)
+        all.push("\n")
+        if f.text.contains(part) { return all }
+    }
+    "missing: $part\n$all"
+}
+
+test "subscribers follow the checkout and its remote" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = sample(dir.path())
+        let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+        defer mail.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let guard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer guard.release()
+        let watched = guard.sink()
+        defer watched.release()
+        let r = Repos.new(s.git, "/nowhere", mail)
+        defer r.release()
+        let cwd = t3.provider.js.q(s.repo)
+        scope {
+            let watching = fork { run_watch(s.git, mail, out, watched) }
+            assert ask(r, "s", "subscribeVcsStatus", "{\"cwd\":$cwd}", out) is .Streaming
+            let first = until(frames, "s", "remoteUpdated")
+            assert first.contains("{\"_tag\":\"snapshot\",\"local\":{\"isRepo\":true") && first.contains("\"remote\":null}]")
+            assert first.contains("\"aheadOfDefaultCount\":1,\"pr\":null,\"refsRevision\":1}")
+            assert ask(r, "b", "subscribeVcsBranch", "{\"cwd\":$cwd}", out) is .Streaming
+            assert until(frames, "b", "Chunk").contains("[{\"refName\":\"feature\",\"isRepo\":true}]")
+            // A switch in a terminal reaches both without any call.
+            let _ = sh(s.git, s.repo, ["checkout", "-q", "main"])
+            assert until(frames, "b", "main").contains("[{\"refName\":\"main\",\"isRepo\":true}]")
+            // Creating a branch through the server is told as well.
+            assert ask(r, "1", "vcs.createRef", "{\"cwd\":$cwd,\"refName\":\"made\",\"switchRef\":true}", out) == .Value("{\"refName\":\"made\"}")
+            assert until(frames, "s", "\"refName\":\"made\"").contains("localUpdated")
+            // Nothing arrives for a request that was dropped.
+            assert handle(r, t3.core.CANCEL, "", t3.core.Target { conn: 1, request: "b" }, out) is .Unknown
+            assert ask(r, "2", "vcs.switchRef", "{\"cwd\":$cwd,\"refName\":\"main\"}", out) is .Value(_)
+            let after = until(frames, "s", "\"refName\":\"main\"")
+            assert !after.starts_with("missing")
+            r.stop()
+            watching.join_ok()
+        }
+        while frames.try_recv() is .Ok(f) { assert f.to.request != "b" }
+    }
+}
+
+test "commit and push report each step" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = sample(dir.path())
+        let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+        defer mail.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let r = Repos.new(s.git, "/nowhere", mail)
+        defer r.release()
+        let cwd = t3.provider.js.q(s.repo)
+        put("${s.repo}/a.txt", "changed\n")
+        put("${s.repo}/left.txt", "not this one\n")
+        assert ask(r, "1", "git.runStackedAction", "{\"actionId\":\"x\",\"cwd\":$cwd,\"action\":\"commit\",\"commitMessage\":\"Change a\\n\\nWhy\",\"filePaths\":[\"a.txt\"]}", out) is .Streaming
+        let said = until(frames, "1", "\"Exit\"")
+        assert said.contains("\"kind\":\"action_started\",\"phases\":[\"commit\"]},{") && said.contains("\"phase\":\"commit\",\"label\":\"Committing...\"}")
+        assert said.contains("\"hookName\":null,\"stream\":\"stdout\",\"text\":\"1 file changed, 1 insertion(+), 2 deletions(-)\"")
+        assert said.contains("\"push\":{\"status\":\"skipped_not_requested\"},\"pr\":{\"status\":\"skipped_not_requested\"},\"toast\":{\"title\":\"Committed ") && said.contains("\"cta\":{\"kind\":\"run_action\",\"label\":\"Push\"")
+        assert sh(s.git, s.repo, ["log", "-1", "--format=%B"]).trim() == "Change a\n\nWhy"
+        assert sh(s.git, s.repo, ["status", "--porcelain"]) == "?? left.txt\n"
+        assert ask(r, "2", "git.runStackedAction", "{\"actionId\":\"x\",\"cwd\":$cwd,\"action\":\"commit_push\",\"featureBranch\":true}", out) is .Streaming
+        let pushed = until(frames, "2", "\"Exit\"")
+        assert pushed.contains("\"branch\":{\"status\":\"created\",\"name\":\"update-left-txt\"}")
+        assert pushed.contains("\"push\":{\"status\":\"pushed\",\"branch\":\"update-left-txt\",\"upstreamBranch\":\"origin/update-left-txt\",\"setUpstream\":true}")
+        assert ask(r, "3", "git.runStackedAction", "{\"actionId\":\"x\",\"cwd\":$cwd,\"action\":\"push\",\"expectedBranch\":\"zzz\"}", out) is .Streaming
+        let refused = until(frames, "3", "\"Exit\"")
+        assert refused.contains("\"kind\":\"action_failed\",\"phase\":null,\"message\":\"Git manager failed in runStackedAction: zzz is no longer checked out at")
+        put("${s.repo}/pr.txt", "x")
+        assert ask(r, "4", "git.runStackedAction", "{\"actionId\":\"x\",\"cwd\":$cwd,\"action\":\"commit_push_pr\",\"commitMessage\":\"m\"}", out) is .Streaming
+        assert until(frames, "4", "\"Exit\"").contains("Nothing was changed.")
+        assert sh(s.git, s.repo, ["status", "--porcelain"]) == "?? pr.txt\n"
+    }
+}
+
+test "diffs are read only from known workspaces" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = sample(dir.path())
+        let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+        defer mail.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let r = Repos.new(s.git, "/nowhere", mail)
+        defer r.release()
+        let payload = "{\"cwd\":${t3.provider.js.q(s.repo)}}"
+        assert ask(r, "1", "review.getBranchCommits", payload, out) == .Fail("{\"_tag\":\"VcsRepositoryDetectionError\",\"operation\":\"ReviewService.getBranchCommits\",\"cwd\":${t3.provider.js.q(s.repo)},\"detail\":\"Review commit list cwd must stay within the configured workspace root.\"}")
+        assert ask(r, "1", "vcs.pull", "{}", out) == .Defect("Missing key\n  at [\"cwd\"]")
+        assert ask(r, "1", "orchestration.dispatchCommand", "{}", out) is .Unknown
+        let made = s.git.create_worktree(s.repo, "main", .Some("wt"), .None, .None)?
+        let tree = t3.provider.js.text(t3.provider.js.sub(json(made), "worktree"), "path")
+        assert ask(r, "1", "review.getBranchCommits", "{\"cwd\":${t3.provider.js.q(tree)}}", out) is .Value(_)
+        // A registered project opens its own folder and, through a thread, that thread's worktree.
+        let other = "${s.home}/elsewhere"
+        let _ = sh(s.git, s.repo, ["worktree", "add", "-q", other.clone(), "-b", "w2"])
+        let _ = try std.sys.Fs.make_dir_all("${s.home}/userdata")
+        let db = sqlite.Db.open("${s.home}/userdata/statev2.sqlite", .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script("CREATE TABLE projection_projects(project_id TEXT, workspace_root TEXT, tracked_folders_json TEXT, deleted_at TEXT); CREATE TABLE orchestration_v2_projection_threads(project_id TEXT, payload_json TEXT, deleted_at TEXT);")?
+        assert !s.git.known(s.repo) && !s.git.known(other)
+        let _ = db.run("INSERT INTO projection_projects VALUES('p', ?, '[]', NULL)", [.Text(s.repo.clone())])?
+        assert s.git.known("${s.repo}/d") && !s.git.known(other)
+        let _ = db.run("INSERT INTO orchestration_v2_projection_threads VALUES('p', ?, NULL)", [.Text("{\"worktreePath\":${t3.provider.js.q(other)}}")])?
+        assert s.git.known(other)
+        // A link inside a project does not open what it points to.
+        std.sys.Fs.make_dir_all("${s.home}/secret")?
+        std.sys.Fs.symlink("${s.home}/secret", "${s.repo}/link")?
+        assert !s.git.known("${s.repo}/link")
+    }
+}

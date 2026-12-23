@@ -1,0 +1,411 @@
+/// Branches and worktrees: listing, creating, switching, pulling and pushing them.
+namespace t3.vcs
+
+@derive(Eq, Show)
+struct Ref { name: str, remote: Option<str> = .None, is_remote: bool = false, upstream: str = "", current: bool = false, is_default: bool = false, tree: Option<str> = .None }
+
+fn ref_json(r: Ref) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("name", r.name)
+    o.flag("isRemote", r.is_remote)
+    if !r.upstream.is_empty() { o.text("upstreamRef", r.upstream) }
+    o.opt("remoteName", r.remote)
+    o.flag("current", r.current)
+    o.flag("isDefault", r.is_default)
+    o.raw("worktreePath", null_or(r.tree))
+    o.done()
+}
+
+/// What `git worktree list` knows: the folder that has each branch checked out.
+fn worktree_branches(g: Git, cwd: str) -> Map<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let out: Map<str, str> = Map.new()
+    let r = g.run(Ask { op: "GitVcsDriver.listWorktrees", cwd: cwd.clone(), args: ["worktree", "list", "--porcelain", "-z"] })
+    if !r.ok() { return out }
+    let path = ""
+    let branch = ""
+    let gone = false
+    for line in r.out.split("\0") {
+        if line.starts_with("worktree ") { path = own(line[9..line.len()]) }
+        else if line.starts_with("branch refs/heads/") { branch = own(line[18..line.len()]) }
+        else if line.starts_with("prunable") { gone = true }
+        else if line.is_empty() {
+            if !branch.is_empty() && !gone { out.insert(branch, path.clone()) }
+            branch = ""
+            gone = false
+        }
+    }
+    out
+}
+
+/// The folders git knows as checkouts of this repository.
+pub fn Git.worktree_paths(g: Git, cwd: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(Ask { op: "GitVcsDriver.listWorktreePaths", cwd: cwd.clone(), args: ["worktree", "list", "--porcelain", "-z"] })
+    let out: Vec<str> = []
+    if r.ok() { for line in r.out.split("\0") { if line.starts_with("worktree ") { out.push(own(line[9..line.len()])) } } }
+    out
+}
+
+/// The remote a remote branch belongs to; a remote's own name can contain slashes.
+fn split_remote(name: str, remotes: Vec<str>) -> Option<(str, str)> {
+    let best: Option<str> = .None
+    for r in remotes { if name.starts_with("$r/") && r.len() > (best ?? "").len() { best = .Some(r.clone()) } }
+    let r = best ?? return .None
+    let rest = own(name[r.len() + 1..name.len()])
+    .Some((r, rest))
+}
+
+/// `vcs.listRefs`: the current branch, the default one, then the rest by their last commit.
+pub fn Git.list_refs(g: Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let p = g.place(cwd) ?? return r#"{"refs":[],"isRepo":false,"hasPrimaryRemote":false,"nextCursor":null,"totalCount":0}"#
+    let raw = g.must(Ask { op: "GitVcsDriver.listRefs.snapshotRefs", cwd: cwd.clone(), args: ["for-each-ref", "--format=%(refname)%09%(committerdate:unix)%09%(symref)%09%(upstream)", "refs/heads", "refs/remotes"] }, "Git ref snapshot enumeration failed.")?
+    let remotes = remote_names(g, cwd)
+    let primary = primary_remote(remotes)
+    let base = default_branch(g, cwd, remotes)
+    let trees = worktree_branches(g, cwd)
+    let current = g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let kind = t3.provider.js.word(v, "refKind") ?? "all"
+    let all = t3.provider.js.flag(v, "includeMatchingRemoteRefs")
+    let found: Vec<(i64, Ref)> = []
+    let locals: Map<str, bool> = Map.new()
+    for line in raw.split("\n") {
+        let f = line.split("\t")
+        if f.len() < 4 { continue }
+        let full = own(f[0])
+        if full.starts_with("refs/heads/") {
+            let name = own(full[11..full.len()])
+            locals.insert(name.clone(), true)
+            let is_current = same(current, name)
+            found.push((number(f[1]), Ref { upstream: own(f[3]), current: is_current, is_default: same(base, name), tree: if is_current { .Some(p.root.clone()) } else { trees.lookup(name) }, name }))
+        } else if full.starts_with("refs/remotes/") && f[2].is_empty() {
+            let name = own(full[13..full.len()])
+            let parts = split_remote(name, remotes)
+            let remote: Option<str> = if parts is .Some((r, _)) { .Some(r.clone()) } else { .None }
+            let is_default = if parts is .Some((r, b)) { same(primary, r) && same(base, b) } else { false }
+            found.push((number(f[1]), Ref { name, is_remote: true, remote, is_default }))
+        }
+    }
+    // Newest first, then by name.
+    found.sort_by({ a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.name.cmp(b.1.name) } })
+    let query = std.text.lower(t3.provider.js.text(v, "query"))
+    let tiers: Vec<Vec<Ref>> = [[], [], [], [], []]
+    for (_, r) in found {
+        if !std.text.lower(r.name).contains(query) { continue }
+        if !r.is_remote {
+            if kind == "remote" && !all { continue }
+            let tier: u64 = if r.current { 0 } else if r.is_default { 1 } else { 3 }
+            tiers[tier].push(r.clone())
+            continue
+        }
+        if kind == "local" { continue }
+        // A remote branch that also exists here would only be the same choice twice.
+        let short = if split_remote(r.name, remotes) is .Some((remote, b)) { if remote == "origin" { b.clone() } else { "" } } else { "" }
+        let shadowed = (kind != "remote" && locals.lookup(r.name) is .Some(_)) || locals.lookup(short) is .Some(_)
+        if !all && shadowed { continue }
+        let tier: u64 = if r.is_default { 2 } else { 4 }
+        tiers[tier].push(r.clone())
+    }
+    let flat: Vec<str> = []
+    for tier in tiers { for r in tier { flat.push(ref_json(r)) } }
+    let from = std.num.max<i64>(t3.provider.js.int(v, "cursor") ?? 0, 0).to_u64()
+    let limit = std.num.min<i64>(std.num.max<i64>(t3.provider.js.int(v, "limit") ?? 100, 1), 200).to_u64()
+    let page: Vec<str> = []
+    for i in 0..flat.len() { if i >= from && i < from + limit { page.push(flat[i].clone()) } }
+    let next = from + page.len()
+    let o = t3.provider.js.Obj.new()
+    o.flag("isAtRepositoryRoot", p.at_root)
+    o.raw("refs", t3.provider.js.array(page))
+    o.flag("isRepo", true)
+    o.flag("hasPrimaryRemote", remotes.len() > 0)
+    o.raw("nextCursor", if next < flat.len() { "$next" } else { "null" })
+    o.int("totalCount", flat.len().to_i64())
+    o.done()
+}
+
+fn switched(g: Git, cwd: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    "{\"refName\":${null_or(g.word(cwd, ["branch", "--show-current"]))}}"
+}
+
+fn checkout_detail(err: str, why: str) -> str {
+    if why == "branch_checked_out_in_worktree" { return "This branch is already checked out in another worktree. Use that worktree, switch its branch, or remove it first." }
+    for line in err.split("\n") {
+        if line.starts_with("error: Your local changes to the following files would be overwritten by checkout:") { return "Your local changes would be overwritten by switching branches. Commit, stash, or discard them, then switch again." }
+        if line.starts_with("error: The following untracked working tree files would be ") || line.starts_with("error: Updating the following directories would lose untracked files in them:") { return "Untracked files would be overwritten by switching branches. Commit, move, or delete them, then switch again." }
+    }
+    "git checkout failed"
+}
+
+/// `vcs.switchRef`. A remote branch gets a local one that tracks it.
+pub fn Git.switch_ref(g: Git, cwd: str, name: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    refuse_option("GitVcsDriver.switchRef", cwd, name)?
+    let target = name.clone()
+    let start = "refs/remotes/$name"
+    if !ref_exists(g, cwd, "refs/heads/$name") && ref_exists(g, cwd, start) {
+        let tracking: Option<str> = .None
+        let listed = g.run(Ask { op: "GitVcsDriver.switchRef.localTrackingBranch", cwd: cwd.clone(), args: ["for-each-ref", "--format=%(refname:lstrip=2)%09%(upstream)", "refs/heads"] })
+        for line in listed.out.split("\n") {
+            let f = line.split("\t")
+            if tracking is .None && f.len() == 2 && f[1] == start { tracking = .Some(own(f[0])) }
+        }
+        if tracking is .Some(t) { target = t } else {
+            if split_remote(name, remote_names(g, cwd)) is .Some((_, b)) { target = b }
+            refuse_option("GitVcsDriver.switchRef", cwd, target)?
+            if !ref_exists(g, cwd, "refs/heads/$target") {
+                let _ = g.must(Ask { op: "GitVcsDriver.switchRef.createTrackingBranch", cwd: cwd.clone(), args: ["branch", "--no-track", "--", target.clone(), start.clone()] }, "git branch create failed")?
+                let track = Ask { op: "GitVcsDriver.switchRef.trackRemote", cwd: cwd.clone(), args: ["branch", "--set-upstream-to=$start", "--", target.clone()] }
+                let r = g.run(track)
+                if !r.ok() {
+                    // An untracked branch of this name would hide the remote one from now on.
+                    let _ = g.run(Ask { op: "GitVcsDriver.switchRef.removeUntrackedBranch", cwd: cwd.clone(), args: ["update-ref", "-d", "refs/heads/$target", start.clone()] })
+                    fail failure(track, r, "Git command exited with a non-zero status.")
+                }
+            }
+        }
+    }
+    refuse_option("GitVcsDriver.switchRef", cwd, target)?
+    // The final `--` keeps a missing branch from being taken for a file, which would undo edits.
+    // No time limit: stopping a checkout halfway leaves a half-changed folder.
+    let ask = Ask { op: "GitVcsDriver.switchRef.checkout", cwd: cwd.clone(), args: ["checkout", target, "--"], seconds: 0 }
+    let r = g.run(ask)
+    if !r.ok() { fail failure(ask, r, checkout_detail(r.err, reason(r.err))) }
+    switched(g, cwd)
+}
+
+/// `vcs.createRef`.
+pub fn Git.create_ref(g: Git, cwd: str, name: str, start: Option<str>, switch_to: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    refuse_option("GitVcsDriver.createRef", cwd, name)?
+    let args: Vec<str> = ["branch", "--", name.clone()]
+    if start is .Some(s) { refuse_option("GitVcsDriver.createRef", cwd, s)?; args.push(s.clone()) }
+    let _ = g.must(Ask { op: "GitVcsDriver.createRef", cwd: cwd.clone(), args }, "git branch create failed")?
+    if switch_to { let _ = g.switch_ref(cwd, name)? }
+    "{\"refName\":${t3.provider.js.q(name)}}"
+}
+
+pub fn Git.init(g: Git, cwd: str) needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let _ = g.must(Ask { op: "GitVcsDriver.initRepo", cwd: cwd.clone(), args: ["init"] }, "git init failed")?
+}
+
+fn fetch_detail(err: str) -> Option<str> {
+    match reason(err) {
+        "authentication_failed" => .Some("Git could not authenticate with the remote. Check Git credentials or SSH access on the server, then retry.")
+        "remote_unreachable" => .Some("Git could not access the remote repository. Check the remote URL and repository permissions on the server.")
+        _ => if std.text.lower(err).contains("could not resolve host") || err.contains("Connection refused") || err.contains("Connection timed out") { .Some("Git could not reach the remote. Check the server's network connection and remote host, then retry.") } else { .None }
+    }
+}
+
+/// `vcs.pull`: only ever fast-forwards.
+pub fn Git.pull(g: Git, cwd: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.pullCurrentBranch"
+    let branch = g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? fail command_error(op, cwd, .Some(2), "Cannot pull from detached HEAD.")
+    let upstream = g.remote_state(cwd).upstream
+    if upstream is .None {
+        // The upstream can be configured before it was ever fetched; the pull itself fetches it.
+        let remote = config(g, cwd, "branch.$branch.remote")
+        let merge = config(g, cwd, "branch.$branch.merge") ?? ""
+        let short = if merge.starts_with("refs/heads/") { own(merge[11..merge.len()]) } else { merge.clone() }
+        if remote is .Some(r) && !short.is_empty() { upstream = .Some(if r == "." { short } else { "$r/$short" }) }
+    }
+    let up = upstream ?? fail command_error(op, cwd, .Some(2), "Current branch has no upstream configured. Push with upstream first.")
+    let before = g.word(cwd, ["rev-parse", "HEAD"])
+    let ask = Ask { op: "GitVcsDriver.pullCurrentBranch.pull", cwd: cwd.clone(), args: ["pull", "--ff-only"], seconds: 0 }
+    let r = g.run(ask)
+    if !r.ok() { fail failure(ask, r, fetch_detail(r.err) ?? "git pull failed") }
+    let same = before is .Some(_) && before == g.word(cwd, ["rev-parse", "HEAD"])
+    "{\"status\":\"${if same { "skipped_up_to_date" } else { "pulled" }}\",\"refName\":${t3.provider.js.q(branch)},\"upstreamRef\":${t3.provider.js.q(up)}}"
+}
+
+const FETCH_LIMIT_NS: u64 = 60_000_000_000
+
+/// Updates what is known of the branch's upstream. A failure is not worth reporting: the status
+/// then shows what was known before.
+pub fn Git.fetch(g: Git, cwd: str) needs { std.sys.Process, std.sys.Fs } {
+    let cmd = g.fetch_command(cwd) ?? return
+    cmd.timeout_ns = FETCH_LIMIT_NS
+    let _ = try std.sys.run_bytes(cmd, 65536)
+}
+
+/// The same for a fetch nobody asked for: `guard` ends it if this server is killed meanwhile.
+fn Git.fetch_guarded(g: Git, cwd: str, guard: std.sync.Sink<str>) needs { std.sys.Process, std.sys.Fs } {
+    let cmd = g.fetch_command(cwd) ?? return
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdout = .Null
+    opts.stderr = .Null
+    if (try std.sys.spawn_io(cmd, opts)) is .Ok(child) {
+        let pid = child.pid()
+        t3.provider.guard_add(guard, pid)
+        child.close_stdin()
+        let _ = try child.wait_within(FETCH_LIMIT_NS)
+        child.abort()
+        t3.provider.guard_drop(guard, pid)
+    }
+}
+
+/// The command that updates what is known of the branch's upstream, if it has one.
+fn Git.fetch_command(g: Git, cwd: str) -> Option<std.sys.Command> needs { std.sys.Process, std.sys.Fs } {
+    let branch = g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? ""
+    let named: Option<str> = if branch.is_empty() { .None } else { config(g, cwd, "branch.$branch.remote") }
+    let remote = named ?? primary_remote(remote_names(g, cwd)) ?? return .None
+    if remote == "." || like_option(remote) { return .None }
+    let cmd = std.sys.command(g.program)
+    cmd.args = ["fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--", remote]
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(g.env.clone())
+    .Some(cmd)
+}
+
+/// Settings that decide where new worktrees go.
+fn worktrees_dir(g: Git, cwd: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let text = (try std.sys.Fs.read_text(std.path.join(g.home, "userdata/settings.json"))).ok() ?? "{}"
+    let chosen = t3.provider.js.word(t3.provider.js.parse(text) ?? .Null, "worktreesDirectory") ?? return std.path.join(g.home, "worktrees")
+    let dir = if chosen == "~" { g.user_home.clone() } else if chosen.starts_with("~/") { std.path.join(g.user_home, own(chosen[2..chosen.len()])) } else { chosen.clone() }
+    let full = std.path.normalize(dir)
+    if !dir.starts_with("/") || full == "/" {
+        fail command_error("GitVcsDriver.createWorktree", cwd, .None, "The worktree location \"$chosen\" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.")
+    }
+    full
+}
+
+/// The folder name of a branch's worktree: readable, and the same for the same branch.
+fn worktree_name(branch: str, common_dir: str) -> str {
+    let short = ""
+    for ch in branch.chars() {
+        let part = if ch == '/' { "-" } else { std.text.from_scalar(ch) }
+        if short.len() + part.len() > 23 { break }
+        short.push(part)
+    }
+    let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$common_dir\0$branch")))
+    "$short-${own(hex[0..16])}"
+}
+
+/// `vcs.createWorktree`. With `new_ref` the branch is created too, and taken back if the
+/// worktree cannot be made.
+pub fn Git.create_worktree(g: Git, cwd: str, from: str, new_ref: Option<str>, base: Option<str>, path: Option<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.createWorktree"
+    refuse_option(op, cwd, from)?
+    if new_ref is .Some(n) { refuse_option(op, cwd, n)? }
+    let where_ask = Ask { op: "GitVcsDriver.createWorktree.checkRoot", cwd: cwd.clone(), args: ["rev-parse", "--show-prefix"] }
+    let prefix = g.must(where_ask, "Git command exited with a non-zero status.")?
+    if !prefix.trim().is_empty() && !g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["rev-parse", "--verify", "--quiet", "HEAD:./"] }).ok() {
+        let root = if g.place(cwd) is .Some(p) { p.root.clone() } else { "an ancestor folder" }
+        fail command_error(op, cwd, .None, "Cannot create a worktree from \"$cwd\" because it is not tracked by the Git repository at \"$root\" that contains it. Add the repository root as a project to create a worktree of that repository, or run git init in the project folder to give it its own repository.")
+    }
+    let p = g.place(cwd) ?? fail command_error(op, cwd, .None, "The folder is not in a Git repository.")
+    let branch = new_ref ?? from.clone()
+    let folder = std.path.normalize(std.path.join(cwd, path ?? ""))
+    if path is .None {
+        let name = (try std.path.file_name(std.path.normalize(cwd))).ok() ?? "repository"
+        let wanted = std.path.join(std.path.join(worktrees_dir(g, cwd)?, name), worktree_name(branch, p.common_dir))
+        folder = wanted.clone()
+        // Something left by an earlier worktree must not block the branch, and is not ours to remove.
+        let n: u64 = 2
+        while ((try std.sys.Fs.exists(folder)).ok() ?? false) { folder = "$wanted-$n"; n += 1 }
+    }
+    let based: Option<(str, str)> = if base is .Some(b) && new_ref is .Some(_) { branch_base(g, cwd, b) } else { .None }
+    if new_ref is .Some(n) {
+        let _ = g.must(Ask { op: "GitVcsDriver.createWorktree.createBranch", cwd: cwd.clone(), args: ["branch", "--no-track", "--", n.clone(), from.clone()] }, "git branch failed")?
+    }
+    let ask = Ask { op: op.clone(), cwd: cwd.clone(), args: ["worktree", "add", "--", folder.clone(), branch.clone()], seconds: 0 }
+    let r = g.run(ask)
+    if !r.ok() {
+        if new_ref is .Some(n) { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["branch", "-D", "--", n.clone()] }) }
+        fail failure(ask, r, "git worktree add failed")
+    }
+    let _ = g.run(Ask { op: "GitVcsDriver.createWorktree.submodules", cwd: folder.clone(), args: ["submodule", "update", "--init", "--recursive"], seconds: 0 })
+    if based is .Some((name, full)) {
+        let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base", name.clone()] })
+        if full.starts_with("refs/remotes/") { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base-ref", full.clone()] }) }
+    }
+    "{\"worktree\":{\"path\":${t3.provider.js.q(folder)},\"refName\":${t3.provider.js.q(branch)}}}"
+}
+
+/// A base branch as `(name on the host, full ref)`.
+fn branch_base(g: Git, cwd: str, name: str) -> Option<(str, str)> needs { std.sys.Process, std.sys.Fs } {
+    if like_option(name) { return .None }
+    let remotes = remote_names(g, cwd)
+    let full = g.word(cwd, ["rev-parse", "--symbolic-full-name", "--verify", "--quiet", "--end-of-options", if ref_exists(g, cwd, "refs/heads/$name") { "refs/heads/$name" } else { name.clone() }])
+    if full is .Some(f) {
+        if f.starts_with("refs/heads/") { return .Some((own(f[11..f.len()]), f)) }
+        if f.starts_with("refs/remotes/") && split_remote(own(f[13..f.len()]), remotes) is .Some((_, b)) { return .Some((b, f)) }
+        return .None
+    }
+    let r = primary_remote(remotes) ?? return .None
+    if ref_exists(g, cwd, "refs/remotes/$r/$name") { .Some((name.clone(), "refs/remotes/$r/$name")) } else { .None }
+}
+
+/// `vcs.removeWorktree`. Git removes only folders it knows as linked worktrees, and without
+/// `force` only clean ones. One that is already gone is not an error.
+pub fn Git.remove_worktree(g: Git, cwd: str, path: str, force: bool) needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let target = std.path.normalize(if path.starts_with("/") { path.clone() } else { std.path.join(cwd, path) })
+    let args: Vec<str> = ["worktree", "remove"]
+    if force { args.push("--force") }
+    args.push("--")
+    args.push(target.clone())
+    let ask = Ask { op: "GitVcsDriver.removeWorktree", cwd: cwd.clone(), args, seconds: 0 }
+    let r = g.run(ask)
+    if r.ok() { return }
+    let low = std.text.lower(r.err)
+    let unknown = low.contains("is not a working tree") || low.contains("cannot remove working tree")
+    if unknown && !((try std.sys.Fs.exists(target)).ok() ?? true) { return }
+    fail failure(ask, r, "git worktree remove failed")
+}
+
+/// What pushing did, as the `push` part of a stacked action's result.
+@derive(Eq, Show)
+pub struct Pushed { pub pushed: bool, pub branch: str, pub to: Option<str> = .None, pub set_upstream: bool = false }
+
+pub fn Pushed.json(p: Pushed) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("status", if p.pushed { "pushed" } else { "skipped_up_to_date" })
+    o.text("branch", p.branch)
+    o.opt("upstreamBranch", p.to)
+    if p.pushed { o.flag("setUpstream", p.set_upstream) }
+    o.done()
+}
+
+/// Pushes the current branch to its own branch on the remote, and makes that its upstream. A
+/// branch that tracks another one, such as its base, is published under its own name instead.
+pub fn Git.push(g: Git, cwd: str, expected: Option<str>) -> Pushed needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.pushCurrentBranch"
+    g.fetch(cwd)
+    let state = g.remote_state(cwd)
+    let branch = state.branch ?? fail command_error(op, cwd, .Some(1), "Cannot push from detached HEAD.")
+    if expected is .Some(e) && e != branch { fail command_error(op, cwd, .Some(1), "$e is no longer checked out at $cwd. Nothing was pushed.") }
+    let remotes = remote_names(g, cwd)
+    let tracked = config(g, cwd, "branch.$branch.remote") ?? ""
+    let merge = config(g, cwd, "branch.$branch.merge") ?? ""
+    let merge_name = if merge.starts_with("refs/heads/") { own(merge[11..merge.len()]) } else { "" }
+    let own_choice = config(g, cwd, "branch.$branch.pushRemote")
+    let chosen = if own_choice is .Some(_) { own_choice } else { config(g, cwd, "remote.pushDefault") }
+    // `alice/fix` made from the remote branch `alice/fix` of `alice` is that branch, not a new one.
+    let own_name = !merge_name.is_empty() && tracked != "." && (merge_name == branch || branch == "$tracked/$merge_name")
+    let usual: Option<str> = if own_name && !tracked.is_empty() { .Some(tracked.clone()) } else { primary_remote(remotes) }
+    let elsewhere = chosen is .Some(_)
+    let remote = chosen ?? usual ?? fail command_error(op, cwd, .Some(1), "Cannot push because no git remote is configured for this repository.")
+    refuse_option(op, cwd, remote)?
+    let name = if own_name { merge_name.clone() } else if branch.starts_with("$remote/") { own(branch[remote.len() + 1..branch.len()]) } else { branch.clone() }
+    let to = "$remote/$name"
+    let tracks_it = own_name && same(state.upstream, to)
+    // Nothing to send when the remote branch already holds every commit of this one.
+    if g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["merge-base", "--is-ancestor", "HEAD", "refs/remotes/$to"] }).ok() && (tracks_it || state.ahead == 0) {
+        return Pushed { pushed: false, branch, to: if tracks_it { .Some(to.clone()) } else { .None } }
+    }
+    // The branch is pushed by its full name, so another checkout meanwhile cannot change what goes.
+    let ask = Ask { op: "GitVcsDriver.pushCurrentBranch.pushWithUpstream", cwd: cwd.clone(), args: ["push", "--", remote.clone(), "refs/heads/$branch:refs/heads/$name"], seconds: 0 }
+    let r = g.run(ask)
+    if !r.ok() { fail failure(ask, r, fetch_detail(r.err) ?? "Git command exited with a non-zero status.") }
+    if tracks_it || elsewhere { return Pushed { pushed: true, branch, to: .Some(to.clone()) } }
+    // Publishing replaces the upstream, so what it was compared with has to be kept.
+    if state.upstream is .Some(up) && config(g, cwd, "branch.$branch.t3-merge-base") is .None && !merge_name.is_empty() {
+        let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base", merge_name.clone()] })
+        let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base-ref", if tracked == "." { "refs/heads/$merge_name" } else { "refs/remotes/$up" }] })
+    }
+    let set = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.merge", "refs/heads/$name"] }).ok() && g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.remote", remote.clone()] }).ok()
+    Pushed { pushed: true, branch, to: .Some(to.clone()), set_upstream: set }
+}
+
+test "a worktree folder is named after its branch and never escapes" {
+    assert worktree_name("wt/one", "/a").starts_with("wt-one-") && worktree_name("wt/one", "/a").len() == 23
+    assert worktree_name("wt/one", "/a") != worktree_name("wt/one", "/b")
+    assert !worktree_name("../../x", "/a").contains("/")
+    assert split_remote("a/b/c", ["a", "a/b"]) == .Some(("a/b", "c")) && split_remote("x", ["a"]) == .None
+}

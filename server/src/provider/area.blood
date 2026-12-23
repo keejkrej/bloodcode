@@ -1,0 +1,123 @@
+/// Everything of this area behind one value: providers, git, terminals and files. A server opens a
+/// [[Wiring]], makes a [[Workspace]] from it for its request handlers, and runs [[run_workspace]].
+namespace t3.provider
+
+/// The queues between the area's threads. Not marked linear, because threads could not share it then.
+pub struct Wiring {
+    desk: t3.terminal.Desk
+    checkouts: std.sync.Channel<t3.vcs.Mail>
+    asks: std.sync.Channel<Ask>
+    children: std.sync.Channel<str>
+}
+
+pub fn Wiring.open() -> Wiring needs { std.sys.Poll } fails { std.sys.IoError } {
+    let desk = t3.terminal.Desk.open()?
+    Wiring { desk, checkouts: std.sync.Channel.unbounded(), asks: std.sync.Channel.unbounded(), children: std.sync.Channel.unbounded() }
+}
+
+/// Call last, after every [[Workspace]] made from it was released.
+pub fn Wiring.release(move w: Wiring) {
+    let Wiring { desk, checkouts, asks, children } = move w
+    t3.terminal.Desk.release(move desk)
+    checkouts.release()
+    asks.release()
+    children.release()
+}
+
+/// The area as a request handler sees it. Share it between threads.
+pub struct Workspace { pub registry: Registry, pub repos: t3.vcs.Repos, pub files: t3.files.Files, pub terminals: t3.terminal.Terminals }
+
+/// `cwd` is the folder the server was started for.
+pub fn Workspace.new(w: Wiring, home: str, cwd: str, around: Surroundings) -> Workspace needs { std.sys.Fs, std.sys.Clock } {
+    let git = t3.vcs.new_git(home, around)
+    Workspace {
+        registry: Registry.new(home, around, w.asks), repos: t3.vcs.Repos.new(git, cwd, w.checkouts)
+        files: t3.files.Files.new(git), terminals: w.desk.terminals()
+    }
+}
+
+pub fn Workspace.share(w: Workspace) -> Workspace {
+    Workspace { registry: w.registry.share(), repos: w.repos.share(), files: w.files.share(), terminals: w.terminals.share() }
+}
+
+pub fn Workspace.release(move w: Workspace) {
+    let Workspace { registry, repos, files, terminals } = move w
+    registry.release()
+    repos.release()
+    files.release()
+    terminals.release()
+}
+
+/// Answers any method of this area. `Unknown` means the method belongs to somebody else.
+pub fn Workspace.handle(w: Workspace, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw }
+{
+    let reply = t3.terminal.handle(w.terminals, tag, payload, to)
+    if reply is .Unknown { reply = t3.vcs.handle(w.repos, tag, payload, to, out) }
+    if reply is .Unknown { reply = t3.files.handle(w.files, tag, payload) }
+    if reply is .Unknown { reply = w.registry.handle(tag, payload, to, out) }
+    reply
+}
+
+/// How long work that is still going, such as a push, may take to finish once the server stops.
+const LAST_WORK_NS: i64 = 2_000_000_000
+
+/// Ends the programs this server still runs, so that a git command waiting for a network cannot
+/// hold up the end of the server. Only its own children are touched.
+fn end_stragglers() needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.wall().ns + LAST_WORK_NS
+    loop {
+        let left = own_children()
+        if left.is_empty() { return }
+        if std.sys.Clock.wall().ns > until {
+            for pid in left { let _ = try std.sys.Process.kill(pid, 15) }
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+}
+
+/// Children of this process, without the guard (a shell, which goes last) and the `ps` that lists them.
+fn own_children() -> Vec<u64> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-axo", "pid=,ppid=,tpgid=,comm="]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 2_000_000_000
+    let text = if (try std.sys.Process.run(cmd)).ok() is .Some(o) { o.stdout } else { "" }
+    let me = std.sys.Process.pid().to_i64()
+    let out: Vec<u64> = []
+    for p in t3.terminal.parse_processes(text) {
+        let name = std.path.file_name(p.command) ?? ""
+        if p.parent == me && !["sh", "bash", "dash", "ps"].any({ n => n == name }) && p.pid > 1 { out.push(p.pid.to_u64()) }
+    }
+    out
+}
+
+/// Runs agents, terminals and watchers until `commands` closes, then ends every process they started.
+/// `version` and `run_id` name this server to terminals and their clients.
+pub fn run_workspace(w: Workspace, wiring: Wiring, around: Surroundings, version: str, run_id: str, commands: std.sync.Channel<t3.core.ProviderCommand>, events: std.sync.Sink<t3.core.ProviderEvent>, out: std.sync.Sink<t3.core.Frame>)
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Random, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    let home = w.registry.home.clone()
+    let host = Host.new(home, around, events.share(), wiring.children.sink(), .Some(w.repos.share()))
+    let shells = t3.terminal.Setup { home, around: around.clone(), version: version.clone(), id: run_id.clone() }
+    w.registry.refresh()
+    scope {
+        let guarding = fork { run_guard(wiring.children) }
+        let typing = fork { t3.terminal.run_terminals(wiring.desk, shells, out, host.guard) }
+        let watching = fork { t3.vcs.run_watch(w.repos.git, wiring.checkouts, out, host.guard) }
+        let checking = fork { run_registry(w.registry, host, wiring.asks, out) }
+        run_sessions(host, commands)
+        w.terminals.stop()
+        w.repos.stop()
+        wiring.asks.close()
+        end_stragglers()
+        typing.join_ok()
+        watching.join_ok()
+        checking.join_ok()
+        // The guard goes last: until here it would end whatever a killed server left behind.
+        wiring.children.close()
+        guarding.join_ok()
+    }
+    host.close()
+}

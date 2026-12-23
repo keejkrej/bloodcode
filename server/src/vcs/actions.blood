@@ -1,0 +1,236 @@
+/// `git.runStackedAction`: commit, push, or both, told step by step.
+namespace t3.vcs
+
+/// Where the steps of one action are reported.
+struct Report { to: t3.core.Target, id: str, cwd: str, action: str }
+
+fn Report.event(r: Report, kind: str) -> t3.provider.js.Obj {
+    let o = t3.provider.js.Obj.new()
+    o.text("actionId", r.id)
+    o.text("cwd", r.cwd)
+    o.text("action", r.action)
+    o.text("kind", kind)
+    o
+}
+
+fn Report.tell(r: Report, out: std.sync.Sink<t3.core.Frame>, events: Vec<str>) {
+    if events.is_empty() { return }
+    let _ = out.send(t3.core.Frame { to: r.to.clone(), text: wire.rpc.chunk(r.to.request, t3.provider.js.array(events)) })
+}
+
+fn Report.phase(r: Report, name: str, label: str) -> str {
+    let o = r.event("phase_started")
+    o.text("phase", name)
+    o.text("label", label)
+    o.done()
+}
+
+fn refuse_action(cwd: str, detail: str) -> Refused { plain_error("GitManagerError", "runStackedAction", cwd, detail) }
+
+/// The first line and the rest of a message, with the blank lines between them dropped.
+fn split_message(raw: str) -> Option<(str, str)> {
+    let text = std.text.replace(raw, "\r\n", "\n").trim()
+    if text.is_empty() { return .None }
+    let parts = std.text.splitn(text, "\n", 2)
+    let body: Vec<str> = []
+    if parts.len() == 2 { for line in parts[1].split("\n") { if body.len() > 0 || !line.trim().is_empty() { body.push(own(line)) } } }
+    .Some((own(parts[0].trim()), own(std.text.join(body, "\n").trim_end())))
+}
+
+/// A subject from the changed files, for a commit nobody wrote a message for.
+fn plain_subject(files: Vec<str>) -> str {
+    match files.len() { 0 => "Update project files", 1 => "Update ${files[0]}", 2 => "Update ${files[0]} and ${files[1]}", n => "Update ${files[0]} and ${n - 1} more files" }
+}
+
+@derive(Eq, Show)
+struct Commit { sha: str, subject: str }
+
+/// Commits every change, or only those in `paths`. `None` when there is nothing to commit.
+fn commit(g: Git, r: Report, out: std.sync.Sink<t3.core.Frame>, message: Option<(str, str)>, paths: Vec<str>) -> Option<Commit> needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let root = (g.place(r.cwd) ?? fail refuse_action(r.cwd, "The folder is not in a Git repository.")).root
+    let env: Vec<str> = ["GIT_LITERAL_PATHSPECS=1"]
+    let only: Vec<str> = ["--"]
+    for p in paths { only.push(p.clone()) }
+    let add: Vec<str> = ["add", "-A"]
+    if paths.len() > 0 { for p in only { add.push(p.clone()) } }
+    // Selected paths are relative to the repository, as status lists them.
+    let _ = g.must(Ask { op: "GitVcsDriver.commit.addAll", cwd: root.clone(), args: add, env: env.clone(), seconds: 600 }, "git add failed")?
+    let names: Vec<str> = ["diff", "--cached", "--name-only", "-z"]
+    if paths.len() > 0 { for p in only { names.push(p.clone()) } }
+    let staged = records(g.must(Ask { op: "GitVcsDriver.commit.stagedChanges", cwd: root.clone(), args: names, env: env.clone(), seconds: 60 }, "git diff failed")?)
+    let merging = g.word(root, ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"]) is .Some(_)
+    if staged.is_empty() && !merging { return .None }
+    if g.word(root, ["ls-files", "--unmerged"]) is .Some(_) { fail command_error("GitVcsDriver.commit", r.cwd, .None, "Resolve the merge conflicts before committing.") }
+    let (subject, body) = message ?? (plain_subject(staged), "")
+    let args: Vec<str> = ["commit", "-m", subject.clone()]
+    if !body.is_empty() { args.push("-m"); args.push(body) }
+    // Git refuses to commit part of a merge.
+    if paths.len() > 0 && !merging { args.push("--only"); for p in only { args.push(p.clone()) } }
+    let ask = Ask { op: "GitVcsDriver.commit.commit", cwd: root.clone(), args, env, seconds: 600 }
+    let done = g.run(ask)
+    let said: Vec<str> = []
+    for (stream, text) in [("stdout", done.out.clone()), ("stderr", done.err.clone())] {
+        for line in text.split("\n") {
+            let t = plain_text(line)
+            if t.is_empty() || said.len() >= 200 { continue }
+            let o = r.event("hook_output")
+            o.raw("hookName", "null")
+            o.text("stream", stream)
+            o.text("text", first_line(t, 500))
+            said.push(o.done())
+        }
+    }
+    r.tell(out, said)
+    if !done.ok() { fail failure(ask, done, "git commit failed") }
+    let sha = g.word(root, ["rev-parse", "HEAD"]) ?? fail command_error("GitVcsDriver.commit.revParseHead", r.cwd, .Some(2), "git rev-parse HEAD failed")
+    .Some(Commit { sha, subject })
+}
+
+/// A line without the colours that hooks print.
+fn plain_text(line: str) -> str {
+    let out = ""
+    let esc = false
+    for ch in line.chars() {
+        if esc { if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') { esc = false }; continue }
+        if ch == '\u{1b}' { esc = true } else if ch >= ' ' || ch == '\t' { out.push_scalar(ch) }
+    }
+    own(out.trim())
+}
+
+/// A branch name from a commit subject.
+fn branch_name(subject: str) -> str {
+    let name = ""
+    for ch in std.text.lower(subject).chars() {
+        let keep = (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
+        if keep { name.push_scalar(ch) } else if !name.is_empty() && !name.ends_with("-") { name.push("-") }
+        if name.len() >= 48 { break }
+    }
+    while name.ends_with("-") { name = own(name[0..name.len() - 1]) }
+    "feature/${if name.is_empty() { "update" } else { name }}"
+}
+
+fn feature_branch(g: Git, cwd: str, subject: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let wanted = branch_name(subject)
+    // Git keeps branches as files, so a branch named `feature` leaves no room for `feature/x`.
+    if ref_exists(g, cwd, "refs/heads/feature") { wanted = own(wanted["feature/".len()..wanted.len()]) }
+    let name = wanted.clone()
+    let n: u64 = 2
+    while ref_exists(g, cwd, "refs/heads/$name") { name = "$wanted-$n"; n += 1 }
+    let ask = Ask { op: "GitManager.runFeatureBranchStep", cwd: cwd.clone(), args: ["checkout", "-b", name.clone(), "--"], seconds: 0 }
+    let r = g.run(ask)
+    if !r.ok() { fail failure(ask, r, "git checkout failed") }
+    name
+}
+
+fn toast(g: Git, r: Report, c: Option<Commit>, p: Option<Pushed>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let o = t3.provider.js.Obj.new()
+    let cta = "{\"kind\":\"none\"}"
+    let sent = if p is .Some(x) { x.pushed } else { false }
+    let short = if c is .Some(x) { own(x.sha[0..7]) } else { "" }
+    if sent {
+        let to = if p is .Some(x) { x.to.clone() ?? x.branch.clone() } else { "" }
+        o.text("title", if short.is_empty() { "Pushed to $to" } else { "Pushed $short to $to" })
+        if !g.remote_state(r.cwd).is_default {
+            let github = false
+            for name in remote_names(g, r.cwd) { if (config(g, r.cwd, "remote.$name.url") ?? "").contains("github.com") { github = true } }
+            cta = "{\"kind\":\"run_action\",\"label\":\"Create ${if github { "PR" } else { "change request" }}\",\"action\":{\"kind\":\"create_pr\"}}"
+        }
+    } else if c is .Some(_) {
+        o.text("title", "Committed $short")
+        if r.action == "commit" { cta = "{\"kind\":\"run_action\",\"label\":\"Push\",\"action\":{\"kind\":\"push\"}}" }
+    } else { o.text("title", "Done") }
+    if c is .Some(x) { o.text("description", x.subject) }
+    o.raw("cta", cta)
+    o.done()
+}
+
+fn act(g: Git, r: Report, v: std.json.Value, out: std.sync.Sink<t3.core.Frame>, mut phase: Option<str>, mut made: Option<str>) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Refused } {
+    let commits = r.action.starts_with("commit")
+    let pushes = r.action == "push" || r.action.starts_with("commit_push")
+    let feature = t3.provider.js.flag(v, "featureBranch")
+    let phases: Vec<str> = []
+    if feature { phases.push("branch") }
+    if commits { phases.push("commit") }
+    if pushes { phases.push("push") }
+    if r.action.ends_with("pr") { phases.push("pr") }
+    let start = r.event("action_started")
+    start.raw("phases", t3.provider.js.strings(phases))
+    let started = start.done()
+    // Said before anything changes, so that nobody ends up with half of what they asked for.
+    let refusal: Option<str> = if feature && !commits { .Some("Feature-branch checkout is only supported for commit actions.") }
+        else if r.action.ends_with("pr") { .Some("This server cannot create pull requests yet. Nothing was changed.") }
+        else { .None }
+    let branch = g.word(r.cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    let expected = t3.provider.js.word(v, "expectedBranch")
+    if refusal is .None {
+        if pushes && !feature && branch is .None { refusal = .Some("Cannot push from detached HEAD.") }
+        else if expected is .Some(e) { if !same(branch, e) { refusal = .Some("$e is no longer checked out at ${r.cwd}. Nothing was changed.") } }
+    }
+    if refusal is .Some(why) { r.tell(out, [started]); fail refuse_action(r.cwd, why) }
+    let message = split_message(t3.provider.js.text(v, "commitMessage"))
+    if feature {
+        phase = .Some("branch")
+        r.tell(out, [started, r.phase("branch", "Preparing feature branch...")])
+        let l = g.local(r.cwd)?
+        if !l.dirty { fail plain_error("GitManagerError", "runFeatureBranchStep", r.cwd, "Cannot create a feature branch because there are no changes to commit.") }
+        let files: Vec<str> = []
+        for f in l.files { files.push(f.path.clone()) }
+        made = .Some(feature_branch(g, r.cwd, if message is .Some(m) { m.0.clone() } else { plain_subject(files) })?)
+        started = ""
+    }
+    let c: Option<Commit> = .None
+    if commits {
+        phase = .Some("commit")
+        let step = r.event("phase_started")
+        step.text("phase", "commit")
+        step.text("label", "Committing...")
+        step.opt("createdBranch", made)
+        r.tell(out, if started.is_empty() { [step.done()] } else { [started, step.done()] })
+        started = ""
+        c = commit(g, r, out, message, t3.provider.js.texts(v, "filePaths"))?
+    }
+    let p: Option<Pushed> = .None
+    if pushes {
+        phase = .Some("push")
+        let step = r.phase("push", "Pushing...")
+        r.tell(out, if started.is_empty() { [step] } else { [started, step] })
+        p = .Some(g.push(r.cwd, if feature { .None } else { expected })?)
+    }
+    let skipped = "{\"status\":\"skipped_not_requested\"}"
+    let o = t3.provider.js.Obj.new()
+    o.text("action", r.action)
+    o.raw("branch", if made is .Some(name) { "{\"status\":\"created\",\"name\":${t3.provider.js.q(name)}}" } else { skipped })
+    o.raw("commit", if !commits { skipped } else if c is .Some(x) { "{\"status\":\"created\",\"commitSha\":\"${x.sha}\",\"subject\":${t3.provider.js.q(x.subject)}}" } else { "{\"status\":\"skipped_no_changes\"}" })
+    o.raw("push", if p is .Some(x) { x.json() } else { skipped })
+    o.raw("pr", skipped)
+    o.raw("toast", toast(g, r, c, p))
+    let end = r.event("action_finished")
+    end.raw("result", o.done())
+    r.tell(out, [end.done()])
+}
+
+/// Runs the action on the calling thread and sends its events and the final exit.
+pub fn Git.run_action(g: Git, v: std.json.Value, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let r = Report { to: to.clone(), id: t3.provider.js.text(v, "actionId"), cwd: t3.provider.js.text(v, "cwd"), action: t3.provider.js.text(v, "action") }
+    let phase: Option<str> = .None
+    let made: Option<str> = .None
+    let text = match (try act(g, r, v, out, mut phase, mut made)) {
+        .Ok(_) => wire.rpc.success(to.request, "null")
+        .Err(e) => {
+            let o = r.event("action_failed")
+            o.raw("phase", null_or(phase))
+            o.text("message", e.message)
+            o.opt("createdBranch", made)
+            r.tell(out, [o.done()])
+            wire.rpc.failure(to.request, e.json)
+        }
+    }
+    let _ = out.send(t3.core.Frame { to: to.clone(), text })
+}
+
+test "messages and names for commits nobody described" {
+    assert split_message("  Fix it\r\n\r\n  - indented\nend \n") == .Some(("Fix it", "  - indented\nend"))
+    assert split_message(" \n ") == .None
+    assert plain_subject(["a", "b", "c"]) == "Update a and 2 more files"
+    assert branch_name("Fix: the `Thing` (again)!") == "feature/fix-the-thing-again" && branch_name("--") == "feature/update"
+}

@@ -1,0 +1,412 @@
+/// Runs provider processes. One worker owns one thread's process, feeds its output to the protocol
+/// machine and carries the machine's replies back; machines themselves never touch the system.
+namespace t3.provider
+
+/// Only the machine of the thread's driver is used; a pattern could not lend it out for changes.
+struct Machine { is_codex: bool, codex: Codex, claude: Claude }
+
+/// What a process was started with. A turn that needs something else needs another process.
+@derive(Eq, Show)
+struct Launch { program: str, args: Vec<str>, env: Vec<str>, cwd: str }
+
+/// Handles shared by everything that runs provider processes.
+pub struct Host {
+    /// T3 Code home; settings are read again for each new process.
+    pub home: str
+    pub around: Surroundings
+    pub events: std.sync.Sink<t3.core.ProviderEvent>
+    pub guard: std.sync.Sink<str>
+    /// Told when a turn may have changed files, so that git status follows the agent.
+    repos: Option<t3.vcs.Repos>
+    /// How long a provider may take to act on an interrupt before it is killed.
+    pub interrupt_limit_ms: u64 = 10000
+    priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
+}
+
+/// Commands waiting for each thread's worker. A thread has an entry while it has a worker.
+struct Boxes { waiting: Map<str, Vec<t3.core.ProviderCommand>>, closing: bool = false }
+
+pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None) -> Host {
+    Host { home: home.clone(), around: around.clone(), events, guard, repos, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
+}
+
+/// Whether `run_sessions` is ending, so that nothing else should make the server wait.
+fn Host.is_closing(h: Host) -> bool { h.boxes.with_mutex({ mut b => b.closing }) }
+
+/// Call after `run_sessions` has returned.
+pub fn Host.close(move h: Host) {
+    let Host { events, guard, boxes, repos, .. } = move h
+    match move repos { .Some(r) => r.release(), .None => {} }
+    events.release()
+    guard.release()
+    boxes.release_mutex()
+}
+
+/// Busy sessions look for commands this often; idle ones less so.
+const BUSY_WAIT_NS: u64 = 15_000_000
+const IDLE_WAIT_NS: u64 = 60_000_000
+/// A process without a run for this long is closed. The next turn resumes its conversation.
+const IDLE_LIMIT_MS: u64 = 1800000
+/// The longest line accepted from a provider; a tool result can carry a large image.
+const LINE_LIMIT: u64 = 134217728
+
+fn command_thread(c: t3.core.ProviderCommand) -> str {
+    match c {
+        .StartTurn(t) => t.thread_id.clone()
+        .Interrupt { thread_id } => thread_id.clone()
+        .Respond { thread_id, .. } => thread_id.clone()
+        .Stop { thread_id } => thread_id.clone()
+    }
+}
+
+/// Serves provider commands until their channel closes, then stops every process it started.
+pub fn run_sessions(host: Host, commands: std.sync.Channel<t3.core.ProviderCommand>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    // A fork cannot own a value of the loop that starts it, so each worker takes its thread from here.
+    let threads: std.sync.Channel<str> = std.sync.Channel.unbounded()
+    let names = threads.sink()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try commands.recv()) is .Ok(command) {
+            let thread = command_thread(command)
+            let starts = command is .StartTurn(_)
+            let fresh = host.boxes.with_mutex({ mut b =>
+                if b.waiting.lookup(thread) is .Some(list) {
+                    list.push(command.clone())
+                    b.waiting.insert(thread.clone(), list)
+                    false
+                } else if starts {
+                    b.waiting.insert(thread.clone(), [command.clone()])
+                    true
+                } else { false }
+            })
+            // Only a turn needs a process; anything else for a thread without one is already moot.
+            if fresh {
+                let _ = names.send(thread)
+                workers.push_linear(fork { if (try threads.recv()) is .Ok(t) { work(host, t) } })
+            }
+        }
+        host.boxes.with_mutex({ mut b => b.closing = true })
+        for w in move workers { w.join_ok() }
+    }
+    names.release()
+    threads.release()
+}
+
+fn take(host: Host, thread: str) -> (Vec<t3.core.ProviderCommand>, bool) {
+    host.boxes.with_mutex({ mut b =>
+        let list = b.waiting.lookup(thread) ?? []
+        if list.len() > 0 { b.waiting.insert(thread.clone(), []) }
+        (list, b.closing)
+    })
+}
+
+/// Gives up the thread's entry unless a command arrived meanwhile.
+fn retire(host: Host, thread: str) -> bool {
+    host.boxes.with_mutex({ mut b =>
+        if (b.waiting.lookup(thread) ?? []).len() > 0 && !b.closing { false } else {
+            b.waiting.remove(thread)
+            true
+        }
+    })
+}
+
+fn stamp(mut out: Out) needs { std.sys.Clock } {
+    out.now = iso_now()
+    out.ms = std.sys.Clock.now() / 1_000_000
+}
+
+/// The wall clock as JavaScript's `toISOString` writes it.
+pub fn iso_now() -> str needs { std.sys.Clock } { iso_at(std.sys.Clock.wall().ns / 1_000_000) }
+
+/// Milliseconds since 1970 as JavaScript's `toISOString` writes them.
+pub fn iso_at(ms: i64) -> str {
+    let s = std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+    // A whole second has no fraction there, and trailing zeros are dropped.
+    let head = clip(s, 19)
+    let f = "${ms % 1000}"
+    while f.len() < 3 { f = "0$f" }
+    "$head.${f}Z"
+}
+
+/// Sends the machine's events as those of `run`.
+fn deliver(host: Host, thread: str, run: str, mut out: Out) {
+    for e in out.events {
+        let _ = host.events.send(t3.core.ProviderEvent { thread_id: thread.clone(), run_id: run.clone(), kind: e.clone() })
+    }
+    out.events.clear()
+}
+
+fn refuse(host: Host, t: t3.core.StartTurn, message: str) {
+    let out = Out.new()
+    out.item("${t.run_id}:error", "error", "failed", "", failure_data("validation_error", message, .None, .Some(false)))
+    out.emit(.TurnFailed { message: message.clone() })
+    deliver(host, t.thread_id, t.run_id, mut out)
+}
+
+fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> needs { std.sys.Fs } {
+    let found: Option<Instance> = .None
+    for i in load_instances(host.home, host.around.user_home) { if i.id == t.instance_id { found = .Some(i.clone()) } }
+    let .Some(i) = found else { return .Err("There is no provider instance named ${t.instance_id}.") }
+    if !i.enabled { return .Err("The provider instance ${i.id} is turned off in settings.") }
+    if i.driver != "codex" && i.driver != "claudeAgent" { return .Err("This server cannot run the ${i.driver} provider yet.") }
+    if i.missing_secrets.len() > 0 { return .Err("The provider instance ${i.id} has no saved value for ${std.text.join(i.missing_secrets, ", ")}.") }
+    let .Some(program) = find_binary(i.binary, host.around.path) else { return .Err("Could not find `${i.binary}`. Install it or set its path in settings.") }
+    if !((try std.sys.Fs.exists(t.cwd)).ok() ?? false) { return .Err("The working directory ${t.cwd} does not exist.") }
+    let args: Vec<str> = []
+    if i.driver == "codex" {
+        args = ["app-server", "-c", "thread_unload_delay_secs=0"]
+        for a in i.launch_args { args.push(a.clone()) }
+    } else {
+        args = claude_args(t)
+        for a in i.launch_args { args.push(a.clone()) }
+    }
+    let env = instance_env(i, host.around, host.home)
+    .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone() }))
+}
+
+/// One thread's worker: a chain of processes serving one conversation.
+fn work(host: Host, thread: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let machine: Option<Machine> = .None
+    let queue: Vec<t3.core.StartTurn> = []
+    loop {
+        let (commands, closing) = take(host, thread)
+        for c in commands {
+            match c {
+                .StartTurn(t) => queue.push(t.clone())
+                .Respond { .. } => {}
+                // Nothing runs, so what was asked before this just never starts.
+                .Interrupt { .. } | .Stop { .. } => cancel_all(host, mut queue)
+            }
+        }
+        if closing { cancel_all(host, mut queue) }
+        let .Some(turn) = (try queue.remove(0)).ok() else {
+            if retire(host, thread) { return }
+            continue
+        }
+        match plan_launch(host, turn) {
+            .Err(why) => refuse(host, turn, why)
+            .Ok((driver, launch)) => {
+                let m = match std.mem.replace(mut machine, .None) {
+                    .Some(old) => if old.is_codex == (driver == "codex") { old } else { new_machine(driver, thread, turn) }
+                    .None => new_machine(driver, thread, turn)
+                }
+                run_process(host, thread, mut m, launch, turn, mut queue)
+                machine = .Some(move m)
+            }
+        }
+    }
+}
+
+/// Lets git status follow once a tool that can change files, or the whole turn, has ended.
+fn follow_files(host: Host, cwd: str, out: Out) {
+    let .Some(repos) = host.repos else { return }
+    let touched = out.events.any({ e => match e {
+        .Item { kind, status, .. } => status != "in_progress" && (kind == "file_change" || kind == "command_execution" || kind == "dynamic_tool")
+        .TurnCompleted | .TurnInterrupted | .TurnFailed { .. } => true
+        _ => false
+    } })
+    if touched { repos.changed(cwd) }
+}
+
+/// Ends runs that never started.
+fn cancel_all(host: Host, mut queue: Vec<t3.core.StartTurn>) {
+    for t in queue { cancel(host, t) }
+    queue.clear()
+}
+
+fn cancel(host: Host, t: t3.core.StartTurn) {
+    let out = Out.new()
+    out.emit(.TurnInterrupted)
+    deliver(host, t.thread_id, t.run_id, mut out)
+}
+
+fn new_machine(driver: str, thread: str, turn: t3.core.StartTurn) -> Machine {
+    Machine { is_codex: driver == "codex", codex: Codex.new(thread, turn.resume), claude: Claude.new(turn.resume) }
+}
+
+fn m_busy(m: Machine) -> bool { if m.is_codex { m.codex.busy() } else { m.claude.busy() } }
+fn m_run(m: Machine) -> str { if m.is_codex { m.codex.run_id() } else { m.claude.run_id() } }
+fn m_stopping(m: Machine) -> bool { if m.is_codex { m.codex.is_stopping() } else { m.claude.is_stopping() } }
+fn m_overdue(m: Machine, ms: u64) -> Option<str> { if m.is_codex { m.codex.overdue(ms) } else { m.claude.overdue(ms) } }
+fn m_interrupt(mut m: Machine, mut out: Out) { if m.is_codex { m.codex.interrupt(mut out) } else { m.claude.interrupt(mut out) } }
+fn m_exited(mut m: Machine, why: str, mut out: Out) { if m.is_codex { m.codex.exited(why, mut out) } else { m.claude.exited(why, mut out) } }
+fn m_respond(mut m: Machine, id: str, raw: str, mut out: Out) { if m.is_codex { m.codex.respond(id, raw, mut out) } else { m.claude.respond(id, raw, mut out) } }
+fn m_line(mut m: Machine, line: str, mut out: Out) { if m.is_codex { m.codex.line(line, mut out) } else { m.claude.line(line, mut out) } }
+
+fn m_start(mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
+    if m.is_codex { m.codex.start(turn.clone(), mut out) } else { m.claude.start(turn.clone(), image_blocks(turn.images), mut out) }
+}
+
+/// Anthropic image blocks for the files that are readable images.
+fn image_blocks(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for p in paths {
+        let ext = std.text.ascii_lower_str(std.path.extension(p) ?? "")
+        let mime = match ext { "png" => "image/png", "jpg" | "jpeg" => "image/jpeg", "gif" => "image/gif", "webp" => "image/webp", _ => "" }
+        if mime.is_empty() { continue }
+        if (try std.sys.Fs.read_regular_bounded(p, 20_000_000)).ok() is .Some(bytes) {
+            out.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":\"$mime\",\"data\":\"${std.enc.base64_str(bytes, .Standard)}\"}}")
+        }
+    }
+    out
+}
+
+/// Runs one process from its first turn until it ends, idles out or no longer fits the next turn.
+fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let cmd = std.sys.command(launch.program)
+    cmd.args = launch.args.clone()
+    if !m.is_codex {
+        if m.claude.resume_id() is .Some(id) {
+            cmd.args.push("--resume")
+            cmd.args.push(id)
+        }
+        m.claude.launched()
+    }
+    cmd.env = .Some(launch.env.clone())
+    cmd.cwd = launch.cwd.clone()
+    match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Err(e) => refuse(host, first, "Could not start ${launch.program}: ${e.kind}")
+        .Ok(child) => {
+            let pid = child.pid()
+            guard_add(host.guard, pid)
+            let run = drive(host, thread, mut m, launch, first, mut queue, mut child)
+            // End of file lets the provider stop its own commands; the group kill covers what it leaves.
+            child.close_stdin()
+            let ended = (try child.wait_within(3_000_000_000)).ok() ?? .None
+            child.abort()
+            guard_drop(host.guard, pid)
+            let code: i64 = match ended {
+                .Some(.Code { code }) => code.to_i64()
+                .Some(.Signal { number }) => 128 + number.to_i64()
+                _ => -1
+            }
+            let out = Out.new()
+            out.emit(.Exited { code })
+            deliver(host, thread, run, mut out)
+        }
+    }
+}
+
+/// Talks to a running process. Returns the run its last events belong to.
+fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>, mut child: std.sys.IoChild) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let out = Out.new()
+    out.seed = random_bits()
+    stamp(mut out)
+    let run = first.run_id.clone()
+    m_start(mut m, first, mut out)
+    let inbox = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    let errors = std.bytes.Bytes.new()
+    let said = ""
+    let outbox = std.bytes.Bytes.new()
+    let idle_since = out.ms
+    let stop_since: u64 = 0
+    loop {
+        // 1. What T3 Code wants.
+        let (commands, closing) = take(host, thread)
+        for c in commands {
+            match c {
+                .StartTurn(t) => if m_busy(m) && m_run(m) == t.run_id { m_start(mut m, t, mut out) } else { queue.push(t.clone()) }
+                .Interrupt { .. } => {
+                    cancel_all(host, mut queue)
+                    m_interrupt(mut m, mut out)
+                }
+                .Respond { request_id, decision, .. } => m_respond(mut m, request_id, decision, mut out)
+                .Stop { .. } => closing = true
+            }
+        }
+        if closing {
+            cancel_all(host, mut queue)
+            m_interrupt(mut m, mut out)
+            m_exited(mut m, "The session was stopped.", mut out)
+            follow_files(host, launch.cwd, out)
+            deliver(host, thread, run, mut out)
+            return run
+        }
+        if !m_busy(m) && queue.len() > 0 {
+            if !fits(host, launch, queue[0]) { return run }
+            if (try queue.remove(0)).ok() is .Some(t) {
+                run = t.run_id.clone()
+                m_start(mut m, t, mut out)
+            }
+        }
+        // 2. What the provider needs to hear.
+        for s in out.send {
+            outbox.push_str(s)
+            outbox.push_byte('\n')
+        }
+        out.send.clear()
+        if outbox.len() > 0 {
+            if (try child.write_some(outbox.view_of())).ok() is .Some(n) { drop_front(mut outbox, n) }
+        }
+        follow_files(host, launch.cwd, out)
+        deliver(host, thread, run, mut out)
+        // 3. What the provider says.
+        let wait: u64 = if outbox.len() > 0 { 1_000_000 } else if m_busy(m) { BUSY_WAIT_NS } else { IDLE_WAIT_NS }
+        let open = true
+        match (try child.read_stdout_within(mut inbox, wait)) {
+            .Ok(n) => open = n > 0
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { open = false }
+        }
+        if (try child.read_stderr_within(mut errors, 0)).ok() is .Some(n) {
+            if n > 0 {
+                said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096)
+                errors.clear()
+            }
+        }
+        stamp(mut out)
+        let at: u64 = 0
+        loop {
+            let end = std.bytes.find_byte(inbox.view_of(), std.num.max(at, scanned), inbox.len(), '\n')
+            if end >= inbox.len() { break }
+            if (try inbox.to_str_range(at, end)).ok() is .Some(line) { m_line(mut m, line, mut out) }
+            at = end + 1
+        }
+        drop_front(mut inbox, at)
+        scanned = inbox.len()
+        if m.is_codex { m.codex.tick(mut out) }
+        follow_files(host, launch.cwd, out)
+        deliver(host, thread, run, mut out)
+        // 4. When to give up on it.
+        let why = ""
+        if !open { why = exit_reason(launch.program, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
+        if m_stopping(m) {
+            if stop_since == 0 { stop_since = out.ms }
+            if out.ms > stop_since + host.interrupt_limit_ms { why = "The provider did not stop in time." }
+        } else { stop_since = 0 }
+        if m_busy(m) { idle_since = out.ms }
+        if !why.is_empty() {
+            m_exited(mut m, why, mut out)
+            follow_files(host, launch.cwd, out)
+            deliver(host, thread, run, mut out)
+            return run
+        }
+        if out.ms > idle_since + IDLE_LIMIT_MS { return run }
+    }
+}
+
+fn random_bits() -> u64 needs { std.sys.Random } {
+    let b = (try std.sys.Random.bytes(8)).ok() ?? []
+    if b.len() < 8 { 0 } else { std.bytes.load_u64_le(b, 0) }
+}
+
+fn drop_front(mut b: std.bytes.Bytes, n: u64) {
+    if n == 0 { return }
+    let rest = b.len() - n
+    b.copy_within(0, n, rest)
+    b.truncate(rest)
+}
+
+/// Whether the running process can serve `t`: same program, arguments, environment and directory.
+/// Codex takes the directory with each turn.
+fn fits(host: Host, launch: Launch, t: t3.core.StartTurn) -> bool needs { std.sys.Fs } {
+    if plan_launch(host, t) is .Ok((driver, l)) {
+        l.program == launch.program && l.args == launch.args && l.env == launch.env && (driver == "codex" || l.cwd == launch.cwd)
+    } else { false }
+}
+
+fn exit_reason(program: str, said: str) -> str {
+    let name = std.path.file_name(program) ?? program.clone()
+    let t = said.trim()
+    if t.is_empty() { "$name stopped before finishing." } else { "$name stopped before finishing: $t" }
+}

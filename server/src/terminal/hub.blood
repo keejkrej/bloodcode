@@ -1,0 +1,600 @@
+/// Every terminal lives on one thread, which owns the pseudo-terminals, what they printed and who
+/// is watching. Callers only post to it, so output, snapshots and changes can never be reordered.
+namespace t3.terminal
+
+pub enum Mail {
+    Call { tag: str, payload: str, to: t3.core.Target }
+    /// The client dropped this request, or everything it had when `request` is empty.
+    Cancel { to: t3.core.Target }
+    /// What `ps` printed.
+    Processes(str)
+    Stop
+}
+
+/// The way in, for any thread. Not marked linear, because threads could not share it then.
+pub struct Terminals { mail: std.sync.Sink<Mail>, waker: std.sys.Waker }
+
+pub fn Terminals.share(t: Terminals) -> Terminals { Terminals { mail: t.mail.share(), waker: t.waker.share() } }
+
+pub fn Terminals.release(move t: Terminals) {
+    let Terminals { mail, waker } = move t
+    mail.release()
+    waker.release()
+}
+
+fn Terminals.post(t: Terminals, move m: Mail) {
+    let _ = t.mail.send(move m)
+    t.waker.wake()
+}
+
+/// Ends [[run_terminals]] and every shell in it.
+pub fn Terminals.stop(t: Terminals) { t.post(Mail.Stop) }
+
+const METHODS: [str; 8] = ["terminal.open", "terminal.attach", "terminal.observe", "terminal.write", "terminal.resize", "terminal.clear", "terminal.close", "subscribeTerminalMetadata"]
+
+/// Takes a terminal call. The terminal thread answers it, so the reply is `Streaming` for all of them.
+pub fn handle(t: Terminals, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply {
+    if tag == t3.core.CANCEL { t.post(Mail.Cancel { to: to.clone() }); return .Unknown }
+    if !METHODS.any({ m => m == tag }) { return .Unknown }
+    t.post(Mail.Call { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
+    .Streaming
+}
+
+/// What the terminal thread needs to know at startup.
+pub struct Setup {
+    /// T3 Code home; terminals of a provider instance read its settings from there.
+    pub home: str
+    pub around: t3.provider.Surroundings
+    pub version: str
+    /// Names this server run to clients.
+    pub id: str
+}
+
+fn Setup.logs(s: Setup) -> str { std.path.join(s.home, "userdata/logs/terminals") }
+
+/// Output of one event, kept so a client that reconnects gets only what it missed.
+struct Delta { seq: i64, text: str, open: bool }
+
+/// A write split over several calls. Others wait until it ends, so nothing lands inside it.
+struct Paste { owner: u64, bracketed: bool, tail: str, at: i64 }
+
+struct Session {
+    thread: str
+    id: str
+    cwd: str
+    worktree: Option<str>
+    env: Vec<(str, str)>
+    instance: str
+    status: str = "starting"
+    slot: Option<u64> = .None
+    pid: i64 = 0
+    shell: str = ""
+    error: Option<str> = .None
+    exit_code: Option<i64> = .None
+    exit_signal: Option<i64> = .None
+    cols: i64 = 120
+    rows: i64 = 30
+    updated: str = ""
+    seq: i64 = 0
+    generation: str = ""
+    history: History = History.new()
+    sieve: Sieve = Sieve.new()
+    deltas: Vec<Delta> = []
+    delta_bytes: u64 = 0
+    /// Deltas up to here are gone.
+    evicted: i64 = 0
+    evicted_open: bool = false
+    child: Option<str> = .None
+    /// Output read but not yet sent, and the millisecond the last batch left.
+    raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent_at: i64 = 0
+    input: std.bytes.Bytes = std.bytes.Bytes.new()
+    stuck: bool = false
+    paste: Option<Paste> = .None
+    waiting: Vec<(t3.core.Target, str)> = []
+    unsaved: std.bytes.Bytes = std.bytes.Bytes.new()
+    rewrite: bool = false
+    saved: u64 = 0
+    save_at: i64 = 0
+    inputs: i64 = 0
+}
+
+struct Viewer { to: t3.core.Target, thread: str, id: str, grid: Option<(i64, i64)>, observer: bool }
+/// A shell told to stop, killed at `until`.
+struct Dying { slot: u64, until: i64 }
+
+linear struct Hub {
+    setup: Setup
+    out: std.sync.Sink<t3.core.Frame>
+    guard: std.sync.Sink<str>
+    scans: std.sync.Sink<u64>
+    poller: std.sys.Poller
+    ptys: Vec<Option<pty.Pty>>
+    sessions: Vec<Session>
+    viewers: Vec<Viewer>
+    listeners: Vec<t3.core.Target>
+    /// Which connection answers a terminal's questions, by thread and terminal id.
+    answering: Vec<(str, str, u64)>
+    closed: Vec<(str, str)>
+    dying: Vec<Dying>
+    generations: u64
+    scanning: bool
+    scan_at: i64
+    /// The activity mark of every terminal at the last scan, and how many scans saw it unchanged.
+    mark: i64
+    quiet: u64
+    now: i64
+    running: bool
+}
+
+const WAKE: u64 = 0
+const BATCH_MS: i64 = 10
+const BATCH_BYTES: u64 = 65536
+const DELTA_BYTES: u64 = 524288
+const SAVE_MS: i64 = 250
+const PASTE_MS: i64 = 15000
+const GRACE_MS: i64 = 1000
+const INPUT_LIMIT: u64 = 16777216
+const IDLE_SESSIONS: u64 = 128
+const PASTE_START: str = "\u{1b}[200~"
+const PASTE_END: str = "\u{1b}[201~"
+
+/// What the terminal thread works with, made before it starts so that calls can already wait there.
+/// Not marked linear, because threads could not share it then.
+pub struct Desk { mail: std.sync.Channel<Mail>, seat: std.sync.Channel<std.sys.Poller>, front: Terminals }
+
+pub fn Desk.open() -> Desk needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    let waker = poller.waker(std.sys.Token { raw: WAKE }) catch { e => { let _ = try std.sys.Poll.close(mut poller); fail e } }
+    let mail: std.sync.Channel<Mail> = std.sync.Channel.unbounded()
+    let seat: std.sync.Channel<std.sys.Poller> = std.sync.Channel.new(1)
+    let _ = seat.send(move poller)
+    let front = Terminals { mail: mail.sink(), waker }
+    Desk { mail, seat, front }
+}
+
+/// A way in. The caller releases it.
+pub fn Desk.terminals(d: Desk) -> Terminals { d.front.share() }
+
+/// Call after [[run_terminals]] has returned.
+pub fn Desk.release(move d: Desk) {
+    let Desk { mail, seat, front } = move d
+    front.release()
+    seat.release()
+    mail.release()
+}
+
+/// Serves terminals until [[Terminals.stop]], then ends every shell. `guard` learns of every shell,
+/// as it does of provider processes. A desk serves once.
+pub fn run_terminals(desk: Desk, setup: Setup, out: std.sync.Sink<t3.core.Frame>, guard: std.sync.Sink<str>)
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+{
+    match desk.seat.try_recv() {
+        .Ok(poller) => {
+            let asks: std.sync.Channel<u64> = std.sync.Channel.unbounded()
+            let _ = try std.sys.Fs.make_dir_all(setup.logs())
+            scope {
+                let scanner = fork { scan_processes(asks, desk.front) }
+                run_hub(setup, desk.mail, move poller, asks.sink(), out.share(), guard.share())
+                asks.close()
+                scanner.join_ok()
+            }
+            asks.release()
+        }
+        .Err(_) => {}
+    }
+}
+
+fn run_hub(setup: Setup, mail: std.sync.Channel<Mail>, move poller: std.sys.Poller, move scans: std.sync.Sink<u64>, move out: std.sync.Sink<t3.core.Frame>, move guard: std.sync.Sink<str>)
+    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock }
+{
+    let h = Hub {
+        setup: setup.clone(), out, guard, scans, poller, ptys: Vec.new_linear(), sessions: [], viewers: [], listeners: []
+        answering: [], closed: [], dying: [], generations: 0, scanning: false, scan_at: 0, mark: 0, quiet: 0, now: 0, running: true
+    }
+    while h.running { h.turn(mail) }
+    h.shut()
+    let Hub { out, guard, scans, poller, ptys, .. } = move h
+    Vec.drain_with(move ptys) { move slot => finish(move slot) }
+    let _ = try std.sys.Poll.close(mut poller)
+    out.release()
+    guard.release()
+    scans.release()
+}
+
+fn finish(move slot: Option<pty.Pty>) needs { pty.PtySys, std.os.Libc } { if move slot is .Some(p) { let _ = pty.Pty.kill_and_close(move p) } }
+
+/// Runs `ps` off the terminal thread, which must never wait.
+fn scan_processes(asks: std.sync.Channel<u64>, back: Terminals) needs { std.sys.Process } {
+    while (try asks.recv()) is .Ok(_) {
+        let cmd = std.sys.command("/bin/ps")
+        cmd.args = ["-axo", "pid=,ppid=,tpgid=,comm="]
+        cmd.stderr = .Null
+        cmd.timeout_ns = 5_000_000_000
+        back.post(Mail.Processes(if (try std.sys.Process.run(cmd)).ok() is .Some(o) { o.stdout } else { "" }))
+    }
+}
+
+fn Hub.turn(mut h: Hub, mail: std.sync.Channel<Mail>) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut h.poller, mut events, h.wait_ns())
+    h.now = std.sys.Clock.wall().ns / 1_000_000
+    for e in events {
+        if e.token.raw == WAKE { continue }
+        if e.readable || e.hangup || e.error { h.read(e.token.raw - 1) }
+        if e.writable { h.pump(e.token.raw - 1) }
+    }
+    while mail.try_recv() is .Ok(m) {
+        match m {
+            .Call { tag, payload, to } => h.call(tag, payload, to)
+            .Cancel { to } => h.left(to)
+            .Processes(text) => h.scanned(text)
+            .Stop => { h.running = false }
+        }
+    }
+    h.timers()
+}
+
+/// How long nothing can become due, or `None` when nothing ever will without a call.
+fn Hub.wait_ns(h: Hub) -> Option<u64> {
+    let due: Option<i64> = .None
+    let live = false
+    for s in h.sessions {
+        if !s.raw.is_empty() { due = sooner(due, s.sent_at + BATCH_MS) }
+        if s.save_at > 0 { due = sooner(due, s.save_at) }
+        if s.paste is .Some(p) { due = sooner(due, p.at + PASTE_MS) }
+        if s.slot is .Some(_) { live = true }
+    }
+    if h.dying.len() > 0 { due = sooner(due, h.now + 20) }
+    if live && !h.scanning { due = sooner(due, h.scan_at) }
+    if due is .Some(at) { .Some(if at <= h.now { 0 } else { (at - h.now).to_u64() * 1_000_000 }) } else { .None }
+}
+
+fn sooner(a: Option<i64>, b: i64) -> Option<i64> { if a is .Some(x) { if x < b { return .Some(x) } }; .Some(b) }
+
+fn Hub.timers(mut h: Hub) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let live = false
+    let mark: i64 = 0
+    for i in 0..h.sessions.len() {
+        if !h.sessions[i].raw.is_empty() && h.now >= h.sessions[i].sent_at + BATCH_MS { h.flush(i) }
+        if h.sessions[i].save_at > 0 && h.now >= h.sessions[i].save_at { h.save(i) }
+        if h.sessions[i].paste is .Some(p) { if h.now >= p.at + PASTE_MS { h.end_paste(i, true) } }
+        if h.sessions[i].slot is .Some(_) { live = true; mark += h.sessions[i].seq + h.sessions[i].inputs }
+    }
+    // Something happened: look again soon at what is running.
+    if mark != h.mark { h.quiet = 0; if h.scan_at > h.now + 1000 { h.scan_at = h.now + 1000 } }
+    if live && !h.scanning && h.now >= h.scan_at {
+        h.scanning = true
+        h.quiet = if mark == h.mark { h.quiet + 1 } else { 0 }
+        h.mark = mark
+        let _ = h.scans.send(0)
+    }
+    let kept: Vec<Dying> = []
+    for d in std.mem.replace(mut h.dying, []) {
+        if !h.reap(d.slot, h.now >= d.until) { kept.push(Dying { slot: d.slot, until: d.until }) }
+    }
+    h.dying = kept
+}
+
+/// Frees the slot once its shell is gone, killing it first when `now` is set.
+fn Hub.reap(mut h: Hub, slot: u64, now: bool) -> bool needs { pty.PtySys, std.os.Libc } {
+    let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return true }
+    let pid = pty.Pty.process_id(p).raw()
+    if pty.Pty.try_wait(mut p) is .None && !now {
+        h.put(slot, move p)
+        return false
+    }
+    let _ = pty.Pty.kill_and_close(move p)
+    t3.provider.guard_drop(h.guard, pid)
+    true
+}
+
+/// Puts back a terminal taken out to work on.
+fn Hub.put(mut h: Hub, slot: u64, move p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    if std.mem.replace(mut h.ptys[slot], .Some(move p)) is .Some(old) { let _ = pty.Pty.kill_and_close(move old) }
+}
+
+fn Hub.find(h: Hub, thread: str, id: str) -> Option<u64> { h.sessions.find_index({ s => s.thread == thread && s.id == id }) }
+
+fn Hub.frame(h: Hub, to: t3.core.Target, text: str) { let _ = h.out.send(t3.core.Frame { to: to.clone(), text: text.clone() }) }
+
+/// Sends an event to everyone watching terminal `i`.
+fn Hub.emit(h: Hub, i: u64, event: str) {
+    for v in h.viewers {
+        if v.thread == h.sessions[i].thread && v.id == h.sessions[i].id { h.frame(v.to, wire.rpc.chunk(v.to.request, "[$event]")) }
+    }
+}
+
+fn Hub.announce(h: Hub, i: u64) {
+    if h.listeners.is_empty() { return }
+    let event = "[{\"type\":\"upsert\",\"terminal\":${h.sessions[i].summary()}}]"
+    for to in h.listeners { h.frame(to, wire.rpc.chunk(to.request, event)) }
+}
+
+fn Hub.stamp(mut h: Hub, i: u64) -> i64 {
+    h.sessions[i].seq += 1
+    h.sessions[i].updated = t3.provider.iso_at(h.now)
+    h.sessions[i].seq
+}
+
+fn Session.event(s: Session, seq: i64, kind: str) -> t3.provider.js.Obj {
+    let o = t3.provider.js.Obj.new()
+    o.text("threadId", s.thread)
+    o.text("terminalId", s.id)
+    o.int("sequence", seq)
+    o.text("type", kind)
+    o
+}
+
+fn Session.label(s: Session) -> str { if s.child is .Some(name) { name.clone() } else { default_label(s.id) } }
+fn or_null(x: Option<str>) -> str { if x is .Some(t) { t3.provider.js.q(t) } else { "null" } }
+fn int_or_null(x: Option<i64>) -> str { if x is .Some(n) { "$n" } else { "null" } }
+
+fn Session.head(s: Session) -> t3.provider.js.Obj {
+    let o = t3.provider.js.Obj.new()
+    o.text("threadId", s.thread)
+    o.text("terminalId", s.id)
+    o.text("cwd", s.cwd)
+    o.raw("worktreePath", or_null(s.worktree))
+    o.text("status", s.status)
+    o.raw("pid", if s.pid > 0 { "${s.pid}" } else { "null" })
+    o
+}
+
+fn Session.summary(s: Session) -> str {
+    let o = s.head()
+    o.raw("exitCode", int_or_null(s.exit_code))
+    o.raw("exitSignal", int_or_null(s.exit_signal))
+    o.flag("hasRunningSubprocess", s.child is .Some(_))
+    o.text("label", s.label())
+    o.text("updatedAt", s.updated)
+    o.done()
+}
+
+/// How a client wants its first snapshot.
+struct Want { limit: Option<u64> = .None, knows_state: bool = false, after: Option<i64> = .None, generation: str = "" }
+
+fn want(v: std.json.Value) -> Want {
+    Want {
+        limit: if t3.provider.js.int(v, "maxHistoryBytes") is .Some(n) { if n >= 0 { .Some(n.to_u64()) } else { .None } } else { .None }
+        knows_state: t3.provider.js.flag(v, "supportsSnapshotSequenceState")
+        after: t3.provider.js.int(v, "afterSequence"), generation: t3.provider.js.text(v, "sessionGeneration")
+    }
+}
+
+/// Only what came after the client's last event, or `None` when that cannot be told exactly.
+fn Session.missed(s: Session, w: Want) -> Option<str> {
+    let .Some(after) = w.after else { return .None }
+    if w.generation != s.generation || after < s.evicted || after > s.seq || !s.sieve.held.is_empty() { return .None }
+    let open = s.evicted_open
+    let text = ""
+    for d in s.deltas {
+        if d.seq <= after { open = d.open; continue }
+        if open { return .None }
+        text.push(d.text)
+    }
+    if w.limit is .Some(n) { if text.len() > n { return .None } }
+    .Some(text)
+}
+
+fn Session.snapshot(s: Session, w: Want) -> str {
+    let o = s.head()
+    o.flag("supportsConditionalWrites", true)
+    let missed = s.missed(w)
+    if missed is .Some(text) { o.text("history", text) } else {
+        let (tail, state) = unfinished(s.sieve.held, w.knows_state)
+        let limit = w.limit ?? BYTE_LIMIT
+        o.text("history", "${s.history.tail(if limit > tail.len() { limit - tail.len() } else { 0 })}$tail")
+        if state is .Some(n) { o.int("historySequenceState", n.to_i64()) }
+    }
+    o.raw("exitCode", int_or_null(s.exit_code))
+    o.raw("exitSignal", int_or_null(s.exit_signal))
+    o.text("label", s.label())
+    o.text("updatedAt", s.updated)
+    o.int("sequence", s.seq)
+    o.text("sessionGeneration", s.generation)
+    if missed is .Some(_) { o.flag("incremental", true) }
+    o.int("cols", s.cols)
+    o.int("rows", s.rows)
+    o.opt("error", s.error)
+    o.done()
+}
+
+fn Hub.new_generation(mut h: Hub, i: u64) {
+    h.generations += 1
+    h.sessions[i].generation = "${h.setup.id}:${h.generations}"
+    h.sessions[i].deltas = []
+    h.sessions[i].delta_bytes = 0
+    h.sessions[i].evicted = h.sessions[i].seq
+    h.sessions[i].evicted_open = !h.sessions[i].sieve.held.is_empty()
+}
+
+/// Reads what a shell printed. Output that follows closely on the last batch waits to join the next.
+fn Hub.read(mut h: Hub, slot: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    if slot >= h.ptys.len_linear() { return }
+    let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return }
+    let found = h.sessions.find_index({ s => s.slot == .Some(slot) })
+    let got: Result<u64, std.sys.IoError> = if found is .Some(i) { try pty.Pty.read_some(mut p, mut h.sessions[i].raw) } else {
+        // A stopping shell can only finish once someone reads what it still prints.
+        let waste = std.bytes.Bytes.new()
+        try pty.Pty.read_some(mut p, mut waste)
+    }
+    let over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) && !e.is_interrupted() }
+    if over { if pty.Pty.wait_handle(p).as_raw_fd() is .Some(fd) { let _ = try std.sys.Poll.deregister(mut h.poller, fd) } }
+    h.put(slot, move p)
+    let .Some(i) = found else { return }
+    if over { h.ended(i); return }
+    if h.now >= h.sessions[i].sent_at + BATCH_MS || h.sessions[i].raw.len() >= BATCH_BYTES { h.flush(i) }
+}
+
+/// Records and sends the output read so far.
+fn Hub.flush(mut h: Hub, i: u64) {
+    let v = h.sessions[i].raw.view_of()
+    if v.len == 0 { return }
+    // A character split between reads waits for its rest, unless the shell is gone.
+    let whole = if h.sessions[i].slot is .Some(_) { std.bytes.utf8_rewind_incomplete(v, v.len) } else { v.len }
+    if whole == 0 && v.len < 4 { h.sessions[i].sent_at = h.now; return }
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(v[0..if whole == 0 { v.len } else { whole }])
+    let used = b.len()
+    let data = b.into_str_lossy()
+    h.sessions[i].raw.consume(used)
+    let keep = std.bytes.Bytes.new()
+    h.sessions[i].sieve.feed(std.bytes.of_str(data), mut keep)
+    h.sessions[i].history.append(keep.view_of())
+    h.sessions[i].unsaved.push_bytes(keep.view_of())
+    if h.sessions[i].save_at == 0 && !keep.is_empty() { h.sessions[i].save_at = h.now + SAVE_MS }
+    h.sessions[i].sent_at = h.now
+    let seq = h.stamp(i)
+    let kept = keep.into_str_lossy()
+    h.sessions[i].delta_bytes += kept.len()
+    let open = !h.sessions[i].sieve.held.is_empty()
+    h.sessions[i].deltas.push(Delta { seq, text: kept, open })
+    if h.sessions[i].delta_bytes > DELTA_BYTES || h.sessions[i].deltas.len() > 4096 { h.sessions[i].forget_half() }
+    let e = h.sessions[i].event(seq, "output")
+    e.text("data", data)
+    h.emit(i, e.done())
+}
+
+/// Drops the older half of the deltas, so keeping them bounded costs little per chunk.
+fn Session.forget_half(mut s: Session) {
+    let bytes = s.delta_bytes
+    let left = s.deltas.len()
+    let kept: Vec<Delta> = []
+    for d in std.mem.replace(mut s.deltas, []) {
+        if bytes * 2 > DELTA_BYTES || left > 2048 {
+            bytes -= d.text.len()
+            left -= 1
+            s.evicted = d.seq
+            s.evicted_open = d.open
+        } else { kept.push(Delta { seq: d.seq, text: d.text.clone(), open: d.open }) }
+    }
+    s.deltas = kept
+    s.delta_bytes = bytes
+}
+
+/// The shell closed its side. Its exit code may take a moment more.
+fn Hub.ended(mut h: Hub, i: u64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    let .Some(slot) = h.sessions[i].slot else { return }
+    let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return }
+    let pid = pty.Pty.process_id(p).raw()
+    let status = pty.Pty.close(move p)
+    t3.provider.guard_drop(h.guard, pid)
+    h.sessions[i].slot = .None
+    h.flush(i)
+    h.sessions[i].status = "exited"
+    h.sessions[i].pid = 0
+    h.sessions[i].child = .None
+    h.sessions[i].sieve = Sieve.new()
+    h.sessions[i].exit_code = .Some(if status.code() is .Some(c) { c.to_i64() } else { 0 })
+    h.sessions[i].exit_signal = .Some(if status.signal() is .Some(c) { c.to_i64() } else { 0 })
+    h.sessions[i].input.clear()
+    h.sessions[i].paste = .None
+    let seq = h.stamp(i)
+    let e = h.sessions[i].event(seq, "exited")
+    e.raw("exitCode", int_or_null(h.sessions[i].exit_code))
+    e.raw("exitSignal", int_or_null(h.sessions[i].exit_signal))
+    h.emit(i, e.done())
+    h.announce(i)
+    for (to, payload) in std.mem.replace(mut h.sessions[i].waiting, []) { h.write_now(to, payload) }
+    h.evict()
+}
+
+/// Keeps a bounded number of finished terminals; the oldest go first.
+fn Hub.evict(mut h: Hub) needs { std.sys.Fs } {
+    let idle: u64 = 0
+    for s in h.sessions { if s.slot is .None { idle += 1 } }
+    while idle > IDLE_SESSIONS {
+        let oldest: Option<u64> = .None
+        for n in 0..h.sessions.len() {
+            if h.sessions[n].slot is .Some(_) { continue }
+            if oldest is .Some(m) { if h.sessions[m].updated <= h.sessions[n].updated { continue } }
+            oldest = .Some(n)
+        }
+        let .Some(n) = oldest else { return }
+        h.save(n)
+        h.forget(n)
+        idle -= 1
+    }
+}
+
+/// Removes terminal `i` and tells the listeners.
+fn Hub.forget(mut h: Hub, i: u64) {
+    let gone = h.sessions.try_remove(i) ?? return
+    let o = t3.provider.js.Obj.new()
+    o.text("type", "remove")
+    o.text("threadId", gone.thread)
+    o.text("terminalId", gone.id)
+    for to in h.listeners { h.frame(to, wire.rpc.chunk(to.request, "[${o.done()}]")) }
+}
+
+/// Appends new output to the history file, or writes it whole after it was cut or cleared.
+fn Hub.save(mut h: Hub, i: u64) needs { std.sys.Fs } {
+    h.sessions[i].save_at = 0
+    let path = std.path.join(h.setup.logs(), history_name(h.sessions[i].thread, h.sessions[i].id))
+    if h.sessions[i].rewrite || h.sessions[i].saved > BYTE_LIMIT * 2 {
+        let text = h.sessions[i].history.tail(BYTE_LIMIT)
+        let _ = try std.sys.Fs.write_atomic(path, text)
+        h.sessions[i].saved = text.len()
+        h.sessions[i].rewrite = false
+    } else if !h.sessions[i].unsaved.is_empty() {
+        match (try std.sys.Fs.open(path, .Append)) {
+            .Ok(fd) => {
+                let _ = try std.sys.Fs.write_all(fd, h.sessions[i].unsaved.view_of())
+                std.sys.Fs.close_quiet(move fd)
+            }
+            .Err(_) => {}
+        }
+        h.sessions[i].saved += h.sessions[i].unsaved.len()
+    }
+    h.sessions[i].unsaved.clear()
+}
+
+fn b64(s: str) -> str { std.enc.base64_str(s, .UrlNoPad) }
+
+fn hashed(s: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(s))
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+/// The history file's name, as the original spells it. Its names stay under what an encrypted
+/// Linux home allows.
+fn history_name(thread: str, id: str) -> str {
+    let name = if id == "term-1" { "terminal_${b64(thread)}.log" } else { "terminal_${b64(thread)}_${b64(id)}.log" }
+    if name.len() <= 143 { return name }
+    if id == "term-1" { "terminal_sha256.${hashed(thread)}.log" } else { "terminal_sha256.${hashed(thread)}_${hashed(id)}.log" }
+}
+
+fn Hub.saved_history(h: Hub, thread: str, id: str) -> History needs { std.sys.Fs } {
+    let path = std.path.join(h.setup.logs(), history_name(thread, id))
+    if (try std.sys.Fs.read(path)).ok() is .Some(bytes) { History.of(bytes) } else { History.new() }
+}
+
+/// Ends the shell of terminal `i`, if it has one: a hangup, then a kill after a second.
+fn Hub.halt(mut h: Hub, i: u64) needs { pty.PtySys, std.os.Libc } {
+    h.flush(i)
+    let .Some(slot) = std.mem.replace(mut h.sessions[i].slot, .None) else { return }
+    h.sessions[i].pid = 0
+    h.sessions[i].child = .None
+    h.sessions[i].raw.clear()
+    h.sessions[i].input.clear()
+    h.sessions[i].paste = .None
+    let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return }
+    // An interactive shell ignores a plain terminate, but passes a hangup on to its jobs.
+    let _ = try pty.Pty.signal(mut p, .Hangup)
+    let _ = try pty.Pty.signal(mut p, .Terminate)
+    h.put(slot, move p)
+    h.dying.push(Dying { slot, until: h.now + GRACE_MS })
+}
+
+fn Hub.shut(mut h: Hub) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Clock } {
+    for i in 0..h.sessions.len() { h.halt(i); h.save(i) }
+    let left: u64 = 50
+    while h.dying.len() > 0 && left > 0 {
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        left -= 1
+        let kept: Vec<Dying> = []
+        for d in std.mem.replace(mut h.dying, []) { if !h.reap(d.slot, left == 0) { kept.push(Dying { slot: d.slot, until: d.until }) } }
+        h.dying = kept
+    }
+}

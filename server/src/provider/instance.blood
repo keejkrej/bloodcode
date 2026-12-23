@@ -1,0 +1,254 @@
+/// Provider instances from settings.json, and the environment their processes run in.
+namespace t3.provider
+
+@derive(Eq, Show)
+pub struct Instance {
+    pub id: str
+    /// `codex`, `claudeAgent`, or a driver this server does not implement.
+    pub driver: str
+    pub enabled: bool = true
+    pub display_name: Option<str> = .None
+    pub accent_color: Option<str> = .None
+    pub binary: str
+    /// The provider's config directory, or `""` for its own default.
+    pub home: str = ""
+    pub launch_args: Vec<str> = []
+    /// Raw JSON array of custom models, passed through to snapshots.
+    pub custom_models: str = "[]"
+    /// `KEY=VALUE` entries on top of the login environment.
+    pub env: Vec<str> = []
+    /// Names whose secret could not be read; the provider would fail in confusing ways without them.
+    pub missing_secrets: Vec<str> = []
+}
+
+pub const DRIVERS: [str; 2] = ["codex", "claudeAgent"]
+
+/// Splits a launch-argument string as a POSIX shell would, without expanding anything.
+pub fn split_args(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    let started = false
+    let single = false
+    let double = false
+    let escaped = false
+    for ch in s.chars() {
+        if escaped {
+            if double && ch != '"' && ch != '\\' && ch != '$' && ch != '`' { word.push("\\") }
+            word.push_scalar(ch)
+            escaped = false
+        } else if ch == '\\' && !single {
+            escaped = true
+            started = true
+        } else if ch == '"' && !single {
+            double = !double
+            started = true
+        } else if ch == '\'' && !double {
+            single = !single
+            started = true
+        } else if !single && !double && (ch == ' ' || ch == '\t' || ch == '\n') {
+            if started { out.push(std.mem.replace(mut word, "")) }
+            started = false
+        } else {
+            word.push_scalar(ch)
+            started = true
+        }
+    }
+    if started { out.push(word) }
+    out
+}
+
+fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest = ""
+        rest.push(path[1..path.len()])
+        return "$home$rest"
+    }
+    path.clone()
+}
+
+fn instance_from(id: str, driver: str, config: std.json.Value, home: str) -> Instance {
+    let bin = t3.provider.js.word(config, "binaryPath") ?? if driver == "claudeAgent" { "claude" } else { driver.clone() }
+    Instance {
+        id: id.clone(), driver: driver.clone(), enabled: t3.provider.js.opt_flag(config, "enabled") ?? true,
+        binary: expand_home(bin, home), home: expand_home(t3.provider.js.word(config, "homePath") ?? "", home),
+        launch_args: split_args(t3.provider.js.text(config, "launchArgs")),
+        custom_models: t3.provider.js.raw(config, "customModels", "[]")
+    }
+}
+
+/// Every configured instance: the built-in one of each driver, then what `providerInstances` adds
+/// or replaces. `user_home` expands `~`. Secret values are left for [[load_instances]].
+pub fn parse_instances(settings: str, user_home: str) -> Vec<Instance> {
+    let v = t3.provider.js.parse(settings) ?? .Null
+    let named = t3.provider.js.sub(v, "providerInstances")
+    let legacy = t3.provider.js.sub(v, "providers")
+    let out: Vec<Instance> = []
+    for d in DRIVERS {
+        if !t3.provider.js.has(named, d) { out.push(instance_from(d, d, t3.provider.js.sub(legacy, d), user_home)) }
+    }
+    if named is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let id = keys.get(i).clone()
+            let e = t3.provider.js.sub(named, id)
+            let driver = t3.provider.js.text(e, "driver")
+            if driver.is_empty() { continue }
+            let x = instance_from(id, driver, t3.provider.js.sub(e, "config"), user_home)
+            if t3.provider.js.opt_flag(e, "enabled") is .Some(on) { x.enabled = on }
+            x.display_name = t3.provider.js.word(e, "displayName")
+            x.accent_color = t3.provider.js.word(e, "accentColor")
+            for var in t3.provider.js.list(e, "environment") {
+                let name = t3.provider.js.text(var, "name")
+                if !env_name(name) { continue }
+                if t3.provider.js.flag(var, "valueRedacted") || t3.provider.js.has(var, "secret") { x.missing_secrets.push(name) } else {
+                    x.env.push("$name=${t3.provider.js.text(var, "value")}")
+                }
+            }
+            out.push(move x)
+        }
+    }
+    out
+}
+
+fn env_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    let first = true
+    for ch in s.chars() {
+        let letter = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+        if !letter && (first || ch < '0' || ch > '9') { return false }
+        first = false
+    }
+    true
+}
+
+/// The parts of this server's environment its children need. The process environment cannot be read
+/// from worker threads, so it is read once at startup.
+@derive(Eq, Show)
+pub struct Surroundings { pub vars: Vec<(str, str)>, pub user_home: str, pub path: str }
+
+pub fn read_surroundings() -> Surroundings needs { std.sys.Process, std.sys.Env } {
+    let vars: Vec<(str, str)> = []
+    for (k, v) in std.sys.Env.vars() {
+        // These mark a process as running inside another agent session, which this one is not.
+        if k == "CLAUDECODE" || k.starts_with("CLAUDE_CODE_") || k == "CODEX_THREAD_ID" { continue }
+        vars.push((k.clone(), v.clone()))
+    }
+    Surroundings { vars, user_home: std.sys.Env.var_non_empty("HOME") ?? "", path: login_path() }
+}
+
+/// Reads settings.json under T3 Code home and fills in secrets from its secret store.
+pub fn load_instances(home: str, user_home: str) -> Vec<Instance> needs { std.sys.Fs } {
+    let state = std.path.join(home, "userdata")
+    let text = (try std.sys.Fs.read_text(std.path.join(state, "settings.json"))).ok() ?? "{}"
+    let list = parse_instances(text, user_home)
+    for i in 0..list.len() {
+        let missing: Vec<str> = []
+        for name in list[i].missing_secrets.clone() {
+            let file = "provider-env-${b64(list[i].id)}-${b64(name)}.bin"
+            let path = std.path.join(std.path.join(state, "secrets"), file)
+            if (try std.sys.Fs.read_text(path)).ok() is .Some(value) { list[i].env.push("$name=$value") } else { missing.push(name.clone()) }
+        }
+        list[i].missing_secrets = move missing
+    }
+    list
+}
+
+fn b64(s: str) -> str { std.enc.base64_str(s, .UrlNoPad) }
+
+/// The environment a login shell would give, read once. A provider started from a desktop launcher
+/// otherwise misses everything the user's shell profile adds to PATH.
+pub fn login_path() -> str needs { std.sys.Process, std.sys.Env } {
+    let inherited = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    let shell = std.sys.Env.var_non_empty("SHELL") ?? "/bin/zsh"
+    let cmd = std.sys.command(shell)
+    // The script is constant and the shell is the user's own.
+    cmd.args = ["-ilc", "printf '%s' __T3_PATH_START__; printenv PATH; printf '%s' __T3_PATH_END__"]
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000
+    let text = if (try std.sys.Process.run(cmd)).ok() is .Some(out) { out.stdout } else { "" }
+    merge_paths(marked(text), inherited)
+}
+
+fn marked(text: str) -> str {
+    let parts = text.split("__T3_PATH_START__")
+    if parts.len() < 2 { return "" }
+    let tail = parts[1].split("__T3_PATH_END__")
+    if tail.len() < 2 { return "" }
+    let out = ""
+    out.push(tail[0].trim())
+    out
+}
+
+/// `first` then whatever `second` adds, without repeats.
+pub fn merge_paths(first: str, second: str) -> str {
+    let out: Vec<str> = []
+    for part in "$first:$second".split(":") {
+        let dir = ""
+        dir.push(part.trim())
+        if !dir.is_empty() && !out.contains(dir) { out.push(dir) }
+    }
+    std.text.join(out, ":")
+}
+
+/// The executable `binary` names, searched in `path` when it is a bare name.
+pub fn find_binary(binary: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if binary.contains("/") { return if runnable(binary) { .Some(binary.clone()) } else { .None } }
+    for dir in path.split(":") {
+        let p = std.path.join(dir, binary)
+        if runnable(p) { return .Some(p) }
+    }
+    .None
+}
+
+fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    let real = (try std.path.resolve(path)).ok() ?? path.clone()
+    if (try std.sys.Fs.stat(real)).ok() is .Some(s) { s.kind == .File && (s.mode & 0o111) != 0 } else { false }
+}
+
+/// The full environment of an instance's processes: this server's own, then the login PATH, then
+/// the instance's variables. T3CODE_HOME is passed on, so nested tools find the same home.
+pub fn instance_env(i: Instance, around: Surroundings, home: str) -> Vec<str> {
+    let set: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for (k, v) in around.vars { set.insert(k.clone(), v.clone()) }
+    set.insert("PATH", around.path.clone())
+    set.insert("T3CODE_HOME", home.clone())
+    if !i.home.is_empty() { set.insert(if i.driver == "claudeAgent" { "CLAUDE_CONFIG_DIR" } else { "CODEX_HOME" }, i.home.clone()) }
+    for kv in i.env {
+        let cut = kv.find("=") ?? kv.len()
+        let k = ""
+        k.push(kv[0..cut])
+        let v = ""
+        v.push(kv[std.num.min(cut + 1, kv.len())..kv.len()])
+        set.insert(k, v)
+    }
+    let out: Vec<str> = []
+    set.for_each { k, v => out.push("$k=$v") }
+    out
+}
+
+test "instances merge built-in, legacy and named settings" {
+    let s = r#"{"providers":{"codex":{"binaryPath":"~/bin/codex","launchArgs":"-c 'a b' \"c\\\"d\""},"claudeAgent":{"enabled":false}},"providerInstances":{"work":{"driver":"claudeAgent","displayName":"Work","enabled":true,"environment":[{"name":"A","value":"1=2","sensitive":false},{"name":"K","value":"","sensitive":true,"valueRedacted":true},{"name":"bad name","value":"x"}],"config":{"homePath":"/h","enabled":false}},"kiro":{"driver":"kiro"}}}"#
+    let xs = parse_instances(s, "/Users/me")
+    assert xs.map({ x => x.id.clone() }) == ["codex", "claudeAgent", "work", "kiro"]
+    assert xs[0].binary == "/Users/me/bin/codex" && xs[0].launch_args == ["-c", "a b", "c\"d"]
+    assert !xs[1].enabled && xs[1].binary == "claude"
+    assert xs[2].enabled && xs[2].home == "/h" && xs[2].env == ["A=1=2"] && xs[2].missing_secrets == ["K"]
+    assert parse_instances("nonsense", "/h").len() == 2
+}
+
+test "secrets come from the store and the login PATH leads" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let secrets = std.path.join(dir.path(), "userdata/secrets")
+        std.sys.Fs.make_dir_all(secrets)?
+        std.sys.Fs.write_atomic(std.path.join(dir.path(), "userdata/settings.json"), r#"{"providerInstances":{"work":{"driver":"codex","environment":[{"name":"KEY","value":"","sensitive":true,"valueRedacted":true}]}}}"#)?
+        std.sys.Fs.write_atomic(std.path.join(secrets, "provider-env-d29yaw-S0VZ.bin"), "from store")?
+        let xs = load_instances(dir.path(), "/u")
+        assert xs[2].env == ["KEY=from store"] && xs[2].missing_secrets.len() == 0
+        let env = instance_env(xs[2], Surroundings { vars: [("KEY", "old")], user_home: "/u", path: "/a:/b" }, "/t3")
+        assert env.contains("KEY=from store") && env.contains("PATH=/a:/b") && env.contains("T3CODE_HOME=/t3") && !env.contains("KEY=old")
+        assert merge_paths("/x:/y", "/y:/z::") == "/x:/y:/z" && marked("noise__T3_PATH_START__/x\n__T3_PATH_END__") == "/x"
+        assert login_path().contains("/bin") && find_binary("sh", "/nope:/bin") == .Some("/bin/sh") && find_binary("sh", "/nope") == .None
+    }
+}

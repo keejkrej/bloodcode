@@ -1,0 +1,253 @@
+/// Runs the `git` command line with an argument list, never through a shell, and turns failures
+/// into the typed errors of contracts/git.ts and vcs.ts.
+namespace t3.vcs
+
+/// What every git command needs to run.
+@derive(Eq, Show)
+pub struct Git {
+    pub program: str = "git"
+    pub env: Vec<str>
+    /// T3 Code home; new worktrees go under its `worktrees`.
+    pub home: str
+    pub user_home: str
+}
+
+/// A typed error, already encoded, and the sentence a person reads.
+@derive(Eq, Show)
+pub struct Refused { pub json: str, pub message: str }
+
+/// Variables that would point git at another repository than the folder it runs in.
+const REPOSITORY_VARS: [str; 12] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_PREFIX", "GIT_CONFIG", "GIT_CEILING_DIRECTORIES", "GIT_ASKPASS", "SSH_ASKPASS"]
+
+/// Settings of the repository that would run a program or hide edits while it is only read.
+const HARDENED: [str; 4] = ["-c", "core.fsmonitor=false", "-c", "core.untrackedCache=false"]
+
+pub fn new_git(home: str, around: t3.provider.Surroundings) -> Git needs { std.sys.Fs } {
+    let env: Vec<str> = []
+    for (k, v) in around.vars { if k != "PATH" && !REPOSITORY_VARS.any({ n => n == k }) { env.push("$k=$v") } }
+    env.push("PATH=${around.path}")
+    // Nobody can answer a prompt here, so git must fail instead of waiting for one.
+    env.push("GIT_TERMINAL_PROMPT=0")
+    env.push("GCM_INTERACTIVE=never")
+    env.push("SSH_ASKPASS_REQUIRE=never")
+    Git { program: t3.provider.find_binary("git", around.path) ?? "git", env, home: home.clone(), user_home: around.user_home.clone() }
+}
+
+/// One git command.
+@derive(Eq, Show)
+pub struct Ask {
+    /// Names the step in errors, such as `GitVcsDriver.createRef`.
+    pub op: str
+    pub cwd: str
+    pub args: Vec<str>
+    pub input: Option<str> = .None
+    pub env: Vec<str> = []
+    /// Output past this many bytes is cut off, and git is stopped.
+    pub limit: u64 = 16_777_216
+    /// Zero for no limit: a checkout or a push may take as long as it needs.
+    pub seconds: u64 = 30
+    /// Error messages are matched by their text, so git must not translate them.
+    pub plain: bool = true
+}
+
+@derive(Eq, Show)
+pub struct Ran {
+    /// Negative when git could not start, was stopped or ran out of time.
+    pub code: i64
+    pub out: str
+    pub err: str
+    pub cut: bool = false
+    pub no_folder: bool = false
+}
+
+pub fn Ran.ok(r: Ran) -> bool { r.code == 0 }
+
+fn exit_code(e: std.sys.Exit) -> i64 { match e { .Code { code } => code.to_i64(), .Signal { .. } | .Unknown => -1 } }
+
+fn decode(bytes: Vec<u8>) -> str {
+    let b = std.text.Builder.new()
+    b.push_utf8_lossy(bytes[0..bytes.len()])
+    std.text.Builder.finish(move b)
+}
+
+/// Runs git and answers whatever happened.
+pub fn Git.run(g: Git, a: Ask) -> Ran needs { std.sys.Process, std.sys.Fs } {
+    let folder = (try std.sys.Fs.resolve(a.cwd)).ok() ?? ""
+    if folder.is_empty() || !is_dir(folder) { return Ran { code: -1, out: "", err: "The folder does not exist.", no_folder: true } }
+    let cmd = std.sys.command(g.program)
+    cmd.args = a.args.clone()
+    cmd.cwd = a.cwd.clone()
+    let env = g.env.clone()
+    if a.plain { set_var(mut env, "LC_ALL=C") }
+    for e in a.env { set_var(mut env, e) }
+    cmd.env = .Some(move env)
+    cmd.timeout_ns = a.seconds * 1_000_000_000
+    if a.input is .Some(text) {
+        match (try run_with_input(cmd, text)) {
+            .Ok(o) => return Ran { code: exit_code(o.status), out: o.stdout.clone(), err: o.stderr.clone() }
+            .Err(_) => return Ran { code: -1, out: "", err: "git could not run." }
+        }
+    }
+    match (try std.sys.run_bytes(cmd, a.limit)) {
+        .Ok(o) => Ran { code: exit_code(o.status), out: decode(o.stdout), err: decode(o.stderr), cut: o.truncated }
+        .Err(_) => Ran { code: -1, out: "", err: "git could not run." }
+    }
+}
+
+/// Replaces a variable: programs read the first of two entries with one name.
+fn set_var(mut env: Vec<str>, entry: str) {
+    let name = "${std.text.splitn(entry, "=", 2)[0]}="
+    env = env.filter({ e => !e.starts_with(name) })
+    env.push(entry.clone())
+}
+
+fn run_with_input(cmd: std.sys.Command, text: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let child = std.sys.spawn_stdin(cmd)?
+    match (try child.write_all(std.bytes.of_str(text))) {
+        .Ok(_) => {}
+        // Git may stop reading early; its exit code says whether that was a failure.
+        .Err(_) => {}
+    }
+    std.sys.PipeChild.close(move child)?
+}
+
+/// Runs git and fails with a `GitCommandError` unless it exits with zero.
+pub fn Git.must(g: Git, a: Ask, fallback: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let r = g.run(a)
+    if !r.ok() { fail failure(a, r, fallback) }
+    r.out
+}
+
+/// The first line git prints, or nothing when it fails.
+pub fn Git.word(g: Git, cwd: str, args: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(Ask { op: "GitVcsDriver.read", cwd: cwd.clone(), args: args.clone() })
+    let t = own(r.out.trim())
+    if r.ok() && !t.is_empty() { .Some(t) } else { .None }
+}
+
+/// A copy of a slice, which must not outlive the text it was cut from.
+pub fn own(s: str) -> str { let o = ""; o.push(s); o }
+
+pub fn hardened(args: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in HARDENED { out.push(h.clone()) }
+    for a in args { out.push(a.clone()) }
+    out
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat((try std.sys.Fs.resolve(path)).ok() ?? path.clone())).ok() is .Some(s) { s.kind is .Dir } else { false }
+}
+
+/// A `GitCommandError` that git itself did not raise.
+pub fn command_error(op: str, cwd: str, args: Option<u64>, detail: str) -> Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitCommandError")
+    o.text("operation", op)
+    o.text("command", "git")
+    o.text("cwd", cwd)
+    if args is .Some(n) { o.int("argumentCount", n.to_i64()) }
+    o.text("detail", detail)
+    Refused { json: o.done(), message: "Git command failed in $op ($cwd): $detail" }
+}
+
+/// The `GitCommandError` for a command that failed. Git's own words stay out of it, because they
+/// can hold credentials from a remote's address.
+pub fn failure(a: Ask, r: Ran, fallback: str) -> Refused {
+    let why = reason(r.err)
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitCommandError")
+    o.text("operation", a.op)
+    o.text("command", "git")
+    o.text("cwd", a.cwd)
+    o.int("argumentCount", a.args.len().to_i64())
+    if r.code >= 0 { o.int("exitCode", r.code) }
+    o.int("stdoutLength", r.out.len().to_i64())
+    o.int("stderrLength", r.err.len().to_i64())
+    if why != "" { o.text("reason", why) }
+    let detail = match why {
+        "push_rejected_by_remote" => "The remote rejected the push. Push this branch from a terminal to see the server's message."
+        "push_rejected_non_fast_forward" => "The remote has commits this branch doesn't have. Pull or rebase, then push again."
+        "config_locked" => "Another Git process kept the repository's config locked. Wait for it to finish, then retry."
+        _ => if r.no_folder { "The folder ${a.cwd} does not exist." } else { fallback.clone() }
+    }
+    o.text("detail", detail)
+    let tail = if why == "" { "" } else { " ($why)" }
+    Refused { json: o.done(), message: "Git command failed in ${a.op} (${a.cwd}): $detail$tail" }
+}
+
+/// `GitManagerError`, or another error with only an operation, a folder and a detail.
+pub fn plain_error(tag: str, op: str, cwd: str, detail: str) -> Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", tag)
+    o.text("operation", op)
+    o.text("cwd", cwd)
+    o.text("detail", detail)
+    let start = if tag == "GitManagerError" { "Git manager failed in $op: " } else { "" }
+    Refused { json: o.done(), message: "$start$detail" }
+}
+
+pub fn not_a_repository(err: str) -> bool {
+    let low = std.text.lower(err)
+    low.contains("not a git repository") || low.contains("gitfile does not point to a valid repository")
+}
+
+/// Why git failed, as one of the contract's reasons, or `""`. Only git's own diagnostic lines
+/// count: hooks and remotes print whatever they like.
+pub fn reason(err: str) -> str {
+    let lines: Vec<str> = []
+    for line in err.split("\n") {
+        let refused = line.contains("Permission denied (") || line.contains("Permission denied, please try again") || line.contains("Host key verification failed")
+        if line.starts_with("fatal:") || line.starts_with("error:") || line.trim().starts_with("! ") || (refused && !line.starts_with("remote:")) { lines.push(own(line)) }
+    }
+    let said = std.text.join(lines, "\n")
+    if said.is_empty() { return "" }
+    let low = std.text.lower(said)
+    if not_a_repository(low) { return "not_a_repository" }
+    if low.contains("would clobber existing tag") { return "tag_would_be_clobbered" }
+    if low.contains("is already used by worktree at") || low.contains("is already checked out at") { return "branch_checked_out_in_worktree" }
+    if low.contains("a branch named ") && low.contains(" already exists") { return "branch_already_exists" }
+    if low.contains(" exists; cannot create 'refs/") { return "ref_name_conflict" }
+    if low.contains("could not lock config file") && low.contains("file exists") { return "config_locked" }
+    if low.contains("authentication failed") || low.contains("could not read username") || low.contains("could not read password") || low.contains("permission denied (") || low.contains("permission denied, please try again") { return "authentication_failed" }
+    if low.contains("host key verification failed") { return "host_key_unverified" }
+    if low.contains("could not read from remote repository") || low.contains("does not appear to be a git repository") || (low.contains("repository ") && low.contains(" not found")) { return "remote_unreachable" }
+    if low.contains("' already exists") || (low.contains("destination path ") && low.contains(" already exists")) { return "path_already_exists" }
+    for line in lines {
+        let l = std.text.lower(line)
+        let missing = l.starts_with("fatal: invalid reference: ") || l.starts_with("fatal: not a valid object name") || l.starts_with("fatal: needed a single revision") || l.starts_with("fatal: bad revision ") || (l.starts_with("fatal: '") && l.contains(" is not a commit and a branch '"))
+        if missing && !low.contains(", not a commit") && !low.contains("expected commit type") { return "ref_not_found" }
+    }
+    if low.contains("[remote rejected]") { return "push_rejected_by_remote" }
+    if low.contains("[rejected]") && (low.contains("(non-fast-forward)") || low.contains("(fetch first)")) && low.contains("error: failed to push some refs") { return "push_rejected_non_fast_forward" }
+    ""
+}
+
+/// A name git would read as an option. Names reach git as plain arguments, so this is the one
+/// way a branch or a path could turn into something else.
+pub fn like_option(name: str) -> bool { name.starts_with("-") }
+
+pub fn refuse_option(op: str, cwd: str, name: str) fails { Refused } {
+    if like_option(name) { fail command_error(op, cwd, .None, "Ref names cannot start with '-'.") }
+}
+
+/// The parts between NUL bytes, without the empty one after the last.
+pub fn records(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split("\0") { out.push(own(part)) }
+    if out.len() > 0 && out[out.len() - 1].is_empty() { let _ = try out.pop() }
+    out
+}
+
+test "failures carry git's reason but not its words" {
+    assert reason("fatal: a branch named 'x' already exists") == "branch_already_exists"
+    assert reason("fatal: invalid reference: nope") == "ref_not_found"
+    assert reason("remote: fatal words\nhook says Authentication failed") == ""
+    assert reason("To x\n ! [rejected]        main -> main (fetch first)\nerror: failed to push some refs to 'x'") == "push_rejected_non_fast_forward"
+    assert reason("fatal: not a git repository (or any of the parent directories): .git") == "not_a_repository"
+    let a = Ask { op: "O", cwd: "/w", args: ["push"] }
+    let r = failure(a, Ran { code: 128, out: "", err: "fatal: Authentication failed for 'https://user:secret@host/'" }, "git push failed")
+    assert r.json == r#"{"_tag":"GitCommandError","operation":"O","command":"git","cwd":"/w","argumentCount":1,"exitCode":128,"stdoutLength":0,"stderrLength":60,"reason":"authentication_failed","detail":"git push failed"}"#
+    assert !r.message.contains("secret")
+    assert (try refuse_option("O", "/w", "--upload-pack=x")).is_err() && (try refuse_option("O", "/w", "a-b")).is_ok()
+}
