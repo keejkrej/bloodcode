@@ -1,0 +1,161 @@
+/// What a server command was asked to do: a flag first, then the environment, then what the
+/// desktop app wrote on its bootstrap descriptor, then the default.
+namespace t3.cli
+
+const DEFAULT_PORT: u16 = 3773
+
+/// Why a command stopped. Printed as it is.
+pub struct Failed { pub message: str, pub code: u8 = 1 }
+
+/// Handed over by the desktop app so that only it can sign in.
+pub struct Launcher { token: str, secret: Option<str>, readiness: Option<str> }
+
+pub struct Options {
+    pub paths: wire.Paths
+    pub cwd: str
+    pub desktop: bool = false
+    pub host: Option<str> = .None
+    /// `None` lets the server pick one.
+    pub port: Option<u16> = .None
+    /// `serve` prints pairing details and never opens a browser.
+    pub headless: bool = false
+    pub no_browser: bool = false
+    pub client_dir: Option<str> = .None
+    pub launcher: Option<Launcher> = .None
+    pub warnings: Vec<str> = []
+}
+
+fn nonblank(value: Option<str>) -> Option<str> {
+    if value is .Some(v) && v.trim().len() > 0 { return .Some(v.trim().clone()) }
+    .None
+}
+
+/// The data directory: `--base-dir`, then `T3CODE_HOME`, then the desktop app's, then `~/.t3`.
+/// The original sends a blank `--base-dir` to `~/.t3`. Here it counts as left out, so an unset
+/// shell variable cannot reach the live home past `T3CODE_HOME`.
+pub fn pick_base_dir(flag: Option<str>, env: Option<str>, launcher: Option<str>, home: str) -> str {
+    let picked = nonblank(flag) ?? nonblank(env) ?? nonblank(launcher) ?? return std.path.join(home, ".t3")
+    expand_home(picked, home)
+}
+
+fn expand_home(path: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") { return std.path.join(home, path[2u64..path.len()].clone()) }
+    path.clone()
+}
+
+fn user_home() -> str needs { std.sys.Env } { std.sys.Env.var("HOME") ?? "/" }
+
+fn working_dir() -> str needs { std.sys.Fs } { std.sys.Fs.resolve(".") ?? "/" }
+
+/// `path` as an absolute one, with `~` and dots resolved.
+fn absolute(path: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.normalize(std.path.join(working_dir(), expand_home(path, user_home())))
+}
+
+pub fn base_dir_of(args: Args, launcher: Option<str>) -> str needs { std.sys.Env, std.sys.Fs } {
+    absolute(pick_base_dir(args.get("base-dir"), std.sys.Env.var("T3CODE_HOME"), launcher, user_home()))
+}
+
+fn env_bool(name: str) -> Option<bool> needs { std.sys.Env } fails { Failed } {
+    let value = nonblank(std.sys.Env.var(name)) ?? return .None
+    match std.text.ascii_lower_str(value) {
+        "true" | "1" | "yes" | "on" | "y" => .Some(true)
+        "false" | "0" | "no" | "off" | "n" => .Some(false)
+        _ => fail Failed { message: "Invalid value for $name: \"$value\". Expected true or false." }
+    }
+}
+
+fn port_of(name: str, value: str) -> u16 fails { Failed } {
+    let n = as_number(value) ?? -1
+    if n < 0 || n > 65535 { fail Failed { message: "Invalid value for $name: \"$value\". Expected a port between 0 and 65535." } }
+    n.to_u16()
+}
+
+fn ends_line(b: std.bytes.Bytes) -> bool { b.len() > 0 && b.view_of()[b.len() - 1] == 10 }
+
+/// The one JSON line the desktop app writes for a server it starts, or `None` when the
+/// descriptor is closed or empty.
+fn read_bootstrap(fd: i64) -> Option<std.json.Value> needs { std.sys.Fs } fails { Failed } {
+    if fd < 3 || fd > 1_000_000 { fail Failed { message: "--bootstrap-fd must name a descriptor the launcher opened, 3 or above." } }
+    let file = std.os.from_raw(fd.to_i32())
+    let text = std.bytes.Bytes.new()
+    let open = true
+    while open && !ends_line(text) && text.len() < 1_048_576 {
+        match (try std.sys.Fs.read_some(file, mut text)) { .Ok(0) => { open = false }, .Ok(_) => {}, .Err(_) => { open = false } }
+    }
+    let _ = try std.sys.Fs.close(move file)
+    let all = text.into_str_lossy()
+    let line = std.text.split(all, "\n")[0].trim()
+    if line.is_empty() { return .None }
+    // The line holds the launcher's credentials, so it is never quoted.
+    let value = t3.config.parse(line) ?? fail Failed { message: "The bootstrap line on descriptor $fd is not valid JSON." }
+    if t3.config.get_str(value, "mode") != .Some("desktop") || t3.config.get_str(value, "desktopBootstrapToken") is .None {
+        fail Failed { message: "The bootstrap line on descriptor $fd is not a desktop bootstrap." }
+    }
+    .Some(value)
+}
+
+/// Addresses are IPv4 here. `localhost` names one of two loopback families, so it becomes one.
+fn host_of(host: str) -> str fails { Failed } {
+    let h = host.trim()
+    if std.text.ascii_lower_str(h) == "localhost" { return "127.0.0.1" }
+    let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(h)
+    if ip is .None { fail Failed { message: "Cannot listen on \"$h\": this t3 only listens on IPv4 addresses, such as 127.0.0.1 or 0.0.0.0." } }
+    h.clone()
+}
+
+pub fn is_loopback(host: Option<str>) -> bool { match host { .Some(h) => h.starts_with("127."), .None => true } }
+
+/// The web client's files: `T3CODE_CLIENT_DIR`, or `client` beside this binary.
+fn client_dir() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let dir = nonblank(std.sys.Env.var("T3CODE_CLIENT_DIR")) ?? {
+        let own = std.sys.Fs.resolve(std.sys.Process.self_path() ?? return .None) ?? return .None
+        std.path.join(std.path.parent(own) ?? return .None, "client")
+    }
+    let full = absolute(dir)
+    if std.sys.Fs.exists(std.path.join(full, "index.html")) ?? false { .Some(full) } else { .None }
+}
+
+fn said(boot: Option<std.json.Value>, name: str) -> Option<str> { if boot is .Some(b) { t3.config.get_str(b, name) } else { .None } }
+
+pub fn server_options(args: Args) -> Options needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let headless = args.command == "serve"
+    let warnings: Vec<str> = []
+    for (flag, name) in [("lan", "--lan"), ("tailscale-serve", "--tailscale-serve"), ("log-websocket-events", "--log-websocket-events"), ("auto-bootstrap-project-from-cwd", "--auto-bootstrap-project-from-cwd")] {
+        if args.has(flag) { fail Failed { message: "$name is not implemented in this t3 yet." } }
+    }
+    if args.get("dev-url") is .Some(_) { fail Failed { message: "--dev-url is not implemented in this t3." } }
+    for name in ["T3CODE_LAN", "T3CODE_TAILSCALE_SERVE"] {
+        if env_bool(name)? == .Some(true) { warnings.push("$name is set, but this t3 cannot do that yet. It listens as if $name were off.") }
+    }
+    let fd = args.get("bootstrap-fd") ?? nonblank(std.sys.Env.var("T3CODE_BOOTSTRAP_FD")) ?? ""
+    let boot: Option<std.json.Value> = if fd.is_empty() { .None } else { read_bootstrap(as_number(fd) ?? -1)? }
+    let mode = args.get("mode") ?? nonblank(std.sys.Env.var("T3CODE_MODE")) ?? said(boot, "mode") ?? "web"
+    if mode != "web" && mode != "desktop" { fail Failed { message: "Invalid value for T3CODE_MODE: \"$mode\". Expected web or desktop." } }
+    let desktop = mode == "desktop"
+    let host: Option<str> = match args.get("host") ?? nonblank(std.sys.Env.var("T3CODE_HOST")) ?? said(boot, "host") ?? "" {
+        "" => if desktop { .Some("127.0.0.1") } else { .None }
+        h => .Some(host_of(h)?)
+    }
+    let port: Option<u16> = if args.get("port") is .Some(p) { .Some(port_of("--port", p)?) }
+        else if nonblank(std.sys.Env.var("T3CODE_PORT")) is .Some(p) { .Some(port_of("T3CODE_PORT", p)?) }
+        else if boot is .Some(b) && t3.config.get_i64(b, "port") is .Some(p) { .Some(port_of("port", "$p")?) }
+        else if desktop { .Some(DEFAULT_PORT) }
+        else { .None }
+    let quiet = headless || (args.switch("no-browser") ?? env_bool("T3CODE_NO_BROWSER")? ?? desktop)
+    if boot is .Some(b) && t3.config.get_bool(b, "tailscaleServeEnabled") == .Some(true) {
+        warnings.push("The desktop app asked for Tailscale Serve, which this t3 cannot set up yet.")
+    }
+    let launcher: Option<Launcher> = match said(boot, "desktopBootstrapToken") {
+        .Some(token) => .Some(Launcher { token, secret: said(boot, "desktopBootstrapSecret"), readiness: said(boot, "desktopReadinessSecret") })
+        .None => .None
+    }
+    let files = client_dir()
+    if files is .None { warnings.push("No web client found. Put it in `client` beside this binary or set T3CODE_CLIENT_DIR.") }
+    Options {
+        paths: wire.Paths.under(base_dir_of(args, said(boot, "t3Home")))
+        cwd: if args.rest.len() > 0 { absolute(args.rest[0].trim().clone()) } else { working_dir() }
+        desktop, host, port, headless, no_browser: quiet, client_dir: files, launcher, warnings
+    }
+}
