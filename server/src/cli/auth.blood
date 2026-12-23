@@ -1,0 +1,210 @@
+/// `t3 auth`: pairing codes, sessions and T3 Connect devices, straight from the home's database.
+/// Revoking goes through a running server, which also closes the connections it ends.
+namespace t3.cli
+
+fn ttl_of(args: Args, usual: i64) -> i64 { if args.get("ttl") is .Some(t) { duration_ms(t) ?? usual } else { usual } }
+
+fn scopes_of(args: Args) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in args.all("scope") { if !out.contains(s) { out.push(s.clone()) } }
+    if out.is_empty() { t3.auth.standard_scopes() } else { out }
+}
+
+fn json_text(s: str) -> str { std.json.encode<str>(s) }
+fn json_texts(items: Vec<str>) -> str { std.json.encode<Vec<str>>(items) }
+
+fn label_field(label: Option<str>) -> str { match nonempty(label) { .Some(l) => "\"label\":${json_text(l)},", .None => "" } }
+
+fn nonempty(s: Option<str>) -> Option<str> { if s is .Some(v) && v.len() > 0 { .Some(v.clone()) } else { .None } }
+
+fn describe_client(c: t3.auth.Client) -> str {
+    let parts: Vec<str> = []
+    let device: Option<str> = if c.device == "unknown" { .None } else { .Some(c.device.clone()) }
+    for part in [c.label.clone(), device, c.os.clone(), c.browser.clone(), c.ip.clone()] {
+        if nonempty(part) is .Some(p) { parts.push(p) }
+    }
+    if parts.is_empty() { "unlabeled client" } else { std.text.join(parts, " | ") }
+}
+
+fn client_in(v: Option<std.json.Value>) -> t3.auth.Client {
+    let c = v ?? .Null
+    t3.auth.Client {
+        label: t3.config.get_str(c, "label"), ip: t3.config.get_str(c, "ipAddress")
+        device: t3.config.get_str(c, "deviceType") ?? "unknown", os: t3.config.get_str(c, "os"), browser: t3.config.get_str(c, "browser")
+    }
+}
+
+pub fn run_auth(args: Args) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { Failed } {
+    if args.get("dev-url") is .Some(_) { fail Failed { message: "--dev-url is not implemented in this t3." } }
+    let paths = wire.Paths.under(base_dir_of(args, .None))
+    let db = open_home(paths)?
+    defer sqlite.Db.close(move db)
+    let now = t3.config.now_ms()
+    try {
+        match args.command {
+            "auth pairing create" => create_pairing(db, args, now)?
+            "auth pairing list" => list_pairing(t3.auth.list_pairing_links(db, now)?, args.has("json"))
+            "auth pairing revoke" => {
+                let id = args.rest[0].trim()
+                let done = revoke(paths, db, "/api/auth/pairing-links/revoke", "{\"id\":${json_text(id)}}", .Pairing(id.clone()))?
+                say(if done { "Revoked pairing credential $id.\n" } else { "No active pairing credential found for $id.\n" })
+            }
+            "auth session issue" => issue(paths, db, args, now)?
+            "auth session list" => list_session_rows(t3.auth.list_sessions(db, [], now)?, args.has("json"))
+            "auth session revoke" => {
+                let id = args.rest[0].trim()
+                let done = revoke(paths, db, "/api/auth/clients/revoke", "{\"sessionId\":${json_text(id)}}", .Session(id.clone()))?
+                say(if done { "Revoked session $id.\n" } else { "No active session found for $id.\n" })
+            }
+            "auth connect-device list" => list_devices(db, args.has("json"), now)?
+            "auth connect-device approve" => approve_device(paths, db, args.rest[0], now)?
+            _ => revoke_device(paths, db, args.rest[0])?
+        }
+    } catch {
+        Failed { message, code } => fail Failed { message, code }
+        e => fail refused_by(e)
+    }
+    0
+}
+
+fn create_pairing(db: sqlite.Db, args: Args, now: i64) needs { sqlite.Raw, std.sys.Random, std.sys.Stdio } fails { t3.auth.Refusal } {
+    let link = t3.auth.create_pairing_link(db, scopes_of(args), t3.auth.PAIRING_SUBJECT, nonempty(args.get("label")), ttl_of(args, t3.auth.PAIRING_TTL_MS), now)?
+    let url: Option<str> = match web_origin(args.get("base-url") ?? "") { .Some(origin) => .Some(pairing_url(origin, link.credential)), .None => .None }
+    let expires = t3.config.iso(link.expires_ms)
+    if args.has("json") {
+        let tail = match url { .Some(u) => ",\"pairUrl\":${json_text(u)}", .None => "" }
+        say_json("{\"id\":\"${link.id}\",\"credential\":\"${link.credential}\",${label_field(link.label)}\"scopes\":${json_texts(link.scopes)},\"expiresAt\":\"$expires\"$tail}")
+        return
+    }
+    let line = match url { .Some(u) => "Pair URL: $u\n", .None => "" }
+    say("Issued client pairing token ${link.id}.\nToken: ${link.credential}\n${line}Expires at: $expires\n")
+}
+
+fn list_pairing(links: Vec<t3.auth.PairingLink>, json: bool) needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    for l in links {
+        let (made, ends) = (t3.config.iso(l.created_ms), t3.config.iso(l.expires_ms))
+        if json { out.push("{\"id\":${json_text(l.id)},${label_field(l.label)}\"scopes\":${json_texts(l.scopes)},\"createdAt\":\"$made\",\"expiresAt\":\"$ends\"}"); continue }
+        let name = match nonempty(l.label) { .Some(label) => "${l.id} ($label)", .None => l.id.clone() }
+        out.push("$name\n  scopes: ${std.text.join(l.scopes, " ")}\n  created: $made\n  expires: $ends")
+    }
+    if json { say_json("[${std.text.join(out, ",")}]"); return }
+    say(if out.is_empty() { "No active pairing credentials.\n" } else { "${std.text.join(out, "\n\n")}\n" })
+}
+
+fn issue(paths: wire.Paths, db: sqlite.Db, args: Args, now: i64) needs { sqlite.Raw, std.sys.Host } fails { t3.auth.Refusal, Failed } {
+    let key = signing_key(paths)?
+    let client = t3.auth.Client { label: nonempty(args.get("label")), device: "bot" }
+    let made = t3.auth.issue_session(db, key, args.get("subject") ?? "cli-issued-session", "bearer-access-token", scopes_of(args), client, .Nothing, now, ttl_of(args, t3.auth.SESSION_TTL_MS))?
+    let s = made.session
+    let expires = t3.config.iso(s.expires_ms)
+    if args.has("token-only") { say("${made.token}\n"); return }
+    if args.has("json") {
+        say_json("{\"sessionId\":\"${s.id}\",\"token\":\"${made.token}\",\"method\":\"${s.method}\",\"scopes\":${json_texts(s.scopes)},\"subject\":${json_text(s.subject)},\"client\":${client.json()},\"expiresAt\":\"$expires\"}")
+        return
+    }
+    say("Issued bearer access token ${s.id}.\nScopes: ${std.text.join(s.scopes, " ")}\nToken: ${made.token}\nSubject: ${s.subject}\nClient: ${describe_client(client)}\nExpires at: $expires\n")
+}
+
+fn list_session_rows(rows: Vec<t3.auth.SessionRow>, json: bool) needs { std.sys.Stdio } {
+    let out: Vec<str> = []
+    for r in rows {
+        let s = r.session
+        let (issued, ends) = (t3.config.iso(s.issued_ms), t3.config.iso(s.expires_ms))
+        if json {
+            let last = match r.last_connected { .Some(t) => json_text(t), .None => "null" }
+            out.push("{\"sessionId\":${json_text(s.id)},\"method\":${json_text(s.method)},\"scopes\":${json_texts(s.scopes)},\"subject\":${json_text(s.subject)},\"client\":${r.client.json()},\"connected\":false,\"issuedAt\":\"$issued\",\"expiresAt\":\"$ends\",\"lastConnectedAt\":$last}")
+            continue
+        }
+        out.push("${s.id}\n  scopes: ${std.text.join(s.scopes, " ")}\n  method: ${s.method}\n  subject: ${s.subject}\n  client: ${describe_client(r.client)}\n  issued: $issued\n  last connected: ${r.last_connected ?? "never"}\n  expires: $ends")
+    }
+    if json { say_json("[${std.text.join(out, ",")}]"); return }
+    say(if out.is_empty() { "No active sessions.\n" } else { "${std.text.join(out, "\n\n")}\n" })
+}
+
+enum Target { Pairing(str), Session(str), Device(str) }
+
+/// Ends some access, through the running server when there is one. Answers whether it was active.
+fn revoke(paths: wire.Paths, db: sqlite.Db, path: str, body: str, target: Target) -> bool
+    needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { Failed }
+{
+    let refused: Option<str> = .None
+    if visit(paths, db, [t3.auth.ACCESS_WRITE.clone()])? is .Some(v) {
+        let reply = try v.ask(http.ClientRequest.post("${v.origin}$path").with_json_body(body))
+        leave(db, v)
+        match reply? {
+            .Answer { status, body } => {
+                if status != 200 { fail turned_down(status, body) }
+                return t3.config.get_bool(body, "revoked") ?? false
+            }
+            .Refused => { refused = .Some(v.origin.clone()) }
+        }
+    }
+    let lock = hold_home(paths, refused)?
+    defer release_home(paths, move lock)
+    let now = t3.config.now_ms()
+    try {
+        match target {
+            .Pairing(id) => t3.auth.revoke_pairing_link(db, id, now)?
+            .Session(id) => t3.auth.revoke_session(db, .None, id, now)?.len() > 0
+            .Device(key) => { let (trusted, _) = t3.auth.revoke_device(db, key, now)?; trusted }
+        }
+    } catch { e => fail refused_by(e) }
+}
+
+fn shown_code(device: std.json.Value) -> str { t3.config.get_str(device, "verificationCode") ?? "" }
+
+/// Codes are compared as people type them: any case, with or without the dash.
+fn bare_code(code: str) -> str { std.text.ascii_upper_str(std.text.replace(std.text.replace(code, "-", ""), " ", "")) }
+
+fn list_devices(db: sqlite.Db, json: bool, now: i64) needs { sqlite.Raw, std.sys.Stdio } fails { t3.auth.Refusal } {
+    let waiting: Vec<str> = []
+    for (_, device) in t3.auth.list_waiting_devices(db, now)? { waiting.push(device.clone()) }
+    let trusted = t3.auth.list_connect_devices(db)?
+    if json { say_json("{\"waiting\":[${std.text.join(waiting, ",")}],\"trusted\":[${std.text.join(trusted, ",")}]}"); return }
+    let lines: Vec<str> = [if waiting.is_empty() { "No devices are waiting for approval." } else { "Waiting for approval:" }]
+    for w in waiting {
+        let v = t3.config.parse(w) ?? .Null
+        lines.push("  ${shown_code(v)}  ${describe_client(client_in(t3.config.get(v, "client")))}")
+    }
+    lines.push("")
+    lines.push(if trusted.is_empty() { "No trusted T3 Connect devices." } else { "Trusted:" })
+    for t in trusted {
+        let v = t3.config.parse(t) ?? .Null
+        lines.push("  ${shown_code(v)}  ${describe_client(client_in(t3.config.get(v, "client")))}  since ${t3.config.get_str(v, "approvedAt") ?? ""}")
+    }
+    say("${std.text.join(lines, "\n")}\n")
+}
+
+/// Only a server with T3 Connect can let a device in, so this needs one that runs.
+fn approve_device(paths: wire.Paths, db: sqlite.Db, code: str, now: i64) needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { t3.auth.Refusal, Failed } {
+    let ids: Vec<str> = []
+    for (id, device) in t3.auth.list_waiting_devices(db, now)? {
+        if bare_code(shown_code(t3.config.parse(device) ?? .Null)) == bare_code(code) { ids.push(id.clone()) }
+    }
+    // Two waiting devices that show one code are ambiguous, so neither is approved.
+    if ids.len() != 1 { say("No device waiting for approval shows $code.\n"); return }
+    let v = visit(paths, db, [t3.auth.ACCESS_WRITE.clone()])? ?? fail Failed { message: "Approving a T3 Connect device without a running server is not implemented in this t3. Nothing was changed." }
+    let reply = try v.ask(http.ClientRequest.post("${v.origin}/api/auth/connect-devices/approve").with_json_body("{\"pairingLinkId\":${json_text(ids[0])}}"))
+    leave(db, v)
+    match reply? {
+        .Answer { status, body } => {
+            if status != 200 { fail turned_down(status, body) }
+            let approved = t3.config.get_bool(body, "approved") ?? false
+            say(if approved { "Approved $code. The device connects on its next try.\n" } else { "No device waiting for approval shows $code.\n" })
+        }
+        .Refused => fail Failed { message: "The T3 Code server at ${v.origin} is running but refused the connection, so nothing was changed. Retry, or restart the server and retry." }
+    }
+}
+
+fn revoke_device(paths: wire.Paths, db: sqlite.Db, code: str) needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { t3.auth.Refusal, Failed } {
+    let keys: Vec<str> = []
+    for device in t3.auth.list_connect_devices(db)? {
+        let v = t3.config.parse(device) ?? .Null
+        if bare_code(shown_code(v)) == bare_code(code) { keys.push(t3.config.get_str(v, "proofKeyThumbprint") ?? "") }
+    }
+    if keys.is_empty() { say("No trusted device shows $code.\n"); return }
+    if keys.len() > 1 { say("More than one trusted device shows $code; revoke it from a client.\n"); return }
+    let _ = revoke(paths, db, "/api/auth/connect-devices/revoke", "{\"proofKeyThumbprint\":${json_text(keys[0])}}", .Device(keys[0].clone()))?
+    say("Revoked $code. If approval for new devices is off, it can connect again on its own.\n")
+}
