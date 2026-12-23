@@ -1,0 +1,755 @@
+/// The diff panel: files with their changed lines, unified or side by side.
+///
+/// `Diffs.show` parses plain patches; nothing is read from disk. Only the rows in view are laid
+/// out, and a file is colored when it first comes into view, so large diffs open at once.
+namespace t3desktop.chat
+
+/// A change to show. `diff` is a unified patch and may hold several files.
+pub struct Patch {
+    pub path: str
+    pub diff: str
+    /// The whole new file, if known. It lets the user open the unchanged lines between changes.
+    pub after: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Change { Same, Add, Del, Gap }
+
+/// One line of a file. For a `Gap`, `old` counts the unchanged lines the patch leaves out.
+@derive(Copy)
+priv struct DiffLine { change: Change, old: u64, new: u64, start: u64, end: u64, cells: u64, tok: u64 = 0 }
+
+priv struct FileDiff {
+    path: str = ""
+    was: str = ""
+    adds: u64 = 0
+    dels: u64 = 0
+    text: str = ""
+    lines: Vec<DiffLine> = []
+    toks: Vec<Tok> = []
+    colored: bool = false
+    open: bool = true
+    /// Shown instead of lines, as for a binary file.
+    note: str = ""
+    /// Lines beyond the limit.
+    left_out: u64 = 0
+    /// Unchanged runs the user opened, by their first line.
+    unfolded: Vec<u64> = []
+}
+
+@derive(Copy)
+priv enum DiffRow {
+    Head
+    One(u64)
+    Two { left: Option<u64>, right: Option<u64> }
+    Fold { at: u64, count: u64 }
+    Gap { count: u64 }
+    Note
+    Pad
+}
+
+@derive(Copy)
+priv struct Slot { file: u64, row: DiffRow, y: f64, h: f32 }
+
+/// What can be pressed in the panel.
+@derive(Copy, Eq, Show)
+pub enum DiffPress { File(u64), Unfold { file: u64, at: u64 }, CopyPath(u64), Split, Wrap, FoldAll, Close }
+
+pub enum DiffMsg { Wheel { dx: f32, dy: f32 }, Grab { y: f32 }, Pull { y: f32 }, Release, Page { down: bool } }
+
+pub struct Diffs {
+    pub title: str = ""
+    pub split: bool = false
+    pub wrap: bool = true
+    priv files: Vec<FileDiff> = []
+    priv slots: Vec<Slot> = []
+    priv total: f64 = 0.0
+    priv offset: f64 = 0.0
+    /// Columns scrolled to the right when lines do not wrap.
+    priv pan: f32 = 0.0
+    priv widest: u64 = 0
+    priv w: f32 = 0.0
+    priv h: f32 = 0.0
+    priv cell: f32 = 7.2
+    priv bar: Page = Page {}
+    priv body: Page = Page {}
+    priv head: Page = Page {}
+    priv head_y: f32 = 0.0
+    priv thumb: Option<f32> = .None
+}
+
+priv const BAR_H: f32 = 40.0
+priv const HEAD_H: f32 = 32.0
+priv const LINE_H: f32 = 20.0
+priv const GAP_H: f32 = 24.0
+/// Unchanged lines kept around a change, and the shortest run worth folding.
+priv const AROUND: u64 = 3
+priv const FOLD_MIN: u64 = 12
+/// A file with more lines than this starts closed, and nothing is shown past the second limit.
+pub const DIFF_BIG: u64 = 4_000
+pub const DIFF_MAX: u64 = 50_000
+/// Longer lines are cut, and lines past the second limit stay uncolored.
+priv const LINE_BYTES: u64 = 10_000
+priv const COLOR_BYTES: u64 = 1_000
+
+priv fn cells_of(text: str) -> u64 {
+    let n: u64 = 0
+    for c in text.chars() { n += scalar_cells(c) }
+    n
+}
+
+priv fn FileDiff.push(mut f: FileDiff, change: Change, old: u64, new: u64, raw: str) {
+    if change is .Add { f.adds += 1 }
+    if change is .Del { f.dels += 1 }
+    if f.lines.len() >= DIFF_MAX { f.left_out += 1; return }
+    let line = clean_text(if raw.ends_with("\r") { raw[0..raw.len() - 1].clone() } else { raw.clone() })
+    if line.len() > LINE_BYTES { line = "${line[0..line.floor_char_boundary(LINE_BYTES)]}…" }
+    let start = f.text.len()
+    f.text.push(line)
+    let end = f.text.len()
+    f.text.push("\n")
+    f.lines.push(DiffLine { change, old, new, start, end, cells: cells_of(line) })
+}
+
+/// The unchanged lines `new` counts from `from` to `to`, taken from the whole file if it is known.
+priv fn FileDiff.skipped(mut f: FileDiff, whole: Vec<str>, old: u64, from: u64, to: u64) {
+    if to <= from { return }
+    if whole.len() >= to - 1 && whole.len() > 0 {
+        for n in from..to { f.push(.Same, old.saturating_add(n - from), n, whole[n - 1]) }
+    } else {
+        f.lines.push(DiffLine { change: .Gap, old: to - from, new: from, start: f.text.len(), end: f.text.len(), cells: 0 })
+    }
+}
+
+/// A file name from a patch header: no `a/`, no time stamp, no quotes.
+priv fn header_name(raw: str) -> str {
+    let s = first_line(raw)
+    for i in 0..s.len() { if s.byte(i) == '\t' { s = s[0..i].clone(); break } }
+    s = s.trim()
+    if s.len() >= 2 && s.starts_with("\"") && s.ends_with("\"") { s = s[1..s.len() - 1].clone() }
+    if s.starts_with("a/") || s.starts_with("b/") { s = s[2..s.len()].clone() }
+    clean_text(s)
+}
+
+/// Whether `whole` is the file this patch leads to.
+priv fn fits(patch: str, whole: Vec<str>) -> bool {
+    if whole.len() == 0 { return false }
+    let rows = diff.patch_rows(patch)
+    while rows.next() is .Some(r) {
+        let (n, text): (u64, str) = match r {
+            .Context { new_line, text, .. } => (new_line, utf8(text.slice(patch)))
+            .Add { new_line, text, .. } => (new_line, utf8(text.slice(patch)))
+            _ => continue
+        }
+        if n == 0 || n > whole.len() || whole[n - 1] != text { return false }
+    }
+    true
+}
+
+/// Reads one patch into files.
+priv fn read_patch(p: Patch, mut out: Vec<FileDiff>) {
+    let whole: Vec<str> = match p.after {
+        .Some(t) => t.split("\n")
+        .None => []
+    }
+    if !fits(p.diff, whole) { whole = [] }
+    let f = FileDiff { path: clean_text(p.path) }
+    let many = false
+    let hunks: u64 = 0
+    let metas: Vec<str> = []
+    let old_next: u64 = 1
+    let new_next: u64 = 1
+    let rows = diff.patch_rows(p.diff)
+    while rows.next() is .Some(r) {
+        match r {
+            .Meta { text, .. } => {
+                let line = utf8(text.slice(p.diff))
+                if line.starts_with("diff --git ") {
+                    if f.lines.len() > 0 || f.note.len() > 0 || many {
+                        out.push(move f)
+                        f = FileDiff { path: "" }
+                    }
+                    many = true
+                    hunks = 0
+                    old_next = 1
+                    new_next = 1
+                    if f.path.len() == 0 {
+                        // "diff --git a/NAME b/NAME" names files without any lines, too.
+                        let at = line.find(" b/") ?? line.len()
+                        if at < line.len() { f.path = header_name(line[at + 1..line.len()].clone()) }
+                    }
+                }
+                else if line.starts_with("Binary files ") || line.starts_with("GIT binary patch") { f.note = "Binary file, not shown." }
+                else if line.starts_with("rename from ") { f.was = clean_text(line[12..line.len()].clone()) }
+                else if line.starts_with("rename to ") { f.path = clean_text(line[10..line.len()].clone()); if f.note.len() == 0 { f.note = "Renamed without changes." } }
+                else if hunks == 0 && metas.len() < DIFF_MAX { metas.push(line) }
+            }
+            .OldFile { label, .. } => {
+                if hunks > 0 {
+                    out.push(move f)
+                    f = FileDiff {}
+                    many = true
+                    hunks = 0
+                    old_next = 1
+                    new_next = 1
+                }
+                let name = header_name(utf8(label.slice(p.diff)))
+                if name != "/dev/null" { if many { f.path = name.clone() }; if f.path.len() == 0 { f.path = name } }
+            }
+            .NewFile { label, .. } => {
+                let name = header_name(utf8(label.slice(p.diff)))
+                if name != "/dev/null" && (many || f.path.len() == 0) { f.path = name }
+            }
+            .HunkHeader { header, .. } => {
+                // An empty side names the line before the change.
+                let new_start = max_u64(1, if header.b_count == 0 { header.b_start.saturating_add(1) } else { header.b_start })
+                if many { whole = [] }
+                f.skipped(whole, old_next, new_next, new_start)
+                hunks += 1
+                f.note = ""
+                old_next = max_u64(1, if header.a_count == 0 { header.a_start.saturating_add(1) } else { header.a_start })
+                new_next = new_start
+            }
+            .Context { old_line, new_line, text, .. } => { f.push(.Same, old_line, new_line, utf8(text.slice(p.diff))); old_next = old_line.saturating_add(1); new_next = new_line.saturating_add(1) }
+            .Add { new_line, text, .. } => { f.push(.Add, 0, new_line, utf8(text.slice(p.diff))); new_next = new_line.saturating_add(1) }
+            .Delete { old_line, text, .. } => { f.push(.Del, old_line, 0, utf8(text.slice(p.diff))); old_next = old_line.saturating_add(1) }
+            .NoNewline { .. } => ()
+        }
+    }
+    if hunks > 0 && !many && whole.len() > 0 {
+        let last = if whole[whole.len() - 1].len() == 0 { whole.len() } else { whole.len() + 1 }
+        f.skipped(whole, old_next, new_next, last)
+    }
+    // Some tools send bare lines instead of a patch: signs count, the rest is the file itself.
+    if f.lines.len() == 0 && f.note.len() == 0 && metas.len() > 0 && !many {
+        let signed = false
+        for m in metas { if m.starts_with("+") || m.starts_with("-") { signed = true } }
+        let n: u64 = 0
+        for m in metas {
+            n += 1
+            if m.starts_with("-") && signed { f.push(.Del, 0, 0, m[1..m.len()].clone()) }
+            else if m.starts_with("+") { f.push(.Add, 0, 0, m[1..m.len()].clone()) }
+            else { f.push(if signed { .Same } else { .Add }, 0, if signed { 0 } else { n }, m) }
+        }
+    }
+    if f.lines.len() == 0 && f.note.len() == 0 { f.note = "No changes to show." }
+    out.push(move f)
+}
+
+/// Colors the file. The old and the new text are read apart, so a deleted quote cannot color
+/// what follows it.
+priv fn FileDiff.paint(mut f: FileDiff) {
+    f.colored = true
+    let lang = extension(f.path)
+    let old = syntax.start(lang)
+    let new = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    for i in 0..f.lines.len() {
+        let l = f.lines[i]
+        f.lines.items[i].tok = f.toks.len()
+        if l.end <= l.start { continue }
+        if l.end - l.start > COLOR_BYTES { f.toks.push(Tok { start: l.start, end: l.end, w: 0.0, ink: .Fg }); continue }
+        spans.clear()
+        if l.change is .Del { syntax.lex_line(mut old, f.text[l.start..l.end], mut spans) }
+        else {
+            if l.change is .Same {
+                syntax.lex_line(mut old, f.text[l.start..l.end], mut spans)
+                spans.clear()
+            }
+            syntax.lex_line(mut new, f.text[l.start..l.end], mut spans)
+        }
+        for s in spans { if s.end > s.start { f.toks.push(Tok { start: l.start + s.start, end: l.start + s.end, w: 0.0, ink: tone_ink(s.tone) }) } }
+    }
+}
+
+fn extension(path: str) -> str {
+    let name = file_name(path)
+    for i in 0..name.len() {
+        let k = name.len() - 1 - i
+        if name.byte(k) == '.' { return lower(name[k + 1..name.len()].clone()) }
+    }
+    lower(name)
+}
+
+/// Shows these changes from the top. Layout switches are kept.
+pub fn Diffs.show(mut t: Diffs, title: str, patches: Vec<Patch>) {
+    t.title = title.clone()
+    t.files.clear()
+    for p in patches { read_patch(p, mut t.files) }
+    for i in 0..t.files.len() { if t.files[i].lines.len() > DIFF_BIG || t.files[i].left_out > 0 { t.files.items[i].open = false } }
+    t.offset = 0.0
+    t.pan = 0.0
+    t.thumb = .None
+    t.place()
+}
+
+pub fn Diffs.is_empty(t: Diffs) -> bool { t.files.len() == 0 }
+
+/// Lines added and removed in all files.
+pub fn Diffs.counts(t: Diffs) -> (u64, u64) {
+    let a: u64 = 0
+    let d: u64 = 0
+    for f in t.files { a += f.adds; d += f.dels }
+    (a, d)
+}
+
+priv fn Diffs.gutter(t: Diffs) -> f32 { 14.0 + t.digits().to_f32() * t.cell + 12.0 }
+
+priv fn Diffs.digits(t: Diffs) -> u64 {
+    let most: u64 = 0
+    for f in t.files { if f.lines.len() > 0 { let l = f.lines[f.lines.len() - 1]; most = max_u64(most, max_u64(l.old, l.new)) } }
+    let n: u64 = 3
+    while most >= 1000 { most /= 10; n += 1 }
+    n
+}
+
+/// Width of one side and how many characters fit on it.
+priv fn Diffs.side(t: Diffs) -> (f32, u64) {
+    let w = if t.split { std.f32.floor(t.w / 2.0) } else { t.w }
+    (w, max_u64(8, ((w - t.gutter() - 10.0) / t.cell).to_u64()))
+}
+
+priv fn Diffs.tall(t: Diffs, cells: u64, cols: u64) -> f32 {
+    if !t.wrap || cells <= cols { return LINE_H }
+    ((cells + cols - 1) / cols).to_f32() * LINE_H
+}
+
+/// Lists every row and where it starts.
+priv fn Diffs.place(mut t: Diffs) {
+    t.slots.clear()
+    t.widest = 0
+    let (_, cols) = t.side()
+    let y: f64 = 0.0
+    for k in 0..t.files.len() {
+        t.slots.push(Slot { file: k, row: .Head, y, h: HEAD_H })
+        y += HEAD_H.to_f64()
+        if !t.files[k].open { continue }
+        if t.files[k].note.len() > 0 {
+            t.slots.push(Slot { file: k, row: .Note, y, h: LINE_H * 2.0 })
+            y += LINE_H.to_f64() * 2.0
+            continue
+        }
+        let i: u64 = 0
+        let n = t.files[k].lines.len()
+        while i < n {
+            let l = t.files[k].lines[i]
+            t.widest = max_u64(t.widest, l.cells)
+            let row: DiffRow = .One(i)
+            let h = LINE_H
+            if l.change is .Gap { row = .Gap { count: l.old }; h = GAP_H; i += 1 }
+            else if l.change is .Same {
+                // A long unchanged run keeps a few lines next to the changes.
+                let end = i
+                while end < n && t.files[k].lines[end].change is .Same { end += 1 }
+                let fresh = i == 0 || !(t.files[k].lines[i - 1].change is .Same)
+                if fresh && end - i >= FOLD_MIN && !t.files[k].is_unfolded(i) {
+                    let lead: u64 = if i == 0 { 0 } else { AROUND }
+                    let trail: u64 = if end == n { 0 } else { AROUND }
+                    for a in i..i + lead { y = t.same_row(k, a, y, cols) }
+                    t.slots.push(Slot { file: k, row: .Fold { at: i, count: end - i - lead - trail }, y, h: GAP_H })
+                    y += GAP_H.to_f64()
+                    for a in end - trail..end { y = t.same_row(k, a, y, cols) }
+                } else { for a in i..end { y = t.same_row(k, a, y, cols) } }
+                i = end
+                continue
+            } else if t.split {
+                // Removed lines face the added ones that replace them.
+                let d0 = i
+                while i < n && t.files[k].lines[i].change is .Del { i += 1 }
+                let a0 = i
+                while i < n && t.files[k].lines[i].change is .Add { i += 1 }
+                for j in 0..max_u64(a0 - d0, i - a0) {
+                    let left: Option<u64> = if d0 + j < a0 { .Some(d0 + j) } else { .None }
+                    let right: Option<u64> = if a0 + j < i { .Some(a0 + j) } else { .None }
+                    let tall = LINE_H
+                    if left is .Some(x) { tall = max_f(tall, t.tall(t.files[k].lines[x].cells, cols)); t.widest = max_u64(t.widest, t.files[k].lines[x].cells) }
+                    if right is .Some(x) { tall = max_f(tall, t.tall(t.files[k].lines[x].cells, cols)); t.widest = max_u64(t.widest, t.files[k].lines[x].cells) }
+                    t.slots.push(Slot { file: k, row: .Two { left, right }, y, h: tall })
+                    y += tall.to_f64()
+                }
+                continue
+            } else { h = t.tall(l.cells, cols); i += 1 }
+            t.slots.push(Slot { file: k, row, y, h })
+            y += h.to_f64()
+        }
+        if t.files[k].left_out > 0 {
+            t.slots.push(Slot { file: k, row: .Note, y, h: LINE_H * 2.0 })
+            y += LINE_H.to_f64() * 2.0
+        }
+        t.slots.push(Slot { file: k, row: .Pad, y, h: 8.0 })
+        y += 8.0
+    }
+    t.total = y
+}
+
+priv fn Diffs.same_row(mut t: Diffs, k: u64, i: u64, y: f64, cols: u64) -> f64 {
+    let cells = t.files[k].lines[i].cells
+    t.widest = max_u64(t.widest, cells)
+    let h = t.tall(cells, cols)
+    t.slots.push(Slot { file: k, row: if t.split { .Two { left: .Some(i), right: .Some(i) } } else { .One(i) }, y, h })
+    y + h.to_f64()
+}
+
+priv fn FileDiff.is_unfolded(f: FileDiff, at: u64) -> bool {
+    for u in f.unfolded { if u == at { return true } }
+    false
+}
+
+priv fn Diffs.view_h(t: Diffs) -> f32 { max_f(0.0, t.h - BAR_H) }
+
+fn Diffs.furthest(t: Diffs) -> f64 {
+    let most = t.total - t.view_h().to_f64()
+    if most > 0.0 { most } else { 0.0 }
+}
+
+/// The row at content position `y`.
+priv fn Diffs.seek(t: Diffs, y: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.slots.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if t.slots[mid].y <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// Fits the panel into `w` by `h` points. Call before drawing when size or fonts changed.
+pub fn Diffs.sync(mut t: Diffs, w: f32, h: f32, mut m: Meter) needs { ui.WindowHost } {
+    let cell = m.cell(CODE_PT)
+    if w != t.w || cell != t.cell {
+        // The line at the top stays there although lines wrap differently.
+        let i = t.seek(t.offset)
+        let kept = if i < t.slots.len() { t.slots[i].y } else { 0.0 }
+        let within = t.offset - kept
+        t.w = w
+        t.cell = cell
+        t.place()
+        if i < t.slots.len() { t.offset = t.slots[i].y + within }
+    }
+    t.h = h
+    t.build(mut m)
+}
+
+/// Lays out new content at the current size.
+fn Diffs.refit(mut t: Diffs, mut m: Meter) needs { ui.WindowHost } {
+    t.place()
+    t.build(mut m)
+}
+
+/// Lays out what is in view.
+priv fn Diffs.build(mut t: Diffs, mut m: Meter) needs { ui.WindowHost } {
+    let most = t.furthest()
+    if t.offset > most { t.offset = most }
+    if t.offset < 0.0 { t.offset = 0.0 }
+    let (side, cols) = t.side()
+    let far = if t.wrap || t.widest <= cols { 0.0 } else { (t.widest - cols).to_f32() }
+    t.pan = std.f32.clamp(t.pan, 0.0, far)
+    let page = Page { w: t.w, h: t.view_h() }
+    if t.files.len() == 0 {
+        page.label(0.0, t.view_h() / 2.0 - 20.0, t.w, LINE_H, "No changes to show.", .Muted, ui.FACE_REGULAR, TEXT_PT)
+        page.center_last()
+    }
+    let first = t.seek(t.offset)
+    let i = first
+    while i < t.slots.len() {
+        let s = t.slots[i]
+        let y = (s.y - t.offset).to_f32()
+        if y > t.view_h() { break }
+        if t.files[s.file].open && !t.files[s.file].colored { t.files.items[s.file].paint() }
+        match s.row {
+            .Head => t.header(mut page, mut m, s.file, y)
+            .One(n) => t.line(mut page, mut m, s.file, .Some(n), 0.0, y, t.w, s.h, cols, false)
+            .Two { left, right } => {
+                t.line(mut page, mut m, s.file, left, 0.0, y, side, s.h, cols, true)
+                t.line(mut page, mut m, s.file, right, side, y, t.w - side, s.h, cols, false)
+            }
+            .Fold { at, count } => {
+                page.rect(0.0, y, t.w, s.h, .Quiet, .Clear, 0.0)
+                page.icon(16.0, y + 7.0, 10.0, .Expand, .Muted)
+                let text = "${count} unmodified lines"
+                page.label(t.gutter(), y, t.w - t.gutter(), s.h, text, .Muted, ui.FACE_REGULAR, 11.0)
+                let li = page.str_at("Show ${text}")
+                page.hits.push(Hit { x: 0.0, y, w: t.w, h: s.h, act: .Diff(.Unfold { file: s.file, at }), look: .Row, label: li })
+            }
+            .Gap { count } => {
+                page.rect(0.0, y, t.w, s.h, .Quiet, .Clear, 0.0)
+                page.label(t.gutter(), y, t.w - t.gutter(), s.h, if count == 1 { "1 unmodified line" } else { "${count} unmodified lines" }, .Muted, ui.FACE_REGULAR, 11.0)
+            }
+            .Note => {
+                let f = t.files[s.file]
+                let text = if f.note.len() > 0 { f.note.clone() } else { "${f.left_out} more lines are not shown." }
+                page.label(16.0, y, t.w - 32.0, s.h, text, .Muted, ui.FACE_REGULAR, SMALL_PT)
+            }
+            .Pad => ()
+        }
+        i += 1
+    }
+    if most > 0.0 {
+        let track = t.view_h() - 8.0
+        let size = max_f(32.0, (t.view_h().to_f64() / t.total * track.to_f64()).to_f32())
+        page.rect(t.w - 9.0, 4.0 + (track - size) * (t.offset / most).to_f32(), 6.0, size, .Chip, .Clear, 3.0)
+    }
+    t.body = move page
+    // The header of the file in view stays at the top until the next one pushes it out.
+    let head = Page { w: t.w, h: HEAD_H }
+    t.head_y = 0.0
+    if first < t.slots.len() && t.offset > 0.0 {
+        let k = t.slots[first].file
+        t.header(mut head, mut m, k, 0.0)
+        for j in first + 1..min_u64(first + 4, t.slots.len()) {
+            if t.slots[j].row is .Head { t.head_y = min_f(0.0, (t.slots[j].y - t.offset).to_f32() - HEAD_H) ; break }
+        }
+    }
+    t.head = move head
+    t.toolbar(mut m)
+}
+
+priv fn Diffs.header(t: Diffs, mut page: Page, mut m: Meter, k: u64, y: f32) needs { ui.WindowHost } {
+    let f = t.files[k]
+    page.rect(0.0, y, t.w, HEAD_H, .Bg, .Clear, 0.0)
+    page.rect(0.0, y, t.w, 1.0, .Border, .Clear, 0.0)
+    page.icon(12.0, y + 11.0, 10.0, if f.open { .ChevronDown } else { .ChevronRight }, .Muted)
+    page.icon(32.0, y + 9.0, 14.0, .File, if f.dels == 0 && f.adds > 0 && f.lines.len() == f.adds { .Good } else if f.adds == 0 && f.dels > 0 && f.lines.len() == f.dels { .Error } else { .Muted })
+    let right = t.w - 44.0
+    let minus = "−${f.dels}"
+    let plus = "+${f.adds}"
+    if f.adds + f.dels > 0 {
+        let mw = m.width(minus, 11.0, ui.FACE_MONO)
+        page.label(right - mw, y, mw + 2.0, HEAD_H, minus, .Error, ui.FACE_MONO, 11.0)
+        right -= mw + 7.0
+        let pw = m.width(plus, 11.0, ui.FACE_MONO)
+        page.label(right - pw, y, pw + 2.0, HEAD_H, plus, .Good, ui.FACE_MONO, 11.0)
+        right -= pw + 10.0
+    }
+    let big = !f.open && (f.lines.len() > DIFF_BIG || f.left_out > 0)
+    if big {
+        let bw = m.width("Large diff", 11.0, ui.FACE_REGULAR)
+        page.label(right - bw, y, bw + 2.0, HEAD_H, "Large diff", .Muted, ui.FACE_REGULAR, 11.0)
+        right -= bw + 10.0
+    }
+    // A long path loses its beginning, never the file name.
+    let name = if f.was.len() > 0 { "${f.was} → ${f.path}" } else { f.path.clone() }
+    let shown = clip_start(name, right - 54.0, mut m)
+    page.label(54.0, y, right - 54.0, HEAD_H, shown, .Fg, ui.FACE_MEDIUM, SMALL_PT)
+    let li = page.str_at(if f.open { "Collapse diff of ${f.path}" } else { "Expand diff of ${f.path}" })
+    page.hits.push(Hit { x: 4.0, y: y + 3.0, w: t.w - 44.0, h: HEAD_H - 6.0, act: .Diff(.File(k)), look: .Row, label: li })
+    let lc = page.str_at("Copy path of ${f.path}")
+    page.hits.push(Hit { x: t.w - 38.0, y: y + 4.0, w: 24.0, h: 24.0, act: .Diff(.CopyPath(k)), look: .Tool, label: lc, icon: .Some(.Copy) })
+}
+
+priv fn clip_start(text: str, max: f32, mut m: Meter) -> str needs { ui.WindowHost } {
+    if m.width(text, SMALL_PT, ui.FACE_MEDIUM) <= max { return text.clone() }
+    let from: u64 = 0
+    while from < text.len() {
+        from += max_u64(1, std.text.decode_char(text, from).len)
+        let part = "…${text[from..text.len()]}"
+        if m.width(part, SMALL_PT, ui.FACE_MEDIUM) <= max { return part }
+    }
+    ""
+}
+
+/// One line on one side. An empty side is filled so the other one reads as added or removed.
+priv fn Diffs.line(t: Diffs, mut page: Page, mut m: Meter, k: u64, at: Option<u64>, x: f32, y: f32, w: f32, h: f32, cols: u64, old_side: bool) needs { ui.WindowHost } {
+    if x > 0.0 { page.rect(x, y, 1.0, h, .Border, .Clear, 0.0) }
+    let .Some(i) = at else { page.rect(x + (if x > 0.0 { 1.0 } else { 0.0 }), y, w - 1.0, h, .Quiet, .Clear, 0.0); return }
+    let l = t.files[k].lines[i]
+    let gutter = t.gutter()
+    let ink: Ink = match l.change {
+        .Add => .Good
+        .Del => .Error
+        _ => .Gutter
+    }
+    let left = if x > 0.0 { x + 1.0 } else { x }
+    if l.change is .Add || l.change is .Del {
+        page.rect(left, y, w - (left - x), h, if l.change is .Add { .AddWash } else { .DelWash }, .Clear, 0.0)
+        page.rect(left, y, 3.0, h, if l.change is .Add { .AddBar } else { .DelBar }, .Clear, 0.0)
+    }
+    let n = if l.change is .Del || (old_side && l.change is .Same) { l.old } else { l.new }
+    if n > 0 {
+        let tag = "${n}"
+        let nw = m.width(tag, CODE_PT, ui.FACE_MONO)
+        page.label(left + gutter - 12.0 - nw, y, nw + 2.0, LINE_H, tag, ink, ui.FACE_MONO, CODE_PT)
+    }
+    // Text goes out in runs of one color, cut where the line wraps or leaves the view. Wide
+    // characters are placed one by one, so columns stay in line.
+    let skip = t.pan.to_u64()
+    let x0 = left + gutter
+    let col: u64 = 0
+    let row: u64 = 0
+    let f = t.files[k]
+    let last = if i + 1 < f.lines.len() { f.lines[i + 1].tok } else { f.toks.len() }
+    for ti in l.tok..last {
+        let tok = f.toks[ti]
+        let p = tok.start
+        let from = p
+        let from_col = col
+        while p < tok.end {
+            let d = std.text.decode_char(f.text, p)
+            let c = scalar_cells(d.c)
+            let next = min_u64(tok.end, p + max_u64(1, d.len))
+            if t.wrap && col + c > cols && col > 0 {
+                t.run(mut page, x0, y, row, from_col, f.text[from..p], tok.ink)
+                col = 0
+                row += 1
+                from = p
+                from_col = 0
+            }
+            if !t.wrap && col + c > skip + cols { t.run(mut page, x0, y, row, from_col - min_u64(from_col, skip), f.text[from..p], tok.ink); return }
+            if !t.wrap && col < skip { col += c; p = next; from = p; from_col = max_u64(col, skip); continue }
+            if c > 1 {
+                t.run(mut page, x0, y, row, from_col - (if t.wrap { 0 } else { skip }), f.text[from..p], tok.ink)
+                t.run(mut page, x0, y, row, col - (if t.wrap { 0 } else { skip }), f.text[p..next], tok.ink)
+                from = next
+                from_col = col + c
+            }
+            col += c
+            p = next
+        }
+        if p > from { t.run(mut page, x0, y, row, from_col - (if t.wrap { 0 } else { min_u64(from_col, skip) }), f.text[from..p], tok.ink) }
+    }
+}
+
+priv fn Diffs.run(t: Diffs, mut page: Page, x0: f32, y: f32, row: u64, col: u64, text: str, ink: Ink) {
+    if blank(text) { return }
+    page.label(x0 + col.to_f32() * t.cell, y + row.to_f32() * LINE_H, cells_of(text).to_f32() * t.cell + 4.0, LINE_H, text, ink, ui.FACE_MONO, CODE_PT)
+}
+
+priv fn Diffs.toolbar(mut t: Diffs, mut m: Meter) needs { ui.WindowHost } {
+    let page = Page { w: t.w, h: BAR_H }
+    let n = t.files.len()
+    let x = t.w - 10.0
+    let tools: Vec<(DiffPress, Icon, bool, str)> = [
+        (.Close, .Cross, false, "Close diff")
+        (.FoldAll, if t.all_closed() { .Expand } else { .Collapse }, false, if t.all_closed() { "Expand all files" } else { "Collapse all files" })
+        (.Wrap, .Wrap, t.wrap, if t.wrap { "Disable line wrapping" } else { "Enable line wrapping" })
+        (.Split, .Split, t.split, if t.split { "Show unified diff" } else { "Show split diff" })
+    ]
+    for one in tools {
+        if n == 0 && !(one.0 is .Close) { continue }
+        x -= 28.0
+        if one.2 { page.rect(x, 7.0, 26.0, 26.0, .Selected, .Clear, 6.0) }
+        let li = page.str_at(one.3.clone())
+        page.hits.push(Hit { x, y: 7.0, w: 26.0, h: 26.0, act: .Diff(one.0), look: .Tool, label: li, icon: .Some(one.1) })
+    }
+    let (adds, dels) = t.counts()
+    let at: f32 = 14.0
+    let title = m.clip(clean_text(if t.title.len() > 0 { t.title } else if n == 1 { "1 file" } else { "${n} files" }), max_f(40.0, x - 120.0), SMALL_PT, ui.FACE_MEDIUM)
+    let tw = m.width(title, SMALL_PT, ui.FACE_MEDIUM)
+    page.label(at, 0.0, tw + 4.0, BAR_H, title, .Fg, ui.FACE_MEDIUM, SMALL_PT)
+    at += tw + 10.0
+    if adds + dels > 0 && at + 90.0 < x {
+        let plus = "+${adds}"
+        let pw = m.width(plus, 11.0, ui.FACE_MONO)
+        page.label(at, 0.0, pw + 2.0, BAR_H, plus, .Good, ui.FACE_MONO, 11.0)
+        page.label(at + pw + 7.0, 0.0, 60.0, BAR_H, "−${dels}", .Error, ui.FACE_MONO, 11.0)
+    }
+    t.bar = move page
+}
+
+priv fn Diffs.all_closed(t: Diffs) -> bool {
+    for f in t.files { if f.open { return false } }
+    true
+}
+
+/// Lets the row at the top of the view keep its place while `t.place` runs again.
+priv fn Diffs.replace(mut t: Diffs, file: u64) {
+    let head = t.offset
+    for s in t.slots { if s.file == file && s.row is .Head { head = s.y; break } }
+    let within = t.offset - head
+    t.place()
+    for s in t.slots { if s.file == file && s.row is .Head { t.offset = s.y + (if within > 0.0 { within } else { 0.0 }) ; break } }
+}
+
+/// Carries out a press. Returns a path to copy, if that is what was asked for.
+pub fn Diffs.press(mut t: Diffs, what: DiffPress, mut m: Meter) -> Option<str> needs { ui.WindowHost } {
+    let top = if t.slots.len() > 0 { t.slots[t.seek(t.offset)].file } else { 0 }
+    match what {
+        .File(k) => {
+            if k >= t.files.len() { return .None }
+            t.files.items[k].open = !t.files[k].open
+            // Closing the file in view goes to its header; anything else stays where it is.
+            let y = t.offset
+            t.place()
+            for s in t.slots { if s.file == k && s.row is .Head { if s.y < y { t.offset = s.y }; break } }
+        }
+        .Unfold { file, at } => {
+            if file >= t.files.len() { return .None }
+            t.files.items[file].unfolded.push(at)
+            t.place()
+        }
+        .CopyPath(k) => return if k < t.files.len() { .Some(t.files[k].path.clone()) } else { .None }
+        .Split => { t.split = !t.split; t.pan = 0.0; t.replace(top) }
+        .Wrap => { t.wrap = !t.wrap; t.pan = 0.0; t.replace(top) }
+        .FoldAll => {
+            let open = t.all_closed()
+            for i in 0..t.files.len() { t.files.items[i].open = open }
+            t.offset = 0.0
+            t.place()
+        }
+        .Close => return .None
+    }
+    t.build(mut m)
+    .None
+}
+
+pub fn Diffs.on(mut t: Diffs, msg: DiffMsg, mut m: Meter) needs { ui.WindowHost } {
+    match msg {
+        .Wheel { dx, dy } => {
+            if std.f32.is_finite(dy) { t.offset += dy.to_f64() }
+            if std.f32.is_finite(dx) { t.pan += dx / t.cell }
+        }
+        .Page { down } => { let by = t.view_h().to_f64() * 0.85; t.offset += if down { by } else { -by } }
+        .Grab { y } => { t.thumb = .Some(y); t.pull(y) }
+        .Pull { y } => { if t.thumb is .Some(_) { t.pull(y) } else { return } }
+        .Release => { t.thumb = .None }
+    }
+    t.build(mut m)
+}
+
+/// Goes to the part of the diff that is as far down as `y` is in the view.
+priv fn Diffs.pull(mut t: Diffs, y: f32) {
+    let part = std.f32.clamp((y - 20.0) / max_f(1.0, t.view_h() - 40.0), 0.0, 1.0)
+    t.offset = t.furthest() * part.to_f64()
+}
+
+pub fn Diffs.draw(t: Diffs, dark: bool, mut v: ui.View<Msg>) {
+    let vh = t.view_h()
+    v.col("diff", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: t.h }, style: v.style(ui.Style { bg: .Some(color(dark, .Bg)), clip_children: true }) }) { mut v =>
+        v.stack("bar", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: BAR_H } }) { mut v =>
+            paint_page(t.bar, mut v, dark, 0.0, 0.0, 0.0, BAR_H)
+            page_children(t.bar, mut v, dark, 0.0, 0.0, 0.0, BAR_H, 0)
+        }
+        v.stack("view", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: vh }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.stack("body", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: vh } }) { mut v =>
+                paint_page(t.body, mut v, dark, 0.0, 0.0, -40.0, vh + 40.0)
+                page_children(t.body, mut v, dark, 0.0, 0.0, -HEAD_H, vh, 0)
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dx, dy, .. } => .Send(.Diff(.Wheel { dx, dy }))
+                    _ => .Pass
+                }
+            }
+            if t.head.marks.len() > 0 {
+                v.stack("head", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: HEAD_H }, style: v.style(ui.Style { bg: .Some(color(dark, .Bg)) }) }) { mut v =>
+                    paint_page(t.head, mut v, dark, 0.0, t.head_y, -HEAD_H, HEAD_H)
+                    page_children(t.head, mut v, dark, 0.0, t.head_y, 0.0, HEAD_H, 0)
+                }
+            }
+            if t.furthest() > 0.0 {
+                v.row("track at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: t.w - 12.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.stack("track", ui.Box { w: .Fixed { pt: 12.0 }, h: .Fixed { pt: vh } }) { mut v => v.describe(0u8, "") }
+                    v.on_input { move e =>
+                        match e.kind {
+                            .Down { button, .. } => if button is .Left { .Send(.Diff(.Grab { y: e.y })) } else { .Pass }
+                            .Move => if t.thumb is .Some(_) { .Send(.Diff(.Pull { y: e.y })) } else { .Pass }
+                            .Up { .. } | .Cancel => .Send(.Diff(.Release))
+                            .Wheel { dx, dy, .. } => .Send(.Diff(.Wheel { dx, dy }))
+                            _ => .Pass
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

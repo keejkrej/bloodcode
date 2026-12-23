@@ -1,0 +1,608 @@
+/// The scrolling timeline: rows of known height, laid out only near the viewport.
+///
+/// `sync` runs when data, size or time changes and does everything that mutates; `draw` only
+/// paints what is visible. While the view is at the end it stays there as text arrives. Once the
+/// user scrolls up, rows above the viewport may change height without moving what is on screen.
+namespace t3desktop.chat
+
+/// Where a text selection starts or ends.
+@derive(Copy)
+priv struct Spot { row: u64, index: u64, mark: u64, byte: u64, x: f32 }
+
+/// Offset inside a thread, kept while another thread is open.
+@derive(Copy)
+priv struct Seat { key: u64, within: f64, follow: bool }
+
+pub struct Timeline {
+    pub rows: Vec<Row> = []
+    priv heights: Vec<f32> = []
+    /// `tops[i]` is where row `i` starts; one more entry holds the end.
+    priv tops: Vec<f64> = []
+    priv known: Map<u64, f32> = Map.new()
+    priv laid: Map<u64, Laid> = Map.new()
+    pub opened: Opened = Opened {}
+    /// Column width and viewport size in points.
+    pub col: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub offset: f64 = 0.0
+    /// Stick to the end as content grows.
+    pub follow: bool = true
+    priv thread: str = ""
+    /// First entry and thread of the last `sync`: a new first entry means older ones arrived.
+    priv first: str = ""
+    priv held_for: str = ""
+    /// The row that keeps its place while older entries are laid out around it.
+    priv pin: Option<Seat> = .None
+    priv seats: Map<str, Seat> = Map.new()
+    priv sel_a: Option<Spot> = .None
+    priv sel_b: Option<Spot> = .None
+    priv thumb: Option<f32> = .None
+    /// There are entries before the first one, the first one they were last asked for, and when.
+    priv older: bool = false
+    priv asked: str = ""
+    priv asked_ms: i64 = 0
+    /// Rows laid out since the start, for tests and measurements.
+    pub built: u64 = 0
+}
+
+/// Widest text column, as in the original.
+pub const COLUMN_MAX: f32 = 736.0
+priv const PAD_TOP: f64 = 24.0
+priv const PAD_END: f64 = 24.0
+/// Rows are laid out this far beyond the viewport.
+priv const OVER: f64 = 240.0
+/// Closer to the end than this counts as being there.
+priv const NEAR_END: f64 = 12.0
+priv const LAID_CAP: u64 = 300
+/// Closer to the top than this, older entries are asked for.
+priv const NEAR_TOP: f64 = 800.0
+/// A page that did not come may be asked for again after this long.
+priv const AGAIN_MS: i64 = 5_000
+
+/// Side padding of the column in a pane of width `w`.
+pub fn lane_pad(w: f32) -> f32 { if w < 640.0 { 12.0 } else { 48.0 } }
+
+/// Left edge and width of the centered column.
+pub fn column(w: f32) -> (f32, f32) {
+    let c = max_f(120.0, min_f(COLUMN_MAX, w - lane_pad(w) * 2.0))
+    (std.f32.floor((w - c) / 2.0), c)
+}
+
+pub fn Timeline.total(t: Timeline) -> f64 {
+    (if t.tops.len() == 0 { PAD_TOP } else { t.tops[t.tops.len() - 1] }) + PAD_END
+}
+
+priv fn Timeline.furthest(t: Timeline) -> f64 {
+    let most = t.total() - t.h.to_f64()
+    if most > 0.0 { most } else { 0.0 }
+}
+
+pub fn Timeline.at_end(t: Timeline) -> bool { t.offset >= t.furthest() - NEAR_END }
+
+/// The row at content position `y`.
+priv fn Timeline.seek(t: Timeline, y: f64) -> u64 {
+    let lo: u64 = 0
+    let hi = t.rows.len()
+    while lo + 1 < hi {
+        let mid = (lo + hi) / 2
+        if t.tops[mid] <= y { lo = mid } else { hi = mid }
+    }
+    lo
+}
+
+/// First and one past the last row to show.
+pub fn Timeline.shown(t: Timeline, over: f64) -> (u64, u64) {
+    let n = t.rows.len()
+    if n == 0 { return (0, 0) }
+    let first = t.seek(t.offset - over)
+    let end = t.seek(t.offset + t.h.to_f64() + over) + 1
+    (first, min_u64(end, n))
+}
+
+priv fn Timeline.place(mut t: Timeline) {
+    t.tops.clear()
+    let y = PAD_TOP
+    for h in t.heights { t.tops.push(y); y += h.to_f64() }
+    t.tops.push(y)
+}
+
+priv fn Timeline.clamp(mut t: Timeline) {
+    let most = t.furthest()
+    if t.offset > most { t.offset = most }
+    if t.offset < 0.0 { t.offset = 0.0 }
+}
+
+/// What the viewport is anchored to: the first row in it and how far it is scrolled.
+priv fn Timeline.seat(t: Timeline) -> Seat {
+    if t.rows.len() == 0 { return Seat { key: 0, within: 0.0, follow: t.follow } }
+    let i = t.seek(t.offset)
+    Seat { key: t.rows[i].key, within: t.offset - t.tops[i], follow: t.follow }
+}
+
+priv fn Timeline.row_of(t: Timeline, key: u64) -> Option<u64> {
+    for i in 0..t.rows.len() { if t.rows[i].key == key { return .Some(i) } }
+    .None
+}
+
+/// Whether to ask for older entries now: near the top, and once per page. `again` is the user
+/// scrolling, which may repeat a request that brought nothing.
+pub fn Timeline.wants_older(mut t: Timeline, d: t3desktop.model.Data, again: bool, now_ms: i64) -> bool {
+    if !d.has_older || !(d.connection is .Online) || t.offset > NEAR_TOP || d.entries.len() == 0 { return false }
+    let mark = "${t.thread}\n${d.entries[0].id}"
+    if mark == t.asked && !(again && now_ms - t.asked_ms >= AGAIN_MS) { return false }
+    t.asked = mark
+    t.asked_ms = now_ms
+    true
+}
+
+/// Brings rows, heights and scroll position up to date. Cheap when nothing changed.
+pub fn Timeline.sync(mut t: Timeline, d: t3desktop.model.Data, running: bool, env: Env, w: f32, h: f32, mut m: Meter) needs { ui.WindowHost } {
+    let open = d.open_thread.clone() ?? ""
+    let seat = t.seat()
+    if !(open == t.thread) {
+        // A thread left before its entries came keeps the place it had.
+        if t.thread.len() > 0 && t.rows.len() > 0 { t.seats.insert(t.thread.clone(), seat) }
+        t.thread = open.clone()
+        seat = t.seats.lookup_str(open) ?? Seat { key: 0, within: 0.0, follow: true }
+        t.follow = seat.follow
+        t.laid.clear()
+        t.known.clear()
+        t.clear_selection()
+    } else if t.rows.len() == 0 && t.seats.lookup_str(open) is .Some(s) {
+        // The entries come a moment after the thread; until then the place waits.
+        seat = s
+        t.follow = s.follow
+    }
+    let returning = t.rows.len() == 0 || open != t.held_for
+    let (_, col) = column(w)
+    if col != t.col {
+        // Heights belong to a width. Guesses stand in until a row is seen again.
+        t.known.clear()
+        t.col = col
+    }
+    t.w = w
+    t.h = h
+    t.older = d.has_older
+    // Entries that arrive in front can take the first visible row into a fold, so the rows after
+    // it can hold the place too.
+    let held: Vec<Seat> = []
+    if seat.key != 0 { held.push(seat) }
+    if open == t.held_for && !t.follow && t.rows.len() > 0 {
+        let from = t.seek(t.offset)
+        for i in from + 1..min_u64(from + 40, t.rows.len()) { held.push(Seat { key: t.rows[i].key, within: t.offset - t.tops[i], follow: false }) }
+    }
+    let first = if d.entries.len() > 0 { d.entries[0].id.clone() } else { "" }
+    let grew = open == t.held_for && first != t.first && held.len() > 1
+    t.held_for = open.clone()
+    t.first = first
+    derive_rows(d.entries, t.opened, running, env.now_ms, mut t.rows)
+    t.heights.clear()
+    for r in t.rows {
+        t.heights.push(t.known.lookup(r.key) ?? guess_height(r, d.entries, col))
+    }
+    t.place()
+    // The place is on a page that is not loaded, so the end is the better guess.
+    if returning && !t.follow && t.rows.len() > 0 && t.row_of(seat.key) is .None { t.follow = true }
+    if !t.follow {
+        // The first row may change itself, as when a turn gets its beginning: hold the next one.
+        for k in (if grew { 1u64 } else { 0u64 })..held.len() {
+            let s = held[k]
+            let i = t.row_of(s.key) ?? continue
+            if grew { t.pin = .Some(s) }
+            t.offset = t.tops[i] + s.within
+            break
+        }
+    }
+    t.settle(d, env, mut m)
+}
+
+/// Lays out what is visible until the visible rows stop changing.
+pub fn Timeline.settle(mut t: Timeline, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    for _pass in 0..8 {
+        if t.follow { t.offset = t.furthest() }
+        t.clamp()
+        let (first, end) = t.shown(OVER)
+        let changed = false
+        let shift: f64 = 0.0
+        for i in first..end {
+            let r = t.rows[i]
+            let h = t.lay_row(i, d, env, mut m)
+            if h != t.heights[i] {
+                // Rows that end above the viewport push it along, so the screen stays still.
+                if t.tops[i] + t.heights[i].to_f64() <= t.offset { shift += (h - t.heights[i]).to_f64() }
+                t.heights.items[i] = h
+                changed = true
+            }
+            t.known.insert(r.key, h)
+        }
+        if !changed { break }
+        t.offset += shift
+        t.place()
+        if t.pin is .Some(s) && t.row_of(s.key) is .Some(i) { t.offset = t.tops[i] + s.within }
+    }
+    t.pin = .None
+    if t.follow { t.offset = t.furthest() }
+    t.clamp()
+    t.trim()
+}
+
+/// Lays row `i` out if needed and returns its height with the gap above it.
+priv fn Timeline.lay_row(mut t: Timeline, i: u64, d: t3desktop.model.Data, env: Env, mut m: Meter) -> f32 needs { ui.WindowHost } {
+    let r = t.rows[i]
+    let at = t.laid.ensure(r.key, Laid {})
+    let slots = t.laid.values_view_mut()
+    if slots[at].build(r, d.entries, t.opened, env, mut m, t.col) { t.built += 1 }
+    r.gap + slots[at].page.h
+}
+
+/// Forgets pages far from the viewport once there are too many.
+priv fn Timeline.trim(mut t: Timeline) {
+    if t.laid.len() <= LAID_CAP { return }
+    let (first, end) = t.shown(OVER * 4.0)
+    let keep: Set<u64> = Set.new()
+    for i in first..end { let _ = keep.insert(t.rows[i].key) }
+    t.laid.retain { k, _v => keep.contains(k) }
+}
+
+/// Moves by `dy` points. Reaching the end turns following on, leaving it turns it off.
+pub fn Timeline.scroll(mut t: Timeline, dy: f32, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    if !std.f32.is_finite(dy) { return }
+    let before = t.offset
+    t.offset += dy.to_f64()
+    t.follow = false
+    t.clamp()
+    t.settle(d, env, mut m)
+    t.follow = dy >= 0.0 && t.at_end() || (t.offset == before && t.follow)
+    if t.furthest() == 0.0 { t.follow = true }
+}
+
+/// Goes to the newest entry and stays there.
+pub fn Timeline.to_end(mut t: Timeline, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    t.follow = true
+    t.settle(d, env, mut m)
+}
+
+/// Wheel at `(x, y)` of the viewport: an output panel under the pointer scrolls first.
+pub fn Timeline.wheel(mut t: Timeline, y: f32, dy: f32, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    if t.rows.len() == 0 { return }
+    let at = t.offset + y.to_f64()
+    let i = t.seek(at)
+    let r = t.rows[i]
+    let local = (at - t.tops[i]).to_f32() - r.gap
+    if t.laid.index_of_opt(r.key) is .Some(slot) {
+        let slots = t.laid.values_view_mut()
+        let max = slots[slot].pan_max
+        let pan = slots[slot].pan
+        if max > 0.0 && local >= slots[slot].panel_y && local < slots[slot].panel_y + slots[slot].panel_h {
+            let next = std.f32.clamp(pan + dy, 0.0, max)
+            if next != pan {
+                slots[slot].pan = next
+                let more = t.opened.is_open(r.key ^ MORE, false)
+                slots[slot].repaint(r, d.entries, more, env, mut m)
+                return
+            }
+        }
+    }
+    t.scroll(dy, d, env, mut m)
+}
+
+/// Opens or closes a fold and keeps the pressed row where it is.
+pub fn Timeline.toggle(mut t: Timeline, key: u64) {
+    t.opened.flip(key, false)
+    t.follow = false
+}
+
+/// String `i` of a row's page, such as a link or the text a copy button holds.
+pub fn Timeline.text_of(t: Timeline, key: u64, i: u64) -> str {
+    let .Some(l) = t.laid.get_view(key) else { return "" }
+    if i < l.page.strs.len() { l.page.strs[i].clone() } else { "" }
+}
+
+pub fn Timeline.clear_selection(mut t: Timeline) {
+    t.sel_a = .None
+    t.sel_b = .None
+}
+
+/// The text position nearest to `(x, y)` of the viewport.
+priv fn Timeline.spot(mut t: Timeline, x: f32, y: f32, mut m: Meter) -> Option<Spot> needs { ui.WindowHost } {
+    if t.rows.len() == 0 { return .None }
+    let at = t.offset + y.to_f64()
+    let i = t.seek(at)
+    let r = t.rows[i]
+    let ly = (at - t.tops[i]).to_f32() - r.gap
+    let (cx, _) = column(t.w)
+    let lx = x - cx
+    let slot = t.laid.index_of_opt(r.key) ?? return .None
+    let slots = t.laid.values_view_mut()
+    let best: Option<u64> = .None
+    let score = std.f32.MAX
+    for k in 0..slots[slot].page.marks.len() {
+        if slots[slot].page.marks[k] is .Text { x: mx, y: my, w: mw, h: mh, .. } {
+            let dy = if ly < my { my - ly } else if ly >= my + mh { ly - my - mh } else { 0.0 }
+            let dx = if lx < mx { mx - lx } else if lx > mx + mw { lx - mx - mw } else { 0.0 }
+            let s = dy * 1000.0 + dx
+            if s < score { score = s; best = .Some(k) }
+        }
+    }
+    let .Some(k) = best else { return .None }
+    let .Text { x: mx, start, end, face, size, .. } = slots[slot].page.marks[k] else { return .None }
+    let text = slots[slot].page.text[start..end].clone()
+    let (byte, bx) = byte_at(text, lx - mx, size, face, mut m)
+    .Some(Spot { row: r.key, index: i, mark: k, byte, x: mx + bx })
+}
+
+/// Byte offset nearest to `x` points into `text`, and where it is.
+pub fn byte_at(text: str, x: f32, size: f32, face: u8, mut m: Meter) -> (u64, f32) needs { ui.WindowHost } {
+    if x <= 0.0 { return (0, 0.0) }
+    let n = text.len()
+    let full = m.width(text, size, face)
+    if x >= full { return (n, full) }
+    let lo: u64 = 0
+    let lw: f32 = 0.0
+    let hi = n
+    let hw = full
+    // Narrow the range until its ends are neighbors.
+    while true {
+        let mid = text.floor_char_boundary((lo + hi) / 2)
+        if mid <= lo {
+            mid = lo + max_u64(1, std.text.decode_char(text, lo).len)
+            if mid >= hi { break }
+        }
+        let w = m.span(text, 0, mid, size, face)
+        if w <= x { lo = mid; lw = w } else { hi = mid; hw = w }
+    }
+    if x - lw < hw - x { (lo, lw) } else { (hi, hw) }
+}
+
+/// Starts a selection; two clicks take the word, three the line.
+pub fn Timeline.press(mut t: Timeline, x: f32, y: f32, clicks: u32, extend: bool, mut m: Meter) needs { ui.WindowHost } {
+    let s = t.spot(x, y, mut m)
+    if extend && t.sel_a is .Some(_) { t.sel_b = s; return }
+    t.sel_a = s
+    t.sel_b = s
+    if clicks < 2 { return }
+    let .Some(p) = s else { return }
+    let slot = t.laid.index_of_opt(p.row) ?? return
+    let slots = t.laid.values_view_mut()
+    let .Text { x: mx, start, end, face, size, .. } = slots[slot].page.marks[p.mark] else { return }
+    let text = slots[slot].page.text[start..end].clone()
+    let (a, b): (u64, u64) = if clicks == 2 { word_around(text, p.byte) } else { (0, text.len()) }
+    t.sel_a = .Some(Spot { byte: a, x: mx + m.span(text, 0, a, size, face), ..p })
+    t.sel_b = .Some(Spot { byte: b, x: mx + m.span(text, 0, b, size, face), ..p })
+}
+
+/// Bounds of the word that holds byte `at`.
+pub fn word_around(text: str, at: u64) -> (u64, u64) {
+    let n = text.len()
+    let a = min_u64(at, n)
+    let b = a
+    while a > 0 && is_word_byte(text.byte(a - 1)) { a -= 1 }
+    while b < n && is_word_byte(text.byte(b)) { b += 1 }
+    if a == b && b < n { b = text.floor_char_boundary(b) + max_u64(1, std.text.decode_char(text, text.floor_char_boundary(b)).len) }
+    (a, min_u64(b, n))
+}
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
+}
+
+/// Extends the selection to `(x, y)`, scrolling when the pointer is outside.
+pub fn Timeline.drag(mut t: Timeline, x: f32, y: f32, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    if t.sel_a is .None { return }
+    if y < 0.0 { t.scroll(max_f(-60.0, y), d, env, mut m) } else if y > t.h { t.scroll(min_f(60.0, y - t.h), d, env, mut m) }
+    if t.spot(x, std.f32.clamp(y, 0.0, max_f(0.0, t.h)), mut m) is .Some(s) { t.sel_b = .Some(s) }
+}
+
+/// Both ends in reading order, or nothing when the selection is empty.
+priv fn Timeline.selection(t: Timeline) -> Option<(Spot, Spot)> {
+    let .Some(a) = t.sel_a else { return .None }
+    let .Some(b) = t.sel_b else { return .None }
+    if a.row == b.row && a.mark == b.mark && a.byte == b.byte { return .None }
+    // Rows above may have come or gone since.
+    let ai = a.index
+    let bi = b.index
+    for i in 0..t.rows.len() {
+        if t.rows[i].key == a.row { ai = i }
+        if t.rows[i].key == b.row { bi = i }
+    }
+    let x = Spot { index: ai, ..a }
+    let y = Spot { index: bi, ..b }
+    let ordered = ai < bi || (ai == bi && (a.mark < b.mark || (a.mark == b.mark && a.byte <= b.byte)))
+    .Some(if ordered { (x, y) } else { (y, x) })
+}
+
+pub fn Timeline.has_selection(t: Timeline) -> bool { t.selection() is .Some(_) }
+
+/// The selected text, lines as they read on screen.
+pub fn Timeline.selected(mut t: Timeline, d: t3desktop.model.Data, env: Env, mut m: Meter) -> str needs { ui.WindowHost } {
+    let .Some((a, b)) = t.selection() else { return "" }
+    let out = ""
+    for i in a.index..min_u64(b.index + 1, t.rows.len()) {
+        let _ = t.lay_row(i, d, env, mut m)
+        let .Some(l) = t.laid.get_view(t.rows[i].key) else { continue }
+        let last_y: Option<f32> = .None
+        for k in 0..l.page.marks.len() {
+            if i == a.index && k < a.mark { continue }
+            if i == b.index && k > b.mark { break }
+            if l.page.marks[k] is .Text { y, start, end, .. } {
+                let from = if i == a.index && k == a.mark { min_u64(start + a.byte, end) } else { start }
+                let to = if i == b.index && k == b.mark { min_u64(start + b.byte, end) } else { end }
+                match last_y {
+                    .Some(p) => if p != y { while out.ends_with(" ") { out = out[0..out.len() - 1].clone() }; out.push("\n") } else if !out.ends_with(" ") && !(l.page.marks[k] is .Text { face: 4u8, .. }) { out.push(" ") }
+                    .None => if out.len() > 0 { out.push("\n\n") }
+                }
+                last_y = .Some(y)
+                out.push(l.page.text[from..max_u64(from, to)])
+            }
+        }
+    }
+    out
+}
+
+/// Position and height of the scroll thumb, or nothing when everything fits.
+pub fn Timeline.thumb_at(t: Timeline) -> Option<(f32, f32)> {
+    let most = t.furthest()
+    if most <= 0.0 || t.h < 60.0 { return .None }
+    let track = t.h - 8.0
+    let size = max_f(32.0, (t.h.to_f64() / t.total() * track.to_f64()).to_f32())
+    .Some((4.0 + ((track - size).to_f64() * (t.offset / most)).to_f32(), size))
+}
+
+/// Presses the thumb (or the track) at `y` of the viewport.
+pub fn Timeline.grab(mut t: Timeline, y: f32) {
+    let .Some((top, size)) = t.thumb_at() else { return }
+    t.thumb = .Some(if y >= top && y <= top + size { y - top } else { size / 2.0 })
+}
+
+pub fn Timeline.drop_thumb(mut t: Timeline) { t.thumb = .None }
+
+/// Whether the thumb is held.
+pub fn Timeline.is_pulled(t: Timeline) -> bool { t.thumb is .Some(_) }
+
+/// Where in the viewport the area of row `key` that does `act` is.
+pub fn Timeline.hit_at(t: Timeline, key: u64, act: Act) -> Option<(f32, f32)> {
+    let .Some(l) = t.laid.get_view(key) else { return .None }
+    let (cx, _) = column(t.w)
+    for i in 0..t.rows.len() {
+        if t.rows[i].key != key { continue }
+        for h in l.page.hits {
+            if h.act == act { return .Some((cx + h.x, (t.tops[i] - t.offset).to_f32() + t.rows[i].gap + h.y)) }
+        }
+    }
+    .None
+}
+
+pub fn Timeline.pull(mut t: Timeline, y: f32, d: t3desktop.model.Data, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    let .Some(grip) = t.thumb else { return }
+    let .Some((_, size)) = t.thumb_at() else { return }
+    let track = t.h - 8.0 - size
+    if track <= 0.0 { return }
+    let part = std.f32.clamp((y - grip - 4.0) / track, 0.0, 1.0)
+    t.follow = false
+    t.offset = t.furthest() * part.to_f64()
+    t.settle(d, env, mut m)
+    t.follow = t.at_end()
+}
+
+priv fn tint(c: ui.Color) -> ui.IconTint { .Color { color: c } }
+
+/// Paints one laid out page inside the open group, `(ox, oy)` from its corner, skipping what is
+/// outside `top..bottom` of the page. Call before any child is declared.
+pub fn paint_page(p: Page, mut v: ui.View<Msg>, dark: bool, ox: f32, oy: f32, top: f32, bottom: f32) {
+    for mk in p.marks {
+        match mk {
+            .Rect { x, y, w, h, fill, edge, radius } => {
+                if y > bottom || y + h < top { continue }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ox + x, y: oy + y, w, h }, fill: color(dark, fill), radius, border_w: if edge is .Clear { 0.0 } else { 1.0 }, border_color: color(dark, edge) })
+            }
+            .Text { x, y, w, h, start, end, ink, face, size, center } => {
+                if y > bottom || y + h < top || end <= start { continue }
+                let font = ui.Font.sized(size, face)
+                // The host only centers a line in a box that is about one line tall.
+                let box = min_f(h, size * 1.6)
+                let _ = v.paint_text(p.text[start..end], ui.PaintText { at: ui.Rect { x: ox + x, y: oy + y + (h - box) / 2.0, w, h: box }, color: color(dark, ink), font: if center { ui.Font { align: .Center, ..font } } else { font } })
+            }
+            .Icon { .. } | .Spin { .. } => ()
+        }
+    }
+}
+
+/// Declares the icons and pressable areas of a page as children of the open stack.
+pub fn page_children(p: Page, mut v: ui.View<Msg>, dark: bool, ox: f32, oy: f32, top: f32, bottom: f32, row: u64) {
+    for k in 0..p.marks.len() {
+        match p.marks[k] {
+            .Icon { x, y, size, icon, ink } => {
+                if y > bottom || y + size < top { continue }
+                v.row_at("i", k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ox + x, top: oy + y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    v.system_symbol("s", symbol(icon), size, size * 0.86, 1u8, tint(color(dark, ink)))
+                }
+            }
+            .Spin { x, y, size } => {
+                if y > bottom || y + size < top { continue }
+                v.row_at("i", k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ox + x, top: oy + y, right: 0.0, bottom: 0.0 } }) { mut v =>
+                    spinner(mut v, size, color(dark, .Muted))
+                }
+            }
+            _ => ()
+        }
+    }
+    for k in 0..p.hits.len() {
+        let hit = p.hits[k]
+        if hit.y > bottom || hit.y + hit.h < top { continue }
+        let label: str = if hit.label < p.strs.len() { p.strs[hit.label].clone() } else { "" }
+        v.row_at("h", k, ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ox + hit.x, top: oy + hit.y, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let radius: f32 = 6.0
+            let bg: Option<ui.Color> = if hit.look is .Bare { .None } else { .Some(color(dark, .Hover)) }
+            let st = v.style(ui.Style { radius, bg: .Some(ui.Color.clear()), hover_bg: bg, pressed_bg: bg, color: .Some(ui.Color.clear()) })
+            v.stack("b", ui.Box { w: .Fixed { pt: hit.w }, h: .Fixed { pt: hit.h }, style: st, align: .Center, justify: .Center }) { mut v =>
+                v.on_click(.Act { row, act: hit.act })
+                v.describe(0u8, label)
+                if hit.icon is .Some(ic) {
+                    v.row("c", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                        v.system_symbol("s", symbol(ic), 16.0, 12.0, 1u8, tint(color(dark, .Muted)))
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A small turning arc.
+pub fn spinner(mut v: ui.View<Msg>, size: f32, ink: ui.Color) {
+    v.canvas("spin", ui.Size { w: size, h: size }) { mut c, _ =>
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink, caps: ui.CAP_ROUND, drift: ui.canvas.Drift.Spin { rad_per_s: 6.0 } }
+        c.arc(ui.canvas.Pt.new(size / 2.0, size / 2.0), size / 2.0 - 1.0, 0.0, 4.4, st)
+    }
+}
+
+/// The timeline filling the open container.
+pub fn Timeline.draw(t: Timeline, dark: bool, mut v: ui.View<Msg>) {
+    let (cx, _) = column(t.w)
+    let (first, end) = t.shown(40.0)
+    let sel = t.selection()
+    v.stack("timeline", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: t.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let top = if t.rows.len() == 0 { 0.0 } else { (t.tops[first] - t.offset).to_f32() }
+        if t.older && t.offset < PAD_TOP {
+            let _ = v.paint_text("Loading earlier messages…", ui.PaintText { at: ui.Rect { x: 0.0, y: 3.0 - t.offset.to_f32(), w: t.w, h: 18.0 }, color: color(dark, .Muted), font: ui.Font { align: .Center, ..ui.Font.sized(SMALL_PT, ui.FACE_REGULAR) } })
+        }
+        v.list("rows", ui.Box { w: .Fill, h: .Fill }, ui.ListAt { first, end, anchor: first, top, sticky: .None, count: t.rows.len() }) { mut v =>
+            for i in first..end {
+                let r = t.rows[i]
+                let h = t.heights[i]
+                // The part of the page inside the viewport.
+                let y0 = (t.offset - t.tops[i]).to_f32() - r.gap
+                v.stack_ix(r.key, ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+                    if t.laid.get_view(r.key) is .Some(l) {
+                        if sel is .Some((a, b)) { paint_selection(l.page, i, a, b, mut v, dark, cx, r.gap) }
+                        paint_page(l.page, mut v, dark, cx, r.gap, y0 - 40.0, y0 + t.h + 40.0)
+                        page_children(l.page, mut v, dark, cx, r.gap, y0 - 40.0, y0 + t.h + 40.0, r.key)
+                    }
+                }
+            }
+        }
+    }
+    v.on_input { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Wheel { y: e.y, dy })
+            .Down { button, clicks } => if button is .Left { .Send(.Press { x: e.x, y: e.y, clicks, extend: e.mods.shift }) } else { .Pass }
+            .Move => .Send(.Drag { x: e.x, y: e.y })
+            .Up { .. } | .Cancel => .Send(.Release)
+            _ => .Pass
+        }
+    }
+}
+
+priv fn paint_selection(p: Page, i: u64, a: Spot, b: Spot, mut v: ui.View<Msg>, dark: bool, ox: f32, oy: f32) {
+    if i < a.index || i > b.index { return }
+    let fill = color(dark, .Selection)
+    for k in 0..p.marks.len() {
+        if i == a.index && k < a.mark { continue }
+        if i == b.index && k > b.mark { break }
+        if p.marks[k] is .Text { x, y, w, h, .. } {
+            let from = if i == a.index && k == a.mark { a.x } else { x }
+            let to = if i == b.index && k == b.mark { b.x } else { x + w }
+            if to > from { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: ox + from, y: oy + y, w: to - from, h }, fill }) }
+        }
+    }
+}

@@ -1,0 +1,252 @@
+/// The terminal pane: `ui.terminal` between a stream of bytes and the window.
+///
+/// The pane never opens a process or a socket. The host passes what the shell printed to `feed`
+/// and carries out the `TermOut` that `feed`, `sync` and `on` return.
+///
+///     v.scope("term", |m| .Term(m)) { mut v => app.term.draw(mut v) }
+///
+/// What a program prints is untrusted. It can ask for its replies, a title and a bell, but not for
+/// the clipboard or for opening links: those only follow a press or a key of the user.
+namespace t3desktop.chat
+
+pub enum TermMsg {
+    Down { x: f32, y: f32, button: ui.Button, clicks: u32, mods: ui.Mods }
+    Move { x: f32, y: f32, mods: ui.Mods }
+    Up { x: f32, y: f32, button: ui.Button, mods: ui.Mods }
+    Wheel { x: f32, y: f32, dy: f32, mods: ui.Mods }
+    Key { key: ui.KeyIn, mods: ui.Mods, repeat: bool }
+    Text(str)
+    Compose { text: str, caret: u64 }
+    Focus(bool)
+    /// The clipboard's text, after `TermOut.Paste`.
+    Pasted(str)
+    Tick { n: u64 }
+}
+
+pub enum TermOut {
+    /// Input for the shell.
+    Bytes(std.bytes.Bytes)
+    /// The shell's window has this size now.
+    Resize { rows: u64, cols: u64 }
+    Copy(str)
+    Paste
+    /// Always http, https or mailto.
+    OpenUrl(str)
+    Title(str)
+    Bell
+}
+
+pub struct Term {
+    pane: ui.terminal.PaneState
+    priv w: f32 = 0.0
+    priv h: f32 = 0.0
+    priv dark: bool = true
+    /// Part of a line the wheel moved, kept for the next event.
+    priv rest: f32 = 0.0
+    priv beat: u64 = 0
+    pub focused: bool = false
+}
+
+priv const TERM_PT: f32 = 12.0
+priv const TERM_LINE: f32 = 17.0
+
+pub fn Term.new(dark: bool) -> Term {
+    let t = Term { pane: ui.terminal.PaneState.new(24, 80, .Dark), dark }
+    t.repaint()
+    t
+}
+
+priv fn channels(hex: u32) -> ui.terminal.Srgb {
+    ui.terminal.Srgb { r: ((hex >> 16) & 255).to_u8(), g: ((hex >> 8) & 255).to_u8(), b: (hex & 255).to_u8() }
+}
+
+/// The pane's colors on the surface of the conversation.
+priv fn Term.repaint(mut t: Term) {
+    let kind: ui.terminal.ThemeKind = if t.dark { .Dark } else { .Light }
+    let look = ui.terminal.Theme.for_kind(kind)
+    look.bg = channels(if t.dark { 0x000000 } else { 0xfcfcfc })
+    look.fg = channels(if t.dark { 0xf5f5f5 } else { 0x18181b })
+    look.cursor = look.fg
+    look.cursor_text = look.bg
+    look.selection_bg = channels(if t.dark { 0x346bf1 } else { 0x1b4ed8 })
+    look.selection_alpha = if t.dark { 0.45 } else { 0.25 }
+    t.pane.set_custom_theme(move look, kind)
+}
+
+/// Fits the pane into `w` by `h` points and applies the theme. `env.now_ms` moves its clock.
+pub fn Term.sync(mut t: Term, w: f32, h: f32, env: Env, mut out: Vec<TermOut>) needs { ui.WindowHost } {
+    if t.dark != env.dark { t.dark = env.dark; t.repaint() }
+    if w == t.w && h == t.h { return }
+    let first = t.w == 0.0
+    t.w = w
+    t.h = h
+    if first {
+        let m = Meter { host: env.host }
+        let cell = m.cell(TERM_PT)
+        let base = ui.terminal.CellMetrics.default_mono()
+        t.pane.set_metrics(ui.terminal.CellMetrics { cell_w: cell, cell_h: TERM_LINE, pad_x: 12.0, pad_y: 8.0, scale_factor: 2.0, ..base }, TERM_PT)
+    }
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.pane.handle_input(.Resize { width_pt: w, height_pt: h }, at_ns(env), mut acts)
+    // Resizes wait for a drag to end; the first one does not have to.
+    if first { t.pane.tick(at_ns(env) + 1_000_000_000, mut acts) }
+    t.pass(move acts, true, mut out)
+}
+
+priv fn at_ns(env: Env) -> u64 { if env.now_ms <= 0 { 0 } else { env.now_ms.to_u64().saturating_mul(1_000_000) } }
+
+/// Shows bytes from the shell.
+pub fn Term.feed(mut t: Term, bytes: [u8], env: Env, mut out: Vec<TermOut>) {
+    let acts: Vec<ui.terminal.PaneAction> = []
+    t.pane.feed(bytes, at_ns(env), mut acts)
+    t.pass(move acts, false, mut out)
+}
+
+/// Hands on what the pane asks for. `asked` says the user did something, not a program.
+priv fn Term.pass(mut t: Term, move acts: Vec<ui.terminal.PaneAction>, asked: bool, mut out: Vec<TermOut>) {
+    for a in acts {
+        match a {
+            .SendBytes(b) => out.push(.Bytes(b.clone()))
+            .ResizePty { size, .. } => out.push(.Resize { rows: size.rows, cols: size.cols })
+            .CopyText(text) => { if asked { out.push(.Copy(text.clone())) } }
+            .RequestPaste => { if asked { out.push(.Paste) } }
+            .OpenLink(.Url(u)) => { if asked && safe_url(u) { out.push(.OpenUrl(u.clone())) } }
+            .TitleChanged(name) => out.push(.Title(first_line(clean_text(name))))
+            .Bell => out.push(.Bell)
+            _ => ()
+        }
+    }
+}
+
+priv fn vt_mods(m: ui.Mods) -> vt.KeyMods { vt.KeyMods { shift: m.shift, alt: m.opt, ctrl: m.ctrl, super_key: m.cmd } }
+
+priv fn vt_button(b: ui.Button) -> vt.MouseButton {
+    match b {
+        .Left => .Left
+        .Right => .Right
+        _ => .Middle
+    }
+}
+
+priv fn vt_key(k: ui.KeyIn) -> Option<vt.Key> {
+    match k {
+        .Tab => .Some(.Tab)
+        .Enter => .Some(.Enter)
+        .Escape => .Some(.Escape)
+        .Backspace => .Some(.Backspace)
+        .Space => .Some(.Char(32))
+        .Delete => .Some(.Delete)
+        .Home => .Some(.Home)
+        .End => .Some(.End)
+        .PageUp => .Some(.PageUp)
+        .PageDown => .Some(.PageDown)
+        .Left => .Some(.Left)
+        .Right => .Some(.Right)
+        .Up => .Some(.Up)
+        .Down => .Some(.Down)
+        .F { n } => .Some(.F(n))
+        .Char { ch } => .Some(.Char(ch))
+        _ => .None
+    }
+}
+
+/// What a key means to the pane. Command keys it does not know stay with the window.
+fn Term.input_of(t: Term, key: ui.KeyIn, mods: ui.Mods, repeat: bool) -> Option<ui.terminal.PaneInput> {
+    let find = t.pane.overlay is .Find(_)
+    if find && key is .Escape { return .Some(.CloseOverlay) }
+    if mods.cmd {
+        if mods.ctrl || mods.opt || mods.shift { return .None }
+        return match key {
+            .Char { ch } => if ch == 'c' { .Some(.Copy) } else if ch == 'v' { .Some(.Paste("")) } else if ch == 'f' { .Some(.OpenFind) } else { .None }
+            .Up => .Some(.JumpPrompt(-1))
+            .Down => .Some(.JumpPrompt(1))
+            _ => .None
+        }
+    }
+    // Plain characters come as text.
+    if key is .Char { .. } && !mods.ctrl && !mods.opt { return .None }
+    let k = vt_key(key)?
+    let text = if key is .Space && !mods.ctrl && !mods.opt { " " } else { "" }
+    .Some(.Key(vt.KeyEvent { key: k, mods: vt_mods(mods), action: if repeat { .Repeat } else { .Press }, text }))
+}
+
+pub fn Term.on(mut t: Term, move msg: TermMsg, env: Env, mut out: Vec<TermOut>, mut cmds: ui.Cmds<TermMsg>) needs { ui.WindowHost } {
+    let now = at_ns(env)
+    let acts: Vec<ui.terminal.PaneAction> = []
+    let size = t.pane.term.size()
+    let input: Option<ui.terminal.PaneInput> = match msg {
+        .Down { x, y, button, clicks, mods } => {
+            let (col, row) = t.pane.metrics.hit_cell(x, y, size)
+            let kind: ui.terminal.ClickKind = if clicks <= 1 { .Single } else if clicks == 2 { .Double } else { .Triple }
+            .Some(.PointerDown { button: vt_button(button), col, row, x_pt: x, y_pt: y, clicks: kind, mods: vt_mods(mods) })
+        }
+        .Move { x, y, mods } => {
+            let (col, row) = t.pane.metrics.hit_cell(x, y, size)
+            .Some(.PointerMove { col, row, x_pt: x, y_pt: y, mods: vt_mods(mods) })
+        }
+        .Up { x, y, button, mods } => {
+            let (col, row) = t.pane.metrics.hit_cell(x, y, size)
+            .Some(.PointerUp { button: vt_button(button), col, row, x_pt: x, y_pt: y, mods: vt_mods(mods) })
+        }
+        .Wheel { x, y, dy, mods } => {
+            if !std.f32.is_finite(dy) { return }
+            t.rest = std.f32.clamp(t.rest + dy, -20_000.0, 20_000.0)
+            let lines = std.f32.trunc(t.rest / TERM_LINE)
+            t.rest -= lines * TERM_LINE
+            if lines == 0.0 { return }
+            let (col, row) = t.pane.metrics.hit_cell(x, y, size)
+            // The pane counts up as positive.
+            .Some(.Scroll { delta_lines: -lines.to_i64(), mods: vt_mods(mods), col, row, x_pt: x, y_pt: y })
+        }
+        .Key { key, mods, repeat } => t.input_of(key, mods, repeat)
+        .Text(text) => .Some(.Commit { text: text.clone(), composed: false })
+        .Compose { text, caret } => .Some(.Preedit { text: text.clone(), cursor: caret })
+        .Focus(gained) => {
+            t.focused = gained
+            if !gained { quiet_ime(env) }
+            .Some(.Focus(gained))
+        }
+        .Pasted(text) => .Some(.Paste(text.clone()))
+        .Tick { n } => { if n != t.beat { return }; .None }
+    }
+    if input is .Some(i) { t.pane.handle_input(i, now, mut acts) }
+    t.pane.tick(now, mut acts)
+    t.pass(move acts, true, mut out)
+    t.tell_ime(env)
+    t.beat += 1
+    if t.pane.next_tick_deadline_ns(now) is .Some(at) {
+        let wait = (if at > now { at - now } else { 0 }) / 1_000_000
+        cmds.after(std.time.millis(min_u64(max_u64(wait, 10), 10_000).to_i64()), .Tick { n: t.beat })
+    }
+}
+
+priv fn Term.tell_ime(t: Term, env: Env) needs { ui.WindowHost } {
+    if env.host == 0 || !t.focused { return }
+    if t.pane.snap.cursor is .Visible { row, col, .. } {
+        let m = t.pane.metrics
+        let at = ui.Rect { x: env.x + m.pad_x + col.to_f32() * m.cell_w, y: env.y + m.pad_y + row.to_f32() * m.cell_h, w: 1.0, h: m.cell_h }
+        let one: [ui.ImeCursor; 1] = [ui.ImeCursor.at(at, 0u32, 0u32)]
+        let _ = ui.WindowHost.set_ime_cursor(env.host, one)
+    }
+}
+
+pub fn Term.draw(t: Term, mut v: ui.View<TermMsg>) {
+    v.stack("terminal", ui.Box { w: .Fixed { pt: t.w }, h: .Fixed { pt: t.h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        ui.terminal.view_pane(t.pane, mut v)
+    }
+    v.on_input { move e =>
+        let (x, y, mods) = (e.x, e.y, e.mods)
+        match e.kind {
+            .Down { button, clicks } => .Send(.Down { x, y, button, clicks, mods })
+            .Move => .Send(.Move { x, y, mods })
+            .Up { button } => .Send(.Up { x, y, button, mods })
+            .Wheel { dy, .. } => .Send(.Wheel { x, y, dy, mods })
+            .Key { key, repeat } => if t.input_of(key, mods, repeat) is .Some(_) { .Send(.Key { key, mods, repeat }) } else { .Pass }
+            .Text { text } => .Send(.Text(text.clone()))
+            .Composing { text, caret } => .Send(.Compose { text: text.clone(), caret })
+            .Focus => .Send(.Focus(true))
+            .Blur => .Send(.Focus(false))
+            _ => .Pass
+        }
+    }
+}

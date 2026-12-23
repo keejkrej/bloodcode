@@ -9,4 +9,5 @@ int32_t t3_shell_full_screen(void) { return 0; }
 uint64_t t3_shell_take_link(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
 int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) { (void)url; (void)len; return 0; }
 int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) { (void)host; (void)x; (void)y; (void)right; return 0; }
+int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) { (void)host; (void)ch; (void)mods; return 0; }
 int32_t t3_shell_test_menu(uint32_t tag) { (void)tag; return 0; }
