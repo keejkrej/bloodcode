@@ -1,0 +1,405 @@
+/// The thread behind a `Client`: keeps a server running, a socket open, the streams subscribed
+/// and the view current, and sleeps when there is nothing to do.
+namespace t3desktop.client
+
+const WAKE: u64 = 1
+const SOCKET: u64 = 2
+/// Streamed text can arrive faster than a screen shows it.
+const PUBLISH_NS: u64 = 16_000_000
+const SECOND: u64 = 1_000_000_000
+
+struct Work {
+    hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>
+    poller: std.sys.Poller
+    wake_tx: std.os.Fd
+    options: Options
+    home: str
+    paths: wire.Paths
+    store: Store = Store {}
+    shown: t3desktop.model.Data = t3desktop.model.Data {}
+    shown_ns: u64 = 0
+    reconnect: bool = false
+    closing: bool = false
+    bearer: Option<str> = .None
+}
+
+pub fn serve(move link: Link)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let Link { hub } = move link
+    let setup = std.sync.Shared.with_mutex<Vec<Hub>, Option<Setup>>(hub, |mut h: Vec<Hub>| std.mem.replace(mut h[0].setup, .None))
+    let .Some(Setup { options, poller, wake_tx }) = move setup else { std.sync.Shared.release_mutex<Vec<Hub>>(move hub); return }
+    let home = wire.base_dir(options.home)
+    let w = Work { hub: move hub, poller: move poller, wake_tx: std.os.from_raw(wake_tx), options: move options, home: home.clone(), paths: wire.Paths.under(home) }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { w.run() }
+    }
+    let Work { hub, poller, wake_tx, .. } = move w
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+    std.sys.Net.close_quiet(move wake_tx)
+    std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+}
+
+/// The next step towards a server to talk to.
+enum Step {
+    /// One answers here. `pairing` is a token it takes, when we have one.
+    At { origin: str, pairing: Option<str> }
+    Wait { ms: u64, trouble: Option<str> }
+    /// Trying again cannot help until the user does something.
+    Halt { reason: str }
+}
+
+/// How the server we look after has been going.
+struct Keeper { restarts: u32, since_ns: u64 }
+
+fn Work.run(mut w: Work)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let own: Option<Server> = .None
+    let keeper = Keeper { restarts: 0, since_ns: std.sys.Clock.now() }
+    let failures: u32 = 0
+    w.publish()
+    while !w.closing {
+        w.reconnect = false
+        let (step, kept) = w.locate(mut keeper, move own)
+        own = move kept
+        match step {
+            .At { origin, pairing } => {
+                keeper.restarts = 0
+                w.show(.Connecting)
+                let began = std.sys.Clock.now()
+                let trouble = w.connect(origin, pairing)
+                if w.closing { break }
+                if w.reconnect { failures = 0; continue }
+                keeper.since_ns = std.sys.Clock.now()
+                match trouble {
+                    // The session was up and the socket dropped.
+                    .Lost => {
+                        if std.sys.Clock.now() - began >= 30 * SECOND { failures = 0 }
+                        w.show(.Connecting)
+                        w.pause(if failures == 0 { first_retry_ms(chance()) } else { retry_ms(failures - 1, chance()) })
+                        failures += 1
+                    }
+                    .Failed(why) => {
+                        w.show(.Offline { reason: why })
+                        w.pause(retry_ms(failures, chance()))
+                        failures += 1
+                    }
+                    .Refused(why) => { w.show(.Offline { reason: why }); w.halt() }
+                }
+            }
+            .Wait { ms, trouble } => {
+                w.show(if trouble is .Some(why) { .Offline { reason: why.clone() } } else { .Starting })
+                w.pause(ms)
+            }
+            .Halt { reason } => { w.show(.Offline { reason }); w.halt() }
+        }
+    }
+    if move own is .Some(s) { s.stop() }
+}
+
+fn chance() -> u64 needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(2) ?? return 500
+    (b[0].to_u64() * 256 + b[1].to_u64()) % 1000
+}
+
+fn Work.locate(mut w: Work, mut k: Keeper, move own: Option<Server>) -> (Step, Option<Server>)
+    needs { http.Client, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let now = std.sys.Clock.now()
+    if move own is .Some(server) {
+        if server.ended() is .Some(exit) {
+            server.stop()
+            k.since_ns = now
+            if refusal(exit) is .Some(why) { return (.Halt { reason: why.clone() }, .None) }
+            // Another server got here first: attach to it.
+            if home_taken(exit) { return (.Wait { ms: 500, trouble: .None }, .None) }
+            k.restarts += 1
+            let trouble: Option<str> = if k.restarts >= 3 { .Some("The T3 server keeps stopping. Its log is ${std.path.join(w.paths.logs_dir, "desktop-backend.log")}.") } else { .None }
+            return (.Wait { ms: restart_ms(k.restarts - 1), trouble }, .None)
+        }
+        let origin = server.origin.clone()
+        let token = bootstrap_token(server.secret, std.sys.Clock.wall().ns / 1_000_000)
+        if ready(origin) { return (.At { origin, pairing: .Some(token) }, .Some(move server)) }
+        let slow: Option<str> = if now - k.since_ns > 180 * SECOND { .Some("The T3 server is taking a long time to start.") } else { .None }
+        return (.Wait { ms: 100, trouble: slow }, .Some(move server))
+    }
+    if w.options.remote is .Some(r) { return (.At { origin: r.origin.clone(), pairing: .Some(r.pairing_token.clone()) }, .None) }
+    if owner(w.paths) is .Some(o) {
+        if ready(o.origin) { return (.At { origin: o.origin.clone(), pairing: .None }, .None) }
+        // Alive but silent: give it time. After that let `t3` itself decide, since it refuses to
+        // run on a home whose owner still holds the lock.
+        if now - k.since_ns < 10 * SECOND { return (.Wait { ms: 500, trouble: .None }, .None) }
+    }
+    let port = free_port(w.options.port) ?? return (.Halt { reason: "No free network port for the T3 server." }, .None)
+    k.since_ns = now
+    let started: Option<Server> = try { .Some(Server.start(w.options.program, w.home, port)?) } catch { _ => .None }
+    if move started is .Some(server) { return (.Wait { ms: 100, trouble: .None }, .Some(move server)) }
+    k.restarts += 1
+    (.Wait { ms: restart_ms(k.restarts), trouble: .Some("The T3 server could not be started from ${w.options.program}.") }, .None)
+}
+
+enum Trouble { Lost, Failed(str), Refused(str) }
+
+/// Opens a session at `origin` and stays in it until it ends.
+fn Work.connect(mut w: Work, origin: str, pairing: Option<str>) -> Trouble
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process }
+{
+    let socket = try { w.open_socket(origin, pairing)? } catch { e => {
+        return match e {
+            .Unauthorized { .. } => .Refused("The T3 server did not accept this app. Reconnect to pair again.")
+            _ => .Failed(e.message())
+        }
+    } }
+    let registered = try { std.sys.Poll.register(mut w.poller, socket.fd, std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
+    let fd = socket.fd
+    if registered { w.session(mut socket, origin) }
+    let _ = try { std.sys.Poll.deregister(mut w.poller, fd)?; true } catch { _ => false }
+    socket.close()
+    .Lost
+}
+
+/// Uses the saved session, and pairs again once when the server no longer takes it.
+fn Work.open_socket(mut w: Work, origin: str, pairing: Option<str>) -> Wire
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process } fails { DialError }
+{
+    let local = w.options.remote is .None
+    if w.bearer is .None && local { w.bearer = load_session(w.paths) }
+    if w.bearer is .Some(token) {
+        let pass: Option<str> = try { .Some(ticket(origin, token)?) } catch { DialError.Unauthorized { .. } => .None, e => fail e }
+        if pass is .Some(t) { return Wire.open(origin, t)? }
+    }
+    w.bearer = .None
+    let code = match pairing {
+        .Some(token) => token.clone()
+        .None => mint_pairing(w.options.program, w.home) ?? fail .Unreachable { why: "Could not pair with the running T3 server." }
+    }
+    let token = pair(origin, code)?
+    if local {
+        // Without the file we only pair again next time.
+        let _ = try { save_session(w.paths, token)?; true } catch { _ => false }
+    }
+    let pass = ticket(origin, token)?
+    w.bearer = .Some(token)
+    Wire.open(origin, pass)?
+}
+
+/// One connected session, until the socket ends, the app closes, or the user reconnects.
+fn Work.session(mut w: Work, mut socket: Wire, origin: str)
+    needs { http.Client, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env }
+{
+    let s = Session.new(std.sys.Clock.now())
+    s.request(.Config, "subscribeServerConfig", "{\"workspaceSnapshotsOnDemand\":true}", std.sys.Clock.now())
+    s.request(.Shell, "orchestration.subscribeShell", resume("\"requestCompletionMarker\":true", w.store.shell_sequence, w.store.shell_log), std.sys.Clock.now())
+    let online = false
+    let watching = ""
+    let retry_ns: u64 = 0
+    let settling = false
+    loop {
+        // Read what is here, in bounded bites so a flood cannot starve the user's actions.
+        let more = false
+        let open = true
+        let frames: u64 = 0
+        while open && !more {
+            match socket.next() {
+                .Nothing => break
+                .Closed => open = false
+                .Frame(frame) => {
+                    let now = std.sys.Clock.now()
+                    let events = try { s.receive(frame, now)? } catch { std.json.Bad { .. } => { open = false; [] } }
+                    for e in move events { if !w.event(mut s, e, origin, mut online, mut retry_ns) { open = false } }
+                    frames += 1
+                    more = frames >= 64
+                }
+            }
+        }
+        let now = std.sys.Clock.now()
+        for e in move s.expire(now) { let _ = w.event(mut s, e, origin, mut online, mut retry_ns) }
+        w.actions(online, mut s, origin)
+        if online && open {
+            for out in move w.store.visit(false) { w.send(mut s, out, origin) }
+            for out in move w.store.flush() { w.send(mut s, out, origin) }
+            if now >= retry_ns { w.watch(mut s, mut watching) }
+            if w.store.archive_stale && !s.waiting(.Archived) {
+                w.store.archive_stale = false
+                s.request(.Archived, "orchestration.getArchivedShellSnapshot", "{}", now)
+            }
+            if w.store.shell_stale {
+                w.store.shell_stale = false
+                s.cancel(.Shell)
+                s.request(.Shell, "orchestration.subscribeShell", "{\"requestCompletionMarker\":true}", now)
+            }
+            if w.store.config_stale {
+                w.store.config_stale = false
+                s.cancel(.Config)
+                s.request(.Config, "subscribeServerConfig", "{\"workspaceSnapshotsOnDemand\":true}", now)
+            }
+        }
+        if !s.tick(now) { open = false }
+        for frame in std.mem.replace(mut s.out, []) { if open && !socket.send(frame) { open = false } }
+        settling = w.store.settle(now)
+        let due = w.publish_when_due(now)
+        if !open || w.closing || w.reconnect { break }
+        if more { continue }
+        let wait = s.idle_ns(now)
+        if due is .Some(ns) { if ns < wait { wait = ns } }
+        if settling && wait > SECOND { wait = SECOND }
+        if retry_ns > now && retry_ns - now < wait { wait = retry_ns - now }
+        w.sleep(wait)
+    }
+    w.store.disconnected(s.abandoned())
+    w.publish()
+}
+
+/// A subscription that picks up where the last one stopped, when the server gave us the means.
+fn resume(members: str, sequence: Option<u64>, log_id: str) -> str {
+    if sequence is .Some(n) {
+        if log_id.len() > 0 { return "{$members,\"afterSequence\":$n,\"eventLogId\":${quoted(log_id)}}" }
+    }
+    "{$members}"
+}
+
+/// Keeps the subscription on the thread that is open. A draft has nothing to subscribe to.
+fn Work.watch(mut w: Work, mut s: Session, mut watching: str) needs { std.sys.Clock } {
+    let want = ""
+    let request = ""
+    if w.store.open is .Some(o) {
+        if w.store.draft(o.id) is .None {
+            want = o.id.clone()
+            let members = "\"threadId\":${quoted(o.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptTextDeltas\":true"
+            request = if o.stale { "{$members}" } else { resume(members, o.sequence, o.log_id) }
+        }
+    }
+    let stale = if w.store.open is .Some(o) { o.stale } else { false }
+    if want == watching && !stale && (want.len() == 0 || s.waiting(.Thread(want.clone()))) { return }
+    if watching.len() > 0 { s.cancel(.Thread(watching.clone())) }
+    if want.len() > 0 { s.request(.Thread(want.clone()), "orchestration.subscribeThread", request, std.sys.Clock.now()) }
+    if stale { w.store.fresh_thread() }
+    watching = want
+}
+
+/// Applies one answer. False when the session cannot go on.
+fn Work.event(mut w: Work, mut s: Session, e: Event, origin: str, mut online: bool, mut retry_ns: u64) -> bool
+    needs { http.Client, std.sys.Clock, std.sys.Fs }
+{
+    match e {
+        .Values { topic: .Config, values } => {
+            let ready = w.store.config_values(values) ?? return false
+            if ready && !online { online = true; w.store.connection = .Online }
+        }
+        // A value we cannot read must not end the session: start the list over instead.
+        .Values { topic: .Shell, values } => { if !(try { w.store.shell_values(values)?; true } catch { _ => false }) { w.store.shell_stale = true; w.store.shell_sequence = .None } }
+        .Values { topic: .Thread(id), values } => { let _ = try { w.store.thread_values(id, values)?; true } catch { _ => false } }
+        .Done { topic: .Archived, value } => { let _ = try { w.store.archived_list(value)?; true } catch { _ => false } }
+        .Done { topic: .Command { key, .. }, .. } => w.store.succeeded(key, std.sys.Clock.now())
+        .Done { topic: .Upload { key }, value } => w.place_file(key, value, origin)
+        .Failed { topic: .Command { key, what }, message } => w.store.failed(key, what, message)
+        .Failed { topic: .Upload { key }, message } => w.store.failed(key, "Send", message)
+        .Failed { topic: .Thread(id), message } => {
+            // A thread that is gone just closes; anything else is tried again shortly.
+            if w.store.shell(id) is .None { w.store.open = .None } else {
+                w.store.error = .Some("This thread could not be loaded. $message")
+                retry_ns = std.sys.Clock.now() + 5 * SECOND
+            }
+        }
+        .Done { topic: .Thread(_), .. } => retry_ns = std.sys.Clock.now() + SECOND
+        .Failed { topic: .Archived, .. } => ()
+        .Done { topic: .Shell, .. } | .Done { topic: .Config, .. } | .Failed { topic: .Shell, .. } | .Failed { topic: .Config, .. } => return false
+        _ => ()
+    }
+    true
+}
+
+fn Work.place_file(mut w: Work, key: str, place: str, origin: str) needs { http.Client, std.sys.Fs } {
+    let i = w.store.outbox.find_index(|m| m.key == key) ?? return
+    let n = w.store.outbox[i].files.find_index(|f| f.id.len() == 0) ?? return
+    let c = std.json.Cursor.new(std.bytes.of_str(place))
+    let (id, url) = try { (text(c, "attachmentId")?, text(c, "relativeUrl")?) } catch { std.json.Bad { .. } => ("", "") }
+    let why: Option<str> = if id.len() == 0 || !url.starts_with("/api/attachments/upload/") { .Some("The server gave no place for the file.") } else {
+        try { upload(origin, url, w.store.outbox[i].files[n].path)?; .None } catch { e => .Some(e.message()) }
+    }
+    if why is .Some(reason) { w.store.failed(key, "Send", reason); return }
+    w.store.outbox[i].files[n].id = id
+    w.store.outbox[i].sent = false
+}
+
+fn Work.send(mut w: Work, mut s: Session, out: Out, origin: str) needs { http.Client, std.sys.Clock } {
+    match out {
+        .Rpc { topic, tag, payload } => s.request(topic, tag, payload, std.sys.Clock.now())
+        .Reconnect => w.reconnect = true
+        .LoadOlder(id) => {
+            let page = ""
+            if w.store.open is .Some(o) { if o.id == id { page = o.older.clone() ?? "" } }
+            if page.len() == 0 { return }
+            let rows: Option<str> = try { .Some(history(origin, w.bearer.clone() ?? "", id, page)?) } catch { e => { w.store.error = .Some("Older entries could not be loaded. ${e.message()}"); .None } }
+            if rows is .Some(json) { if !w.store.older_page(id, json) { w.store.error = .Some("Older entries could not be read.") } }
+        }
+    }
+}
+
+/// Carries out what the UI asked for since last time.
+fn Work.actions(mut w: Work, online: bool, mut s: Session, origin: str) needs { http.Client, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    for action in move w.take() {
+        for out in move w.store.act(action, online) { w.send(mut s, out, origin) }
+    }
+}
+
+fn Work.take(mut w: Work) -> Vec<t3desktop.model.Action> {
+    let (actions, closing) = std.sync.Shared.with_mutex<Vec<Hub>, (Vec<t3desktop.model.Action>, bool)>(w.hub, |mut h: Vec<Hub>| {
+        (std.mem.replace(mut h[0].actions, []), h[0].closing)
+    })
+    if closing { w.closing = true }
+    actions
+}
+
+fn Work.sleep(mut w: Work, ns: u64) needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = std.sys.Poll.wait(mut w.poller, mut events, .Some(ns)) ?? 0
+}
+
+/// Waits without a server, still answering the UI. Ends early on close or reconnect.
+fn Work.pause(mut w: Work, ms: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    let until = std.sys.Clock.now().saturating_add(ms.saturating_mul(1_000_000))
+    loop {
+        for action in move w.take() {
+            for out in move w.store.act(action, false) { if out is .Reconnect { w.reconnect = true } }
+        }
+        w.publish()
+        let now = std.sys.Clock.now()
+        if w.closing || w.reconnect || now >= until { return }
+        w.sleep(until - now)
+    }
+}
+
+/// Waits for the user, because retrying cannot help.
+fn Work.halt(mut w: Work) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
+    while !w.closing && !w.reconnect { w.pause(3_600_000) }
+}
+
+fn Work.show(mut w: Work, connection: t3desktop.model.Connection) needs { std.sys.Net, std.sys.Clock } {
+    w.store.connection = connection.clone()
+    w.publish()
+}
+
+/// Publishes now, or says how long until it may.
+fn Work.publish_when_due(mut w: Work, now: u64) -> Option<u64> needs { std.sys.Net, std.sys.Clock } {
+    if now < w.shown_ns + PUBLISH_NS { return .Some(w.shown_ns + PUBLISH_NS - now) }
+    w.publish()
+    .None
+}
+
+/// Hands the UI the current view when it differs from the last one.
+fn Work.publish(mut w: Work) needs { std.sys.Net, std.sys.Clock } {
+    let next = w.store.view(w.shown.rev)
+    if next == w.shown { return }
+    next.rev += 1
+    w.shown = next.clone()
+    w.shown_ns = std.sys.Clock.now()
+    let first = std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| {
+        h[0].data = next.clone()
+        let quiet = !h[0].woken
+        h[0].woken = true
+        quiet
+    })
+    if first { ring(w.wake_tx) }
+}
