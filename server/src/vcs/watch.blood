@@ -1,0 +1,249 @@
+/// Keeps every subscribed client's view of its checkout current: rereads after a git command or a
+/// moved HEAD, and fetches from the remote now and then.
+namespace t3.vcs
+
+/// What the watching thread is told.
+enum Mail {
+    Join { to: t3.core.Target, cwd: str, kind: Kind }
+    Leave { to: t3.core.Target }
+    /// Something changed this checkout.
+    Changed { cwd: str }
+    Seen(Seen)
+    Stop
+}
+
+/// What a subscription shows.
+@derive(Eq, Show)
+struct Kind { branch_only: bool, files: bool = true, remote: bool = true }
+
+/// One finished read. Fields that were not read, or could not be, are `None`.
+@derive(Eq, Show)
+struct Seen { cwd: str, head: str = "", branch: Option<Option<str>> = .None, is_repo: bool = false, local: Option<Local> = .None, remote: Option<Remote> = .None, digest: str = "", last: bool = false }
+
+/// A read for one of the reading threads.
+struct Job { cwd: str, detailed: bool, remote: bool, fetch: bool }
+
+struct Checkout {
+    cwd: str
+    head: str = ""
+    known: bool = false
+    is_repo: bool = false
+    branch: Option<str> = .None
+    local: Option<Local> = .None
+    remote: Option<Remote> = .None
+    digest: str = ""
+    revision: i64 = 0
+    busy: bool = false
+    again: bool = false
+    fetch_at: i64 = 0
+    /// Polls in a row that changed nothing; each doubles the wait for the next one.
+    idle: i64 = 0
+    retry_at: i64 = 0
+    failures: i64 = 0
+}
+
+struct Viewer { to: t3.core.Target, cwd: str, kind: Kind, sent: str = "", sent_remote: str = "" }
+
+/// The git area as a request handler sees it. Share it between threads.
+pub struct Repos { pub git: Git, pub server_cwd: str, mail: std.sync.Sink<Mail> }
+
+/// Makes the way in for [[run_watch]]. Its channel must outlive both.
+pub fn Repos.new(git: Git, server_cwd: str, mail: std.sync.Channel<Mail>) -> Repos { Repos { git: git.clone(), server_cwd: server_cwd.clone(), mail: mail.sink() } }
+pub fn Repos.share(r: Repos) -> Repos { Repos { git: r.git.clone(), server_cwd: r.server_cwd.clone(), mail: r.mail.share() } }
+pub fn Repos.release(move r: Repos) { let Repos { mail, .. } = move r; mail.release() }
+pub fn Repos.stop(r: Repos) { let _ = r.mail.send(Mail.Stop) }
+
+/// Tells subscribers of `cwd` that something changed it, such as an agent's turn.
+pub fn Repos.changed(r: Repos, cwd: str) { let _ = r.mail.send(Mail.Changed { cwd: cwd.clone() }) }
+
+const TICK_NS: u64 = 1_000_000_000
+const READERS: u64 = 3
+const FETCH_MS: i64 = 30000
+const FETCH_REST_MS: i64 = 15000
+const IDLE_MOST_MS: i64 = 300000
+
+/// Two to the power of `n`, up to 1024.
+fn doubled(n: i64) -> i64 { let x: i64 = 1; for _ in 0..std.num.min<i64>(n, 10) { x *= 2 }; x }
+
+fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// Milliseconds between fetches, or zero when the user turned them off.
+fn fetch_interval(g: Git) -> i64 needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(std.path.join(g.home, "userdata/settings.json"))).ok() ?? "{}"
+    t3.provider.js.int(t3.provider.js.parse(text) ?? .Null, "automaticGitFetchInterval") ?? FETCH_MS
+}
+
+/// Fetches unless the repository was fetched moments ago, here or in another worktree.
+pub fn Git.fetch_if_due(g: Git, cwd: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if fetch_interval(g) <= 0 { return }
+    let p = g.place(cwd) ?? return
+    if (try std.sys.Fs.stat(std.path.join(p.common_dir, "FETCH_HEAD"))).ok() is .Some(s) {
+        if now_ms() - s.modified.ns / 1_000_000 < FETCH_REST_MS { return }
+    }
+    g.fetch(cwd)
+}
+
+/// Text that differs once another branch or commit is checked out. Reading it costs no process.
+fn head_of(git_dir: str) -> str needs { std.sys.Fs } {
+    let head = (try std.sys.Fs.read_text(std.path.join(git_dir, "HEAD"))).ok() ?? ""
+    let table = if (try std.sys.Fs.stat(std.path.join(git_dir, "reftable/tables.list"))).ok() is .Some(s) { "${s.modified}" } else { "" }
+    "$git_dir\n$head$table"
+}
+
+/// The same without knowing the git folder yet: a plain folder waits for its `.git`.
+fn head_now(c: Checkout) -> str needs { std.sys.Fs } {
+    if c.is_repo { head_of(std.text.splitn(c.head, "\n", 2)[0]) } else if (try std.sys.Fs.exists(std.path.join(c.cwd, ".git/HEAD"))).ok() ?? false { "new" } else { "" }
+}
+
+/// Reads checkouts until `jobs` closes. Git can take long, so the watching thread never runs it.
+fn read_checkouts(g: Git, jobs: std.sync.Channel<Job>, mail: std.sync.Channel<Mail>) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let back = mail.sink()
+    defer back.release()
+    while (try jobs.recv()) is .Ok(j) {
+        if j.fetch { g.fetch_if_due(j.cwd) }
+        let seen = Seen { cwd: j.cwd.clone(), last: true }
+        let p = g.place(j.cwd)
+        seen.is_repo = p is .Some(_)
+        if p is .Some(x) { seen.head = head_of(x.git_dir) }
+        seen.branch = .Some(if seen.is_repo { g.word(j.cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) } else { .None })
+        if j.detailed {
+            seen.local = (try g.local(j.cwd)).ok()
+            if j.remote && seen.is_repo {
+                // The first answer should not wait for the slower comparison with the remote.
+                let early = seen.clone()
+                early.last = false
+                let _ = back.send(Mail.Seen(early))
+                seen.remote = .Some(g.remote_state(j.cwd))
+                seen.digest = g.refs_digest(j.cwd) ?? ""
+            }
+        }
+        let _ = back.send(Mail.Seen(seen))
+    }
+}
+
+struct Watcher { git: Git, checkouts: Vec<Checkout>, viewers: Vec<Viewer> }
+
+/// Serves subscriptions until [[Repos.stop]].
+pub fn run_watch(git: Git, mail: std.sync.Channel<Mail>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks } {
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer jobs.release()
+    scope {
+        let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..READERS { readers.push_linear(fork { read_checkouts(git, jobs, mail) }) }
+        let w = Watcher { git: git.clone(), checkouts: [], viewers: [] }
+        while true {
+            let got = if w.checkouts.is_empty() { (try mail.recv()).ok() } else { mail.recv_timeout(TICK_NS).ok() }
+            if got is .Some(m) {
+                match m {
+                    .Join { to, cwd, kind } => w.join(to, cwd, kind, out)
+                    .Leave { to } => {
+                        w.viewers = w.viewers.filter({ v => v.to.conn != to.conn || (!to.request.is_empty() && v.to.request != to.request) })
+                        let left = w.viewers.clone()
+                        w.checkouts = w.checkouts.filter({ c => left.any({ v => v.cwd == c.cwd }) })
+                    }
+                    .Changed { cwd } => { if w.index(real(cwd)) is .Some(i) { w.checkouts[i].again = true } }
+                    .Seen(s) => w.seen(s, out)
+                    .Stop => break
+                }
+            }
+            w.schedule(jobs)
+        }
+        jobs.close()
+        while jobs.try_recv() is .Ok(_) {}
+        Vec.drain_with(move readers) { move t => t.join_ok() }
+    }
+}
+
+fn real(cwd: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.resolve(cwd)).ok() ?? cwd.clone() }
+
+fn Watcher.index(w: Watcher, cwd: str) -> Option<u64> { w.checkouts.find_index({ c => c.cwd == cwd }) }
+
+fn Watcher.join(mut w: Watcher, to: t3.core.Target, asked: str, kind: Kind, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Fs } {
+    let cwd = real(asked)
+    w.viewers.push(Viewer { to: to.clone(), cwd: cwd.clone(), kind: kind.clone() })
+    if w.index(cwd) is .Some(i) {
+        // What an earlier subscriber left may be old: show it now and read it again.
+        w.checkouts[i].again = true
+        w.publish(i, out)
+    } else { w.checkouts.push(Checkout { cwd, again: true }) }
+}
+
+fn Watcher.seen(mut w: Watcher, s: Seen, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Clock } {
+    let i = w.index(s.cwd) ?? return
+    let c = w.checkouts[i].clone()
+    if s.last { c.busy = false }
+    let before = c.clone()
+    c.known = true
+    c.is_repo = s.is_repo
+    c.head = s.head.clone()
+    if s.branch is .Some(b) {
+        if b != c.branch { c.remote = .None }
+        c.branch = b.clone()
+    }
+    if s.local is .Some(l) { c.local = .Some(l.clone()); c.failures = 0; c.retry_at = 0 }
+    else if s.last && w.viewers.any({ v => v.cwd == s.cwd && !v.kind.branch_only }) {
+        // Such as a locked index: git is busy there, so look again soon.
+        c.failures = std.num.min<i64>(c.failures + 1, 5)
+        c.retry_at = now_ms() + 1000 * doubled(c.failures)
+    }
+    if s.remote is .Some(r) { c.remote = .Some(r.clone()) }
+    if !s.digest.is_empty() && s.digest != c.digest { c.digest = s.digest.clone(); c.revision += 1 }
+    if s.last { c.idle = if before.local == c.local && before.remote == c.remote && before.digest == c.digest { c.idle + 1 } else { 0 } }
+    w.checkouts[i] = c
+    w.publish(i, out)
+}
+
+/// Sends each subscriber what differs from what it already has.
+fn Watcher.publish(mut w: Watcher, i: u64, out: std.sync.Sink<t3.core.Frame>) {
+    let c = w.checkouts[i].clone()
+    if !c.known { return }
+    for n in 0..w.viewers.len() {
+        let v = w.viewers[n].clone()
+        if v.cwd != c.cwd { continue }
+        let events: Vec<str> = []
+        if v.kind.branch_only {
+            let now = "{\"refName\":${null_or(c.branch)},\"isRepo\":${c.is_repo}}"
+            if now != v.sent { events.push(now.clone()); w.viewers[n].sent = now }
+        } else if c.local is .Some(l) {
+            let now = l.json(v.kind.files)
+            let remote = if c.remote is .Some(r) { r.json(c.revision) } else { "null" }
+            if v.sent.is_empty() { events.push("{\"_tag\":\"snapshot\",\"local\":$now,\"remote\":$remote}") }
+            else {
+                if now != v.sent { events.push("{\"_tag\":\"localUpdated\",\"local\":$now}") }
+                if remote != v.sent_remote { events.push("{\"_tag\":\"remoteUpdated\",\"remote\":$remote}") }
+            }
+            w.viewers[n].sent = now
+            w.viewers[n].sent_remote = remote
+        }
+        if events.len() > 0 { let _ = out.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.chunk(v.to.request, t3.provider.js.array(events)) }) }
+    }
+}
+
+/// Starts the reads that are due, one at a time for each checkout.
+fn Watcher.schedule(mut w: Watcher, jobs: std.sync.Channel<Job>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let interval: Option<i64> = .None
+    for i in 0..w.checkouts.len() {
+        let c = w.checkouts[i].clone()
+        if c.busy { continue }
+        let detailed = false
+        let remote = false
+        for v in w.viewers { if v.cwd == c.cwd && !v.kind.branch_only { detailed = true; if v.kind.remote { remote = true } } }
+        let wanted = c.again || (c.retry_at > 0 && now >= c.retry_at) || (c.known && head_now(c) != c.head)
+        let fetch = false
+        if remote && c.is_repo && now >= c.fetch_at {
+            let every = interval ?? fetch_interval(w.git)
+            interval = .Some(every)
+            let wait = if every <= 0 { FETCH_MS } else { std.num.max<i64>(every, std.num.min<i64>(every * doubled(c.idle), IDLE_MOST_MS)) }
+            w.checkouts[i].fetch_at = now + wait
+            fetch = every > 0
+        }
+        if !wanted && !fetch { continue }
+        w.checkouts[i].again = false
+        w.checkouts[i].retry_at = 0
+        w.checkouts[i].busy = true
+        let _ = jobs.send(Job { cwd: c.cwd.clone(), detailed, remote, fetch: fetch && !c.again })
+        // A new subscriber sees the checkout first; the fetch follows on the next tick.
+        if fetch && c.again { w.checkouts[i].fetch_at = now }
+    }
+}

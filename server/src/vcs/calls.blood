@@ -1,0 +1,120 @@
+/// What clients can ask of git.
+namespace t3.vcs
+
+/// The text fields each method cannot do without.
+fn needed(tag: str) -> Option<Vec<str>> {
+    let keys: Vec<str> = match tag {
+        "subscribeVcsStatus" | "subscribeVcsBranch" | "vcs.refreshStatus" | "vcs.refreshBranch" | "vcs.pull" | "vcs.listRefs" | "vcs.init" => ["cwd"]
+        "vcs.createWorktree" | "vcs.createRef" | "vcs.switchRef" => ["cwd", "refName"]
+        "vcs.removeWorktree" => ["cwd", "path"]
+        "git.runStackedAction" => ["actionId", "cwd", "action"]
+        "git.resolvePullRequest" => ["cwd", "reference"]
+        "git.preparePullRequestThread" => ["cwd", "reference", "mode"]
+        "review.getBranchCommits" | "review.getDiffPreview" => ["cwd"]
+        "review.getDiffFileContents" => ["cwd", "sourceKind", "changeType", "oldPath", "newPath"]
+        _ => return .None
+    }
+    .Some(keys)
+}
+
+/// Why the contract refuses the payload, in the original's words.
+fn problem(keys: Vec<str>, v: std.json.Value) -> Option<str> {
+    for key in keys {
+        if v.get_view(key) is .None { return .Some("Missing key\n  at [\"$key\"]") }
+        if t3.provider.js.word(v, key) is .None { return .Some("Expected a non-blank string\n  at [\"$key\"]") }
+    }
+    .None
+}
+
+/// Answers a git, worktree, branch or diff method, or takes on a subscription. Git runs on the
+/// calling thread.
+pub fn handle(r: Repos, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw }
+{
+    if tag == t3.core.CANCEL { let _ = r.mail.send(Mail.Leave { to: to.clone() }); return .Unknown }
+    let keys = needed(tag) ?? return .Unknown
+    let v = t3.provider.js.parse(payload) ?? .Null
+    if problem(keys, v) is .Some(why) { return .Defect(why) }
+    if tag == "git.runStackedAction" {
+        r.git.run_action(v, to, out)
+        r.changed(t3.provider.js.text(v, "cwd"))
+        return .Streaming
+    }
+    if tag.starts_with("subscribe") {
+        let kind = Kind { branch_only: tag == "subscribeVcsBranch", files: !t3.provider.js.flag(v, "omitWorkingTreeFiles"), remote: t3.provider.js.opt_flag(v, "includeRemote") ?? true }
+        let _ = r.mail.send(Mail.Join { to: to.clone(), cwd: t3.provider.js.text(v, "cwd"), kind })
+        return .Streaming
+    }
+    match (try answer(r, tag, v)) { .Ok(json) => .Value(json), .Err(e) => .Fail(e.json) }
+}
+
+fn outside(r: Repos, cwd: str, op: str, what: str) needs { std.sys.Process, std.sys.Fs, sqlite.Raw } fails { Refused } {
+    let own_folder = real_root(r.server_cwd, true)
+    if own_folder is .Some(root) { if is_dir(cwd) && inside(real(cwd), root) { return } }
+    if !r.git.known(cwd) { fail plain_error("VcsRepositoryDetectionError", "ReviewService.$op", cwd, "Review $what cwd must stay within the configured workspace root.") }
+}
+
+fn answer(r: Repos, tag: str, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw } fails { Refused } {
+    let g = r.git
+    let cwd = t3.provider.js.text(v, "cwd")
+    let name = t3.provider.js.text(v, "refName")
+    match tag {
+        "vcs.listRefs" => return g.list_refs(v)?
+        "review.getBranchCommits" => { outside(r, cwd, "getBranchCommits", "commit list")?; return g.review_commits(cwd, t3.provider.js.word(v, "baseRef"))? }
+        "review.getDiffPreview" => { outside(r, cwd, "getDiffPreview", "diff preview")?; return g.review_preview(v)? }
+        "review.getDiffFileContents" => { outside(r, cwd, "getDiffFileContents", "diff file contents")?; return g.review_file(v)? }
+        "git.resolvePullRequest" | "git.preparePullRequestThread" => {
+            let o = t3.provider.js.Obj.new()
+            o.text("_tag", "SourceControlProviderError")
+            o.text("provider", "unknown")
+            o.text("operation", "getChangeRequest")
+            o.text("cwd", cwd)
+            o.text("reference", t3.provider.js.text(v, "reference"))
+            o.text("detail", "This server cannot read pull requests yet.")
+            fail Refused { json: o.done(), message: "This server cannot read pull requests yet." }
+        }
+        "vcs.refreshStatus" => {
+            let local_only = t3.provider.js.flag(v, "localOnly")
+            if !local_only { g.fetch_if_due(cwd) }
+            let l = g.local(cwd)?
+            let digest: Option<str> = if l.is_repo { g.refs_digest(cwd) } else { .None }
+            r.changed(cwd)
+            if t3.provider.js.flag(v, "omitResult") {
+                let o = t3.provider.js.Obj.new()
+                o.flag("omitted", true)
+                o.opt("refsDigest", digest)
+                return o.done()
+            }
+            return status_json(l, if l.is_repo { g.remote_state(cwd) } else { Remote {} }, digest)
+        }
+        "vcs.refreshBranch" => { r.changed(cwd); return "null" }
+        _ => {}
+    }
+    // Everything below changes the repository, so its subscribers hear of it even after a failure.
+    defer r.changed(cwd)
+    match tag {
+        "vcs.pull" => g.pull(cwd)?
+        "vcs.init" => {
+            let kind = t3.provider.js.word(v, "kind") ?? "git"
+            if kind != "git" && kind != "auto" {
+                let o = t3.provider.js.Obj.new()
+                o.text("_tag", "VcsUnsupportedOperationError")
+                o.text("operation", "VcsProvisioningService.initRepository")
+                o.text("kind", kind)
+                o.text("detail", "Only Git repositories are supported.")
+                fail Refused { json: o.done(), message: "Only Git repositories are supported." }
+            }
+            g.init(cwd)?
+            "null"
+        }
+        "vcs.createRef" => g.create_ref(cwd, name, .None, t3.provider.js.flag(v, "switchRef"))?
+        "vcs.switchRef" => g.switch_ref(cwd, name)?
+        "vcs.createWorktree" => g.create_worktree(cwd, name, t3.provider.js.word(v, "newRefName"), t3.provider.js.word(v, "baseRefName"), t3.provider.js.word(v, "path"))?
+        _ => {
+            let path = t3.provider.js.text(v, "path")
+            g.remove_worktree(cwd, path, t3.provider.js.flag(v, "force"))?
+            r.changed(path)
+            "null"
+        }
+    }
+}
