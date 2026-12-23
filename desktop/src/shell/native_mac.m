@@ -28,16 +28,37 @@ static void add(NSMenu *menu, NSInteger at, NSString *title, NSInteger tag, NSSt
     if (at < 0) [menu addItem:item]; else [menu insertItem:item atIndex:at];
 }
 
+// The top bar lies under AppKit's title bar, which takes every press there to drag the window. These
+// are the horizontal spans holding our controls; presses on them go to the view instead.
+enum { MAX_SPANS = 8 };
+static struct { float height, x0[MAX_SPANS], x1[MAX_SPANS]; uint32_t n; } g_strip;
+
+void t3_shell_strip_clear(float height) { g_strip.height = height; g_strip.n = 0; }
+
+void t3_shell_strip_add(float x0, float x1) {
+    if (g_strip.n == MAX_SPANS) return;
+    g_strip.x0[g_strip.n] = x0;
+    g_strip.x1[g_strip.n++] = x1;
+}
+
+static bool in_strip_control(NSPoint top_left) {
+    if (top_left.y < 0.0 || top_left.y >= g_strip.height) return false;
+    for (uint32_t i = 0; i < g_strip.n; i++) if (top_left.x >= g_strip.x0[i] && top_left.x < g_strip.x1[i]) return true;
+    return false;
+}
+
+static NSPoint content_point(NSWindow *win, NSPoint at) {
+    NSPoint pt = [win.contentView convertPoint:at fromView:nil];
+    return NSMakePoint(pt.x, win.contentView.isFlipped ? pt.y : win.contentView.bounds.size.height - pt.y);
+}
+
 // Posts the press at the pointer's place in the content view, in the host's 1/16-point units.
-static void post_right(NSWindow *win, NSPoint at) {
-    NSView *view = win.contentView;
-    if (!view) return;
-    NSPoint pt = [view convertPoint:at fromView:nil];
-    CGFloat y = view.isFlipped ? pt.y : view.bounds.size.height - pt.y;
-    int64_t x16 = llround(pt.x * 16.0), y16 = llround(y * 16.0);
+static void post_press(NSPoint pt, bool right) {
+    int64_t x16 = llround(pt.x * 16.0), y16 = llround(pt.y * 16.0);
     blood_ui_post_event(g_target.host, EV_MOVE, 0, x16, y16);
-    blood_ui_post_event(g_target.host, EV_DOWN, BUTTON_RIGHT, x16, y16);
-    blood_ui_post_event(g_target.host, EV_UP, BUTTON_RIGHT, x16, y16);
+    blood_ui_post_event(g_target.host, EV_DOWN, right ? BUTTON_RIGHT : 0, x16, y16);
+    // The host reports a left release itself, wherever it happens.
+    if (right) blood_ui_post_event(g_target.host, EV_UP, BUTTON_RIGHT, x16, y16);
 }
 
 void t3_shell_install(uint64_t host) {
@@ -72,9 +93,14 @@ void t3_shell_install(uint64_t host) {
             add(view, 6, @"Previous Thread", 7009, @"");
             [view insertItem:[NSMenuItem separatorItem] atIndex:7];
         }
-        g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown handler:^NSEvent *(NSEvent *e) {
-            if (!e.window) return e;
-            post_right(e.window, e.locationInWindow);
+        g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+            // Panels such as the folder picker keep their own clicks.
+            if (!e.window.contentView || !e.window.toolbar || [e.window isKindOfClass:NSPanel.class]) return e;
+            NSPoint pt = content_point(e.window, e.locationInWindow);
+            bool right = e.type == NSEventTypeRightMouseDown;
+            if (!right && !in_strip_control(pt)) return e;
+            if (!right && !e.window.isKeyWindow) [e.window makeKeyAndOrderFront:nil];
+            post_press(pt, right);
             return nil;
         }];
     }
@@ -92,17 +118,30 @@ float t3_shell_screen_height(void) {
     @autoreleasepool { return (float)NSScreen.screens.firstObject.frame.size.height; }
 }
 
-// For the live self-test: sends a real right-press NSEvent through the app, at content points.
-int32_t t3_shell_test_right_click(uint64_t host, float x, float y) {
+// For the live self-test: real mouse events at content points, and a menu item picked by title.
+int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) {
     @autoreleasepool {
-        (void)host;
+        if (!g_target || g_target.host != host) return 0;
         NSWindow *win = NSApp.windows.firstObject;
         if (!win) return 0;
         NSPoint at = NSMakePoint(x, win.contentView.bounds.size.height - y);
-        NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeRightMouseDown location:at modifierFlags:0
-                                       timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber
-                                         context:nil eventNumber:0 clickCount:1 pressure:1.0];
-        [NSApp postEvent:e atStart:NO];
+        NSEventType down = right ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown;
+        NSEventType up = right ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
+        for (int i = 0; i < 2; i++) {
+            [NSApp postEvent:[NSEvent mouseEventWithType:i ? up : down location:at modifierFlags:0
+                                              timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber
+                                                context:nil eventNumber:0 clickCount:1 pressure:i ? 0.0f : 1.0f] atStart:NO];
+        }
         return 1;
+    }
+}
+
+int32_t t3_shell_test_menu(uint32_t tag) {
+    @autoreleasepool {
+        for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
+            NSInteger at = [top.submenu indexOfItemWithTag:(NSInteger)tag];
+            if (at >= 0) { [top.submenu performActionForItemAtIndex:at]; return 1; }
+        }
+        return 0;
     }
 }
