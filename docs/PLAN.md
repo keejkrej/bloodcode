@@ -1,0 +1,77 @@
+# Plan and team contract
+
+bloodcode reimplements T3 Code's `t3` server/CLI and desktop app in Blood. It must replace them in
+place: same `~/.t3` files, same database, same flags, same wire protocol. The compatibility target is
+T3 `0.1.18-nightly.20261222.6627`: database migration 178, orchestration protocol 2.
+
+**The wire protocol is the seam.** The server must satisfy the official web client, and the desktop
+app must work against the official server. So each side is tested against the real thing, not
+against the other side's assumptions.
+
+## References (absolute paths, read-only)
+
+`R=/Volumes/SSD/mac-offload/workspace/personal/bloodcode/.ref`
+
+- `$R/t3code`: original source. Contracts in `packages/contracts/src`, internals in `docs/internals`.
+- `$R/blood`: Blood source, docs, `pkg/` and `apps/bterm` (a full `pkg/ui` app). Start with
+  `skills/blood/SKILL.md`, then `skills/blood/references/`.
+- `$R/fixtures/home`: a private copy of a real T3 home (327 threads). Copy it before writing to it.
+  Its contents are personal: never quote them in code, commits, tests, logs or reports.
+- `tools/oracle.sh PORT HOME`: the official server on an isolated home.
+- `tools/rpc.mjs ORIGIN PAIRING_TOKEN METHOD [JSON] [--ms N]`: prints raw frames from either server.
+- Official web client files: `/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/client`
+
+## Safety
+
+1. `~/.t3` is live: the T3 server running these agents uses it. Never write there, never start any
+   server against it, never open its database. Always pass an explicit test home.
+2. Never run a server that executes work (ours or the official one) on a copy of the fixture. It
+   could resume real threads in real checkouts. Use a fresh home; the fixture is for reads.
+3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name.
+4. Never print or commit tokens or secrets. Real provider calls: only a trivial prompt, in a temp
+   directory, on the cheapest model, a few times at most.
+5. Don't push, publish, or change files outside your checkout and temp directories.
+
+## Areas
+
+Edit only your own area. `core.blood` and `model.blood` are contracts: if one needs a change, make
+the smallest additive change and list it in your report.
+
+| Area | Owns |
+|---|---|
+| B1 server | `server/src/{main.blood,cli,http,rpc,auth,config}` |
+| B2 orchestration | `server/src/{store,orch}`, `server/schema` |
+| B3 providers | `server/src/{provider,vcs,terminal,files}` |
+| F1 client | `desktop/src/client`, `desktop/src/model` |
+| F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
+| F3 chat | `desktop/src/chat` |
+
+Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
+
+**Backend entry points.** Each area exposes one function that B1 calls for every request:
+
+`pub fn handle(tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>, ...) -> t3.core.Reply`
+
+It returns `.Unknown` for methods it doesn't own. An unsupported method is a typed failure or
+`Unknown request tag`, never a fake success. B2 sends `ProviderCommand` to B3 and receives
+`ProviderEvent`, both over channels.
+
+**Desktop entry points.** `client` turns server traffic into `model.Data` and carries out
+`model.Action`, on a worker that wakes the UI. `shell` draws the window and calls `chat.draw` for the
+open thread. Views never do I/O.
+
+## Working in Blood
+
+- `export PATH=$HOME/.blood/bin:$PATH BLOOD_JOBS=2`. Six agents share 10 cores and 16 GB.
+- Iterate with `blood test -k NAME path`, then `blood check` and `blood lint` on your area once at
+  the end. Split independent slow commands and run them side by side, each with its own `--db`.
+- `blood map --sig 'pkg.*'` and `blood show NAME` answer most API questions.
+- Traps kill the process: use fallible operations on anything from the network, disk or a provider.
+- `bsqlite` cannot open T3's database (FTS5 trigram). Use the `sqlite` package here.
+
+## Done means
+
+- Tests cover the behavior, with fixtures captured from the official server where one exists.
+- You ran it against the real counterpart and say exactly what you saw.
+- `docs/status/<area>.md` lists what works, what is missing compared with the original, and what
+  you did not verify. A gap written down is fine; a hidden one is not.
