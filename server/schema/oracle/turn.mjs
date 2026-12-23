@@ -1,5 +1,6 @@
 // Runs one real turn and records every frame both streams send while it runs.
 // usage: node turn.mjs ORIGIN TOKEN_FILE THREAD_ID OUT_FILE PROMPT [COMMAND_JSON_OVERRIDES] [interrupt]
+// It approves only the command in ALLOW, word for word, and declines everything else.
 import { writeFileSync } from "node:fs";
 import { bearer, connect } from "./client.mjs";
 
@@ -36,7 +37,7 @@ for (let i = 0; i < 60; i++) {
     if (request.status !== "pending") continue;
     const answer = await client.call("orchestration.dispatchCommand", {
       type: "runtime-request.respond", commandId: `${id}-${request.id}`, threadId,
-      requestId: request.id, decision: "accept",
+      requestId: request.id, decision: process.env.ALLOW && projection.turnItems.find((i) => i.requestId === request.id)?.prompt === process.env.ALLOW ? "accept" : "decline",
     });
     frames.push({ at: Date.now() - t0, from: "respond", item: answer });
   }
