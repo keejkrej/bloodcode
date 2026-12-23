@@ -13,6 +13,7 @@ def norm(value, key=""):
         if value[:1] in "{[":
             try: return norm(json.loads(value))
             except ValueError: pass
+        value = re.sub(r"(provider-session:[^ ]*):[0-9a-f-]{36}", r"\1:U", value)
         value = re.sub(r'/[^" ]*/(?=[a-z]-p\d)', "W/", value)
         return TIME.sub("T", value) if value != "2026-12-01T00:00:00.000Z" else value
     if isinstance(value, int) and value > 1_700_000_000_000: return "T"
