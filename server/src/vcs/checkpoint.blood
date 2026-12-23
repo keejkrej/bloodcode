@@ -1,0 +1,139 @@
+/// Snapshots of a whole folder, kept as commits on hidden refs. Taking one leaves the user's
+/// branch, index and files exactly as they were.
+namespace t3.vcs
+
+pub const CHECKPOINT_REFS: str = "refs/t3/orchestration-v2/checkpoints"
+const MAX_DIFF: u64 = 10_000_000
+/// Ends a diff that was cut short. Clients look for it.
+pub const TRUNCATED: str = "\n\n[truncated]"
+
+/// The ref of the `ordinal`-th checkpoint in a scope, as the original names it, so the checkpoints
+/// of existing threads are found.
+pub fn checkpoint_ref(scope_id: str, ordinal: u64) -> str {
+    let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(scope_id)))
+    "$CHECKPOINT_REFS/${std.enc.base64_str(own(hex[0..32]), .UrlNoPad)}/ordinal/$ordinal"
+}
+
+fn checkpoint_error(op: str, cwd: str, command: str, code: i64, detail: str) -> Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "VcsProcessExitError")
+    o.text("operation", op)
+    o.text("command", command)
+    o.text("cwd", cwd)
+    o.int("exitCode", code)
+    o.text("detail", detail)
+    Refused { json: o.done(), message: "VCS process failed in $op: $command ($cwd) exited with $code - $detail" }
+}
+
+fn checkpoint_run(g: Git, step: str, a: Ask) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let r = g.run(a)
+    if !r.ok() { fail checkpoint_error(a.op, a.cwd, "git $step", r.code, own(r.err.trim())) }
+    r.out
+}
+
+/// Only refs under T3 Code's own prefix, so a wrong id can never move or delete a branch.
+fn check_ref(op: str, cwd: str, name: str) fails { Refused } {
+    if !name.starts_with("$CHECKPOINT_REFS/") || name.contains("..") { fail checkpoint_error(op, cwd, "git update-ref", -1, "Not a checkpoint ref.") }
+}
+
+fn resolve_commit(g: Git, cwd: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    g.word(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$name^{commit}"])
+}
+
+pub fn Git.has_checkpoint(g: Git, cwd: str, name: str) -> bool needs { std.sys.Process, std.sys.Fs } { resolve_commit(g, cwd, name) is .Some(_) }
+
+/// Records every file under `cwd` that git does not ignore, untracked ones included.
+pub fn Git.capture_checkpoint(g: Git, cwd: str, name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Refused } {
+    let op = "GitVcsDriver.checkpoints.captureCheckpoint"
+    check_ref(op, cwd, name)?
+    let p = g.place(cwd) ?? fail checkpoint_error(op, cwd, "git rev-parse", 128, "The folder is not in a Git repository.")
+    let index = std.path.join(p.git_dir, random_name("t3-checkpoint-index-"))
+    defer drop_index(index)
+    // Starting from the real index saves hashing every unchanged file again.
+    if (try std.sys.Fs.read(std.path.join(p.git_dir, "index"))).ok() is .Some(bytes) {
+        if (try std.sys.Fs.write_atomic(index, bytes)).is_err() { fail checkpoint_error(op, cwd, "git add", -1, "Could not prepare a checkpoint index.") }
+    }
+    let env: Vec<str> = ["GIT_INDEX_FILE=$index", "GIT_AUTHOR_NAME=T3 Code", "GIT_AUTHOR_EMAIL=t3code@users.noreply.github.com", "GIT_COMMITTER_NAME=T3 Code", "GIT_COMMITTER_EMAIL=t3code@users.noreply.github.com"]
+    let add = hardened(["-c", "core.safecrlf=false", "add", "-A", "--", "."])
+    if !g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: add, env: env.clone(), seconds: 600 }).ok() {
+        // An unreadable file or an empty nested repository must not cost the whole checkpoint.
+        let r = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: hardened(["-c", "core.safecrlf=false", "add", "-A", "--ignore-errors", "--", "."]), env: env.clone(), seconds: 600 })
+        if r.code != 0 && r.code != 1 { fail checkpoint_error(op, cwd, "git add", r.code, own(r.err.trim())) }
+    }
+    let tree = own(checkpoint_run(g, "write-tree", Ask { op: op.clone(), cwd: cwd.clone(), args: ["write-tree"], env: env.clone(), seconds: 120 })?.trim())
+    let args: Vec<str> = ["commit-tree", tree]
+    if resolve_commit(g, cwd, "HEAD") is .Some(head) { args.push("-p"); args.push(head) }
+    args.push("-m")
+    args.push("t3 checkpoint ref=$name")
+    let commit = own(checkpoint_run(g, "commit-tree", Ask { op: op.clone(), cwd: cwd.clone(), args, env })?.trim())
+    let _ = checkpoint_run(g, "update-ref", Ask { op: op.clone(), cwd: cwd.clone(), args: ["update-ref", name.clone(), commit] })?
+}
+
+/// Puts the folder back as it was at a checkpoint, removing files made since. Ignored files stay.
+/// Answers `false`, having changed nothing, when there is no such checkpoint.
+pub fn Git.restore_checkpoint(g: Git, cwd: str, name: str, fallback_to_head: bool) -> bool needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.checkpoints.restoreCheckpoint"
+    check_ref(op, cwd, name)?
+    let found = resolve_commit(g, cwd, name)
+    if found is .None && fallback_to_head { found = resolve_commit(g, cwd, "HEAD") }
+    let commit = found ?? return false
+    let tracked = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["ls-files", "--cached", "--with-tree=$commit", "-z", "--", "."] })
+    // With nothing on either side `git restore` would complain that `.` matches no file.
+    if !tracked.out.is_empty() {
+        let _ = checkpoint_run(g, "restore", Ask { op: op.clone(), cwd: cwd.clone(), args: hardened(["restore", "--source", commit, "--worktree", "--staged", "--ignore-skip-worktree-bits", "--", "."]), seconds: 0 })?
+        // Restoring away the last file can take a folder inside the repository with it.
+        let _ = try std.sys.Fs.make_dir_all(cwd)
+    }
+    // Removing a new .gitignore uncovers the files it hid, so clean until nothing is left.
+    for _ in 0..4 {
+        let r = checkpoint_run(g, "clean", Ask { op: op.clone(), cwd: cwd.clone(), args: hardened(["clean", "-fd", "--", "."]), seconds: 0 })?
+        let _ = try std.sys.Fs.make_dir_all(cwd)
+        if !r.contains("Removing ") { break }
+    }
+    // What the user had staged is part of the old state; leave the files as plain changes.
+    let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: hardened(["reset", "--quiet", "--", "."]), seconds: 0 })
+    true
+}
+
+pub fn Git.delete_checkpoints(g: Git, cwd: str, names: Vec<str>) needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.checkpoints.deleteCheckpointRefs"
+    let input = ""
+    for n in names { check_ref(op, cwd, n)?; input.push("delete $n\0\0") }
+    if input.is_empty() { return }
+    if !g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["update-ref", "--stdin", "-z"], input: .Some(input) }).ok() {
+        // One locked ref stops the whole batch.
+        for n in names { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["update-ref", "-d", n.clone()] }) }
+    }
+}
+
+fn diff_args(from: str, to: str, formats: Vec<str>, ignore_whitespace: bool) -> Vec<str> {
+    let args = hardened(["-c", "diff.relative=false", "-c", "diff.suppressBlankEmpty=false", "diff"])
+    for f in formats { args.push(f.clone()) }
+    for a in ["--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"] { args.push(a.clone()) }
+    if ignore_whitespace { args.push("--ignore-all-space") }
+    args.push("$from^{commit}")
+    args.push("$to^{commit}")
+    args.push("--")
+    args
+}
+
+/// The patch between two checkpoints: a turn, or a whole thread from its first to its last.
+pub fn Git.checkpoint_diff(g: Git, cwd: str, from: str, to: str, ignore_whitespace: bool) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.checkpoints.diffCheckpoints"
+    check_ref(op, cwd, from)?
+    check_ref(op, cwd, to)?
+    let r = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: diff_args(from, to, ["--patch"], ignore_whitespace), limit: MAX_DIFF, seconds: 60 })
+    if r.cut { return "${r.out}$TRUNCATED" }
+    if !r.ok() { fail checkpoint_error(op, cwd, "git diff", r.code, "Checkpoint ref is unavailable for diff operation.") }
+    r.out
+}
+
+/// The files that differ between two checkpoints, with their line counts.
+pub fn Git.checkpoint_files(g: Git, cwd: str, from: str, to: str) -> Vec<FileStat> needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.checkpoints.diffCheckpoints"
+    check_ref(op, cwd, from)?
+    check_ref(op, cwd, to)?
+    let r = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: diff_args(from, to, ["--raw", "--numstat", "-z"], false), limit: MAX_DIFF, seconds: 60 })
+    if !r.ok() { fail checkpoint_error(op, cwd, "git diff", r.code, "Checkpoint ref is unavailable for diff operation.") }
+    parse_numstat(r.out)
+}

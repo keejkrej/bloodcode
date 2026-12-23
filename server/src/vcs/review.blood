@@ -1,0 +1,294 @@
+/// The changes a person reviews: uncommitted ones, the whole branch, or one commit.
+namespace t3.vcs
+
+const MAX_PATCH: u64 = 120_000
+const MAX_FILE_PATCH: u64 = 1_048_576
+const MAX_COMMITS: u64 = 100
+
+/// The arguments every review diff starts with.
+fn review_args(formats: Vec<str>, ignore_whitespace: bool) -> Vec<str> {
+    let args = hardened(["-c", "diff.suppressBlankEmpty=false", "diff"])
+    for a in ["--find-renames", "--no-color", "--no-ext-diff", "--no-textconv", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"] { args.push(a.clone()) }
+    for f in formats { args.push(f.clone()) }
+    if ignore_whitespace { args.push("--ignore-all-space") }
+    args
+}
+
+@derive(Eq, Show)
+struct Patch { text: str = "", cut: bool = false, files: Vec<FileStat> = [] }
+
+fn file_json(f: FileStat, print: Option<str>) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("path", f.path)
+    o.raw("previousPath", null_or(f.previous))
+    if !f.change.is_empty() { o.text("changeType", f.change) }
+    o.int("additions", f.added)
+    o.int("deletions", f.removed)
+    o.opt("fingerprint", print)
+    o.done()
+}
+
+/// One comparison: `from` against the working tree, or against the commit `to`.
+@derive(Eq, Show)
+struct Compare { root: str, from: str, to: Option<str> = .None, paths: Vec<str> = [], spaces: bool = false, index: Option<str> = .None, patch: bool = true, limit: u64 = 120_000 }
+
+fn compare_env(c: Compare) -> Vec<str> {
+    let env: Vec<str> = ["GIT_OPTIONAL_LOCKS=0"]
+    if c.index is .Some(i) { env.push("GIT_INDEX_FILE=$i") }
+    env
+}
+
+fn push_range(mut args: Vec<str>, c: Compare) {
+    args.push(c.from.clone())
+    if c.to is .Some(t) { args.push(t.clone()) }
+    args.push("--")
+    for p in c.paths { args.push(":(top,literal)$p") }
+}
+
+fn read_patch(g: Git, c: Compare) -> Patch needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let op = "GitVcsDriver.getReviewDiffPreview"
+    let stat = review_args(["--raw", "--numstat", "-z"], c.spaces)
+    push_range(mut stat, c)
+    let listed = g.must(Ask { op: op.clone(), cwd: c.root.clone(), args: stat, env: compare_env(c), seconds: 60 }, "git diff failed")?
+    let out = Patch { files: parse_numstat(listed) }
+    if !c.patch { return out }
+    let args = review_args(["--patch"], c.spaces)
+    push_range(mut args, c)
+    let ask = Ask { op: op.clone(), cwd: c.root.clone(), args, env: compare_env(c), limit: c.limit, seconds: 60 }
+    let r = g.run(ask)
+    if !r.ok() && !r.cut { fail failure(ask, r, "git diff failed") }
+    out.text = r.out.clone()
+    out.cut = r.cut
+    out
+}
+
+/// Identifies one file's content on both sides, so a client can keep the patch it already has.
+fn fingerprint(root: str, f: FileStat, from: str) -> Option<str> needs { std.sys.Fs } {
+    let path = std.path.join(root, f.path)
+    let s = (try std.sys.Fs.stat(path)).ok()
+    let now = if s is .Some(x) { "${x.len}-${x.modified}" } else { "gone" }
+    let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$from\0${f.previous ?? f.path}\0${f.path}\0${f.change}\0$now")))
+    .Some(own(hex[0..32]))
+}
+
+/// What a source is, beside its patch.
+@derive(Eq, Show)
+struct Source { id: str, kind: str, title: str, subject: str = "", base: Option<str> = .None, head: Option<str> = .None, merge_base: Option<str> = .None }
+
+fn source_json(s: Source, p: Patch, root: str, prints: Option<str>, deferred: bool) -> str needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    for f in p.files { files.push(file_json(f, if prints is .Some(from) { fingerprint(root, f, from) } else { .None })) }
+    let list = t3.provider.js.array(files)
+    let o = t3.provider.js.Obj.new()
+    o.text("id", s.id)
+    o.text("kind", s.kind)
+    o.text("title", s.title)
+    if !s.subject.is_empty() { o.text("commitSubject", s.subject) }
+    o.raw("baseRef", null_or(s.base))
+    o.raw("headRef", null_or(s.head))
+    o.opt("mergeBase", s.merge_base)
+    o.text("diff", p.text)
+    o.text("diffHash", std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("[${t3.provider.js.q(p.text)},$list]"))))
+    o.flag("truncated", p.cut)
+    if deferred { o.flag("patchesDeferred", true) }
+    o.raw("files", list)
+    o.done()
+}
+
+fn review_commit_error(cwd: str, detail: str) -> Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitCommandError")
+    o.text("operation", "GitVcsDriver.reviewCommit")
+    o.text("command", "git cat-file")
+    o.text("cwd", cwd)
+    o.text("detail", detail)
+    Refused { json: o.done(), message: "Git command failed in GitVcsDriver.reviewCommit ($cwd): $detail" }
+}
+
+fn is_oid(s: str) -> bool {
+    if s.len() != 40 && s.len() != 64 { return false }
+    for b in std.bytes.of_str(s) { if !std.text.is_ascii_hexdigit(b) { return false } }
+    true
+}
+
+/// A commit's id and what it is compared with: its first parent, or nothing at all.
+fn commit_range(g: Git, cwd: str, sha: str) -> (str, str) needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    if !is_oid(sha) { fail review_commit_error(cwd, "Selected commit is invalid or no longer available.") }
+    let raw = g.run(Ask { op: "GitVcsDriver.reviewCommit.parents", cwd: cwd.clone(), args: ["cat-file", "commit", sha.clone()] })
+    if !raw.ok() { fail review_commit_error(cwd, "Selected commit is invalid or no longer available.") }
+    let lines = raw.out.split("\n")
+    if lines.len() > 1 && lines[1].starts_with("parent ") {
+        let parent = own(lines[1][7..lines[1].len()])
+        if !g.run(Ask { op: "GitVcsDriver.reviewCommit.parent", cwd: cwd.clone(), args: ["cat-file", "-e", "$parent^{commit}"] }).ok() { fail review_commit_error(cwd, "Selected commit's parent is not available locally.") }
+        return (std.text.lower(sha), parent)
+    }
+    (std.text.lower(sha), g.word(cwd, ["hash-object", "-t", "tree", "/dev/null"]) ?? fail review_commit_error(cwd, "Selected commit is invalid or no longer available."))
+}
+
+/// The branch's base, and the commit both share. Without one, uncommitted changes are all there is.
+fn merge_base(g: Git, cwd: str, branch: Option<str>, wanted: Option<str>) -> (Option<str>, str) needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let base: Option<Base> = if wanted is .Some(w) {
+        refuse_option("GitVcsDriver.resolveReviewMergeBase", cwd, w)?
+        .Some(comparison(g, cwd, w) ?? Base { name: w.clone(), full: if ref_exists(g, cwd, "refs/heads/$w") { "refs/heads/$w" } else { w.clone() } })
+    } else if branch is .Some(b) { base_of(g, cwd, b, remote_names(g, cwd), true) } else { .None }
+    let b = base ?? return (.None, "HEAD")
+    if g.word(cwd, ["merge-base", "--end-of-options", b.full.clone(), "HEAD"]) is .Some(m) { return (.Some(b.name.clone()), m) }
+    if wanted is .None && resolve_commit(g, cwd, "HEAD") is .None { return (.None, "HEAD") }
+    fail command_error("GitVcsDriver.resolveReviewMergeBase", cwd, .Some(4), "Could not find a common commit between '${b.name}' and HEAD.")
+}
+
+fn first_line(s: str, max: u64) -> str {
+    let out = ""
+    for ch in s.chars() { if ch == '\n' || out.len() >= max { break }; out.push_scalar(ch) }
+    own(out.trim())
+}
+
+/// `review.getBranchCommits`.
+pub fn Git.review_commits(g: Git, cwd: str, base: Option<str>) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let empty = r#"{"commits":[],"truncated":false}"#
+    let p = g.place(cwd) ?? return empty
+    if resolve_commit(g, p.root, "HEAD") is .None { return empty }
+    let (_, from) = merge_base(g, p.root, g.word(p.root, ["symbolic-ref", "--quiet", "--short", "HEAD"]), base)?
+    let raw = g.must(Ask { op: "GitVcsDriver.getReviewBranchCommits", cwd: p.root.clone(), args: ["log", "-z", "--no-notes", "--no-show-signature", "--encoding=UTF-8", "--format=%H%x00%s%x00%cI", "--max-count=${MAX_COMMITS + 1}", "$from..HEAD"] }, "Could not read branch commit metadata.")?
+    let f = raw.split("\0")
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i + 2 < f.len() {
+        if is_oid(f[i]) { out.push("{\"sha\":${t3.provider.js.q(f[i])},\"subject\":${t3.provider.js.q(first_line(f[i + 1], 300))},\"committedAt\":${t3.provider.js.q(f[i + 2])}}") }
+        i += 3
+    }
+    let more = out.len() > MAX_COMMITS
+    if more { let _ = try out.pop() }
+    "{\"commits\":${t3.provider.js.array(out)},\"truncated\":$more}"
+}
+
+fn preview(cwd: str, sources: Vec<str>, extra: str) -> str needs { std.sys.Clock } {
+    "{\"cwd\":${t3.provider.js.q(cwd)},\"generatedAt\":\"${t3.provider.iso_now()}\",\"sources\":${t3.provider.js.array(sources)}$extra}"
+}
+
+/// `review.getDiffPreview`.
+pub fn Git.review_preview(g: Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Refused } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let p = g.place(cwd) ?? return preview(cwd, [], "")
+    let spaces = t3.provider.js.flag(v, "ignoreWhitespace")
+    let prints = t3.provider.js.flag(v, "includeFileFingerprints")
+    let meta = t3.provider.js.flag(v, "metadataOnly")
+    let named = t3.provider.js.list(v, "files")
+    let one = t3.provider.js.sub(v, "file")
+    if !one.is_null() { named = [one.clone()] }
+    let single = named.len() > 0
+    let want_patch = !meta || single
+    let limit = if single { MAX_FILE_PATCH } else { MAX_PATCH }
+    if t3.provider.js.word(v, "commitSha") is .Some(sha) {
+        let (id, parent) = commit_range(g, p.root, sha)?
+        let paths: Vec<str> = []
+        for f in named { push_paths(mut paths, f) }
+        let patch = read_patch(g, Compare { root: p.root.clone(), from: parent.clone(), to: .Some(id.clone()), paths, spaces, patch: want_patch, limit })?
+        let subject = first_line(g.word(p.root, ["show", "-s", "--no-notes", "--no-show-signature", "--encoding=UTF-8", "--format=%s", id.clone()]) ?? "", 300)
+        let s = Source { id: id.clone(), kind: "commit", title: "Commit ${own(id[0..7])}", subject, base: .Some(parent), head: .Some(id) }
+        return preview(cwd, [source_json(s, patch, p.root, .None, !want_patch)], "")
+    }
+    let kind = t3.provider.js.word(if single { named[0] } else { v }, "sourceKind") ?? ""
+    let tracked_only = t3.provider.js.flag(v, "trackedOnly")
+    let index: Option<str> = if tracked_only { .None } else { untracked_index(g, p) }
+    let made = try review_sources(g, p, v, named, kind, index, Compare { root: p.root.clone(), from: "HEAD", spaces, index: index.clone(), patch: want_patch, limit }, prints)
+    if index is .Some(i) { drop_index(i) }
+    let sources = made?
+    // Reading only tracked files is a quick first answer; the client then asks for the rest.
+    preview(cwd, sources, if tracked_only { ",\"incomplete\":true" } else { "" })
+}
+
+fn push_paths(mut paths: Vec<str>, f: std.json.Value) {
+    paths.push(t3.provider.js.text(f, "path"))
+    if t3.provider.js.opt_text(f, "previousPath") is .Some(old) { paths.push(old) }
+}
+
+fn review_sources(g: Git, p: Place, v: std.json.Value, named: Vec<std.json.Value>, kind: str, _index: Option<str>, base: Compare, prints: bool) -> Vec<str> needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let out: Vec<str> = []
+    // One answer for the whole comparison, or one for each file asked about.
+    let groups: Vec<Vec<str>> = []
+    for f in named { let g2: Vec<str> = []; push_paths(mut g2, f); groups.push(g2) }
+    if groups.len() == 0 { groups.push([]) }
+    let head = resolve_commit(g, p.root, "HEAD")
+    if kind != "branch-range" {
+        for paths in groups {
+            let c = base.clone()
+            c.paths = paths.clone()
+            // Before the first commit there is no HEAD; compare with nothing.
+            c.from = head.clone() ?? g.word(p.root, ["hash-object", "-t", "tree", "/dev/null"]) ?? "HEAD"
+            let patch = read_patch(g, c)?
+            let s = Source { id: "working-tree", kind: "working-tree", title: "Uncommitted", base: .Some("HEAD") }
+            out.push(source_json(s, patch, p.root, if prints { .Some(c.from.clone()) } else { .None }, !c.patch))
+        }
+    }
+    if kind != "working-tree" {
+        let branch = g.word(p.root, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        let (name, from) = if t3.provider.js.word(v, "mergeBase") is .Some(m) && (is_oid(m) || m == "HEAD") { (t3.provider.js.word(v, "baseRef"), m) } else { merge_base(g, p.root, branch, t3.provider.js.word(v, "baseRef"))? }
+        if head is .None { return out }
+        for paths in groups {
+            let c = base.clone()
+            c.paths = paths.clone()
+            c.from = from.clone()
+            let patch = read_patch(g, c)?
+            let s = Source { id: "branch-range", kind: "branch-range", title: if name is .Some(n) { "Changes vs $n" } else { "Changes" }, base: name.clone(), head: .Some(branch.clone() ?? "HEAD"), merge_base: .Some(from.clone()) }
+            out.push(source_json(s, patch, p.root, if prints { .Some(from.clone()) } else { .None }, !c.patch))
+        }
+    }
+    out
+}
+
+fn file_error(step: str, command: str, cwd: str, detail: str) -> Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitCommandError")
+    o.text("operation", "GitVcsDriver.getReviewDiffFileContents.$step")
+    o.text("command", command)
+    o.text("cwd", cwd)
+    o.text("detail", detail)
+    Refused { json: o.done(), message: "Git command failed in GitVcsDriver.getReviewDiffFileContents.$step ($cwd): $detail" }
+}
+
+fn at_revision(g: Git, cwd: str, rev: str, path: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let ask = Ask { op: "GitVcsDriver.getReviewDiffFileContents.revision", cwd: cwd.clone(), args: ["cat-file", "blob", "$rev:$path"], limit: MAX_FILE_PATCH }
+    let r = g.run(ask)
+    if r.cut { fail file_error("revision", "git cat-file", cwd, "Diff file '$path' is too large to expand.") }
+    if !r.ok() { fail failure(ask, r, "Could not read '$path' at the compared revision.") }
+    r.out
+}
+
+/// Reads a file of the working tree, refusing any path that leaves it, through `..` or a link.
+fn in_worktree(root: str, cwd: str, path: str) -> str needs { std.sys.Fs } fails { Refused } {
+    let full = (try std.sys.Fs.resolve(std.path.join(root, path))).ok() ?? ""
+    if path.starts_with("/") || !full.starts_with("$root/") { fail file_error("workingTree.path.resolve", "path.resolve", cwd, "Diff file '$path' resolves outside the review workspace.") }
+    let text = (try std.sys.Fs.read_text(full)).ok() ?? fail file_error("workingTree.read", "readFile", cwd, "Could not read '$path' in the working tree.")
+    if text.len() > MAX_FILE_PATCH { fail file_error("workingTree.read", "readFile", cwd, "Diff file '$path' is too large to expand.") }
+    text
+}
+
+/// `review.getDiffFileContents`: both sides of one file, for showing unchanged lines.
+pub fn Git.review_file(g: Git, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs } fails { Refused } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let p = g.place(cwd) ?? fail plain_error("VcsUnsupportedOperationError", "ReviewService.getDiffFileContents", cwd, "Unchanged diff expansion currently requires a Git repository.")
+    let kind = t3.provider.js.text(v, "sourceKind")
+    let change = t3.provider.js.text(v, "changeType")
+    let base = t3.provider.js.word(v, "baseRef")
+    let old_path = t3.provider.js.text(v, "oldPath")
+    let new_path = t3.provider.js.text(v, "newPath")
+    if base is .Some(b) { refuse_option("GitVcsDriver.getReviewDiffFileContents", cwd, b)? }
+    let old = ""
+    let new = ""
+    if kind == "commit" {
+        let head = t3.provider.js.word(v, "headRef") ?? fail file_error("commit", "git cat-file", cwd, "Selected commit is no longer available.")
+        let (sha, parent) = commit_range(g, cwd, head)?
+        if !same(base, parent) { fail file_error("commit", "git cat-file", cwd, "Selected commit changed. Refresh the comparison.") }
+        if change != "new" { old = at_revision(g, p.root, parent, old_path)? }
+        if change != "deleted" { new = at_revision(g, p.root, sha, new_path)? }
+    } else {
+        // The new side comes first: a path outside the folder is refused before git sees it.
+        if change != "deleted" { new = in_worktree(p.root, cwd, new_path)? }
+        if change != "new" {
+            let from = if kind == "working-tree" { base ?? "HEAD" } else { merge_base(g, p.root, .None, base)?.1 }
+            old = at_revision(g, p.root, from, old_path)?
+        }
+    }
+    "{\"oldContents\":${t3.provider.js.q(old)},\"newContents\":${t3.provider.js.q(new)}}"
+}

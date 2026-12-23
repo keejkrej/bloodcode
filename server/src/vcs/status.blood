@@ -1,0 +1,403 @@
+/// What a checkout looks like: its branch, its uncommitted files, and how it compares with its
+/// upstream and with the branch it will be merged into.
+namespace t3.vcs
+
+/// Where a folder sits in its repository.
+@derive(Eq, Show)
+pub struct Place {
+    pub root: str
+    pub git_dir: str
+    pub common_dir: str
+    pub at_root: bool
+}
+
+/// `None` when the folder is missing or in no repository.
+pub fn Git.place(g: Git, cwd: str) -> Option<Place> needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(Ask { op: "GitVcsDriver.resolveRepositoryPaths", cwd: cwd.clone(), args: ["rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir", "--show-prefix"] })
+    if !r.ok() { return .None }
+    let lines = r.out.split("\n")
+    if lines.len() < 4 { return .None }
+    let common = own(lines[2])
+    .Some(Place { root: own(lines[0]), git_dir: own(lines[1]), common_dir: (try std.sys.Fs.resolve(common)).ok() ?? common, at_root: lines[3].is_empty() })
+}
+
+@derive(Eq, Show)
+pub struct FileStat { pub path: str, pub previous: Option<str> = .None, pub change: str = "", pub added: i64 = 0, pub removed: i64 = 0 }
+
+/// The branch a feature branch is compared with: how people write it, and its full ref.
+@derive(Eq, Show)
+pub struct Base { pub name: str, pub full: str }
+
+@derive(Eq, Show)
+pub struct Totals { pub base: Option<str>, pub added: i64, pub removed: i64 }
+
+@derive(Eq, Show)
+pub struct Local {
+    pub is_repo: bool = false
+    pub has_remote: bool = false
+    pub is_default: bool = false
+    pub branch: Option<str> = .None
+    pub head: Option<str> = .None
+    pub dirty: bool = false
+    pub root: Option<str> = .None
+    pub files: Vec<FileStat> = []
+    pub added: i64 = 0
+    pub removed: i64 = 0
+    pub totals: Option<Totals> = .None
+}
+
+@derive(Eq, Show)
+pub struct Remote {
+    pub branch: Option<str> = .None
+    pub upstream: Option<str> = .None
+    pub ahead: i64 = 0
+    pub behind: i64 = 0
+    pub ahead_of_default: i64 = 0
+    pub is_default: bool = false
+}
+
+fn null_or(v: Option<str>) -> str { if v is .Some(s) { t3.provider.js.q(s) } else { "null" } }
+
+fn local_fields(mut o: t3.provider.js.Obj, l: Local, with_files: bool) {
+    o.flag("isRepo", l.is_repo)
+    o.flag("hasPrimaryRemote", l.has_remote)
+    o.flag("isDefaultRef", l.is_default)
+    o.raw("refName", null_or(l.branch))
+    o.opt("headSha", l.head)
+    o.flag("hasWorkingTreeChanges", l.dirty)
+    let w = t3.provider.js.Obj.new()
+    w.opt("rootPath", l.root)
+    let files: Vec<str> = []
+    if with_files {
+        for f in l.files { files.push("{\"path\":${t3.provider.js.q(f.path)},\"insertions\":${f.added},\"deletions\":${f.removed}}") }
+    }
+    w.raw("files", t3.provider.js.array(files))
+    w.int("insertions", l.added)
+    w.int("deletions", l.removed)
+    o.raw("workingTree", w.done())
+    if l.totals is .Some(t) { o.raw("branchChanges", "{\"baseRef\":${null_or(t.base)},\"insertions\":${t.added},\"deletions\":${t.removed}}") }
+}
+
+fn remote_fields(mut o: t3.provider.js.Obj, r: Remote) {
+    o.flag("hasUpstream", r.upstream is .Some(_))
+    o.int("aheadCount", r.ahead)
+    o.int("behindCount", r.behind)
+    o.int("aheadOfDefaultCount", r.ahead_of_default)
+    o.raw("pr", "null")
+}
+
+/// `VcsStatusLocalResult`. A client that only shows totals leaves out the file list.
+pub fn Local.json(l: Local, with_files: bool) -> str {
+    let o = t3.provider.js.Obj.new()
+    local_fields(mut o, l, with_files)
+    o.done()
+}
+
+/// `VcsStatusRemoteResult`. `revision` grows whenever this server saw the refs move.
+pub fn Remote.json(r: Remote, revision: i64) -> str {
+    let o = t3.provider.js.Obj.new()
+    remote_fields(mut o, r)
+    if revision > 0 { o.int("refsRevision", revision) }
+    o.done()
+}
+
+/// `VcsRefreshStatusResult`.
+pub fn status_json(l: Local, r: Remote, digest: Option<str>) -> str {
+    let o = t3.provider.js.Obj.new()
+    local_fields(mut o, l, true)
+    remote_fields(mut o, r)
+    o.opt("refsDigest", digest)
+    o.done()
+}
+
+/// Whether an optional name is this one.
+fn same(a: Option<str>, b: str) -> bool { if a is .Some(x) { x == b } else { false } }
+
+fn number(s: str) -> i64 { (try std.num.parse_i64(s)).ok() ?? 0 }
+
+/// Reads `git diff --raw --numstat -z`, or `--numstat -z` alone.
+pub fn parse_numstat(out: str) -> Vec<FileStat> {
+    let fields = records(out)
+    let changes: Map<str, str> = Map.new()
+    let files: Vec<FileStat> = []
+    let i: u64 = 0
+    while i < fields.len() {
+        let f = fields[i].clone()
+        i += 1
+        if f.starts_with(":") {
+            let parts = f.split(" ")
+            let status = own(parts[parts.len() - 1])
+            let renamed = status.starts_with("R") || status.starts_with("C")
+            if renamed { i += 1 }
+            if i >= fields.len() { break }
+            let kind = if status.starts_with("A") { "new" } else if status.starts_with("D") { "deleted" } else if status == "R100" || status == "C100" { "rename-pure" } else if renamed { "rename-changed" } else { "change" }
+            changes.insert(fields[i].clone(), kind)
+            i += 1
+            continue
+        }
+        let parts = std.text.splitn(f, "\t", 3)
+        if parts.len() < 3 { continue }
+        let previous: Option<str> = .None
+        let path = own(parts[2])
+        if path.is_empty() {
+            if i + 1 >= fields.len() { break }
+            previous = .Some(fields[i].clone())
+            path = fields[i + 1].clone()
+            i += 2
+        }
+        files.push(FileStat { change: changes.lookup(path) ?? "", path, previous, added: number(parts[0]), removed: number(parts[1]) })
+    }
+    files
+}
+
+/// What `git status --porcelain=2 --branch -z` says.
+@derive(Eq, Show)
+struct Porcelain { head: Option<str> = .None, branch: Option<str> = .None, changed: Vec<str> = [], untracked: bool = false }
+
+fn after_fields(line: str, n: u64) -> str {
+    let parts = std.text.splitn(line, " ", n + 1)
+    if parts.len() == n + 1 { own(parts[n]) } else { "" }
+}
+
+fn parse_porcelain(out: str) -> Porcelain {
+    let p = Porcelain {}
+    let lines = records(out)
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if line.starts_with("# branch.oid ") {
+            let oid = after_fields(line, 2)
+            if oid != "(initial)" { p.head = .Some(oid) }
+        } else if line.starts_with("# branch.head ") {
+            let name = after_fields(line, 2)
+            if name != "(detached)" && name != "(unknown)" { p.branch = .Some(name) }
+        } else if line.starts_with("1 ") { p.changed.push(after_fields(line, 8)) }
+        else if line.starts_with("2 ") {
+            p.changed.push(after_fields(line, 9))
+            // The old name follows; keeping it lets a commit of only some files take the removal.
+            if i < lines.len() { p.changed.push(lines[i].clone()) }
+            i += 1
+        } else if line.starts_with("u ") { p.changed.push(after_fields(line, 10)) }
+        else if line.starts_with("? ") {
+            p.changed.push(after_fields(line, 1))
+            p.untracked = true
+        }
+    }
+    p
+}
+
+fn config(g: Git, cwd: str, key: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } { g.word(cwd, ["config", "--get", key.clone()]) }
+
+fn ref_exists(g: Git, cwd: str, full: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    g.run(Ask { op: "GitVcsDriver.branchExists", cwd: cwd.clone(), args: ["show-ref", "--verify", "--quiet", full.clone()] }).ok()
+}
+
+pub fn remote_names(g: Git, cwd: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(Ask { op: "GitVcsDriver.listRemoteNames", cwd: cwd.clone(), args: ["remote"] })
+    let out: Vec<str> = []
+    if r.ok() { for line in r.out.split("\n") { if !line.trim().is_empty() { out.push(own(line.trim())) } } }
+    out
+}
+
+/// `origin`, or the first remote when there is none of that name.
+pub fn primary_remote(names: Vec<str>) -> Option<str> {
+    if names.contains("origin") { return .Some("origin") }
+    if names.len() > 0 { .Some(names[0].clone()) } else { .None }
+}
+
+fn default_of(g: Git, cwd: str, remote: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // Unlike `symbolic-ref` this fails when the branch it points at is gone.
+    let full = g.word(cwd, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "refs/remotes/$remote/HEAD"]) ?? return .None
+    let prefix = "refs/remotes/$remote/"
+    if full.starts_with(prefix) && full != "${prefix}HEAD" { .Some(own(full[prefix.len()..full.len()])) } else { .None }
+}
+
+pub fn default_branch(g: Git, cwd: str, remotes: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let r = primary_remote(remotes) ?? return .None
+    default_of(g, cwd, r)
+}
+
+fn is_default_name(branch: Option<str>, base: Option<str>) -> bool {
+    let b = branch ?? return false
+    if base is .Some(d) { b == d } else { b == "main" || b == "master" }
+}
+
+/// A base written by a person or by `gh`: a full ref, or `remote/branch`.
+fn comparison(g: Git, cwd: str, base: str) -> Option<Base> needs { std.sys.Process, std.sys.Fs } {
+    let full = if base.starts_with("refs/heads/") || base.starts_with("refs/remotes/") { base.clone() } else if base.contains("/") && !base.starts_with("refs/") { "refs/remotes/$base" } else { return .None }
+    if ref_exists(g, cwd, full) { .Some(Base { name: base.clone(), full }) } else { .None }
+}
+
+fn tracked_remote(g: Git, cwd: str, branch: str) -> Option<Base> needs { std.sys.Process, std.sys.Fs } {
+    let full = g.word(cwd, ["rev-parse", "--symbolic-full-name", "$branch@{upstream}"]) ?? return .None
+    if !full.starts_with("refs/remotes/") { return .None }
+    .Some(Base { name: own(full["refs/remotes/".len()..full.len()]), full })
+}
+
+/// The branch `branch` will be merged into: what it was created from when T3 Code or `gh` wrote
+/// that down, else the remote's default branch, else `main` or `master`.
+/// `own_remote` lets a default branch be compared with its own copy on the remote.
+pub fn base_of(g: Git, cwd: str, branch: str, remotes: Vec<str>, own_remote: bool) -> Option<Base> needs { std.sys.Process, std.sys.Fs } {
+    if like_option(branch) { return .None }
+    if config(g, cwd, "branch.$branch.t3-merge-base-ref") is .Some(saved) {
+        if saved.starts_with("refs/") && comparison(g, cwd, saved) is .Some(b) {
+            let short = if saved.starts_with("refs/remotes/") { own(saved["refs/remotes/".len()..saved.len()]) } else { saved.clone() }
+            return .Some(Base { name: if ref_exists(g, cwd, "refs/heads/$short") { saved } else { short }, full: b.full })
+        }
+    }
+    // The second key is where older versions, and `gh`, keep it.
+    let wanted = config(g, cwd, "branch.$branch.t3-merge-base") ?? config(g, cwd, "branch.$branch.gh-merge-base") ?? ""
+    if !wanted.is_empty() {
+        if comparison(g, cwd, wanted) is .Some(b) { return .Some(b) }
+        if wanted != branch && !like_option(wanted) && tracked_remote(g, cwd, wanted) is .Some(b) { return .Some(b) }
+    }
+    let remote = primary_remote(remotes)
+    let candidates: Vec<str> = [wanted]
+    if remote is .Some(r) { candidates.push(default_of(g, cwd, r) ?? "") }
+    candidates.push("main")
+    candidates.push("master")
+    for c in candidates {
+        let name = if remote is .Some(r) && c.starts_with("$r/") { own(c[r.len() + 1..c.len()]) } else { c.clone() }
+        if name.is_empty() { continue }
+        if name == branch {
+            if !own_remote { continue }
+            if tracked_remote(g, cwd, branch) is .Some(b) { return .Some(b) }
+            if remote is .Some(r) && ref_exists(g, cwd, "refs/remotes/$r/$name") { return .Some(Base { name: "$r/$name", full: "refs/remotes/$r/$name" }) }
+            continue
+        }
+        if remote is .Some(r) && ref_exists(g, cwd, "refs/remotes/$r/$name") { return .Some(Base { name: "$r/$name", full: "refs/remotes/$r/$name" }) }
+        if ref_exists(g, cwd, "refs/heads/$name") { return .Some(Base { name, full: "refs/heads/$name" }) }
+    }
+    .None
+}
+
+fn count_ahead(g: Git, cwd: str, base: Option<Base>) -> i64 needs { std.sys.Process, std.sys.Fs } {
+    let b = base ?? return 0
+    number(g.word(cwd, ["rev-list", "--count", "--end-of-options", "${b.full}..HEAD"]) ?? "0")
+}
+
+const MAX_UNTRACKED: u64 = 5000
+
+fn random_name(prefix: str) -> str needs { std.sys.Random } {
+    let raw = (try std.sys.Random.bytes(8)).ok() ?? []
+    "$prefix${std.enc.hex_str(raw)}"
+}
+
+/// A copy of the index that also lists the untracked files, so one diff shows them as new.
+/// Remove it with [[drop_index]]. `None` when there are none, or too many to show.
+pub fn untracked_index(g: Git, p: Place) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let listed = g.run(Ask { op: "GitVcsDriver.listUntracked", cwd: p.root.clone(), args: hardened(["ls-files", "--others", "--exclude-standard", "-z"]) })
+    let paths = records(listed.out).filter({ f => !f.ends_with("/") })
+    if !listed.ok() || paths.len() == 0 || paths.len() > MAX_UNTRACKED { return .None }
+    let copy = std.path.join(p.git_dir, random_name("t3-index-"))
+    if (try std.sys.Fs.read(std.path.join(p.git_dir, "index"))).ok() is .Some(bytes) {
+        if (try std.sys.Fs.write_atomic(copy, bytes)).is_err() { return .None }
+    }
+    let added = g.run(Ask {
+        op: "GitVcsDriver.addUntracked", cwd: p.root.clone(), args: hardened(["--literal-pathspecs", "add", "--intent-to-add", "--ignore-errors", "--pathspec-from-file=-", "--pathspec-file-nul"])
+        input: .Some("${std.text.join(paths, "\0")}\0"), env: ["GIT_INDEX_FILE=$copy"]
+    })
+    if !added.ok() { drop_index(copy); return .None }
+    .Some(copy)
+}
+
+pub fn drop_index(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+    let _ = try std.sys.Fs.remove("$path.lock")
+}
+
+/// Lines changed since the merge base, counting uncommitted and untracked files.
+fn branch_totals(g: Git, p: Place, l: Local, base: Option<Base>, untracked: bool) -> Option<Totals> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let head = l.head.clone() ?? return .None
+    let name: Option<str> = if base is .Some(b) { .Some(b.name.clone()) } else { .None }
+    let from = head.clone()
+    if base is .Some(b) { from = g.word(p.root, ["merge-base", "--end-of-options", b.full.clone(), "HEAD"]) ?? return .None }
+    if !untracked && from == head { return .Some(Totals { base: name, added: l.added, removed: l.removed }) }
+    let index: Option<str> = if untracked { untracked_index(g, p) } else { .None }
+    let env: Vec<str> = if index is .Some(i) { ["GIT_INDEX_FILE=$i"] } else { [] }
+    let r = g.run(Ask { op: "GitVcsDriver.readBranchChangeTotals", cwd: p.root.clone(), args: hardened(["diff-index", "-M", "--numstat", "-z", from, "--"]), env })
+    if index is .Some(i) { drop_index(i) }
+    if !r.ok() { return .None }
+    let t = Totals { base: name, added: 0, removed: 0 }
+    for f in parse_numstat(r.out) { t.added += f.added; t.removed += f.removed }
+    .Some(t)
+}
+
+/// Reads the checkout itself. A folder that is no repository is an empty status, not a failure.
+pub fn Git.local(g: Git, cwd: str) -> Local needs { std.sys.Process, std.sys.Fs, std.sys.Random } fails { Refused } {
+    let p = g.place(cwd) ?? return Local {}
+    // While the index is locked git would hash changed files again on every read.
+    if ((try std.sys.Fs.exists(std.path.join(p.git_dir, "index.lock"))).ok() ?? false) {
+        fail command_error("GitVcsDriver.statusDetails.indexPath", cwd, .None, "Git index is locked. Status will resume when the index lock is removed.")
+    }
+    let hidden = match std.text.lower(config(g, cwd, "status.showUntrackedFiles") ?? "") { "no" | "false" | "off" | "0" => true, _ => false }
+    let args = hardened(["status", "--porcelain=2", "--branch", "-z", "--no-ahead-behind"])
+    if hidden { args.push("--untracked-files=normal") }
+    let ask = Ask { op: "GitVcsDriver.statusDetails.status", cwd: cwd.clone(), args, env: ["GIT_OPTIONAL_LOCKS=0"], seconds: 60 }
+    let r = g.run(ask)
+    if r.no_folder || not_a_repository(r.err) { return Local {} }
+    if !r.ok() || r.cut { fail failure(ask, r, "Git status failed.") }
+    let s = parse_porcelain(r.out)
+    let remotes = remote_names(g, cwd)
+    let l = Local { is_repo: true, has_remote: remotes.len() > 0, is_default: is_default_name(s.branch, default_branch(g, cwd, remotes)), branch: s.branch.clone(), head: s.head.clone(), dirty: s.changed.len() > 0, root: .Some(p.root.clone()) }
+    let files: Map<str, FileStat> = Map.new()
+    for path in s.changed { files.insert(path.clone(), FileStat { path: path.clone() }) }
+    if l.dirty {
+        // An unborn branch has no HEAD to compare with; everything staged is new then.
+        let from = l.head.clone() ?? g.word(cwd, ["hash-object", "-t", "tree", "/dev/null"]) ?? "HEAD"
+        let n = g.run(Ask { op: "GitVcsDriver.statusDetails.numstat", cwd: p.root.clone(), args: hardened(["diff-index", "-M", "--numstat", "-z", from, "--"]), env: ["GIT_OPTIONAL_LOCKS=0"], seconds: 60 })
+        for f in parse_numstat(n.out) {
+            // A touched but unchanged file still shows up here; `git status` knows better.
+            if files.lookup(f.path) is .None { continue }
+            l.added += f.added
+            l.removed += f.removed
+            files.insert(f.path.clone(), f.clone())
+        }
+    }
+    for f in files.values() { l.files.push(f.clone()) }
+    l.files.sort_by({ a, b => a.path.cmp(b.path) })
+    let base: Option<Base> = if l.branch is .Some(b) { base_of(g, cwd, b, remotes, true) } else { .None }
+    l.totals = branch_totals(g, p, l, base, s.untracked)
+    l
+}
+
+/// Compares the branch with its upstream and its base, from what was last fetched.
+pub fn Git.remote_state(g: Git, cwd: str) -> Remote needs { std.sys.Process, std.sys.Fs } {
+    let r = Remote { branch: g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) }
+    let remotes = remote_names(g, cwd)
+    r.is_default = is_default_name(r.branch, default_branch(g, cwd, remotes))
+    let branch = r.branch ?? return r
+    let full = g.word(cwd, ["rev-parse", "--symbolic-full-name", "HEAD@{upstream}"])
+    if full is .Some(up) {
+        r.upstream = .Some(if up.starts_with("refs/remotes/") { own(up["refs/remotes/".len()..up.len()]) } else if up.starts_with("refs/heads/") { own(up["refs/heads/".len()..up.len()]) } else { up.clone() })
+        let counts = (g.word(cwd, ["rev-list", "--left-right", "--count", "HEAD...HEAD@{upstream}"]) ?? "").split("\t")
+        if counts.len() == 2 { r.ahead = number(counts[0].trim()); r.behind = number(counts[1].trim()) }
+    }
+    if r.upstream is .None || !r.is_default {
+        let ahead = count_ahead(g, cwd, base_of(g, cwd, branch, remotes, false))
+        if r.upstream is .None { r.ahead = ahead }
+        if !r.is_default { r.ahead_of_default = ahead }
+    }
+    r
+}
+
+/// Changes whenever a branch, a remote branch or a worktree does.
+pub fn Git.refs_digest(g: Git, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let refs = g.run(Ask { op: "GitVcsDriver.readRefSnapshot", cwd: cwd.clone(), args: ["for-each-ref", "--format=%(refname) %(objectname) %(upstream)", "refs/heads", "refs/remotes"] })
+    let trees = g.run(Ask { op: "GitVcsDriver.readRefSnapshot", cwd: cwd.clone(), args: ["worktree", "list", "--porcelain"] })
+    if !refs.ok() || !trees.ok() { return .None }
+    let hex = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("${refs.out}\n${trees.out}")))
+    .Some(own(hex[0..32]))
+}
+
+test "status and numstat records are read whole" {
+    let p = parse_porcelain("# branch.oid abc\0# branch.head a/b c\0# branch.upstream origin/x\01 .M N... 100644 100644 100644 aa bb with space.txt\02 R. N... 100644 100644 100644 aa bb R100 new\0old\0? odd\tname\0")
+    assert p.head == .Some("abc") && p.branch == .Some("a/b c") && p.untracked
+    assert p.changed == ["with space.txt", "new", "old", "odd\tname"]
+    let files = parse_numstat(":100644 100644 aa bb M\0a b\0:100644 100644 aa bb R090\0old\0new\0:000000 100644 00 bb A\0bin\01\t2\ta b\03\t0\t\0old\0new\0-\t-\tbin\0")
+    assert files.len() == 3
+    assert files[0].change == "change" && files[0].added == 1 && files[0].removed == 2
+    assert files[1].previous == .Some("old") && files[1].path == "new" && files[1].change == "rename-changed"
+    assert files[2].change == "new" && files[2].added == 0
+}
