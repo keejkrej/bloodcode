@@ -3,6 +3,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { connect } from "./client.mjs";
 
 const [binary, file, work] = process.argv.slice(2);
@@ -106,7 +107,7 @@ ok(await client.call("projects.mutate", { commandId: "turns-project", projectId:
   v.item("s1", "subagent", "completed", { prompt: "look", result: "seen" }, "Look");
   v.item("t1", "todo_list", "completed", { steps: [{ id: "1", text: "one", status: "completed" }] });
   v.item("p1", "proposed_plan", "completed", { markdown: "# Plan" });
-  v.say("Usage", { data: { usedTokens: 10, maxTokens: 100, updatedAt: "2026-12-23T00:00:00.000Z", turnTokenUsage: { usageScope: "main_agent" } } });
+  v.say("Usage", { data: { usedTokens: 10, maxTokens: 100, updatedAt: "2026-12-23T00:00:00.000Z", turnTokenUsage: { usageScope: "main_agent", usageStatus: "complete", hasSubagents: true, models: ["claude-haiku-5-5"], inputTokens: 9, cachedInputTokens: 5, cacheCreationTokens: 2, outputTokens: 1, reasoningTokens: 0 } } });
   v.say("TurnCompleted");
   p = await settled("plain", (x) => x.runs[0].status === "completed");
   calm(p);
@@ -325,9 +326,11 @@ ok(await client.call("projects.mutate", { commandId: "turns-project", projectId:
   voice(c).message("a1", "too late");
   voice(c).say("Exited", { code: 0 });
   await new Promise((resolve) => setTimeout(resolve, 100));
-  const p = await read("gone");
-  assert(p.thread.deletedAt);
-  assert.deepEqual([p.messages, p.turnItems, p.runs], [[], [], []], "a deleted thread keeps no content");
+  refused(await client.call("orchestration.getThreadProjection", { threadId: "gone" }), /OrchestrationV2GetThreadProjectionError/);
+  const db = new DatabaseSync(file, { readOnly: true });
+  for (const table of ["messages", "turn_items", "runs"])
+    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM orchestration_v2_projection_${table} WHERE thread_id = 'gone'`).get().n, 0, `a deleted thread keeps ${table}`);
+  db.close();
   const shell = client.stream("orchestration.subscribeShell", {});
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert(!shell.items[0].snapshot.threads.some((t) => t.id === "gone"));
