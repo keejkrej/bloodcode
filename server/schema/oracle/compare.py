@@ -29,11 +29,15 @@ def diff(a, b, path=""):
         for x, y in zip(a, b): yield from diff(x, y, path + "[]")
     elif a != b: yield f"{path}: {json.dumps(a)[:90]} != {json.dumps(b)[:90]}"
 
-bad = 0
+# Found and accepted: how equal search matches rank, and a missing thread's stream fails at once.
+KNOWN = [("orchestration.searchThreads", {"query": "shell command"}), ("orchestration.subscribeThread", {"threadId": "missing"})]
+bad = known = 0
 for i, (r, o) in enumerate(zip(rec, ours)):
     d = list(diff(r["output"], o["output"]))
     if d:
         bad += 1
+        known += (r["method"], r["input"]) in KNOWN
         print(i, r["method"], json.dumps(r["input"])[:110])
         for line in list(dict.fromkeys(d))[:8]: print("    ", line)
 print(f"{len(rec) - bad} of {len(rec)} answers equal")
+sys.exit(bad > known)

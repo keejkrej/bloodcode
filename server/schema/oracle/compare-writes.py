@@ -1,9 +1,12 @@
 """Compares what two servers stored for the same commands.
-usage: compare-writes.py OFFICIAL.jsonl OFFICIAL.sqlite OURS.jsonl OURS.sqlite [LAST_SEQUENCE]"""
+usage: compare-writes.py OFFICIAL.jsonl OFFICIAL.sqlite OURS.jsonl OURS.sqlite [LAST_SEQUENCE [COMMAND_PREFIX]]
+Exits with 1 when anything differs."""
 import json, re, sqlite3, sys
 
 rec_a, db_a, rec_b, db_b = sys.argv[1:5]
 last = int(sys.argv[5]) if len(sys.argv) > 5 else 1 << 60
+prefix = sys.argv[6] if len(sys.argv) > 6 else ""
+failed = False
 TIME = re.compile(r"20(?!99|20)\d\d-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z")
 
 def norm(value, key=""):
@@ -21,7 +24,7 @@ def norm(value, key=""):
 
 def table(path, sql):
     db = sqlite3.connect(path); db.row_factory = sqlite3.Row
-    return [norm(dict(r)) for r in db.execute(sql, {"last": last})]
+    return [norm(dict(r)) for r in db.execute(sql, {"last": last, "mine": prefix + "%"})]
 
 def diff(a, b, path=""):
     if isinstance(a, dict) and isinstance(b, dict):
@@ -35,15 +38,18 @@ def diff(a, b, path=""):
     elif a != b: yield f"{path}: {json.dumps(a)[:160]} != {json.dumps(b)[:160]}"
 
 def report(name, a, b):
+    global failed
     bad = [(i, d) for i, (x, y) in enumerate(zip(a, b)) if (d := list(diff(x, y)))]
     print(f"{name}: {len(a)} official, {len(b)} ours, {len(bad)} differ")
+    failed = failed or bool(bad) or len(a) != len(b)
+    if len(a) != len(b): print("    the numbers differ")
     for i, d in bad[:12]:
         label = a[i].get("command_id") or a[i].get("event_type") or a[i].get("name") or i
         print("   ", i, label, *("\n       " + line for line in d[:6]))
 
 lines = lambda p: [norm(json.loads(l)) for l in open(p)]
 report("answers", lines(rec_a), lines(rec_b))
-own = "(SELECT command_id FROM orchestration_events WHERE sequence <= :last UNION SELECT command_id FROM orchestration_command_receipts WHERE status = 'rejected')"
+own = "(SELECT command_id FROM orchestration_events WHERE sequence <= :last UNION SELECT command_id FROM orchestration_command_receipts WHERE status = 'rejected' AND command_id LIKE :mine)"
 queries = {
     "events": "SELECT sequence, aggregate_kind, stream_id, stream_version, event_type, command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json, application_event_version FROM orchestration_events WHERE sequence <= :last ORDER BY sequence",
     "receipts": f"SELECT command_id, aggregate_kind, aggregate_id, result_sequence, status, error, command_type FROM orchestration_command_receipts WHERE command_id IN {own} ORDER BY command_id",
@@ -52,3 +58,4 @@ queries = {
 }
 if last == 1 << 60: queries["threads"] = "SELECT * FROM orchestration_v2_projection_threads ORDER BY thread_id"
 for name, sql in queries.items(): report(name, table(db_a, sql), table(db_b, sql))
+sys.exit(failed)
