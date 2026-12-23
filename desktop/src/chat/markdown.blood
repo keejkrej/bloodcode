@@ -1,0 +1,720 @@
+/// Markdown to measured blocks. Parsing and measuring happen once per change; `Doc.flow` lays
+/// the blocks out at a width without touching the host.
+///
+/// While a message streams, only the text after the last finished block is parsed again, and
+/// markers that are still open (`**`, a link, a code span) are closed for display, so finished
+/// blocks never move.
+namespace t3desktop.chat
+
+@derive(Copy, Eq, Show)
+pub enum Marker { None, Bullet, Number(u64), Task { done: bool } }
+
+/// A colored piece of one code line.
+@derive(Copy)
+pub struct Tok { pub start: u64, pub end: u64, pub w: f32, pub ink: Ink }
+
+@derive(Copy)
+pub struct CodeLine { pub toks: u64, pub end: u64 }
+
+pub struct Code {
+    pub lang: str = ""
+    pub text: str = ""
+    pub toks: Vec<Tok> = []
+    pub lines: Vec<CodeLine> = []
+    pub cell: f32 = 7.2
+}
+
+@derive(Copy, Eq, Show)
+pub enum Part { Text, Code, Rule, Table }
+
+/// One block. Only the fields its `part` names are filled.
+pub struct Block {
+    pub part: Part = .Text
+    pub prose: Prose = Prose {}
+    pub line: f32 = BODY_LINE
+    pub code: Code = Code {}
+    pub cols: Vec<md.Align> = []
+    pub cells: Vec<Prose> = []
+    /// Left edge inside the column.
+    pub x: f32 = 0.0
+    /// Margins; neighbors share the larger one.
+    pub above: f32 = 0.0
+    pub below: f32 = 0.0
+    pub marker: Marker = .None
+    /// Left edges of the quote bars that run beside this block.
+    pub bars: Vec<f32> = []
+}
+
+priv const PARA_GAP: f32 = 10.4
+priv const LIST_INDENT: f32 = 20.0
+priv const QUOTE_INDENT: f32 = 14.8
+priv const BODY_LINE: f32 = 22.75
+priv const CODE_LINE: f32 = 18.0
+
+/// Only these schemes are ever opened.
+pub fn safe_url(url: str) -> bool {
+    let colon = url.find(":") catch { NotFound {} => return false }
+    if url.len() > 4096 { return false }
+    for c in url.chars() { if c <= 32 || c == 127 { return false } }
+    let scheme = url[0..colon]
+    is_word(scheme, "http") || is_word(scheme, "https") || is_word(scheme, "mailto")
+}
+
+/// Compares ASCII without case.
+priv fn is_word(a: str, lower: str) -> bool {
+    if a.len() != lower.len() { return false }
+    for i in 0..a.len() {
+        let b = a.byte(i)
+        let l = if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+        if l != lower.byte(i) { return false }
+    }
+    true
+}
+
+priv fn utf8(bytes: [u8]) -> str {
+    std.text.from_utf8_slice(bytes) catch { Malformed { .. } => "" }
+}
+
+priv struct Run { style: Style, bold: u64, italic: u64, strike: u64, link: Option<u64>, image: u64 }
+
+priv fn Run.now(r: Run) -> Style {
+    let s = r.style
+    let bold = r.bold > 0 || s.face == ui.FACE_SEMIBOLD
+    let face = if r.italic > 0 { if bold { FACE_BOLD_ITALIC } else { FACE_ITALIC } } else if r.bold > 0 { ui.FACE_BOLD } else { s.face }
+    let ink: Ink = if r.link is .Some(_) { .Link } else { s.ink }
+    Style { face, ink, strike: r.strike > 0, link: r.link, ..s }
+}
+
+/// Adds one inline event to `p`.
+priv fn inline_event(mut p: Prose, mut r: Run, ev: md.Inline) {
+    match ev {
+        .Text { text } => p.add(utf8(text), r.now())
+        .Code { text } => {
+            let now = r.now()
+            let ink: Ink = if r.link is .Some(_) { .Link } else { r.style.ink }
+            p.add(utf8(text), Style { face: ui.FACE_MONO, size: now.size * 0.85, ink, chip: true, strike: now.strike, link: now.link })
+        }
+        // Raw HTML is shown as text and never interpreted.
+        .Html { text } => {
+            let raw = utf8(text)
+            if raw.starts_with("<br") { p.space(.Hard, r.now()) } else { p.add(raw, r.now()) }
+        }
+        .Autolink { kind, text, .. } => {
+            let raw = utf8(text)
+            let url = match kind {
+                .Email => "mailto:${raw}"
+                .Www => "http://${raw}"
+                .Uri | .Address => raw.clone()
+            }
+            let now = r.now()
+            let link: Option<u64> = if safe_url(url) { p.urls.push(move url); .Some(p.urls.len() - 1) } else { .None }
+            p.add(raw, Style { link, ink: if link is .Some(_) { .Link } else { now.ink }, ..now })
+        }
+        .Open { tag } => match tag {
+            .Em => { r.italic += 1 }
+            .Strong => { r.bold += 1 }
+            .Del => { r.strike += 1 }
+        }
+        .Close { tag } => match tag {
+            .Em => { r.italic = r.italic.saturating_sub(1) }
+            .Strong => { r.bold = r.bold.saturating_sub(1) }
+            .Del => { r.strike = r.strike.saturating_sub(1) }
+        }
+        .Link { dest, .. } => {
+            let url = utf8(dest)
+            r.link = if safe_url(url) { p.urls.push(move url); .Some(p.urls.len() - 1) } else { .None }
+        }
+        .EndLink => { r.link = .None }
+        .Image { dest, .. } => {
+            let url = utf8(dest)
+            r.image += 1
+            if safe_url(url) { p.urls.push(move url); r.link = .Some(p.urls.len() - 1) }
+        }
+        .EndImage => {
+            r.image = r.image.saturating_sub(1)
+            r.link = .None
+        }
+        .Break { kind } => p.space(if kind is .Hard { .Hard } else { .Soft }, r.now())
+    }
+}
+
+priv fn run_of(style: Style) -> Run {
+    Run { style, bold: 0, italic: 0, strike: 0, link: .None, image: 0 }
+}
+
+/// Plain text as one block of prose.
+pub fn plain(text: str, style: Style) -> Prose {
+    let p = Prose {}
+    p.add(text, style)
+    p
+}
+
+/// Builds code lines colored for `lang`. Control characters never reach the screen.
+pub fn code_of(lang: str, raw: str) -> Code {
+    let c = Code { lang: lang.clone(), text: clean_text(raw) }
+    let lexer = syntax.start(lang)
+    let spans: Vec<syntax.Span> = []
+    let n = c.text.len()
+    let at: u64 = 0
+    while at <= n {
+        let end = at
+        while end < n && c.text.byte(end) != '\n' { end += 1 }
+        let first = c.toks.len()
+        // Very long lines are minified data: coloring them costs more than it helps.
+        if end - at <= 2000 {
+            spans.clear()
+            syntax.lex_line(mut lexer, c.text[at..end], mut spans)
+            for s in spans {
+                if s.end <= s.start { continue }
+                c.toks.push(Tok { start: at + s.start, end: at + s.end, w: 0.0, ink: tone_ink(s.tone) })
+            }
+        } else {
+            c.toks.push(Tok { start: at, end, w: 0.0, ink: .Fg })
+        }
+        c.lines.push(CodeLine { toks: first, end })
+        if end >= n { break }
+        at = end + 1
+    }
+    c
+}
+
+pub fn Code.measure(mut c: Code, mut m: Meter, size: f32) needs { ui.WindowHost } {
+    c.cell = m.cell(size)
+    for i in 0..c.toks.len() {
+        let t = c.toks[i]
+        let w = code_width(c.text[t.start..t.end], c.cell)
+        c.toks.items[i].w = w
+    }
+}
+
+/// Width of code text on the grid.
+priv fn code_width(text: str, cell: f32) -> f32 {
+    let cells: u64 = 0
+    let ascii = true
+    for i in 0..text.len() { if text.byte(i) >= 0x80 { ascii = false; break } }
+    if ascii { cells = text.len() } else { for c in text.chars() { cells += scalar_cells(c) } }
+    cells.to_f32() * cell
+}
+
+/// Paints wrapped code lines from `from` to `to` and returns the height used.
+pub fn Code.flow(c: Code, mut page: Page, x0: f32, y0: f32, w: f32, size: f32, line_h: f32, from: u64, to: u64) -> f32 {
+    let base = page.text.len()
+    page.text.push(c.text)
+    let y = y0
+    let cols = max_u64(8, (w / c.cell).to_u64())
+    for l in from..min_u64(to, c.lines.len()) {
+        let line = c.lines[l]
+        let last = if l + 1 < c.lines.len() { c.lines[l + 1].toks } else { c.toks.len() }
+        let col: u64 = 0
+        for t in line.toks..last {
+            let tok = c.toks[t]
+            let start = tok.start
+            let left = if tok.w > 0.0 { ((tok.w / c.cell) + 0.5).to_u64() } else { 0 }
+            // Whole token on this line, the common case.
+            if col + left <= cols {
+                page.marks.push(.Text { x: x0 + col.to_f32() * c.cell, y, w: tok.w + 4.0, h: line_h, start: base + start, end: base + tok.end, ink: tok.ink, face: ui.FACE_MONO, size })
+                col += left
+                continue
+            }
+            while start < tok.end {
+                if col >= cols { col = 0; y += line_h }
+                let end = start
+                let used = col
+                while end < tok.end {
+                    let d = std.text.decode_char(c.text, end)
+                    let cells = scalar_cells(d.c)
+                    if used + cells > cols && end > start { break }
+                    used += cells
+                    end += max_u64(1, d.len)
+                    if used >= cols { break }
+                }
+                page.marks.push(.Text { x: x0 + col.to_f32() * c.cell, y, w: (used - col).to_f32() * c.cell + 4.0, h: line_h, start: base + start, end: base + end, ink: tok.ink, face: ui.FACE_MONO, size })
+                col = used
+                start = end
+            }
+        }
+        y += line_h
+    }
+    y - y0
+}
+
+/// Replaces tabs and drops control and direction-override characters.
+pub fn clean_text(raw: str) -> str {
+    let dirty = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if (b < 32 && b != '\n') || b == 127 || b == 0xe2 || b == 0xc2 { dirty = true; break }
+    }
+    if !dirty { return raw.clone() }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for c in raw.chars() {
+        if c == 9 { out.push_str("    ") } else if c == 10 { out.push_byte('\n') } else if hidden_char(c) { continue } else { let _ = std.bytes.Bytes.push_scalar(mut out, c) }
+    }
+    out.to_str() catch { Malformed { .. } => "" }
+}
+
+/// Characters that move the cursor, reorder text or cannot be seen.
+pub fn hidden_char(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || (c >= 0x202a && c <= 0x202e) || (c >= 0x2066 && c <= 0x2069) || c == 0xfeff
+}
+
+/// A parsed message.
+pub struct Doc {
+    pub src: str = ""
+    pub blocks: Vec<Block> = []
+    /// Bytes of `src` whose blocks are final, and how many blocks they made.
+    priv stable: u64 = 0
+    priv stable_blocks: u64 = 0
+    priv ink: Ink = .Fg
+    /// How often parsing ran and how many bytes it read, for tests of the incremental path.
+    pub parsed: u64 = 0
+}
+
+pub fn Doc.new(ink: Ink) -> Doc { Doc { ink } }
+
+/// The color of body text.
+pub fn Doc.ink(d: Doc) -> Ink { d.ink }
+
+/// Brings the document to `text`. `streaming` closes markers that are still open.
+pub fn Doc.set(mut d: Doc, text: str, streaming: bool, mut m: Meter) needs { ui.WindowHost } {
+    let keep = d.stable > 0 && text.len() >= d.stable && d.src.len() >= d.stable && text[0..text.floor_char_boundary(d.stable)] == d.src[0..d.src.floor_char_boundary(d.stable)]
+    // A finished message with link definitions is parsed whole: they may be used before.
+    let whole = !streaming && text.contains("]: ")
+    if !keep || whole {
+        d.stable = 0
+        d.stable_blocks = 0
+    }
+    d.blocks.truncate(d.stable_blocks)
+    d.src = text.clone()
+    if streaming {
+        let cut = last_cut(text, d.stable)
+        if cut > d.stable {
+            parse_into(mut d, d.stable, cut, false)
+            d.stable = cut
+            d.stable_blocks = d.blocks.len()
+        }
+    }
+    let from = d.stable
+    let first = d.stable_blocks
+    parse_into(mut d, from, text.len(), streaming)
+    let start = if keep && !whole { first } else { 0 }
+    for i in start..d.blocks.len() { measure_block(mut d.blocks.items[i], mut m) }
+    for i in 0..start { if needs_measure(d.blocks[i]) { measure_block(mut d.blocks.items[i], mut m) } }
+}
+
+/// Whether a block was parsed but never measured.
+priv fn needs_measure(b: Block) -> bool {
+    match b.part {
+        .Text => b.prose.words.len() > 0 && b.prose.words[0].w == 0.0 && b.prose.words[0].end > b.prose.words[0].start
+        .Code => b.code.toks.len() > 0 && b.code.toks[0].w == 0.0
+        .Table => b.cells.len() > 0 && b.cells[0].words.len() > 0 && b.cells[0].words[0].w == 0.0
+        .Rule => false
+    }
+}
+
+priv fn measure_block(mut b: Block, mut m: Meter) needs { ui.WindowHost } {
+    match b.part {
+        .Text => b.prose.measure(mut m)
+        .Code => b.code.measure(mut m, CODE_PT)
+        .Table => { for i in 0..b.cells.len() { b.cells.items[i].measure(mut m) } }
+        .Rule => ()
+    }
+}
+
+/// Start of the last block that cannot change any more what comes before it: a line after a
+/// blank line, outside a fence, that neither continues a list or quote nor is indented.
+priv fn last_cut(text: str, from: u64) -> u64 {
+    let n = text.len()
+    let cut = from
+    let at = from
+    let fence: u8 = 0u8
+    let fence_len: u64 = 0
+    let blank = false
+    while at < n {
+        let end = at
+        while end < n && text.byte(end) != '\n' { end += 1 }
+        let i = at
+        while i < end && text.byte(i) == ' ' { i += 1 }
+        if i == end || (i + 1 == end && text.byte(i) == '\r') {
+            blank = true
+        } else {
+            let b = text.byte(i)
+            let run: u64 = 0
+            while i + run < end && text.byte(i + run) == b { run += 1 }
+            if fence != 0u8 {
+                if b == fence && run >= fence_len { fence = 0u8 }
+            } else {
+                let plain_start = i == at && !(b >= '0' && b <= '9') && b != '-' && b != '*' && b != '+' && b != '>' && b != '|' && b != '<' && b != '['
+                if blank && plain_start && end < n { cut = at }
+                if (b == '`' || b == '~') && run >= 3 { fence = b; fence_len = run }
+            }
+            blank = false
+        }
+        at = end + 1
+    }
+    cut
+}
+
+/// Closes what is still open at the end of a streaming message.
+pub fn heal(text: str) -> str {
+    let n = text.len()
+    // Only the last paragraph can be open.
+    let start: u64 = 0
+    let at: u64 = 0
+    let fence = false
+    while at < n {
+        let end = at
+        while end < n && text.byte(end) != '\n' { end += 1 }
+        let i = at
+        while i < end && text.byte(i) == ' ' { i += 1 }
+        if i == end { start = end } else if i + 2 < end && ((text.byte(i) == '`' && text.byte(i + 1) == '`' && text.byte(i + 2) == '`') || (text.byte(i) == '~' && text.byte(i + 1) == '~' && text.byte(i + 2) == '~')) {
+            fence = !fence
+            start = end
+        }
+        at = end + 1
+    }
+    if fence { return text.clone() }
+    // The last line alone may still turn into something else: hold back bare markers.
+    let line = n
+    while line > start && line > 0 && text.byte(line - 1) != '\n' { line -= 1 }
+    let bare = line < n
+    for i in line..n {
+        let b = text.byte(i)
+        if b != '-' && b != '=' && b != '*' && b != '#' && b != '`' && b != '~' && b != '|' && b != ' ' && b != '>' && b != '_' && b != ':' && b != '+' { bare = false; break }
+    }
+    if bare { return text[0..line].clone() }
+    let out = text.clone()
+    let strong = false
+    let em: u8 = 0u8
+    let under = false
+    let del = false
+    let bracket: Option<u64> = .None
+    let i = start
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' { i += 2; continue }
+        if b == '`' {
+            let run: u64 = 0
+            while i + run < n && text.byte(i + run) == '`' { run += 1 }
+            let j = i + run
+            let closed = false
+            while j < n {
+                if text.byte(j) == '`' {
+                    let r: u64 = 0
+                    while j + r < n && text.byte(j + r) == '`' { r += 1 }
+                    if r == run { closed = true; j += r; break }
+                    j += r
+                } else { j += 1 }
+            }
+            if !closed {
+                for _k in 0..run { out.push("`") }
+                break
+            }
+            i = j
+            continue
+        }
+        if b == '*' {
+            if i + 1 < n && text.byte(i + 1) == '*' {
+                strong = !strong
+                i += 2
+                continue
+            }
+            let before_space = i == 0 || is_space(text.byte(i - 1))
+            let after_space = i + 1 >= n || is_space(text.byte(i + 1))
+            if em != 0u8 { if !before_space { em = 0u8 } } else if !after_space { em = '*' }
+        }
+        if b == '~' && i + 1 < n && text.byte(i + 1) == '~' { del = !del; i += 2; continue }
+        if b == '_' && (i == 0 || is_space(text.byte(i - 1))) && i + 1 < n && !is_space(text.byte(i + 1)) { under = true } else if b == '_' && under && (i + 1 >= n || is_space(text.byte(i + 1))) { under = false }
+        if b == '[' { bracket = .Some(i) }
+        if b == ']' && !(i + 1 < n && text.byte(i + 1) == '(') { bracket = .None }
+        if b == ')' { bracket = .None }
+        i += 1
+    }
+    if bracket is .Some(at_b) {
+        // A link whose address has not arrived shows its text only.
+        let rest = text[at_b + 1..n].clone()
+        let stop = rest.find("](") catch { NotFound {} => rest.len() }
+        out = "${text[0..at_b]}${rest[0..stop]}"
+    }
+    while out.len() > 0 && out.ends_with(" ") { out = out[0..out.len() - 1].clone() }
+    if em != 0u8 { if out.ends_with("*") { out = out[0..out.len() - 1].clone() } else { out.push("*") } }
+    if under { out.push("_") }
+    if strong { if out.ends_with("**") { out = out[0..out.len() - 2].clone() } else { out.push("**") } }
+    if del { out.push("~~") }
+    out
+}
+
+priv fn is_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' || b == '\r' }
+
+priv struct Walk {
+    x: f32 = 0.0
+    bars: Vec<f32> = []
+    /// Whether each open list is tight.
+    tight: Vec<bool> = []
+    marker: Marker = .None
+    /// The next block opens a list item, so it takes the list's own spacing.
+    item: bool = false
+    first: bool = false
+}
+
+priv fn parse_into(mut d: Doc, from: u64, to: u64, streaming: bool) {
+    if to <= from { return }
+    let part = d.src[from..to].clone()
+    let src = if streaming { heal(part) } else { move part }
+    d.parsed += src.len()
+    let ink = d.ink
+    let walk = Walk {}
+    md.parse_events(src, .Gfm) { batch, mut inlines =>
+        for i in 0..batch.events.len { event(batch, i, mut inlines, mut walk, mut d.blocks, ink) }
+    }
+    if !(walk.marker is .None) { d.blocks.push(text_block(mut walk, Prose {}, BODY_LINE, 0.0, 0.0)) }
+}
+
+/// Makes a text block at the walk's position and takes its marker.
+priv fn text_block(mut w: Walk, move prose: Prose, line: f32, above: f32, below: f32) -> Block {
+    let marker = w.marker
+    w.marker = .None
+    w.item = false
+    Block { part: .Text, prose, line, x: w.x, above, below, marker, bars: w.bars.clone() }
+}
+
+priv fn event(batch: md.Batch, i: u64, mut inlines: md.Inlines, mut w: Walk, mut out: Vec<Block>, ink: Ink) {
+    let body = Style { ink }
+    match batch.events[i] {
+        .Quote { count } => {
+            for _k in 0..count {
+                w.bars.push(w.x)
+                w.x += QUOTE_INDENT
+            }
+        }
+        .EndQuote { count } => {
+            for _k in 0..count {
+                let _ = w.bars.pop() catch { NotFound {} => 0.0 }
+                w.x = max_f(0.0, w.x - QUOTE_INDENT)
+            }
+        }
+        .Item { kind, position, task } => {
+            if !(w.marker is .None) { out.push(text_block(mut w, Prose {}, BODY_LINE, 0.0, 0.0)) }
+            w.first = false
+            if position is .First { fit } {
+                w.tight.push(fit is .Tight)
+                w.x += LIST_INDENT
+                w.first = true
+            }
+            w.item = true
+            w.marker = match task {
+                .Checked => .Task { done: true }
+                .Unchecked => .Task { done: false }
+                .None => match kind {
+                    .Bullet => .Bullet
+                    .Ordered { start } => .Number(start)
+                }
+            }
+        }
+        .EndItem => ()
+        .EndList { count, .. } => {
+            if !(w.marker is .None) { out.push(text_block(mut w, Prose {}, BODY_LINE, 0.0, 0.0)) }
+            for _k in 0..count {
+                let _ = w.tight.pop() catch { NotFound {} => false }
+                w.x = max_f(0.0, w.x - LIST_INDENT)
+            }
+            // The list's own bottom margin.
+            let n = out.len()
+            if n > 0 && w.tight.len() == 0 { out.items[n - 1].below = PARA_GAP }
+        }
+        .Heading { level, text } => {
+            let size: f32 = if level == 1 { 20.0 } else if level == 2 { 18.0 } else if level == 3 { 16.0 } else { 14.0 }
+            let p = Prose {}
+            let run = run_of(Style { face: ui.FACE_SEMIBOLD, size, ink: if level >= 6 { .Muted } else { ink } })
+            inlines.parse(text.slice(batch.text)) { ev => inline_event(mut p, mut run, ev) }
+            out.push(text_block(mut w, move p, size * 1.3, 20.0, 8.0))
+        }
+        .Para { text, .. } => {
+            let p = Prose {}
+            let run = run_of(body)
+            inlines.parse(text.slice(batch.text)) { ev => inline_event(mut p, mut run, ev) }
+            let tight = md.is_tight_para(batch.events, i)
+            let item = w.item
+            let first = w.first
+            let above = if item { if first && w.tight.len() <= 1 { PARA_GAP } else { 4.0 } } else if tight { 0.0 } else { PARA_GAP }
+            let below = if tight { 0.0 } else { PARA_GAP }
+            w.first = false
+            out.push(text_block(mut w, move p, BODY_LINE, above, below))
+        }
+        .Rule => {
+            let bars = w.bars.clone()
+            out.push(Block { part: .Rule, x: w.x, above: 16.0, below: 16.0, bars })
+        }
+        .Code { info, text } => {
+            let raw = utf8(text.slice(batch.text))
+            let lang = first_word(utf8(info.slice(batch.text)))
+            while raw.ends_with("\n") { raw = raw[0..raw.len() - 1].clone() }
+            let b = text_block(mut w, Prose {}, BODY_LINE, PARA_GAP, PARA_GAP)
+            out.push(Block { part: .Code, code: code_of(lang, raw), ..b })
+        }
+        .Raw { text } => {
+            let raw = utf8(text.slice(batch.text))
+            let p = plain(raw.trim(), Style { ink: .Muted })
+            out.push(text_block(mut w, move p, BODY_LINE, PARA_GAP, PARA_GAP))
+        }
+        .Table { text, layout } => {
+            let data = text.slice(batch.text)
+            let cols: Vec<md.Align> = []
+            let cells: Vec<Prose> = []
+            for c in layout.start..layout.end {
+                let col = batch.columns[c]
+                cols.push(col.align)
+                let p = Prose {}
+                let run = run_of(Style { face: ui.FACE_SEMIBOLD, ink })
+                inlines.parse_cell(col.cell.slice(data)) { ev => inline_event(mut p, mut run, ev) }
+                cells.push(move p)
+            }
+            let n = cols.len()
+            let at = layout.body
+            let spans: Vec<md.Span> = []
+            while at < data.len && n > 0 {
+                let end = at
+                while end < data.len && data[end] != '\n' { end += 1 }
+                if end > at {
+                    spans.clear()
+                    md.split_table_row(data[at..end], mut spans)
+                    for c in 0..n {
+                        let p = Prose {}
+                        if c < spans.len() {
+                            let run = run_of(body)
+                            inlines.parse_cell(spans[c].slice(data[at..end])) { ev => inline_event(mut p, mut run, ev) }
+                        }
+                        cells.push(move p)
+                    }
+                }
+                at = end + 1
+            }
+            let b = text_block(mut w, Prose {}, BODY_LINE, PARA_GAP, PARA_GAP)
+            out.push(Block { part: .Table, cols: move cols, cells: move cells, ..b })
+        }
+    }
+}
+
+priv fn first_word(s: str) -> str {
+    let t = s.trim()
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if is_space(b) || b == ',' || b == '{' { return t[0..i].clone() }
+    }
+    t
+}
+
+/// Lays every block out from `(x, y)` in a column of width `w` and returns the height.
+pub fn Doc.flow(d: Doc, mut page: Page, x: f32, y: f32, w: f32) -> f32 {
+    let at = y
+    let below: f32 = 0.0
+    let prev_bars: u64 = 0
+    for i in 0..d.blocks.len() {
+        let b = d.blocks[i]
+        let gap = if i == 0 { 0.0 } else { max_f(below, b.above) }
+        // Quote bars run through the gap to the previous block of the same quote.
+        let joined = min_u64(prev_bars, b.bars.len())
+        let h = flow_block(b, mut page, x, at + gap, w)
+        for k in 0..b.bars.len() {
+            let top = if k < joined { at } else { at + gap }
+            page.rect(x + b.bars[k], top, 2.0, at + gap + h - top, .QuoteBar, .Clear, 1.0)
+        }
+        prev_bars = b.bars.len()
+        at += gap + h
+        below = b.below
+    }
+    at - y
+}
+
+priv fn flow_block(b: Block, mut page: Page, x0: f32, y: f32, w0: f32) -> f32 {
+    let x = x0 + b.x
+    let w = max_f(40.0, w0 - b.x)
+    match b.marker {
+        .None => ()
+        .Bullet => page.rect(x - 13.0, y + BODY_LINE / 2.0 - 2.5, 5.0, 5.0, .Muted, .Clear, 2.5)
+        .Number(n) => {
+            let label = "${n}."
+            let lw = label.len().to_f32() * 8.4
+            page.label(x - 5.0 - lw + 1.5, y, lw + 6.0, BODY_LINE, label, .Muted, ui.FACE_REGULAR, TEXT_PT)
+        }
+        .Task { done } => page.icon(x - 18.0, y + BODY_LINE / 2.0 - 7.0, 14.0, if done { .BoxChecked } else { .Box }, if done { .Accent } else { .Muted })
+    }
+    match b.part {
+        .Text => {
+            let h = b.prose.flow(mut page, Place { x, y, w, line: b.line })
+            if h == 0.0 { b.line } else { h }
+        }
+        .Rule => {
+            page.rect(x, y, w, 1.0, .Border, .Clear, 0.0)
+            1.0
+        }
+        .Code => flow_code(b.code, mut page, x, y, w)
+        .Table => flow_table(b.cols, b.cells, mut page, x, y, w)
+    }
+}
+
+/// Height of the code block's title bar.
+priv const CODE_BAR: f32 = 30.0
+
+priv fn flow_code(code: Code, mut page: Page, x: f32, y: f32, w: f32) -> f32 {
+    let back = page.marks.len()
+    page.rect(x, y, w, 0.0, .Raised, .Border, 8.0)
+    let title = if code.lang.len() == 0 { "text" } else { code.lang.clone() }
+    page.label(x + 14.0, y, w - 60.0, CODE_BAR, title, .Muted, ui.FACE_MONO, 11.0)
+    page.rect(x + 1.0, y + CODE_BAR, w - 2.0, 1.0, .Border, .Clear, 0.0)
+    let h = code.flow(mut page, x + 14.0, y + CODE_BAR + 11.0, w - 28.0, CODE_PT, CODE_LINE, 0, code.lines.len())
+    let total = CODE_BAR + 11.0 + h + 11.0
+    page.marks.items[back] = .Rect { x, y, w, h: total, fill: .Raised, edge: .Border, radius: 8.0 }
+    let src = page.str_at(code.text.clone())
+    let label = page.str_at("Copy code")
+    page.hits.push(Hit { x: x + w - 29.0, y: y + 3.0, w: 24.0, h: 24.0, act: .Copy(src), look: .Tool, label, icon: .Some(.Copy) })
+    total
+}
+
+priv fn flow_table(cols: Vec<md.Align>, cells: Vec<Prose>, mut page: Page, x: f32, y: f32, w: f32) -> f32 {
+    let n = cols.len()
+    if n == 0 { return 0.0 }
+    let pad: f32 = 10.0
+    let rows = cells.len() / n
+    let want: Vec<f32> = [0.0 for _c in 0..n]
+    let least: Vec<f32> = [0.0 for _c in 0..n]
+    for i in 0..cells.len() {
+        let c = i % n
+        want.items[c] = max_f(want[c], cells[i].natural() + pad * 2.0)
+        for word in cells[i].words { least.items[c] = max_f(least[c], word.lead + word.w + word.trail + pad * 2.0) }
+    }
+    let total: f32 = 0.0
+    let floor: f32 = 0.0
+    for c in 0..n { total += want[c]; floor += least[c] }
+    if total > w {
+        // Every column keeps its longest word if it can; the rest is shared by what they want.
+        let spare = w - floor
+        for c in 0..n {
+            want.items[c] = if spare > 0.0 { least[c] + spare * (want[c] - least[c]) / max_f(1.0, total - floor) } else { w * want[c] / total }
+        }
+        total = w
+    }
+    let back = page.marks.len()
+    page.rect(x, y, total, 0.0, .Clear, .Border, 8.0)
+    let at = y
+    for r in 0..rows {
+        if r > 0 { page.rect(x + 1.0, at, total - 2.0, 1.0, .Border, .Clear, 0.0) } else { page.rect(x + 1.0, y + 1.0, total - 2.0, 0.0, .Quiet, .Clear, 7.0) }
+        let head = page.marks.len() - 1
+        let tall: f32 = BODY_LINE
+        let cx = x
+        for c in 0..n {
+            let align: u8 = match cols[c] {
+                .Center => 1u8
+                .Right => 2u8
+                .Left | .None => 0u8
+            }
+            let h = cells[r * n + c].flow(mut page, Place { x: cx + pad, y: at + 6.0, w: max_f(10.0, want[c] - pad * 2.0), line: 21.0, align })
+            tall = max_f(tall, h)
+            cx += want[c]
+        }
+        if r == 0 { page.marks.items[head] = .Rect { x: x + 1.0, y: y + 1.0, w: total - 2.0, h: tall + 11.0, fill: .Quiet, edge: .Clear, radius: 7.0 } }
+        at += tall + 12.0
+    }
+    page.marks.items[back] = .Rect { x, y, w: total, h: at - y, fill: .Clear, edge: .Border, radius: 8.0 }
+    at - y
+}

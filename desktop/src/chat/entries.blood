@@ -1,0 +1,583 @@
+/// Lays out one timeline row: what each kind of entry looks like.
+///
+/// Everything an entry holds is untrusted. Command output loses its terminal sequences, text
+/// loses control and direction-override characters, and nothing is interpreted.
+namespace t3desktop.chat
+
+/// What the host tells the pane about itself. Pass the same values to `sync` and `on`.
+@derive(Copy, Eq, Show)
+pub struct Env {
+    /// `Runner.window_handle(id)`, or 0 in tests, which measure without a window.
+    pub host: u64 = 0
+    pub w: f32 = 900.0
+    pub h: f32 = 700.0
+    /// Unix time in milliseconds.
+    pub now_ms: i64 = 0
+    /// Minutes east of UTC, for the times under messages.
+    pub tz_min: i64 = 0
+    pub dark: bool = true
+}
+
+/// A row that has been laid out, with what is worth keeping to lay it out again.
+pub struct Laid {
+    pub page: Page = Page {}
+    priv hash: u64 = 0
+    priv w: f32 = 0.0
+    priv doc: Doc = Doc {}
+    priv code: Code = Code {}
+    priv code_hash: u64 = 0
+    /// How far the output panel is scrolled, and the furthest it can go.
+    pub pan: f32 = 0.0
+    pub pan_max: f32 = 0.0
+    /// Where the panel is inside the page, for the wheel.
+    pub panel_y: f32 = 0.0
+    pub panel_h: f32 = 0.0
+}
+
+priv const ROW_LINE: f32 = 28.0
+priv const PANEL_MAX: f32 = 320.0
+priv const OUT_LINE: f32 = 17.0
+priv const OUT_PT: f32 = 11.5
+/// Output beyond this is cut from the front.
+priv const OUT_BYTES: u64 = 131_072
+priv const OUT_LINES: u64 = 2_000
+
+/// Hash of everything `body` shows, for rows on screen.
+priv fn body_hash(body: t3desktop.model.Body) -> u64 {
+    let h: u64 = body_print(body)
+    match body {
+        .User { text, attachments } => { for a in attachments { h = mix(h, std.hash.wyhash(a, 1)) }; mix(h, std.hash.wyhash(text, 1)) }
+        .Assistant { text, .. } | .Reasoning { text, .. } | .Notice { text, .. } | .Question { text, .. } => mix(h, std.hash.wyhash(text, 1))
+        .Command { command, output, .. } => mix(h, mix(std.hash.wyhash(command, 1), std.hash.wyhash(output, 2)))
+        .FileChange { path, diff, .. } => mix(h, mix(std.hash.wyhash(path, 1), std.hash.wyhash(diff, 2)))
+        .Tool { input, output, .. } => mix(h, mix(std.hash.wyhash(input, 1), std.hash.wyhash(output, 2)))
+        .Approval { title, detail, .. } => mix(h, mix(std.hash.wyhash(title, 1), std.hash.wyhash(detail, 2)))
+        .Plan { markdown } => mix(h, std.hash.wyhash(markdown, 1))
+    }
+}
+
+/// Removes terminal sequences and what a terminal would have overwritten, and keeps the tail.
+/// Returns the text and whether something was cut from the front.
+pub fn clean_output(raw: str) -> (str, bool) {
+    let cut = false
+    let from: u64 = 0
+    if raw.len() > OUT_BYTES {
+        from = raw.floor_char_boundary(raw.len() - OUT_BYTES)
+        while from < raw.len() && raw.byte(from) != '\n' { from += 1 }
+        if from < raw.len() { from += 1 } else { from = raw.floor_char_boundary(raw.len() - OUT_BYTES) }
+        cut = true
+    }
+    let bytes = std.bytes.Bytes.with_capacity(raw.len() - from)
+    let pending: ansi.Pending = .None
+    ansi.strip_into(raw[from..raw.len()], mut pending, .All, mut bytes)
+    let text = bytes.to_str() catch { Malformed { .. } => "" }
+    // A carriage return starts the line over, as progress bars do; a backspace removes one.
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let line: u64 = 0
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '\r' {
+            if !(i + 1 < n && text.byte(i + 1) == '\n') && i + 1 < n { out.truncate(line) }
+        } else if b == 8 {
+            let k = out.len()
+            while k > line {
+                k -= 1
+                if (out.byte(k) & 0xc0) != 0x80 { break }
+            }
+            out.truncate(k)
+        } else {
+            out.push_byte(b)
+            if b == '\n' { line = out.len() }
+        }
+        i += 1
+    }
+    let clean = clean_text(out.to_str() catch { Malformed { .. } => "" })
+    while clean.ends_with("\n") { clean = clean[0..clean.len() - 1].clone() }
+    // Then at most so many lines.
+    let lines: u64 = 1
+    let k = clean.len()
+    while k > 0 {
+        k -= 1
+        if clean.byte(k) == '\n' {
+            lines += 1
+            if lines > OUT_LINES { return (clean[k + 1..clean.len()].clone(), true) }
+        }
+    }
+    (clean, cut)
+}
+
+/// "3:42 PM"
+pub fn clock(at_ms: i64, tz_min: i64) -> str {
+    if at_ms <= 0 { return "" }
+    let m = (at_ms / 60000 + tz_min) % 1440
+    let mins = if m < 0 { m + 1440 } else { m }
+    let h = mins / 60
+    let half = if h >= 12 { "PM" } else { "AM" }
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    let mm = mins % 60
+    if mm < 10 { "${h12}:0${mm} ${half}" } else { "${h12}:${mm} ${half}" }
+}
+
+priv fn guess_lines(s: str, per_line: f32) -> f32 { std.f32.ceil(s.len().to_f32() / per_line) + 1.0 }
+
+/// Height guess for a row that was never on screen, from the length of its text.
+pub fn guess_height(row: Row, entries: Vec<t3desktop.model.Entry>, w: f32) -> f32 {
+    let per_line = max_f(20.0, w / 7.2)
+    let body: f32 = match row.kind {
+        .Fold => 36.0
+        .Group | .Working => ROW_LINE
+        .Step => if row.open { 220.0 } else { ROW_LINE }
+        .Message => match entries[row.first].body {
+            .User { text, .. } => min_f(176.0, guess_lines(text, per_line) * BODY_LINE) + 24.0 + 26.0
+            .Assistant { text, .. } => guess_lines(text, per_line) * 27.0 + 26.0
+            .Plan { markdown } => min_f(500.0, guess_lines(markdown, per_line) * 27.0 + 80.0)
+            .Notice { text, .. } | .Question { text, .. } => guess_lines(text, per_line) * BODY_LINE + 20.0
+            _ => ROW_LINE
+        }
+    }
+    row.gap + body
+}
+
+/// Lays `row` out at width `w` unless nothing changed. Returns whether it did.
+pub fn Laid.build(mut l: Laid, row: Row, entries: Vec<t3desktop.model.Entry>, opened: Opened, env: Env, mut m: Meter, w: f32) -> bool needs { ui.WindowHost } {
+    let more = opened.is_open(row.key ^ MORE, false)
+    let hash = mix(mix(row.print, bit(more) + bit(row.open) * 2), mix(row.depth, (row.gap * 4.0).to_u64()))
+    if row.kind is .Message || row.kind is .Step { hash = mix(hash, body_hash(entries[row.first].body)) }
+    if hash == l.hash && l.w == w { return false }
+    l.hash = hash
+    l.w = w
+    l.repaint(row, entries, more, env, mut m)
+    true
+}
+
+/// Marks the "show more" state of a row in `Opened`.
+priv const MORE: u64 = 0x5bd1e9955bd1e995
+
+/// Rebuilds the page from kept content, after a change of content, width or panel scroll.
+pub fn Laid.repaint(mut l: Laid, row: Row, entries: Vec<t3desktop.model.Entry>, more: bool, env: Env, mut m: Meter) needs { ui.WindowHost } {
+    let page = Page { w: l.w }
+    l.panel_h = 0.0
+    let h: f32 = match row.kind {
+        .Fold => fold_row(row, mut page, mut m, l.w)
+        .Working => working_row(row, mut page, l.w)
+        .Group => group_row(row, entries, mut page, mut m, l.w)
+        .Step => l.step(row, entries[row.first].body, mut page, mut m)
+        .Message => l.message(row, entries[row.first], more, env, mut page, mut m)
+    }
+    page.h = h
+    l.page = move page
+}
+
+priv fn fold_row(row: Row, mut page: Page, mut m: Meter, w: f32) -> f32 needs { ui.WindowHost } {
+    let took = duration(row.ms)
+    let label = if row.stopped { if row.ms > 0 { "You stopped after ${took}" } else { "You stopped" } } else if row.ms > 0 { "Worked for ${took}" } else { "Worked" }
+    let lw = m.width(label, TEXT_PT, ui.FACE_REGULAR)
+    page.label(0.0, 4.0, lw + 2.0, BODY_LINE, label, .Muted, ui.FACE_REGULAR, TEXT_PT)
+    page.icon(lw + 6.0, 4.0 + BODY_LINE / 2.0 - 6.0, 12.0, if row.open { .ChevronDown } else { .ChevronRight }, .Muted)
+    page.rect(0.0, 4.0 + BODY_LINE + 8.0, w, 1.0, .Border, .Clear, 0.0)
+    let at = page.str_at("${label}, ${if row.open { "hide" } else { "show" }} the steps")
+    page.hits.push(Hit { x: -6.0, y: 2.0, w: lw + 30.0, h: BODY_LINE + 4.0, act: .Toggle(row.key), look: .Row, label: at })
+    BODY_LINE + 13.0
+}
+
+priv fn working_row(row: Row, mut page: Page, w: f32) -> f32 {
+    page.marks.push(.Spin { x: 1.0, y: ROW_LINE / 2.0 - 6.0, size: 12.0 })
+    let label = if row.ms >= 1000 { "Working for ${duration(row.ms)}" } else { "Working" }
+    page.label(22.0, 0.0, w - 22.0, ROW_LINE, label, .Muted, ui.FACE_REGULAR, TEXT_PT)
+    ROW_LINE
+}
+
+/// The line every step and group starts with.
+priv fn title_line(row: Row, icon: Icon, title: str, failed: bool, mut page: Page, mut m: Meter, w: f32) -> f32 needs { ui.WindowHost } {
+    let x = row.depth.to_f32() * 16.0
+    let room = w - x - 24.0 - 40.0
+    let text = m.clip(title, room, TEXT_PT, ui.FACE_REGULAR)
+    let tw = m.width(text, TEXT_PT, ui.FACE_REGULAR)
+    page.icon(x, ROW_LINE / 2.0 - 8.0, 16.0, icon, .Muted)
+    page.label(x + 24.0, 0.0, tw + 3.0, ROW_LINE, text, .Muted, ui.FACE_REGULAR, TEXT_PT)
+    let at = x + 24.0 + tw + 6.0
+    if failed { page.icon(at, ROW_LINE / 2.0 - 6.0, 12.0, .Cross, .Error); at += 16.0 }
+    page.icon(at, ROW_LINE / 2.0 - 6.0, 12.0, if row.open { .ChevronDown } else { .ChevronRight }, .Faint)
+    let label = page.str_at(if failed { "${text}, failed" } else { text })
+    page.hits.push(Hit { x: x - 6.0, y: 1.0, w: at + 18.0 - x + 6.0, h: ROW_LINE - 2.0, act: .Toggle(row.key), look: .Row, label })
+    ROW_LINE
+}
+
+priv fn group_row(row: Row, entries: Vec<t3desktop.model.Entry>, mut page: Page, mut m: Meter, w: f32) -> f32 needs { ui.WindowHost } {
+    let (text, icon, failed) = group_summary(entries, row.first, row.end)
+    title_line(row, icon, text, failed, mut page, mut m, w)
+}
+
+priv fn Laid.step(mut l: Laid, row: Row, body: t3desktop.model.Body, mut page: Page, mut m: Meter) -> f32 needs { ui.WindowHost } {
+    let w = l.w
+    let y = title_line(row, verb_icon(verb_of(body)), step_title(body), is_failed(body), mut page, mut m, w)
+    if !row.open { return y }
+    let x = row.depth.to_f32() * 16.0 + 24.0
+    let pw = w - x
+    match body {
+        .Reasoning { text, streaming } => {
+            if !(l.doc.ink() is .Muted) { l.doc = Doc.new(.Muted) }
+            l.doc.set(text, streaming, mut m)
+            y + 2.0 + l.doc.flow(mut page, x, y + 2.0, pw) + 8.0
+        }
+        .Command { command, output, running, exit_code } => {
+            let code: Option<i64> = if running { .None } else { exit_code }
+            let state = match code {
+                .Some(c) => if c == 0 { "" } else { "Exit code ${c}" }
+                .None => ""
+            }
+            l.panel("bash", clean_text(command), output, if running { "Running…" } else { "No output." }, state, mut page, mut m, x, y, pw)
+        }
+        .Tool { input, output, failed, running, .. } => {
+            let shown = std.json.format_pretty(input) catch { std.json.Bad { .. } => input.clone() }
+            if shown == "{}" { shown = "" }
+            l.panel("json", clean_text(shown), output, if running { "Running…" } else { "No output." }, if failed { "Failed" } else { "" }, mut page, mut m, x, y, pw)
+        }
+        .FileChange { path, diff, .. } => l.change(row, path, diff, mut page, mut m, x, y, pw)
+        .Approval { title, detail, .. } => {
+            let p = plain(clean_text(if detail.len() > 0 { detail } else { title }), Style { ink: .Muted })
+            p.measure(mut m)
+            y + p.flow(mut page, Place { x, y, w: pw, line: BODY_LINE }) + 6.0
+        }
+        _ => y
+    }
+}
+
+/// The command or input above its output, in a bordered panel that scrolls on its own.
+priv fn Laid.panel(mut l: Laid, lang: str, head: str, output: str, empty: str, state: str, mut page: Page, mut m: Meter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let back = page.marks.len()
+    page.rect(x, y, w, 0.0, .Raised, .Border, 8.0)
+    let at = y + 10.0
+    if head.len() > 0 {
+        let c = code_of(lang, if head.len() > 8000 { "${head[0..head.floor_char_boundary(8000)]}…" } else { head.clone() })
+        c.measure(mut m, OUT_PT)
+        let lines = min_u64(c.lines.len(), 24)
+        at += c.flow(mut page, x + 12.0, at, w - 24.0, OUT_PT, OUT_LINE, 0, lines)
+        at += 8.0
+    }
+    let key = mix(std.hash.wyhash(output, 3), output.len())
+    if key != l.code_hash {
+        let (text, cut) = clean_output(output)
+        l.code = plain_code(if cut { "Earlier output not shown\n${text}" } else { text })
+        l.code.measure(mut m, OUT_PT)
+        l.code_hash = key
+        l.pan = -1.0
+    }
+    if l.code.text.len() == 0 {
+        page.label(x + 12.0, at, w - 24.0, OUT_LINE, empty, .Muted, FACE_ITALIC, SMALL_PT)
+        at += OUT_LINE
+    } else {
+        let full = l.code.height(w - 24.0, OUT_LINE)
+        let view = min_f(full, PANEL_MAX)
+        l.pan_max = max_f(0.0, full - view)
+        // New output shows its end, as a terminal does.
+        if l.pan < 0.0 || l.pan > l.pan_max { l.pan = l.pan_max }
+        l.panel_y = at
+        l.panel_h = view
+        l.code.window(mut page, x + 12.0, at, w - 24.0, view, l.pan, OUT_PT, OUT_LINE)
+        if l.pan_max > 0.0 {
+            let bar = max_f(24.0, view * view / full)
+            page.rect(x + w - 7.0, at + (view - bar) * l.pan / l.pan_max, 4.0, bar, .Chip, .Clear, 2.0)
+        }
+        at += view
+    }
+    if state.len() > 0 {
+        at += 6.0
+        page.label(x + 12.0, at, w - 24.0, OUT_LINE, state, .Error, ui.FACE_REGULAR, SMALL_PT)
+        at += OUT_LINE
+    }
+    let total = at + 10.0 - y
+    page.marks.items[back] = .Rect { x, y, w, h: total, fill: .Raised, edge: .Border, radius: 8.0 }
+    if l.code.text.len() > 0 || head.len() > 0 {
+        let src = page.str_at(if l.code.text.len() > 0 { l.code.text.clone() } else { head.clone() })
+        let label = page.str_at("Copy output")
+        page.hits.push(Hit { x: x + w - 32.0, y: y + 5.0, w: 24.0, h: 24.0, act: .Copy(src), look: .Tool, label, icon: .Some(.Copy) })
+    }
+    y + total + 8.0
+}
+
+/// Output as uncolored code.
+pub fn plain_code(text: str) -> Code {
+    let c = Code { text: text.clone() }
+    let at: u64 = 0
+    let n = text.len()
+    if n == 0 { return c }
+    while at <= n {
+        let end = at
+        while end < n && text.byte(end) != '\n' { end += 1 }
+        let first = c.toks.len()
+        if end > at { c.toks.push(Tok { start: at, end, w: 0.0, ink: .Muted }) }
+        c.lines.push(CodeLine { toks: first, end })
+        if end >= n { break }
+        at = end + 1
+    }
+    c
+}
+
+/// Rows a line takes when wrapped to `cols`.
+priv fn Code.wraps(c: Code, line: u64, cols: u64) -> u64 {
+    let last = if line + 1 < c.lines.len() { c.lines[line + 1].toks } else { c.toks.len() }
+    let w: f32 = 0.0
+    for t in c.lines[line].toks..last { w += c.toks[t].w }
+    let cells = (w / c.cell + 0.5).to_u64()
+    if cells <= cols { 1 } else { (cells + cols - 1) / cols }
+}
+
+/// Height of all lines wrapped to `w`.
+pub fn Code.height(c: Code, w: f32, line_h: f32) -> f32 {
+    let cols = max_u64(8, (w / c.cell).to_u64())
+    let rows: u64 = 0
+    for i in 0..c.lines.len() { rows += c.wraps(i, cols) }
+    rows.to_f32() * line_h
+}
+
+/// Paints only the lines between `pan` and `pan + view`, aligned to whole lines.
+pub fn Code.window(c: Code, mut page: Page, x: f32, y: f32, w: f32, view: f32, pan: f32, size: f32, line_h: f32) {
+    let cols = max_u64(8, (w / c.cell).to_u64())
+    let skip = (pan / line_h + 0.5).to_u64()
+    let fit = (view / line_h + 0.5).to_u64()
+    let row: u64 = 0
+    for i in 0..c.lines.len() {
+        let n = c.wraps(i, cols)
+        if row >= skip + fit { break }
+        if row + n > skip {
+            let sub = Page {}
+            let _ = c.flow(mut sub, 0.0, 0.0, w, size, line_h, i, i + 1)
+            let base = page.text.len()
+            // Only this line's bytes are kept, not the whole output for every line.
+            let start = if i == 0 { 0 } else { c.lines[i - 1].end + 1 }
+            page.text.push(c.text[start..c.lines[i].end])
+            for mk in sub.marks {
+                if mk is .Text { x: mx, y: my, w: mw, h, start: s, end: e, ink, face, size: z } {
+                    let r = row + (my / line_h + 0.5).to_u64()
+                    if r < skip || r >= skip + fit { continue }
+                    page.marks.push(.Text { x: x + mx, y: y + (r - skip).to_f32() * line_h, w: mw, h, start: base + s - start, end: base + e - start, ink, face, size: z })
+                }
+            }
+        }
+        row += n
+    }
+}
+
+/// A file change inside the timeline: the first lines of its diff.
+priv fn Laid.change(mut l: Laid, row: Row, path: str, patch: str, mut page: Page, mut m: Meter, x: f32, y: f32, w: f32) -> f32 needs { ui.WindowHost } {
+    let back = page.marks.len()
+    page.rect(x, y, w, 0.0, .Raised, .Border, 8.0)
+    let name = clean_text(path)
+    let label = m.clip(name, w - 60.0, SMALL_PT, ui.FACE_MONO)
+    page.label(x + 12.0, y, w - 60.0, 30.0, label, .Muted, ui.FACE_MONO, SMALL_PT)
+    page.rect(x + 1.0, y + 30.0, w - 2.0, 1.0, .Border, .Clear, 0.0)
+    let at = y + 35.0
+    let cell = m.cell(OUT_PT)
+    let shown: u64 = 0
+    let total: u64 = 0
+    let limit: u64 = 24
+    if patch.len() == 0 {
+        page.label(x + 12.0, at, w - 24.0, OUT_LINE, "No diff available.", .Muted, FACE_ITALIC, SMALL_PT)
+        at += OUT_LINE
+    } else {
+        let rows = diff.patch_rows(patch)
+        while rows.next() is .Some(r) {
+            let (sign, text, fill, ink): (str, str, Ink, Ink) = match r {
+                .Add { text, .. } => ("+", utf8(text.slice(patch)), .AddWash, .Fg)
+                .Delete { text, .. } => ("-", utf8(text.slice(patch)), .DelWash, .Fg)
+                .Context { text, .. } => (" ", utf8(text.slice(patch)), .Clear, .Muted)
+                .HunkHeader { .. } => { if total == 0 { continue }; ("", "⋯", .Clear, .Faint) }
+                _ => continue
+            }
+            total += 1
+            if shown >= limit { continue }
+            shown += 1
+            if !(fill is .Clear) { page.rect(x + 1.0, at, w - 2.0, OUT_LINE, fill, .Clear, 0.0) }
+            page.label(x + 12.0, at, 10.0, OUT_LINE, sign, .Muted, ui.FACE_MONO, OUT_PT)
+            let fit = max_u64(8, ((w - 40.0) / cell).to_u64())
+            let line = clean_text(text)
+            let cut = cut_cells(line, fit)
+            page.label(x + 26.0, at, w - 30.0, OUT_LINE, cut, ink, ui.FACE_MONO, OUT_PT)
+            at += OUT_LINE
+        }
+        if total > shown {
+            let more = "Show all ${total} lines"
+            page.label(x + 12.0, at + 3.0, w - 24.0, OUT_LINE + 4.0, more, .Link, ui.FACE_REGULAR, SMALL_PT)
+            let li = page.str_at("Open the full diff of ${name}")
+            page.hits.push(Hit { x: x + 6.0, y: at + 2.0, w: 160.0, h: OUT_LINE + 6.0, act: .OpenDiff(row.first), look: .Row, label: li })
+            at += OUT_LINE + 8.0
+        }
+    }
+    let h = at + 5.0 - y
+    page.marks.items[back] = .Rect { x, y, w, h, fill: .Raised, edge: .Border, radius: 8.0 }
+    let li = page.str_at("Open the diff of ${name}")
+    page.hits.push(Hit { x: x + w - 30.0, y: y + 3.0, w: 24.0, h: 24.0, act: .OpenDiff(row.first), look: .Tool, label: li, icon: .Some(.Split) })
+    y + h + 8.0
+}
+
+/// `text` cut to `cells` columns.
+pub fn cut_cells(text: str, cells: u64) -> str {
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        used += scalar_cells(d.c)
+        if used > cells { return "${text[0..at]}…" }
+        at += max_u64(1, d.len)
+    }
+    text.clone()
+}
+
+priv const BUBBLE_MAX: f32 = 176.0
+priv const CARD_MAX: f32 = 416.0
+
+priv fn Laid.message(mut l: Laid, row: Row, entry: t3desktop.model.Entry, more: bool, env: Env, mut page: Page, mut m: Meter) -> f32 needs { ui.WindowHost } {
+    let w = l.w
+    match entry.body {
+        .User { text, attachments } => user_bubble(row, text, attachments, more, entry.at_ms, env, mut page, mut m, w)
+        .Assistant { text, streaming } => {
+            l.doc.set(clean_text(text), streaming, mut m)
+            let h = l.doc.flow(mut page, 0.0, 0.0, w)
+            if streaming || !row.last { return h }
+            meta_line(text, entry.at_ms, env, false, h + 2.0, mut page, w)
+            h + 28.0
+        }
+        .Plan { markdown } => l.plan_card(row, markdown, more, mut page, mut m)
+        .Notice { text, error } => {
+            let p = plain(clean_text(text), Style { ink: if error { .Error } else { .Muted } })
+            p.measure(mut m)
+            let back = page.marks.len()
+            if error { page.rect(0.0, 0.0, w, 0.0, .ErrorWash, .Clear, 10.0) }
+            let pad: f32 = if error { 10.0 } else { 0.0 }
+            let h = p.flow(mut page, Place { x: pad + 24.0, y: pad, w: w - pad * 2.0 - 24.0, line: BODY_LINE })
+            page.icon(pad, pad + BODY_LINE / 2.0 - 8.0, 16.0, if error { .Alert } else { .Info }, if error { .Error } else { .Muted })
+            if error { page.marks.items[back] = .Rect { x: 0.0, y: 0.0, w, h: h + pad * 2.0, fill: .ErrorWash, edge: .Clear, radius: 10.0 } }
+            h + pad * 2.0
+        }
+        .Question { text, resolved, .. } => {
+            let p = plain(clean_text(text), Style {})
+            p.measure(mut m)
+            page.icon(0.0, BODY_LINE / 2.0 - 8.0, 16.0, if resolved { .CheckCircle } else { .Question }, if resolved { .Muted } else { .Accent })
+            page.label(24.0, 0.0, w - 24.0, BODY_LINE, if resolved { "Question answered" } else { "Waiting for your answer" }, .Muted, ui.FACE_REGULAR, TEXT_PT)
+            BODY_LINE + 2.0 + p.flow(mut page, Place { x: 24.0, y: BODY_LINE + 2.0, w: w - 24.0, line: BODY_LINE })
+        }
+        _ => 0.0
+    }
+}
+
+/// Copy button and time under a message.
+priv fn meta_line(text: str, at_ms: i64, env: Env, right: bool, y: f32, mut page: Page, w: f32) {
+    let when = clock(at_ms, env.tz_min)
+    let tw = when.len().to_f32() * 6.6
+    let src = page.str_at(text.clone())
+    let label = page.str_at("Copy message")
+    let bx = if right { w - 24.0 } else { -5.0 }
+    page.hits.push(Hit { x: bx, y, w: 24.0, h: 24.0, act: .Copy(src), look: .Tool, label, icon: .Some(.Copy) })
+    if when.len() > 0 {
+        page.label(if right { w - 30.0 - tw } else { 26.0 }, y, tw + 12.0, 24.0, when, .Faint, ui.FACE_REGULAR, SMALL_PT)
+    }
+}
+
+priv fn user_bubble(row: Row, text: str, attachments: Vec<str>, more: bool, at_ms: i64, env: Env, mut page: Page, mut m: Meter, w: f32) -> f32 needs { ui.WindowHost } {
+    let most = w * 0.8
+    let y: f32 = 0.0
+    if attachments.len() > 0 {
+        // Files sit above the bubble, newest at the right edge, wrapping as needed.
+        let x = w
+        for a in attachments {
+            let name = m.clip(file_name(a), 200.0, SMALL_PT, ui.FACE_REGULAR)
+            let cw = m.width(name, SMALL_PT, ui.FACE_REGULAR) + 38.0
+            if x - cw < w - most && x < w { x = w; y += 34.0 }
+            page.rect(x - cw, y, cw, 28.0, .Message, .Border, 8.0)
+            page.icon(x - cw + 9.0, y + 7.0, 14.0, if is_image(a) { .Image } else { .File }, .Muted)
+            page.label(x - cw + 28.0, y, cw - 30.0, 28.0, name, .Fg, ui.FACE_REGULAR, SMALL_PT)
+            x -= cw + 6.0
+        }
+        y += 34.0
+    }
+    let shown = clean_text(text)
+    if !blank(shown) {
+        let p = plain(shown, Style {})
+        p.measure(mut m)
+        let inner = min_f(most - 24.0, p.natural() + 1.0)
+        let probe = Page {}
+        let full = p.flow(mut probe, Place { x: 0.0, y: 0.0, w: inner, line: BODY_LINE })
+        let long = full > BUBBLE_MAX + BODY_LINE
+        let lines: u64 = if long && !more { (BUBBLE_MAX / BODY_LINE).to_u64() } else { 0 }
+        let tall = if lines > 0 { lines.to_f32() * BODY_LINE } else { full }
+        let bh = tall + 24.0 + (if long { 26.0 } else { 0.0 })
+        let bx = w - inner - 24.0
+        page.rect(bx, y, inner + 24.0, bh, .Message, .Clear, 16.0)
+        let _ = p.flow(mut page, Place { x: bx + 12.0, y: y + 12.0, w: inner, line: BODY_LINE, max_lines: lines })
+        if long {
+            let label = if more { "Show less" } else { "Show more" }
+            page.label(bx + 12.0, y + 12.0 + tall + 4.0, 90.0, 22.0, label, .Muted, ui.FACE_MEDIUM, SMALL_PT)
+            let li = page.str_at(label)
+            page.hits.push(Hit { x: bx + 6.0, y: y + 12.0 + tall + 4.0, w: 76.0, h: 22.0, act: .More(row.key), look: .Row, label: li })
+        }
+        y += bh
+    }
+    meta_line(text, at_ms, env, true, y + 2.0, mut page, w)
+    y + 26.0
+}
+
+/// Whether a file name looks like a picture.
+pub fn is_image(name: str) -> bool {
+    let n = lower(name)
+    n.ends_with(".png") || n.ends_with(".jpg") || n.ends_with(".jpeg") || n.ends_with(".gif") || n.ends_with(".webp") || n.ends_with(".heic") || n.ends_with(".svg")
+}
+
+priv fn Laid.plan_card(mut l: Laid, row: Row, markdown: str, more: bool, mut page: Page, mut m: Meter) -> f32 needs { ui.WindowHost } {
+    let w = l.w
+    let text = clean_text(markdown)
+    l.doc.set(text, false, mut m)
+    let probe = Page {}
+    let full = l.doc.flow(mut probe, 20.0, 52.0, w - 40.0)
+    let long = full > CARD_MAX + 40.0
+    let tall = if long && !more { CARD_MAX } else { full }
+    let h = 52.0 + tall + (if long { 44.0 } else { 20.0 })
+    page.rect(0.0, 0.0, w, h, .Raised, .Border, 16.0)
+    page.icon(20.0, 19.0, 16.0, .List, .Muted)
+    page.label(44.0, 16.0, w - 100.0, BODY_LINE, "Plan", .Fg, ui.FACE_SEMIBOLD, TEXT_PT)
+    let src = page.str_at(markdown.clone())
+    let copy = page.str_at("Copy plan")
+    page.hits.push(Hit { x: w - 40.0, y: 15.0, w: 24.0, h: 24.0, act: .Copy(src), look: .Tool, label: copy, icon: .Some(.Copy) })
+    page.take(move probe, if long && !more { 52.0 + CARD_MAX } else { std.f32.MAX })
+    if long {
+        let label = if more { "Collapse plan" } else { "Expand plan" }
+        page.label(0.0, h - 36.0, w, 24.0, label, .Muted, ui.FACE_MEDIUM, SMALL_PT)
+        page.center_last()
+        let li = page.str_at(label)
+        page.hits.push(Hit { x: w / 2.0 - 56.0, y: h - 36.0, w: 112.0, h: 24.0, act: .More(row.key), look: .Row, label: li })
+    }
+    h
+}
+
+/// Appends the marks and hits of `o` that end above `bottom`.
+priv fn Page.take(mut p: Page, move o: Page, bottom: f32) {
+    let base = p.text.len()
+    let strs = p.strs.len()
+    p.text.push(o.text)
+    for s in o.strs { p.strs.push(s.clone()) }
+    for mk in o.marks {
+        match mk {
+            .Rect { x, y, w, h, fill, edge, radius } => {
+                if y >= bottom { continue }
+                p.marks.push(.Rect { x, y, w, h: min_f(h, bottom - y), fill, edge, radius })
+            }
+            .Text { x, y, w, h, start, end, ink, face, size, .. } => {
+                if y + h > bottom { continue }
+                p.marks.push(.Text { x, y, w, h, start: base + start, end: base + end, ink, face, size })
+            }
+            .Icon { y, size, .. } => { if y + size <= bottom { p.marks.push(mk) } }
+            .Spin { y, size, .. } => { if y + size <= bottom { p.marks.push(mk) } }
+        }
+    }
+    for hit in o.hits {
+        if hit.y + hit.h > bottom { continue }
+        let act: Act = match hit.act {
+            .Copy(i) => .Copy(i + strs)
+            .Url(i) => .Url(i + strs)
+            .Toggle(_) | .OpenDiff(_) | .More(_) => hit.act
+        }
+        p.hits.push(Hit { act, label: hit.label + strs, ..hit })
+    }
+}
