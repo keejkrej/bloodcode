@@ -1,0 +1,181 @@
+namespace t3.web
+
+const KEY_BYTE: u8 = 7u8
+
+/// A server's shared state on a private home, with nothing listening.
+fn test_live(home: str) -> std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>
+    needs { sqlite.Raw, std.sys.Host } fails { std.sys.IoError, t3.config.Refused, sqlite.Error }
+{
+    let paths = wire.Paths.under(home)
+    t3.config.prepare_home(paths)?
+    t3.config.prepare_database(paths)?
+    let db = sqlite.Db.open(paths.db, .ReadWrite)?
+    let poller = std.sys.Poll.open() catch { e => { sqlite.Db.close(move db); fail e } }
+    let waker = poller.waker(std.sys.Token { raw: 0 }) catch { e => { sqlite.Db.close(move db); fail e } }
+    let _ = try std.sys.Poll.close(mut poller)
+    let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+    let mail = std.sync.Channel.unbounded<t3.rpc.Mail>()
+    let setup = t3.rpc.Setup {
+        paths, cwd: home.clone(), port: 3773, origin: "http://127.0.0.1:3773", environment_id: "env"
+        machine: t3.rpc.Machine { hostname: "host", label: "Host", user: "user", home: "/home/user", os: "linux", arch: "x64" }
+        cookie: "t3_session_test", policy: "loopback-browser"
+    }
+    let out = frames.sink()
+    let post = mail.sink()
+    std.sync.Channel.release(move frames)
+    std.sync.Channel.release(move mail)
+    std.sync.Shared.new_mutex(t3.rpc.Live.new(setup, move db, Vec.filled(32, KEY_BYTE), t3.auth.Desktop {}, t3.config.default_settings(), move out, move post, move waker))
+}
+
+/// A session or a pairing code with a lifetime, straight from the database.
+fn issued(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, scopes: Vec<str>, ttl_ms: i64) -> t3.auth.Issued needs { sqlite.Raw, std.sys.Host } fails { t3.auth.Refusal } {
+    let now = t3.config.now_ms()
+    let made = std.sync.Shared.with_mutex(live, |mut l| -> Result<t3.auth.Issued, t3.auth.Refusal> {
+        try t3.auth.issue_session(l.db, l.key, "cli-issued-session", "bearer-access-token", scopes, t3.auth.Client {}, .Nothing, now, ttl_ms)
+    })
+    made?
+}
+
+fn code(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, scopes: Vec<str>, ttl_ms: i64) -> str needs { sqlite.Raw, std.sys.Host } fails { t3.auth.Refusal } {
+    let now = t3.config.now_ms()
+    let made = std.sync.Shared.with_mutex(live, |mut l| -> Result<t3.auth.PairingLink, t3.auth.Refusal> {
+        try t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, .None, ttl_ms, now)
+    })
+    made?.credential
+}
+
+/// Masks what differs from run to run, as the probe that captured the official answers does.
+fn masked(v: std.json.Value) -> std.json.Value {
+    let out = v.clone()
+    for key in t3.config.keys_of(v) {
+        let value = t3.config.get(v, key) ?? .Null
+        let secret: Vec<str> = ["traceId", "access_token", "ticket", "credential", "id", "sessionId", "expiresAt", "sessionCookieName"]
+        let shown = if secret.contains(key) && value is .Str { .. } { t3.config.string("<$key>") } else { masked(value) }
+        out = t3.config.with(out, key, shown)
+    }
+    out
+}
+
+/// Whether an answer is the one the official server gave in the same situation.
+fn as_official(name: str, r: http.TestRes) -> str {
+    let all = t3.config.parse(OFFICIAL_ANSWERS) ?? .Null
+    let want = t3.config.get(all, name) ?? return "no answer captured for $name"
+    let status = t3.config.get_i64(want, "status") ?? 0
+    if status != r.status.to_i64() { return "$name: status ${r.status}, not $status" }
+    let text = r.body_text() ?? "?"
+    let body = t3.config.parse(text) ?? t3.config.string(text)
+    let expected = t3.config.get(want, "body") ?? .Null
+    if !t3.config.same(masked(body), expected) { return "$name: ${t3.config.text_of(masked(body))}, not ${t3.config.text_of(expected)}" }
+    if t3.config.get_str(want, "www-authenticate") is .Some(h) && r.header("www-authenticate") != .Some(h) { return "$name: www-authenticate differs" }
+    "ok"
+}
+
+fn ticket(token: str) -> http.TestReq { http.TestReq.post("/api/auth/websocket-ticket").bearer(token) }
+
+fn post(path: str, token: str, body: str) -> http.TestReq { http.TestReq.post(path).bearer(token).body_json(body) }
+
+fn encoded(x: str) -> str { let out = ""; std.url.encode_component(mut out, x); out }
+
+fn trade(credential: str, more: str) -> http.TestReq {
+    let form = "grant_type=${encoded(GRANT)}&subject_token=$credential&subject_token_type=${encoded(BOOTSTRAP_TOKEN)}&requested_token_type=${encoded(ACCESS_TOKEN)}$more"
+    http.TestReq.post("/oauth/token").header("content-type", "application/x-www-form-urlencoded").body_text(form)
+}
+
+test "credentials are accepted and refused with the official server's answers" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("web")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let month = t3.auth.SESSION_TTL_MS
+        let read: Vec<str> = ["orchestration:read"]
+        let good = issued(live, t3.auth.standard_scopes(), month)?
+        let reader = issued(live, read, month)?
+        provide { Site(live) } {
+            let s = http.TestServer.new()?
+            assert as_official("session, no credential", s.get("/api/auth/session")) == "ok"
+            assert as_official("session, valid", s.call(http.TestReq.get("/api/auth/session").bearer(good.token))) == "ok"
+
+            assert as_official("ticket, no credential", s.call(http.TestReq.post("/api/auth/websocket-ticket"))) == "ok"
+            assert as_official("ticket, nonsense", s.call(ticket("nonsense"))) == "ok"
+            assert as_official("ticket, forged signature", s.call(ticket(t3.auth.sign(Vec.filled(32, 8u8), "{\"v\":1,\"kind\":\"session\",\"sid\":\"${good.session.id}\",\"exp\":9999999999999}")))) == "ok"
+            assert as_official("ticket, expired session", s.call(ticket(issued(live, read, 0)?.token))) == "ok"
+            assert as_official("ticket, bearer sent as DPoP", s.call(http.TestReq.post("/api/auth/websocket-ticket").header("authorization", "DPoP ${good.token}"))) == "ok"
+            assert as_official("ticket, valid", s.call(ticket(good.token))) == "ok"
+
+            let gone = issued(live, read, month)?
+            let revoke = "{\"sessionId\":\"${gone.session.id}\"}"
+            assert s.call(ticket(gone.token)).status == 200
+            assert as_official("revoke, another session", s.call(post("/api/auth/clients/revoke", good.token, revoke))) == "ok"
+            assert as_official("ticket, revoked session", s.call(ticket(gone.token))) == "ok"
+            assert as_official("revoke, again", s.call(post("/api/auth/clients/revoke", good.token, revoke))) == "ok"
+            let own = "{\"sessionId\":\"${good.session.id}\"}"
+            assert as_official("revoke, own session", s.call(post("/api/auth/clients/revoke", good.token, own))) == "ok"
+            assert as_official("revoke, without the scope", s.call(post("/api/auth/clients/revoke", reader.token, own))) == "ok"
+            assert as_official("pairing token, without the scope", s.call(post("/api/auth/pairing-token", reader.token, "{}"))) == "ok"
+            let writer = issued(live, ["access:write"], month)?
+            assert as_official("pairing token, more than held", s.call(post("/api/auth/pairing-token", writer.token, r#"{"scopes":["terminal:operate"]}"#))) == "ok"
+            assert as_official("pairing token, valid", s.call(post("/api/auth/pairing-token", good.token, r#"{"label":"Phone"}"#))) == "ok"
+
+            let once = code(live, read, 60_000)?
+            assert as_official("trade, scope not on the link", s.call(trade(once, "&scope=terminal:operate"))) == "ok"
+            assert as_official("trade, valid", s.call(trade(once, ""))) == "ok"
+            assert as_official("trade, reused", s.call(trade(once, ""))) == "ok"
+            assert as_official("trade, expired", s.call(trade(code(live, read, 0)?, ""))) == "ok"
+            assert as_official("trade, unknown code", s.call(trade("AAAABBBBCCCC", ""))) == "ok"
+            assert as_official("trade, with a broken DPoP proof", s.call(trade(code(live, read, 60_000)?, "").header("dpop", "nonsense"))) == "ok"
+            assert as_official("trade, wrong grant type", s.call(http.TestReq.post("/oauth/token").body_text("grant_type=password&subject_token=${code(live, read, 60_000)?}"))) == "ok"
+            assert as_official("browser session, unknown code", s.call(http.TestReq.post("/api/auth/browser-session").body_json(r#"{"credential":"AAAABBBBCCCC"}"#))) == "ok"
+            let paired = s.call(http.TestReq.post("/api/auth/browser-session").body_json("{\"credential\":\"${code(live, t3.auth.standard_scopes(), 60_000)?}\"}"))
+            assert as_official("browser session, valid", paired) == "ok"
+
+            // A browser sends its cookie from every page, so only this server's own pages may use it.
+            let set = (paired.header("set-cookie") ?? "").to_owned()
+            let cookie = std.text.split(set, ";")[0].clone()
+            let host = http.TestReq.post("/api/auth/websocket-ticket").host("127.0.0.1:3773").header("cookie", cookie)
+            assert s.call(host.clone().header("origin", "http://127.0.0.1:3773")).status == 200
+            assert s.call(host.header("origin", "http://127.0.0.1:9999")).status == 401
+        }
+    }
+}
+
+test "a socket opens only with a usable credential and the right protocol" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("ws")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let me = issued(live, ["orchestration:read"], t3.auth.SESSION_TTL_MS)?
+        provide { Site(live) } {
+            let s = http.TestServer.new()?
+            assert as_official("socket, wrong protocol", s.call(http.TestReq.get("/ws?orchestrationProtocol=1").bearer(me.token))) == "ok"
+            assert s.get("/ws?orchestrationProtocol=2").status == 401
+            assert s.get("/ws?orchestrationProtocol=2&wsTicket=nonsense").status == 401
+            let key: Vec<u8> = Vec.filled(32, KEY_BYTE)
+            let now = t3.config.now_ms()
+            let old = t3.auth.issue_ticket(key, me.session.id, .None, now - t3.auth.TICKET_TTL_MS - 1)
+            assert s.get("/ws?orchestrationProtocol=2&wsTicket=$old").status == 401
+            // A ticket for media does not open a socket. One that passes gets as far as the handshake.
+            assert s.get("/ws?orchestrationProtocol=2&wsTicket=${t3.auth.issue_ticket(key, me.session.id, .Some("media"), now)}").status == 401
+            assert s.get("/ws?orchestrationProtocol=2&wsTicket=${t3.auth.issue_ticket(key, me.session.id, .Some("rpc"), now)}").status == 400
+        }
+    }
+}
+
+test "unknown paths are answered plainly, and no web client is an error rather than a blank page" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("routes")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        provide { Site(live) } {
+            let s = http.TestServer.new()?
+            assert s.get("/.well-known/t3/environment").status == 200
+            // Only the desktop app gives a server the secret that this needs.
+            assert s.get("/.well-known/t3/desktop-readiness?challenge=x").status == 404
+            assert s.get("/.well-known/other").status == 404
+            assert s.get("/api/nothing").status == 401
+            assert s.get("/settings").status == 503
+        }
+    }
+}
