@@ -1,0 +1,134 @@
+/// The client without a window, to check it against a real server:
+///
+///     blood build t3probe.main -o probe
+///     probe PROGRAM HOME PORT STEP...
+///
+/// It takes the steps in order, prints every change of state, and closes the client. The home has
+/// no default, so it cannot attach to a T3 in use by accident. Steps: `online`, `offline`, `idle`
+/// (the open thread has answered) and `error` wait up to a minute; `wait:MS`; `add:PATH`, `new`,
+/// `send:TEXT`, `model:INSTANCE/MODEL`,
+/// `attach:PATH` (sent with the next text), `open` (newest thread), `rename:TITLE`,
+/// `archive`, `unarchive`, `pin`, `delete`, `older` and `reconnect` act on the open thread.
+namespace t3probe
+
+struct Seen { began: u64, line: str = "", thread: str = "", files: Vec<str> = [] }
+
+fn number(s: str) -> u64 fails { std.Malformed, std.Overflow } {
+    let at: u64 = 0
+    std.bytes.parse_u64(std.bytes.of_str(s), 10, mut at)?
+}
+
+fn millis_since(began: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - began) / 1_000_000 }
+
+/// One line for the whole state.
+fn line(d: t3desktop.model.Data) -> str {
+    let out = "${d.connection} projects=${d.projects.len()} threads=${d.threads.len()} models=${d.models.len()} older=${d.has_older}"
+    if d.open_thread is .Some(id) {
+        for t in d.threads { if t.id == id { out.push(" | '${t.title}' ${t.status} ${t.provider}/${t.model} archived=${t.archived} pinned=${t.pinned}") } }
+        out.push(" | entries=${d.entries.len()}")
+        if d.entries.len() > 0 { out.push(" last=${d.entries[d.entries.len() - 1].body}") }
+    }
+    if d.error is .Some(why) { out.push(" | error: $why") }
+    out
+}
+
+/// Shows changes until `done` or the time is up. True when `done` came.
+fn until(c: t3desktop.client.Client, mut seen: Seen, ms: u64, done: fn(t3desktop.model.Data) -> bool) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    let start = std.sys.Clock.now()
+    loop {
+        let d = c.data()
+        let now = line(d)
+        if now != seen.line { std.sys.Stdio.eprintln("${millis_since(seen.began)} ms  $now"); seen.line = now }
+        if d.open_thread is .Some(id) { seen.thread = id.clone() }
+        if done(d) { return true }
+        if millis_since(start) >= ms { return false }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+}
+
+fn answered(d: t3desktop.model.Data) -> bool {
+    let id = d.open_thread.clone() ?? return false
+    let i = d.threads.find_index(|t| t.id == id) ?? return false
+    if d.threads[i].status != .Idle && d.threads[i].status != .Failed { return false }
+    d.entries.len() > 0 && !(d.entries[d.entries.len() - 1].body is .User { .. })
+}
+
+fn take(c: t3desktop.client.Client, mut seen: Seen, step: str) -> bool
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio }
+{
+    let cut = step.find(":") ?? step.len()
+    let verb = step[0..cut].clone()
+    let rest = if cut < step.len() { step[cut + 1..step.len()].clone() } else { "" }
+    let id = seen.thread.clone()
+    std.sys.Stdio.eprintln("${millis_since(seen.began)} ms  > $step")
+    match verb {
+        "online" => return until(c, mut seen, 60_000, |d| d.connection is .Online)
+        "offline" => return until(c, mut seen, 60_000, |d| !(d.connection is .Online))
+        "idle" => return until(c, mut seen, 60_000, |d| answered(d))
+        "error" => return until(c, mut seen, 60_000, |d| d.error is .Some(_))
+        "wait" => { let _ = until(c, mut seen, number(rest) ?? 1000, |_d| false); return true }
+        "add" => c.send(.AddProject { path: rest })
+        "new" => {
+            let d = c.data()
+            if d.projects.len() == 0 { return false }
+            c.send(.NewThread { project_id: d.projects[0].id.clone() })
+        }
+        "open" => {
+            let d = c.data()
+            let best: Option<t3desktop.model.Thread> = .None
+            for t in d.threads { if best is .Some(b) { if t.updated_ms > b.updated_ms { best = .Some(t.clone()) } } else { best = .Some(t.clone()) } }
+            if best is .Some(t) { c.send(.OpenThread(t.id.clone())) } else { return false }
+        }
+        "model" => {
+            let slash = rest.find("/") ?? return false
+            c.send(.SetModel { thread_id: id, instance_id: rest[0..slash].clone(), model: rest[slash + 1..rest.len()].clone() })
+        }
+        "attach" => seen.files.push(rest)
+        "send" => { c.send(.Send { thread_id: id, text: rest, attachments: seen.files.clone() }); seen.files = [] }
+        "rename" => c.send(.Rename { thread_id: id, title: rest })
+        "archive" => c.send(.Archive(id))
+        "unarchive" => c.send(.Unarchive(id))
+        "pin" => c.send(.Pin { thread_id: id, on: true })
+        "delete" => c.send(.Delete(id))
+        "older" => c.send(.LoadOlder(id))
+        "reconnect" => c.send(.Reconnect)
+        _ => return false
+    }
+    let _ = until(c, mut seen, 600, |_d| false)
+    true
+}
+
+fn play(options: t3desktop.client.Options, steps: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+{
+    let c = try { t3desktop.client.start(options.clone())? } catch { _ => { std.sys.Stdio.eprintln("no client"); return 1 } }
+    let seen = Seen { began: std.sys.Clock.now() }
+    let code: u8 = 0
+    let link = c.link()
+    scope {
+        let worker = fork { t3desktop.client.serve(link.share()) }
+        for step in steps {
+            if !take(c, mut seen, step) { std.sys.Stdio.eprintln("${millis_since(seen.began)} ms  gave up on $step"); code = 1; break }
+        }
+        c.close()
+        std.tasks.Task.join_ok(move worker)
+    }
+    std.sync.Shared.release_mutex<Vec<t3desktop.client.Hub>>(move link)
+    std.sys.Stdio.eprintln("${millis_since(seen.began)} ms  closed")
+    code
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() { args.push(std.bytes.to_str(raw.view_of()) ?? "") }
+        let port = if args.len() > 2 { number(args[2]) ?? 0 } else { 0 }
+        if port == 0 || port > 65_535 { std.sys.Stdio.eprintln("usage: probe PROGRAM HOME PORT STEP..."); return 2 }
+        let steps: Vec<str> = []
+        for i in 3..args.len() { steps.push(args[i].clone()) }
+        play(t3desktop.client.Options { program: args[0].clone(), home: .Some(args[1].clone()), port: port.to_u16() }, steps)
+    }
+}
