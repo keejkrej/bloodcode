@@ -1,0 +1,235 @@
+/// The protocol state of one T3 connection, with no I/O: `dial` moves the frames, this decides
+/// what they mean. Times are monotonic nanoseconds passed in by the caller.
+namespace t3desktop.client
+
+/// What a request was for, so its answer can be routed without knowing its id.
+@derive(Eq, Show)
+pub enum Topic {
+    Config
+    Shell
+    Archived
+    Thread(str)
+    /// `key` names the optimistic change waiting on this command, or "" for none.
+    Command { key: str, what: str }
+    /// Attachments being stored before message `key` goes out.
+    Upload { key: str }
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    /// `values` is a raw JSON array from a stream.
+    Values { topic: Topic, values: str }
+    /// A finished request, or a stream the server ended.
+    Done { topic: Topic, value: str }
+    Failed { topic: Topic, message: str }
+}
+
+@derive(Eq, Show)
+struct Call { id: str, topic: Topic }
+
+pub struct Session {
+    calls: Vec<Call> = []
+    next_id: u64 = 1
+    /// Text of a frame whose last part has not arrived.
+    part: str = ""
+    /// Frames to send, in order.
+    pub out: Vec<str> = []
+    heard_ns: u64
+    pinged_ns: Option<u64> = .None
+}
+
+pub const PING_IDLE_NS: u64 = 5_000_000_000
+/// A connection that stays silent this long after a ping is dead.
+pub const PONG_WAIT_NS: u64 = 15_000_000_000
+
+pub fn Session.new(now: u64) -> Session { Session { heard_ns: now } }
+
+pub fn Session.request(mut s: Session, topic: Topic, tag: str, payload: str) {
+    let id = "${s.next_id}"
+    s.next_id += 1
+    s.out.push(wire.rpc.request(id, tag, payload))
+    s.calls.push(Call { id, topic: topic.clone() })
+}
+
+/// Ends the stream for `topic`. Values already on their way are dropped.
+pub fn Session.cancel(mut s: Session, topic: Topic) {
+    while s.calls.find_index(|c| c.topic == topic) is .Some(i) {
+        let call = s.calls.remove(i) ?? return
+        s.out.push(wire.rpc.interrupt(call.id))
+    }
+}
+
+pub fn Session.waiting(s: Session, topic: Topic) -> bool { s.calls.find_index(|c| c.topic == topic) is .Some(_) }
+
+/// Every request still unanswered, for the caller to fail or resend after a lost socket.
+pub fn Session.abandoned(s: Session) -> Vec<Topic> {
+    let out: Vec<Topic> = []
+    for c in s.calls { out.push(c.topic.clone()) }
+    out
+}
+
+/// The server may split a large frame: every part but the last starts with U+001E.
+fn Session.join(mut s: Session, frame: str) -> Option<str> {
+    if frame.len() > 0 && std.bytes.of_str(frame)[0] == 0x1e {
+        s.part.push(frame[1..])
+        return .None
+    }
+    if s.part.len() == 0 { return .Some(frame.clone()) }
+    let whole = std.mem.replace(mut s.part, "")
+    whole.push(frame)
+    .Some(whole)
+}
+
+pub fn Session.receive(mut s: Session, frame: str, now: u64) -> Vec<Event> fails { std.json.Bad } {
+    s.heard_ns = now
+    s.pinged_ns = .None
+    let events: Vec<Event> = []
+    let .Some(text) = s.join(frame) else { return events }
+    for m in move wire.rpc.decode_server(text)? {
+        match move m {
+            .Chunk { id, values } => {
+                if s.calls.find_index(|c| c.id == id) is .Some(i) {
+                    s.out.push(wire.rpc.ack(id))
+                    events.push(.Values { topic: s.calls[i].topic.clone(), values })
+                }
+            }
+            .Success { id, value } => {
+                if s.take(id) is .Some(topic) { events.push(.Done { topic, value }) }
+            }
+            .Failure { id, cause } => {
+                if s.take(id) is .Some(topic) { events.push(.Failed { topic, message: failure_message(cause) }) }
+            }
+            .Pong => ()
+            .Other { .. } => ()
+        }
+    }
+    events
+}
+
+fn Session.take(mut s: Session, id: str) -> Option<Topic> {
+    let i = s.calls.find_index(|c| c.id == id) ?? return .None
+    let call = s.calls.remove(i) ?? return .None
+    .Some(call.topic)
+}
+
+/// Sends a ping when the line is quiet; false once the server has stopped answering.
+pub fn Session.tick(mut s: Session, now: u64) -> bool {
+    if s.pinged_ns is .Some(at) { return now.saturating_sub(at) < PONG_WAIT_NS }
+    if now.saturating_sub(s.heard_ns) >= PING_IDLE_NS {
+        s.out.push(wire.rpc.ping())
+        s.pinged_ns = .Some(now)
+    }
+    true
+}
+
+/// How long the caller may wait before `tick` has something to do.
+pub fn Session.idle_ns(s: Session, now: u64) -> u64 {
+    let due = if s.pinged_ns is .Some(at) { at + PONG_WAIT_NS } else { s.heard_ns + PING_IDLE_NS }
+    due.saturating_sub(now)
+}
+
+/// The sentence a person should read out of an Effect failure cause.
+pub fn failure_message(cause: str) -> str {
+    let found: Option<str> = try { first_message(std.json.Cursor.new(std.bytes.of_str(cause)))? } catch { std.json.Bad { .. } => .None }
+    found ?? "The server could not complete the request."
+}
+
+fn first_message(c: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let causes = c.clone()
+    while causes.next_elem()? is .Some(e) {
+        for key in ["error", "defect"] {
+            if e.opt_field(key)? is .Some(f) {
+                if f.kind()? is .Str { return .Some(f.as_str()?) }
+                if f.kind()? is .Object {
+                    for name in ["message", "detail", "reason", "_tag"] {
+                        if f.opt_field(name)? is .Some(v) {
+                            if v.kind()? is .Str { return .Some(v.as_str()?) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// The wait before retry number `failures` (0 is the first), as the original spaces them: half
+/// of a doubling ceiling plus a random share of the other half. `chance` is 0 to 999.
+pub fn retry_ms(failures: u32, chance: u64) -> u64 {
+    let ceiling: u64 = if failures >= 8 { 300_000 } else { 2_000u64 << failures.to_u64() }
+    let capped = if ceiling > 300_000 { 300_000 } else { ceiling }
+    capped / 2 + capped / 2 * chance / 1000
+}
+
+/// A socket that just dropped is usually back at once, so the first try comes sooner.
+pub fn first_retry_ms(chance: u64) -> u64 { 125 + 125 * chance / 1000 }
+
+test "requests route their answers and ack every chunk" {
+    let s = Session.new(0)
+    s.request(.Shell, "orchestration.subscribeShell", "{}")
+    s.request(.Command { key: "k", what: "Rename" }, "orchestration.dispatchCommand", "{}")
+    assert s.out.len() == 2
+    assert s.out[0] == r#"{"_tag":"Request","id":"1","tag":"orchestration.subscribeShell","payload":{},"headers":[]}"#
+    s.out.clear()
+    let got = s.receive(r#"[{"_tag":"Chunk","requestId":"1","values":[{"kind":"synchronized"}]},{"_tag":"Exit","requestId":"2","exit":{"_tag":"Success","value":{"sequence":45}}}]"#, 1)?
+    assert got == [
+        Event.Values { topic: .Shell, values: r#"[{"kind":"synchronized"}]"# },
+        Event.Done { topic: .Command { key: "k", what: "Rename" }, value: r#"{"sequence":45}"# },
+    ]
+    assert s.out == [r#"{"_tag":"Ack","requestId":"1"}"#]
+    assert s.waiting(.Shell)
+    assert s.abandoned() == [Topic.Shell]
+}
+
+test "a captured refusal reads as its message" {
+    let s = Session.new(0)
+    s.request(.Command { key: "", what: "Archive" }, "orchestration.dispatchCommand", "{}")
+    let got = s.receive(r#"{"_tag":"Exit","requestId":"1","exit":{"_tag":"Failure","cause":[{"_tag":"Fail","error":{"_tag":"OrchestrationV2DispatchCommandError","commandId":"c","commandType":"thread.archive","message":"No orchestration projection exists for thread nope."}}]}}"#, 1)?
+    assert got == [Event.Failed { topic: .Command { key: "", what: "Archive" }, message: "No orchestration projection exists for thread nope." }]
+    assert failure_message(r#"[{"_tag":"Die","defect":"Unknown request tag: x"}]"#) == "Unknown request tag: x"
+    assert failure_message("[]") == "The server could not complete the request."
+    assert failure_message("nonsense") == "The server could not complete the request."
+}
+
+test "frame parts join before decoding" {
+    let s = Session.new(0)
+    s.request(.Config, "subscribeServerConfig", "{}")
+    s.out.clear()
+    assert s.receive("\u{1e}{\"_tag\":\"Chunk\",\"requestId\":", 1)?.len() == 0
+    assert s.receive("\u{1e}\"1\",\"values\":", 2)?.len() == 0
+    assert s.out.len() == 0
+    let got = s.receive("[7]}", 3)?
+    assert got == [Event.Values { topic: .Config, values: "[7]" }]
+    assert s.receive("{\"_tag\":\"Pong\"}", 4)?.len() == 0
+}
+
+test "a cancelled stream is interrupted and its late values are dropped" {
+    let s = Session.new(0)
+    s.request(.Thread("a"), "orchestration.subscribeThread", "{}")
+    s.out.clear()
+    s.cancel(.Thread("a"))
+    assert s.out == [r#"{"_tag":"Interrupt","requestId":"1"}"#]
+    s.out.clear()
+    assert s.receive(wire.rpc.chunk("1", "[1]"), 1)?.len() == 0
+    assert s.out.len() == 0
+}
+
+test "a quiet line is pinged, and declared dead only when no answer comes" {
+    let s = Session.new(0)
+    assert s.tick(PING_IDLE_NS - 1) && s.out.len() == 0
+    assert s.idle_ns(PING_IDLE_NS - 1) == 1
+    assert s.tick(PING_IDLE_NS)
+    assert s.out == [wire.rpc.ping()]
+    assert s.tick(PING_IDLE_NS + PONG_WAIT_NS - 1)
+    assert !s.tick(PING_IDLE_NS + PONG_WAIT_NS)
+    let _ = s.receive(wire.rpc.pong(), PING_IDLE_NS + 5)?
+    assert s.tick(PING_IDLE_NS + PONG_WAIT_NS)
+}
+
+test "retries double up to five minutes" {
+    assert retry_ms(0, 0) == 1000
+    assert retry_ms(0, 999) == 1999
+    assert retry_ms(3, 0) == 8000
+    assert retry_ms(20, 0) == 150_000
+    assert first_retry_ms(0) == 125
+}
