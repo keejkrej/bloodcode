@@ -32,6 +32,9 @@ pub struct Codex {
     priv dirty: Set<str>
     priv flushed_ms: u64 = 0
     priv processes: Map<str, str>
+    /// Commands of a stopped turn that may still run, by item id.
+    priv strays: Map<str, CodexStray>
+    priv strays_ms: u64 = 0
     /// Last thing each native child thread said, and what it was asked.
     priv child_text: Map<str, str>
     priv child_prompt: Map<str, str>
@@ -42,6 +45,10 @@ pub struct Codex {
     priv used: CodexUsed
 }
 
+/// `named` when Codex had told the process id, so that its list is known to hold the command.
+@derive(Copy, Eq, Show)
+struct CodexStray { until_ms: u64, named: bool }
+
 @derive(Copy, Eq, Show)
 struct CodexUsed { input: i64 = 0, cached: i64 = 0, written: i64 = 0, output: i64 = 0, reasoning: i64 = 0, children: bool = false }
 
@@ -50,12 +57,15 @@ const CODEX_FLUSH_MS: u64 = 400
 /// Only the tail of a running command's output is repeated in its updates.
 const CODEX_OUTPUT_TAIL: u64 = 65536
 const CODEX_START_DEADLINE_MS: u64 = 120000
+/// How often, and for how long, a stopped command is looked for among the running ones.
+const CODEX_STRAY_EVERY_MS: u64 = 300
+const CODEX_STRAY_FOR_MS: u64 = 5000
 
 pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
     Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
-        dirty: Set.new(), processes: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
+        dirty: Set.new(), processes: Map.new(), strays: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
         allowed: Set.new(), used: CodexUsed {}
     }
 }
@@ -306,6 +316,7 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
             let id = t3.provider.js.text(t3.provider.js.sub(r, "turn"), "id")
             if c.turn.is_empty() && !c.stopping { c.turn = id }
         }
+        "thread/backgroundTerminals/list" => codex_end_strays(mut c, r, mut out)
         _ => {}
     }
 }
@@ -337,6 +348,12 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
     if how is .TurnInterrupted {
         // Codex leaves an interrupted command running in the background.
         c.processes.for_each { _, pid => c_terminate(mut c.calls, mut c.next_id, c.thread, pid, mut out) }
+        // It announces a command that needs approval before it runs and never tells its process id
+        // later, so such a command has to be found by its item.
+        open.for_each { id, item =>
+            if item.kind == "command_execution" { c.strays.insert(id.clone(), CodexStray { until_ms: out.ms + CODEX_STRAY_FOR_MS, named: c.processes.contains(id) }) }
+        }
+        codex_find_strays(mut c, mut out)
     }
     for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
     c.asks.clear()
@@ -361,6 +378,32 @@ fn c_terminate(mut calls: Map<i64, str>, mut next_id: i64, thread: str, pid: str
     out.send.push("{\"id\":$id,\"method\":\"thread/backgroundTerminals/terminate\",\"params\":{\"threadId\":${t3.provider.js.q(thread)},\"processId\":${t3.provider.js.q(pid)}}}")
 }
 
+fn codex_find_strays(mut c: Codex, mut out: Out) {
+    if c.strays.len() == 0 { return }
+    c.strays_ms = out.ms
+    codex_call(mut c, "thread/backgroundTerminals/list", "{\"threadId\":${t3.provider.js.q(c.thread)}}", mut out)
+}
+
+/// Ends the commands of a stopped turn that Codex still lists, and leaves every other one alone.
+fn codex_end_strays(mut c: Codex, r: std.json.Value, mut out: Out) {
+    let listed: Set<str> = Set.new()
+    for terminal in t3.provider.js.list(r, "data") {
+        let id = t3.provider.js.text(terminal, "itemId")
+        if !c.strays.contains(id) { continue }
+        listed.insert(id.clone())
+        c_terminate(mut c.calls, mut c.next_id, c.thread, t3.provider.js.text(terminal, "processId"), mut out)
+        // Looked for once more, in case it did not end.
+        c.strays.insert(id, CodexStray { until_ms: out.ms + CODEX_STRAY_FOR_MS, named: true })
+    }
+    if t3.provider.js.word(r, "nextCursor") is .Some(next) {
+        codex_call(mut c, "thread/backgroundTerminals/list", "{\"threadId\":${t3.provider.js.q(c.thread)},\"cursor\":${t3.provider.js.q(next)}}", mut out)
+        return
+    }
+    let over: Vec<str> = []
+    c.strays.for_each { id, s => if out.ms > s.until_ms || (s.named && !listed.contains(id)) { over.push(id.clone()) } }
+    for id in over { c.strays.remove(id) }
+}
+
 /// The process is gone. An active run cannot finish any more.
 pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
     if c.run.is_none() { return }
@@ -370,8 +413,9 @@ pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
     }
 }
 
-/// Sends the merged output and plan text that arrived since the last flush.
+/// Sends the merged output and plan text that arrived since the last flush, and looks after stopped commands.
 pub fn Codex.tick(mut c: Codex, mut out: Out) {
+    if c.strays.len() > 0 && out.ms >= c.strays_ms + CODEX_STRAY_EVERY_MS { codex_find_strays(mut c, mut out) }
     if c.dirty.len() == 0 || out.ms < c.flushed_ms + CODEX_FLUSH_MS { return }
     c.flushed_ms = out.ms
     for id in c.dirty.items() {

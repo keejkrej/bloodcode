@@ -16,6 +16,12 @@ export async function until(test, ms = 25000) {
 }
 
 let failures = 0;
+let unsure = 0;
+/** For a check with a real agent that never got the chance to show what it is about. */
+export function inconclusive(what, why) {
+  unsure += 1;
+  console.log(`??   ${what}: ${why}`);
+}
 export function check(what, ok, seen) {
   if (!ok) failures += 1;
   console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${JSON.stringify(seen).slice(0, 400)}`}`);
@@ -29,12 +35,25 @@ export function makeRoot() {
   return { root, repo, home: path.join(root, "home") };
 }
 
-/** Removes the folder, reports, and ends this process. */
+/** Removes the folder, reports, and ends this process: 1 for a failure, 3 if something stayed open. */
 export function finish(root) {
   fs.rmSync(root, { recursive: true, force: true });
-  console.log(failures === 0 ? "all passed" : `${failures} failed`);
-  process.exit(failures === 0 ? 0 : 1);
+  const open = unsure === 0 ? "" : `${unsure} inconclusive`;
+  console.log(failures > 0 ? [`${failures} failed`, open].filter(Boolean).join(", ") : open || "all passed");
+  process.exit(failures > 0 ? 1 : unsure > 0 ? 3 : 0);
 }
+
+/**
+ * What a server gets from this shell. The rest stays out: an agent that inherits the address of a
+ * terminal multiplexer or of another agent's session can reach it.
+ */
+const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"];
+const environment = (home) => ({
+  ...Object.fromEntries(passed.filter((name) => process.env[name]).map((name) => [name, process.env[name]])),
+  DO_NOT_TRACK: "1",
+  T3CODE_TELEMETRY_ENABLED: "false",
+  T3CODE_HOME: home,
+});
 
 const table = () =>
   execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
@@ -45,10 +64,18 @@ const table = () =>
 
 export const running = (pattern) => table().filter((p) => pattern.test(p.command));
 
-export async function startServer(binary, port, { root, home }) {
+/** `settings` is written before the first start. `marks` are commands only this check would run. */
+export async function startServer(binary, port, { root, home, settings, marks = [] }) {
+  const file = path.join(home, "userdata", "settings.json");
+  if (settings && !fs.existsSync(file)) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, JSON.stringify(settings));
+  }
   const origin = `http://127.0.0.1:${port}`;
-  const env = { ...process.env, T3CODE_HOME: home };
+  const env = environment(home);
   const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore" });
+  // A check that breaks off must not leave its server behind.
+  process.once("exit", () => child.kill("SIGTERM"));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
   if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
 
@@ -90,21 +117,30 @@ export async function startServer(binary, port, { root, home }) {
     found.delete(String(child.pid));
     return rows.filter(({ pid }) => found.has(pid));
   };
+  // A process that leaves the server's tree is remembered from when it was in it.
+  const seen = new Map();
+  const remember = () => { for (const p of family()) seen.set(`${p.pid} ${p.command}`, p); };
+  const watch = setInterval(remember, 300);
+  /** Everything on this machine that comes from this check, wherever it hangs in the process tree. */
+  const leftovers = () =>
+    table().filter((p) => p.pid !== String(process.pid) && p.pid !== String(child.pid) &&
+      (seen.has(`${p.pid} ${p.command}`) || p.command.includes(root) || marks.some((mark) => mark.test(p.command))));
   return {
     stream,
     call: (tag, payload) => stream(tag, payload).ended,
     /** Every process below the server. */
     family,
-    /** Stops the server and checks that it took everything it started with it. */
+    /** Stops the server and checks that nothing it started is left anywhere. */
     async stop(signal = "TERM") {
-      const children = family();
+      remember();
+      clearInterval(watch);
       const from = Date.now();
       child.kill(`SIG${signal}`);
       const how = await Promise.race([gone, pause(15000).then(() => "still running")]);
       check(`the server ends on SIG${signal} (${how}, ${Date.now() - from} ms)`, how !== "still running");
-      const left = () => { const now = table(); return children.filter((c) => now.some((p) => p.pid === c.pid && p.command === c.command)); };
-      await until(() => left().length === 0, 5000);
-      check(`none of its ${children.length} child processes is left`, left().length === 0, left());
+      await until(() => leftovers().length === 0, 5000);
+      // Reported and left alone: only the server is ours to kill.
+      check(`none of the ${seen.size} processes seen below it is left on this machine`, leftovers().length === 0, leftovers());
       if (how === "still running") child.kill("SIGKILL");
     },
   };
