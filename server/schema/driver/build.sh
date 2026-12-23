@@ -7,7 +7,7 @@ mkdir -p "$1/driver/src"
 for part in server wire sqlite; do rsync -a --delete "$root/$part" "$1/"; done
 rm -rf "$1/server/schema/driver"
 cp "$root"/server/schema/driver/*.blood "$1/driver/src/"
-sed 's/"desktop"/"driver"/' "$root/workspace.blood" > "$1/workspace.blood"
+sed 's/"desktop", "desktop\/probe"/"driver"/' "$root/workspace.blood" > "$1/workspace.blood"
 cat > "$1/driver/package.blood" <<'P'
 Package {
     name: "orch_driver"
