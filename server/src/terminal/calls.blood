@@ -1,0 +1,554 @@
+/// What clients can ask of a terminal.
+namespace t3.terminal
+
+fn Hub.call(mut h: Hub, tag: str, payload: str, to: t3.core.Target) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    let v = t3.provider.js.parse(payload) ?? .Null
+    if tag == "subscribeTerminalMetadata" {
+        let all: Vec<str> = []
+        for s in h.sessions { all.push(s.summary()) }
+        h.frame(to, wire.rpc.chunk(to.request, "[{\"type\":\"snapshot\",\"terminals\":${t3.provider.js.array(all)},\"managerId\":${t3.provider.js.q(h.setup.id)}}]"))
+        h.listeners.push(to.clone())
+        return
+    }
+    if problem(tag, v) is .Some(key) {
+        h.frame(to, wire.rpc.defect(to.request, key))
+        return
+    }
+    let done: Result<Option<str>, str> = match tag {
+        "terminal.open" => h.open_call(v, to)
+        "terminal.attach" => h.watch(v, to, false)
+        "terminal.observe" => h.watch(v, to, true)
+        "terminal.write" => h.write(to, v, payload)
+        "terminal.resize" => h.resize_call(v, to)
+        "terminal.clear" => h.clear(v)
+        _ => h.close_call(v)
+    }
+    match done {
+        .Ok(value) => if value is .Some(json) { h.frame(to, wire.rpc.success(to.request, json)) }
+        .Err(error) => h.frame(to, wire.rpc.failure(to.request, error))
+    }
+}
+
+fn wrong(what: str, key: str) -> Option<str> { .Some("Expected $what\n  at [\"$key\"]") }
+
+/// Why the contract refuses this payload, as the original words it.
+fn problem(tag: str, v: std.json.Value) -> Option<str> {
+    if t3.provider.js.word(v, "threadId") is .None { return wrong("a non-blank string", "threadId") }
+    let id = t3.provider.js.text(v, "terminalId")
+    if id.trim().is_empty() && (tag != "terminal.close" || t3.provider.js.has(v, "terminalId")) { return wrong("a non-blank string", "terminalId") }
+    if id.len() > 512 { return wrong("a value with a length of at most 128", "terminalId") }
+    if tag == "terminal.open" && t3.provider.js.text(v, "cwd").trim().is_empty() { return wrong("a non-blank string", "cwd") }
+    if tag == "terminal.write" {
+        let data = t3.provider.js.opt_text(v, "data")
+        if data is .None { return wrong("string", "data") }
+        if data is .Some(d) { if d.len() > 262144 { return wrong("a value with a length of at most 65536", "data") } }
+    }
+    for key in ["cols", "rows"] {
+        let most: i64 = if key == "cols" { 1000 } else { 500 }
+        let n = t3.provider.js.int(v, key)
+        if n is .None && (tag == "terminal.resize" || t3.provider.js.has(v, key)) { return wrong("an integer", key) }
+        if n is .Some(x) { if x < 1 || x > most { return wrong("a value between 1 and $most", key) } }
+    }
+    .None
+}
+
+fn fault(tag: str, thread: str, id: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", tag)
+    o.text("threadId", thread)
+    o.text("terminalId", id)
+    o.done()
+}
+
+fn Session.write_fault(s: Session, why: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "TerminalWriteError")
+    o.text("threadId", s.thread)
+    o.text("terminalId", s.id)
+    o.int("terminalPid", s.pid)
+    o.text("cause", why)
+    o.done()
+}
+
+fn names(v: std.json.Value) -> (str, str) { (t3.provider.js.text(v, "threadId").trim(), t3.provider.js.text(v, "terminalId").trim()) }
+
+fn Hub.lookup(h: Hub, v: std.json.Value) -> Result<u64, str> {
+    let (thread, id) = names(v)
+    if h.find(thread, id) is .Some(i) { .Ok(i) } else { .Err(fault("TerminalSessionLookupError", thread, id)) }
+}
+
+/// The smallest attached viewer bounds each axis, so every viewer can draw the whole grid.
+fn Hub.shared_grid(h: Hub, thread: str, id: str) -> Option<(i64, i64)> {
+    let out: Option<(i64, i64)> = .None
+    for v in h.viewers {
+        if v.thread != thread || v.id != id { continue }
+        if v.grid is .Some(g) {
+            let (cols, rows) = if out is .Some(o) { (std.num.min(o.0, g.0), std.num.min(o.1, g.1)) } else { (g.0, g.1) }
+            out = .Some((cols, rows))
+        }
+    }
+    out
+}
+
+fn Hub.resize(mut h: Hub, i: u64, cols: i64, rows: i64) needs { pty.PtySys } {
+    if h.sessions[i].cols == cols && h.sessions[i].rows == rows { return }
+    let .Some(slot) = h.sessions[i].slot else { return }
+    if h.ptys[slot] is .Some(p) { let _ = try pty.Pty.resize(p, pty.WinSize.new(rows.to_u16(), cols.to_u16())) }
+    h.flush(i)
+    h.sessions[i].cols = cols
+    h.sessions[i].rows = rows
+    h.activity(i, true)
+}
+
+fn Hub.activity(mut h: Hub, i: u64, sized: bool) {
+    let seq = h.stamp(i)
+    let e = h.sessions[i].event(seq, "activity")
+    e.flag("hasRunningSubprocess", h.sessions[i].child is .Some(_))
+    e.text("label", h.sessions[i].label())
+    if sized {
+        e.int("cols", h.sessions[i].cols)
+        e.int("rows", h.sessions[i].rows)
+    }
+    h.emit(i, e.done())
+    h.announce(i)
+}
+
+fn Hub.apply_grid(mut h: Hub, thread: str, id: str) needs { pty.PtySys } {
+    let .Some(i) = h.find(thread, id) else { return }
+    if h.shared_grid(thread, id) is .Some(g) { h.resize(i, g.0, g.1) }
+}
+
+fn Hub.resize_call(mut h: Hub, v: std.json.Value, to: t3.core.Target) -> Result<Option<str>, str> needs { pty.PtySys } {
+    let (thread, id) = names(v)
+    let cols = t3.provider.js.int(v, "cols") ?? 80
+    let rows = t3.provider.js.int(v, "rows") ?? 24
+    let mine = false
+    for n in 0..h.viewers.len() {
+        if h.viewers[n].to.conn == to.conn && !h.viewers[n].observer && h.viewers[n].thread == thread && h.viewers[n].id == id {
+            h.viewers[n].grid = .Some((cols, rows))
+            mine = true
+        }
+    }
+    if mine { h.apply_grid(thread, id) } else if h.shared_grid(thread, id) is .None {
+        // Only a caller that nobody attached competes with sets the size itself.
+        if h.find(thread, id) is .Some(i) { h.resize(i, cols, rows) }
+    }
+    .Ok(.Some("null"))
+}
+
+/// The variables a client asked for, sorted so that their order never counts as a change.
+fn wanted_env(v: std.json.Value, home: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if t3.provider.js.sub(v, "env") is .Object { keys, .. } {
+        let env = t3.provider.js.sub(v, "env")
+        for n in 0..keys.len() {
+            let k = keys.get(n).clone()
+            if k.is_empty() || k.contains("=") || k.contains("\0") { continue }
+            let value = t3.provider.js.text(env, k)
+            out.push((k, if value == "~" { home.clone() } else if value.starts_with("~/") { "$home${value[1..value.len()]}" } else { value }))
+        }
+    }
+    out.sort_by({ a, b => a.0.cmp(b.0) })
+    out
+}
+
+fn check_cwd(cwd: str) -> Option<str> needs { std.sys.Fs } {
+    let o = t3.provider.js.Obj.new()
+    let real = (try std.path.resolve(cwd)).ok() ?? cwd.clone()
+    match (try std.sys.Fs.stat(real)) {
+        .Ok(s) => {
+            if s.kind == .Dir { return .None }
+            o.text("_tag", "TerminalCwdNotDirectoryError")
+            o.text("cwd", cwd)
+        }
+        .Err(e) => if e.kind is .NotFound || e.kind is .NotDir {
+            o.text("_tag", "TerminalCwdNotFoundError")
+            o.text("cwd", cwd)
+        } else {
+            o.text("_tag", "TerminalCwdStatError")
+            o.text("cwd", cwd)
+            o.text("cause", "${e.kind}")
+        }
+    }
+    .Some(o.done())
+}
+
+fn Hub.open_call(mut h: Hub, v: std.json.Value, to: t3.core.Target) -> Result<Option<str>, str> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    match h.open(v) {
+        .Ok(i) => { h.flush(i); .Ok(.Some(h.sessions[i].snapshot(want(.Null)))) }
+        .Err(e) => .Err(e)
+    }
+}
+
+/// Finds or starts the terminal `v` describes. One that ended, or that should run somewhere else
+/// or with other variables, starts over with an empty history.
+fn Hub.open(mut h: Hub, v: std.json.Value) -> Result<u64, str> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    let (thread, id) = names(v)
+    let cwd = t3.provider.js.text(v, "cwd")
+    let instance = t3.provider.js.text(v, "providerInstanceId")
+    if !instance.is_empty() {
+        if !t3.provider.load_instances(h.setup.home, h.setup.around.user_home).any({ x => x.id == instance }) {
+            let o = t3.provider.js.Obj.new()
+            o.text("_tag", "TerminalProviderInstanceNotFoundError")
+            o.text("providerInstanceId", instance)
+            return .Err(o.done())
+        }
+    }
+    if check_cwd(cwd) is .Some(e) { return .Err(e) }
+    let env = wanted_env(v, h.setup.around.user_home)
+    let grid = h.shared_grid(thread, id)
+    let cols: Option<i64> = if grid is .Some(g) { .Some(g.0) } else { t3.provider.js.int(v, "cols") }
+    let rows: Option<i64> = if grid is .Some(g) { .Some(g.1) } else { t3.provider.js.int(v, "rows") }
+    let worktree = t3.provider.js.opt_text(v, "worktreePath")
+    let known = h.find(thread, id)
+    if known is .Some(i) {
+        if !t3.provider.js.has(v, "worktreePath") && !(v.get_view("worktreePath") is .Some(_)) { worktree = h.sessions[i].worktree.clone() }
+        let moved = h.sessions[i].cwd != cwd || h.sessions[i].env != env || h.sessions[i].worktree != worktree || h.sessions[i].instance != instance
+        if h.sessions[i].slot is .Some(_) && !moved {
+            h.resize(i, cols ?? h.sessions[i].cols, rows ?? h.sessions[i].rows)
+            return .Ok(i)
+        }
+        h.halt(i)
+        h.sessions[i].cwd = cwd.clone()
+        h.sessions[i].env = env
+        h.sessions[i].instance = instance
+        h.sessions[i].worktree = worktree
+        h.wipe(i)
+        h.start(i, cols ?? h.sessions[i].cols, rows ?? h.sessions[i].rows)
+        return .Ok(i)
+    }
+    let saved = h.saved_history(thread, id)
+    let history = inherited(saved)
+    let changed = history.tail(BYTE_LIMIT) != saved.tail(BYTE_LIMIT)
+    let gone: Vec<(str, str)> = []
+    for c in h.closed { if c.0 != thread || c.1 != id { gone.push(c.clone()) } }
+    h.closed = gone
+    h.sessions.push(Session { thread: thread.clone(), id: id.clone(), cwd: cwd.clone(), worktree, env, instance, saved: history.bytes.len(), history, rewrite: changed })
+    let i = h.sessions.len() - 1
+    if changed { h.save(i) }
+    h.start(i, cols ?? 120, rows ?? 30)
+    .Ok(i)
+}
+
+fn Hub.wipe(mut h: Hub, i: u64) needs { std.sys.Fs } {
+    h.sessions[i].history.clear()
+    h.sessions[i].sieve = Sieve.new()
+    h.sessions[i].unsaved.clear()
+    h.sessions[i].rewrite = true
+    h.save(i)
+}
+
+fn Hub.start(mut h: Hub, i: u64, cols: i64, rows: i64) needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    h.sessions[i].status = "starting"
+    h.sessions[i].error = .None
+    h.sessions[i].exit_code = .None
+    h.sessions[i].exit_signal = .None
+    h.sessions[i].cols = cols
+    h.sessions[i].rows = rows
+    let base = h.setup.around.vars.clone()
+    if !h.sessions[i].instance.is_empty() {
+        for x in t3.provider.load_instances(h.setup.home, h.setup.around.user_home) {
+            if x.id != h.sessions[i].instance { continue }
+            base = []
+            for kv in t3.provider.instance_env(x, h.setup.around, h.setup.home) {
+                let cut = kv.find("=") ?? kv.len()
+                base.push((kv[0..cut].clone(), kv[std.num.min(cut + 1, kv.len())..kv.len()].clone()))
+            }
+        }
+    }
+    let env = terminal_env(base, h.sessions[i].env, h.sessions[i].thread, h.setup.version)
+    let shell = ""
+    let path = ""
+    for (k, x) in env { if k == "SHELL" { shell = x.clone() } else if k == "PATH" { path = x.clone() } }
+    let why = "No usable shell was found."
+    for s in shells(shell) {
+        let program = t3.provider.find_binary(s.program, path) ?? continue
+        let options = pty.SpawnOptions.new(pty.WinSize.new(rows.to_u16(), cols.to_u16()))
+        options.cwd = h.sessions[i].cwd.clone()
+        options.env = .Clear(env.clone())
+        match (try pty.Pty.spawn(program, s.args, options)) {
+            .Ok(p) => { h.adopt(i, move p, program); return }
+            .Err(e) => { why = "Could not start $program: ${e.kind}" }
+        }
+    }
+    h.sessions[i].status = "error"
+    h.sessions[i].error = .Some(why.clone())
+    let seq = h.stamp(i)
+    h.new_generation(i)
+    let e = h.sessions[i].event(seq, "error")
+    e.text("message", why)
+    h.emit(i, e.done())
+    h.announce(i)
+}
+
+/// Takes charge of a new shell.
+fn Hub.adopt(mut h: Hub, i: u64, move p: pty.Pty, shell: str) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let pid = pty.Pty.process_id(p).raw()
+    t3.provider.guard_add(h.guard, pid)
+    let slot = h.ptys.len_linear()
+    for n in 0..h.ptys.len_linear() { if h.ptys[n] is .None && slot == h.ptys.len_linear() { slot = n } }
+    if pty.Pty.wait_handle(p).as_raw_fd() is .Some(fd) {
+        // Writing to a program that reads nothing must not stop every other terminal.
+        let _ = try std.os.fcntl_nonblocking(fd, true)
+        let _ = try std.sys.Poll.register(mut h.poller, fd, std.sys.Token { raw: slot + 1 }, std.sys.Interest.of(.Readable))
+    }
+    if slot == h.ptys.len_linear() { h.ptys.push_linear(.Some(move p)) } else { h.put(slot, move p) }
+    h.sessions[i].slot = .Some(slot)
+    h.sessions[i].pid = pid.to_i64()
+    h.sessions[i].shell = shell.clone()
+    h.sessions[i].status = "running"
+    h.sessions[i].stuck = false
+    h.stamp(i)
+    h.new_generation(i)
+    h.scan_at = h.now + 1000
+    h.emit(i, "{\"type\":\"snapshot\",\"snapshot\":${h.sessions[i].snapshot(want(.Null))}}")
+    h.announce(i)
+}
+
+fn Hub.watch(mut h: Hub, v: std.json.Value, to: t3.core.Target, observer: bool) -> Result<Option<str>, str> needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll } {
+    let (thread, id) = names(v)
+    let grid: Option<(i64, i64)> = .None
+    if !observer {
+        if t3.provider.js.int(v, "cols") is .Some(cols) { if t3.provider.js.int(v, "rows") is .Some(rows) { grid = .Some((cols, rows)) } }
+        // After a viewer's first size its resizes own it; a retry sends the original again.
+        for x in h.viewers { if x.to.conn == to.conn && !x.observer && x.thread == thread && x.id == id && x.grid is .Some(g) { grid = .Some((g.0, g.1)) } }
+    }
+    let known = h.find(thread, id)
+    let resume = t3.provider.js.flag(v, "resume")
+    if known is .None && (observer || t3.provider.js.text(v, "cwd").trim().is_empty() || (resume && h.closed.any({ c => c.0 == thread && c.1 == id }))) {
+        if observer || !resume { return .Err(fault("TerminalSessionLookupError", thread, id)) }
+        h.viewers.push(Viewer { to: to.clone(), thread: thread.clone(), id: id.clone(), grid, observer })
+        let o = t3.provider.js.Obj.new()
+        o.text("type", "closed")
+        o.text("threadId", thread)
+        o.text("terminalId", id)
+        h.frame(to, wire.rpc.chunk(to.request, "[${o.done()}]"))
+        return .Ok(.None)
+    }
+    let asleep = if known is .Some(i) { h.sessions[i].slot is .None } else { true }
+    let has_cwd = !t3.provider.js.text(v, "cwd").trim().is_empty()
+    let at: u64 = 0
+    if !observer && asleep && (known is .None || (!resume && has_cwd && t3.provider.js.flag(v, "restartIfNotRunning"))) {
+        let sized = h.open(v)
+        match sized { .Ok(i) => { at = i }, .Err(e) => return .Err(e) }
+    } else if known is .Some(i) { at = i }
+    h.viewers.push(Viewer { to: to.clone(), thread: thread.clone(), id: id.clone(), grid, observer })
+    if !observer { h.apply_grid(thread, id) }
+    h.flush(at)
+    // The new viewer's own copy of a resize or flush came before its snapshot; clients need the
+    // snapshot first, and by sequence it already holds both.
+    h.frame(to, wire.rpc.chunk(to.request, "[{\"type\":\"snapshot\",\"snapshot\":${h.sessions[at].snapshot(want(v))}}]"))
+    .Ok(.None)
+}
+
+/// Stops sending to a request, or to a whole connection.
+fn Hub.left(mut h: Hub, to: t3.core.Target) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let all = to.request.is_empty()
+    let listeners: Vec<t3.core.Target> = []
+    for l in h.listeners { if l.conn != to.conn || !(all || l.request == to.request) { listeners.push(l.clone()) } }
+    h.listeners = listeners
+    let kept: Vec<Viewer> = []
+    let freed: Vec<(str, str)> = []
+    for v in std.mem.replace(mut h.viewers, []) {
+        if v.to.conn == to.conn && (all || v.to.request == to.request) { freed.push((v.thread.clone(), v.id.clone())) } else {
+            kept.push(Viewer { to: v.to.clone(), thread: v.thread.clone(), id: v.id.clone(), grid: v.grid.clone(), observer: v.observer })
+        }
+    }
+    h.viewers = kept
+    for (thread, id) in freed { h.apply_grid(thread, id) }
+    if !all { return }
+    for i in 0..h.sessions.len() {
+        let mine = if h.sessions[i].paste is .Some(p) { p.owner == to.conn } else { false }
+        if mine { h.end_paste(i, true) }
+    }
+}
+
+/// The first attached viewer to answer a program's question keeps answering until it leaves.
+fn Hub.may_answer(mut h: Hub, thread: str, id: str, conn: u64) -> bool {
+    if !h.viewers.any({ v => v.to.conn == conn && !v.observer && v.thread == thread && v.id == id }) { return false }
+    for a in h.answering {
+        if a.0 != thread || a.1 != id { continue }
+        if a.2 == conn { return true }
+        if h.viewers.any({ v => v.to.conn == a.2 && v.thread == thread && v.id == id }) { return false }
+    }
+    let kept: Vec<(str, str, u64)> = []
+    for a in h.answering { if a.0 != thread || a.1 != id { kept.push(a.clone()) } }
+    kept.push((thread.clone(), id.clone(), conn))
+    h.answering = kept
+    true
+}
+
+fn Hub.write(mut h: Hub, to: t3.core.Target, v: std.json.Value, payload: str) -> Result<Option<str>, str> needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let (thread, id) = names(v)
+    let pid = t3.provider.js.int(v, "expectedPid")
+    let changed = "{\"_tag\":\"TerminalProcessChangedError\"}"
+    let .Some(i) = h.find(thread, id) else {
+        return .Err(if pid is .Some(_) { changed } else { fault("TerminalSessionLookupError", thread, id) })
+    }
+    if pid is .Some(n) { if h.sessions[i].pid != n || h.sessions[i].slot is .None { return .Err(changed) } }
+    if h.sessions[i].slot is .None {
+        return if h.sessions[i].status == "exited" { .Ok(.Some("null")) } else { .Err(fault("TerminalNotRunningError", thread, id)) }
+    }
+    let data = t3.provider.js.text(v, "data")
+    let reply = t3.provider.js.flag(v, "reply")
+    let binary = t3.provider.js.flag(v, "binary")
+    if reply && !h.may_answer(thread, id, to.conn) { return .Ok(.Some("null")) }
+    let bracket = t3.provider.js.opt_text(v, "bracketedPaste")
+    let bracketed = bracket is .Some(_)
+    let phase = bracket ?? t3.provider.js.text(v, "plainWrite")
+    if !phase.is_empty() && (binary || reply || (bracketed && t3.provider.js.has(v, "plainWrite"))) { return .Err(h.sessions[i].write_fault("Invalid split terminal write")) }
+    let active: Option<(u64, bool, str)> = if h.sessions[i].paste is .Some(p) { .Some((p.owner, p.bracketed, p.tail.clone())) } else { .None }
+    if phase == "continue" || phase == "end" || phase == "abort" {
+        let tail = ""
+        let mine = false
+        if active is .Some(p) { mine = p.0 == to.conn && p.1 == bracketed; tail = p.2.clone() }
+        if !mine { return if phase == "abort" { .Ok(.Some("null")) } else { .Err(h.sessions[i].write_fault("Split terminal write is no longer active")) } }
+        if phase == "abort" { h.end_paste(i, bracketed); return .Ok(.Some("null")) }
+        if bracketed && phase == "end" && !"$tail$data".ends_with(PASTE_END) { return .Err(h.sessions[i].write_fault("Missing end of bracketed paste")) }
+        h.type_in(i, std.bytes.of_str(data))
+        if phase == "end" { h.end_paste(i, false) } else { h.sessions[i].paste = .Some(Paste { owner: to.conn, bracketed, tail: last_bytes("$tail$data", 5), at: h.now }) }
+        return .Ok(.Some("null"))
+    }
+    if active is .Some(p) {
+        if phase == "start" && p.0 == to.conn { return .Err(h.sessions[i].write_fault("Split terminal write already active")) }
+        h.sessions[i].waiting.push((to.clone(), payload.clone()))
+        return .Ok(.None)
+    }
+    if phase == "start" {
+        if bracketed && !data.starts_with(PASTE_START) { return .Err(h.sessions[i].write_fault("Missing start of bracketed paste")) }
+        h.sessions[i].paste = .Some(Paste { owner: to.conn, bracketed, tail: last_bytes(data, 5), at: h.now })
+    }
+    if h.sessions[i].input.len() > INPUT_LIMIT { return .Err(h.sessions[i].write_fault("The program is not reading its input")) }
+    if binary { h.type_in(i, latin1(data).view_of()) } else { h.type_in(i, std.bytes.of_str(data)) }
+    .Ok(.Some("null"))
+}
+
+/// One byte per character, for input that is not text.
+fn latin1(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in s.chars() { let n: u32 = c
+        out.push_byte((n & 0xff).to_u8()) }
+    out
+}
+
+/// The end of `s`, only ever compared with an ASCII marker.
+fn last_bytes(s: str, n: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let v = std.bytes.of_str(s)
+    b.push_bytes(v[if v.len() > n { v.len() - n } else { 0 }..v.len()])
+    b.into_str_lossy()
+}
+
+/// Ends a split write, closing its bracket when the rest will never come, and lets others through.
+fn Hub.end_paste(mut h: Hub, i: u64, close: bool) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let bracketed = if h.sessions[i].paste is .Some(p) { p.bracketed } else { false }
+    h.sessions[i].paste = .None
+    if close && bracketed { h.type_in(i, std.bytes.of_str(PASTE_END)) }
+    for (to, payload) in std.mem.replace(mut h.sessions[i].waiting, []) { h.write_now(to, payload) }
+}
+
+/// Runs a write that had to wait and answers it.
+fn Hub.write_now(mut h: Hub, to: t3.core.Target, payload: str) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    match h.write(to, t3.provider.js.parse(payload) ?? .Null, payload) {
+        .Ok(value) => if value is .Some(json) { h.frame(to, wire.rpc.success(to.request, json)) }
+        .Err(error) => h.frame(to, wire.rpc.failure(to.request, error))
+    }
+}
+
+fn Hub.type_in(mut h: Hub, i: u64, bytes: [u8]) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    h.sessions[i].inputs += 1
+    h.sessions[i].input.push_bytes(bytes)
+    if h.sessions[i].slot is .Some(slot) { h.pump(slot) }
+}
+
+/// Writes as much waiting input as the terminal takes, and asks to hear when it takes more.
+fn Hub.pump(mut h: Hub, slot: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll } {
+    let .Some(i) = h.sessions.find_index({ s => s.slot == .Some(slot) }) else { return }
+    let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return }
+    let stuck = false
+    while !stuck && !h.sessions[i].input.is_empty() {
+        match (try pty.Pty.write_some(mut p, h.sessions[i].input.view_of())) {
+            .Ok(n) => h.sessions[i].input.consume(n)
+            // Anything but a full terminal means the shell is going; reading will notice.
+            .Err(e) => { stuck = e.kind is .WouldBlock; if !stuck { h.sessions[i].input.clear() } }
+        }
+    }
+    if stuck != h.sessions[i].stuck {
+        h.sessions[i].stuck = stuck
+        let interest = std.sys.Interest.of(.Readable)
+        if stuck { interest = interest.with(.Writable) }
+        if pty.Pty.wait_handle(p).as_raw_fd() is .Some(fd) { let _ = try std.sys.Poll.modify(mut h.poller, fd, std.sys.Token { raw: slot + 1 }, interest) }
+    }
+    h.put(slot, move p)
+}
+
+fn Hub.clear(mut h: Hub, v: std.json.Value) -> Result<Option<str>, str> needs { std.sys.Fs } {
+    let i = match h.lookup(v) { .Ok(n) => n, .Err(e) => return .Err(e) }
+    // What was printed before the clear still moves the parser, and then goes with the rest.
+    h.flush(i)
+    h.sessions[i].history.clear()
+    h.sessions[i].unsaved.clear()
+    h.sessions[i].rewrite = true
+    h.save(i)
+    let seq = h.stamp(i)
+    h.new_generation(i)
+    let e = h.sessions[i].event(seq, "cleared")
+    let (held, _) = unfinished(h.sessions[i].sieve.held, false)
+    if !held.is_empty() { e.text("pendingControlSequence", held) }
+    h.emit(i, e.done())
+    .Ok(.Some("null"))
+}
+
+fn Hub.close(mut h: Hub, i: u64, forget_history: bool) needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    h.halt(i)
+    h.save(i)
+    let thread = h.sessions[i].thread.clone()
+    let id = h.sessions[i].id.clone()
+    let seq = h.stamp(i)
+    h.emit(i, h.sessions[i].event(seq, "closed").done())
+    h.closed.push((thread.clone(), id.clone()))
+    if h.closed.len() > 1024 { let _ = h.closed.try_remove(0) }
+    h.forget(i)
+    if forget_history { let _ = try std.sys.Fs.remove(std.path.join(h.setup.logs(), history_name(thread, id))) }
+}
+
+fn Hub.close_call(mut h: Hub, v: std.json.Value) -> Result<Option<str>, str> needs { pty.PtySys, std.os.Libc, std.sys.Fs } {
+    let (thread, id) = names(v)
+    let forget = t3.provider.js.flag(v, "deleteHistory")
+    if !id.is_empty() {
+        if h.find(thread, id) is .Some(i) { h.close(i, forget) } else if forget {
+            let _ = try std.sys.Fs.remove(std.path.join(h.setup.logs(), history_name(thread, id)))
+        }
+        return .Ok(.Some("null"))
+    }
+    while h.sessions.find_index({ s => s.thread == thread }) is .Some(i) { h.close(i, forget) }
+    if forget {
+        let parts = ["terminal_${b64(thread)}", "terminal_sha256.${hashed(thread)}"]
+        for e in (try std.sys.Fs.list(h.setup.logs())).ok() ?? [] {
+            for part in parts {
+                if e.name == "$part.log" || e.name.starts_with("${part}_") { let _ = try std.sys.Fs.remove(std.path.join(h.setup.logs(), e.name)) }
+            }
+        }
+    }
+    .Ok(.Some("null"))
+}
+
+/// Notes which terminals run a command now, from a fresh process list.
+fn Hub.scanned(mut h: Hub, text: str) {
+    h.scanning = false
+    let table = parse_processes(text)
+    let busy = false
+    if !table.is_empty() {
+        for i in 0..h.sessions.len() {
+            if h.sessions[i].slot is .None { continue }
+            let child = running_command(table, h.sessions[i].pid, h.sessions[i].shell)
+            if child is .Some(_) { busy = true }
+            if child == h.sessions[i].child { continue }
+            h.flush(i)
+            h.sessions[i].child = child
+            h.activity(i, false)
+        }
+    }
+    // Two unchanged looks in a row cover a command started just after the first.
+    h.scan_at = h.now + if h.quiet < 2 { 1000 } else if busy { 5000 } else { 30000 }
+}

@@ -1,0 +1,114 @@
+namespace t3.terminal
+
+fn target(id: str) -> t3.core.Target { t3.core.Target { conn: 1, request: id.clone() } }
+
+/// Waits for a frame that contains `part` and returns it.
+fn await_frame(frames: std.sync.Channel<t3.core.Frame>, part: str) -> Option<str> {
+    for _ in 0..80 {
+        match frames.recv_timeout(100_000_000) {
+            .Ok(f) => if f.text.contains(part) { return .Some(f.text.clone()) }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+/// Reads frames until all of them together contain `part`.
+fn await_output(frames: std.sync.Channel<t3.core.Frame>, part: str, mut all: str) -> Option<str> {
+    for _ in 0..80 {
+        match frames.recv_timeout(100_000_000) {
+            .Ok(f) => {
+                all.push(f.text)
+                if all.contains(part) { return .Some(all.clone()) }
+            }
+            .Err(_) => {}
+        }
+    }
+    .None
+}
+
+fn alive(pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-o", "stat=", "-p", pid.clone()]
+    if (try std.sys.Process.run(cmd)).ok() is .Some(o) { !o.stdout.trim().is_empty() && !o.stdout.contains("Z") } else { false }
+}
+
+test "a terminal opens, takes input, reports what runs and keeps its history" {
+    provide { std.sys.Host, std.tasks.PoolTasks, pty.PtySys, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let door: std.sync.Channel<Terminals> = std.sync.Channel.unbounded()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        let guard: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        let around = t3.provider.Surroundings { vars: [("SHELL", "/bin/sh"), ("PATH", "/usr/bin:/bin"), ("PS1", "ready> "), ("T3CODE_SECRET", "no")], user_home: home.clone(), path: "/usr/bin:/bin" }
+        let setup = Setup { home: home.clone(), around, version: "0.1", id: "run" }
+        let failed = ""
+        scope {
+            let work = fork { run_terminals(setup, door.sink(), frames.sink(), guard.sink()) }
+            match (try door.recv()) {
+                .Ok(t) => {
+                    failed = exercise(t, frames, home)
+                    t.stop()
+                    t.release()
+                }
+                .Err(_) => { failed = "terminals did not start" }
+            }
+            work.join_ok()
+        }
+        door.close_drain({ move t => t.release() })
+        frames.release()
+        let shells: Vec<str> = []
+        let ended: u64 = 0
+        while guard.try_recv() is .Ok(line) { if line.starts_with("+") { shells.push(line[2..line.len()].trim().clone()) } else { ended += 1 } }
+        guard.release()
+        assert failed == ""
+        // Every shell was announced to the guard, ended, and was taken off its list again.
+        assert shells.len() == 3 && ended == 3
+        for pid in shells { assert !alive(pid) }
+    }
+}
+
+/// Returns what went wrong, or `""`.
+fn exercise(t: Terminals, frames: std.sync.Channel<t3.core.Frame>, home: str) -> str needs { std.sys.Clock } {
+    let base = r#""threadId":"th","terminalId":"term-1""#
+    if !(handle(t, "git.nothing", "{}", target("0")) is .Unknown) { return "took a method it does not own" }
+    let _ = handle(t, "subscribeTerminalMetadata", "{}", target("meta"))
+    let _ = handle(t, "terminal.open", "{$base,\"cwd\":\"$home\",\"cols\":90,\"rows\":20}", target("1"))
+    let opened = await_frame(frames, "\"requestId\":\"1\"") ?? ""
+    if !opened.contains("\"status\":\"running\"") || !opened.contains("\"cols\":90") { return "open: $opened" }
+    let _ = handle(t, "terminal.attach", "{$base,\"cols\":90,\"rows\":20}", target("2"))
+    if await_frame(frames, "\"type\":\"snapshot\",\"snapshot\"") is .None { return "no snapshot" }
+    let _ = handle(t, "terminal.write", "{$base,\"data\":\"echo a$$((40+2))b $$T3CODE_SECRET; stty size; sleep 3\\r\"}", target("3"))
+    let seen = ""
+    if await_output(frames, "20 90\\r", mut seen) is .None { return "no output: $seen" }
+    if await_frame(frames, "\"label\":\"sleep\"") is .None { return "the running command was not noticed" }
+    if await_frame(frames, "\"hasRunningSubprocess\":false") is .None { return "the end of the command was not noticed" }
+    let _ = handle(t, "terminal.resize", "{$base,\"cols\":70,\"rows\":10}", target("4"))
+    if await_frame(frames, "\"cols\":70,\"rows\":10") is .None { return "no resize" }
+    // A split write keeps other input out until it ends.
+    let _ = handle(t, "terminal.write", "{$base,\"plainWrite\":\"start\",\"data\":\"echo x\"}", target("5"))
+    let _ = handle(t, "terminal.write", "{$base,\"data\":\"echo later\\r\"}", target("6"))
+    let _ = handle(t, "terminal.write", "{$base,\"plainWrite\":\"end\",\"data\":\"yz\\r\"}", target("7"))
+    if await_frame(frames, "\"requestId\":\"6\"") is .None { return "the waiting write was not answered" }
+    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+    let _ = handle(t, "terminal.attach", "{$base,\"cols\":70,\"rows\":10}", target("8"))
+    let again = await_frame(frames, "\"requestId\":\"8\"") ?? ""
+    if !again.contains("\\nxyz\\r") || !again.contains("\\nlater\\r") || !again.contains("a42b") { return "second snapshot: $again" }
+    let _ = handle(t, "terminal.clear", "{$base}", target("9"))
+    if await_frame(frames, "\"type\":\"cleared\"") is .None { return "not cleared" }
+    let _ = handle(t, "terminal.write", "{$base,\"data\":\"exit 3\\r\"}", target("10"))
+    if await_frame(frames, "\"type\":\"exited\",\"exitCode\":3,\"exitSignal\":0") is .None { return "no exit" }
+    let _ = handle(t, "terminal.open", "{$base,\"cwd\":\"$home/none\"}", target("11"))
+    if await_frame(frames, "\"TerminalCwdNotFoundError\"") is .None { return "a missing folder was accepted" }
+    let _ = handle(t, "terminal.open", "{$base,\"cwd\":\"$home\"}", target("12"))
+    if await_frame(frames, "\"requestId\":\"12\"") is .None { return "no restart" }
+    let _ = handle(t, "terminal.write", "{$base,\"data\":\"echo saved$$((1+1))\\r\"}", target("13"))
+    if await_output(frames, "saved2", mut seen) is .None { return "no output after a restart" }
+    let _ = handle(t, "terminal.close", "{$base}", target("14"))
+    if await_frame(frames, "\"type\":\"remove\"") is .None { return "not removed" }
+    let _ = handle(t, "terminal.open", "{$base,\"cwd\":\"$home\"}", target("15"))
+    let kept = await_frame(frames, "\"requestId\":\"15\"") ?? ""
+    if !kept.contains("saved2") { return "after reopening: $kept" }
+    ""
+}

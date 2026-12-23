@@ -1,0 +1,381 @@
+/// Terminal output kept for later viewers: what a terminal printed, without the questions programs
+/// asked it. Replaying a question would make the viewer's terminal answer it into the shell.
+namespace t3.terminal
+
+/// libghostty's parser states, as clients number them. Outside `GROUND` the terminal is inside a
+/// control sequence. All of this works on UTF-8 bytes; a byte from 0x80 to 0x9F inside a sequence
+/// other than an OSC acts as a C1 control, exactly as that parser reads it.
+const GROUND: u8 = 0
+const ESCAPE: u8 = 1
+const ESCAPE_MORE: u8 = 2
+const CSI: u8 = 3
+const DCS: u8 = 4
+const STRING: u8 = 5
+const OSC: u8 = 6
+
+fn step(state: u8, b: u8) -> u8 {
+    if b == 0x1b { return ESCAPE }
+    if state == GROUND || b == 0x18 || b == 0x1a { return GROUND }
+    if b < 0x80 {
+        return match state {
+            1u8 => if b < 0x20 || b == 0x7f { ESCAPE } else if b < 0x30 { ESCAPE_MORE } else {
+                match b { 0x5bu8 => CSI, 0x5du8 => OSC, 0x50u8 => DCS, 0x58u8 | 0x5eu8 | 0x5fu8 => STRING, _ => GROUND }
+            }
+            2u8 => if b >= 0x30 && b != 0x7f { GROUND } else { state }
+            3u8 => if b >= 0x40 && b != 0x7f { GROUND } else { state }
+            6u8 => if b == 0x07 { GROUND } else { state }
+            _ => state
+        }
+    }
+    if state == OSC || b >= 0xa0 { return state }
+    match b { 0x9du8 => OSC, 0x90u8 => DCS, 0x9bu8 => CSI, 0x98u8 | 0x9eu8 | 0x9fu8 => STRING, _ => GROUND }
+}
+
+/// The parser state after `bytes`, for a terminal that entered them in `state`.
+pub fn state_after(state: u8, bytes: [u8]) -> u8 {
+    let s = state
+    // An ESC restarts the parser from any state, so only what follows the last one matters.
+    let i = 0
+    let at = bytes.len
+    while at > 0 {
+        at -= 1
+        if bytes[at] == 0x1b { s = ESCAPE; i = at + 1; break }
+    }
+    while i < bytes.len && s != GROUND {
+        s = step(s, bytes[i])
+        i += 1
+    }
+    s
+}
+
+/// Where in `bytes` a terminal that entered them in `state` is back in ground state.
+fn sequence_end(state: u8, bytes: [u8]) -> u64 {
+    let s = state
+    let i: u64 = 0
+    while s != GROUND && i < bytes.len {
+        s = step(s, bytes[i])
+        i += 1
+    }
+    i
+}
+
+/// A sequence longer than this is dropped from history: no client could replay it whole.
+const HELD_LIMIT: u64 = 524288
+/// A longer unfinished string is left out of snapshots so it cannot push history out.
+const SNAPSHOT_HELD_LIMIT: u64 = 4096
+
+fn is_ground_final(b: u8) -> bool { b >= 0x40 && b <= 0x7e }
+
+/// The parameter and intermediate bytes of a CSI, without controls inside it.
+fn csi_body(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { if b >= 0x20 && b <= 0x7e { out.push_byte(b) } }
+    out.into_str_lossy()
+}
+
+fn only(s: str, allowed: str) -> bool {
+    let set = std.bytes.of_str(allowed)
+    for b in std.bytes.of_str(s) {
+        let found = false
+        for a in set { if a == b { found = true } }
+        if !found { return false }
+    }
+    true
+}
+
+/// Whether a CSI asks the terminal something, or is an echoed answer.
+fn asks_csi(body: str, last: u8) -> bool {
+    match last {
+        0x6eu8 => true
+        0x52u8 => only(body, "0123456789;?")
+        0x63u8 => only(body, "0123456789;?>=")
+        0x70u8 | 0x79u8 => body.ends_with("$") && only(body[0..body.len() - 1], "0123456789;?")
+        0x71u8 => body.starts_with(">") && only(body[1..body.len()], "0123456789;")
+        0x75u8 => body.starts_with("?")
+        _ => false
+    }
+}
+
+fn short_rgb(value: str) -> bool {
+    let parts = value.split("/")
+    let n: u64 = 0
+    let wide: u64 = 0
+    for p in parts {
+        if p.is_empty() || p.len() > 4 || !only(std.text.ascii_lower_str(p), "0123456789abcdef") { return false }
+        n += 1
+        if p.len() == 4 { wide += 1 }
+    }
+    n == 3 && wide < 3
+}
+
+/// Whether an OSC asks for or reports the default colours, or only asks for palette colours.
+fn asks_osc(content: str) -> bool {
+    for code in ["10;", "11;", "12;"] {
+        if content.starts_with(code) {
+            let rest = content[3..content.len()]
+            // A short lone colour sets one; terminals report them with four digits each.
+            return rest.starts_with("?") || (rest.starts_with("rgb:") && !short_rgb(rest[4..rest.len()]))
+        }
+    }
+    if !content.starts_with("4;") { return false }
+    let n: u64 = 0
+    for field in content.split(";") {
+        if n > 0 && n % 2 == 0 && field != "?" { return false }
+        n += 1
+    }
+    n > 2
+}
+
+fn asks_dcs(content: str) -> bool {
+    let c = if content.starts_with("0") || content.starts_with("1") { content[1..content.len()] } else { content }
+    c.starts_with("$$q") || c.starts_with("$$r") || c.starts_with("+q") || c.starts_with("+r")
+}
+
+/// Splits output into what history keeps and an unfinished sequence to hold for the next chunk.
+pub struct Sieve { pub held: std.bytes.Bytes }
+
+pub fn Sieve.new() -> Sieve { Sieve { held: std.bytes.Bytes.new() } }
+
+/// Appends the lasting part of `data` to `keep`, without questions to the terminal and answers.
+pub fn Sieve.feed(mut s: Sieve, data: [u8], mut keep: std.bytes.Bytes) {
+    // Only the last held byte can begin an end split across chunks, so the rest is not read again.
+    let resume = if s.held.len() > 0 { s.held.len() - 1 } else { 0 }
+    let owned = std.mem.replace(mut s.held, std.bytes.Bytes.new())
+    owned.push_bytes(data)
+    let input = owned.view_of()
+    let n = input.len
+    let i: u64 = 0
+    while i < n {
+        if input[i] != 0x1b {
+            let next = std.bytes.find_byte(input, i, n, 0x1b)
+            keep.push_bytes(input[i..next])
+            i = next
+            continue
+        }
+        if i + 1 >= n { s.held.push_bytes(input[i..n]); return }
+        let kind = input[i + 1]
+        let from = if i == 0 && resume > 2 { resume } else { i + 2 }
+        if kind == 0x5b {
+            let j = from
+            while j < n && !is_ground_final(input[j]) && input[j] != 0x18 && input[j] != 0x1a && input[j] != 0x1b && (input[j] < 0x80 || input[j] >= 0xa0) { j += 1 }
+            if j >= n {
+                if n - i > HELD_LIMIT { return }
+                s.held.push_bytes(input[i..n])
+                return
+            }
+            let last = input[j]
+            // An ESC abandons this sequence and begins the next one.
+            let gone = last == 0x1b || (is_ground_final(last) && asks_csi(csi_body(input[i + 2..j]), last))
+            if gone {
+                // Controls inside a CSI run as they arrive, so they already had their effect.
+                for b in input[i + 2..j] { if b < 0x10 { keep.push_byte(b) } }
+                i = if last == 0x1b { j } else { j + 1 }
+            } else {
+                keep.push_bytes(input[i..j + 1])
+                i = j + 1
+            }
+            continue
+        }
+        if kind == 0x5d || kind == 0x50 || kind == 0x5e || kind == 0x5f {
+            let osc = kind == 0x5d
+            let j = from
+            let end: Option<u64> = .None
+            while j < n {
+                let b = input[j]
+                if (osc && b == 0x07) || b == 0x18 || b == 0x1a { end = .Some(j + 1); break }
+                if !osc && b >= 0x80 && b < 0xa0 { end = .Some(j + 1); break }
+                if b == 0x1b {
+                    if j + 1 >= n { break }
+                    end = .Some(if input[j + 1] == 0x5c { j + 2 } else { j })
+                    break
+                }
+                j += 1
+            }
+            let .Some(stop) = end else {
+                if n - i > HELD_LIMIT { return }
+                s.held.push_bytes(input[i..n])
+                return
+            }
+            let content = std.bytes.Bytes.new()
+            // The start is enough to tell what it is; a long image or link is only copied.
+            content.push_bytes(input[i + 2..if j > i + 2050 { i + 2050 } else { j }])
+            let text = content.into_str_lossy()
+            if !(osc && asks_osc(text)) && !(kind == 0x50 && asks_dcs(text)) { keep.push_bytes(input[i..stop]) }
+            i = stop
+            continue
+        }
+        let j = i + 1
+        while j < n && input[j] >= 0x20 && input[j] <= 0x2f { j += 1 }
+        if j >= n { s.held.push_bytes(input[i..if n > i + 5 { i + 5 } else { n }]); return }
+        // ESC Z is the old way to ask what the terminal is.
+        if kind == 0x5a {} else if input[j] == 0x1b { keep.push_bytes(input[i..j]) } else { keep.push_bytes(input[i..j + 1]) }
+        i = if input[j] == 0x1b { j } else { j + 1 }
+    }
+}
+
+/// The newest output, bounded by lines and bytes.
+pub struct History { pub bytes: std.bytes.Bytes, lines: u64 }
+
+pub const LINE_LIMIT: u64 = 5000
+pub const BYTE_LIMIT: u64 = 8388608
+/// Trimming moves the rest down, so it waits until this much is over the limit.
+const SLACK: u64 = 65536
+
+fn count_lines(bytes: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in bytes { if b == 0x0a { n += 1 } }
+    n
+}
+
+pub fn History.new() -> History { History { bytes: std.bytes.Bytes.new(), lines: 0 } }
+
+pub fn History.of(text: [u8]) -> History {
+    let h = History.new()
+    h.append(text)
+    h
+}
+
+pub fn History.clear(mut h: History) { h.bytes.clear(); h.lines = 0 }
+
+pub fn History.append(mut h: History, text: [u8]) {
+    h.bytes.push_bytes(text)
+    h.lines += count_lines(text)
+    if h.bytes.len() > BYTE_LIMIT + SLACK || h.lines > LINE_LIMIT + LINE_LIMIT / 4 {
+        let from = h.start(LINE_LIMIT, BYTE_LIMIT)
+        h.lines -= count_lines(h.bytes.view_range(0, from))
+        h.bytes.consume(from)
+    }
+}
+
+/// Where the last `lines` lines within `limit` bytes begin.
+fn History.start(h: History, lines: u64, limit: u64) -> u64 {
+    let v = h.bytes.view_of()
+    let at: u64 = 0
+    if h.lines > lines {
+        let skip = h.lines - lines
+        while skip > 0 && at < v.len {
+            if v[at] == 0x0a { skip -= 1 }
+            at += 1
+        }
+    }
+    if v.len - at > limit { at = cut(v, v.len - limit) }
+    at
+}
+
+/// Moves a cut forward past a split character or control sequence.
+fn cut(v: [u8], at: u64) -> u64 {
+    let i = at
+    while i < v.len && v[i] & 0xc0 == 0x80 { i += 1 }
+    i + sequence_end(state_after(GROUND, v[0..i]), v[i..v.len])
+}
+
+/// At most `limit` bytes of the newest history.
+pub fn History.tail(h: History, limit: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let from = h.start(LINE_LIMIT, if limit < BYTE_LIMIT { limit } else { BYTE_LIMIT })
+    out.push_bytes(h.bytes.view_range(from, h.bytes.len()))
+    out.into_str_lossy()
+}
+
+/// What a snapshot shows for `held`: the text to add after history, and the parser state to
+/// start from when the sequence is too long to send and the client can skip its rest.
+pub fn unfinished(held: std.bytes.Bytes, knows_state: bool) -> (str, Option<u8>) {
+    let v = held.view_of()
+    if v.len == 0 { return ("", .None) }
+    if v.len <= SNAPSHOT_HELD_LIMIT || v[1] == 0x5b {
+        let all = std.bytes.Bytes.new()
+        all.push_bytes(v)
+        return (all.into_str_lossy(), .None)
+    }
+    if knows_state { return ("", .Some(state_after(GROUND, v))) }
+    let lead = std.bytes.Bytes.new()
+    lead.push_bytes(v[0..2])
+    if v[v.len - 1] == 0x1b { lead.push_byte(0x1b) }
+    (lead.into_str_lossy(), .None)
+}
+
+const RESET_INPUT: str = "\u{1b}[?1049h\u{1b}[<100u\u{1b}[=0;1u\u{1b}[?1049l\u{1b}[?1;9;66;67;1000;1002;1003;1004;1005;1006;1015;2004l\u{1b}[?25;1035;1036h\u{1b}[<100u\u{1b}[=0;1u\u{1b}[>4m"
+
+/// The alternate-screen mode that is still on at the end of `v`, or 0.
+fn open_screen(v: [u8]) -> u64 {
+    let screen: u64 = 0
+    let i: u64 = 0
+    while i + 2 < v.len {
+        if v[i] == 0x1b && v[i + 1] == 0x63 { screen = 0 }
+        if v[i] == 0x1b && v[i + 1] == 0x5b && v[i + 2] == 0x3f {
+            let j = i + 3
+            let mode: u64 = 0
+            let modes: Vec<u64> = []
+            while j < v.len && ((v[j] >= 0x30 && v[j] <= 0x39) || v[j] == 0x3b) {
+                if v[j] == 0x3b { modes.push(mode); mode = 0 } else if mode < 100000 { mode = mode * 10 + (v[j] - 0x30).to_u64() }
+                j += 1
+            }
+            modes.push(mode)
+            if j < v.len && (v[j] == 0x68 || v[j] == 0x6c) {
+                for m in modes {
+                    if m == 47 || m == 1047 || m == 1049 { screen = if v[j] == 0x6c { 0 } else if screen == 0 { m } else { screen } }
+                }
+            }
+        }
+        i += 1
+    }
+    screen
+}
+
+/// Saved output of an earlier process, made safe for a new one: a full-screen program that died
+/// with it must not leave the screen, mouse or keyboard in its modes.
+pub fn inherited(saved: History) -> History {
+    let limit: u64 = 524288
+    let text = saved.tail(limit - RESET_INPUT.len() - 12)
+    let h = History.of(std.bytes.of_str(text))
+    if !text.contains("\u{1b}") { return h }
+    let screen = open_screen(std.bytes.of_str(text))
+    if screen != 0 { h.append(std.bytes.of_str("\u{1b}7\u{1b}[?${screen}l")) }
+    h.append(std.bytes.of_str(RESET_INPUT))
+    h
+}
+
+fn sift(chunks: Vec<str>) -> (str, str) {
+    let s = Sieve.new()
+    let keep = std.bytes.Bytes.new()
+    for c in chunks { s.feed(std.bytes.of_str(c), mut keep) }
+    (keep.into_str_lossy(), s.held.clone().into_str_lossy())
+}
+
+test "questions to the terminal are left out and everything else stays" {
+    assert sift(["a\u{1b}[31mred\u{1b}[0m\u{1b}[6nb"]) == ("a\u{1b}[31mred\u{1b}[0mb", "")
+    assert sift(["\u{1b}[?u\u{1b}[u\u{1b}[ q\u{1b}[>0q\u{1b}[?2026$$p\u{1b}[c\u{1b}Z"]).0 == "\u{1b}[u\u{1b}[ q"
+    assert sift(["\u{1b}]11;?\u{07}\u{1b}]11;rgb:00/00/00\u{07}\u{1b}]0;title\u{07}"]) == ("\u{1b}]11;rgb:00/00/00\u{07}\u{1b}]0;title\u{07}", "")
+    assert sift(["\u{1b}]4;1;?;2;?\u{1b}\\\u{1b}]4;1;red\u{1b}\\"]).0 == "\u{1b}]4;1;red\u{1b}\\"
+    assert sift(["\u{1b}P$$qm\u{1b}\\\u{1b}P+q544e\u{1b}\\x"]).0 == "x"
+}
+
+test "sequences split anywhere come out the same" {
+    let all = "é\u{1b}[1;32mok\u{1b}[6n\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\u{1b}(B\u{1b}[c."
+    let whole = sift([all.clone()])
+    assert whole.0 == "é\u{1b}[1;32mok\u{1b}]8;;http://x\u{1b}\\link\u{1b}]8;;\u{1b}\\\u{1b}(B."
+    for i in 2..all.len() {
+        let parts = sift([all[0..i].clone(), all[i..all.len()].clone()])
+        assert parts.0 == whole.0 && parts.1 == ""
+    }
+    assert sift(["x\u{1b}[3"]) == ("x", "\u{1b}[3")
+}
+
+test "history keeps the newest lines and never starts inside a sequence" {
+    let h = History.new()
+    for i in 0..7000 { h.append(std.bytes.of_str("line $i\n")) }
+    let t = h.tail(BYTE_LIMIT)
+    assert t.starts_with("line 2000\n") && t.ends_with("line 6999\n")
+    let c = History.of(std.bytes.of_str("abc\u{1b}[38;5;200mdéf"))
+    assert c.tail(6) == "déf" && c.tail(4) == "déf" && c.tail(3) == "éf" && c.tail(2) == "f" && c.tail(100) == "abc\u{1b}[38;5;200mdéf"
+}
+
+test "saved output of a full-screen program is closed before a new shell prints" {
+    let h = inherited(History.of(std.bytes.of_str("$ vim\n\u{1b}[?1049hbuffer")))
+    assert h.tail(BYTE_LIMIT) == "$ vim\n\u{1b}[?1049hbuffer\u{1b}7\u{1b}[?1049l$RESET_INPUT"
+    assert inherited(History.of(std.bytes.of_str("plain\n"))).tail(BYTE_LIMIT) == "plain\n"
+    let long = std.bytes.Bytes.new()
+    long.push_str("\u{1b}]1337;File=")
+    for _ in 0..5000 { long.push_byte(0x41) }
+    assert unfinished(long, true) == ("", .Some(OSC)) && unfinished(long, false) == ("\u{1b}]", .None)
+}
