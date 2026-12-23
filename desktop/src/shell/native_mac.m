@@ -210,6 +210,27 @@ int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) {
     }
 }
 
+// One key press, as from the keyboard. `mods` counts 1 Command, 2 Shift, 4 Option, 8 Control.
+int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) {
+    @autoreleasepool {
+        if (!g_target || g_target.host != host) return 0;
+        NSWindow *win = NSApp.windows.firstObject;
+        if (!win) return 0;
+        // The US layout's codes for a to z; the host reads command keys by code.
+        static const unsigned char letters[26] = { 0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6 };
+        unsigned short code = ch >= 'a' && ch <= 'z' ? letters[ch - 'a'] : ch == ' ' ? 49 : ch == '\r' ? 36 : ch == 0x1b ? 53 : ch == NSLeftArrowFunctionKey ? 123 : ch == NSRightArrowFunctionKey ? 124 : ch == NSDownArrowFunctionKey ? 125 : ch == NSUpArrowFunctionKey ? 126 : 0;
+        NSEventModifierFlags flags = (mods & 1 ? NSEventModifierFlagCommand : 0) | (mods & 2 ? NSEventModifierFlagShift : 0) | (mods & 4 ? NSEventModifierFlagOption : 0) | (mods & 8 ? NSEventModifierFlagControl : 0);
+        NSString *plain = [NSString stringWithFormat:@"%C", (unichar)ch];
+        NSString *text = mods & 2 ? plain.uppercaseString : plain;
+        for (int i = 0; i < 2; i++) {
+            [NSApp postEvent:[NSEvent keyEventWithType:i ? NSEventTypeKeyUp : NSEventTypeKeyDown location:NSZeroPoint modifierFlags:flags
+                                              timestamp:NSProcessInfo.processInfo.systemUptime windowNumber:win.windowNumber context:nil
+                                             characters:text charactersIgnoringModifiers:text isARepeat:NO keyCode:code] atStart:NO];
+        }
+        return 1;
+    }
+}
+
 int32_t t3_shell_test_menu(uint32_t tag) {
     @autoreleasepool {
         for (NSMenuItem *top in NSApp.mainMenu.itemArray) {
