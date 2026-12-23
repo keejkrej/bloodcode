@@ -61,11 +61,20 @@ priv fn turn_for(run: str, prompt: str, mode: str) -> t3.core.StartTurn {
     t3.core.StartTurn { thread_id: "thread:t3", run_id: run.clone(), instance_id: "codex", model: "gpt-6-luna", cwd: "/w", prompt: prompt.clone(), runtime_mode: mode.clone() }
 }
 
-/// `kind:status` of each item event, and the name of every other event, with repeats folded.
+/// The turn's last mark, which is the one that counts.
+priv fn mark_of(events: Vec<t3.core.ProviderEventKind>) -> str {
+    let found = ""
+    for e in events { if e is .TurnMark { native_id } { found = native_id.clone() } }
+    found
+}
+
+/// `kind:status` of each item event, and the name of every other event but marks, with repeats folded.
 priv fn outline(events: Vec<t3.core.ProviderEventKind>) -> Vec<str> {
     let out: Vec<str> = []
     for e in events {
+        if e is .TurnMark { .. } { continue }
         let s = match e {
+            .TurnMark { .. } => "mark"
             .SessionStarted { .. } => "session"
             .TextDelta { .. } => "text"
             .ReasoningDelta { .. } => "think"
@@ -76,7 +85,6 @@ priv fn outline(events: Vec<t3.core.ProviderEventKind>) -> Vec<str> {
             .TurnCompleted => "completed"
             .TurnInterrupted => "interrupted"
             .TurnFailed { message } => "failed:$message"
-            .TurnMark { .. } => "mark"
             .Exited { .. } => "exited"
         }
         if out.len() == 0 || out[out.len() - 1] != s { out.push(s) }
@@ -166,6 +174,100 @@ test "an interrupt settles the running command and its process" {
     }
 }
 
+/// A machine that was asked to go back to the turn `keep` and has loaded its thread.
+priv fn codex_rewinding(mut out: Out) -> Codex {
+    let c = Codex.new("t", .Some("n"))
+    let t = turn_for("r3", "again", "full-access")
+    t.resume = .Some("n")
+    t.resume_at = .Some("keep")
+    c.start(t, mut out)
+    c.line(r#"{"id":1,"result":{}}"#, mut out)
+    c.line(r#"{"id":2,"result":{}}"#, mut out)
+    c.line(r#"{"id":3,"result":{"thread":{"id":"n"},"model":"m"}}"#, mut out)
+    c
+}
+
+test "codex rewinds to the kept turn before it runs the next one" {
+    let out = Out.new()
+    let c = codex_rewinding(mut out)
+    assert out.send.len() == 5 && out.send[3].contains("\"method\":\"thread/resume\"") && out.send[4].contains("\"method\":\"thread/turns/list\"") && out.send[4].contains("\"sortDirection\":\"desc\"")
+    // The kept turn is on the second page, so the oldest turn after it is the last of the first.
+    c.line(r#"{"id":4,"result":{"data":[{"id":"d3"},{"id":"d2"}],"nextCursor":"p2"}}"#, mut out)
+    assert out.send[5].contains("\"cursor\":\"p2\"")
+    c.line(r#"{"id":5,"result":{"data":[{"id":"d1"},{"id":"keep"},{"id":"old"}],"nextCursor":null}}"#, mut out)
+    assert out.send[6].contains("\"method\":\"thread/revert\"") && out.send[6].contains("\"beforeTurnId\":\"d1\"")
+    assert out.events.len() == 0
+    c.line(r#"{"id":6,"result":{"thread":{"id":"n"}}}"#, mut out)
+    assert out.send[7].contains("\"method\":\"turn/start\"") && outline(out.events) == ["session"]
+    c.line(r#"{"method":"turn/started","params":{"threadId":"n","turn":{"id":"new"}}}"#, mut out)
+    assert mark_of(out.events) == "new"
+}
+
+test "codex with nothing after the kept turn starts at once" {
+    let out = Out.new()
+    let c = codex_rewinding(mut out)
+    c.line(r#"{"id":4,"result":{"data":[{"id":"keep"},{"id":"old"}],"nextCursor":null}}"#, mut out)
+    assert out.send[5].contains("\"method\":\"turn/start\"")
+}
+
+test "a codex rewind that cannot be done fails the turn" {
+    for answer in [r#"{"id":4,"result":{"data":[{"id":"d1"}],"nextCursor":null}}"#, r#"{"id":4,"error":{"message":"legacy history"}}"#] {
+        let out = Out.new()
+        let c = codex_rewinding(mut out)
+        let sent = out.send.len()
+        c.line(answer, mut out)
+        // No turn starts, and the process that holds the whole conversation is given up.
+        assert out.send.len() == sent && c.unusable()
+        let o = outline(out.events)
+        assert o[0] == "error:failed" && o[1].starts_with("failed:Codex refused thread/")
+    }
+}
+
+test "a codex thread with legacy history is not rewound" {
+    let c = Codex.new("t", .Some("n"))
+    let t = turn_for("r3", "again", "full-access")
+    t.resume = .Some("n")
+    t.resume_at = .Some("keep")
+    let out = Out.new()
+    c.start(t, mut out)
+    c.line(r#"{"id":1,"result":{}}"#, mut out)
+    c.line(r#"{"id":2,"result":{}}"#, mut out)
+    let sent = out.send.len()
+    c.line(r#"{"id":3,"result":{"thread":{"id":"n","historyMode":"legacy"},"model":"m"}}"#, mut out)
+    assert out.send.len() == sent && c.unusable() && outline(out.events)[1].contains("legacy history")
+}
+
+test "an approved command without a process id is found and ended after a stop" {
+    let c = Codex.new("t", .Some("n"))
+    let out = Out.new()
+    c.start(turn_for("r1", "hi", "approval-required"), mut out)
+    c.line(r#"{"id":1,"result":{}}"#, mut out)
+    c.line(r#"{"id":2,"result":{}}"#, mut out)
+    c.line(r#"{"id":3,"result":{"thread":{"id":"n"},"model":"m"}}"#, mut out)
+    c.line(r#"{"method":"turn/started","params":{"threadId":"n","turn":{"id":"T"}}}"#, mut out)
+    c.line(r#"{"method":"item/started","params":{"threadId":"n","turnId":"T","item":{"type":"commandExecution","id":"x","command":"sleep 9","processId":null,"status":"inProgress"}}}"#, mut out)
+    c.interrupt(mut out)
+    out.send.clear()
+    c.line(r#"{"method":"turn/completed","params":{"threadId":"n","turn":{"id":"T","status":"interrupted"}}}"#, mut out)
+    assert !c.busy() && out.send.len() == 1 && out.send[0].contains("\"id\":6,\"method\":\"thread/backgroundTerminals/list\"")
+    // Not listed yet: Codex had only just started it.
+    c.line(r#"{"id":6,"result":{"data":[],"nextCursor":null}}"#, mut out)
+    c.tick(mut out)
+    assert out.send.len() == 1
+    out.ms += 400
+    c.tick(mut out)
+    assert out.send.len() == 2
+    // Another command in the background is the user's own and keeps running.
+    c.line(r#"{"id":7,"result":{"data":[{"command":"dev","cwd":"/","itemId":"other","processId":"1"},{"command":"sleep 9","cwd":"/","itemId":"x","processId":"2"}],"nextCursor":null}}"#, mut out)
+    assert out.send.len() == 3 && out.send[2].contains("backgroundTerminals/terminate") && out.send[2].contains("\"processId\":\"2\"")
+    out.ms += 400
+    c.tick(mut out)
+    c.line(r#"{"id":9,"result":{"data":[{"command":"dev","cwd":"/","itemId":"other","processId":"1"}],"nextCursor":null}}"#, mut out)
+    out.ms += 400
+    c.tick(mut out)
+    assert out.send.len() == 4
+}
+
 test "a subagent's turn never ends its parent's run" {
     provide { std.sys.Host } {
         let r = replay_codex("codex_subagent_v2", [turn_for("r1", "x", "full-access")], .None, [], "")?
@@ -209,4 +311,15 @@ test "early stop, refusal, resume, steering and process death" {
     assert outline(no.events) == ["error:failed", "failed:Codex refused initialize: bad login"]
     let (policy, _, sandbox) = codex_permissions("bogus-mode")
     assert policy == "\"untrusted\"" && sandbox == "{\"type\":\"readOnly\"}"
+}
+
+test "a question that codex sends as a message is a question too" {
+    // As Codex 0.180 sends it, without the thread it belongs to.
+    let item = r#"{"type":"agentMessage","id":"call_1","text":"Tea or coffee?\n- Tea\n- Coffee","phase":"final_answer","delivery":"async","questions":[{"title":"Tea or coffee?","options":["Tea","Coffee"]}]}"#
+    let c = Codex.new("thread:t3", .None)
+    let out = Out.new()
+    codex_item(mut c, t3.provider.js.parse(item) ?? .Null, false, mut out)
+    codex_item(mut c, t3.provider.js.parse(item) ?? .Null, true, mut out)
+    assert out.events == [.Request { request_id: "async:call_1", kind: "user_input_request", data: r#"{"questions":[{"id":"0","header":"Question","question":"Tea or coffee?","options":[{"label":"Tea","description":""},{"label":"Coffee","description":""}]}],"responseMode":"message","nativeItemId":"call_1"}"# }]
+    assert codex_async_questions(t3.provider.js.parse(r#"{"type":"agentMessage","delivery":"async","questions":null}"#) ?? .Null).is_empty()
 }

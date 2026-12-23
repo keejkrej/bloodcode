@@ -251,6 +251,38 @@ async function turns() {
   }
 
   {
+    // Codex can ask in a message: the turn does not wait, so the question outlives it.
+    await create("later");
+    ok(await send("later", "do it"));
+    const c = await next("StartTurn");
+    const v = voice(c);
+    v.started();
+    const question = (item) => v.say("Request", { item, type: "user_input_request", data: { responseMode: "message", questions: [{ id: "a", header: "A", question: `${item}?`, options: [], multiSelect: false }] } });
+    question("Tea");
+    question("Cake");
+    question("Milk");
+    let p = await settled("later", (x) => x.runtimeRequests.length === 3);
+    assert.deepEqual(p.runtimeRequests.map((r) => r.responseCapability), [{ type: "message" }, { type: "message" }, { type: "message" }]);
+    assert.equal(last(p.turnItems).responseMode, "message");
+    const respond = (n, more) => thread("later", { type: "runtime-request.respond", requestId: p.turnItems.filter((i) => i.type === "user_input_request")[n].requestId, createdBy: "user", creationSource: "web", ...more });
+    ok(await respond(0, { answers: { a: "yes" } }));
+    await next("StartTurn", { run: c.run, prompt: "Tea?\nyes" });
+    ok(await thread("later", { type: "run.interrupt", runId: c.run }));
+    await next("Interrupt");
+    v.say("TurnInterrupted");
+    p = await settled("later", (x) => x.runs[0].status === "interrupted");
+    assert.deepEqual(p.runtimeRequests.map((r) => r.status).sort(), ["pending", "pending", "resolved"]);
+    assert.deepEqual(p.turnItems.filter((i) => i.type === "user_input_request").map((i) => i.status), ["completed", "waiting", "waiting"]);
+    ok(await respond(1, { answers: { a: "two" } }));
+    voice(await next("StartTurn", { prompt: "Cake?\ntwo", resume: "native-later" })).say("TurnCompleted");
+    await settled("later", (x) => x.runs[1].status === "completed");
+    ok(await respond(2, { decision: "cancel" }));
+    await quiet();
+    await calm(await read("later"));
+    passed("questions in a message, answered during the turn, after it, and not at all");
+  }
+
+  {
     await create("fail");
     ok(await send("fail", "break"));
     const c = await next("StartTurn");
@@ -309,8 +341,12 @@ async function turns() {
     const answer = await next("StartTurn", { thread: "cut", prompt: "Go?\nyes", resume: "native-cut" });
     voice(answer).started();
     voice(answer).say("TurnCompleted");
-    const freed = await next("StartTurn", { thread: "cut", prompt: "after" });
-    voice(freed).say("TurnCompleted");
+    await settled("cut", (x) => x.runs.some((r) => r.id === answer.run && r.status === "completed"));
+    await quiet();
+    assert.equal((await read("cut")).runs.find((r) => r.status === "queued").queueHeld, true, "an answer frees nothing the user holds back");
+    ok(await send("cut", "go on"));
+    voice(await next("StartTurn", { thread: "cut", prompt: "go on" })).say("TurnCompleted");
+    voice(await next("StartTurn", { thread: "cut", prompt: "after" })).say("TurnCompleted");
     await calm(await settled("cut", (x) => x.runs.every((r) => ["cancelled", "completed"].includes(r.status))));
     ok(await send("unsent", "read this"));
     const c1 = await next("StartTurn", { thread: "unsent", prompt: "read this" });

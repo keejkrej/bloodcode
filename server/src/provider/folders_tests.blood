@@ -1,0 +1,122 @@
+/// Folder scans with stand-ins for both CLIs.
+namespace t3.provider
+
+const FOLDER_CLAUDE: str = r#"[ "$1" = --version ] && echo '9.9.9 (Claude Code)' && exit 0
+while read -r line; do
+  case "$line" in
+    *'"probe"'*)
+      echo x >> HOME_HERE/starts
+      echo "{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":\"probe\",\"response\":{\"account\":{\"email\":\"a@b.c\"},\"commands\":[{\"name\":\"in-$(basename $PWD)\"}]}}}" ;;
+    *'"initialize"'*) echo '{"type":"control_response","response":{"subtype":"success","request_id":"t3-1","response":{}}}' ;;
+    *'"type":"user"'*)
+      echo '{"type":"system","subtype":"init","session_id":"s-1","model":"m"}'
+      echo '{"type":"result","subtype":"success","is_error":false}' ;;
+  esac
+done
+"#
+
+const FOLDER_CODEX: str = r#"[ "$1" = --version ] && echo 'codex-cli 9.9.9' && exit 0
+while read line; do
+  case "$line" in
+    *skills/list*'"cwds":[]'*) echo '{"id":3,"result":{"data":[]}}';;
+    *skills/list*) echo '{"id":2,"result":{"data":[{"cwd":"HOME_HERE/p","skills":[{"name":"c","path":"/c","enabled":true}]}]}}';;
+    *account/read*) echo '{"id":2,"result":{"account":null,"requiresOpenaiAuth":false}}';;
+    *rateLimits*) echo '{"id":4,"result":{}}';;
+    *model/list*) echo '{"id":5,"result":{"data":[]}}';;
+  esac
+done
+"#
+
+fn answer_of(frames: std.sync.Channel<t3.core.Frame>, request: str) -> std.json.Value {
+    let v = t3.provider.js.parse(first_frame(frames, request)) ?? .Null
+    t3.provider.js.sub(t3.provider.js.sub(v, "exit"), "value")
+}
+
+fn only_folder(answer: std.json.Value) -> std.json.Value {
+    let of = t3.provider.js.list(answer, "providers")
+    if of.len() != 1 { return .Null }
+    let folders = t3.provider.js.list(of[0], "workspaceSnapshots")
+    if folders.len() == 1 { folders[0].clone() } else { .Null }
+}
+
+fn names_of(v: std.json.Value, key: str) -> Vec<str> { t3.provider.js.list(v, key).map({ e => t3.provider.js.text(e, "name") }) }
+
+fn add_skill(folder: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$folder/.claude/skills/$name")?
+    std.sys.Fs.write_atomic("$folder/.claude/skills/$name/SKILL.md", "---\ndescription: d\n---\n")?
+}
+
+test "a folder's skills and commands are found, kept, and found again after a session started" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw, pty.PtySys, std.os.Libc } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        std.sys.Fs.make_dir_all("$home/userdata")?
+        add_skill("$home/p", "tidy")?
+        stand_in("$home/claude", FOLDER_CLAUDE.replace("HOME_HERE", home))?
+        stand_in("$home/codex", FOLDER_CODEX.replace("HOME_HERE", home))?
+        std.sys.Fs.write_atomic("$home/userdata/settings.json", "{\"providers\":{\"codex\":{\"binaryPath\":\"$home/codex\"},\"claudeAgent\":{\"binaryPath\":\"$home/claude\"}}}")?
+        let around = Surroundings { vars: [("SHELL", "/bin/sh")], user_home: home.clone(), path: "/usr/bin:/bin" }
+        let wiring = Wiring.open()?
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        let commands: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.unbounded()
+        let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.unbounded()
+        let (out, news, asks) = (frames.sink(), events.sink(), commands.sink())
+        let w = Workspace.new(wiring, home, home, around)
+        let said: Vec<std.json.Value> = []
+        let starts: Vec<u64> = []
+        let revisions: Vec<bool> = []
+        let marked = ""
+        scope {
+            let work = fork { run_workspace(w, wiring, around, "0.1", "run", commands, news, out) }
+            let ask_for = "{\"instanceId\":\"claudeAgent\",\"cwd\":\"$home/p\",\"workspaceSnapshotsOnDemand\":true}"
+            for (n, payload) in [
+                ("0", "{\"fresh\":true}"), ("1", ask_for.clone()), ("2", ask_for.clone()),
+                ("3", "{\"instanceId\":\"codex\",\"cwd\":\"$home/p\",\"workspaceSnapshotsOnDemand\":true,\"providerCatalogsOnDemand\":true,\"machineCatalog\":true}"),
+                ("4", "{\"instanceId\":\"nobody\",\"cwd\":\"$home/p\",\"workspaceSnapshotsOnDemand\":true}"),
+                ("5", "{\"instanceId\":\"claudeAgent\",\"cwd\":\"$home/gone\",\"workspaceSnapshotsOnDemand\":true}"),
+                ("6", "{}"), ("7", "{\"omitProviders\":true}")
+            ] {
+                let _ = w.handle("server.refreshProviders", payload, t3.core.Target { conn: 1, request: n.clone() }, out)
+                said.push(answer_of(frames, n))
+                starts.push(((try std.sys.Fs.read_text("$home/starts")).ok() ?? "").len() / 2)
+            }
+            // A session that finds nothing new tells nobody; one after a change does.
+            for (n, name) in [("8", "tidy"), ("9", "new")] {
+                let _ = try add_skill("$home/p", name)
+                let was = w.registry.revision()
+                let _ = asks.send(.StartTurn(t3.core.StartTurn { thread_id: "t$n", run_id: "r$n", instance_id: "claudeAgent", model: "m", cwd: "$home/p", prompt: "x" }))
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_500_000_000 })
+                revisions.push(w.registry.revision() > was)
+                let _ = w.handle("server.refreshProviders", ask_for, t3.core.Target { conn: 1, request: n.clone() }, out)
+                said.push(answer_of(frames, n))
+            }
+            marked = w.registry.statuses()
+            commands.close()
+            work.join_ok()
+        }
+        w.release()
+        wiring.release()
+        out.release()
+        news.release()
+        asks.release()
+        frames.release()
+        events.release()
+        commands.release()
+        let claude = only_folder(said[1])
+        assert names_of(claude, "skills") == ["tidy"] && names_of(claude, "slashCommands") == ["compact", "in-p"]
+        assert t3.provider.js.text(claude, "cwd") == "$home/p" && !t3.provider.js.has(claude, "slashCommandsPending")
+        assert t3.provider.js.raw(t3.provider.js.list(said[1], "providers")[0], "models", "") == "[]"
+        // The second request is answered from what the first found.
+        assert only_folder(said[2]).encode() == claude.encode() && starts[2] == starts[1] && starts[1] == starts[0] + 1
+        assert names_of(only_folder(said[3]), "skills") == ["c"] && names_of(only_folder(said[3]), "slashCommands") == ["compact"]
+        let codex = t3.provider.js.list(said[3], "providers")[0].clone()
+        assert t3.provider.js.raw(codex, "slashCommands", "") == "[{\"name\":\"compact\"}]" && t3.provider.js.text(codex, "catalogDigest").len() == 16
+        assert t3.provider.js.raw(said[4], "providers", "") == "[]"
+        // A deleted folder has the machine's commands, and is not asked again and again.
+        assert names_of(only_folder(said[5]), "slashCommands")[0] == "compact" && !t3.provider.js.has(only_folder(said[5]), "slashCommandsPending")
+        let whole = t3.provider.js.list(said[6], "providers").filter({ p => t3.provider.js.text(p, "instanceId") == "claudeAgent" })
+        assert t3.provider.js.list(whole[0], "workspaceSnapshots").len() == 2 && t3.provider.js.raw(said[7], "providers", "") == "[]"
+        assert revisions == [false, true] && names_of(only_folder(said[9]), "skills") == ["new", "tidy"] && marked.contains("\"workspaceRescannedAt\":\"20")
+    }
+}
