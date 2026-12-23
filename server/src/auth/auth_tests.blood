@@ -1,0 +1,155 @@
+namespace t3.auth
+
+const NOW: i64 = 1798058154534
+
+fn test_key() -> Vec<u8> { Vec.filled(32, 7u8) }
+
+fn test_db() -> sqlite.Db needs { sqlite.Raw } fails { sqlite.Error } {
+    let db = sqlite.Db.open(":memory:", .ReadWrite)?
+    match (try db.script(t3.config.SCHEMA_178)) {
+        .Ok(_) => move db
+        .Err(e) => { sqlite.Db.close(move db); fail e }
+    }
+}
+
+fn pair(db: sqlite.Db, credential: str, requested: Option<Vec<str>>, now: i64) -> Result<Grant, Refusal> needs { sqlite.Raw } {
+    try consume(db, Desktop {}, credential, requested, now)
+}
+
+fn check(db: sqlite.Db, token: str, now: i64) -> Result<Session, Refusal> needs { sqlite.Raw } {
+    try verify_session(db, test_key(), token, now)
+}
+
+test "a session token is the text the original signs" {
+    let s = Session { id: "s-1", subject: "one-time-token", method: "bearer-access-token", scopes: ["orchestration:read"], issued_ms: 1000, expires_ms: 1000 + SESSION_TTL_MS }
+    assert sign(test_key(), session_claims(s)) == "eyJ2IjoxLCJraW5kIjoic2Vzc2lvbiIsInNpZCI6InMtMSIsInN1YiI6Im9uZS10aW1lLXRva2VuIiwic2NvcGVzIjpbIm9yY2hlc3RyYXRpb246cmVhZCJdLCJtZXRob2QiOiJiZWFyZXItYWNjZXNzLXRva2VuIiwiaWF0IjoxMDAwLCJleHAiOjI1OTIwMDEwMDB9.x59ZLKGWlHJlhAcPSA7aQkjQU_s8pmnqFI-1YT-Q6Wo"
+}
+
+test "a pairing code works once, in any spelling, and not after it expires or is revoked" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let link = create_pairing_link(db, standard_scopes(), PAIRING_SUBJECT, .Some("Phone"), PAIRING_TTL_MS, NOW)?
+        assert link.credential.len() == 12
+        let lower = std.text.ascii_lower_str(link.credential)
+        let typed = "${lower[0..4]}-${lower[4..12]} "
+        assert pair(db, typed, .None, NOW + 1) == .Ok(Grant { method: "one-time-token", subject: "one-time-token", scopes: standard_scopes(), label: .Some("Phone") })
+        assert pair(db, link.credential, .None, NOW + 2) == .Err(Refusal.Invalid)
+
+        let old = create_pairing_link(db, standard_scopes(), PAIRING_SUBJECT, .None, PAIRING_TTL_MS, NOW)?
+        assert pair(db, old.credential, .None, NOW + PAIRING_TTL_MS) == .Err(Refusal.Invalid)
+
+        let gone = create_pairing_link(db, standard_scopes(), PAIRING_SUBJECT, .None, PAIRING_TTL_MS, NOW)?
+        assert revoke_pairing_link(db, gone.id, NOW)?
+        assert !revoke_pairing_link(db, gone.id, NOW)?
+        assert pair(db, gone.credential, .None, NOW) == .Err(Refusal.Invalid)
+        assert pair(db, "", .None, NOW) == .Err(Refusal.Invalid)
+    }
+}
+
+test "asking for scopes a link does not carry is refused and leaves the link usable" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let link = create_pairing_link(db, ["orchestration:read"], PAIRING_SUBJECT, .None, PAIRING_TTL_MS, NOW)?
+        assert pair(db, link.credential, .Some(["access:write"]), NOW) == .Err(Refusal.ScopeNotGranted)
+        assert pair(db, link.credential, .Some(["orchestration:read", "access:write"]), NOW) is .Ok(_)
+    }
+}
+
+test "links bound to a device key or waiting for approval are refused" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let link = create_pairing_link(db, standard_scopes(), PAIRING_SUBJECT, .None, PAIRING_TTL_MS, NOW)?
+        db.run("UPDATE auth_pairing_links SET proof_key_thumbprint = 'k'", [])?
+        assert pair(db, link.credential, .None, NOW) == .Err(Refusal.ProofRequired)
+        db.run("UPDATE auth_pairing_links SET proof_key_thumbprint = NULL, requires_connect_approval = 1", [])?
+        assert pair(db, link.credential, .None, NOW) == .Err(Refusal.ApprovalPending)
+        db.run("UPDATE auth_pairing_links SET requires_connect_approval = 0, subject = 'mcp-approval:auto'", [])?
+        assert pair(db, link.credential, .None, NOW) == .Err(Refusal.Invalid)
+    }
+}
+
+test "session tokens are refused once expired, revoked, altered or bound to a key" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let made = issue_session(db, test_key(), PAIRING_SUBJECT, "bearer-access-token", ["orchestration:read"], Client {}, .Nothing, NOW)?
+        assert check(db, made.token, NOW) is .Ok(s) && s.id == made.session.id && s.scopes == ["orchestration:read"]
+        assert check(db, made.token, NOW + SESSION_TTL_MS) == .Err(Refusal.Expired)
+        assert check(db, "x${made.token}", NOW) == .Err(Refusal.Invalid)
+        assert check(db, "${made.token}=", NOW) == .Err(Refusal.Invalid)
+        assert (try verify_session(db, Vec.filled(32, 8u8), made.token, NOW)) == .Err(Refusal.Invalid)
+        // Scopes come from the row, so narrowing a session takes effect at once.
+        db.run("UPDATE auth_sessions SET scopes = '[]'", [])?
+        assert check(db, made.token, NOW) is .Ok(s) && s.scopes.is_empty()
+
+        db.run("UPDATE auth_sessions SET proof_key_thumbprint = 'k'", [])?
+        assert check(db, made.token, NOW) == .Err(Refusal.ProofRequired)
+        db.run("UPDATE auth_sessions SET proof_key_thumbprint = NULL, subject = 'mcp-client'", [])?
+        assert check(db, made.token, NOW) == .Err(Refusal.Invalid)
+        assert revoke_session(db, .Some("other"), made.session.id, NOW)? == [made.session.id.clone()]
+        assert check(db, made.token, NOW) == .Err(Refusal.Revoked)
+        db.run("DELETE FROM auth_sessions", [])?
+        assert check(db, made.token, NOW) == .Err(Refusal.Invalid)
+    }
+}
+
+test "socket tickets are not session tokens, expire in five minutes and keep to their use" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let made = issue_session(db, test_key(), PAIRING_SUBJECT, "bearer-access-token", standard_scopes(), Client {}, .Nothing, NOW)?
+        let ticket = issue_ticket(test_key(), made.session.id, .Some("rpc"), NOW)
+        assert (try verify_ticket(db, test_key(), ticket, "rpc", NOW)) is .Ok(_)
+        assert (try verify_ticket(db, test_key(), ticket, "media", NOW)) == .Err(Refusal.Invalid)
+        assert (try verify_ticket(db, test_key(), ticket, "rpc", NOW + TICKET_TTL_MS)) == .Err(Refusal.Invalid)
+        assert (try verify_ticket(db, test_key(), made.token, "rpc", NOW)) == .Err(Refusal.Invalid)
+        assert check(db, ticket, NOW) == .Err(Refusal.Invalid)
+        assert (try verify_ticket(db, test_key(), issue_ticket(test_key(), made.session.id, .None, NOW), "media", NOW)) is .Ok(_)
+        let _ = revoke_session(db, .None, made.session.id, NOW)?
+        assert (try verify_ticket(db, test_key(), ticket, "rpc", NOW)) == .Err(Refusal.Revoked)
+    }
+}
+
+test "revoking others keeps the caller and ends unspent links" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let me = issue_session(db, test_key(), PAIRING_SUBJECT, "bearer-access-token", standard_scopes(), Client {}, .Nothing, NOW)?
+        let other = issue_session(db, test_key(), PAIRING_SUBJECT, "bearer-access-token", ["orchestration:read"], Client {}, .Nothing, NOW)?
+        let link = create_pairing_link(db, standard_scopes(), PAIRING_SUBJECT, .None, PAIRING_TTL_MS, NOW)?
+        assert (try revoke_session(db, .Some(me.session.id.clone()), me.session.id, NOW)) == .Err(Refusal.OwnSession)
+        assert list_sessions(db, [], NOW)?.len() == 2
+        assert list_pairing_links(db, NOW)?.len() == 1
+        assert revoke_other_sessions(db, me.session.id, NOW)? == [other.session.id.clone()]
+        assert check(db, me.token, NOW) is .Ok(_)
+        assert check(db, other.token, NOW) == .Err(Refusal.Revoked)
+        assert pair(db, link.credential, .None, NOW) == .Err(Refusal.Invalid)
+    }
+}
+
+test "a new browser session replaces the one it came from" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let db = test_db()?
+        defer sqlite.Db.close(move db)
+        let first = issue_session(db, test_key(), PAIRING_SUBJECT, "browser-session-cookie", standard_scopes(), Client {}, .Nothing, NOW)?
+        let next = issue_session(db, test_key(), PAIRING_SUBJECT, "browser-session-cookie", standard_scopes(), Client {}, .Id(first.session.id.clone()), NOW + 1)?
+        assert next.replaced == [first.session.id.clone()]
+        assert check(db, first.token, NOW + 1) == .Err(Refusal.Revoked)
+    }
+}
+
+test "the desktop app's launch credential follows its secret's time windows" {
+    let d = Desktop { secret: .Some("s3"), token: .Some("plain") }
+    let current = "3375df501f9dad449885cc04e4d7ffb0d381c0f5bda2171c9dd8299ea3ad8714"
+    assert desktop_token("s3", NOW / DESKTOP_WINDOW_MS) == current
+    assert is_desktop_token(d, current, NOW)
+    assert is_desktop_token(d, current, NOW + DESKTOP_WINDOW_MS)
+    assert !is_desktop_token(d, current, NOW + 2 * DESKTOP_WINDOW_MS)
+    assert !is_desktop_token(d, "plain", NOW)
+    assert is_desktop_token(Desktop { token: .Some("plain"), started_ms: NOW }, "plain", NOW + 1)
+    assert !is_desktop_token(Desktop { token: .Some("plain"), started_ms: NOW }, "plain", NOW + DESKTOP_TOKEN_TTL_MS)
+    assert !is_desktop_token(Desktop {}, "", NOW)
+}

@@ -1,0 +1,154 @@
+/// What a credential may do, and which scopes each RPC call needs.
+namespace t3.auth
+
+const READ: str = "orchestration:read"
+const OPERATE: str = "orchestration:operate"
+const SETTINGS: str = "settings:write"
+const PROVIDERS: str = "providers:manage"
+const CONTROL: str = "source-control:write"
+pub const ACCESS_WRITE: str = "access:write"
+
+/// What a paired client gets.
+pub fn standard_scopes() -> Vec<str> {
+    [
+        "orchestration:read", "orchestration:operate", "settings:write", "providers:manage"
+        "environment:maintain", "preview:operate", "diagnostics:read", "terminal:read"
+        "terminal:operate", "source-control:write", "filesystem:read", "filesystem:write"
+        "relay:read", "access:read", "access:write", "relay:write"
+    ]
+}
+
+/// What the person who starts the server gets.
+pub fn admin_scopes() -> Vec<str> {
+    let all = standard_scopes()
+    all.push("relay:configure")
+    all
+}
+
+pub fn is_scope(s: str) -> bool { s == "review:write" || admin_scopes().contains(s) }
+
+/// The scopes older clients know. Newer ones read `permissions` instead.
+fn is_legacy(s: str) -> bool {
+    match s {
+        "orchestration:read" | "orchestration:operate" | "terminal:operate" | "review:write" => true
+        "access:read" | "access:write" | "relay:read" | "relay:write" => true
+        _ => false
+    }
+}
+
+/// The older scope named beside a missing one, so older clients can decode the refusal.
+fn legacy_parent(s: str) -> str {
+    match s {
+        "filesystem:read" | "diagnostics:read" => READ
+        "settings:write" | "providers:manage" | "environment:maintain" | "preview:operate" => OPERATE
+        "source-control:write" | "filesystem:write" => OPERATE
+        "terminal:read" => "terminal:operate"
+        "relay:configure" => "relay:write"
+        _ => s.clone()
+    }
+}
+
+/// `"scopes":…,"permissions":…` as every session answer carries them.
+pub fn scope_fields(scopes: Vec<str>) -> str {
+    let old: Vec<str> = []
+    for s in scopes { if is_legacy(s) { old.push(s.clone()) } }
+    "\"scopes\":${std.json.encode<Vec<str>>(old)},\"permissions\":${std.json.encode<Vec<str>>(scopes)}"
+}
+
+/// `"requiredScope":…,"requiredPermission":…` for a refusal over HTTP or RPC.
+pub fn required_fields(scope: str) -> str {
+    "\"requiredScope\":\"${legacy_parent(scope)}\",\"requiredPermission\":\"$scope\""
+}
+
+pub fn rpc_scope_error(scope: str) -> str {
+    "{\"_tag\":\"EnvironmentAuthorizationError\",\"message\":\"The authenticated token is missing required scope: $scope.\",${required_fields(scope)}}"
+}
+
+/// `/logout` alone signs the account out. With attachments it is an ordinary prompt.
+fn is_sign_out(message: std.json.Value, text: str) -> bool {
+    let plain = t3.config.items_of(t3.config.get(message, "attachments") ?? .Null).is_empty()
+    plain && std.text.ascii_lower_str((t3.config.get_str(message, text) ?? "").trim()) == "/logout"
+}
+
+fn sends_sign_out(method: str, payload: std.json.Value) -> bool {
+    if method == "orchestration.launchThread" {
+        return is_sign_out(t3.config.get(payload, "initialMessage") ?? .Null, "text")
+    }
+    if method != "orchestration.dispatchCommand" { return false }
+    match t3.config.get_str(payload, "type") ?? "" {
+        "message.dispatch" => is_sign_out(payload, "text")
+        // Without `attachments` the queued ones are kept, which only the handler can see.
+        "queued-run.edit" => t3.config.get(payload, "attachments") is .Some(_) && is_sign_out(payload, "text")
+        "delegated_task.request" => is_sign_out(payload, "task")
+        _ => false
+    }
+}
+
+/// The scopes an RPC call needs, in the order the original checks them. `None` means the method
+/// is not one the original defines, so nothing may run it.
+pub fn required_scopes(method: str, payload: std.json.Value) -> Option<Vec<str>> {
+    let declared = declared_scope(method)?
+    let special: Vec<str> = match method {
+        "server.updateSettings" => update_settings_scopes(payload)
+        "server.retryResourceTelemetry" => ["environment:maintain", "diagnostics:read"]
+        "server.checkSecretSource" => [SETTINGS, PROVIDERS]
+        "assets.createUrl" => {
+            let resource = t3.config.get(payload, "resource") ?? .Null
+            let app = t3.config.get(resource, "app") ?? .Null
+            match t3.config.get_str(resource, "_tag") ?? "" {
+                "workspace-file" | "media-file" | "draft-workspace-file" => ["filesystem:read"]
+                "native-app-icon" => [if t3.config.get_str(app, "_tag") == .Some("app-path") { "filesystem:read" } else { READ }]
+                _ => [READ]
+            }
+        }
+        // These send a credential to a URL the caller names, as a saved setting would.
+        "device.simlockIdentity" | "device.easAccount" | "server.listTextGeneratorModels" =>
+            if t3.config.has_reference(payload) { [SETTINGS, PROVIDERS] } else { [declared] }
+        "secrets.answerRequest" =>
+            if t3.config.get_str(t3.config.get(payload, "answer") ?? .Null, "type") == .Some("reference") { [OPERATE, PROVIDERS] } else { [declared] }
+        "secrets.storePasted" => if t3.config.get(payload, "reference") is .Some(_) { [OPERATE, PROVIDERS] } else { [declared] }
+        "projects.mutate" =>
+            if t3.config.get_str(payload, "type") != .Some("project.delete") && t3.config.get(payload, "scripts") is .Some(_) { [OPERATE, SETTINGS] } else { [OPERATE] }
+        "git.preparePullRequestThread" =>
+            if t3.config.get_str(payload, "mode") == .Some("worktree") && t3.config.get(payload, "threadId") is .Some(_) { [CONTROL, OPERATE] } else { [declared] }
+        "git.runStackedAction" => {
+            let action = t3.config.get_str(payload, "action") ?? ""
+            let opens = action == "create_pr" || action == "commit_push_pr"
+            if opens && t3.config.get(payload, "threadId") is .Some(_) { [CONTROL, READ] } else { [declared] }
+        }
+        "guestShare.create" => [ACCESS_WRITE, READ]
+        "peerLinks.pairLink" => {
+            let held = mcp_client_scopes(t3.config.get_str(payload, "access") ?? "full-access")
+            let all: Vec<str> = [ACCESS_WRITE]
+            for s in held { all.push(s.clone()) }
+            all
+        }
+        _ => [declared]
+    }
+    if sends_sign_out(method, payload) { special.push(PROVIDERS.clone()) }
+    .Some(special)
+}
+
+fn update_settings_scopes(payload: std.json.Value) -> Vec<str> {
+    let patch = t3.config.get(payload, "patch") ?? .Null
+    let scopes = t3.config.settings_patch_scopes(patch)
+    if t3.config.get(payload, "providerInstanceMutation") is .None { return scopes }
+    if t3.config.keys_of(patch).is_empty() { return [PROVIDERS] }
+    if !scopes.contains(PROVIDERS) { scopes.push(PROVIDERS.clone()) }
+    scopes
+}
+
+/// The scopes of an agent client at an access level.
+pub fn mcp_client_scopes(access: str) -> Vec<str> {
+    match access {
+        "read-only" => [READ]
+        "full-access" => [READ, OPERATE, SETTINGS, CONTROL]
+        _ => [READ, OPERATE]
+    }
+}
+
+/// The first needed scope the session lacks. A method without a declared scope needs one nobody has.
+pub fn missing_scope(held: Vec<str>, needed: Vec<str>) -> Option<str> {
+    for s in needed { if !held.contains(s) { return .Some(s.clone()) } }
+    .None
+}
