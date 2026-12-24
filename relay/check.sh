@@ -3,11 +3,11 @@
 # sign-in service, fresh homes, generated keys, and no real provider.
 # usage: relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]
 #   T3_RELAY     default out/t3-relay  (blood build relayd.main --dev -o out/t3-relay)
-#   T3           default out/t3, with its web client in out/client (web/build out/client)
+#   T3           default out/bloodcode, with its web client in out/client (web/build out/client)
 #   OFFICIAL_T3  a downloaded official `t3`; without one, and without Chrome, those checks are left out
 set -eu
 cd "$(dirname "$0")/.."
-relay=${1:-out/t3-relay} t3=${2:-out/t3} official=${3:-}
+relay=${1:-out/t3-relay} t3=${2:-out/bloodcode} official=${3:-}
 for f in "$relay" "$t3"; do [ -x "$f" ] || { echo "check: there is no $f" >&2; exit 2; }; done
 logs=$(mktemp -d "${TMPDIR:-/tmp}/relay-logs.XXXXXX")
 trap 'rm -rf "$logs"' EXIT
@@ -37,6 +37,8 @@ if [ -n "$official" ]; then
     run chat-official node relay/check/chat.mjs "$relay" "$official"
     if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then run window node relay/check/window.mjs "$relay" "$official"; fi
 fi
+wait
+run fleet node relay/check/fleet.mjs "$relay" "$t3"
 wait
 # Give the large transfers a steady load while measuring delivery times.
 run embedded node relay/check/chat.mjs "$relay" "$t3" --embedded
