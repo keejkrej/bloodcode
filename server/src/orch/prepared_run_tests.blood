@@ -1,0 +1,120 @@
+namespace t3.orch
+
+// Keep every step at the same instant, including a stop and the retry that follows it.
+priv const SETUP_MS: i64 = 1800000000000
+
+priv fn launch_setup(db: sqlite.Db, folder: str) -> Preparation needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let project = J.stored(r#"{"type":"project.create","commandId":"project","projectId":"p","title":"p"}"#)
+    project.set("workspaceRoot", .Str(folder.clone()))
+    let _ = mutate_project(db, Setup {}, project, SETUP_MS)
+    let launch = launch_thread(db, Setup {}, J.stored(r#"{
+        "commandId":"launch","projectId":"p","threadId":"t","title":"Setup","runtimeMode":"approval-required",
+        "modelSelection":{"instanceId":"codex","model":"original"},"workspaceStrategy":{"type":"worktree","baseRef":"main"},
+        "initialMessage":{"messageId":"first","text":"start","attachments":[]}
+    }"#), SETUP_MS)
+    if launch.reply is .Fail(e) { fail ReadError.Store { message: e.clone() } }
+    assert launch.tx.provider.is_empty() && launch.tx.preparations.len() == 1
+    launch.tx.preparations[0].clone()
+}
+
+priv fn setup_command(db: sqlite.Db, c: J) -> Tx needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let done = dispatch_command(db, Setup {}, c, SETUP_MS)
+    if done.reply is .Fail(e) { fail ReadError.Store { message: e.clone() } }
+    done.tx
+}
+
+priv fn retry_setup(db: sqlite.Db, old: Preparation) -> Preparation needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let tx = setup_command(db, obj([("type", .Str("prepared-run.retry")), ("commandId", .Str("retry-${old.command}")),
+        ("threadId", .Str(old.thread.clone())), ("runId", .Str(old.run.clone()))]))?
+    assert tx.provider.is_empty() && tx.preparations.len() == 1 && tx.preparations[0].run == old.run
+    tx.preparations[0].clone()
+}
+
+test "workspace retry rejects progress, release and failure from stopped preparations" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stale-setup")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let active = launch_setup(db, paths.base_dir)?
+        let unowned = step(active, "unowned", "prepared-run.release", [])
+        unowned.remove("preparationGeneration")
+        assert dispatch_command(db, Setup {}, unowned, SETUP_MS).reply is .Fail(_)
+        for n in 1..3 {
+            let old = active.clone()
+            let _ = setup_command(db, J.stored("{\"type\":\"thread.stop\",\"commandId\":\"stop-$n\",\"threadId\":\"t\"}"))?
+            assert is_stopping(db, old.run)?
+            active = retry_setup(db, old)?
+            assert !is_stopping(db, active.run)?
+            let before = thread_sequence(db, "t")?
+            for c in [step(old, "fail", "prepared-run.fail", []), step(old, "release", "prepared-run.release", []),
+                step(old, "progress:setup", "prepared-run.progress", [("phase", .Str("setup"))])] {
+                let stale = dispatch_command(db, Setup {}, c, SETUP_MS)
+                assert stale.reply is .Fail(_) && stale.tx.sent.is_empty() && stale.tx.provider.is_empty()
+            }
+            let current = active_run(db, "t")? ?? J.Null
+            assert thread_sequence(db, "t")? == before && active.owns(current) && !old.owns(current)
+            let _ = setup_command(db, step(active, "progress:worktree", "prepared-run.progress", [("phase", .Str("worktree"))]))?
+        }
+        let release = step(active, "release", "prepared-run.release", [])
+        let tx = setup_command(db, release)?
+        assert tx.provider.len() == 1 && (if tx.provider[0] is .StartTurn(s) { s.run_id == active.run && s.runtime_mode == "approval-required" } else { false })
+        assert setup_command(db, release)?.provider.is_empty()
+        let _ = setup_command(db, J.stored(r#"{"type":"thread.stop","commandId":"later-stop","threadId":"t"}"#))?
+        assert is_stopping(db, active.run)? && active_run(db, "t")?.is_none()
+    }
+}
+
+test "workspace retry keeps a message queued during first setup pinned until reviewed" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("setup-hold")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let first = launch_setup(db, paths.base_dir)?
+        let _ = setup_command(db, J.stored(r#"{"type":"message.dispatch","commandId":"queue","threadId":"t","messageId":"second",
+            "text":"later","attachments":[],"createdBy":"user","creationSource":"web","dispatchMode":{"type":"queue_after_active"}}"#))?
+        let before = waiting_runs(db, "t")?
+        assert before.len() == 1 && !before[0].run.is_true("queueHeld") && before[0].message.is_true("followsThreadSelection")
+        // A setup script can fail after checkout. A missing folder must not be what blocks delivery.
+        let _ = setup_command(db, step(first, "workspace", "thread.metadata.update", [("worktreePath", .Str(paths.base_dir.clone())), ("branch", .Str("topic"))]))?
+        let failure = step(first, "fail", "prepared-run.fail", [("message", .Str("Script failed."))])
+        // If writing the hold fails, the worker can retry the same command without a partial failure or pin.
+        db.script(r#"
+            CREATE TEMP TRIGGER reject_hold BEFORE UPDATE ON orchestration_v2_projection_runs
+            WHEN NEW.status = 'queued' AND json_extract(NEW.payload_json, '$.queueHeld') = 1
+            BEGIN SELECT RAISE(ABORT, 'hold refused'); END;
+        "#)?
+        let sequence = thread_sequence(db, "t")?
+        assert dispatch_command(db, Setup {}, failure, SETUP_MS).reply is .Fail(e) && e.contains("hold refused")
+        assert thread_sequence(db, "t")? == sequence && first.owns(active_run(db, "t")? ?? J.Null)
+        assert waiting_runs(db, "t")?[0].message.is_true("followsThreadSelection")
+        db.script("DROP TRIGGER reject_hold")?
+        let _ = setup_command(db, failure)?
+        let paused = waiting_runs(db, "t")?
+        assert paused.len() == 1 && paused[0].run.is_true("queueHeld") && !paused[0].message.is_true("followsThreadSelection")
+        assert start_next(db, Setup {}, "t", SETUP_MS).provider.is_empty()
+        let retry = retry_setup(db, first)?
+        let released = setup_command(db, step(retry, "release", "prepared-run.release", []))?
+        assert released.provider.len() == 1 && (if released.provider[0] is .StartTurn(s) { s.run_id == first.run && s.prompt == "start" } else { false })
+        let streams = Streams.new()
+        let (_, lost) = record_events(db, Setup {}, mut streams, [
+            t3.core.ProviderEvent { thread_id: "t", run_id: first.run.clone(), kind: .SessionStarted { native_id: "s" } },
+            t3.core.ProviderEvent { thread_id: "t", run_id: first.run.clone(), kind: .TurnCompleted }
+        ], SETUP_MS)
+        assert lost.is_empty() && active_run(db, "t")?.is_none()
+        settle_effect(db, Tx.new("", SETUP_MS), capture_effect_id(first.run), "succeeded", "")?
+        assert !owes_capture(db, "t")? && start_next(db, Setup {}, "t", SETUP_MS).provider.is_empty()
+        let _ = setup_command(db, J.stored(r#"{"type":"thread.model-selection.set","commandId":"switch","threadId":"t","modelSelection":{"instanceId":"codex","model":"different"}}"#))?
+        let bare = J.stored(r#"{"type":"queue.resume","commandId":"bare","threadId":"t"}"#)
+        assert dispatch_command(db, Setup {}, bare, SETUP_MS).reply is .Fail(_)
+        let _ = setup_command(db, with(bare, [("commandId", .Str("reviewed")), ("snapshotSequence", J.int(thread_sequence(db, "t")?)),
+            ("expectedHeldRunIds", .Arr([.Str(before[0].id())]))]))?
+        let next = start_next(db, Setup {}, "t", SETUP_MS)
+        assert next.provider.len() == 1 && (if next.provider[0] is .StartTurn(s) { s.queued_message == "second" && s.model == "original" } else { false })
+    }
+}
