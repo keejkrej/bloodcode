@@ -3,23 +3,94 @@
 //
 //   node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]
 //
-// It makes its own home and repository in a temporary folder and removes them at the end. Provider
-// CLIs are started to read their version and account, but no turn runs.
+// The server, its CLI, the repository and both provider stand-ins use one temporary folder.
+// The same fixtures are used for Bloodcode and for an explicitly supplied reference server.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { createInterface } from "node:readline";
+import { fileURLToPath } from "node:url";
 import { check, finish, makeRoot, pause, running, startServer, twoColours, until, windows } from "./test-server.mjs";
 
 const [binary, port, signal = "TERM"] = process.argv.slice(2);
+// The platform check's Claude fixture only reports a version. This check also needs a ready
+// account so that the server looks up skills in the repository, including in the Windows bundle.
+if (binary === "--stand-in-claude") {
+  if (port === "--version") console.log("2.1.170 (Claude Code)");
+  else if (port === "auth") console.log('{"loggedIn":true}');
+  else for await (const line of createInterface({ input: process.stdin })) {
+    const { type, request_id, request } = JSON.parse(line);
+    if (type !== "control_request") continue;
+    const response = request.subtype === "initialize" ? {
+      commands: [], agents: [], models: [], output_style: "default", available_output_styles: [],
+      account: { email: "workspace@example.invalid", subscriptionType: "max", apiProvider: "firstParty" },
+    } : {};
+    console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id, response } }));
+  }
+  process.exit(0);
+}
+if (!binary || !/^[1-9]\d{0,4}$/.test(port) || Number(port) > 65535 || !["TERM", "KILL"].includes(signal)) {
+  throw new Error("usage: node tools/workspace-check.mjs BINARY PORT [TERM|KILL]");
+}
+// Refuse a busy port before the test client can send anything to a different server.
+await new Promise((resolve, reject) => {
+  const probe = net.createServer().on("error", reject);
+  probe.listen(Number(port), "127.0.0.1", () => probe.close(resolve));
+});
+
+// Keep even the initial git init independent of the caller's repository, settings and hooks.
+for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete process.env[name];
+Object.assign(process.env, { GIT_CONFIG_GLOBAL: windows ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" });
 const place = makeRoot();
 const { root, repo } = place;
+const user = path.join(root, "user");
+const bin = path.join(root, "bin");
+const tmp = path.join(root, "tmp");
+const CODEX_HOME = path.join(user, ".codex");
+const CLAUDE_CONFIG_DIR = path.join(user, ".claude");
+const extra = {
+  HOME: user, CODEX_HOME, CLAUDE_CONFIG_DIR, TMPDIR: tmp, GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+  T3CODE_RELAY_URL: "https://127.0.0.1:1", OTEL_SDK_DISABLED: "true",
+  PATH: [bin, ...(windows ? [path.dirname(process.execPath), process.env.PATH] : ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])].join(path.delimiter),
+  ...(windows ? {
+    USERPROFILE: user, APPDATA: path.join(user, "Roaming"), LOCALAPPDATA: path.join(user, "Local"), TEMP: tmp, TMP: tmp,
+    BLOODCODE_TERMINAL_SHELL: "cmd", T3CODE_TERMINAL_SHELL: "cmd",
+  } : { SHELL: "/bin/sh" }),
+};
+for (const dir of [bin, tmp, CODEX_HOME, CLAUDE_CONFIG_DIR, ...(windows ? [extra.APPDATA, extra.LOCALAPPDATA] : [])]) {
+  fs.mkdirSync(dir, { recursive: true });
+}
+const quote = (s) => windows ? `"${s.replaceAll("%", "%%")}"` : `'${s.replaceAll("'", "'\\''")}'`;
+if (!windows) fs.writeFileSync(path.join(user, ".profile"), `export PATH=${quote(extra.PATH)}\n`);
+// Both the absolute setting and a lookup by the default command name lead only to our stand-ins.
+function fixture(name, script, arg) {
+  const file = path.join(bin, name + (windows ? ".cmd" : ""));
+  const source = fileURLToPath(new URL(script, import.meta.url));
+  fs.accessSync(source, fs.constants.R_OK);
+  const command = [process.execPath, source, arg].map(quote).join(" ");
+  const mark = quote(file + ".called");
+  fs.writeFileSync(file, windows
+    ? `@echo off\r\necho called >${mark}\r\n${command} %*\r\n`
+    : `#!/bin/sh\n: >${mark}\nexec ${command} "$@"\n`, { mode: 0o700 });
+  return file;
+}
+const codex = fixture("codex", "./platforms/stand-in.mjs", "codex");
+const claude = fixture("claude", "./workspace-check.mjs", "--stand-in-claude");
+const settings = {
+  enableProviderUpdateChecks: false, autoUpdateProviders: false,
+  providerInstances: {
+    codex: { driver: "codex", enabled: true, environment: [{ name: "CODEX_HOME", value: CODEX_HOME }], config: { binaryPath: codex } },
+    claudeAgent: { driver: "claudeAgent", enabled: true, environment: [{ name: "CLAUDE_CONFIG_DIR", value: CLAUDE_CONFIG_DIR }], config: { binaryPath: claude } },
+  },
+};
+for (const driver of ["cursor", "opencode", "antigravity", "fx", "kiro", "muse", "pi"]) {
+  settings.providerInstances[driver] = { driver, enabled: false };
+}
 const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 // Distinct for each port, so that two runs side by side do not see each other's programs.
 const nap = (n) => `9${port}${n}`;
 const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n)}$`)).length > 0;
-// The plainest shell of the system: on Windows PowerShell would run the user's profile and keep what is typed in the user's history.
-if (windows) process.env.BLOODCODE_TERMINAL_SHELL ??= process.env.T3CODE_TERMINAL_SHELL ??= "cmd";
 const words = windows
   ? { answer: "for /f %i in ('set /a 6*7') do @echo made-%i", size: "mode con", folder: "echo [%cd%]", sleep: (n) => `ping -n ${nap(n)} 127.0.0.1`, behind: (n) => `start /b ping -n ${nap(n)} 127.0.0.1` }
   : { answer: "echo made-$((6*7))", size: "stty size", folder: "echo \"[$(pwd -P)]\"", sleep: (n) => `sleep ${nap(n)}`, behind: (n) => `sleep ${nap(n)} &` };
@@ -38,7 +109,7 @@ link("linked");
 git("add", "a.txt");
 git("-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit", "-qm", "first");
 
-const server = await startServer(binary, port, place);
+const server = await startServer(binary, port, { ...place, settings, extra });
 const { call, stream } = server;
 const reason = (exit) => exit.cause?.[0]?.error ?? exit.cause?.[0]?.defect;
 // Only a registered project may be written to.
@@ -47,16 +118,26 @@ check("the repository becomes a project", project._tag === "Success", project);
 
 // Providers
 const config = (await call("server.getConfig")).value;
-check("server.getConfig lists providers", config.providers.some((p) => p.driver === "codex") && config.providers.some((p) => p.driver === "claudeAgent"), config.providers);
+const ids = ["codex", "claudeAgent"];
+const isolated = ids.every((id) => config?.settings?.providerInstances?.[id]?.config?.binaryPath === settings.providerInstances[id].config.binaryPath
+  && config.providers.some((p) => p.instanceId === id && p.driver === id && p.enabled))
+  && config.providers.every((p) => !p.enabled || ids.includes(p.instanceId));
+check("server.getConfig enables only the two configured stand-ins", isolated);
+if (!isolated) {
+  await server.stop();
+  finish(root);
+}
 const refreshed = (await call("server.refreshProviders", {})).value.providers;
-console.log("     " + refreshed.map((p) => `${p.instanceId} ${p.status} ${p.version ?? "-"} (${p.models.length} models)`).join(", "));
-check("server.refreshProviders reports versions", refreshed.some((p) => p.version), refreshed);
+check("Codex stand-in supplied its model", fs.existsSync(codex + ".called") && refreshed.some((p) => p.instanceId === "codex" && p.status === "ready"
+  && p.version === "0.157.0" && p.models.some((m) => m.slug === "stand-in")));
+check("Claude stand-in supplied its account", fs.existsSync(claude + ".called") && refreshed.some((p) => p.instanceId === "claudeAgent" && p.status === "ready"
+  && p.version === "2.1.170" && p.auth?.email === "workspace@example.invalid"));
 const skill = (name) => {
   fs.mkdirSync(path.join(repo, ".claude/skills", name), { recursive: true });
   fs.writeFileSync(path.join(repo, ".claude/skills", name, "SKILL.md"), "---\ndescription: Use when: checking\n---\n");
 };
 skill("check-skill");
-for (const { instanceId } of refreshed.filter((p) => p.status === "ready")) {
+for (const instanceId of ids) {
   const of = (await call("server.refreshProviders", { instanceId, cwd: repo, workspaceSnapshotsOnDemand: true })).value.providers;
   const [folder] = of[0]?.workspaceSnapshots ?? [];
   console.log(`     ${instanceId} in the repository: ${folder?.slashCommands.length} commands, ${folder?.skills.length} skills`);
