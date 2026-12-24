@@ -2,6 +2,8 @@
 // and right clicks. Menu items arrive in the app as `KeyIn.Hotkey` with the ids in frame.blood;
 // a right click arrives as a normal pointer press with the right button set.
 #import <AppKit/AppKit.h>
+#import <ImageIO/ImageIO.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -62,11 +64,141 @@ static void post_press(NSPoint pt, bool right) {
     if (right) blood_ui_post_event(g_target.host, EV_UP, BUTTON_RIGHT, x16, y16);
 }
 
+// Files dropped on the window wait here until the main loop takes them. The host's view takes no
+// drags, so it learns to: its class gets the four methods AppKit calls.
+enum { MAX_DROPPED = 64, EV_WAKE_DROP = 7012 };
+static bool g_drop_ok, g_drop_over;
+static NSMutableArray<NSData *> *g_dropped;
+
+static void drop_news(bool over) {
+    g_drop_over = over;
+    if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_DROP, 0);
+}
+
+static NSArray<NSURL *> *dragged_files(id<NSDraggingInfo> info) {
+    return [info.draggingPasteboard readObjectsForClasses:@[ NSURL.class ] options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
+}
+
+static NSDragOperation drag_entered(id self, SEL cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)cmd;
+    if (!g_drop_ok || !(info.draggingSourceOperationMask & NSDragOperationCopy) || dragged_files(info).count == 0) return NSDragOperationNone;
+    drop_news(true);
+    return NSDragOperationCopy;
+}
+
+static void drag_exited(id self, SEL cmd, id<NSDraggingInfo> info) { (void)self; (void)cmd; (void)info; drop_news(false); }
+
+static BOOL drag_prepare(id self, SEL cmd, id<NSDraggingInfo> info) { (void)self; (void)cmd; (void)info; return g_drop_ok; }
+
+static BOOL drag_perform(id self, SEL cmd, id<NSDraggingInfo> info) {
+    (void)self; (void)cmd;
+    BOOL took = NO;
+    for (NSURL *url in dragged_files(info)) {
+        // Finder may name a file by its number; `filePathURL` has the path.
+        NSData *path = [url.filePathURL.path dataUsingEncoding:NSUTF8StringEncoding];
+        if (!g_drop_ok || path.length == 0 || g_dropped.count == MAX_DROPPED) continue;
+        [g_dropped addObject:path];
+        took = YES;
+    }
+    drop_news(false);
+    return took;
+}
+
+static NSView *drop_view(void) {
+    Class kind = NSClassFromString(@"UiMetalView");
+    for (NSWindow *win in NSApp.windows) {
+        if ([win isKindOfClass:NSPanel.class]) continue;
+        for (NSView *view in win.contentView.subviews) if (kind && [view isKindOfClass:kind]) return view;
+    }
+    return nil;
+}
+
+static void take_drops(void) {
+    NSView *view = drop_view();
+    if (!view) return;
+    g_dropped = [NSMutableArray array];
+    Class kind = NSClassFromString(@"UiMetalView");
+    class_replaceMethod(kind, @selector(draggingEntered:), (IMP)drag_entered, "Q@:@");
+    class_replaceMethod(kind, @selector(draggingExited:), (IMP)drag_exited, "v@:@");
+    class_replaceMethod(kind, @selector(prepareForDragOperation:), (IMP)drag_prepare, "c@:@");
+    class_replaceMethod(kind, @selector(performDragOperation:), (IMP)drag_perform, "c@:@");
+    [view registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+}
+
+void t3_shell_accept_drops(uint32_t yes) { g_drop_ok = yes != 0; }
+int32_t t3_shell_drop_over(void) { return g_drop_over ? 1 : 0; }
+
+uint64_t t3_shell_take_drop(uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        while (g_dropped.count > 0) {
+            NSData *path = g_dropped.firstObject;
+            [g_dropped removeObjectAtIndex:0];
+            if (path.length > cap) continue;
+            memcpy(out, path.bytes, path.length);
+            return path.length;
+        }
+        return 0;
+    }
+}
+
+static NSURL *file_url(const uint8_t *path, uint64_t len) {
+    NSString *text = [[NSString alloc] initWithBytes:path length:len encoding:NSUTF8StringEncoding];
+    return text.length ? [NSURL fileURLWithPath:text isDirectory:NO] : nil;
+}
+
+int32_t t3_shell_open_file(const uint8_t *path, uint64_t len) {
+    @autoreleasepool {
+        NSURL *url = file_url(path, len);
+        return url && [NSWorkspace.sharedWorkspace openURL:url] ? 1 : 0;
+    }
+}
+
+// ImageIO reads every format the Mac knows, turns photos upright and scales while it decodes.
+int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uint8_t *out, uint64_t cap) {
+    if (side == 0 || side > 1024 || cap < (uint64_t)side * side * 4) return 0;
+    @autoreleasepool {
+        NSURL *url = file_url(path, len);
+        CGImageSourceRef src = url ? CGImageSourceCreateWithURL((__bridge CFURLRef)url, NULL) : NULL;
+        if (!src) return 0;
+        NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+        double w = [about[(id)kCGImagePropertyPixelWidth] doubleValue], h = [about[(id)kCGImagePropertyPixelHeight] doubleValue];
+        // A small file can claim a huge picture; 150 megapixels is more than any camera's.
+        if (!(w >= 1.0) || !(h >= 1.0) || w * h > 150e6) { CFRelease(src); return 0; }
+        // The short side has to fill the square. A very long strip is a little blurred instead.
+        double longest = side * fmin(fmax(w, h) / fmin(w, h), 8.0);
+        NSDictionary *how = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways : @YES, (id)kCGImageSourceCreateThumbnailWithTransform : @YES, (id)kCGImageSourceThumbnailMaxPixelSize : @(ceil(longest)) };
+        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(src, 0, (__bridge CFDictionaryRef)how);
+        CFRelease(src);
+        if (!image) return 0;
+        memset(out, 0, (size_t)side * side * 4);
+        CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(out, side, side, 8, (size_t)side * 4, space, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        CGColorSpaceRelease(space);
+        if (!ctx) { CGImageRelease(image); return 0; }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        CGPathRef round = CGPathCreateWithRoundedRect(CGRectMake(0, 0, side, side), side / 11.2, side / 11.2, NULL);
+        CGContextAddPath(ctx, round);
+        CGContextClip(ctx);
+        CGPathRelease(round);
+        double iw = CGImageGetWidth(image), ih = CGImageGetHeight(image), scale = side / fmin(iw, ih);
+        CGContextDrawImage(ctx, CGRectMake((side - iw * scale) / 2.0, (side - ih * scale) / 2.0, iw * scale, ih * scale), image);
+        CGContextRelease(ctx);
+        CGImageRelease(image);
+        // The renderer wants straight alpha.
+        for (uint64_t i = 0; i < (uint64_t)side * side * 4; i += 4) {
+            uint32_t a = out[i + 3];
+            if (a != 0 && a != 255) for (int c = 0; c < 3; c++) { uint32_t v = (out[i + c] * 255u + a / 2) / a; out[i + c] = (uint8_t)(v > 255 ? 255 : v); }
+        }
+        return 1;
+    }
+}
+
 void t3_shell_install(uint64_t host) {
     @autoreleasepool {
         if (g_target || !NSApp.mainMenu) return;
         g_target = [[T3ShellMenu alloc] init];
         g_target.host = host;
+        take_drops();
         NSMenu *bar = NSApp.mainMenu;
         NSMenu *app = bar.itemArray.firstObject.submenu;
         add(app, 0, @"About T3 Code", 7010, @"");
@@ -201,6 +333,33 @@ int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) {
         NSAppleEventDescriptor *event = [NSAppleEventDescriptor appleEventWithEventClass:kInternetEventClass eventID:kAEGetURL targetDescriptor:NSAppleEventDescriptor.currentProcessDescriptor returnID:kAutoGenerateReturnID transactionID:kAnyTransactionID];
         [event setParamDescriptor:[NSAppleEventDescriptor descriptorWithString:text] forKeyword:keyDirectObject];
         return [event sendEventWithOptions:NSAppleEventSendNoReply timeout:1.0 error:nil] ? 1 : 0;
+    }
+}
+
+// What a drag would tell the view, without moving the user's pointer.
+@interface T3TestDrag : NSObject
+@property(nonatomic, strong) NSPasteboard *draggingPasteboard;
+@property(nonatomic) NSDragOperation draggingSourceOperationMask;
+@end
+@implementation T3TestDrag
+@end
+
+int32_t t3_shell_test_drop(const uint8_t *path, uint64_t len, uint32_t step) {
+    @autoreleasepool {
+        NSView *view = drop_view();
+        NSURL *url = file_url(path, len);
+        if (!view || !url || ![view.registeredDraggedTypes containsObject:NSPasteboardTypeFileURL]) return 0;
+        T3TestDrag *drag = [[T3TestDrag alloc] init];
+        drag.draggingPasteboard = [NSPasteboard pasteboardWithUniqueName];
+        drag.draggingSourceOperationMask = NSDragOperationCopy;
+        [drag.draggingPasteboard writeObjects:@[ url ]];
+        id<NSDraggingInfo> info = (id<NSDraggingInfo>)drag;
+        int32_t ok = 1;
+        if (step == 0) ok = [view draggingEntered:info] == NSDragOperationCopy;
+        else if (step == 1) ok = [view prepareForDragOperation:info] && [view performDragOperation:info];
+        else [view draggingExited:info];
+        [drag.draggingPasteboard releaseGlobally];
+        return ok;
     }
 }
 
