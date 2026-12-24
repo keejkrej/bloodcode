@@ -28,7 +28,9 @@ out=${2:-$root/out/$target/$name}
 case "$out" in /*) ;; *) out=$(pwd)/$out ;; esac
 mkdir -p "$(dirname "$out")"
 cd "$root"
-if [ "$target" != mac ]; then
+if [ "$target" = mac ]; then
+    tools/platforms/openssl.sh mac
+else
     if [ -z "${BLOOD_CC:-}" ]; then
         for c in /opt/homebrew/opt/llvm*/bin/clang /usr/lib/llvm-*/bin/clang; do [ -x "$c" ] && BLOOD_CC=$c; done
     fi
