@@ -22,7 +22,7 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
 
    ```sh
    . tools/dev-env.sh platforms
-   tools/platforms/windows-bundle.sh          # makes out/windows-bundle, about 70 MB
+   tools/platforms/windows-bundle.sh          # makes out/windows-bundle, about 100 MB
    ```
 
 2. Copy that folder as a whole to a new folder on the Windows machine, such as `D:\t3-try`. It holds:
