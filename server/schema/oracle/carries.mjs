@@ -1,6 +1,7 @@
 // What a run is told of other conversations, with a scripted provider: forks, side chats, merging
 // back and another provider. Run by turns.mjs with its helpers.
 import assert from "node:assert/strict";
+import { reviewedQueue } from "./reviewed-queue.mjs";
 
 export async function carries({ client, restart, next, quiet, ok, refused, send, read, create, voice, settled, passed }) {
   let step = 0;
@@ -77,17 +78,27 @@ export async function carries({ client, restart, next, quiet, ok, refused, send,
     voice(c).say("TurnInterrupted");
     await settled("early", (p) => p.runs[0].status === "interrupted");
     ok(await send("early", "do go on"));
-    const d = await next("StartTurn", { prompt: "do go on", resume: "src-1", fork: true });
+    const d = await next("StartTurn", { thread: "early", prompt: "do go on", resume: "src-1", fork: true });
     await restart();
-    assert.equal((await read("early")).runs[1].status, "queued", "what no provider took waits after a restart");
+    const held = (await read("early")).runs[1];
+    assert.deepEqual([held.id, held.status, held.queueHeld], [d.run, "queued", true], "the interrupted fork prompt waits for review");
     ok(await send("early", "really"));
-    const e = await next("StartTurn", { prompt: "really", resume: "src-1", fork: true });
+    const e = await next("StartTurn", { thread: "early", prompt: "really", resume: "src-1", fork: true });
     assert.notEqual(e.run, d.run);
     voice(e).started("early-session");
     voice(e).say("TurnCompleted");
-    const f = await next("StartTurn", { prompt: "do go on", resume: "early-session", fork: false });
+    // The original server releases the queue on the next message. Here the new
+    // message makes the copy, but only an explicit review releases the old prompt.
+    await settled("early", (p) => p.runs.some((r) => r.id === e.run && r.status === "completed" && r.checkpointId));
+    await quiet();
+    const review = await reviewedQueue(client(), "early");
+    assert.deepEqual(review.expectedHeldRunIds, [d.run]);
+    ok(await command("queue.resume", { threadId: "early", ...review }));
+    const f = await next("StartTurn", { ...d, resume: "early-session", at: null, fork: false });
     voice(f).say("TurnCompleted");
-    await done("early");
+    const finished = await done("early");
+    assert.equal(finished.runs.find((r) => r.id === d.run)?.status, "completed");
+    await quiet();
     passed("a fork stopped or cut off before its copy exists is made by the next message");
   }
 
