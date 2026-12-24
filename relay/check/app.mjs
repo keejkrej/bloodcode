@@ -5,7 +5,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { approve, Browser, check, Device, finish, link, online, pause, press, relay, request, root, signInService, standInServer, start, stop, until } from "./stand.mjs";
+import { approve, Browser, check, Device, finish, link, online, onward, pause, press, relay, request, root, signInService, standInServer, start, stop, until } from "./stand.mjs";
 
 const program = path.resolve(process.argv[2]);
 const service = await signInService();
@@ -28,8 +28,48 @@ const late = new Device(r, "Their phone");
 const theirs = await press(stranger, await stranger.open(late.opens()), r);
 check("nor does their app get anything", !theirs.to && theirs.page.status === 403 && theirs.page.body.includes("belongs to someone else"), theirs.page.body);
 
+const retryUrl = r.origin + "/signin/retry";
+check("a rejected app login offers a retry only at the clean dashboard URL",
+  theirs.page.url === retryUrl && theirs.page.headers["referrer-policy"] === "same-origin");
+const declined = await press(stranger, theirs.page, r, { answer: "no" });
+check("Not now on the retry page returns only the native refusal",
+  declined.to && code(declined.to).get("state") === late.state && code(declined.to).get("error") === "access_denied" && !code(declined.to).has("code"));
+
 // ---- the app signs in, with the first sign-in of all ----
 service.person = "person-1";
+const retryBrowser = new Browser("198.51.100.8");
+const retryDevice = new Device(r, "Retry tablet");
+const original = new URL(retryDevice.opens());
+const askAgain = await retryBrowser.open(r.origin + "/-relay/app/authorize", { form: Object.fromEntries(original.searchParams) });
+const firstAuth = new URL(onward(askAgain));
+const providerReply = await retryBrowser.open(firstAuth.href, { follow: false });
+const denied = new URL(providerReply.headers.location);
+denied.searchParams.delete("code");
+denied.searchParams.set("error", "access_denied");
+const cancelled = await retryBrowser.open(denied.href, { follow: false });
+check("a cancelled callback has no form, query-bearing redirect or referrer",
+  cancelled.status === 303 && cancelled.headers.location === "/signin/retry" &&
+  cancelled.headers["referrer-policy"] === "no-referrer" && !cancelled.body.includes("<form"));
+const stolenPage = await stranger.open(retryUrl);
+const replay = await retryBrowser.open(providerReply.headers.location, { follow: false });
+check("a retry is bound to the initiating browser and rejects the original callback",
+  !stolenPage.body.includes("Retry tablet") && replay.status === 403 && !onward(replay) && !replay.body.includes("Retry tablet"));
+const retryCookie = retryBrowser.cookies(r.domain);
+const withQuery = await retryBrowser.open(retryUrl + "?code=discarded");
+const retry = await retryBrowser.open(retryUrl);
+const reusedPage = await request(r.port, { host: r.domain, path: "/signin/retry", headers: { cookie: retryCookie } });
+check("only a clean one-time retry may submit the same-origin form",
+  retry.status === 403 && retry.headers["referrer-policy"] === "same-origin" && retry.body.includes("Retry tablet") &&
+  retry.body.includes("not completed") && !retry.body.includes(firstAuth.searchParams.get("state")) &&
+  withQuery.status === 404 && retryCookie && !retryBrowser.cookies(r.domain) && !reusedPage.body.includes("Retry tablet"));
+const wrongOrigin = await retryBrowser.open(r.origin + "/-relay/app/authorize", { form: Object.fromEntries(original.searchParams), from: "null" });
+check("retry still rejects a null Origin", wrongOrigin.status === 403 && !onward(wrongOrigin));
+const restarted = await press(retryBrowser, retry, r);
+check("retry starts a fresh Railway sign-in while preserving the original native request",
+  restarted.to && code(restarted.to).get("state") === retryDevice.state && code(restarted.to).get("code")?.length === 64 &&
+  service.asked.at(-1).get("state") !== firstAuth.searchParams.get("state") &&
+  !retryBrowser.jar.get(r.domain)?.get("__Host-homeport"));
+
 const me = new Browser("198.51.100.7");
 const desk = new Device(r, "My <desk>");
 check("the app can tell that this is a relay", (await desk.ask("GET", "/about", { bare: true })).json?.relay === 1);

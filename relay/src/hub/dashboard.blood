@@ -164,6 +164,7 @@ fn Hub.show(mut h: Hub, b: Book, i: u64, r: relay.Request, path: str) needs { au
         "/signin/callback" if h.settings.by_key() => { h.answer(i, plain(404, "Nothing here.")); return }
         "/signin" => { h.start_login(i); return }
         "/signin/callback" => { h.login_returned(i, r); return }
+        "/signin/retry" if !h.settings.by_key() && r.method == "GET" && r.target == path => { h.login_retry(i, r); return }
         _ => if inner.starts_with("/programs/") { h.hand_over(i, r, inner[10..].clone()); return }
     }
     let session = b.session(cookie(r, SESSION_COOKIE), now) ?? {
@@ -326,11 +327,11 @@ fn Hub.drop_login(mut h: Hub) {
 
 fn Hub.back(h: Hub) -> str { "${h.settings.origin()}${h.settings.base()}/signin/callback" }
 
-fn Hub.login_of(h: Hub, r: relay.Request) -> Option<u64> needs { authcrypto.Native } {
+fn Hub.login_of(h: Hub, r: relay.Request, retry: bool = false) -> Option<u64> needs { authcrypto.Native } {
     let secret = cookie(r, LOGIN_COOKIE)
     if secret.len() != 64 { return .None }
     let hash = hash_of(secret)?
-    h.logins.find_index(|l| l.cookie == hash && l.until_ms > h.now)
+    h.logins.find_index(|l| l.cookie == hash && l.until_ms > h.now && (l.retry_problem is .Some(_)) == retry)
 }
 
 /// Where someone signs in: the dashboard's page, or the one for a program.
@@ -338,7 +339,31 @@ fn Hub.way_in(h: Hub, ask: Option<AppAsk>, why: str) -> str {
     match ask { .Some(a) => app_page(h.settings.base(), a, false, h.settings.ways(), why), .None => sign_in_page(h.settings.base(), h.settings.ways(), why) }
 }
 
-fn Hub.login_failed(mut h: Hub, i: u64, why: str, ask: Option<AppAsk> = .None) { h.answer(i, Page { status: 403, body: h.way_in(ask, why) }) }
+fn Hub.login_failed(mut h: Hub, i: u64, why: str) { h.answer(i, Page { status: 403, body: h.way_in(.None, why) }) }
+
+/// A native retry needs an ordinary same-origin form. Never render it at a callback
+/// containing a provider code. Reuse the same bounded, expiring, browser-bound slot,
+/// discarding the old OAuth transaction before sending a query-free redirect.
+fn Hub.reject_login(mut h: Hub, i: u64, at: u64, why: str) {
+    if h.logins[at].ask is .None {
+        let _ = h.logins.try_remove(at)
+        h.login_failed(i, why)
+        return
+    }
+    h.logins[at].used = true
+    h.logins[at].state = ""
+    h.logins[at].verifier = ""
+    h.logins[at].nonce = ""
+    h.logins[at].retry_problem = .Some(why.clone())
+    h.answer(i, redirect("${h.settings.base()}/signin/retry"))
+}
+
+fn Hub.login_retry(mut h: Hub, i: u64, r: relay.Request) needs { authcrypto.Native } {
+    let at = h.login_of(r, true) ?? { h.login_failed(i, "This sign-in has ended. Please start again."); return }
+    let l = h.logins.try_remove(at) ?? return
+    let why = l.retry_problem ?? return
+    h.answer(i, Page { status: 403, body: h.way_in(l.ask, why), fields: [set_cookie(LOGIN_COOKIE, "", 0)] })
+}
 
 fn Hub.login_returned(mut h: Hub, i: u64, r: relay.Request) needs { authcrypto.Native } {
     let query = query_of(r.target)
@@ -346,16 +371,14 @@ fn Hub.login_returned(mut h: Hub, i: u64, r: relay.Request) needs { authcrypto.N
     let l = h.logins[at].clone()
     // A code can be tried once, including a callback with malformed or repeated fields.
     let params = login_parameters(query) ?? {
-        let _ = h.logins.try_remove(at)
-        h.login_failed(i, "This sign-in cannot be used. Please start again.", l.ask)
+        h.reject_login(i, at, "This sign-in cannot be used. Please start again.")
         return
     }
     let code = params.get("code") ?? ""
     let state: str = params.get("state") ?? ""
     let same = authcrypto.equal(state, l.state)
     if l.used || !same || (params.get("iss") ?? "") != h.settings.signin.issuer() || params.contains("error") || code.is_empty() || code.len() > 2048 {
-        let _ = h.logins.try_remove(at)
-        h.login_failed(i, if params.contains("error") { "The sign-in was not completed." } else { "This sign-in cannot be used. Please start again." }, l.ask)
+        h.reject_login(i, at, if params.contains("error") { "The sign-in was not completed." } else { "This sign-in cannot be used. Please start again." })
         return
     }
     h.logins[at].used = true
@@ -371,15 +394,14 @@ pub fn Hub.signed_in(mut h: Hub, mut b: Book, done: SignedIn) needs { authcrypto
     let r = h.conns[i].request.clone() ?? return
     let at = h.login_of(r) ?? { h.login_failed(i, "This sign-in has ended. Please start again."); return }
     if !h.logins[at].used || h.logins[at].nonce != done.nonce { return }
-    let l = h.logins.try_remove(at) ?? return
-    let ask = l.ask.clone()
-    let who = done.who.clone() ?? { h.login_failed(i, done.problem, ask); return }
+    let who = done.who.clone() ?? { h.reject_login(i, at, done.problem); return }
     if h.settings.owner.is_empty() || who != h.settings.owner {
         if h.now >= h.told_ms { b.happened("Refused a sign-in by someone else", h.now); h.told_ms = h.now + TOLD_MS }
-        h.login_failed(i, "This relay belongs to someone else.", ask)
+        h.reject_login(i, at, "This relay belongs to someone else.")
         return
     }
-    h.enter(mut b, i, r, ask)
+    let l = h.logins.try_remove(at) ?? return
+    h.enter(mut b, i, r, l.ask)
 }
 
 /// The owner proved who they are: on to the program, or to the dashboard.
