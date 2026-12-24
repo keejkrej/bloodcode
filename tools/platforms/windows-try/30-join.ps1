@@ -1,7 +1,7 @@
 # A server that already has the home, as the background service does: the app joins it, starts none, and leaves it running.
 param([Parameter(Mandatory)][string]$Package, [Parameter(Mandatory)][string]$Out)
 . "$PSScriptRoot\lib\app.ps1"
-$port = 48721
+$port = 48741
 $state = "$Out\home\userdata\server-runtime.json"
 New-Item -ItemType Directory -Force -Path "$Out\user" | Out-Null
 $saved = $env:USERPROFILE
@@ -15,7 +15,7 @@ $app = $null
 try {
   Wait-For 'answer of the server' { try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 "http://127.0.0.1:$port/").Content -match '<html' } catch { $false } } 60 $server | Out-Null
   $owner = (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).pid
-  $app = Start-App "$Package\app\Bloodcode.exe" $Out 48731
+  $app = Start-App "$Package\app\Bloodcode.exe" $Out 48742
   $window = Wait-For 'window' { Get-Windows $app | Where-Object { $_.W -gt 300 -and $_.H -gt 200 } | Select-Object -First 1 } 60 $app
   # The app keeps its session with the server it joined.
   Wait-For 'session with the running server' { Test-Path -LiteralPath "$Out\home\userdata\native-client-session" } 60 $app | Out-Null
