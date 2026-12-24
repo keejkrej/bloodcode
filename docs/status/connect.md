@@ -4,9 +4,53 @@ State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627 or 0.1.18-n
 relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its clients' code), with stand-ins for the sign-in service, Cloudflare's API, its edge
 and cloudflared. **Nothing here has run against production.** The last section is how to do that.
 
-Blood's authors call its cryptography and TLS "early pre-alpha and unaudited" and advise against
-using them in production. What rests on them, what was tested and what a replacement would cost is under
-[Cryptography](#cryptography). Read that before using this build with the real relay.
+## What you trust when you use this
+
+Blood's authors call its cryptography "early pre-alpha and unaudited" and advise against using it for
+real work. Nobody knows of a hole in it, and our own tests found none, but no expert has searched for one.
+This is what somebody could do if a part of it were broken.
+
+**T3 Connect**
+
+| If this were broken | Somebody could | They would need |
+| --- | --- | --- |
+| The secure connection to T3 Connect and its sign-in (TLS) | Pose as T3 Connect while you sign in, link the machine **or start the server**. They would get into your T3 account, and could let themselves in to this machine and run commands on it later | To sit between you and the internet at that moment: a hostile Wi-Fi, a hacked router, your provider |
+| The same, while the server just runs | Read the titles of your projects and threads if notifications are on, take the machine off T3 Connect, and get into your account when the sign-in is renewed. New keys of T3 Connect are only believed then if an old one signed them, so this alone does not open the machine | The same |
+| How it reads what the other side sends | Make the program run their code, with your rights | The same, or T3 Connect itself being hacked |
+| The check of T3 Connect's signature | Sign in to this machine and run commands | The machine's address at T3 Connect. No place in your network |
+| The signature that marks your sessions | The same. **This one also counts without T3 Connect**, for anyone who can reach the server | To reach the server |
+| The check that a request comes from your phone | Use a sign-in they stole, on another device | The stolen sign-in |
+
+Not affected: what your phone or the official desktop app sends and receives. cloudflared carries that with its own, widely used encryption.
+As with the official T3, Cloudflare could read it.
+
+**Your own relay** (`t3-relay`, see [relay.md](relay.md))
+
+| If this were broken | Somebody could | They would need |
+| --- | --- | --- |
+| The secure connection from your machine to the relay (TLS) | **Read and change everything**: chats, code, terminals, sign-ins. So they could use the machine as you do. The signatures at the start do not prevent it, because they could be passed on. This is more than with T3 Connect, since no cloudflared is in between | To sit between the machine and Railway, at any time |
+| The relay's and the machine's signatures | Link a machine in the place of yours, or, together with the first point, pose as your relay | To reach the relay |
+| The check of your key and of the dashboard's cookie | Open the dashboard, and from there every machine | The relay's address |
+
+Railway ends the connections of your phone and browser with its own encryption, and can read them.
+
+**Our desktop app.** When it connects to a machine by an `https` address, all of that runs over Blood's TLS too: broken, it could be read and
+changed by somebody in between. The official apps do not have this.
+
+**Downloads.** The program fetches one program by itself: cloudflared, once, from GitHub. Its checksum is in our source.
+To slip in another one, somebody would have to break the connection *and* the checksum (SHA-256), or change our source.
+Everything else comes by other programs: agents by their own installers, repositories by `git`, the official T3 for our tests by Node.
+
+**Can the risk be lowered?** Yes. How is under [What using the system's libraries would cost](#what-using-the-systems-libraries-would-cost).
+
+| | What it takes away | What it costs |
+| --- | --- | --- |
+| **T3 Connect through the system's `curl`** (recommended, not decided, not built) | The first three lines of the first table, except that our program still reads T3 Connect's answers | About 200 lines, tested with the 74 dishonest servers we have. On Linux `curl` must be installed |
+| Link OpenSSL into the program | Everything above, in all three programs | About 400 lines, 4 MB, and a new version from us whenever OpenSSL fixes a hole. The only real way for the relay and the desktop app: they need connections that stay open, this Mac's `curl` has no WebSockets, and its `openssl` cannot check whose certificate it sees |
+| Keep T3 Connect's first key (not built) | The danger at each start of the server. Linking stays as it is | About 50 lines. If T3 Connect ever changed its key without signing the new one with the old, the machine would be away until you run `t3 connect link`. The original does not do this |
+| Do nothing, but be careful | The most dangerous moments | Nothing. **Link, sign in and restart the server at home, not on a foreign network** |
+
+What was tested, and each function by name, is under [Cryptography](#cryptography).
 
 **Target: 0.1.18-nightly.20261223.6701.** Everything it changed for T3 Connect on the host is in. Its
 paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. Taking over a
@@ -60,7 +104,9 @@ This server is only ever a TLS client. All of it goes through `http.Client` in `
 
 **If this TLS let somebody on the network pass for the relay while linking**, they could hand us their own
 key and so sign themselves in later with the right to run commands here. They would also get the account's
-access token. Later the key is not asked for again: new keys count only when a known one signed them.
+access token. A machine linked with `t3 connect` or `t3 up` gives its tunnel back at a clean stop and links again at the next
+start, and it takes the key from that answer without comparing it with the last one, as the original does.
+So this holds for every start, not only the first. While the server runs, new keys count only when a known one signed them.
 
 ### What Blood's TLS does not carry
 
