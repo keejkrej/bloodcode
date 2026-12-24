@@ -17,6 +17,11 @@ work=$(cd "$1" && pwd)
 driver=${2:-$work/orch-driver}
 [ -n "${2:-}" ] || "$here/build.sh" "$work" "$driver"
 for file in reads.sqlite reads.jsonl writes.jsonl queue.json; do gunzip -c "$here/../fixtures/$file.gz" > "$work/$file"; done
+# The record is of a database at migration 178. It is brought up to ours first, as a starting server does.
+mkdir -p "$work/home/userdata"
+mv "$work/reads.sqlite" "$work/home/userdata/statev2.sqlite"
+"$driver" upgrade "$work/home" 2> "$work/upgrade.log" || { cat "$work/upgrade.log"; exit 1; }
+mv "$work/home/userdata/statev2.sqlite" "$work/reads.sqlite"
 for part in writes turns carries rewinds queue; do
     rm -rf "$work/$part"
     mkdir -p "$work/$part/files"

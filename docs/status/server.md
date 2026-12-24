@@ -1,7 +1,7 @@
 # Server, auth, config and CLI (B1)
 
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Everything below marked as
-working was run on macOS (arm64), on fresh test homes. What was run on Linux is in `docs/PLATFORMS.md`, and no real `launchctl` or `systemctl` was called.
+working was run on macOS (arm64), on fresh test homes. What was run on Linux is in `docs/PLATFORMS.md`; the Windows build was never run (`docs/WINDOWS.md`), and no real `launchctl` or `systemctl` was called.
 
 ## Works
 
@@ -15,7 +15,7 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 | Provider instances | `updateSettings` creates, changes and removes Codex and Claude instances, by `providerInstanceMutation` as the official client sends it and by a whole map in `patch` as our desktop does. Settings file, secret files (name, mode 0600, content) and replies were the official server's in 11 of 15 calls. In the other four ours refuses with a typed failure that says why: a create over an existing instance (the official one refuses without a reason), two badly named inputs (it dies with a defect) and a kept value that does not exist (below). Each server then read and changed the home the other had written. Secret values showed up in no reply, subscription, log or other file. |
 | Auth | 26 requests with valid, missing, forged, expired, revoked, reused and under-scoped credentials get the official statuses and bodies. `tools/auth-probe.mjs` captures them, and `web_tests.blood` replays them. |
 | Shared sessions | One home was used by the official server, then ours, then the official one again. Sessions issued by each worked on the other, and one revoked by ours stayed revoked. The database passed `integrity_check`. |
-| Home | Ownership lock in both directions (exit 78). A database that is not at migration 178 is refused and left byte for byte the same (exit 76). |
+| Home | Ownership lock in both directions (exit 78). An older database, from migration 134 on, is upgraded at the start with a copy beside it. A newer one is refused and left byte for byte the same (exit 76). |
 | Desktop | `--bootstrap-fd` with `mode: desktop`: sign-in with the app's token, and exit within about a second of the launcher going away. Tried with a script that plays the app, not with the app itself. |
 | `--lan` | `serve --lan`, `up --lan` and `T3CODE_LAN` listen on all IPv4 addresses, close connections from outside private networks, and print the address and pairing link the official CLI picks. The runtime record, the sign-in policy and a 401 without a login are the same. The default stays loopback. |
 | Service | `t3 service install`, `uninstall`, `restart`, `status` and `t3 up`. Run end to end on macOS as a made-up user in a temporary folder, with a fake `launchctl`: install, start, pair, stop, a server that dies, a home another server holds, reinstall, uninstall. The commands recorded were in the original's order, and `plutil` accepts the plist. |
@@ -59,7 +59,7 @@ Each of these is refused with a message or an error, except where noted.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
-- `service protect` on Linux, and a service on Windows. Updating a service from a client.
+- `service protect` on Linux, and a service on Windows (`docs/WINDOWS.md` lists what else is missing there). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
 - Migrations of settings from old versions, and client addresses in the session list when listening beyond loopback.
 - The read from `--bootstrap-fd` has no time limit.
@@ -67,7 +67,7 @@ Each of these is refused with a message or an error, except where noted.
 
 ## Not verified
 
-- The real desktop and mobile apps, and runs of hours under load.
+- The real desktop and mobile apps, Windows, and runs of hours under load.
 - The service with a real `launchctl` or `systemctl`: that launchd starts it at login and again after a crash, that a restart from inside the service survives, and that `up` replaces a running one. The systemd unit is only compared as text in tests.
 - `--lan` from a second device. The check that closes public addresses is tested on its own, not with a real public caller.
 - A provider that runs with an instance's saved secret.

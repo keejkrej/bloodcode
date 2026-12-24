@@ -1,0 +1,114 @@
+namespace t3.store
+
+fn ran(path: str, sql: str) needs { sqlite.Raw } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, .ReadWrite)?
+    defer sqlite.Db.close(move db)
+    db.script(sql)?
+}
+
+fn told(path: str, sql: str) -> str needs { sqlite.Raw } fails { sqlite.Error } {
+    let db = sqlite.Db.open(path, .ReadWrite)?
+    defer sqlite.Db.close(move db)
+    let out = ""
+    for row in db.query(sql, [])? { for v in row { out.push("${v.opt_text() ?? "${v.int()}"} ") } }
+    out
+}
+
+/// A home whose database stands where 178 did, as far as the steps after it care.
+fn old_home(name: str) -> wire.Paths needs { sqlite.Raw, std.sys.Host } fails { sqlite.Error, std.sys.IoError, t3.config.Refused } {
+    let paths = wire.Paths.under(t3.config.test_home(name)?)
+    t3.config.prepare_home(paths)?
+    use_database(paths)?
+    ran(paths.db, r##"
+        DELETE FROM effect_sql_migrations WHERE migration_id > 178;
+        DROP INDEX orchestration_v2_projection_context_handoffs_window_idx;
+        INSERT INTO orchestration_v2_projection_messages (message_id, thread_id, role, streaming, created_at, updated_at, payload_json, search_text)
+        VALUES ('m1', 't', 'user', 0, '', '', '{"text":"see \\_x\\_ 部署"}', NULL), ('m2', 't', 'user', 0, '', '', '{"text":"plain"}', 'stale');
+        "##)?
+    paths
+}
+
+test "an older database is copied, then brought up to date" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = old_home("upgrade")?
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        assert standing(paths)? == Standing.Older(178)
+        let asked: Result<(), t3.config.Refused> = try use_database(paths)
+        assert asked is .Err(r) && r.code == 76 && r.message.contains("migration 178") && r.message.contains("Start the server once")
+        open_database(paths)?
+        assert standing(paths)? == Standing.Current
+        assert told(paths.db, "SELECT message_id, search_text, cjk_bigrams FROM orchestration_v2_projection_messages ORDER BY 1")? == "m1 see _x_ 部署 部署 m2 0 0 "
+        assert told(paths.db, "SELECT count(*) FROM orchestration_v2_message_search WHERE orchestration_v2_message_search MATCH '\"see _x_\"'")? == "1 "
+        let copy = std.path.join(paths.state_dir, "statev2.migration-178.backup.sqlite")
+        assert told(copy, "SELECT max(migration_id) FROM effect_sql_migrations")? == "178 "
+        assert std.sys.Fs.stat(copy)?.mode.to_u32() % 0o1000 == 0o600
+        open_database(paths)?
+    }
+}
+
+test "a step that fails leaves the old database, and the next start succeeds" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = old_home("failed")?
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        ran(paths.db, "ALTER TABLE orchestration_v2_projection_messages RENAME COLUMN cjk_bigrams TO other")?
+        let first: Result<(), t3.config.Refused> = try open_database(paths)
+        assert first is .Err(r) && r.message.contains("still at migration 178")
+        assert standing(paths)? == Standing.Older(178)
+        assert told(paths.db, "SELECT count(*) FROM sqlite_schema WHERE name = 'orchestration_v2_projection_context_handoffs_window_idx'")? == "0 "
+        ran(paths.db, "ALTER TABLE orchestration_v2_projection_messages RENAME COLUMN other TO cjk_bigrams")?
+        open_database(paths)?
+        assert standing(paths)? == Standing.Current
+    }
+}
+
+/// The official server closes its database so that only the main file is left.
+test "a newer, a too old and a foreign database are refused and left as they were" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let cases: [(str, str); 3] = [
+            ("INSERT INTO effect_sql_migrations(migration_id, name) VALUES (999, 'Later')", "migration 999 (Later)"),
+            ("DELETE FROM effect_sql_migrations WHERE migration_id > 100", "migration 100"),
+            ("UPDATE effect_sql_migrations SET name = 'Mine' WHERE migration_id = 150", "has Mine where migration 150"),
+        ]
+        for (change, says) in cases {
+            let paths = wire.Paths.under(t3.config.test_home("refused")?)
+            defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+            t3.config.prepare_home(paths)?
+            use_database(paths)?
+            ran(paths.db, change)?
+            for end in ["-wal", "-shm"] { let _ = try std.sys.Fs.remove("${paths.db}$end") }
+            let before = std.sys.Fs.read(paths.db)?
+            let answer: Result<(), t3.config.Refused> = try open_database(paths)
+            assert answer is .Err(r) && r.code == 76 && r.message.contains(says) && r.message.contains(RELEASE) || says.contains("Mine")
+            assert std.sys.Fs.read(paths.db)? == before
+        }
+    }
+}
+
+test "a lost database or one from before 0.1.0 is not replaced by an empty one" {
+    provide { std.sys.Host, sqlite.Raw } {
+        for (file, says) in [("statev2.sqlite-wal", "write-ahead log"), ("state.sqlite", "before T3 Code 0.1.0")] {
+            let paths = wire.Paths.under(t3.config.test_home("lost")?)
+            defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+            t3.config.prepare_home(paths)?
+            t3.config.write_atomic(std.path.join(paths.state_dir, file), "x")?
+            let answer: Result<(), t3.config.Refused> = try open_database(paths)
+            assert answer is .Err(r) && r.message.contains(says)
+            assert !std.sys.Fs.exists(paths.db)?
+        }
+    }
+}
+
+test "homes with garbled control characters are repaired" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = old_home("garbled")?
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        let name = "orchestration_v2_prompt_anchor_insert"
+        let ask = "SELECT sql FROM sqlite_schema WHERE name = '$name'"
+        let right = told(paths.db, ask)?
+        assert right.contains("\r\u{b}\u{c}") || right.contains("\u{b}\u{c}\r")
+        ran(paths.db, "DROP TRIGGER $name; ${right.replace("\r", "^M").replace("\u{b}", "^K").replace("\u{c}", "^L")}")?
+        ran(paths.db, "CREATE TABLE odd (a TEXT DEFAULT '^M^K^L')")?
+        open_database(paths)?
+        assert told(paths.db, ask)? == right
+    }
+}

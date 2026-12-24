@@ -22,7 +22,8 @@ const listening = async () => { try { return (await fetch(`${origin}/.well-known
 async function start() {
   const log = openSync(join(home, "server.log"), "a")
   server = spawn(t3, ["serve", "--base-dir", home, "--host", "127.0.0.1", "--port", port], { env, cwd: home, stdio: ["ignore", log, log] })
-  for (let i = 0; i < 100; i++) { if (await listening()) return; await sleep(100) }
+  // Asking the login shell for its PATH may take 25 s on a busy machine.
+  for (let i = 0; i < 400; i++) { if (await listening()) return; await sleep(100) }
   throw new Error("the server did not start; see server.log in the home")
 }
 async function stop() {

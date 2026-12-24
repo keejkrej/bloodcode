@@ -113,6 +113,10 @@ const down = await send("GET", asset.relativeUrl);
 const downMs = Date.now() - began;
 const rate = (ms) => `${((big.length * 8) / ms / 1000).toFixed(0)} Mbit/s`;
 check(`50 MB go up (${rate(upMs)}) and down (${rate(downMs)}) unharmed`, up.status === 204 && down.status === 200 && hash(down.body) === hash(big), [up.status, down.status, down.body.length]);
+began = Date.now();
+const pair = await Promise.all([send("GET", asset.relativeUrl), send("GET", asset.relativeUrl)]);
+console.log(`     two downloads at once: ${rate((Date.now() - began) / 2)} together`);
+check("and both are whole", pair.every((p) => hash(p.body) === hash(big)));
 await pause(1000);
 const busy = [...pieces.values()].slice(from);
 console.log(`     age of a piece of the answer when it is seen, median and worst: ${middle(calm)} and ${Math.max(...calm)} ms alone, ${middle(busy)} and ${Math.max(...busy)} ms during the transfers`);
@@ -145,13 +149,15 @@ const gone = await bare("/");
 check(`and visitors are told, after a wait for its return (${gone.status}, ${Date.now() - began} ms)`, gone.status >= 500 && gone.status < 600, gone.body);
 began = Date.now();
 let connector = start(program, ["run", "--home", box.home]);
-check(`a new connector brings it back (${Date.now() - began} ms)`, await back(), connector.said);
+let was = await back();
+check(`a new connector brings it back (${Date.now() - began} ms)`, was, connector.said);
 await stop(local.child, "SIGKILL");
 await until(() => client.closed, 10000);
 fs.rmSync(path.join(local.home, "userdata", "server-runtime.json"), { force: true });
 began = Date.now();
 local = await server(t3, local.home, {});
-check(`a new t3 as well, on another port (${Date.now() - began} ms)`, await back(), connector.said);
+was = await back();
+check(`a new t3 as well, on another port (${Date.now() - began} ms)`, was, connector.said);
 
 if (process.env.RESTART) {
   let answers = [];

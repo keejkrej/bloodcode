@@ -2,7 +2,8 @@
 
 bloodcode reimplements T3 Code's `t3` server/CLI and desktop app in Blood. It must replace them in
 place: same `~/.t3` files, same database, same flags, same wire protocol. The compatibility target is
-T3 `0.1.18-nightly.20261222.6627`: database migration 178, orchestration protocol 2.
+T3 `0.1.18-nightly.20261223.6701`: database migration 181, orchestration protocol 2. Homes from migration
+134 on are upgraded when the server starts. `server/schema/release/README.md` says how to follow the next release.
 
 **The wire protocol is the seam.** The server must satisfy the official web client, and the desktop
 app must work against the official server. So each side is tested against the real thing, not
@@ -19,7 +20,23 @@ against the other side's assumptions.
   Its contents are personal: never quote them in code, commits, tests, logs or reports.
 - `tools/oracle.sh PORT HOME`: the official server on an isolated home.
 - `tools/rpc.mjs ORIGIN PAIRING_TOKEN METHOD [JSON] [--ms N]`: prints raw frames from either server.
-- Official web client files: `/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/client`
+- The official server of the target: `node server/schema/release/follow.mjs official 0.1.18-nightly.20261223.6701`
+  prints the path of a checked download; `T3_OFFICIAL=PATH tools/oracle.sh PORT HOME` runs it. The status pages were
+  written against 6627, which `oracle.sh` still runs by default.
+- Official web client files of 6627: `/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/client`
+
+## What 6701 still needs
+
+| Area | Change |
+| --- | --- |
+| B1 | `proofKeyThumbprint` on client sessions and the `environmentConnectHttp.ts` split; the `setProjectMcpServer` patch and the policy keys `mcpGateway` and `remote`; invalid provider instances are skipped and kept instead of the settings file being rejected |
+| B2 | Cleanup for `deleteOldToolCalls`, `continuation` with `resumeRunId`, `thread.background-work.settle`, `approvalBatch`, restart notes that name their run |
+| B3 | The Claude and Codex adapter changes; a session is opened again when its program was replaced; a rewind puts the Git index back; worktrees pruned by path and branch; `reportedPreMergeFailures` |
+| B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
+| Clients (F1, F3, M1) | Send `eventLogId` with every cursor, or the server answers with a full snapshot |
+| F2 | `fileLinkOpenTarget`, desktop `copyFile` and `closeDevTools`, the browser recording event |
+
+Strike a line when it is done. Do not claim a capability before the server does what it promises.
 
 ## Safety
 
