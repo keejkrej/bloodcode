@@ -47,12 +47,16 @@ $env:BLOODCODE_TEST_SEEN = '1'
 $app = Start-App (Join-Path $Package 'app\Bloodcode.exe') $Out $port @('--client-test', "`"$Out`"", '--project', "`"$project`"")
 $env:BLOODCODE_TEST_SEEN = $null
 $consoles = @{}
+$told = 0
 $end = [DateTime]::UtcNow.AddMinutes(6)
 while (-not $app.HasExited -and [DateTime]::UtcNow -lt $end) {
   Add-Family $app
   foreach ($p in Get-Process conhost, cmd, node, OpenConsole, WindowsTerminal, powershell, pwsh, git -ErrorAction SilentlyContinue) {
     try { if ($p.MainWindowHandle -ne 0 -and $p.StartTime -gt $app.StartTime) { $consoles["$($p.Name) $($p.Id)"] = $true } } catch { }
   }
+  # The toolkit cannot picture a window on Windows itself.
+  $now = @(Get-Content -LiteralPath "$Out\app.err" -Encoding utf8 -ErrorAction SilentlyContinue).Count
+  if ($now -ne $told) { $told = $now; try { Save-Screen ("$Out\after-{0:d2}.png" -f $now) } catch { Write-Output "no picture: $_" } }
   Start-Sleep -Milliseconds 300
 }
 if (-not $app.HasExited) { Save-Screen "$Out\stuck.png"; $app.Kill() }
