@@ -1,6 +1,7 @@
 # Providers, git, terminals and files (B3)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Code: `server/src/provider`,
+State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261223.6701, and 6627 for
+what was checked before the pull request work. Code: `server/src/provider`,
 `server/src/vcs`, `server/src/terminal`, `server/src/files`, `server/src/pulls`, `server/src/http/areas.blood` and
 `assets.blood`. Everything was run on macOS (arm64), on
 fresh test homes. Linux was not tried.
@@ -17,6 +18,11 @@ fresh test homes. Linux was not tried.
 | Attachments and assets | Upload, delete, message images, file previews and project icons over the real socket and HTTP, with wrong tokens, paths and ranges. Both agents named the two colours of an uploaded picture. |
 | Names for threads and branches (`names.blood`) | One real call for each of title and branch with each provider. |
 | Written commit messages, and titles and bodies of pull requests | A stand-in for the CLIs that write them. When the text cannot be written, the action fails before it changes anything. |
+| Skills named in a message, and plain words around them | 40,008 made-up messages gave the same prompt parts as the original's code. |
+| A Claude model's options | A model runs with its own usual effort when none is chosen, and gets no option that it does not have. 2,560 choices equal the original's. |
+| Codex replaced by another version while a session runs | Seen with a copy of the real program: the session says so and the next turn starts a new one. |
+| Stop, with agents that an agent started | They stop too. Replays and stand-ins only. |
+| Going back also puts the Git index back | Tests on local repositories, and orchestration's check against the official server's record. |
 | Forks: a new session from a point of another one | `tools/claude-fork-check.mjs` runs the real Claude program through the whole server in front of a stand-in model: a fork of the end, a fork of an earlier turn, a fork going on, the source going on, and a fork whose source session is gone, which starts from the written conversation. The source's session file did not change. Codex forks ran the same way in orchestration's own check, in all 32 cases like the official server. |
 | Another provider, fresh context, `/compact` | Orchestration's check (`server/schema/driver/check.sh`), with the real Codex program and a stand-in model. |
 | Pull requests and issues on GitHub | See below. |
@@ -41,16 +47,22 @@ token never passes through this server, so it cannot get into its logs, argument
 | Threads | The pull request of a thread's branch, linked pull requests and issues, and their state in the sidebar | The same script. A link that clients could not read is refused, as in the original. |
 | Creating | From a thread, with a given or written title and body, after commit and push | `tools/pulls-write-check.mjs`, with a stand-in `gh` and a local bare repository |
 | Changing | Comment, reply, resolve, review, reviewers, labels, title and body, merge, automatic merge, update branch, draft and ready, close and reopen, reactions, viewed files, run checks again | The same script; running checks again in tests with a stand-in `gh`. Each is sent once, also a comment or a merge that GitHub fails on. |
+| Reverting, deleting the branch, approving workflows | One pull request each, and never another repository or branch than the one shown: a branch that moved, a fork's branch and a missing permission are refused | `tools/pulls-act-compare.mjs`: the orders equal the official server's, each in front of its own stand-in |
+| A whole stack | Merge up to a layer, automatic merge on and off, and rebase of every open layer. Nothing is sent unless the stack still has the commits that were shown. A merge is ordered once and then asked about, for up to 5 minutes. A rebase works in a temporary repository and never overwrites a branch that somebody moved | `tools/pulls-stack-compare.mjs`: same orders, same pushed commits, same refusals as the official server |
+| Reports of checks (artifacts) | List by page or commit, and the HTML of one | The same script |
+| Review guides | Codex or Claude reads a checkout of the head in a folder of its own and writes a tour, which is stored with its commit. The agent may only read. It is started only when somebody asks. Up to 4 are written at once; a newer commit replaces a run | `tools/pulls-guide-compare.mjs`: prompt, arguments, settings, stored guide and refusals equal the official server's; no process, folder or branch is left, also when the server stops. The tidying of what the model says equals the original's in 6,000 made-up cases. No real model wrote one |
 | Checking out | A pull request into a worktree or the project's folder | The same script |
-| Watching | A thread is told of a merge, failed or passed checks and new comments, and a push starts the watch again | `tools/pulls-watch-check.mjs`, with stand-ins for `gh` and Codex. The texts were compared with the original's code in 18,000 made-up cases without a difference. |
-| Issues | List, search, detail, comments, candidates, linked threads, linking | `tools/pulls-compare.mjs` (`issue` alone picks these) |
+| Watching | A thread is told of a merge, failed or passed checks and new comments, and a push starts the watch again | `tools/pulls-watch-check.mjs`, with stand-ins for `gh` and Codex. The texts were compared with the original's code in 18,000 made-up cases without a difference. A failure that a client saw before a merge is not reported again (`reportedPreMergeFailures`). |
+| Issues, reading | List, search, detail, comments, candidates, linked threads, linking | `tools/pulls-compare.mjs` (`issue` alone picks these) |
+| Issues, changing | Create, from a template or form or not, edit, comment, close, reopen, react, set the status of a planning board | `tools/issues-act-compare.mjs`, as above. 203 templates and forms were read as the original reads them. The original writes no titles or bodies for issues, and neither does this server |
 | Web client | The official client showed the list, the summary, timeline and code of a public pull request, a thread's badge, and the issues page, without a page error | By hand, in headless Chrome |
 
 What changes something on GitHub happens only in the call that names it. No reactor, retry or watcher does so.
 
 **Not to flood GitHub.** Clients that want the same share one read. An answer is good for 15 to 60 seconds, and the
 branches and links of threads are asked for together, 25 in one request, less often the longer nothing changes, and not while no
-client is connected. A rate limit stops all automatic reads until the time GitHub names. Eight reads run at once.
+client is connected. A rate limit stops all automatic reads until the time GitHub names. Eight reads run at once, and two
+more places are for refreshing what was answered from memory, so nothing a person clicked waits for those. Every call of `gh` has a time limit.
 
 **For other areas.** `Pulls.call(tag, payload, out)` and `Pulls.issue_call(tag, payload)` answer the methods of
 `pullRequests.*` and `issues.*`. `check_logs`, `rerun_checks`, `diff`, `check_out`, `create_pull_request` and
@@ -66,6 +78,10 @@ node tools/claude-fork-check.mjs PATH/TO/t3 PORT     # a stand-in model
 node tools/pulls-write-check.mjs PATH/TO/t3 PORT     # a stand-in gh, which fails when it is missing
 node tools/pulls-watch-check.mjs PATH/TO/t3 PORT     # the same
 node tools/pulls-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT [NAME…]    # reads public GitHub
+node tools/pulls-act-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT      # both servers, each with stand-ins; uses PORT and PORT+1
+node tools/pulls-stack-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT    # the same
+node tools/pulls-guide-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT    # the same
+node tools/issues-act-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT     # the same
 node tools/github-queries.mjs                        # makes queries.blood again from the original
 ```
 
@@ -85,6 +101,7 @@ conversation can go back, without the rest of the server.
 - **Going back.** `TurnMark { native_id }` names a point to go back to, and `StartTurn.resume_at` goes back to it before the turn runs. Send `resume_at` again with each turn until one has reported a `TurnMark`: a turn that failed earlier may not have gone back. A Claude turn without any message from the assistant has no mark.
 - **Whether it can.** Ask `Workspace.why_no_rewind(instance_id, native_id)` before any file changes. It gives the reason as text, or nothing when the provider can. It takes about half a second for Codex and no model call. Codex refuses threads with legacy history. A turn with `resume_at` in such a thread fails without running.
 - **Names.** `Workspace.namer()` gives a `Namer`; `title` and `branch` ask a small model, `branch_from_title` none. They wait for a CLI (up to 180 and 20 seconds), so call them from a thread that may wait. `branch` does not look whether the branch exists.
+- **Worktrees that are gone.** `Git.restore_worktree` makes one again and `Git.forget_worktree` clears Git's memory of it. Nothing calls them yet.
 - **Folders.** A setup script that links skills into a new worktree should be followed by `Registry.rescan(instance_id, cwd)`.
 - **Questions Codex sends as a message** (0.180 does for some) arrive as a request with `"responseMode":"message"`, and the turn ends without waiting for the answer.
 
@@ -110,7 +127,10 @@ Providers:
 
 - Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
 - Signing in to a provider, and installing or updating one, from T3 Code. Each fails with a typed error.
-- T3 Code's own instructions and tools (MCP) for the agent, goals, feedback, reset credits and background compaction.
+- Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
+- Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
+- A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that loses the message.
+- A custom Claude model whose name is an alias such as `opus` is not kept from meaning Claude Code's own.
 - Work Claude starts by itself after a background task ends is dropped. MCP questions are cancelled, with a notice.
 - Claude's usage limits. Its models are a fixed list.
 - Codex's `/goal` and `/feedback` are not listed, because this server cannot do them.
@@ -130,7 +150,6 @@ Pull requests:
 
 - Other hosts than github.com: GitLab, Bitbucket, Azure DevOps, Forgejo and GitHub Enterprise answer with a typed failure.
 - A token saved in T3 Code's settings, signing in as a GitHub app, and another account for one repository. Only the account `gh` uses now counts.
-- Review guides, artifacts of a check, and actions on a whole stack.
 - Which files were viewed is remembered on GitHub, but not which revision of them.
 - A list whose filters leave few rows is not filled up. Pull requests of repositories below a project's folder that Git tracks are not listed.
 - A worktree made for a pull request does not run the project's setup script.
@@ -139,7 +158,7 @@ Pull requests:
 
 Issues:
 
-- Creating, editing, commenting, closing and reactions, and issue templates. They answer with a typed failure, and clients do not offer them.
+- Forms that use YAML anchors, aliases or tags are refused.
 - Linear, Jira and GitLab. For a fork only the repository it came from is listed, not its own.
 
 Terminals: moving history from older file names, the `t3-browser` command, and closing idle ones when a thread settles.
@@ -159,7 +178,7 @@ Files:
 - A git command a user asked for, such as a push, can outlive a server that is killed with SIGKILL. After SIGTERM it has two seconds to finish.
 - No pull request, comment, review or merge was ever sent to the real GitHub: every one went to a stand-in. The first real one deserves a look.
 - Private repositories, accounts with single sign-on, and a real rate limit.
-- Reverting a pull request, deleting its branch and approving waiting workflows were not run, not even against the stand-in.
-- Once, on a busy machine, the web client waited more than 20 seconds for a pull request. It did not happen again in 12 more page loads and 480 parallel reads, where GitHub itself took up to 4 seconds for one question. The number of reads at once was raised from four to eight.
+- A review guide by a real model, and the push of a rebased stack with the real sign-in of `gh`. The way that sign-in reaches Git was tried with a made-up `gh` and a local server.
+- Once, on a busy machine, the web client waited more than 20 seconds for a pull request. It never happened again, so the cause is not known. Since then every call has a time limit and refreshes have places of their own.
 - A fork with a real model. Both programs were real, the model was not.
 - Linux, and projects with very many files.
