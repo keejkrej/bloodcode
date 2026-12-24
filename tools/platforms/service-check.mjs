@@ -149,7 +149,8 @@ async function asTask() {
   const unmarked = t3(on, "service", "install");
   check("the check's name is refused for a home that is not a check's", unmarked.status === 1 && unmarked.said.includes("is not a check's"), unmarked);
   fs.writeFileSync(mark, id);
-  const unset = t3({}, "service", "install");
+  // With a made-up domain, so that even a wrong answer could not lead to the user's own task.
+  const unset = t3({ USERDOMAIN: "T3CHECK" }, "service", "install");
   check("and a check's home is refused without the name", unset.status === 1 && unset.said.includes("belongs to a check"), unset);
   // Nothing may be registered under any other name.
   if (unmarked.status !== 1 || unset.status !== 1 || xml(theirs) !== own) return check("the user's own task is as before", xml(theirs) === own);

@@ -12,6 +12,8 @@ Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. Wh
 - Do not touch its scheduled task `t3code-DOMAIN-USER` (`schtasks /query` only) or `%USERPROFILE%\.t3\userdata`.
 - Listening on all addresses (`--lan`, `--host 0.0.0.0`) makes the firewall ask the person at the
   machine. Ask that person first.
+- `t3 service install`, `t3 up` and `t3 connect` now register a scheduled task where there is none. Where the original's
+  is, they refuse. Run them only after the user's yes, or under a check's name (see "The background service").
 - The other rules in `docs/PLAN.md` hold too.
 
 ## First run: with what a Mac built
@@ -89,7 +91,7 @@ because of the firewall's question, and in step 17 a second drive, which the mac
 | 9 | Terminals: PowerShell 7, Windows PowerShell, `cmd` | `terminal` | Typing, colours, resizing, closing, the name of the running program, idle processor load. ConPTY has no handle to wait on, so the server asks every 8 ms while something is written and every 40 ms otherwise. |
 | 10 | A setup script for new worktrees | `orch/setup_script.blood` | Its exit code arrives, also with `exit 3`, quotes and several lines. |
 | 11 | `--lan` (firewall, see above) | `cli/lan.blood`, `platform/windows.blood` | The address and adapter name; a caller from outside private networks is closed at once. |
-| 12 | `t3 up`, `t3 status`, `t3 project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. |
+| 12 | `t3 up`, `t3 status`, `t3 project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. Tried before `t3 up` could register the service. |
 | 13 | Scheduled tasks: next run, a gate script, the time zone shown | `orch/schedule.blood`, `platform/windows_path.blood` | Gate scripts run in `cmd.exe`, as the original's do. The zone's name comes from `icu.dll`; without it `UTC` is shown, though times stay right. |
 | 14 | An older home is brought up to date | `store/upgrade.blood` | Only on a home made for this, never on a copy of the user's. The backup beside the database, and its size. |
 | 15 | An agent uses T3's own tools: starts a thread, asks for a browser | `tools`, `provider/session.blood` | Codex and Claude Code reach the server's `/mcp` address with their token. |
