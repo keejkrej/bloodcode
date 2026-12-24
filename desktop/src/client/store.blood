@@ -15,6 +15,11 @@ pub struct Shell {
     completed_ms: i64 = 0
     visited_ms: i64 = 0
     subagent: bool = false
+    snooze_until: i64 = 0
+    snoozed_ms: i64 = 0
+    /// When the waiting request came.
+    request_ms: i64 = 0
+    guests: i64 = 0
 }
 
 @derive(Eq, Show)
@@ -27,6 +32,10 @@ pub enum Change {
     Selection { instance_id: str, model: str }
     RuntimeMode(str)
     InteractionMode(str)
+    /// Until then, or 0 when it is over.
+    Snoozed(i64)
+    Unread
+    Retitled
     Message(t3desktop.model.Entry)
     Answered(str)
     /// A message that will wait for its turn.
@@ -42,7 +51,8 @@ pub struct Pending { pub key: str, pub thread_id: str, pub change: Change, pub d
 const SETTLE_NS: u64 = 5_000_000_000
 
 /// A new thread that exists only here until its first message launches it.
-pub struct Draft { pub thread: t3desktop.model.Thread, pub selection: str, pub launching: bool = false }
+/// `place` is what the user chose, if anything.
+pub struct Draft { pub thread: t3desktop.model.Thread, pub selection: str, pub launching: bool = false, pub place: Option<t3desktop.model.Place> = .None }
 
 struct Run {
     id: str
@@ -54,6 +64,11 @@ struct Run {
     position: i64 = 0
     /// It asked for a turn of its own, so it cannot join the running one.
     own_turn: bool = false
+    asked_ms: i64 = 0
+    /// The kind of folder made for it, when one is.
+    prepares: str = ""
+    /// The attempt at it that counts.
+    attempt: str = ""
 }
 
 pub struct Open {
@@ -64,6 +79,7 @@ pub struct Open {
     agents: Vec<Agent> = []
     /// Requests no longer waiting for an answer.
     settled: Vec<str> = []
+    past: Past = Past {}
     pub sequence: Option<u64> = .None
     pub log_id: str = ""
     pub older: Option<str> = .None
@@ -76,6 +92,8 @@ pub struct Store {
     pub projects: Vec<t3desktop.model.Project> = []
     /// Raw `defaultModelSelection` by project id.
     defaults: Vec<(str, str)> = []
+    /// `defaultThreadEnvMode` of projects that older servers kept with the project.
+    places: Vec<(str, str)> = []
     pub shells: Vec<Shell> = []
     pub archived: Vec<Shell> = []
     pub models: Vec<t3desktop.model.Model> = []
@@ -101,6 +119,20 @@ pub struct Store {
     pub terminals: Terminals = Terminals {}
     pub details: Details = Details {}
     pub menus: Menus = Menus {}
+    pub refs: Refs = Refs {}
+    pub board: Board = Board {}
+    pub back: Back = Back {}
+    /// The changes last asked for.
+    diff: t3desktop.model.TurnDiff = t3desktop.model.TurnDiff {}
+    /// The open thread, when the user marked it unread, and the turn that was about: it stays so
+    /// until it is opened again or a newer turn ends.
+    left_unread: str = ""
+    /// Pictures copied here, and the ids of those on their way.
+    pictures: Vec<t3desktop.model.Picture> = []
+    fetching: Vec<str> = []
+    left_ms: i64 = 0
+    /// Providers that cannot take a conversation back.
+    fixed: Vec<str> = []
 }
 
 fn raw_text(c: std.json.Cursor) -> str fails { std.json.Bad } { std.bytes.to_str(c.raw()?) ?? "null" }
@@ -140,13 +172,33 @@ fn Shell.apply(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
             "activeRunId" => s.active_run = word
             "status" => s.status = word
             "activityRunStatus" => s.activity = word
-            "pendingRuntimeRequest" => s.request_kind = if v.kind()? is .Object { text(v, "kind")? } else { "" }
+            "pendingRuntimeRequest" => {
+                let waits = v.kind()? is .Object
+                s.request_kind = if waits { text(v, "kind")? } else { "" }
+                s.request_ms = if waits { millis(text(v, "createdAt")?) } else { 0 }
+            }
+            "snoozedUntil" => s.snooze_until = wake_ms(word)
+            "snoozedAt" => s.snoozed_ms = millis(word)
+            "pendingGuestMessageCount" => s.guests = if v.kind()? is .Number { v.as_i64()? } else { 0 }
+            "titleRegeneration" => s.thread.renaming = v.kind()? is .Object
             "lineage" => s.subagent = v.kind()? is .Object && text(v, "relationshipToParent")? == "subagent"
             _ => ()
         }
     }
     s.thread.status = s.derive_status()
     s.thread.unread = s.is_unread()
+    s.thread.has_result = s.completed_ms > 0
+    let asks = s.request_kind.len() > 0 && s.request_kind != "user_input"
+    s.thread.can_snooze = !asks && s.guests == 0 && !(s.status is "preparing" | "queued" | "starting")
+    // A new question or failure brings it back; one that was there before does not.
+    let again = asks || s.guests > 0 || (s.request_kind.len() > 0 && (s.request_ms == 0 || s.request_ms > s.snoozed_ms)) || (s.status == "failed" && s.completed_ms > s.snoozed_ms)
+    s.thread.snoozed_until_ms = if again { 0 } else { s.snooze_until }
+}
+
+/// Years this far out do not fit a clock in nanoseconds.
+fn wake_ms(iso: str) -> i64 {
+    let at = millis(iso)
+    if at <= 0 && iso.len() >= 20 && iso > "2200" { t3desktop.model.FOREVER_MS } else { at }
 }
 
 fn Shell.derive_status(s: Shell) -> t3desktop.model.Status {
@@ -208,12 +260,15 @@ fn Store.put_project(mut s: Store, c: std.json.Cursor) fails { std.json.Bad } {
     s.drop_project(id)
     if text(c, "archivedAt")?.len() > 0 { return }
     s.projects.push(t3desktop.model.Project { id: id.clone(), title: text(c, "title")?, root: text(c, "workspaceRoot")?, pinned: text(c, "pinnedAt")?.len() > 0 })
+    let place = text(c, "defaultThreadEnvMode")?
+    if place.len() > 0 { s.places.push((id.clone(), place)) }
     if c.opt_field("defaultModelSelection")? is .Some(m) { s.defaults.push((id, raw_text(m)?)) }
 }
 
 fn Store.drop_project(mut s: Store, id: str) {
     s.projects.retain(|p| p.id != id)
     s.defaults.retain(|d| d.0 != id)
+    s.places.retain(|d| d.0 != id)
 }
 
 /// The model a new thread in `project_id` starts with: the project's own, then the one its most
@@ -248,6 +303,7 @@ fn Store.shell_item(mut s: Store, c: std.json.Cursor) fails { std.json.Bad } {
             let snap = c.field("snapshot")?
             s.projects.clear()
             s.defaults.clear()
+            s.places.clear()
             let projects = snap.field("projects")?
             while projects.next_elem()? is .Some(p) { s.put_project(p)? }
             s.shells = read_shells(snap.field("threads")?, false)?
@@ -341,6 +397,7 @@ pub fn Store.config_values(mut s: Store, values: str) -> bool fails { std.json.B
 fn Store.read_models(mut s: Store, providers: std.json.Cursor) fails { std.json.Bad } {
     s.menus.read_providers(providers)?
     s.models.clear()
+    s.fixed.clear()
     s.first_model = "null"
     let list = providers
     while list.next_elem()? is .Some(p) {
@@ -348,6 +405,7 @@ fn Store.read_models(mut s: Store, providers: std.json.Cursor) fails { std.json.
         let instance = p.field("instanceId")?.as_str()?
         let provider = p.opt_str("displayName")? ?? text(p, "driver")?
         let ready = text(p, "status")? == "ready"
+        if !p.bool_or("supportsConversationRollback", true)? { s.fixed.push(instance.clone()) }
         let listed = p.opt_field("models")? ?? continue
         let models = listed
         while models.next_elem()? is .Some(m) {
@@ -393,6 +451,8 @@ fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
                 while all.next_elem()? is .Some(a) { o.put_agent(a)? }
             }
             o.settled.clear()
+            o.past = Past {}
+            o.past.read(p)?
             let runs = p.field("runs")?
             while runs.next_elem()? is .Some(r) { o.put_run(r)? }
             if p.opt_field("runtimeRequests")? is .Some(list) {
@@ -418,7 +478,7 @@ fn Open.item(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
                     "runtime-request.updated" => o.put_request(payload)?
                     "message.updated" => o.put_said(payload)?
                     "provider-session.attached" | "provider-session.updated" => o.put_agent(payload)?
-                    _ => ()
+                    kind => o.past.event(kind, payload)?
                 }
             }
         }
@@ -447,6 +507,8 @@ fn Open.put_run(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
         id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0
         message_id: text(c, "userMessageId")?, ordinal, position: c.opt_i64("queuePosition")? ?? ordinal
         own_turn: c.bool_or("freshContext", false)? || has(c, "outputSchema")?
+        asked_ms: millis(text(c, "requestedAt")?), prepares: if c.opt_field("workspacePreparation")? is .Some(p) && p.kind()? is .Object { text(p, "type")? } else { "" }
+        attempt: text(c, "activeAttemptId")?
     }
     if o.runs.find_index(|r| r.id == run.id) is .Some(i) { o.runs[i] = move run } else { o.runs.push(move run) }
 }
@@ -502,6 +564,8 @@ fn Open.page(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
 
 fn Open.hides(o: Open, row: Row) -> bool {
     if row.inherited || row.run_id.len() == 0 { return false }
+    // A failed or stopped setup that was tried again since.
+    if row.status == "cancelled" && (row.prepares || row.kind == "run_interrupt_result") { return true }
     let i = o.runs.find_index(|r| r.id == row.run_id) ?? return false
     let run = o.runs[i]
     if run.status == "rolled_back" { return true }
@@ -603,6 +667,9 @@ pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
         .Selection { instance_id, model } => { t.provider = instance_id.clone(); t.model = model.clone() }
         .RuntimeMode(mode) => t.runtime_mode = mode.clone()
         .InteractionMode(mode) => t.interaction_mode = mode.clone()
+        .Snoozed(until) => t.snoozed_until_ms = until
+        .Unread => t.unread = true
+        .Retitled => t.renaming = true
         .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) => ()
     }
 }
@@ -610,7 +677,7 @@ pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
 /// Everything the views draw.
 pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
     let threads: Vec<t3desktop.model.Thread> = []
-    for d in s.drafts { threads.push(d.thread.clone()) }
+    for d in s.drafts { let t = d.thread.clone(); t.place = s.workplace(d); threads.push(t) }
     for list in [s.shells.view_of(), s.archived.view_of()] {
         for shell in list { if !shell.subagent { threads.push(shell.thread.clone()) } }
     }
@@ -646,8 +713,10 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
         entries, queue, turn: if s.open is .Some(o) { o.turn() } else { .Off }, models: s.models.clone()
         has_older: if s.open is .Some(o) { o.older is .Some(_) } else { false }
         terminals: s.terminals.view(), terminals_from: s.terminals.manager.clone()
-        error: s.error.clone(), settings: s.settings.clone(), rev
+        error: s.error.clone(), settings: s.settings.clone(), pictures: s.pictures.clone(), rev
     }
+    s.show_past(mut data)
     s.show_menus(mut data)
+    s.show_place(mut data)
     data
 }

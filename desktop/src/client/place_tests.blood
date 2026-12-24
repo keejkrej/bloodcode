@@ -1,0 +1,163 @@
+namespace t3desktop.client
+
+const REFS: str = r#"{"refs":[{"name":"topic","current":true,"isDefault":false,"worktreePath":null},{"name":"main","current":false,"isDefault":true,"worktreePath":null},{"name":"origin/main","isRemote":true,"remoteName":"origin","current":false,"isDefault":false,"worktreePath":null}],"isRepo":true,"hasPrimaryRemote":true,"nextCursor":null,"totalCount":3}"#
+
+/// A project `p` at /work/p and a new thread in it.
+fn place_store(settings: str) -> Store needs { std.sys.Random, std.sys.Clock, std.sys.Fs, std.sys.Env } fails { std.json.Bad } {
+    let s = Store { settings: settings.clone(), first_model: selection_json("claudeAgent", "m") }
+    s.projects = [t3desktop.model.Project { id: "p", title: "P", root: "/work/p" }]
+    let _ = s.act(.NewThread { project_id: "p" }, true)
+    s
+}
+
+fn new_id_of(s: Store) -> str { if s.open is .Some(o) { o.id.clone() } else { "" } }
+fn shown_place(s: Store) -> t3desktop.model.Place { s.view(1).threads[0].place.clone() }
+
+test "the settings decide where a new thread starts" {
+    provide { std.sys.Host } {
+        let from: t3desktop.model.Place = .Worktree { base: "", from_origin: false }
+        assert shown_place(place_store("{}")?) == .Checkout
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":null}"#)?) == .Checkout
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"worktree"}"#)?) == from
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"worktree","newWorktreesStartFromOrigin":true}"#)?) == .Worktree { base: "", from_origin: true }
+        // The project's own choice counts more.
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"worktree","projectSettingsOverrides":{"p":{"defaultThreadEnvMode":"local"}}}"#)?) == .Checkout
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"local","projectSettingsOverrides":{"p":{"defaultThreadEnvMode":"worktree"}}}"#)?) == from
+        // A folder made for a new project, before its first thread.
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"worktree","newProjectsRoot":"/work/"}"#)?) == .Checkout
+        assert shown_place(place_store(r#"{"defaultThreadEnvMode":"worktree","newProjectsRoot":"/wo"}"#)?) == from
+    }
+}
+
+test "new threads take their permissions from the settings" {
+    provide { std.sys.Host } {
+        for (settings, want) in [
+            ("{}", "full-access"), (r#"{"defaultRuntimeMode":"approval-required"}"#, "approval-required")
+            (r#"{"defaultRuntimeMode":"approval-required","projectSettingsOverrides":{"project-1":{"defaultRuntimeMode":"auto"}}}"#, "auto")
+            (r#"{"defaultRuntimeMode":"full-access","projectSettingsOverrides":{"project-1":{"defaultRuntimeMode":"auto-accept-edits"},"other":{}}}"#, "auto-accept-edits")
+            // What cannot be read must not give an agent more than the user allowed.
+            (r#"{"defaultRuntimeMode":"something-new"}"#, "approval-required"), (r#"{"defaultRuntimeMode":7}"#, "approval-required"), ("{", "approval-required")
+        ] {
+            let s = place_store(settings)?
+            assert s.default_permissions("project-1") == want
+            act(mut s, .NewThread { project_id: "project-1" })
+            assert s.drafts[s.drafts.len() - 1].thread.runtime_mode == want
+        }
+    }
+}
+
+test "the branches say what a worktree starts from, and a plain folder has none" {
+    provide { std.sys.Host } {
+        let s = place_store(r#"{"defaultThreadEnvMode":"worktree"}"#)?
+        assert calls(s.look_up_refs()) == [r#"vcs.listRefs {"cwd":"/work/p","limit":100}"#]
+        assert s.look_up_refs().len() == 0
+        s.refs.answered("/work/p", "", REFS)
+        assert shown_place(s) == .Worktree { base: "main", from_origin: false }
+        let b = s.view(1).branches
+        assert b.is_repo && b.has_origin && !b.busy && b.list.len() == 3 && b.list[2] == t3desktop.model.Branch { name: "origin/main", remote: true }
+        // A search changes the list, not the base.
+        let id = new_id_of(s)
+        let _ = s.act(.ListBranches { thread_id: id, query: "top" }, true)
+        assert calls(s.look_up_refs()) == [r#"vcs.listRefs {"cwd":"/work/p","query":"top","limit":100}"#]
+        s.refs.answered("/work/p", "top", r#"{"refs":[{"name":"topic","current":true,"isDefault":false}],"isRepo":true,"hasPrimaryRemote":true}"#)
+        assert s.view(1).branches.list.len() == 1 && shown_place(s) == .Worktree { base: "main", from_origin: false }
+        let plain = place_store(r#"{"defaultThreadEnvMode":"worktree"}"#)?
+        let _ = plain.look_up_refs()
+        plain.refs.answered("/work/p", "", r#"{"refs":[],"isRepo":false,"hasPrimaryRemote":false,"nextCursor":null,"totalCount":0}"#)
+        assert shown_place(plain) == .Checkout
+    }
+}
+
+test "a message for a worktree waits for its base and carries it" {
+    provide { std.sys.Host } {
+        let s = place_store(r#"{"defaultThreadEnvMode":"worktree","newWorktreesStartFromOrigin":true}"#)?
+        let id = new_id_of(s)
+        assert s.act(.Send { thread_id: id, text: "Go", attachments: [] }, true).len() == 0
+        // Even when another thread was opened meanwhile.
+        s.open = .None
+        assert s.look_up_refs().len() == 1 && s.flush().len() == 0
+        s.refs.answered("/work/p", "", REFS)
+        let sent = s.flush()
+        assert tag(sent, 0) == "orchestration.launchThread"
+        assert member(payload(sent, 0), "workspaceStrategy")? == r#"{"type":"worktree","baseRef":"main","startFromOrigin":true}"#
+        // The choice is the user's until it is sent.
+        let t = place_store("{}")?
+        let own = new_id_of(t)
+        let _ = t.act(.SetPlace { thread_id: own.clone(), place: .Worktree { base: "topic", from_origin: false } }, true)
+        assert member(payload(t.act(.Send { thread_id: own.clone(), text: "Go", attachments: [] }, true), 0), "workspaceStrategy")? == r#"{"type":"worktree","baseRef":"topic"}"#
+        let _ = t.act(.SetPlace { thread_id: own, place: .Checkout }, true)
+        assert shown_place(t) == .Worktree { base: "topic", from_origin: false }
+        // When the branches cannot be read, the server is asked and says what is missing.
+        let u = place_store(r#"{"defaultThreadEnvMode":"worktree"}"#)?
+        let _ = u.act(.Send { thread_id: new_id_of(u), text: "Go", attachments: [] }, true)
+        let _ = u.look_up_refs()
+        u.refs.failed("/work/p", "No.")
+        assert member(payload(u.flush(), 0), "workspaceStrategy")? == r#"{"type":"worktree"}"#
+    }
+}
+
+fn snap(phase: str, script: str) -> str {
+    let ended = if phase == "running" { "null" } else { "\"2026-12-24T10:00:09.000Z\"" }
+    r#"[null,{"threadId":"thread-1","phase":"PHASE","startedAt":"2026-12-24T10:00:00.000Z","endedAt":ENDED,"branch":"t3/abc","baseRef":"main","worktreePath":"/trees/a","setupScript":{"name":"Set up","command":"x","terminalId":"setup"},"stages":[{"id":"fetch","status":"skipped","startedAt":null,"endedAt":null,"percent":null,"detail":null,"tail":[]},{"id":"checkout","status":"done","startedAt":"2026-12-24T10:00:00.000Z","endedAt":"2026-12-24T10:00:02.000Z","percent":100,"detail":"3 files","tail":[]},{"id":"setup-script","status":"SCRIPT","startedAt":"2026-12-24T10:00:02.000Z","endedAt":null,"percent":null,"detail":null,"tail":["a","b"]}],"error":null,"sequence":4,"attemptId":"x"}]"#
+        .replace("PHASE", phase).replace("ENDED", ended).replace("SCRIPT", script)
+}
+
+fn prepared(status: str, started: str) -> Run { Run { id: "r1", status: status.clone(), started: started.len() > 0, ordinal: 1, prepares: "worktree" } }
+
+test "the setup shows while it runs and when it went wrong" {
+    let s = world()?
+    s.open = .Some(Open { id: "thread-1", runs: [prepared("preparing", "")] })
+    assert calls(s.watch_setup()) == [r#"subscribeWorktreeSetup {"threadId":"thread-1"}"#]
+    assert s.watch_setup().len() == 0 && s.setup() is .None
+    s.board.values("thread-1", snap("running", "running"))
+    let now = s.setup() ?? t3desktop.model.Setup {}
+    assert now.phase is .Running && now.branch == "t3/abc" && now.script == "Set up" && now.stages.len() == 3
+    assert now.stages[1] == t3desktop.model.Stage { id: "checkout", state: .Done, percent: .Some(100), detail: "3 files", started_ms: millis("2026-12-24T10:00:00.000Z"), ended_ms: millis("2026-12-24T10:00:02.000Z") }
+    assert now.stages[2].tail == ["a", "b"]
+    // Done: gone once the agent works, unless the script failed. The server forgets it, the app does not.
+    s.board.values("thread-1", snap("done", "done"))
+    s.board.values("thread-1", "[null]")
+    assert s.setup() is .Some(_)
+    s.open = .Some(Open { id: "thread-1", runs: [prepared("running", "now")] })
+    assert s.setup() is .None
+    s.board.values("thread-1", snap("done", "failed"))
+    assert s.setup() is .Some(_)
+    // A message sent after its end puts it away.
+    s.open = .Some(Open { id: "thread-1", runs: [prepared("completed", "now"), Run { id: "r2", status: "running", started: true, ordinal: 2, asked_ms: millis("2026-12-24T10:00:10.000Z") }] })
+    assert s.setup() is .None
+    // One that ran when the server went away is not running any more.
+    s.board.values("thread-1", snap("running", "running"))
+    s.board.values("thread-1", "[null]")
+    assert s.board.snap is .None
+    s.open = .None
+    assert s.watch_setup() == [Out.End(.Setup("thread-1"))]
+}
+
+test "a setup that failed or was stopped can be tried again, also later" {
+    provide { std.sys.Host } {
+        let s = world()?
+        let item = r#"{"id":"i1","runId":"r1","ordinal":2,"type":"error","status":"failed","failure":{"message":"Setup script exited with 3.","code":"workspace_preparation_failed"}}"#
+        let row = read_row(std.json.Cursor.new(std.bytes.of_str(item)), false) ?? Row { id: "" }
+        s.open = .Some(Open { id: "thread-1", runs: [prepared("failed", "")], rows: [row] })
+        let v = s.view(1)
+        assert v.setup == .Some(t3desktop.model.Setup { phase: .Failed, error: "Setup script exited with 3.", retry: "r1" })
+        // The card says it, so the entry does not.
+        assert v.entries.len() == 0
+        s.board = Board { thread_id: "thread-1" }
+        s.board.values("thread-1", snap("failed", "failed"))
+        let card = s.setup() ?? t3desktop.model.Setup {}
+        assert card.retry == "r1" && card.stages.len() == 3 && card.error == "Setup script exited with 3."
+        let again = act(mut s, .RetrySetup { thread_id: "thread-1", run_id: "r1" })
+        assert member(payload(again, 0), "type")? == "prepared-run.retry" && member(payload(again, 0), "runId")? == "r1"
+        let stop = act(mut s, .StopSetup("thread-1"))
+        assert tag(stop, 0) == "worktreeSetup.cancel" && payload(stop, 0) == r#"{"threadId":"thread-1"}"#
+        // Tried again: the old failure is cancelled and shows nothing.
+        let gone = read_row(std.json.Cursor.new(std.bytes.of_str(item.replace("\"failed\"", "\"cancelled\""))), false) ?? Row { id: "" }
+        s.open = .Some(Open { id: "thread-1", runs: [prepared("running", "now")], rows: [gone] })
+        assert s.view(1).entries.len() == 0
+        let halted = read_row(std.json.Cursor.new(std.bytes.of_str(r#"{"id":"i0","runId":"r1","ordinal":1,"type":"command_execution","status":"interrupted","input":"Preparing workspace"}"#)), false) ?? Row { id: "" }
+        s.board = Board {}
+        s.open = .Some(Open { id: "thread-1", runs: [prepared("interrupted", "")], rows: [halted] })
+        assert s.setup() == .Some(t3desktop.model.Setup { phase: .Stopped, retry: "r1" })
+    }
+}

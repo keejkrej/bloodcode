@@ -1,7 +1,7 @@
 # Desktop shell status
 
-Code: `desktop/src/main.blood`, `desktop/src/shell`, `desktop/bundle`. Checked on 2026-12-23
-against the official server 0.1.18-nightly.20261222.6627.
+Code: `desktop/src/main.blood`, `desktop/src/shell`, `desktop/bundle`. Checked on 2026-12-24
+against our own server (`out/t3`), and on 2026-12-23 against the official one, 0.1.18-nightly.20261222.6627.
 
 ## Try it
 
@@ -17,8 +17,13 @@ desktop/src/shell/terminal_check.sh out/t3desktop T3_PROGRAM 48903 out/term   # 
 desktop/src/shell/menu_check.sh out/t3desktop T3_PROGRAM 48906 out/menu       # menus and drafts, over a restart
 desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48904 out/chat       # a real conversation, two short turns
 desktop/src/shell/work_check.sh out/t3desktop T3_PROGRAM 48905 out/work       # queue, steer, live output; a few turns
+desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48907 out/past launch   # worktree launches, no model
+desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past     # changes, rewinds, pictures, no model
 desktop/bundle                                              # out/T3 Code (Blood).app
 ```
+
+The checks need absolute paths. `work_check.sh` fails when a command's output shows only after the command
+has ended.
 
 Without `--t3` the app runs the `t3` beside itself, which is where the bundle puts it.
 
@@ -34,9 +39,11 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   deleted, or after 30 days without that thread. The original keeps its drafts in its browser storage
   (`t3code:composer-drafts:v1`), which we neither read nor write.
 - Which threads have an open terminal drawer, and its height, is in our `userdata/bloodcode-shell.json`.
+- `snooze.blood` has the snooze times, taken from the `snoozePresets` setting, and the labels.
+  `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
-  strip, `t3code://` links, and which screens exist.
+  strip, `t3code://` links, which screens exist, dropped files and small pictures.
 
 ## Works
 
@@ -48,7 +55,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Changes beside the chat, or over it in a window under 980 pt | Tests and PNGs |
 | Terminal drawer: Cmd+J, `echo hi`, resize, split with Cmd+D, reconnect, Cmd+W with its question, `exit`; 3 shells started, none left | Real window, official server |
 | Drafts and unsent threads are back after a restart, and gone from disk once deleted | Real window, two runs |
-| A failed action shows the reason until dismissed | Real window, official server; test |
+| Snooze with the preset times or until woken, wake, mark unread, new title, in a thread's menu and the palette; snoozed threads have a section of their own | Real window, our server; tests |
+| A failed action shows the reason until dismissed, at the top right as in the original | Real window, both servers; test |
 | The server stops with the window | Real window; the port was busy during and free after |
 | A server that cannot run: reason, log path, Reconnect | Real window with a program that exits |
 | `t3` found beside the program | Real window, release build |
@@ -65,15 +73,15 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 - The app opened from the bundle, and a link that starts the app: both would register the scheme here.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
-- Unread marks on a live server: seen only with demo data.
 
 ## Missing compared with the original
 
-- The app has been checked only against the official server so far, not with our own `t3` in the bundle.
+- The bundle has not been checked with our own `t3` inside; the plain program has.
 - Terminals: dividers cannot be dragged, none in the right panel, no mark in the sidebar while one runs,
   no "add selection to composer", and the size of a grid shared with another client is not drawn. A
   hidden terminal is detached and loads its history again when shown.
-- Snooze, mark unread, thread groups, moving a thread to another project, subagents: not in the model.
+- Snooze has no "Custom…" time.
+- Thread groups, moving a thread to another project, subagents: not in the model.
 - Threads sort by last update. The original also orders by when a thread was pinned or became active,
   which the model does not carry.
 - Links: `new` and `pair` links only say they are not available. Copied links use `t3code://`; the
@@ -87,6 +95,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - Closing the window quits the app. That a window was maximized is not remembered, only its size.
 
 ## Known limits
+
+- A worktree launch that the user stops shows as "Failed" in the sidebar, because the server records
+  it so. The thread itself says that it was stopped.
 
 - For a moment after connecting, a home with projects can show "What should we work on?", because
   the model cannot say whether the list has arrived.

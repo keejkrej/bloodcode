@@ -39,6 +39,11 @@ fn iso_now() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.time.Timestamp { ns: std.sys.Clock.wall().ns / 1_000_000 * 1_000_000 })
 }
 
+fn iso_of(ms: i64) -> str {
+    if ms >= t3desktop.model.FOREVER_MS { return "9999-12-31T23:59:59.000Z" }
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 })
+}
+
 /// A command about one thread; `more` is further raw members, each starting with a comma.
 fn command(kind: str, id: str, thread_id: str, more: str) -> str {
     "{\"type\":\"$kind\",\"commandId\":${quoted(id)},\"threadId\":${quoted(thread_id)}$more}"
@@ -92,6 +97,7 @@ pub fn Store.flush(mut s: Store) -> Vec<Out> {
     let out: Vec<Out> = []
     for i in 0..s.outbox.len() {
         if s.outbox[i].sent { continue }
+        if s.draft(s.outbox[i].thread_id) is .Some(d) { if s.needs_base(s.drafts[d]) { continue } }
         s.outbox[i].sent = true
         let m = s.outbox[i].clone()
         if m.files.find_index(|f| f.id.len() == 0) is .Some(n) {
@@ -122,7 +128,7 @@ fn Store.send_message(s: Store, m: Message) -> Out {
         let title = if named { t.title.clone() } else { title_seed(m.text) }
         return .Rpc {
             topic, tag: "orchestration.launchThread"
-            payload: "{\"commandId\":${quoted(m.key)},\"creationSource\":\"web\",\"threadId\":${quoted(m.thread_id)},\"projectId\":${quoted(t.project_id)},\"title\":${quoted(title)},\"generateTitle\":${!named},\"modelSelection\":${d.selection},\"runtimeMode\":${quoted(t.runtime_mode)},\"interactionMode\":${quoted(t.interaction_mode)},\"workspaceStrategy\":{\"type\":\"root\"},\"initialMessage\":{\"messageId\":${quoted(m.message_id)},\"text\":${quoted(m.text)},\"attachments\":$attachments}}"
+            payload: "{\"commandId\":${quoted(m.key)},\"creationSource\":\"web\",\"threadId\":${quoted(m.thread_id)},\"projectId\":${quoted(t.project_id)},\"title\":${quoted(title)},\"generateTitle\":${!named},\"modelSelection\":${d.selection},\"runtimeMode\":${quoted(t.runtime_mode)},\"interactionMode\":${quoted(t.interaction_mode)},\"workspaceStrategy\":${s.strategy(d)},\"initialMessage\":{\"messageId\":${quoted(m.message_id)},\"text\":${quoted(m.text)},\"attachments\":$attachments}}"
         }
     }
     let delivery = match m.mode {
@@ -145,9 +151,11 @@ pub fn Store.act(mut s: Store, action: t3desktop.model.Action, online: bool) -> 
         .OpenThread(id) => { s.open_thread(id); return s.visit(true) }
         .NewThread { project_id } => { s.new_thread(project_id); return s.terminals.step() }
         .ResumeThread(t) => {
-            if s.draft(t.id) is .None && s.shell(t.id) is .None { s.drafts.push(Draft { thread: t.clone(), selection: if t.provider.len() > 0 { selection_json(t.provider, t.model) } else { s.default_selection(t.project_id) } }) }
+            if s.draft(t.id) is .None && s.shell(t.id) is .None { s.drafts.push(Draft { thread: t.clone(), selection: if t.provider.len() > 0 { selection_json(t.provider, t.model) } else { s.default_selection(t.project_id) }, place: .Some(t.place.clone()) }) }
             return []
         }
+        .SetPlace { thread_id, place } => { s.set_place(thread_id, place); return [] }
+        .ListBranches { thread_id, query } => { s.find_branches(thread_id, query); return [] }
         .Reconnect => return [.Reconnect]
         .DismissError => return []
         .ListOffers(_) | .FindFiles { .. } => { if online { s.menu_act(action) }; return [] }
@@ -184,6 +192,21 @@ pub fn Store.act(mut s: Store, action: t3desktop.model.Action, online: bool) -> 
         }
         .SetRuntimeMode { thread_id, mode } => s.change(thread_id, .RuntimeMode(mode.clone()), "Change the access mode", "thread.runtime-mode.set", ",\"runtimeMode\":${quoted(mode)}")
         .SetInteractionMode { thread_id, mode } => s.change(thread_id, .InteractionMode(mode.clone()), "Change the mode", "thread.interaction-mode.set", ",\"interactionMode\":${quoted(mode)}")
+        .Snooze { thread_id, until_ms } => {
+            if until_ms <= 0 { s.change(thread_id, .Snoozed(0), "Wake", "thread.unsnooze", ",\"reason\":\"user\"") } else {
+                s.change(thread_id, .Snoozed(until_ms), "Snooze", "thread.snooze", ",\"snoozedUntil\":${quoted(iso_of(until_ms))}")
+            }
+        }
+        .MarkUnread(id) => {
+            if find(s.shells, id) is .Some(i) { s.left_unread = id.clone(); s.left_ms = s.shells[i].completed_ms }
+            s.change(id, .Unread, "Mark unread", "thread.mark-unread", "")
+        }
+        .FetchPicture(id) => s.fetch_picture(id)
+        .Retitle(id) => s.change(id, .Retitled, "Write a new title", "thread.metadata.update", ",\"regenerateTitle\":true")
+        .StopSetup(id) => [.Rpc { topic: .Command { key: "", what: "Stop the setup" }, tag: "worktreeSetup.cancel", payload: "{\"threadId\":${quoted(id)}}" }]
+        .RetrySetup { thread_id, run_id } => [.Rpc { topic: .Command { key: "", what: "Try the setup again" }, tag: DISPATCH, payload: command("prepared-run.retry", new_id(), thread_id, ",\"runId\":${quoted(run_id)}") }]
+        .Rewind { thread_id, entry, files } => s.rewind(thread_id, entry, files)
+        .ShowDiff { thread_id, from, to } => s.ask_diff(thread_id, from, to)
         .AddProject { path } => s.add_project(path)
         .PatchSettings { patch } => s.patch_settings(patch)
         .SendQueued { .. } | .EditQueued { .. } | .RemoveQueued { .. } | .MoveQueued { .. } => s.queue_act(action)
@@ -201,7 +224,8 @@ fn Store.open_thread(mut s: Store, id: str) {
 pub fn Store.visit(mut s: Store, opened: bool) -> Vec<Out> needs { std.sys.Random, std.sys.Clock } {
     let id = if s.open is .Some(o) { o.id.clone() } else { return [] }
     let i = find(s.shells, id) ?? return []
-    if !opened && !s.shells[i].thread.unread { return [] }
+    if !opened && (!s.shells[i].thread.unread || (s.left_unread == id && s.left_ms == s.shells[i].completed_ms)) { return [] }
+    s.left_unread = ""
     let now = std.sys.Clock.wall().ns / 1_000_000
     // Server clocks can run ahead of ours; the visit must still come after what it covers.
     s.shells[i].visited_ms = if now > s.shells[i].completed_ms { now } else { s.shells[i].completed_ms }
@@ -215,7 +239,7 @@ fn Store.new_thread(mut s: Store, project_id: str) needs { std.sys.Random, std.s
     if s.drafts.find_index(|d| d.thread.project_id == project_id && !d.launching) is .Some(i) { s.open_thread(s.drafts[i].thread.id.clone()); return }
     let id = new_id()
     let selection = s.default_selection(project_id)
-    let thread = t3desktop.model.Thread { id: id.clone(), project_id: project_id.clone(), title: "New thread", updated_ms: std.sys.Clock.wall().ns / 1_000_000, unsent: true }
+    let thread = t3desktop.model.Thread { id: id.clone(), project_id: project_id.clone(), title: "New thread", updated_ms: std.sys.Clock.wall().ns / 1_000_000, unsent: true, runtime_mode: s.default_permissions(project_id) }
     let c = std.json.Cursor.new(std.bytes.of_str(selection))
     let _ = try { thread.provider = text(c, "instanceId")?; thread.model = text(c, "model")?; true } catch { std.json.Bad { .. } => false }
     s.drafts.push(Draft { thread, selection })
@@ -252,9 +276,11 @@ fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>, mo
     if message.trim().len() == 0 && paths.len() == 0 { return }
     let files: Vec<Attachment> = []
     let names: Vec<str> = []
+    let pictures: Vec<str> = []
     for path in paths {
         let file = attachment(path) ?? { s.error = .Some("Not sent: $path cannot be attached."); return }
         names.push(file.name.clone())
+        pictures.push(if file.mime.starts_with("image/") { "file:$path" } else { "" })
         files.push(file)
     }
     if s.draft(thread_id) is .Some(i) {
@@ -269,7 +295,7 @@ fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>, mo
     if mode is .Queue { s.begin(key, thread_id, .Queued(t3desktop.model.Queued { id: message_id.clone(), text: message.clone(), files: names, busy: true })) } else {
         // A message into the running turn belongs to it.
         let run_id = if mode is .Steer && s.open is .Some(o) { if o.active() is .Some(i) { o.runs[i].id.clone() } else { "" } } else { "" }
-        s.begin(key, thread_id, .Message(t3desktop.model.Entry { id: message_id.clone(), run_id, at_ms: std.sys.Clock.wall().ns / 1_000_000, body: .User { text: message.clone(), attachments: names } }))
+        s.begin(key, thread_id, .Message(t3desktop.model.Entry { id: message_id.clone(), run_id, at_ms: std.sys.Clock.wall().ns / 1_000_000, body: .User { text: message.clone(), attachments: names, pictures: shown_pictures(pictures) } }))
     }
     s.outbox.push(Message { key, message_id, thread_id: thread_id.clone(), text: message.clone(), files, mode })
 }
@@ -379,6 +405,11 @@ pub fn Store.disconnected(mut s: Store, lost: Vec<Topic>) {
     s.terminals.disconnected()
     s.details.disconnected()
     s.menus.disconnected()
+    s.refs.busy = false
+    s.refs.thread_id = ""
+    s.board.asked = false
+    s.back_disconnected()
+    if s.diff.busy { s.diff.busy = false; s.diff.error = "The connection dropped before the changes came." }
     for topic in lost {
         if topic is .Command { key, what } {
             if s.outbox.find_index(|m| m.key == key) is .Some(_) { continue }
