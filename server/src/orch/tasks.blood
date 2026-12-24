@@ -1,0 +1,275 @@
+/// Tasks that run by themselves: how the database keeps them, and what clients may change.
+///
+/// Some tasks can only be run by the original server. They are listed with the reason, and their
+/// rows stay as they are, so that the original goes on with them.
+namespace t3.orch
+
+/// Why a request about a task was refused. `task` is empty when no task is meant.
+struct TaskRefusal { message: str, task: str = "" }
+
+fn no_task(id: str) -> TaskRefusal { TaskRefusal { message: "Schedule task not found.", task: id.clone() } }
+
+fn task_error(message: str, id: str) -> J {
+    let e = obj([("_tag", .Str("ScheduledTaskError")), ("message", .Str(message.clone()))])
+    if id.len() > 0 { e.set("taskId", .Str(id.clone())) }
+    e
+}
+
+const TASK_COLUMNS: str = "task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode, send_mode, workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, created_by, creation_source, created_from_json, created_at, updated_at, next_run_at, last_run_at, last_run_status, last_run_error, last_run_queued, pending_outcome_message_id, run_count, gate_script"
+
+/// A stored task as clients read it. None when its row holds something that is no JSON.
+fn task_of(r: Vec<sqlite.Val>) -> Option<J> {
+    let out = J.Obj([])
+    for (i, key) in [(0u64, "id"), (1u64, "title"), (2u64, "prompt"), (5u64, "projectId"), (6u64, "threadId"), (7u64, "threadMode"), (8u64, "sendMode"), (11u64, "runtimeMode"), (12u64, "interactionMode"),
+        (13u64, "createdBy"), (14u64, "creationSource"), (16u64, "createdAt"), (17u64, "updatedAt"), (18u64, "nextRunAt"), (19u64, "lastRunAt"), (20u64, "lastRunStatus"), (21u64, "lastRunError")] {
+        out.set(key, J.opt(r[i].opt_text()))
+    }
+    out.set("enabled", .Bool(r[3].int() == 1))
+    for (i, key) in [(4u64, "schedule"), (9u64, "workspaceStrategy"), (10u64, "modelSelection")] {
+        let part = J.stored(r[i].text())
+        if part.lacks("type") && part.lacks("instanceId") { return .None }
+        out.set(key, part)
+    }
+    if r[15].opt_text() is .Some(from) { out.set("createdFrom", J.stored(from)) }
+    if r[22].int() == 1 { out.set("lastRunQueued", .Bool(true)) }
+    if r[23].opt_text() is .Some(_) && out.is_str("lastRunStatus", "succeeded") { out.set("lastRunInProgress", .Bool(true)) }
+    out.set("runCount", J.int(r[24].int()))
+    if r[25].opt_text() is .Some(script) { out.set("gateScript", .Str(script)) }
+    .Some(out)
+}
+
+/// The tasks a condition picks. A row that cannot be read is left out, and left alone.
+fn tasks_where(db: sqlite.Db, condition: str, params: Vec<sqlite.Val>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    for r in rows(db, "SELECT $TASK_COLUMNS FROM scheduled_tasks WHERE $condition", params)? { if task_of(r) is .Some(t) { out.push(t) } }
+    out
+}
+
+fn find_task(db: sqlite.Db, id: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    for t in tasks_where(db, "task_id = ?", [.Text(id.clone())])? { return .Some(t.clone()) }
+    .None
+}
+
+const NO_WEBHOOKS: str = "This server cannot receive webhooks yet, so this task does not run here."
+
+/// Why this server cannot run a task that the original can, or nothing.
+fn cannot_run(db: sqlite.Db, setup: Setup, task: J) -> Option<str> needs { sqlite.Raw } fails { ReadError } {
+    let schedule = task.copy_at("schedule") ?? J.Null
+    if schedule.is_str("type", "webhook") { return .Some(NO_WEBHOOKS) }
+    if !(schedule.str_or("type", "") is "interval" | "fixed_time" | "once") { return .Some("This server does not know this kind of schedule, so this task does not run here.") }
+    let bound = if task.str_at("threadId") is .Some(id) { read_thread(db, id)? ?? J.Null } else { J.Null }
+    if task.lacks("threadId") && (task.copy_at("workspaceStrategy") ?? J.Null).len_at("repositories") > 0 {
+        return .Some("This server cannot make one worktree of several repositories yet, so this task does not run here.")
+    }
+    let model = if bound.is_null() { task.copy_at("modelSelection") ?? J.Null } else { bound.copy_at("modelSelection") ?? J.Null }
+    let driver = driver_of(db, setup, model.str_or("instanceId", ""))?
+    if t3.provider.DRIVERS.any({ d => d == driver }) { .None } else { .Some("This server cannot run the $driver provider yet, so this task does not run here.") }
+}
+
+fn shown_task(db: sqlite.Db, setup: Setup, task: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out = task.clone()
+    if cannot_run(db, setup, task)? is .Some(why) { out.set("blockedByPolicy", .Str(why)) }
+    out
+}
+
+/// Every task, newest first. The order never follows a change, or rows would move under the pointer.
+fn list_tasks(db: sqlite.Db, setup: Setup, zone: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    for t in tasks_where(db, "1 ORDER BY created_at DESC, task_id ASC", [])? { out.push(shown_task(db, setup, t)?) }
+    obj([("tasks", .Arr(out)), ("timeZone", .Str(zone.clone()))])
+}
+
+/// How a run reaches its thread: `new_thread` starts one each time, `continue` goes on in one, and
+/// `fresh_session` stays in one but begins a new conversation there.
+fn thread_mode(task: J) -> str { task.str_or("threadMode", if task.lacks("threadId") { "new_thread" } else { "continue" }) }
+
+/// A worktree needs a repository; without one the task works in the project's folder.
+fn settled_strategy(db: sqlite.Db, project: str, asked: J) -> J needs { sqlite.Raw, std.sys.Fs } fails { ReadError } {
+    if !asked.is_str("type", "worktree") || asked.len_at("repositories") > 0 { return asked.clone() }
+    let root = (read_project(db, project)? ?? J.Null).str_or("workspaceRoot", "")
+    if root.len() == 0 || in_repository(root) { asked.clone() } else { obj([("type", .Str("root"))]) }
+}
+
+fn in_repository(folder: str) -> bool needs { std.sys.Fs } {
+    let at = t3.platform.normalize(folder)
+    loop {
+        if (try std.sys.Fs.stat(if at == "/" { "/.git" } else { "$at/.git" })).ok() is .Some(_) { return true }
+        let up = t3.platform.normalize("$at/..")
+        if up == at { return false }
+        at = up
+    }
+}
+
+/// A thread that a task is newly given must be there to receive its messages.
+fn check_destination(db: sqlite.Db, thread: str, project: str, task: str) needs { sqlite.Raw } fails { ReadError, TaskRefusal } {
+    let t = read_thread(db, thread)? ?? J.Null
+    let why = if t.is_null() || !t.lacks("deletedAt") { "That thread no longer exists." } else if !t.lacks("archivedAt") { "That thread is archived. Unarchive it or pick another destination." }
+        else if !t.is_str("projectId", project) { "That thread belongs to a different project." } else { return }
+    fail TaskRefusal { message: why.clone(), task: task.clone() }
+}
+
+/// The schedule as it is stored: what the client said about it and nothing more.
+fn kept_schedule(asked: J, before: J) -> J {
+    match asked.str_or("type", "") {
+        "interval" => obj([("type", .Str("interval")), ("everyMs", asked.copy_at("everyMs") ?? .Null)])
+        "once" => obj([("type", .Str("once")), ("runAt", .Str(iso(parse_iso(asked.str_or("runAt", "")) ?? 0)))])
+        "fixed_time" => {
+            let out = obj([("type", .Str("fixed_time")), ("timeOfDay", .Str(asked.str_or("timeOfDay", "").trim().clone()))])
+            if asked.copy_at("weekdays") is .Some(days) { out.set("weekdays", days) }
+            out
+        }
+        _ => {
+            let out = obj([("type", .Str("webhook")), ("signature", .Null), ("maxDeliveryAgeMinutes", asked.copy_at("maxDeliveryAgeMinutes") ?? .Null)])
+            if asked.get("signature") is .Some(s) { if !s.is_null() {
+                out.set("signature", obj([("header", .Str(std.text.lower(s.str_or("header", "").trim()))), ("encoding", s.copy_at("encoding") ?? .Null), ("prefix", s.copy_at("prefix") ?? .Null)]))
+            } }
+            // A client that does not know these must not lose them.
+            for key in ["dedupe", "filters"] {
+                let v = asked.copy_at(key) ?? before.copy_at(key) ?? J.Null
+                if !v.is_null() { out.set(key, v) }
+            }
+            if out.len_at("filters") == 0 { out.remove("filters") }
+            out
+        }
+    }
+}
+
+/// What a client left out of a task, or nothing.
+fn missing_part(c: J) -> Option<str> {
+    for key in ["title", "prompt", "projectId", "runtimeMode", "interactionMode"] { if c.str_or(key, "").trim().len() == 0 { return .Some("A schedule task needs a $key.") } }
+    if (c.copy_at("workspaceStrategy") ?? J.Null).lacks("type") { return .Some("A schedule task needs a workspaceStrategy.") }
+    let model = c.copy_at("modelSelection") ?? J.Null
+    if model.lacks("instanceId") || model.lacks("model") { return .Some("A schedule task needs a modelSelection.") }
+    if !c.lacks("threadMode") && !(c.str_or("threadMode", "") is "new_thread" | "continue" | "fresh_session") { return .Some("Unknown thread mode.") }
+    if !c.lacks("sendMode") && !(c.str_or("sendMode", "") is "queue" | "auto") { return .Some("Unknown send mode.") }
+    if !c.lacks("gateScript") && c.str_or("gateScript", "").trim().len() == 0 { return .Some("A gate script needs a command.") }
+    schedule_problem(c.copy_at("schedule") ?? .Null)
+}
+
+/// `scheduledTasks.upsert`. A save says nothing about the runs, so it leaves what is stored of them.
+fn save_task(db: sqlite.Db, c: J, ms: i64) -> str needs { sqlite.Raw, std.sys.Random, std.sys.Fs, std.sys.Clock } fails { ReadError, TaskRefusal } {
+    let id = c.str_at("id") ?? "scheduled-task:${c.str_at("commandId") ?? uuid4()?}"
+    if missing_part(c) is .Some(why) { fail TaskRefusal { message: why, task: c.str_or("id", "") } }
+    let project = c.str_or("projectId", "")
+    let old = find_task(db, id)? ?? J.Null
+    if old.is_null() && (c.is_true("requireExisting") || has_rows(db, "SELECT 1 FROM scheduled_tasks WHERE task_id = ?", [.Text(id.clone())])?) { fail no_task(id) }
+    let schedule = kept_schedule(c.copy_at("schedule") ?? .Null, old.copy_at("schedule") ?? .Null)
+    let enabled = c.is_true("enabled")
+    let hooked = schedule.is_str("type", "webhook")
+    if enabled && hooked { fail TaskRefusal { message: NO_WEBHOOKS, task: c.str_or("id", "") } }
+    // The thread it has is not looked at again: it may be archived by now.
+    let before = old.str_at("threadId")
+    let given: Option<str> = if c.str_at("threadId") == before { .None } else { c.str_at("threadId") }
+    if given is .Some(thread) && !c.is_str("threadMode", "new_thread") { check_destination(db, thread, project, id)? }
+    let mode = c.str_at("threadMode") ?? if old.is_null() { "new_thread" } else { thread_mode(old) }
+    if c.lacks("threadMode") && mode == "new_thread" && given is .Some(_) { mode = "continue" }
+    let thread = if given is .Some(t) { t.clone() } else if c.is_true("unbindThread") { "" } else { old.str_or("threadId", "") }
+    // A thread belongs to its project, so a task that moves leaves it.
+    let left = !old.is_null() && !old.is_str("projectId", project) && thread == old.str_or("threadId", "")
+    if mode == "new_thread" || left { thread = "" }
+    let kept = !old.is_null() && old.is_true("enabled") == enabled && same_schedule(old.copy_at("schedule") ?? .Null, schedule)
+    let next = if kept { old.str_at("nextRunAt") } else { iso_of(planned(obj([("enabled", .Bool(enabled)), ("schedule", schedule.clone())]), ms, .None, { t => zone_here(t) })) }
+    if !kept && enabled && schedule.is_str("type", "once") && next.is_none() { fail TaskRefusal { message: "The run time has passed. Pick a time in the future.", task: id } }
+    let (token, secret) = if hooked { hook_secrets(db, c, id)? } else { (sqlite.Val.Null, sqlite.Val.Null) }
+    let gate = if c.has("gateScript") { c.str_at("gateScript") } else { old.str_at("gateScript") }
+    let values: Vec<sqlite.Val> = [.Text(id.clone())]
+    for key in ["title", "prompt"] { values.push(.Text(c.str_or(key, "").trim().clone())) }
+    values.push(.Int(if enabled { 1 } else { 0 }))
+    for v in [schedule.text(), project.clone()] { values.push(.Text(v.clone())) }
+    values.push(if thread.len() > 0 { .Text(thread) } else { .Null })
+    for v in [mode, c.str_at("sendMode") ?? old.str_or("sendMode", "queue"), settled_strategy(db, project, c.copy_at("workspaceStrategy") ?? .Null)?.text(), (c.copy_at("modelSelection") ?? J.Null).text(),
+        c.str_or("runtimeMode", ""), c.str_or("interactionMode", ""), iso(ms)] { values.push(.Text(v.clone())) }
+    values.push(val_of(next))
+    values.push(val_of(gate))
+    values.push(token)
+    values.push(secret)
+    if old.is_null() {
+        for v in [c.str_or("createdBy", "user"), c.str_or("creationSource", "web")] { values.push(.Text(v.clone())) }
+        values.push(if c.copy_at("createdFrom") is .Some(from) && !from.is_null() { .Text(from.text()) } else { .Null })
+        let _ = rows(db, """
+            INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id, thread_id, thread_mode, send_mode, workspace_strategy_json, model_selection_json,
+              runtime_mode, interaction_mode, updated_at, next_run_at, gate_script, webhook_token, webhook_secret, created_by, creation_source, created_from_json, created_at, last_run_status, run_count)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?14, 'never', 0)
+            """, values)?
+    } else {
+        let _ = rows(db, """
+            UPDATE scheduled_tasks SET title = ?2, prompt = ?3, enabled = ?4, schedule_json = ?5, project_id = ?6, thread_id = ?7, thread_mode = ?8, send_mode = ?9, workspace_strategy_json = ?10,
+              model_selection_json = ?11, runtime_mode = ?12, interaction_mode = ?13, updated_at = ?14, next_run_at = ?15, gate_script = ?16, webhook_token = ?17, webhook_secret = ?18
+            WHERE task_id = ?1
+            """, values)?
+    }
+    id
+}
+
+/// The address and the secret a webhook task keeps, or gets when it has none.
+fn hook_secrets(db: sqlite.Db, c: J, id: str) -> (sqlite.Val, sqlite.Val) needs { sqlite.Raw, std.sys.Random } fails { ReadError, TaskRefusal } {
+    let found = rows(db, "SELECT webhook_token, webhook_secret FROM scheduled_tasks WHERE task_id = ?", [.Text(id.clone())])?
+    let token: Option<str> = if found.get_view(0) is .Some(r) { r[0].opt_text() } else { .None }
+    let secret: Option<str> = if found.get_view(0) is .Some(r) { r[1].opt_text() } else { .None }
+    let asked = (c.copy_at("schedule") ?? J.Null).copy_at("signature") ?? J.Null
+    if !asked.lacks("secretRef") { fail TaskRefusal { message: "This server cannot take a requested secret yet.", task: id.clone() } }
+    if asked.is_null() { secret = .None } else {
+        if asked.str_at("secret") is .Some(given) { secret = .Some(given.trim().clone()) }
+        if secret.is_none() { fail TaskRefusal { message: "A webhook signature check needs a signing secret.", task: id.clone() } }
+    }
+    (.Text(token ?? std.enc.base64_str(random_bytes(32)?, .UrlNoPad)), val_of(secret))
+}
+
+/// `scheduledTasks.setEnabled`. Says whether anything changed.
+fn enable_task(db: sqlite.Db, c: J, ms: i64) -> bool needs { sqlite.Raw, std.sys.Clock } fails { ReadError, TaskRefusal } {
+    let id = c.str_or("id", "")
+    let .Some(task) = find_task(db, id)? else { fail no_task(id) }
+    let on = c.is_true("enabled")
+    if task.is_true("enabled") == on { return false }
+    let schedule = task.copy_at("schedule") ?? J.Null
+    if on && schedule.is_str("type", "webhook") { fail TaskRefusal { message: NO_WEBHOOKS, task: id } }
+    let next = planned(with(task, [("enabled", .Bool(on))]), ms, .None, { t => zone_here(t) })
+    if on && schedule.is_str("type", "once") && next.is_none() { fail TaskRefusal { message: "The run time has passed. Pick a time in the future.", task: id } }
+    let _ = rows(db, "UPDATE scheduled_tasks SET enabled = ?2, next_run_at = ?3, updated_at = ?4 WHERE task_id = ?1", [.Text(id), .Int(if on { 1 } else { 0 }), val_of(iso_of(next)), .Text(iso(ms))])?
+    true
+}
+
+/// Deletes the tasks a condition picks, with what webhooks left of them. Says whether there were any.
+fn drop_tasks(db: sqlite.Db, condition: str, value: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let one: Vec<sqlite.Val> = [.Text(value.clone())]
+    if !has_rows(db, "SELECT 1 FROM scheduled_tasks WHERE $condition", one)? { return false }
+    for table in ["scheduled_task_webhook_deliveries", "scheduled_task_webhook_replay_keys", "scheduled_task_webhook_pending"] {
+        let _ = rows(db, "DELETE FROM $table WHERE task_id IN (SELECT task_id FROM scheduled_tasks WHERE $condition)", one)?
+    }
+    let _ = rows(db, "DELETE FROM scheduled_tasks WHERE $condition", one)?
+    true
+}
+
+/// Outcomes every client knows; the others only go to a client that says it takes any.
+const KNOWN_OUTCOMES: str = "('accepted', 'dispatch_failed', 'rejected_signature', 'disabled', 'rate_limited', 'expired')"
+
+/// `scheduledTasks.listWebhookDeliveries` and `scheduledTasks.getWebhookDelivery`: what the original server received.
+fn read_deliveries(db: sqlite.Db, c: J, one: bool) -> J needs { sqlite.Raw } fails { ReadError, TaskRefusal } {
+    let id = c.str_or("id", "")
+    let known = if c.is_true("acceptAnyOutcome") { "" } else { " AND d.outcome IN $KNOWN_OUTCOMES" }
+    let params: Vec<sqlite.Val> = [.Text(id.clone())]
+    if one { params.push(.Text(c.str_or("deliveryId", ""))) }
+    let out: Vec<J> = []
+    for r in rows(db, """
+        SELECT d.delivery_id, d.task_id, d.received_at, d.method, d.headers_json, d.body_bytes, d.outcome, d.signature_verified, d.missing_fields_json, d.error,
+          EXISTS (SELECT 1 FROM scheduled_task_webhook_pending p WHERE p.delivery_id = d.delivery_id AND p.state IN ('pending', 'dispatching')), d.query, d.body, d.body_truncated, d.rendered_prompt
+        FROM scheduled_task_webhook_deliveries d WHERE d.task_id = ?1${if one { " AND d.delivery_id = ?2" } else { "" }}$known ORDER BY d.received_at DESC, d.rowid DESC
+        """, params)? {
+        let headers = J.stored(r[4].text())
+        let missing = J.stored(r[8].text())
+        let d = obj([("id", .Str(r[0].text())), ("taskId", .Str(r[1].text())), ("receivedAt", .Str(r[2].text())), ("method", .Str(r[3].text())), ("contentType", J.opt(headers.str_at("content-type"))),
+            ("bodyBytes", J.int(r[5].int())), ("outcome", .Str(r[6].text())), ("signatureVerified", .Bool(r[7].int() == 1)), ("missingFields", if missing is .Arr(_) { missing.clone() } else { J.Arr([]) }),
+            ("error", J.opt(r[9].opt_text())), ("pendingWindow", .Bool(r[6].text() == "accepted" && r[10].int() == 1))])
+        if one {
+            d = with(d, [("query", .Str(r[11].text())), ("headers", if headers is .Obj(_) { headers.clone() } else { J.Obj([]) }), ("body", .Str(r[12].text())),
+                ("bodyTruncated", .Bool(r[13].int() == 1)), ("renderedPrompt", J.opt(r[14].opt_text()))])
+            return obj([("delivery", d)])
+        }
+        out.push(d)
+    }
+    if one { fail TaskRefusal { message: "Webhook delivery not found.", task: id } }
+    obj([("deliveries", .Arr(out))])
+}
+
+fn iso_of(at: Option<i64>) -> Option<str> { if at is .Some(ms) { .Some(iso(ms)) } else { .None } }
+fn val_of(s: Option<str>) -> sqlite.Val { if s is .Some(t) { .Text(t.clone()) } else { .Null } }

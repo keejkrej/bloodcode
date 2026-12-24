@@ -1,0 +1,386 @@
+/// Everything the relay holds while it runs. One thread owns it; `loop.blood` moves the bytes.
+namespace relay.hub
+
+/// What a connection is doing.
+@derive(Copy, Eq)
+pub enum Role {
+    Free
+    /// Its request has not fully arrived.
+    Fresh
+    /// A form for the dashboard is still arriving.
+    Form
+    /// The dashboard waits for a machine or for the sign-in service.
+    Awaiting
+    /// Its machine left a moment ago and usually returns.
+    Held
+    /// It is connected to a machine.
+    Through
+    /// It is a machine.
+    Machine
+    /// It gets its last bytes.
+    Leaving
+}
+
+@derive(Copy, Eq)
+pub enum Step { Hello, Proof, Linking, Ready }
+
+/// Who is on the other end of a machine's connection.
+pub struct Peer {
+    pub step: Step = .Hello
+    pub key: str = ""
+    pub nonce: str = ""
+    pub about: str = ""
+    pub wants: relay.Wants = .Attach
+    pub name: str = ""
+    pub system: str = ""
+    pub server: str = ""
+    /// The code its owner must type, without the hyphen.
+    pub code: str = ""
+    pub asked: u64 = 0
+}
+
+pub struct Conn {
+    pub id: u32 = 0
+    pub fd: i32 = -1
+    pub role: Role = .Free
+    /// The visitor's address, as far as the platform in front tells it.
+    pub address: str = ""
+    /// Whom that address counts as, or nothing when it is not known.
+    pub from: str = ""
+    /// When the current step takes too long.
+    pub until_ms: i64 = 0
+    /// When the socket last took bytes.
+    pub moved_ms: i64 = 0
+    pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub request: Option<relay.Request> = .None
+    pub line: relay.Line = relay.Line {}
+    /// The machine's connection that serves this one.
+    pub via: u32 = 0
+    pub answered: bool = false
+    pub gone: bool = false
+    pub tunnel: relay.Tunnel = relay.Tunnel.accepted(0)
+    pub peer: Peer = Peer {}
+    pub watched: std.sys.Interest = std.sys.Interest.empty()
+    /// Nothing is left to tell the machine about this visitor.
+    pub said_end: bool = false
+    /// The visitor knows that no more bytes come.
+    pub shut: bool = false
+}
+
+/// What the dashboard does with a machine's answer.
+@derive(Copy, Eq)
+pub enum Purpose {
+    Open
+    Phone
+    /// Into the window that another machine's web client shows.
+    Join
+    Devices
+}
+
+pub struct Asked {
+    pub conn: u32
+    pub machine: str
+    pub number: u64
+    pub purpose: Purpose
+    pub until_ms: i64
+    pub session: str
+    /// For `Join`: the machine whose window it is.
+    pub window: str = ""
+}
+
+pub struct Hub {
+    pub settings: Settings
+    pub key: str
+    pub conns: Vec<Conn> = []
+    pub free: Vec<u64> = []
+    /// Bytes that streams may still take for bigger windows, all together.
+    pub spare: u64 = 25_165_824
+    pub asks: Vec<Asked> = []
+    pub logins: Vec<Login> = []
+    /// Questions for the sign-in service, taken by the loop.
+    pub jobs: Vec<SignInJob> = []
+    pub tries: Vec<Tries> = []
+    pub now: i64
+}
+
+/// With a few to spare below 1024, how many files a process may often have open.
+pub const MAX_CONNS: u64 = 1000
+/// Machines that have not proved who they are yet, and ones that wait for their owner.
+const MAX_STRANGERS: u64 = 40
+const PROOF_MS: i64 = 15_000
+const LINK_MS: i64 = 600_000
+const HOLD_MS: i64 = 6_000
+const MAX_HELD: u64 = 64
+const ASK_MS: i64 = 20_000
+const LEAVE_MS: i64 = 2_000
+
+pub fn Hub.new(settings: Settings, seed: [u8; 32], now: i64) -> Hub { Hub { settings: settings.clone(), key: relay.public_of(seed), now } }
+
+pub fn Hub.find(h: Hub, id: u32) -> Option<u64> {
+    let i = (id & 0xffff).to_u64()
+    if i < h.conns.len() && h.conns[i].id == id && h.conns[i].role != .Free { .Some(i) } else { .None }
+}
+
+pub fn Hub.open(mut h: Hub, fd: i32) -> u64 {
+    let i = h.free.pop() ?? h.conns.len()
+    if i == h.conns.len() { h.conns.push(Conn { id: i.to_u32() }) }
+    // The upper half changes with every use, so a late frame never reaches the next visitor.
+    let id = ((((h.conns[i].id >> 16) + 1) & 0xffff) << 16) | i.to_u32()
+    h.conns[i] = Conn { id, fd, role: .Fresh, until_ms: h.now + 10_000, moved_ms: h.now }
+    i
+}
+
+/// Forgets a connection whose socket is closed, and tells whoever it was connected to.
+pub fn Hub.close(mut h: Hub, mut b: Book, i: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let id = h.conns[i].id
+    match h.conns[i].role {
+        .Through => h.leave(i, relay.RESET_GONE)
+        .Machine => h.machine_left(mut b, i)
+        _ => ()
+    }
+    h.asks = h.asks.filter { a => a.conn != id }
+    h.conns[i] = Conn { id }
+    h.free.push(i)
+}
+
+/// Lets go of the machine that serves a visitor.
+pub fn Hub.leave(mut h: Hub, i: u64, code: u8) {
+    if h.conns[i].role != .Through { return }
+    let done = h.conns[i].line.wrote_all && h.conns[i].said_end
+    if h.find(h.conns[i].via) is .Some(m) && !done {
+        let now = h.now
+        h.conns[m].tunnel.send(.Reset { stream: h.conns[i].id, code }, now)
+    }
+    h.spare += h.conns[i].line.extra()
+    h.conns[i].role = .Leaving
+    h.conns[i].until_ms = h.now + LEAVE_MS
+}
+
+/// Ends a visitor's connection in the middle of an answer, so that it does not look complete.
+pub fn Hub.cut(mut h: Hub, i: u64, code: u8) {
+    h.leave(i, code)
+    h.conns[i].gone = true
+}
+
+/// The machine with this key, when it is connected.
+pub fn Hub.online(h: Hub, key: str) -> Option<u64> { h.conns.find_index(|c| c.role == .Machine && c.peer.step == .Ready && c.peer.key == key && !c.tunnel.closing && !c.gone) }
+
+// ---- answers from the relay itself ----
+
+fn security_fields() -> Vec<relay.Field> {
+    [
+        relay.Field { name: "cache-control", value: "no-store" }
+        relay.Field { name: "content-security-policy", value: "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'" }
+        relay.Field { name: "x-frame-options", value: "DENY" }
+        relay.Field { name: "x-content-type-options", value: "nosniff" }
+        relay.Field { name: "referrer-policy", value: "same-origin" }
+        relay.Field { name: "cross-origin-opener-policy", value: "same-origin" }
+        relay.Field { name: "cross-origin-resource-policy", value: "same-origin" }
+        relay.Field { name: "permissions-policy", value: "camera=(), microphone=(), geolocation=()" }
+    ]
+}
+
+/// Answers a visitor and ends the connection.
+pub fn Hub.answer(mut h: Hub, i: u64, page: Page) {
+    let r = relay.Reply { status: page.status, length: .Some(page.body.len()), fields: security_fields() }
+    r.fields.push(relay.Field { name: "content-type", value: page.kind.clone() })
+    if h.settings.secure { r.fields.push(relay.Field { name: "strict-transport-security", value: "max-age=31536000" }) }
+    for f in page.fields {
+        // The page's own rule replaces the usual one.
+        r.fields = r.fields.filter { x => x.name != f.name || f.name == "set-cookie" }
+        r.fields.push(f.clone())
+    }
+    relay.write_reply(mut h.conns[i].line.out.bytes, r, false)
+    let head = match h.conns[i].request { .Some(req) => req.method == "HEAD", .None => false }
+    if !head { h.conns[i].line.out.bytes.push_str(page.body) }
+    h.conns[i].role = .Leaving
+    h.conns[i].until_ms = h.now + LEAVE_MS
+}
+
+// ---- a request arrives ----
+
+/// Reads a visitor's first bytes until its request is complete.
+pub fn Hub.arrived(mut h: Hub, mut b: Book, i: u64, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    h.conns[i].rx.push_bytes(bytes)
+    if h.conns[i].role == .Form { h.form_arrived(mut b, i); return }
+    match relay.parse_request(h.conns[i].rx.view_of()) {
+        .More => ()
+        .Refused(status) => h.answer(i, plain(status, "This request cannot be read."))
+        .Done { head, used } => {
+            h.conns[i].rx.consume(used)
+            if h.settings.address_header != "" && relay.field(head.fields, h.settings.address_header) is .Some(list) {
+                // The last entry comes from the platform in front, earlier ones from anyone.
+                let parts = std.text.split(list, ",")
+                h.conns[i].address = parts[parts.len() - 1].trim().clone()
+                h.conns[i].from = network_of(h.conns[i].address)
+            }
+            let r = head.clone()
+            r.fields = r.fields.filter { f => !relay.is_origin_claim(f.name) }
+            h.conns[i].request = .Some(r)
+            h.route(mut b, i, head)
+        }
+    }
+}
+
+fn path_of(target: str) -> str { std.text.split(target, "?")[0].clone() }
+
+fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let path = path_of(r.target)
+    if path == "$INSIDE/health" { h.answer(i, plain(200, "ok")); return }
+    if h.crowded(i) || !h.may_try(i, r.method, path) { h.answer(i, too_many()); return }
+    if path == INSIDE || path.starts_with("$INSIDE/") {
+        if path == "$INSIDE/attach" && r.upgrade && r.host == h.settings.domain { h.greet(i, r); return }
+        if r.host == h.settings.domain { h.dashboard(mut b, i, r, path); return }
+        h.answer(i, plain(404, "Nothing here."))
+        return
+    }
+    if h.settings.shared {
+        if r.host != h.settings.domain { h.answer(i, plain(421, "This name is not served here.")); return }
+        if b.machines.is_empty() { h.answer(i, redirect("${h.settings.base()}/")); return }
+        h.toward(mut b, i, 0)
+        return
+    }
+    if r.host == h.settings.domain { h.dashboard(mut b, i, r, path); return }
+    let tail = ".${h.settings.domain}"
+    let label = if r.host.ends_with(tail) { r.host[0..r.host.len() - tail.len()].clone() } else { "" }
+    if b.labelled(label) is .Some(m) { h.toward(mut b, i, m) } else { h.answer(i, plain(421, "This name is not served here.")) }
+}
+
+/// Sends a visitor to a machine, or waits a moment when it has just left.
+fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
+    if h.online(b.machines[m].key) is .Some(at) { h.connect(i, at); return }
+    let held: u64 = 0
+    for c in h.conns { if c.role == .Held { held += 1 } }
+    if h.now - b.machines[m].seen_ms < HOLD_MS && held < MAX_HELD {
+        h.conns[i].role = .Held
+        h.conns[i].until_ms = h.now + HOLD_MS
+        return
+    }
+    h.offline(b, i, m, false)
+}
+
+fn Hub.offline(mut h: Hub, b: Book, i: u64, m: u64, running: bool) {
+    let page = wants_page(h.conns[i].request)
+    let answer = if page { Page { status: 503, body: offline_page(b.machines[m].title, "${h.settings.origin()}${h.settings.base()}", running) } } else { plain(503, "The computer behind this address cannot be reached right now.") }
+    // Its page is under the machine's name, so the style comes from there too.
+    answer.fields.push(relay.Field { name: "retry-after", value: "5" })
+    if page { answer.fields.push(relay.Field { name: "refresh", value: "5" }) }
+    h.answer(i, answer)
+}
+
+fn wants_page(r: Option<relay.Request>) -> bool {
+    match r { .Some(q) => q.method == "GET" && !q.upgrade && (relay.field(q.fields, "accept") ?? "").contains("text/html"), .None => false }
+}
+
+/// Keeps the dashboard's cookies away from machines.
+fn without_own_cookies(fields: Vec<relay.Field>) -> Vec<relay.Field> {
+    let out: Vec<relay.Field> = []
+    for f in fields {
+        if f.name != "cookie" { out.push(f.clone()); continue }
+        let kept: Vec<str> = []
+        for part in std.text.split(f.value, ";") { if !part.trim().starts_with(COOKIE_PREFIX) { kept.push(part.trim().clone()) } }
+        if !kept.is_empty() { out.push(relay.Field { name: "cookie", value: std.text.join(kept, "; ") }) }
+    }
+    out
+}
+
+fn Hub.connect(mut h: Hub, i: u64, m: u64) {
+    let r = h.conns[i].request.clone() ?? return
+    r.fields = without_own_cookies(r.fields)
+    let now = h.now
+    let id = h.conns[i].id
+    h.conns[m].tunnel.send(.Open { stream: id, request: r.clone(), client: h.conns[i].address.clone() }, now)
+    h.conns[i].role = .Through
+    h.conns[i].via = h.conns[m].id
+    h.conns[i].line.stream = id
+    h.conns[i].line.live = r.upgrade
+    h.conns[i].line.reads(if r.upgrade { .Open } else { relay.Shape.of(r.length) })
+    if r.expects_continue && r.length > 0 { h.conns[i].line.out.bytes.push_str("HTTP/1.1 100 Continue\r\n\r\n") }
+    let early = std.mem.take(mut h.conns[i].rx)
+    h.from_visitor(i, early.view_of())
+}
+
+/// Passes on what a visitor sends.
+pub fn Hub.from_visitor(mut h: Hub, i: u64, bytes: [u8]) {
+    let fed: Result<(), relay.Broken> = try h.conns[i].line.feed(bytes)
+    if fed is .Err(_) { h.cut(i, relay.RESET_BROKEN) }
+}
+
+// ---- what machines send ----
+
+/// Drops what a machine must not do to its visitors' browsers: cookies for its neighbours, and
+/// ones that pass for the dashboard's.
+fn safe_fields(fields: Vec<relay.Field>) -> Vec<relay.Field> {
+    let out: Vec<relay.Field> = []
+    for f in fields {
+        if f.name != "set-cookie" { out.push(f.clone()); continue }
+        if f.value.trim().starts_with(COOKIE_PREFIX) { continue }
+        let parts = std.text.split(f.value, ";")
+        let kept = parts.filter { p => !std.text.ascii_lower_str(p.trim().clone()).starts_with("domain") }
+        out.push(relay.Field { name: "set-cookie", value: std.text.join(kept, ";") })
+    }
+    out
+}
+
+pub fn Hub.from_machine(mut h: Hub, mut b: Book, m: u64, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let now = h.now
+    let frames = h.conns[m].tunnel.receive(bytes, now)
+    for f in frames {
+        if h.conns[m].role != .Machine || h.conns[m].tunnel.closing { return }
+        match f {
+            .Say(word) => h.heard(mut b, m, word)
+            _ => if h.conns[m].peer.step == .Ready { h.stream_frame(mut b, m, f) } else { h.conns[m].gone = true }
+        }
+    }
+    if h.conns[m].tunnel.broken is .Some(why) {
+        std.sys.Stdio.eprintln("A machine's connection broke the protocol: $why.")
+        h.conns[m].gone = true
+    }
+}
+
+/// The visitor of a stream, if this machine serves it.
+fn Hub.visitor(h: Hub, m: u64, stream: u32) -> Option<u64> {
+    let i = h.find(stream) ?? return .None
+    if h.conns[i].role == .Through && h.conns[i].via == h.conns[m].id { .Some(i) } else { .None }
+}
+
+fn Hub.stream_frame(mut h: Hub, mut b: Book, m: u64, f: relay.Frame) {
+    match f {
+        .Head { stream, reply } => {
+            let i = h.visitor(m, stream) ?? return
+            let r = h.conns[i].request.clone() ?? return
+            if h.conns[i].answered || (reply.upgrade && !r.upgrade) { h.cut(i, relay.RESET_BROKEN); return }
+            h.conns[i].answered = true
+            let answer = reply.clone()
+            answer.fields = safe_fields(reply.fields)
+            let body = relay.has_body(r.method, reply.status) || reply.upgrade
+            let chunks = body && !reply.upgrade && reply.length is .None && !r.old
+            h.conns[i].line.writes(chunks, if !body { 0 } else { reply.length ?? relay.UNKNOWN })
+            relay.write_reply(mut h.conns[i].line.out.bytes, answer, chunks)
+            // A refused upgrade is an ordinary answer.
+            if r.upgrade && !reply.upgrade { h.conns[i].line.reads(.Nothing) }
+        }
+        .Data { stream, bytes, .. } => {
+            let i = h.visitor(m, stream) ?? return
+            let put: Result<(), relay.Broken> = if h.conns[i].answered { try h.conns[i].line.put(bytes.view_of()) } else { .Err(relay.Broken { why: "a body before its head" }) }
+            if put is .Err(_) { h.cut(i, relay.RESET_BROKEN) }
+        }
+        .End { stream } => {
+            let i = h.visitor(m, stream) ?? return
+            h.conns[i].said_end = !h.conns[i].line.has_more() && h.conns[i].line.read_all
+            if h.conns[i].answered && h.conns[i].line.finish() { h.leave(i, relay.RESET_GONE) } else { h.cut(i, relay.RESET_BROKEN) }
+        }
+        .Reset { stream, code } => {
+            let i = h.visitor(m, stream) ?? return
+            h.conns[i].said_end = true
+            h.conns[i].line.wrote_all = true
+            let before = !h.conns[i].answered
+            h.leave(i, code)
+            if !before { h.conns[i].gone = true; return }
+            let at = b.machine(h.conns[m].peer.key)
+            if code == relay.RESET_NO_SERVER && at is .Some(k) { h.offline(b, i, k, true) } else { h.answer(i, plain(502, "The computer behind this address did not answer.")) }
+        }
+        .Credit { stream, more } => { if h.visitor(m, stream) is .Some(i) { h.conns[i].line.credited(more) } }
+        _ => { h.conns[m].gone = true }
+    }
+}

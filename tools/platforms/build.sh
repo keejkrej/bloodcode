@@ -37,7 +37,7 @@ mkdir -p "$(dirname "$out")"
 cd "$root"
 # A store of its own per target lets builds for two targets, and work on this one, run side by side.
 if [ "${3:-}" = driver ]; then
-    "$root/server/schema/driver/build.sh" "$root/.blood/driver-$target" "$out" --target "$triple"
+    "$root/server/schema/driver/build.sh" "$root/out/driver-$target" "$out" --target "$triple"
 else
     blood --db "${BLOODCODE_DB:-$root/.blood/store-$target}" build server --target "$triple" -o "$out"
 fi

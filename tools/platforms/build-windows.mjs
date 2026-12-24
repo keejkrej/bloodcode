@@ -79,7 +79,9 @@ const change = (name, from, to) => {
   if (!from.test(text)) stop(`${name} is not as this script knows it: ${from}`);
   fs.writeFileSync(path.join(copy, name), text.replace(from, to));
 };
-const text = fs.readFileSync(path.join(root, "workspace.blood"), "utf8").replace(/members: \[[^\]]*\]/, 'members: ["wire", "sqlite", "server"]').replace(/toolchain: "[^"]*"/, `toolchain: "${BLOOD}"`);
+const text = fs.readFileSync(path.join(root, "workspace.blood"), "utf8").replace(/members: \[[^\]]*\]/, 'members: ["wire", "sqlite", "server"]').replace(/toolchain: "[^"]*"/, `toolchain: "${BLOOD}"`)
+  // The relay is not in this copy, and with it go the grants for tls that http needs.
+  .replace("grants: [", 'grants: [ Grant { via: ["http", "tls"], caps: [.Fs] }, Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }');
 fs.writeFileSync(path.join(copy, "workspace.blood"), text);
 fs.copyFileSync(path.join(here, "windows-package.lock"), path.join(copy, "package.lock"));
 // Windows has no SQLite to link with, so it is compiled in.

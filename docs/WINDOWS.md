@@ -91,7 +91,8 @@ the step by hand.
 | 10 | A setup script for new worktrees | `orch/setup_script.blood` | Its exit code arrives, also with `exit 3`, quotes and several lines. |
 | 11 | `--lan` (firewall, see above) | `cli/lan.blood`, `platform/windows.blood` | The address and adapter name; a caller from outside private networks is closed at once. |
 | 12 | `t3 up`, `t3 status`, `t3 project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. |
-| 13 | A home on another drive, with blanks, umlauts, over 260 characters | `platform/paths.blood` | |
+| 13 | Scheduled tasks: next run, a gate script, the time zone shown | `orch/schedule.blood`, `platform/windows_path.blood` | Gate scripts run in `cmd.exe`, as the original's do. The zone's name comes from `icu.dll`; without it `UTC` is shown, though times stay right. |
+| 14 | A home on another drive, with blanks, umlauts, over 260 characters | `platform/paths.blood` | |
 
 Things only a real machine can settle:
 

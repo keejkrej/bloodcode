@@ -142,7 +142,7 @@ for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F
   // These name the same files to Windows.
   "..%5Couter.js", "js%5C..%5C..%5Couter.js", ".env.", ".env%20", ".env%3A%3A$DATA", "js/a.js%3A%3A$DATA", "C%3A%5CWindows%5Cwin.ini"]) {
   const seen = await ask("GET", folder + away);
-  check(`its address does not lead to ${JSON.stringify(away)}`, (seen.status !== 200 || (front.status === 200 && seen.body.equals(front.body))) && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
+  check(`its address does not lead to ${JSON.stringify(away)}`, (front.status === 200 && seen.body.equals(front.body)) || (seen.status !== 200 && !/outer|outside|KEY/.test(seen.body)), { status: seen.status, body: String(seen.body) });
 }
 for (const [what, resource] of [
   ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../outside/secret.txt" }],

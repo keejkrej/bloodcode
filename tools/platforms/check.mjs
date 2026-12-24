@@ -206,6 +206,16 @@ check(windows ? "a terminal runs PowerShell on a console" : "a terminal runs a s
 await call("terminal.write", { ...at, data: `${windows ? `ping -n ${nap} 127.0.0.1` : `sleep ${nap}`}\r` });
 check("the program in a terminal is noticed", await until(() => JSON.stringify(metadata.got).toLowerCase().includes(`"${program}"`)), metadata.got);
 
+// Most people start a server from a terminal, which stops a program behind it that reaches for it: the shell asked for PATH.
+const inner = { ...at, terminalId: "two" };
+await call("terminal.open", { ...inner, cwd: repo, cols: 80, rows: 24 });
+await call("terminal.write", { ...inner, data: `${windows ? "& " : ""}'${binary}' serve --host 127.0.0.1 --port ${port + 1} --base-dir '${path.join(root, "inner")}'\r` });
+const from = Date.now();
+check("a server started in a terminal answers", await until(() => answers(port + 1), 20000));
+console.log(`     after ${Date.now() - from} ms`);
+await call("terminal.write", { ...inner, data: "\x03" });
+check("and ends on Ctrl+C", await until(async () => !(await answers(port + 1))));
+
 // Names that differ only in case are two files on most Linux file systems.
 if (linux) {
   const names = ["Case.txt", "case.txt"];
