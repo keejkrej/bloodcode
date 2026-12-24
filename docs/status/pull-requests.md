@@ -31,6 +31,7 @@ account can be reached even when a stand-in is missing.
 | Linking by address; opening on the host, copying the address, unlinking, waking the agent on news | Linking live; the rest in tests |
 | Reading one: description, checks, reviewers, labels, commits, conversation with remarks on lines | Live, except the conversation, which has tests |
 | Its changes, in the diff panel, a page of files at a time | Live; pages in tests |
+| Discard old responses on refresh or reopen. Allow remarks on lines only for changes verified against the displayed commit. | Client and headless panel tests, local stand-in for the host. No live verification of the new diff fields. |
 | Making one: commits what is open, onto a new branch when on the default one, pushes and creates | Live: one order, on its own pushed branch, linked to the thread |
 | An open pull request is brought up to date with "Push" | Tests |
 | Nothing is sent twice: not after a double press, a lost socket or a reload. A lost answer is said to be unknown | Tests; the reload live |
@@ -64,6 +65,13 @@ A remark on a line belongs to the commit whose changes were on screen. After new
 may be elsewhere; it stays in the list with its text, to copy or remove. A plain comment does not take remarks along, and
 the panel says so. What was begun is in the file of the drafts (`bloodcode-drafts.json`, in the browser its own storage),
 apart from the official client's.
+
+The desktop asks for each page with `expectedHeadSha`. The server keys its cache by that revision,
+compares the two commit IDs for the whole diff, and replies with `headSha`. For large changes it reads
+the numbered list of files instead. That endpoint takes no revision, so the server checks both commits
+before and after each read and includes the base in the next cursor. A change and immediate reversal
+during that one read could escape detection. Requests without `expectedHeadSha` keep the old response
+shape. Changes from servers that omit `headSha` remain readable, with line reviews disabled.
 
 ## Missing compared with the original
 
