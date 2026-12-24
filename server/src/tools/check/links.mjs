@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLab, official } from "./lab.mjs";
 import { farAgent } from "./far.mjs";
-import { check, finish, until } from "../../../../tools/test-server.mjs";
+import { check, finish, pause, until } from "../../../../tools/test-server.mjs";
 
 const [binary, given = "4491"] = process.argv.slice(2);
 if (!binary) throw new Error("usage: node links.mjs T3 [PORT]");
@@ -87,6 +87,45 @@ async function run(t3, port) {
     const news = await until(async () => { const w = await cursor(asked.threadId, none); return w.pendingQuestionRequestIds && w; }, 15_000);
     keep("a question comes", [news && news.pendingQuestionRequestIds.length, news?.timedOut, news?.status]);
 
+    // A thread that moves here, and every way to get more by it.
+    const source = { environmentId: "far-env", threadId: "far:thread", handoffId: "m1" };
+    const move = { source, projectId: "p", title: "Moved", modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, messages: [{ role: "user", text: "Hello", createdAt: "2026-01-01T10:00:00+02:00" }, { role: "assistant", text: "Hi", createdAt: "2026-01-01T08:00:01Z" }] };
+    const bundle = (attachmentId) => ({ attachmentId, branch: null, tip: "a".repeat(40), snapshot: "b".repeat(40) });
+    const bring = (far, more = {}) => far.call("t3_thread_import", { ...move, ...more });
+    const upload = (far, size = 4) => far.call("t3_attachment_prepare_upload", { upload: { type: "file", name: "x.bundle", mimeType: "application/x-git-bundle", sizeBytes: size } });
+    const own = await lab.agent("asker");
+    keep("an agent here has no import", [(await own.ask("tools/list")).result.tools.some((t) => t.name === "t3_thread_import"), !!(await bring(own)).refused]);
+    keep("a link lists it", (await full.ask("tools/list")).result.tools.some((t) => t.name === "t3_thread_import"));
+    keep("a reader brings nothing", await bring(reader));
+    keep("a reader uploads nothing", await upload(reader).then((u) => u.failed ?? Object.keys(u).sort()));
+    keep("a date that is none", await bring(edits, { messages: [{ role: "user", text: "x", createdAt: "soon" }] }));
+    keep("no project", await bring(edits, { projectId: undefined }));
+    keep("no such project", await bring(edits, { projectId: "nope" }));
+    keep("no such provider", await bring(edits, { modelSelection: { instanceId: "nope", model: "x" } }));
+    keep("wider than its link", await bring(edits, { runtimeMode: "full-access" }));
+    keep("branches without files", await bring(edits, { subagentBranches: [{ branch: "t3code/moved/x/1-y", commit: "a".repeat(40) }] }));
+    keep("files that are no upload", await bring(edits, { bundle: bundle("../../etc/passwd") }));
+    keep("files nobody announced", await bring(edits, { bundle: bundle("pending-0f8fad5b-d9cb-469f-a165-70867728950e-bundle") }));
+    const mine = await upload(edits);
+    keep("an address to upload to", [Object.keys(mine).sort(), /^\/api\/attachments\/upload\//.test(mine.relativeUrl)]);
+    keep("not uploaded yet", await bring(edits, { bundle: bundle(mine.attachmentId) }));
+    keep("another link's upload", [await bring(full, { bundle: bundle(mine.attachmentId) }), await full.call("t3_attachment_discard", { attachmentId: mine.attachmentId })]);
+    const sent = await upload(edits);
+    keep("uploaded", (await fetch(`${origin}${sent.relativeUrl}`, { method: "POST", headers: { "content-type": "application/x-git-bundle" }, body: "nope" })).status);
+    keep("no bundle at all", JSON.parse((await bring(edits, { bundle: bundle(sent.attachmentId) })).failed ?? "{}").code);
+    keep("its upload is gone", await bring(edits, { bundle: bundle(sent.attachmentId) }));
+    const spare = await upload(edits);
+    keep("discarded", [await edits.call("t3_attachment_discard", { attachmentId: spare.attachmentId }), await edits.call("t3_attachment_discard", { attachmentId: spare.attachmentId })]);
+    const came = keep("it arrives", await bring(edits));
+    keep("it arrives once", await bring(edits, { continuationPrompt: "SAY on" }));
+    keep("over another link", await bring(full));
+    const guest = await lab.settled(came.threadId, (p) => p.runs.at(-1)?.status === "completed");
+    keep("what arrived", [guest.thread.runtimeMode, guest.thread.linkOrigin?.access, guest.thread.worktreePath, guest.messages.map((m) => [m.role, m.text, m.createdBy, m.runId !== null, m.runId === null && m.createdAt])]);
+    await lab.command(came.threadId, "thread.runtime-mode.set", { runtimeMode: "full-access" });
+    keep("made wider here since", await bring(edits, { continuationPrompt: "SAY more" }).then((r) => [r.created, r.threadId === came.threadId, r.failed]));
+    await pause(300);
+    keep("nothing more ran", (await lab.read(came.threadId)).runs.length);
+
     // After the owner ends its session, nothing works any more.
     const revoke = await fetch(`${origin}/oauth/mcp/revoke`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: `token=${encodeURIComponent(edits.token)}` });
     keep("revoked", revoke.status);
@@ -110,6 +149,6 @@ function farAgentWait(origin, token) {
 }
 
 const [ours, theirs] = await Promise.all([run(binary, given), run(official, String(Number(given) + 1))]);
-const plain = (x) => JSON.stringify(x ?? null).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/ Thread ids belong to one environment.*?takes one\./g, "").replace(/(thread|message|run):[^" ]*/g, "$1:ID");
+const plain = (x) => JSON.stringify(x ?? null).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/ Thread ids belong to one environment.*?takes one\./g, "").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME").replace(/(thread|message|run):[^" ]*/g, "$1:ID");
 for (const key of new Set([...Object.keys(ours), ...Object.keys(theirs)])) check(key, plain(ours[key]) === plain(theirs[key]), `\n     ours   ${plain(ours[key]).slice(0, 700)}\n     theirs ${plain(theirs[key]).slice(0, 700)}`);
 finish(mkdtempSync(join(tmpdir(), "t3-check-")));
