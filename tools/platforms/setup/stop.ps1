@@ -19,7 +19,7 @@ public static void Close(uint wanted) { // WM_CLOSE to each window without an ow
   EnumWindows((w, d) => { uint p; GetWindowThreadProcessId(w, out p); if (p == wanted && GetWindow(w, 4) == IntPtr.Zero) PostMessageW(w, 0x0010, IntPtr.Zero, IntPtr.Zero); return true; }, IntPtr.Zero);
 }
 '@
-$apps = @($running | Where-Object { $_.Path -like "$inside`app\*" })
+$apps = @($running | Where-Object { $_.Path.StartsWith("${inside}app\", [StringComparison]::OrdinalIgnoreCase) })
 $apps | ForEach-Object { [BloodcodeSetup.Win]::Close([uint32]$_.Id) }
 if ($apps) { for ($i = 0; $i -lt 60 -and (Find-Running); $i++) { Start-Sleep -Milliseconds 250 } }
 if ($Force) {
