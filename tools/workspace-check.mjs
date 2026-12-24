@@ -122,9 +122,11 @@ const folder = site.relativeUrl.replace(/index\.html$/, "");
 const page = await ask("GET", site.relativeUrl);
 check("a page opens in a sandbox", page.status === 200 && /^sandbox /.test(page.headers["content-security-policy"]), page.headers);
 check("its script loads", (await ask("GET", `${folder}js/a.js`)).body.toString() === "1");
+// A server with a web client answers an address it does not know with the client's page.
+const front = await ask("GET", "/");
 for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F..%2Fouter.js", "js/secret.js", ".env", "%2Fetc%2Fhosts", "js/a.js%00", ""]) {
   const seen = await ask("GET", folder + away);
-  check(`its address does not lead to ${JSON.stringify(away)}`, seen.status !== 200 && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
+  check(`its address does not lead to ${JSON.stringify(away)}`, (seen.status !== 200 || (front.status === 200 && seen.body.equals(front.body))) && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
 }
 for (const [what, resource] of [
   ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../secret.txt" }],
