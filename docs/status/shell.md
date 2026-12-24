@@ -19,8 +19,13 @@ desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48904 out/chat       # 
 desktop/src/shell/work_check.sh out/t3desktop T3_PROGRAM 48905 out/work       # queue, steer, live output; a few turns
 desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48907 out/past launch   # worktree launches, no model
 desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past     # changes, rewinds, pictures, no model
+desktop/src/shell/preview_check.sh out/t3desktop 48909 out/preview               # the browser panel and a test page, 30 s
+desktop/src/shell/voice_check.sh out/t3desktop out/voice                         # dictation, reading aloud; silent, 10 s
 desktop/bundle                                              # out/T3 Code (Blood).app
 ```
+
+No check shows its window: with any `--*-test` flag `native_quiet.m` keeps the app out of the Dock and
+in the background, with a clear window behind all others, and the check fails if a person could see it.
 
 The checks need absolute paths. `work_check.sh` fails when a command's output shows only after the command
 has ended.
@@ -45,6 +50,23 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `t3code://` links, which screens exist, dropped files and small pictures.
 
+- Themes: `desktop/src/theme` has the palettes, their JSON, contrast and the VS Code import, without I/O;
+  `themes.blood` picks and edits, `paint.blood` makes the window's, the code's and the terminal's
+  colors from one theme, `themes_io.blood` reads and writes files.
+- Browser panel: `preview.blood` (tabs, addresses, news), `preview_view.blood`, `preview_io.blood`, and
+  `native_preview.m` with a `WKWebView` for each tab, laid over the window's own view. Pages get no
+  script handler, http and https only, no camera, microphone or downloads. Cookies are in a store of
+  our own (macOS 14), and checks keep none.
+- Agents in the browser panel: `App.browse(BrowseAsk { id, thread_id, tab, act })` in `browse.blood`, with
+  the answer in `App.browsed` under the same id. It can list tabs, open, go back, forward and reload,
+  take a snapshot, click, type, evaluate and make a picture. It works only in tabs of that thread. A
+  page nobody looks at is woken behind the window for half a minute.
+- Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
+  `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
+  the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
+  the system voice writes into memory.
+- In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
+
 ## Works
 
 | What | Checked how |
@@ -66,6 +88,13 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
+| Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
+| Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
+| Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
+| `file:`, `mailto:`, redirects to a file and downloads are refused; the page finds nothing of the app and brings no cookies | Real window, test page |
+| An agent's snapshot, click, typing, script and picture, also in a page nobody sees | Real window, test page |
+| Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
+| Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |
 
@@ -73,6 +102,11 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 - The app opened from the bundle, and a link that starts the app: both would register the scheme here.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
+
+- Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
+  microphone), real speech, a denied permission, a missing dictation language, and how reading sounds.
+- The browser panel on a screen: how the page sits in its place, the menu and palette over it, dialogs
+  of a page, trackpad gestures, and cookies after a restart. Dev servers found by a real server.
 
 ## Missing compared with the original
 
@@ -86,11 +120,17 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   which the model does not carry.
 - Links: `new` and `pair` links only say they are not available. Copied links use `t3code://`; the
   original copies a web link.
-- Themes other than the default one. The light, dark or system choice is kept in our own
-  `userdata/bloodcode-shell.json`, because the original keeps it in the browser's storage.
+- Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
+  and own themes are kept in our own files, because the original keeps them in the browser's storage.
+- Browser: nothing connects `App.browse` to the server yet, so agents cannot reach it. Not there: find on
+  the page, the device toolbar, picking elements and notes for the agent, recordings, picture in picture,
+  profiles, `prompt()` dialogs, downloads, and tabs after a restart.
+- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
+  voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
+  recording without sending it.
 - Settings can store switches and choices for features that do not exist here yet. Other values are
   shown as stored. Keys we do not know are never dropped.
-- Commands for missing features (preview and others) have no effect, and their
+- Commands for missing features (`preview.find` and others) have no effect, and their
   keys stay free.
 - Closing the window quits the app. That a window was maximized is not remembered, only its size.
 
