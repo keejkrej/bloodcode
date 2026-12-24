@@ -5,6 +5,9 @@ namespace t3.orch
 
 pub enum Mail {
     Call { tag: str, payload: str, to: t3.core.Target }
+    /// A client watches a thread, or the thread list. Its first items were read when `sequence` was
+    /// the newest event; `frame` holds them.
+    Watch { to: t3.core.Target, thread: str, input: J, sequence: i64, frame: str }
     /// The client dropped this request, or everything it had when `request` is empty.
     Cancel { to: t3.core.Target }
     Event(t3.core.ProviderEvent)
@@ -97,7 +100,22 @@ pub fn handle(o: Orchestration, git: t3.vcs.Git, tag: str, payload: str, to: t3.
             let _ = o.mail.send(.Cancel { to: to.clone() })
             .Unknown
         }
-        "orchestration.subscribeShell" | "orchestration.subscribeThread" | "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "projects.mutate" => {
+        "orchestration.subscribeShell" | "orchestration.subscribeThread" => {
+            let input = J.stored(payload)
+            let thread = if tag == "orchestration.subscribeThread" { input.str_or("threadId", "") } else { "" }
+            let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => return .Fail(watch_error(thread, .Store { message: e.message.clone() })) }
+            hold_still(db)
+            let opened = try { if thread.len() > 0 { open_thread(db, input)? } else { open_shell(db, input, iso(now_ms()))? } }
+            sqlite.Db.close(move db)
+            match opened {
+                .Ok(first) => {
+                    let _ = o.mail.send(.Watch { to: to.clone(), thread, input, sequence: first.sequence, frame: wire.rpc.chunk(to.request, J.Arr(first.items.clone()).text()) })
+                    .Streaming
+                }
+                .Err(e) => .Fail(watch_error(thread, e))
+            }
+        }
+        "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "projects.mutate" => {
             let _ = o.mail.send(.Call { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
             .Streaming
         }
@@ -137,6 +155,10 @@ pub fn handle(o: Orchestration, git: t3.vcs.Git, tag: str, payload: str, to: t3.
         }
         _ => .Unknown
     }
+}
+
+fn watch_error(thread: str, e: ReadError) -> str {
+    if thread.len() > 0 { thread_error(thread, "Failed to load orchestration V2 thread $thread", e) } else { shell_error("Failed to load the thread list", e) }
 }
 
 /// Answers `GET /api/orchestration/…` and `GET /api/projects`. The caller has checked who asks.
@@ -230,6 +252,7 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
             take_events(db, mut s, mut events, ways)
             match m {
                 .Call { tag, payload, to } => answer_call(db, mut s, tag, payload, to, ways)
+                .Watch { to, thread, input, sequence, frame } => begin_watching(db, mut s, Viewer { to: to.clone(), thread: thread.clone(), input: input.clone(), sent: sequence }, frame, ways)
                 .Ask { id, tag, payload } => {
                     let reply = take_command(db, mut s, tag, J.stored(payload), ways)
                     let _ = door.answers.send(Answer { id, reply })
@@ -379,23 +402,30 @@ fn list_changes(db: sqlite.Db, tx: Tx) -> Vec<J> needs { sqlite.Raw } fails { Re
     out
 }
 
+/// Sends a new viewer its first items and what was stored since they were read. From here on it
+/// hears of every transaction, so nothing falls in between and nothing comes twice.
+fn begin_watching(db: sqlite.Db, mut s: State, v: Viewer, first: str, ways: Ways) needs { sqlite.Raw } {
+    let next = v.clone()
+    let missed = try {
+        next.sent = std.num.max(v.sent, latest_sequence(db)?)
+        if next.sent == v.sent { [] } else if v.thread.len() > 0 { thread_events(db, v.thread, v.sent, next.sent)? } else { shell_changes(db, v.sent)? }
+    }
+    match missed {
+        .Err(e) => { let _ = ways.clients.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.failure(v.to.request, watch_error(v.thread, e)) }) }
+        .Ok(found) => {
+            let _ = ways.clients.send(t3.core.Frame { to: v.to.clone(), text: first.clone() })
+            let items = found.clone()
+            if v.thread.len() == 0 { for item in mut items { compact_item(mut item, compaction(v.input)) } }
+            if items.len() > 0 { let _ = ways.clients.send(t3.core.Frame { to: v.to.clone(), text: wire.rpc.chunk(v.to.request, J.Arr(items).text()) }) }
+            s.viewers.push(next)
+        }
+    }
+}
+
 fn answer_call(db: sqlite.Db, mut s: State, tag: str, payload: str, to: t3.core.Target, ways: Ways)
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
     let input = J.stored(payload)
     let ms = now_ms()
-    if tag == "orchestration.subscribeShell" || tag == "orchestration.subscribeThread" {
-        let thread = if tag == "orchestration.subscribeThread" { input.str_or("threadId", "") } else { "" }
-        let opened = try { if thread.len() > 0 { open_thread(db, input)? } else { open_shell(db, input, iso(ms))? } }
-        match opened {
-            .Err(e) => { let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request,
-                if thread.len() > 0 { thread_error(thread, "Failed to load orchestration V2 thread $thread", e) } else { shell_error("Failed to load the thread list", e) }) }) }
-            .Ok(o) => {
-                s.viewers.push(Viewer { to: to.clone(), thread, input: input.clone(), sent: o.sequence })
-                let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr(o.items.clone()).text()) })
-            }
-        }
-        return
-    }
     if tag == "orchestration.subscribeCommandOutput" {
         if open_output(db, input, to, ways) is .Some(reader) { s.readers.push(reader.clone()) }
         return

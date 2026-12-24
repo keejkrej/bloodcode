@@ -419,6 +419,46 @@ async function turns() {
     await calm(await settled("files", (x) => x.runs.every((r) => r.status === "completed")));
     passed("editing a waiting message's files");
   }
+
+  {
+    // Whoever opens a thread or the list while a provider writes must miss nothing and see nothing twice.
+    await create("crowd");
+    const watch = (threadId) => client.stream("orchestration.subscribeThread", { threadId, requestCompletionMarker: true });
+    const first = watch("crowd");
+    ok(await send("crowd", "write a lot"));
+    const v = voice(await next("StartTurn", { thread: "crowd" }));
+    const threads = [], lists = [];
+    for (let i = 0; i < 400; i++) {
+      v.item(`c${i}`, "command_execution", "completed", { input: "seq", output: "line ".repeat(400), exitCode: 0 }, "seq");
+      if (i % 10 === 0) threads.push(watch("crowd")), lists.push(client.stream("orchestration.subscribeShell", {}));
+      if (i % 5 === 0) await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    v.say("TurnCompleted");
+    const done = await calm(await settled("crowd", (x) => x.runs[0].status === "completed", 400));
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    const all = first.items.filter((i) => i.kind === "event").map((i) => i.sequence);
+    const newest = last(all);
+    let between = 0;
+    for (const one of threads) {
+      const [snapshot, marker, ...rest] = one.items;
+      assert.equal(snapshot.kind, "snapshot");
+      assert.equal(marker.kind, "synchronized");
+      assert.deepEqual(rest.map((i) => i.sequence), all.filter((n) => n > snapshot.snapshotSequence));
+      const shown = new Set(snapshot.projection.turnItems.map((i) => i.id));
+      rest.forEach((e) => e.event.type.startsWith("turn-item.") && shown.add(e.event.payload.id));
+      assert.equal(shown.size, done.turnItems.length);
+      if (rest.length > 0) between++;
+    }
+    assert(between > 20, `only ${between} threads were opened while events came`);
+    for (const one of lists) {
+      assert.equal(one.items[0].kind, "snapshot");
+      const later = one.items.filter((i) => i.kind === "thread.updated").map((i) => i.sequence);
+      assert(later.every((n, i) => n > (i === 0 ? one.items[0].snapshot.snapshotSequence : later[i - 1])));
+      if (one.items[0].snapshot.snapshotSequence < newest) assert.equal(last(later), newest);
+    }
+    [first, ...threads, ...lists].forEach((one) => client.interrupt(one));
+    passed("opening threads and lists while events come");
+  }
 }
 
 const restart = async () => {
