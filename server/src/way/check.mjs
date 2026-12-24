@@ -63,6 +63,16 @@ const privateLabel = "private-user-host";
 fs.writeFileSync(path.join(state, "settings.json"), JSON.stringify({ environmentName: privateLabel }), { mode: 0o600 });
 let server = await serve();
 check("a new server has no relay", json("status").state === "off");
+const validRecord = fs.readFileSync(runtime);
+try {
+  const wrong = { ...JSON.parse(validRecord), origin: "http://127.0.0.1:1" };
+  fs.writeFileSync(runtime, JSON.stringify(wrong));
+  for (const command of [["project", "add", root], ["auth", "session", "revoke", "synthetic"]]) {
+    const refusal = run(...command);
+    check(command[0] + " ignores a mismatched runtime address before sending credentials",
+      refusal.status !== 0 && refusal.stderr.includes("expected local Bloodcode address"));
+  }
+} finally { fs.writeFileSync(runtime, validRecord); }
 const pending = run("auth", "pairing", "list", "--json");
 check("unattended startup neither prints nor creates a pairing credential",
   pending.status === 0 && JSON.parse(pending.stdout).length === 0
