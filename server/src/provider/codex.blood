@@ -14,6 +14,10 @@ pub struct Codex {
     priv phase: CodexPhase = .New
     priv t3_thread: str
     priv resume: Option<str> = .None
+    /// Set when no copy of the other thread could be made.
+    priv unforked: bool = false
+    /// Whether the thread to copy was taken out of Codex's archive already.
+    priv unarchived: bool = false
     /// While a thread is being rewound: the turn to keep, and the oldest one seen after it.
     priv keep: str = ""
     priv drop_from: str = ""
@@ -100,6 +104,8 @@ fn codex_reply(mut out: Out, rpc: str, result: str) { out.send.push("{\"id\":$rp
 /// Forgets what the old process knew. Call before feeding lines from a new one.
 pub fn Codex.launched(mut c: Codex) {
     c.phase = .New
+    c.unforked = false
+    c.unarchived = false
     codex_unnamed(mut c)
     c.calls.clear()
     c.strays.clear()
@@ -211,7 +217,15 @@ fn codex_load_thread(mut c: Codex, mut out: Out) {
     c.keep = t.resume_at.clone() ?? ""
     c.drop_from = ""
     if !c.keep.is_empty() && t.resume.is_some() { c.resume = t.resume.clone() }
-    if c.resume is .Some(id) {
+    let source = c.resume.clone()
+    if t.fork {
+        // The copy is cut by Codex itself, and nothing can go on in the source by mistake.
+        c.keep = ""
+        c.resume = .None
+        source = .Some(t.resume.clone() ?? "")
+        p.opt("lastTurnId", t.resume_at.clone())
+    }
+    if source is .Some(id) {
         let (policy, reviewer, _) = codex_permissions(t.runtime_mode)
         p.text("threadId", id)
         p.flag("excludeTurns", true)
@@ -219,16 +233,23 @@ fn codex_load_thread(mut c: Codex, mut out: Out) {
         p.text("approvalsReviewer", reviewer)
         // A load takes a mode, not a policy; anything but full access loads read-only.
         p.text("sandbox", if t.runtime_mode == "full-access" { "danger-full-access" } else { "read-only" })
-        codex_call(mut c, "thread/resume", p.done(), mut out)
+        codex_call(mut c, if t.fork { "thread/fork" } else { "thread/resume" }, p.done(), mut out)
     } else {
         codex_call(mut c, "thread/start", p.done(), mut out)
     }
 }
 
+fn is_compact(t: t3.core.StartTurn) -> bool { t.images.is_empty() && std.text.ascii_lower_str(t.prompt.trim().clone()) == "/compact" }
+
 fn codex_send_turn(mut c: Codex, mut out: Out) {
     let .Some(t) = c.run.clone() else { return }
     if c.stopping {
         codex_finish(mut c, .TurnInterrupted, mut out)
+        return
+    }
+    if is_compact(t) {
+        // Codex shortens the conversation itself, in a turn that it announces like any other.
+        codex_call(mut c, "thread/compact/start", "{\"threadId\":${t3.provider.js.q(c.thread)}}", mut out)
         return
     }
     let (policy, reviewer, sandbox) = codex_permissions(t.runtime_mode)
@@ -349,9 +370,10 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
             if !set.is_empty() { c.summary = set }
             codex_load_thread(mut c, mut out)
         }
-        "thread/start" | "thread/resume" => {
+        "thread/unarchive" => codex_load_thread(mut c, mut out)
+        "thread/start" | "thread/resume" | "thread/fork" => {
             let th = t3.provider.js.sub(r, "thread")
-            if method == "thread/start" { c.named = "" }
+            if method != "thread/resume" { c.named = "" }
             c.thread = t3.provider.js.text(th, "id")
             c.thread_model = t3.provider.js.opt_text(r, "model") ?? t3.provider.js.text(th, "model")
             c.resume = .Some(c.thread.clone())
@@ -412,9 +434,16 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
         // An old Codex without `config/read` still runs turns.
         "config/read" => codex_load_thread(mut c, mut out)
         "thread/name/set" => c.named = ""
-        "initialize" | "thread/start" | "thread/resume" | "thread/turns/list" | "thread/revert" | "turn/start" => {
+        "initialize" | "thread/start" | "thread/resume" | "thread/fork" | "thread/unarchive" | "thread/turns/list" | "thread/revert" | "turn/start" | "thread/compact/start" => {
+            if method == "thread/fork" && !c.unarchived && !c.stopping && is_archived(message) {
+                c.unarchived = true
+                let source = if c.run is .Some(t) { t.resume.clone() ?? "" } else { "" }
+                codex_call(mut c, "thread/unarchive", "{\"threadId\":${t3.provider.js.q(source)}}", mut out)
+                return
+            }
+            if codex_unforked(mut c, "Codex refused $method: $message", mut out) { return }
             // Without its rewind a turn must not run: the user believes the later part is gone.
-            c.phase = if method == "turn/start" { .Ready } else { .New }
+            c.phase = if method == "turn/start" || method == "thread/compact/start" { .Ready } else { .New }
             if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
                 let m = "Codex refused $method: $message"
                 out.item("${c.run_id()}:error", "error", "failed", "", failure_data("provider_error", m, .None, .None))
@@ -425,6 +454,18 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
         "turn/steer" => out.item("${c.turn}:steer:${c.next_id}", "error", "failed", "", failure_data("provider_error", "Codex did not take the message: $message", .None, .None))
         _ => {}
     }
+}
+
+fn is_archived(message: str) -> bool { message.contains(" is archived") || message.contains("codex unarchive") }
+
+/// Whether the run ended because its copy of another thread could not be made. Nothing was sent then.
+fn codex_unforked(mut c: Codex, message: str, mut out: Out) -> bool {
+    let forks = if c.run is .Some(t) { t.fork } else { false }
+    if !forks || c.phase is .Ready || c.stopping { return false }
+    c.phase = .New
+    c.unforked = true
+    codex_finish(mut c, .ForkFailed { message: message.clone() }, mut out)
+    true
 }
 
 /// Ends the run: settles what is still open, then reports the outcome and starts what waited.
@@ -494,7 +535,7 @@ fn codex_end_strays(mut c: Codex, r: std.json.Value, mut out: Out) {
 
 /// The process is gone. An active run cannot finish any more.
 pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
-    if c.run.is_none() { return }
+    if c.run.is_none() || codex_unforked(mut c, detail, mut out) { return }
     if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
         out.item("${c.run_id()}:error", "error", "failed", "", failure_data("transport_error", detail, .None, .Some(true)))
         codex_finish(mut c, .TurnFailed { message: detail.clone() }, mut out)

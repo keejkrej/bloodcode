@@ -1,0 +1,626 @@
+/// Runs tasks when they are due, and says how each run ended.
+///
+/// A run is noted before its message goes out and once more after, both guarded by what was read
+/// before, so a crash in between or a second server on the same home never sends a message twice.
+namespace t3.orch
+
+/// What the engine knows of the tasks between two looks at their table.
+struct Timetable {
+    /// What the variable `TZ` says. Nothing runs before it is known.
+    tz: str = ""
+    known: bool = false
+    /// The zone the stored times were planned in.
+    zone: str = ""
+    /// When to look next.
+    at: i64 = 0
+    /// Clients have not seen the newest list.
+    changed: bool = false
+    /// A thread moved on that a run waits for.
+    moved: bool = false
+    /// Threads whose turn decides how a run ended.
+    following: Vec<str> = []
+    /// Tasks whose command decides whether they run.
+    gates: Vec<str> = []
+    viewers: Vec<t3.core.Target> = []
+}
+
+/// Asks a command whether a task may run now.
+pub struct GateAsk { task: str, seen: str, began: i64, script: str, folder: str, fallback: str }
+
+const RESTARTED: str = "Run was interrupted by a server restart."
+const MISSED: str = "Missed a scheduled run because the server was not running at that time."
+const HELD: str = "A previous occurrence is held in the thread queue. Resume or remove it to run this task again."
+const BUSY: str = "Schedule task is already running."
+/// Another program may change the tasks too, so the engine looks again after this long.
+const LOOK_AGAIN: i64 = 30000
+
+fn time_at(task: J, key: str) -> Option<i64> { if task.str_at(key) is .Some(s) { parse_iso(s) } else { .None } }
+
+fn schedule_of(task: J) -> J { task.copy_at("schedule") ?? .Null }
+
+/// The next run of a task as it is stored.
+fn next_text(task: J, now: i64, due: Option<i64>) -> Option<str> needs { std.sys.Clock } { iso_of(planned(task, now, due, { t => zone_here(t) })) }
+
+fn next_after(task: J, now: i64, due: Option<i64>) -> Option<str> needs { std.sys.Clock } {
+    iso_of(planned_after(task, time_at(task, "lastRunAt"), now, due, { t => zone_here(t) }))
+}
+
+fn found_or_null(found: Result<Option<J>, ReadError>) -> J { if found is .Ok(.Some(j)) { j.clone() } else { .Null } }
+
+/// Does something in a transaction of its own. A failure undoes it and is logged.
+fn in_step<R: std.Clone>(db: sqlite.Db, fallback: R, work: || -> Result<R, ReadError>) -> R needs { sqlite.Raw, std.sys.Stdio } {
+    let done = try {
+        begin(db)?
+        let out = work()?
+        commit(db)?
+        out
+    }
+    match move done {
+        .Ok(out) => out
+        .Err(e) => {
+            rollback(db)
+            std.sys.Stdio.eprintln("orchestration: a schedule could not be stored: $e")
+            fallback.clone()
+        }
+    }
+}
+
+/// `scheduledTasks.…`, all but the subscription.
+fn answer_task(db: sqlite.Db, mut s: State, tag: str, c: J, ways: Ways) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let id = c.str_or("id", "")
+    let ms = now_ms()
+    if tag == "scheduledTasks.runNow" { return run_now(db, mut s, id, ways) }
+    let turned = try {
+        if tag == "scheduledTasks.listWebhookDeliveries" || tag == "scheduledTasks.getWebhookDelivery" { return .Value(read_deliveries(db, c, tag == "scheduledTasks.getWebhookDelivery")?.text()) }
+        if tag == "scheduledTasks.list" { return .Value(list_tasks(db, s.setup, zone_name(s.tasks.tz))?.text()) }
+        begin(db)?
+        let name = match tag {
+            "scheduledTasks.upsert" => save_task(db, c, ms)?
+            "scheduledTasks.setEnabled" => {
+                let _ = enable_task(db, c, ms)?
+                id.clone()
+            }
+            "scheduledTasks.delete" => {
+                let _ = drop_tasks(db, "task_id = ?1", id)?
+                id.clone()
+            }
+            "scheduledTasks.rotateWebhookToken" => {
+                let hooked = (find_task(db, id)? ?? fail no_task(id)).copy_at("schedule") ?? J.Null
+                fail TaskRefusal { message: if hooked.is_str("type", "webhook") { NO_WEBHOOKS } else { "Only webhook tasks have a URL token." }, task: id.clone() }
+            }
+            _ => {
+                rollback(db)
+                return .Unknown
+            }
+        }
+        commit(db)?
+        s.tasks.changed = true
+        s.tasks.at = 0
+        if tag == "scheduledTasks.delete" { return .Value(obj([("id", .Str(name))]).text()) }
+        return .Value(obj([("task", shown_task(db, s.setup, find_task(db, name)? ?? .Null)?)]).text())
+    } catch {
+        TaskRefusal { message, task } => task_error(message, task)
+        ReadError.Store { message } => task_error("Could not save schedule task. $message", id)
+        _ => task_error("Could not save schedule task.", id)
+    }
+    rollback(db)
+    .Fail(turned.text())
+}
+
+/// Sends the list to everyone who watches it.
+fn show_tasks(db: sqlite.Db, mut s: State, ways: Ways) needs { sqlite.Raw, std.sys.Fs, std.sys.Stdio } {
+    s.tasks.changed = false
+    if s.tasks.viewers.len() == 0 { return }
+    match (try list_tasks(db, s.setup, zone_name(s.tasks.tz))) {
+        .Ok(list) => { for to in s.tasks.viewers { let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr([list.clone()]).text()) }) } }
+        .Err(e) => std.sys.Stdio.eprintln("orchestration: the schedules could not be read: $e")
+    }
+}
+
+/// `scheduledTasks.subscribe`.
+fn watch_tasks_of(db: sqlite.Db, mut s: State, to: t3.core.Target, ways: Ways) needs { sqlite.Raw, std.sys.Fs } {
+    match (try list_tasks(db, s.setup, zone_name(s.tasks.tz))) {
+        .Ok(list) => {
+            let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, J.Arr([list.clone()]).text()) })
+            s.tasks.viewers.push(to.clone())
+        }
+        .Err(e) => { let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request, task_error("Could not list schedule tasks. $e", "").text()) }) }
+    }
+}
+
+/// What is due among the tasks, after everything else the engine had to do.
+fn keep_tasks(db: sqlite.Db, mut s: State, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    if ways.board.is_closing() { return }
+    if s.tasks.moved { follow_runs(db, mut s) }
+    if s.tasks.known && s.tasks.at <= now_ms() { run_due(db, mut s, ways) }
+    if s.tasks.moved { follow_runs(db, mut s) }
+    if s.tasks.changed { show_tasks(db, mut s, ways) }
+}
+
+/// Runs what is due, each task once however long the server was away.
+fn run_due(db: sqlite.Db, mut s: State, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let now = now_ms()
+    s.tasks.at = now + LOOK_AGAIN
+    let zone = zone_name(s.tasks.tz)
+    if s.tasks.zone != zone {
+        if in_step(db, false, || try { rezone(db, now)? }) { s.tasks.changed = true }
+        s.tasks.zone = zone
+    }
+    let due: Vec<(J, i64)> = []
+    let looked = try {
+        for t in tasks_where(db, "enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running' ORDER BY next_run_at ASC, task_id ASC", [])? {
+            let .Some(at) = time_at(t, "nextRunAt") else { continue }
+            if s.tasks.gates.contains(t.str_or("id", "")) || cannot_run(db, s.setup, t)?.is_some() { continue }
+            if at <= now { due.push((t.clone(), at)) } else { s.tasks.at = std.num.min(s.tasks.at, at) }
+        }
+    }
+    if looked is .Err(e) { std.sys.Stdio.eprintln("orchestration: the schedules could not be read: $e") }
+    for (task, at) in due {
+        // One that was missed does not take a later one with it that the server is in time for.
+        let slot: Option<i64> = if is_missed(schedule_of(task), at, now) { current_slot(schedule_of(task), now, { t => zone_here(t) }) } else { .Some(at) }
+        if slot is .Some(when) { begin_scheduled(db, mut s, task.str_or("id", ""), when, ways) } else { put_off(db, mut s, task, now, .Some(MISSED)) }
+    }
+    // What was planned meanwhile, and what has to wait a moment.
+    if due.len() > 0 { s.tasks.at = now + 1000 }
+}
+
+/// Stored times are moments, so another time zone leaves them at the old one's time of day.
+fn rezone(db: sqlite.Db, now: i64) -> bool needs { sqlite.Raw, std.sys.Clock } fails { ReadError } {
+    let any = false
+    for r in rows(db, "SELECT task_id, schedule_json, next_run_at FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NOT NULL AND last_run_status <> 'running'", [])? {
+        let .Some(saved) = parse_iso(r[2].text()) else { continue }
+        let .Some(slot) = rezoned(J.stored(r[1].text()), saved, now, { t => zone_here(t) }) else { continue }
+        any = true
+        let _ = rows(db, """
+            UPDATE scheduled_tasks SET next_run_at = ?4, updated_at = ?5
+            WHERE task_id = ?1 AND next_run_at = ?3 AND schedule_json = ?2 AND last_run_status <> 'running'
+            """, [.Text(r[0].text()), .Text(r[1].text()), .Text(r[2].text()), .Text(iso(slot)), .Text(iso(now))])?
+    }
+    any
+}
+
+/// Leaves a run out and plans the next one. `task` is as it was read before; whoever changed it since wins.
+fn put_off(db: sqlite.Db, mut s: State, task: J, now: i64, error: Option<str>) needs { sqlite.Raw, std.sys.Clock, std.sys.Stdio } {
+    s.tasks.at = 0
+    let next = next_text(task, now, time_at(task, "nextRunAt"))
+    let moved = in_step(db, false, || try {
+        let values: Vec<sqlite.Val> = [.Text(task.str_or("id", "")), val_of(next), .Text(iso(now)), val_of(task.str_at("nextRunAt")), val_of(task.str_at("lastRunAt")), .Text(task.str_or("updatedAt", ""))]
+        let said = ""
+        if error is .Some(why) {
+            for v in [task.str_at("lastRunStatus"), task.str_at("lastRunError"), .Some(why.clone())] { values.push(val_of(v)) }
+            said = ", last_run_status = iif(last_run_status IS ?7 AND last_run_error IS ?8, 'failed', last_run_status), last_run_error = iif(last_run_status IS ?7 AND last_run_error IS ?8, ?9, last_run_error)"
+        }
+        rows(db, "UPDATE scheduled_tasks SET next_run_at = ?2, updated_at = ?3$said WHERE task_id = ?1 AND next_run_at IS ?4 AND last_run_at IS ?5 AND updated_at = ?6 RETURNING 1", values)?.len() > 0
+    })
+    if moved { s.tasks.changed = true }
+}
+
+/// How the last message of a task fares when the next one is due.
+enum Previous { Clear, Held, Awaited, Waits { run: str, message: J } }
+
+/// A thread that stays busy would otherwise collect the same message over and over.
+fn unfinished(db: sqlite.Db, task: J) -> Previous needs { sqlite.Raw } fails { ReadError } {
+    let thread = task.str_or("threadId", "")
+    let id = task.str_or("id", "")
+    let first: Option<Previous> = .None
+    for run in records(db, "runs", thread, "status = 'queued'", [])? {
+        let message = record(db, "messages", thread, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+        if !message.is_str("scheduledTaskId", id) { continue }
+        if run.is_true("queueHeld") { return .Held }
+        if first.is_none() { first = .Some(.Waits { run: run.str_or("id", ""), message: message.clone() }) }
+    }
+    if first is .Some(b) { return b.clone() }
+    if thread_mode(task) != "fresh_session" { return .Clear }
+    // A fresh session leaves the one before it alone, which may still wait for what it started.
+    for owner in records(db, "provider_threads", thread, "json_array_length(payload_json, '$$.pendingBackgroundTasks') > 0", [])? {
+        let .Some(.Arr(list)) = owner.copy_at("pendingBackgroundTasks") else { continue }
+        for work in list {
+            let holds = work.is_true("awaited") || !(work.str_or("kind", "") is "command" | "monitor")
+            if work.lacks("runId") || !holds { continue }
+            if has_rows(db, """
+                SELECT 1 FROM orchestration_v2_projection_runs AS run JOIN orchestration_v2_projection_messages AS message
+                  ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+                WHERE run.run_id = ?1 AND json_extract(message.payload_json, '$$.scheduledTaskId') = ?2
+                """, [.Text(work.str_or("runId", "")), .Text(id.clone())])? { return .Awaited }
+        }
+    }
+    .Clear
+}
+
+/// Starts a run that is due, unless the one before it is still in the way.
+fn begin_scheduled(db: sqlite.Db, mut s: State, id: str, slot: i64, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let now = now_ms()
+    // Runs before it in this look may have changed it.
+    let task = found_or_null(try find_task(db, id))
+    let due = time_at(task, "nextRunAt") ?? LAST_MOMENT
+    if !task.is_true("enabled") || due > now || slot > now || task.is_str("lastRunStatus", "running") { return }
+    if !task.lacks("threadId") && !schedule_of(task).is_str("type", "once") {
+        match (try unfinished(db, task)).ok() ?? Previous.Clear {
+            .Held => return put_off(db, mut s, task, now, .Some(HELD))
+            .Awaited => return put_off(db, mut s, task, now, .None)
+            .Waits { run, message } => {
+                let plain = !is_command(message.str_or("text", ""), message.copy_at("attachments") ?? .Null)
+                if thread_mode(task) == "continue" && task.is_str("sendMode", "auto") && plain { join_turn(db, mut s, task.str_or("threadId", ""), run, now, ways) }
+                return put_off(db, mut s, task, now, .None)
+            }
+            .Clear => {}
+        }
+    }
+    if task.str_at("gateScript") is .Some(script) {
+        let (folder, fallback) = gate_folder(db, task) catch {
+            TaskRefusal { message, .. } => return put_off(db, mut s, task, now, .Some(message.clone()))
+            _ => return put_off(db, mut s, task, now, .Some("Gate script could not run: the database could not be read."))
+        }
+        s.tasks.gates.push(id.clone())
+        let _ = ways.errands.send(.Gate(GateAsk { task: id.clone(), seen: task.str_or("updatedAt", ""), began: now, script, folder, fallback }))
+        return
+    }
+    if waits_for_folder(db, ways, task) { return }
+    let _ = run_task(db, mut s, task, now, true, ways)
+}
+
+/// Adds the copy that waits to the turn that runs, instead of a second one.
+fn join_turn(db: sqlite.Db, mut s: State, thread: str, run: str, now: i64, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let target = found_or_null(try active_run(db, thread))
+    if !target.is_str("status", "running") { return }
+    if (try has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'", [.Text(thread.clone())])).ok() ?? true { return }
+    let c = obj([("type", .Str("queued-message.promote-to-steer")), ("commandId", .Str("scheduled-task-steer-queued:$run:${iso(now)}")), ("threadId", .Str(thread.clone())),
+        ("queuedRunId", .Str(run.clone())), ("targetRunId", target.copy_at("id") ?? .Null), ("unattended", .Bool(true))])
+    let _ = take_command(db, mut s, INSIDER, c, ways)
+}
+
+/// Where the command that decides runs, and where else when that folder is gone.
+fn gate_folder(db: sqlite.Db, task: J) -> (str, str) needs { sqlite.Raw } fails { ReadError, TaskRefusal } {
+    let thread = J.Null
+    if task.str_at("threadId") is .Some(id) {
+        thread = read_thread(db, id)? ?? J.Null
+        if thread.is_null() || !thread.lacks("deletedAt") { fail TaskRefusal { message: "Could not find the thread for the gate script." } }
+    }
+    let project = read_project(db, thread.str_at("projectId") ?? task.str_or("projectId", ""))? ?? J.Null
+    let root = if project.lacks("deletedAt") { project.str_or("workspaceRoot", "") } else { "" }
+    let strategy = task.copy_at("workspaceStrategy") ?? J.Null
+    let own: Option<str> = if !thread.is_null() { thread.str_at("worktreePath") } else if strategy.is_str("type", "existing_worktree") { strategy.str_at("worktreePath") } else { .None }
+    let folder = own ?? root.clone()
+    if folder.len() == 0 { fail TaskRefusal { message: "Could not find the project folder for the gate script." } }
+    (folder, if thread.is_null() { "" } else { root })
+}
+
+/// Goes on with a run once its command has ended: `passed`, `skipped`, or why it could not end.
+fn pass_gate(db: sqlite.Db, mut s: State, ask: GateAsk, verdict: str, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    s.tasks.gates.retain({ id => id != ask.task })
+    s.tasks.at = 0
+    let task = found_or_null(try find_task(db, ask.task))
+    // A change meanwhile wins; the next look reads it.
+    if !task.is_str("updatedAt", ask.seen) || !task.is_true("enabled") || ways.board.is_closing() { return }
+    if verdict != "passed" { return put_off(db, mut s, task, std.num.max(ask.began, now_ms()), if verdict == "skipped" { .None } else { .Some(verdict.clone()) }) }
+    if waits_for_folder(db, ways, task) { return }
+    let _ = run_task(db, mut s, task, ask.began, true, ways)
+}
+
+/// Whether the task's thread is about to get its worktree. The next look tries again.
+fn waits_for_folder(db: sqlite.Db, ways: Ways, task: J) -> bool needs { sqlite.Raw, std.sys.Clock } {
+    !task.lacks("threadId") && gate_of(db, ways.board, obj([("type", .Str("message.dispatch")), ("threadId", task.copy_at("threadId") ?? .Null)])) is .Wait
+}
+
+/// `scheduledTasks.runNow`.
+fn run_now(db: sqlite.Db, mut s: State, id: str, ways: Ways) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let why = try {
+        let task = find_task(db, id)? ?? fail no_task(id)
+        let reason: Option<str> = if schedule_of(task).is_str("type", "webhook") { .Some("Webhook tasks run when their URL receives a request.") } else { cannot_run(db, s.setup, task)? }
+        if reason is .Some(words) { fail TaskRefusal { message: words.clone(), task: id.clone() } }
+        if s.tasks.gates.contains(id) { fail TaskRefusal { message: BUSY, task: id.clone() } }
+        let .Some((thread, failed)) = run_task(db, mut s, task, now_ms(), false, ways) else { fail TaskRefusal { message: BUSY, task: id.clone() } }
+        let shown = shown_task(db, s.setup, find_task(db, id)? ?? task)?
+        for key in ["lastRunQueued", "lastRunInProgress"] { shown.default(key, .Bool(false)) }
+        let out = obj([("task", shown), ("threadId", J.opt(thread)), ("dispatchFailed", .Bool(failed))])
+        return .Value(out.text())
+    } catch {
+        TaskRefusal { message, .. } => message.clone()
+        e => "Could not run schedule task. $e"
+    }
+    .Fail(task_error(why, id).text())
+}
+
+/// The words of a refusal that say most.
+fn words_of(refusal: str) -> str {
+    let e = J.stored(refusal)
+    let inner = e.copy_at("cause") ?? J.Null
+    if e.is_str("_tag", "OrchestrationV2ThreadLaunchError") {
+        let deepest = inner.copy_at("cause") ?? J.Null
+        if deepest.str_at("message") is .Some(m) { return m }
+    }
+    e.str_or("message", "The message could not be sent.")
+}
+
+/// Sends the task's message. Nothing when the task began to run elsewhere, or changed. The answer
+/// names the thread, and says whether the message was refused.
+fn run_task(db: sqlite.Db, mut s: State, task: J, began: i64, scheduled: bool, ways: Ways) -> Option<(Option<str>, bool)>
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let id = task.str_or("id", "")
+    let start = iso(began)
+    let mine = in_step(db, false, || try {
+        rows(db, """
+            UPDATE scheduled_tasks SET updated_at = ?2, last_run_at = ?2, last_run_webhook_delivery_id = NULL, last_run_status = 'running', last_run_error = NULL,
+              last_run_queued = 0, pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL
+            WHERE task_id = ?1 AND last_run_status <> 'running'${if scheduled { " AND next_run_at IS ?3 AND updated_at = ?4" } else { "" }} RETURNING 1
+            """, if scheduled { [.Text(id.clone()), .Text(start.clone()), val_of(task.str_at("nextRunAt")), .Text(task.str_or("updatedAt", ""))] } else { [.Text(id.clone()), .Text(start.clone())] })?.len() > 0
+    })
+    if !mine { return .None }
+    s.tasks.at = 0
+    let key = "$id:$began:${if scheduled { "scheduled" } else { "manual" }}"
+    let message = "scheduled-task-message:$key"
+    let mode = thread_mode(task)
+    let (thread, problem) = send_prompt(db, mut s, task, "scheduled-task:$key", message, ways)
+    let sent: Option<str> = if problem is .None { thread.clone() } else { .None }
+    let done = in_step(db, false, || try {
+        let current = find_task(db, id)? ?? J.Null
+        if current.is_null() { return .Ok(true) }
+        // A run by hand begins a new interval, unless the schedule was changed meanwhile.
+        let keeps = scheduled || !same_schedule(schedule_of(task), schedule_of(current))
+        let now = now_ms()
+        let waits = if sent is .Some(t) { is_queued(db, t, message)? } else { false }
+        let bound: Option<str> = if mode != "new_thread" && task.lacks("threadId") { sent.clone() } else { .None }
+        let _ = rows(db, """
+            UPDATE scheduled_tasks SET updated_at = ?3, next_run_at = ?4, last_run_status = ?5, last_run_error = ?6, last_run_queued = ?7,
+              pending_outcome_thread_id = ?8, pending_outcome_message_id = ?9, run_count = run_count + 1,
+              thread_id = iif(thread_mode <> 'new_thread' AND project_id = ?11, COALESCE(thread_id, ?10), thread_id)
+            WHERE task_id = ?1 AND last_run_status = 'running' AND last_run_at = ?2
+            """, [.Text(id.clone()), .Text(start.clone()), .Text(iso(now)), val_of(next_after(with(current, [("lastRunAt", .Str(start.clone()))]), now, if keeps { time_at(current, "nextRunAt") } else { .None })),
+            .Text(if sent is .Some(_) { "succeeded" } else { "failed" }), val_of(problem), .Int(if waits { 1 } else { 0 }), val_of(sent), if sent is .Some(_) { .Text(message.clone()) } else { .Null },
+            val_of(bound), .Text(task.str_or("projectId", ""))])?
+        true
+    })
+    s.tasks.changed = true
+    if done { if sent is .Some(t) {
+        s.tasks.following.push(t.clone())
+        // Its turn may be over already.
+        s.tasks.moved = true
+    } }
+    .Some((sent.clone(), sent.is_none()))
+}
+
+fn is_queued(db: sqlite.Db, thread: str, message: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_messages AS message JOIN orchestration_v2_projection_runs AS run ON run.run_id = message.run_id
+        WHERE message.thread_id = ?1 AND message.message_id = ?2 AND run.status = 'queued'
+        """, [.Text(thread.clone()), .Text(message.clone())])?
+}
+
+/// Sends the prompt to the task's thread, or starts one. The answer is the thread and what went wrong.
+fn send_prompt(db: sqlite.Db, mut s: State, task: J, command: str, message: str, ways: Ways) -> (Option<str>, Option<str>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let first = obj([("messageId", .Str(message.clone())), ("scheduledTaskId", task.copy_at("id") ?? .Null), ("text", task.copy_at("prompt") ?? .Null), ("attachments", .Arr([]))])
+    let from: Vec<(str, J)> = [("commandId", .Str(command.clone())), ("createdBy", task.copy_at("createdBy") ?? .Null), ("creationSource", task.copy_at("creationSource") ?? .Null)]
+    if task.str_at("threadId") is .Some(thread) {
+        let found = found_or_null(try read_thread(db, thread))
+        if found.is_null() || !found.lacks("deletedAt") { return (.None, .Some("Thread $thread was not found in project ${task.str_or("projectId", "")}.")) }
+        if !found.lacks("archivedAt") { return (.None, .Some("Thread $thread is archived and cannot receive messages.")) }
+        let c = with(with(first, from), [("type", .Str("message.dispatch")), ("threadId", .Str(thread.clone()))])
+        let joins = thread_mode(task) == "continue" && task.is_str("sendMode", "auto")
+        c.set("dispatchMode", obj([("type", .Str(if joins { "start_immediately" } else { "queue_after_active" }))]))
+        if joins { c.set("deliveryIntent", .Str("auto")) } else { c.set("explicitQueue", .Bool(true)) }
+        if thread_mode(task) == "fresh_session" { c.set("freshContext", .Bool(true)) }
+        match gate_of(db, ways.board, c) {
+            .Shut(why) => return (.None, .Some(words_of(why)))
+            .Wait => return (.None, .Some("Thread $thread is still preparing its worktree."))
+            .Open => {}
+        }
+        let reply = take_command(db, mut s, INSIDER, c, ways)
+        after_command(db, mut s, c, ways)
+        return match reply {
+            .Value(_) => (.Some(thread), .None)
+            .Fail(e) => (.None, .Some(words_of(e)))
+            _ => (.None, .Some("The message could not be sent."))
+        }
+    }
+    let strategy = settled_strategy(db, task.str_or("projectId", ""), task.copy_at("workspaceStrategy") ?? .Null) catch { _ => task.copy_at("workspaceStrategy") ?? .Null }
+    if strategy.is_str("type", "worktree") { strategy.default("baseRef", .Str("HEAD")) }
+    let c = with(obj([]), from)
+    for key in ["projectId", "title", "modelSelection", "runtimeMode", "interactionMode"] { c.set(key, task.copy_at(key) ?? .Null) }
+    c.set("titleRenamed", .Bool(true))
+    c.set("workspaceStrategy", strategy)
+    c.set("initialMessage", first)
+    match take_command(db, mut s, LAUNCH, c, ways) {
+        .Value(v) => (J.stored(v).str_at("threadId"), .None)
+        .Fail(e) => (.None, .Some(words_of(e)))
+        _ => (.None, .Some("The thread could not be started."))
+    }
+}
+
+/// Runs whose turn decides how they ended, each with its task's row.
+fn follow_runs(db: sqlite.Db, mut s: State) needs { sqlite.Raw, std.sys.Clock, std.sys.Stdio } {
+    s.tasks.moved = false
+    let still: Vec<str> = []
+    let found = rows(db, "SELECT task_id, last_run_at, pending_outcome_thread_id, pending_outcome_message_id FROM scheduled_tasks WHERE pending_outcome_message_id IS NOT NULL AND last_run_at IS NOT NULL", []) catch { e => return std.sys.Stdio.eprintln("orchestration: the runs of schedules could not be read: $e") }
+    for r in found {
+        let run = Followed { task: r[0].text(), began: r[1].text(), thread: r[2].text(), message: r[3].text() }
+        let (changed, over) = in_step(db, (false, false), || try { follow_run(db, run)? })
+        if changed { s.tasks.changed = true }
+        if over { s.tasks.changed = true } else { still.push(run.thread.clone()) }
+    }
+    s.tasks.following = still
+}
+
+struct Followed { task: str, began: str, thread: str, message: str }
+
+/// The run that goes on with this one, after a restart or a limit.
+fn continued(start: J, runs: Vec<J>) -> J {
+    let at = start.clone()
+    for r in runs {
+        let from = at.str_or("id", "")
+        if r.is_str("status", "cancelled") && r.lacks("startedAt") { continue }
+        if r.is_str("restartContinuationOfRunId", from) || r.is_str("usageLimitContinuationOfRunId", from) || (at.is_str("status", "failed") && r.is_str("manualContinuationOfRunId", from)) { at = r.clone() }
+    }
+    at
+}
+
+/// Notes how a run fares: whether that changed anything, and whether the run is over.
+fn follow_run(db: sqlite.Db, f: Followed) -> (bool, bool) needs { sqlite.Raw } fails { ReadError } {
+    let mine = "task_id = ?1 AND last_run_at = ?2 AND pending_outcome_message_id = ?3"
+    let me: Vec<sqlite.Val> = [.Text(f.task.clone()), .Text(f.began.clone()), .Text(f.message.clone())]
+    let end = "UPDATE scheduled_tasks SET pending_outcome_thread_id = NULL, pending_outcome_message_id = NULL WHERE $mine"
+    let thread = read_thread(db, f.thread)? ?? J.Null
+    let message = record(db, "messages", f.thread, "message_id = ?2", [.Text(f.message.clone())])? ?? J.Null
+    let runs = if message.lacks("runId") { [] } else { records(db, "runs", f.thread, "ordinal >= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?2)", [.Text(message.str_or("runId", ""))])? }
+    if thread.is_null() || !thread.lacks("deletedAt") || runs.len() == 0 {
+        let _ = rows(db, "UPDATE scheduled_tasks SET last_run_queued = 0 WHERE $mine", me)?
+        let _ = rows(db, end, me)?
+        return (true, true)
+    }
+    let run = continued(runs[0], runs)
+    let goes_on = !run.is_str("id", runs[0].str_or("id", ""))
+    let status = run.str_or("status", "")
+    // The warning about a held message ends with the hold.
+    let cleared = "UPDATE scheduled_tasks SET last_run_status = 'succeeded', last_run_error = NULL WHERE $mine AND last_run_status = 'failed'${if goes_on { "" } else { " AND last_run_error = '$HELD'" }} RETURNING 1"
+    let changed = false
+    if status == "completed" || !is_over(status) {
+        let waits = status == "queued"
+        let flag = if waits { "1" } else { "0" }
+        if rows(db, "UPDATE scheduled_tasks SET last_run_queued = $flag WHERE $mine AND last_run_queued <> $flag RETURNING 1", me)?.len() > 0 { changed = true }
+        if !waits { if rows(db, cleared, me)?.len() > 0 { changed = true } }
+        if !is_over(status) { return (changed, false) }
+        // A task that runs once is spent.
+        let _ = rows(db, """
+            DELETE FROM scheduled_tasks WHERE $mine AND last_run_status = 'succeeded' AND next_run_at IS NULL AND json_extract(schedule_json, '$$.type') = 'once'
+              AND julianday(last_run_at) >= julianday(json_extract(schedule_json, '$$.runAt'))
+            """, me)?
+        let _ = rows(db, end, me)?
+        return (true, true)
+    }
+    let why = ""
+    if status == "failed" { for item in records(db, "turn_items", f.thread, "run_id = ?2 AND type = 'error' AND status = 'failed'", [.Text(run.str_or("id", ""))])? {
+        if item.is_str("nodeId", run.str_or("rootNodeId", "")) && item.path("failure", "message") is .Some(.Str(words)) { why = words.clone() }
+    } }
+    if why.len() == 0 { why = match status { "failed" => "The run failed.", "interrupted" => "The run was stopped.", "cancelled" => "The run was cancelled.", _ => "The run was rolled back." } }
+    let _ = rows(db, """
+        UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ?4, last_run_queued = 0
+        WHERE $mine AND (last_run_status = 'succeeded' OR (last_run_status = 'failed' AND (last_run_error = '$HELD'${if goes_on { " OR last_run_error IS NOT ?4" } else { "" }})))
+        """, [me[0].clone(), me[1].clone(), me[2].clone(), .Text(why)])?
+    let _ = rows(db, end, me)?
+    (true, true)
+}
+
+/// Ends runs that a server which is gone left half done. One whose message never went out runs
+/// again if its time has not passed.
+fn recover_tasks(db: sqlite.Db, ms: i64) needs { sqlite.Raw, std.sys.Clock } fails { ReadError } {
+    for r in rows(db, "SELECT $TASK_COLUMNS FROM scheduled_tasks WHERE last_run_status = 'running'", [])? {
+        let id = r[0].text()
+        let task = task_of(r) ?? J.Null
+        let hooked = """
+            iif(EXISTS (SELECT 1 FROM scheduled_task_webhook_pending WHERE task_id = scheduled_tasks.task_id AND state = 'running'
+              AND delivery_id = scheduled_tasks.last_run_webhook_delivery_id), 0, 1)
+            """
+        if task.is_null() {
+            let _ = rows(db, "UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ?2, updated_at = ?3, run_count = run_count + $hooked WHERE task_id = ?1 AND last_run_status = 'running'",
+                [.Text(id), .Text(RESTARTED), .Text(iso(ms))])?
+            continue
+        }
+        let began = time_at(task, "lastRunAt")
+        let commands: Vec<str> = []
+        if began is .Some(at) { for how in ["scheduled", "manual"] { commands.push("scheduled-task:$id:$at:$how") } }
+        let sent: Vec<str> = []
+        for c in commands { if read_receipt(db, c, false)? is .Some(receipt) { if receipt.accepted { sent.push(c.clone()) } } }
+        let plan = after_crash(task, ms, sent, { t => zone_here(t) })
+        // The thread a first run made is the task's from then on.
+        let _ = rows(db, """
+            UPDATE scheduled_tasks SET last_run_status = 'failed', last_run_error = ?2, next_run_at = ?4,
+              run_count = run_count + ${if plan.again { "0" } else { hooked }},
+              thread_id = iif(thread_id IS NULL AND thread_mode <> 'new_thread' AND enabled = 1 AND updated_at = last_run_at, (
+                SELECT t.thread_id FROM orchestration_command_receipts r JOIN orchestration_v2_projection_threads t ON t.thread_id = r.aggregate_id
+                WHERE (r.command_id = 'scheduled-task:' || scheduled_tasks.task_id || ':webhook:' || scheduled_tasks.last_run_webhook_delivery_id
+                    OR (scheduled_tasks.last_run_webhook_delivery_id IS NULL AND r.command_id IN (SELECT value FROM json_each(?5))))
+                  AND r.status = 'accepted' AND r.command_type = 'thread.create' AND t.project_id = scheduled_tasks.project_id AND t.deleted_at IS NULL), thread_id),
+              updated_at = ?3
+            WHERE task_id = ?1 AND last_run_status = 'running'
+            """, [.Text(id), .Text(RESTARTED), .Text(iso(ms)), val_of(iso_of(plan.next)), .Text(id_list(commands))])?
+    }
+}
+
+struct AfterCrash { next: Option<i64>, again: bool }
+
+/// When a task whose run was cut short runs next, and whether that is the same run again. `sent`
+/// names the messages of the run that are stored.
+fn after_crash(task: J, ms: i64, sent: Vec<str>, zone: |i64| -> i64) -> AfterCrash {
+    let schedule = schedule_of(task)
+    let began = time_at(task, "lastRunAt")
+    let due = time_at(task, "nextRunAt")
+    // The clock may have been set back across the run.
+    let now = if began is .Some(at) { std.num.max(at, ms) } else { ms }
+    let slot: Option<i64> = if task.is_true("enabled") { current_slot(schedule, now, { t => zone(t) }) } else { .None }
+    let next = planned_after(task, began, ms, .None, { t => zone(t) })
+    let retry: Option<i64> = .None
+    if began is .Some(at) {
+        if slot is .Some(when) {
+            // A time that came after the run began was never sent, unless a later one is planned already.
+            let later = next_run(schedule, when, .None, { t => zone(t) })
+            let planned_later = if later is .Some(l) { if due is .Some(d) { d >= l } else { false } } else { false }
+            if at < when && !planned_later { next = .Some(when) }
+            if at >= when { if due is .Some(d) { if d <= when { retry = .Some(when) } } }
+        }
+    }
+    let beats = task.is_true("enabled") && schedule.is_str("type", "interval") && due.is_some()
+    if next.is_none() && task.is_true("enabled") && schedule.is_str("type", "once") { retry = time_at(schedule, "runAt") }
+    else if retry.is_none() && beats { if began is .Some(at) { if due is .Some(d) { if d <= at { retry = .Some(d) } } } }
+    if retry.is_some() && began.is_some() && sent.len() == 0 { return AfterCrash { next: retry, again: true } }
+    // A message that did go out on time keeps the beat.
+    if (retry.is_some() || beats) && sent.any({ c => c.ends_with(":scheduled") }) { next = planned_after(task, began, ms, due, { t => zone(t) }) }
+    AfterCrash { next, again: false }
+}
+
+/// How long the command before a run may take.
+const GATE_SECONDS: u64 = 60
+
+/// Runs the command that decides whether a task runs: `passed`, `skipped`, or why it could not end.
+fn ask_gate(k: Bench, ask: GateAsk) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", ask.script.clone()]
+    cmd.env = .Some(k.vars.map({ v => "${v.0}=${v.1}" }))
+    for folder in [ask.folder.clone(), ask.fallback.clone()] {
+        if folder.len() == 0 { continue }
+        std.sys.in_dir(mut cmd, folder)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { _ => continue }
+        child.close_stdin()
+        let until = std.sys.Clock.now() + GATE_SECONDS * 1_000_000_000
+        let ended = false
+        while !ended && std.sys.Clock.now() < until && !k.door.board.is_closing() {
+            let heard = std.bytes.Bytes.new()
+            match (try child.read_stdout_within(mut heard, 50_000_000)) {
+                .Ok(n) => if n == 0 { ended = true }
+                .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { ended = true }
+            }
+            let _ = try child.read_stderr_within(mut heard, 0)
+        }
+        let left = until - std.num.min(until, std.sys.Clock.now())
+        let code: Option<i64> = if ended { match (try child.wait_within(left)).ok() ?? .None { .Some(.Code { code }) => .Some(code.to_i64()), .Some(_) => .Some(-1), .None => .None } } else { .None }
+        child.abort()
+        return if code is .Some(n) { if n == 0 { "passed" } else { "skipped" } } else { "Gate script timed out after $GATE_SECONDS seconds." }
+    }
+    "Gate script could not run: its folder is not there."
+}
+
+priv fn cut_short(schedule: str, began: str, due: str) -> J {
+    obj([("enabled", .Bool(true)), ("schedule", J.stored(schedule)), ("lastRunAt", .Str(began.clone())), ("nextRunAt", if due.len() > 0 { .Str(due.clone()) } else { J.Null })])
+}
+
+priv fn plan_after(task: J, now: str, sent: Vec<str>) -> (str, bool) {
+    let plan = after_crash(task, parse_iso(now) ?? 0, sent, { _ => 0 })
+    (iso_of(plan.next) ?? "never", plan.again)
+}
+
+test "a run cut short is sent again only if its message never went out" {
+    let hourly = cut_short("{\"type\":\"interval\",\"everyMs\":3600000}", "2026-07-01T09:00:02.000Z", "2026-07-01T09:00:00.000Z")
+    assert plan_after(hourly, "2026-07-01T09:01:00Z", []) == ("2026-07-01T09:00:00.000Z", true)
+    assert plan_after(hourly, "2026-07-01T09:01:00Z", ["scheduled-task:x:1:scheduled"]) == ("2026-07-01T10:00:00.000Z", false)
+    let once = cut_short("{\"type\":\"once\",\"runAt\":\"2026-07-01T09:00:00.000Z\"}", "2026-07-01T09:00:02.000Z", "2026-07-01T09:00:00.000Z")
+    assert plan_after(once, "2026-07-01T09:01:00Z", []) == ("2026-07-01T09:00:00.000Z", true)
+    assert plan_after(once, "2026-07-01T09:01:00Z", ["scheduled-task:x:1:scheduled"]) == ("never", false)
+}
+
+priv fn run_from(id: str, status: str, link: str, from: str) -> J { obj([("id", .Str(id.clone())), ("status", .Str(status.clone())), (link.clone(), .Str(from.clone()))]) }
+
+test "a run is followed into the run that goes on with it" {
+    let runs: Vec<J> = [run_from("a", "failed", "x", ""), run_from("b", "cancelled", "restartContinuationOfRunId", "a"), run_from("c", "failed", "restartContinuationOfRunId", "a"),
+        run_from("d", "completed", "manualContinuationOfRunId", "c"), run_from("e", "running", "manualContinuationOfRunId", "d")]
+    assert continued(runs[0], runs).is_str("id", "d")
+    assert continued(runs[4], runs).is_str("id", "e")
+}
