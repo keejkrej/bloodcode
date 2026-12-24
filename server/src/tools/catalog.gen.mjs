@@ -1,7 +1,7 @@
 // Writes catalog.blood: the tools as the official server lists them, but only those that work here
 // and only what they can do here.
 // usage: node catalog.gen.mjs CAPTURE.json
-// CAPTURE.json is the official answer to `tools/list`: check/official.mjs writes one.
+// CAPTURE.json is the official answer to `tools/list`: `check/compare.mjs --tools CAPTURE.json` writes one.
 import { readFileSync, writeFileSync } from "node:fs";
 
 /** The tools that work here. One that does not must not be listed: an agent would rely on it. */
@@ -25,7 +25,8 @@ export const changes = {
   t3_environment_read: { words: [["identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`.", "identity and preferences."]] },
 };
 
-function changed(tool) {
+/** A tool of the official server as this one lists it. */
+export function changed(tool) {
   const change = changes[tool.name];
   if (!change) return tool;
   const next = structuredClone(tool);
@@ -47,7 +48,7 @@ function changed(tool) {
   return next;
 }
 
-if (process.argv[2]) {
+if (import.meta.main) {
   const tools = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const wanted = tools.filter((t) => offered.includes(t.name)).map(changed);
   const lost = offered.filter((name) => !wanted.some((t) => t.name === name));

@@ -23,6 +23,8 @@ export async function callEverything(lab, keep) {
   await lab.create("busy", "codex", { title: "Busy" });
   await lab.say("busy", "HOLD busy");
   await lab.settled("busy", (p) => p.runs[0]?.status === "running");
+  // Lists are in the order of the last change, and a turn that begins still changes its thread.
+  await pause(800);
   await lab.create("idle", "codex", { title: "Idle" });
   await lab.command("idle", "thread.snooze", { snoozedUntil: "2099-01-01T00:00:00.000Z" });
   await lab.create("old", "codex", { title: "Old" });
