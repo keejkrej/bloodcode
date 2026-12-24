@@ -102,8 +102,9 @@ repeats this against a relay that is deployed.
 - **Phone and desktop app:** their links and QR code follow the official source. No app opened one.
 - **Railway's configuration** evaluates with Railway's npm package. No plan was made from it.
 
-Only a deployment can show whether Railway's builder can compile the relay, and with a domain which DNS records Railway makes for a domain bought there, whether
-that domain counts toward the two of the Hobby plan, and how two names behave.
+Only a deployment can show whether Railway's builder can compile the relay. Only one with a domain can show
+which DNS records Railway makes for a domain bought there, whether that domain counts toward the two of the
+Hobby plan, and how two names behave.
 
 ## Signing a device out
 
