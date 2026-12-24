@@ -16,16 +16,21 @@ async function get(path) {
   try { return { status: response.status, body: JSON.parse(text) }; } catch { return { status: response.status, body: text }; }
 }
 const place = (cursor) => cursor && JSON.parse(Buffer.from(cursor, "base64url"));
-/** The position in a cursor is only a fallback, and servers count it differently. */
-function plain(answer) {
+/** Compare the shared cursor fields. Servers count the fallback position
+ * differently. Check our optional inherited ordinal against the whole thread. */
+function plain(answer, anchors = []) {
   const body = structuredClone(answer.body);
   for (const key of ["nextCursor", "historyCursor", "historyGapCursor"]) {
-    if (body?.[key]) { body[key] = place(body[key]); delete body[key].p; }
+    if (!body?.[key]) continue;
+    const at = body[key] = place(body[key]);
+    if ("io" in at) { anchors.push({ ...at }); delete at.io; }
+    delete at.p;
   }
   delete body.eventLogId; delete body.traceId;
   return { status: answer.status, body };
 }
-const ids = (rows) => rows.map((row) => `${row.sourceThreadId}/${row.sourceItemId}`);
+const rowKey = (row) => `${row.sourceThreadId}/${row.sourceItemId}`;
+const ids = (rows) => rows.map(rowKey);
 const cursor = (value) => encodeURIComponent(value);
 
 const socket = await connect(origin, token);
@@ -41,7 +46,8 @@ async function first(input) {
 }
 
 async function thread(id) {
-  const keep = (name, answer) => ((answers[`${id} ${name}`] = plain(answer)), answer.body);
+  const anchors = [], inherited = new Map();
+  const keep = (name, answer) => ((answers[`${id} ${name}`] = plain(answer, anchors)), answer.body);
   const opened = keep("bounded", await get(`${id}/bounded`));
   keep("bounded with prompt", await get(`${id}/bounded?historyGap=1`));
   keep("stream", await first({ threadId: id, acceptBoundedSnapshot: true }));
@@ -51,27 +57,46 @@ async function thread(id) {
   if (!opened.projection) return void problems.push(`${id}: ${JSON.stringify(call).slice(-700)}`);
   const gap = (await get(`${id}/bounded?historyGap=1`)).body.historyGapCursor;
   if (gap) keep("gap page", await get(`${id}/history?cursor=${cursor(gap)}`));
+  const whole = (await get(id)).body.projection?.visibleTurnItems;
+  if (!whole) return void problems.push(`${id}: the whole thread cannot be read`);
+  for (const r of whole) if (r.visibility === "inherited" && r.item.type !== "fork") inherited.set(rowKey(r), r.item.ordinal);
+  const steps = new Set(["command_execution", "reasoning", "file_change", "dynamic_tool"]);
+  const start = whole.length - opened.projection.visibleTurnItems.length;
   // Following the cursors must show the whole thread once.
   for (const view of ["", "&view=conversation"]) {
     let next = opened.historyCursor;
     let seen = ids(opened.projection.visibleTurnItems);
+    const stopCards = new Set();
     for (let page = 1; next; page++) {
       const body = keep(`page ${page}${view}`, await get(`${id}/history?cursor=${cursor(next)}${view}`));
       if (!body.items) { problems.push(`${id}${view}: page ${page} failed`); break; }
+      const at = place(next);
+      if ("io" in at) {
+        delete at.io;
+        const old = Buffer.from(JSON.stringify(at)).toString("base64url");
+        const legacy = (await get(`${id}/history?cursor=${old}${view}`)).body;
+        if (!legacy.items || JSON.stringify(ids(legacy.items)) !== JSON.stringify(ids(body.items)) || legacy.hasMoreHistory !== body.hasMoreHistory)
+          problems.push(`${id}${view}: legacy cursor changed page ${page}`);
+      }
+      const stopped = new Set(body.items.filter((r) => r.item.type === "run_interrupt_result").map((r) => r.item.runId));
+      for (const r of body.items) if (r.item.type === "run_interrupt_request" && stopped.has(r.item.runId)) stopCards.add(rowKey(r));
       seen = [...ids(body.items), ...seen];
       if (page > 200 || body.nextCursor === next) { problems.push(`${id}${view}: the pages do not end`); break; }
       next = body.nextCursor;
     }
     answers[`${id} all${view}`] = { count: seen.length, distinct: new Set(seen).size };
-    if (view) continue;
-    const whole = (await get(id)).body.projection?.visibleTurnItems;
-    if (!whole) return void problems.push(`${id}: the whole thread cannot be read`);
-    // Requests of a stop may come twice: a page with only the result brings them along.
-    const told = new Set();
-    const once = seen.filter((row) => !told.has(row) && told.add(row));
-    const missing = ids(whole).filter((row) => !told.has(row));
-    if (missing.length || once.length !== whole.length) problems.push(`${id}: ${missing.length} rows never came, ${once.length} of ${whole.length}`);
-    if (opened.historyCursor) {
+    const expected = ids(view ? whole.filter((r, i) => i >= start || !steps.has(r.item.type)) : whole);
+    // Compare in order without dropping repeated rows. The one exception is a
+    // request card brought along again on the page with its stop result.
+    let index = 0;
+    for (const row of seen) {
+      if (row === expected[index]) { index++; continue; }
+      if (stopCards.has(row) && expected.slice(0, index).includes(row)) continue;
+      problems.push(`${id}${view}: unexpected row at ${index}, got ${row}, wanted ${expected[index]}`);
+      break;
+    }
+    if (index !== expected.length) problems.push(`${id}${view}: read ${index} of ${expected.length} in order`);
+    if (!view && opened.historyCursor) {
       const at = cursor(opened.historyCursor);
       const entry = (row) => row.item.messageId ?? row.item.id;
       for (const share of [0, 0.02, 0.3, 0.6, 0.9]) {
@@ -85,6 +110,9 @@ async function thread(id) {
       const gone = (change) => cursor(Buffer.from(JSON.stringify({ ...place(opened.historyCursor), ...change })).toString("base64url"));
       keep("from a lost row", await get(`${id}/history?cursor=${gone({ si: "gone" })}`));
     }
+  }
+  for (const at of anchors) {
+    if (at.o !== undefined || inherited.get(`${at.st}/${at.si}`) !== at.io) problems.push(`${id}: wrong inherited ordinal for ${at.si}`);
   }
 }
 for (let i = 0; i < threads.length; i += 4) await Promise.all(threads.slice(i, i + 4).map(thread));
