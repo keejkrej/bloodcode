@@ -70,7 +70,9 @@ const main = Effect.gen(function* () {
   const wanted = process.env.PHONE_MACHINE;
   if (!wanted && machines.length > 1) throw new Error("several machines: set PHONE_MACHINE");
   const environmentId = (wanted ?? machines[0]?.environmentId) as never;
-  let connected: any, access: any, socket: any, id = 0;
+  // PHONE_RESUME: what PHONE_SAVE kept, so an app that was signed in before goes on as it is.
+  let { connected, access }: any = process.env.PHONE_RESUME ? JSON.parse(NodeFS.readFileSync(process.env.PHONE_RESUME, "utf8")) : {};
+  let socket: any, id = 0;
   const waiting = new Map<string, (exit: any) => void>();
   const chunks: any[] = [];
   const call = (tag: string, payload: unknown = {}) => new Promise<any>((resolve) => {
