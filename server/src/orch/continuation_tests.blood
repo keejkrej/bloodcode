@@ -239,6 +239,131 @@ priv fn sent(id: str, text: str, mode: str) -> J {
     J.stored("{\"type\":\"message.dispatch\",\"commandId\":\"c-$text-$id\",\"threadId\":\"$id\",\"messageId\":\"$text-$id\",\"text\":\"$text\",\"attachments\":[],\"dispatchMode\":$mode,\"createdBy\":\"user\",\"creationSource\":\"web\"}")
 }
 
+/// What the engine does once the snapshot is in. No background process runs in this test.
+priv fn Trial.next(mut t: Trial, db: sqlite.Db, id: str) -> Vec<t3.core.ProviderCommand> needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let tx = Tx.new("", t.ms)
+    for r in rows(db, "SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND effect_type = 'checkpoint.capture' AND status = 'pending'", [.Text(id.clone())])? {
+        settle_effect(db, tx, r[0].text(), "succeeded", "")?
+    }
+    start_queued(db, t.setup, mut tx, id)?
+    tx.provider
+}
+
+test "a restart parks a late steer once, preserving its place, attachments and model until reviewed" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("late-steer")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for (id, crash) in [("clean", false), ("crash", true)] {
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let first = "run:thread:$id:ordinal:1"
+            let into = "{\"type\":\"steer_active\",\"targetRunId\":\"$first\"}"
+            let queue = "{\"type\":\"queue_after_active\"}"
+            // Same timestamps. A later steer is read, the earlier one has no receipt.
+            let _ = t.tell(db, sent(id, "before", queue))?
+            let c = sent(id, "lost", into)
+            c.set("attachments", J.stored(r#"[{"type":"image","id":"a","name":"pic.png"}]"#))
+            c.set("context", J.stored(r#"{"records":[{"text":"keep this"}]}"#))
+            let model = J.stored(r#"{"instanceId":"codex","model":"selected","options":[{"name":"effort","value":"high"}]}"#)
+            c.set("modelSelection", model.clone())
+            let _ = t.tell(db, c)?
+            let other = sent(id, "seen", into)
+            other.set("modelSelection", J.stored(r#"{"instanceId":"codex","model":"newer"}"#))
+            let _ = t.tell(db, other)?
+            t.hear(db, id, .MessageRead { message_id: "seen-$id" })?
+            t.hear(db, id, .SteerDeclined { message_id: "seen-$id" })?
+            let _ = t.tell(db, sent(id, "after", queue))?
+            assert t.restart(db, crash, "{}")?.lookup(id).is_none()
+            assert t.restart(db, true, "{}")?.lookup(id).is_none()
+            let all = waiting_runs(db, id)?
+            assert all.map({ w => w.message.str_or("text", "") }) == ["before", "lost", "after"]
+            assert all.all({ w => w.run.is_true("queueHeld") && !w.message.is_true("followsThreadSelection") })
+            assert (all[1].run.copy_at("modelSelection") ?? J.Null).same(model)
+            for key in ["attachments", "context"] { assert (all[1].message.copy_at(key) ?? J.Null).same(c.copy_at(key) ?? J.Null) }
+            assert records(db, "turn_items", id, "type = 'system_notice' AND json_extract(payload_json, '$$.title') = 'Message delivery not confirmed'", [])?.len() == 1
+            // A delayed report is for the former owner of the input.
+            t.hear(db, id, .MessageRead { message_id: "lost-$id" })?
+            t.hear(db, id, .SteerDeclined { message_id: "lost-$id" })?
+            assert waiting_runs(db, id)?.len() == 3 && t.next(db, id)?.is_empty()
+            let _ = t.tell(db, sent(id, "unrelated", "{}"))?
+            t.hear(db, id, .TurnCompleted)?
+            assert t.next(db, id)?.is_empty()
+            let name = all[1].id()
+            let _ = t.tell(db, J.stored("{\"type\":\"queued-run.edit\",\"commandId\":\"edit-$id\",\"threadId\":\"$id\",\"runId\":\"$name\",\"text\":\"checked\"}"))?
+            let _ = t.tell(db, J.stored("{\"type\":\"queued-run.start\",\"commandId\":\"start-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            let next = t.next(db, id)?
+            assert next.len() == 1 && (if next[0] is .StartTurn(s) {
+                s.run_id == name && s.queued_message == "lost-$id" && s.model == "selected" && s.prompt.starts_with("checked") && s.prompt.contains("keep this") && s.images.len() == 1
+            } else { false })
+            t.hear(db, id, .MessageRead { message_id: "lost-$id" })?
+            t.hear(db, id, .TurnCompleted)?
+            assert t.next(db, id)?.is_empty() && waiting_runs(db, id)?.len() == 2
+            let _ = t.tell(db, J.stored("{\"type\":\"queue.resume\",\"commandId\":\"resume-$id\",\"threadId\":\"$id\"}"))?
+            for (text, wanted) in [("before", "m"), ("after", "newer")] {
+                let ready = t.next(db, id)?
+                assert ready.len() == 1 && (if ready[0] is .StartTurn(s) { s.prompt == text && s.model == wanted } else { false })
+                t.hear(db, id, .TurnCompleted)?
+            }
+            assert t.next(db, id)?.is_empty() && waiting_runs(db, id)?.is_empty()
+        }
+    }
+}
+
+test "a session alone does not confirm the queued prompt, an explicit stop never replays it" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("queue-receipt")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["unsent", "began", "read", "stopped", "early", "lost", "late", "terminal"] {
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let _ = t.tell(db, sent(id, "queued", "{\"type\":\"queue_after_active\"}"))?
+            t.hear(db, id, .TurnCompleted)?
+            let commands = t.next(db, id)?
+            assert commands.len() == 1
+            let run = "run:thread:$id:ordinal:2"
+            if !(id is "unsent" | "early") { t.hear(db, id, TAKEN)? }
+            if id is "read" | "late" | "terminal" { t.hear(db, id, .MessageRead { message_id: "queued-$id" })? }
+            if id is "late" | "terminal" | "stopped" {
+                let _ = t.tell(db, sent(id, "late", "{\"type\":\"steer_active\",\"targetRunId\":\"$run\"}"))?
+            }
+            if id is "early" | "stopped" { let _ = t.tell(db, J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"stop-$id\",\"threadId\":\"$id\",\"runId\":\"$run\"}"))? }
+            if id == "lost" {
+                t.hear(db, id, .MessageUnconfirmed { message_id: "queued-$id" })?
+                t.hear(db, id, .TurnFailed { message: "provider left" })?
+            }
+            if id == "terminal" {
+                t.hear(db, id, .TurnCompleted)?
+                t.hear(db, id, .Exited { code: 0 })?
+            }
+            let went = t.restart(db, true, "{}")?
+            let waiting = waiting_runs(db, id)?
+            if id == "read" {
+                assert went.lookup(id) == .Some("goes on") && waiting.is_empty()
+            } else if id is "stopped" | "early" {
+                assert went.lookup(id).is_none() && waiting.is_empty()
+                assert records(db, "turn_items", id, "type = 'user_message' AND status = 'pending'", [])?.is_empty()
+            } else {
+                assert went.lookup(id).is_none() && waiting.len() == 1 && waiting[0].run.is_true("queueHeld")
+                assert waiting[0].message.is_str("text", if id is "late" | "terminal" { "late" } else { "queued" })
+                let q = waiting[0].id()
+                let _ = t.tell(db, J.stored("{\"type\":\"queued-run.cancel\",\"commandId\":\"cancel-$id\",\"threadId\":\"$id\",\"runId\":\"$q\"}"))?
+                assert t.restart(db, false, "{}")?.lookup(id).is_none() && waiting_runs(db, id)?.is_empty()
+                assert records(db, "turn_items", id, "type = 'user_message' AND status = 'pending'", [])?.is_empty()
+            }
+        }
+    }
+}
+
 test "a message that its turn did not read gets a run of its own, once and in its place" {
     provide { std.sys.Host, sqlite.Raw } {
         let paths = wire.Paths.under(t3.config.test_home("unread")?)
