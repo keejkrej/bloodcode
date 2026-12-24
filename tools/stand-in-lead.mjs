@@ -54,7 +54,12 @@ if (args.includes("-p")) {
   const emit = (line) => write({ ...line, session_id, uuid: line.uuid ?? randomUUID() });
   const speak = (content) => emit({ type: "assistant", parent_tool_use_id: null, message: { id: `msg_${randomUUID()}`, type: "message", model, role: "assistant", content, usage } });
   const answered = (tool_use_id, content, more = {}) => emit({ type: "user", parent_tool_use_id: null, message: { role: "user", content: [{ type: "tool_result", tool_use_id, content }] }, ...more });
-  const tool = async (name, input, content, more) => { const id = `toolu_${randomUUID()}`; await speak([{ type: "tool_use", id, name, input }]); await answered(id, content, more); };
+  const beginTool = async (name, input) => {
+    const id = `toolu_${randomUUID()}`;
+    await speak([{ type: "tool_use", id, name, input }]);
+    return id;
+  };
+  const tool = async (name, input, content, more) => answered(await beginTool(name, input), content, more);
   const waiting = new Map();
   let servers = {};
   const take = (config) => { servers = config ?? {}; };
@@ -87,15 +92,15 @@ if (args.includes("-p")) {
     })();
   };
 
-  let live, begun = false;
+  let live;
   const queue = [], came = [];
   const read = async () => { while (came.length) { const m = came.shift(); await emit({ ...m, isReplay: true }); await speak([{ type: "text", text: `Read while at work: ${m.words.slice(0, 200)}` }]); } };
   const next = async () => {
     if (live || !queue.length) return;
     const mine = (live = { stopped: false }), { words: prompt } = queue.shift();
     seed = [...prompt].reduce((n, c) => (Math.imul(n, 31) + c.charCodeAt(0)) >>> 0, 7);
-    if (!begun) await emit({ type: "system", subtype: "init", model, cwd: process.cwd(), tools: [], mcp_servers: Object.keys(servers).map((name) => ({ name, status: "connected" })), permissionMode: at("--permission-mode") ?? "default", slash_commands: [], skills: [], agents: [], plugins: [], output_style: "default", apiKeySource: "none", claude_code_version: "2.1.310" });
-    begun = true;
+    // Claude announces each turn, even when it reuses the process and calls a tool first.
+    await emit({ type: "system", subtype: "init", model, cwd: process.cwd(), tools: [], mcp_servers: Object.keys(servers).map((name) => ({ name, status: "connected" })), permissionMode: at("--permission-mode") ?? "default", slash_commands: [], skills: [], agents: [], plugins: [], output_style: "default", apiKeySource: "none", claude_code_version: "2.1.310" });
     let last = "Done.";
     for (const line of prompt.split("\n")) {
       if (mine.stopped) break;
@@ -141,8 +146,9 @@ if (args.includes("-p")) {
       } else if (step === "CALL" && process.env.LONG_THREAD_GENERATING === "1") {
         const cut = rest.indexOf(" "), name = rest.slice(0, cut), input = JSON.parse(rest.slice(cut + 1));
         if (name !== "delegate_task" && !(name === "t3_thread_send" && input.threadId === "lead-of-many")) throw new Error("unexpected stand-in call");
+        const id = await beginTool(`mcp__t3-code__${name}`, input);
         const got = servers["t3-code"] ? await mcp(servers["t3-code"]).ask("tools/call", { name, arguments: input }) : { error: { message: "no T3 tools were given" } };
-        await tool(`mcp__t3-code__${name}`, input, got.result?.content ?? [{ type: "text", text: got.error?.message ?? "failed" }]);
+        await answered(id, got.result?.content ?? [{ type: "text", text: got.error?.message ?? "failed" }]);
         fs.appendFileSync(path.join(work, "calls"), `${JSON.stringify({ name, got })}\n`);
         for (const [link] of JSON.stringify(got).matchAll(/\[[^\]"\\]+\]\(t3-thread:\/\/v2\/[^)]+\)/g)) if (!threads().includes(link)) fs.appendFileSync(path.join(work, "threads"), `${link}\n`);
       }

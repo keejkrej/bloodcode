@@ -1,10 +1,14 @@
 // node --test tools/long-database.test.mjs
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { exportLongDb, longImage, threadId } from "./long-database.mjs";
 import { readyLongProvider } from "./long-home.mjs";
 
@@ -42,6 +46,29 @@ test("long-thread rejects unexpected providers before refresh and requires a rea
   for (const p of [checking, { ...ready, version: "other" }, { ...ready, installed: false }, { ...ready, status: "error" }]) {
     await assert.rejects(readyLongProvider(providerServer({ providers: [p] }), work), /stand-in did not become ready/);
   }
+});
+
+test("the lead announces every turn, including a later turn that starts with delegation", async (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "long-lead-")));
+  t.after(() => fs.rmSync(root, { force: true, recursive: true }));
+  // No MCP configuration is supplied. The fake tool returns locally.
+  const lead = spawn(process.execPath, [fileURLToPath(new URL("./stand-in-lead.mjs", import.meta.url)), root],
+    { cwd: root, env: { LONG_THREAD_GENERATING: "1" }, timeout: 10000 });
+  const exit = once(lead, "exit");
+  const steps = [];
+  const say = (content) => lead.stdin.write(JSON.stringify({ type: "user", message: { content } }) + "\n");
+  say("SAY first");
+  for await (const line of createInterface({ input: lead.stdout })) {
+    const m = JSON.parse(line);
+    if (m.type === "system" || m.type === "result") steps.push(m.subtype);
+    if (m.type === "assistant" && m.message.content[0]?.type === "tool_use") steps.push(m.message.content[0].name);
+    if (m.type === "result") {
+      if (steps.length === 2) say("CALL delegate_task {}");
+      else lead.stdin.end();
+    }
+  }
+  assert.deepEqual(await exit, [0, null]);
+  assert.deepEqual(steps, ["init", "success", "init", "mcp__t3-code__delegate_task", "success"]);
 });
 
 test("a synthetic export has no sessions, grants, arbitrary attachments or source scripts", (t) => {
