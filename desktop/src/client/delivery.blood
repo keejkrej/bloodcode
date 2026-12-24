@@ -4,8 +4,34 @@ namespace t3desktop.client
 
 struct Unsent { message: Message, why: str, birth: Option<Birth> = .None }
 
+/// A pending launch may become visible on either stream first. Empty launch means acknowledged.
+struct LaunchStop { thread_id: str, launch: str, key: str }
+
 fn Unsent.id(u: Unsent) -> str { "${u.message.attempt}/unsent" }
 fn Unsent.shown_on(u: Unsent) -> str { if u.birth is .Some(b) { b.from.clone() } else { u.message.thread_id.clone() } }
+
+/// Options on the current provider may travel with a message immediately. For another provider
+/// the switch itself can be refused, for example when it would interrupt background work.
+fn Store.pending_switch(s: Store, id: str) -> str {
+    let i = s.pending.find_index(|p| p.thread_id == id && p.change is .Selection { .. } && p.done_ns is .None && !p.held) ?? return ""
+    let .Selection { instance_id, .. } = s.pending[i].change else { return "" }
+    if s.shell(id) is .Some(shell) && shell.thread.provider == instance_id { return "" }
+    s.pending[i].key.clone()
+}
+
+fn Store.allow_switch(mut s: Store, key: str) {
+    for i in 0..s.outbox.len() { if s.outbox[i].choice == key { s.outbox[i].choice = "" } }
+    for i in 0..s.unsent.len() { if s.unsent[i].message.choice == key { s.unsent[i].message.choice = "" } }
+}
+
+fn Store.refuse_switch(mut s: Store, key: str, why: str) {
+    if key == "" { return }
+    while s.outbox.find_index(|m| m.choice == key) is .Some(i) {
+        let id = s.outbox[i].message_id.clone()
+        let birth: Option<Birth> = if s.births.find_index(|b| b.message_id == id && !b.sent) is .Some(k) { (try s.births.remove(k)).ok() } else { .None }
+        s.keep_message(i, "Not sent. The provider change failed. $why", move birth)
+    }
+}
 
 /// A lost acknowledgement must never offer a second copy of a message already on screen.
 fn Open.received_message(o: Open, m: Message) -> bool {
@@ -25,7 +51,26 @@ fn Message.destination(m: Message) -> str {
     let c = std.json.Cursor.new(std.bytes.of_str(m.selection))
     let provider = (try text(c, "instanceId")).ok() ?? ""
     let model = (try text(c, "model")).ok() ?? ""
-    if model == "" { "Thread default" } else if provider == "" { model } else { "$provider · $model" }
+    let name = if model == "" { "Thread default" } else if provider == "" { model } else { "$provider · $model" }
+    let picks = (try read_picks(c)).ok() ?? []
+    if picks.len() == 0 { return name }
+    let options = picks.map(|p| "${p.id}=${p.value}")
+    "$name · ${std.text.join(options, ", ")}"
+}
+
+/// A fresh shell may serialize fields or options in another order. Match their typed values,
+/// then send the original selection unmodified.
+fn Message.matches_selection(m: Message, current: str) -> bool fails { std.json.Bad } {
+    if current == m.selection { return true }
+    let a = std.json.Cursor.new(std.bytes.of_str(m.selection))
+    let b = std.json.Cursor.new(std.bytes.of_str(current))
+    if text(a, "instanceId")? != text(b, "instanceId")? || text(a, "model")? != text(b, "model")? { return false }
+    let picks = read_picks(b)?
+    for wanted in move read_picks(a)? {
+        let i = picks.find_index(|p| p == wanted) ?? return false
+        let _ = picks.remove(i) ?? return false
+    }
+    picks.len() == 0
 }
 
 fn Unsent.show(u: Unsent, mut entries: Vec<t3desktop.model.Entry>) {
@@ -35,6 +80,7 @@ fn Unsent.show(u: Unsent, mut entries: Vec<t3desktop.model.Entry>) {
 }
 
 fn Store.enqueue(mut s: Store, move m: Message, move birth: Option<Birth>) {
+    if m.launch is .Some(_) { s.launch_stops.retain(|stop| stop.thread_id != m.thread_id) }
     if m.files.find_index(|f| f.size == 0) is .Some(i) {
         let why = "Not sent. ${m.files[i].name} cannot be attached."
         s.error = .Some(why.clone())
@@ -42,7 +88,7 @@ fn Store.enqueue(mut s: Store, move m: Message, move birth: Option<Birth>) {
         s.keep_message(s.outbox.len() - 1, why, move birth)
         return
     }
-    if birth is .Some(b) { s.births.push(b.clone()) }
+    if birth is .Some(b) { let fork = b.clone(); fork.message_id = m.message_id.clone(); s.births.push(move fork) }
     if m.mode is .Queue {
         let files = m.files.map(|f| f.name.clone())
         s.begin(m.key, m.thread_id, .Queued(t3desktop.model.Queued { id: m.message_id.clone(), text: m.text.clone(), files, busy: true }))
@@ -62,17 +108,59 @@ fn Store.unconfirmed(mut s: Store, key: str, why: str) {
     let reason = "Delivery was not confirmed. Check the conversation before retrying. $why"
     if s.births.find_index(|b| b.key == key) is .Some(i) {
         let b = s.births.remove(i) ?? return
-        let at = s.outbox.find_index(|m| m.thread_id == b.opens) ?? return
+        let at = s.outbox.find_index(|m| m.message_id == b.message_id) ?? return
         s.keep_message(at, reason, .Some(b))
     } else if s.outbox.find_index(|m| m.key == key) is .Some(i) { s.keep_message(i, reason, .None) }
 }
 
+/// A pending side chat is controlled by its source until the server confirms the fork.
+fn Store.sending_to(s: Store, thread_id: str) -> str {
+    for m in s.outbox {
+        if m.stopped { continue }
+        if m.thread_id == thread_id || s.births.find_index(|b| b.message_id == m.message_id && b.from == thread_id && !b.done) is .Some(_) { return m.attempt.clone() }
+    }
+    ""
+}
+
+/// Wait for a launch that actually left the client. A local upload can be cancelled immediately.
+fn Store.stop_launch(mut s: Store, id: str) needs { std.sys.Random } {
+    let d = s.draft(id) ?? return
+    if !s.drafts[d].launching || s.launch_stops.find_index(|stop| stop.thread_id == id) is .Some(_) { return }
+    let launch = ""
+    if s.outbox.find_index(|m| m.thread_id == id && m.launch is .Some(_)) is .Some(i) {
+        if !s.outbox[i].dispatched { return }
+        launch = s.outbox[i].key.clone()
+    }
+    s.launch_stops.push(LaunchStop { thread_id: id.clone(), launch, key: new_id() })
+}
+
+fn Store.launch_interrupts(mut s: Store) -> Vec<Out> {
+    let out: Vec<Out> = []
+    for stop in move std.mem.replace(mut s.launch_stops, []) {
+        let shell = s.shell(stop.thread_id)
+        if stop.launch != "" && shell is .None { s.launch_stops.push(move stop); continue }
+        if s.stop_command(stop.thread_id, stop.key) is .Some(cmd) { out.push(cmd.clone()); continue }
+        // A server without thread.stop needs the first active run id. Never interrupt a later
+        // turn after the shell has already reported that the first one ended.
+        if shell is .Some(x) && x.latest_run != "" && (x.thread.status is .Idle || x.thread.status is .Failed) { continue }
+        s.launch_stops.push(move stop)
+    }
+    out
+}
+
 /// Stop covers everything this thread submitted before the press, including files that are still
 /// being uploaded. An already dispatched command waits for its answer but must not replay on loss.
-fn Store.stop_local(mut s: Store, thread_id: str) {
+fn Store.stop_local(mut s: Store, thread_id: str) needs { std.sys.Random } {
+    s.stop_launch(thread_id)
     let i: u64 = 0
     while i < s.outbox.len() {
-        if s.outbox[i].thread_id != thread_id { i += 1; continue }
+        if s.outbox[i].thread_id != thread_id {
+            let id = s.outbox[i].message_id.clone()
+            let k = s.births.find_index(|b| b.message_id == id && b.from == thread_id && !b.done) ?? { i += 1; continue }
+            let b = s.births.remove(k) ?? break
+            s.keep_message(i, "Stopped before sending.", .Some(b))
+            continue
+        }
         if s.outbox[i].dispatched {
             if !s.outbox[i].sent { s.keep_message(i, "Delivery was not confirmed. Check the conversation before retrying.", .None); continue }
             s.outbox[i].stopped = true
@@ -90,6 +178,13 @@ fn Store.retry_message(mut s: Store, thread_id: str, id: str, discard: bool) -> 
     let m = s.unsent[at].message.clone()
     if discard || o.received_message(m) { let _ = try s.unsent.remove(at); return [] }
     if o.stale || find(s.archived, thread_id) is .Some(_) || s.outbox.find_index(|x| x.key == m.key || x.message_id == m.message_id) is .Some(_) { return [] }
+    if m.choice != "" {
+        if !(m.matches_selection(s.selected(thread_id)) ?? false) {
+            s.error = .Some("Choose ${m.destination()} before retrying.")
+            return []
+        }
+        m.choice = s.pending_switch(thread_id)
+    }
     for i in 0..m.files.len() {
         if m.files[i].id != "" { continue }
         let f = m.files[i]

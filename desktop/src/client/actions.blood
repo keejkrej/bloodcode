@@ -47,6 +47,8 @@ pub struct Message {
     at_ms: i64
     /// The complete selection at submission, including the provider instance and its options.
     pub selection: str
+    /// A change of provider must succeed or be explicitly deferred before it can receive input.
+    choice: str = ""
     pub launch: Option<Launch> = .None
     pub text: str
     pub files: Vec<Attachment> = []
@@ -126,7 +128,7 @@ fn attachment_type(a: Attachment) -> str { if a.mime.starts_with("image/") { "im
 /// Only one message per thread can advance. Until the server acknowledges that one, neither a
 /// faster file nor a later message without an attachment may pass it. Other threads stay free.
 pub fn Store.flush(mut s: Store) -> Vec<Out> {
-    let out: Vec<Out> = []
+    let out = s.launch_interrupts()
     for o in s.deliver() { out.push(o.clone()) }
     let waiting: Vec<str> = []
     for i in 0..s.outbox.len() {
@@ -139,9 +141,9 @@ pub fn Store.flush(mut s: Store) -> Vec<Out> {
             l.strategy = s.strategy(s.drafts[d])
             s.outbox[i].launch = .Some(move l)
         }
-        s.outbox[i].sent = true
         let m = s.outbox[i].clone()
         if m.files.find_index(|f| f.id.len() == 0) is .Some(n) {
+            s.outbox[i].sent = true
             let f = m.files[n]
             out.push(.Rpc {
                 topic: .Upload { key: m.attempt.clone() }, tag: "attachments.createUploadUrl"
@@ -149,6 +151,8 @@ pub fn Store.flush(mut s: Store) -> Vec<Out> {
             })
             continue
         }
+        if m.choice != "" { continue }
+        s.outbox[i].sent = true
         s.outbox[i].dispatched = true
         out.push(m.send_message())
     }
@@ -371,6 +375,7 @@ fn Store.edit_draft(mut s: Store, action: t3desktop.model.Action) -> bool {
     if change is .Deleted {
         s.terminals.close_thread(id)
         s.unsent.retain(|u| u.shown_on() != id)
+        s.launch_stops.retain(|stop| stop.thread_id != id)
         s.drafts.retain(|d| d.thread.id != id)
         if s.open is .Some(o) { if o.id == id { s.open = .None } }
         return true
@@ -410,20 +415,23 @@ fn Store.compose(mut s: Store, thread_id: str, message: str, paths: Vec<str>, mo
     let key = new_id()
     let run_id = if mode is .Steer && s.open is .Some(o) && o.id == thread_id && o.active() is .Some(i) { o.runs[i].id.clone() } else { "" }
     s.enqueue(Message {
-        attempt: key.clone(), key, message_id: new_id(), thread_id: thread_id.clone(), selection, launch
+        attempt: key.clone(), key, message_id: new_id(), thread_id: thread_id.clone(), selection, launch, choice: s.pending_switch(source)
         run_id, at_ms: std.sys.Clock.wall().ns / 1_000_000, text: message.clone(), files, mode
     }, move birth)
 }
 
 fn Store.interrupt(mut s: Store, id: str) -> Vec<Out> needs { std.sys.Random } {
     s.stop_local(id)
-    if s.draft(id) is .Some(_) { return [] }
-    let command_id = new_id()
+    if s.draft(id) is .Some(_) || s.launch_stops.find_index(|stop| stop.thread_id == id) is .Some(_) { return s.launch_interrupts() }
+    if s.stop_command(id, new_id()) is .Some(out) { [out] } else { [] }
+}
+
+fn Store.stop_command(s: Store, id: str, command_id: str) -> Option<Out> {
     let topic: Topic = .Command { key: "", what: "Stop" }
-    if s.thread_stop { return [.Rpc { topic, tag: DISPATCH, payload: command("thread.stop", command_id, id, "") }] }
-    let shell = s.shell(id) ?? return []
-    if shell.active_run.len() == 0 { return [] }
-    [.Rpc { topic, tag: DISPATCH, payload: command("run.interrupt", command_id, id, ",\"runId\":${quoted(shell.active_run)},\"holdQueue\":true") }]
+    if s.thread_stop { return .Some(.Rpc { topic, tag: DISPATCH, payload: command("thread.stop", command_id, id, "") }) }
+    let shell = s.shell(id) ?? return .None
+    if shell.active_run.len() == 0 { return .None }
+    .Some(.Rpc { topic, tag: DISPATCH, payload: command("run.interrupt", command_id, id, ",\"runId\":${quoted(shell.active_run)},\"holdQueue\":true") })
 }
 
 /// `ref` is what the view calls the entry; `request_id` is what the server calls the request.
@@ -496,6 +504,8 @@ fn Store.patch_settings(mut s: Store, patch: str) -> Vec<Out> {
 /// The server accepted a command.
 pub fn Store.succeeded(mut s: Store, key: str, now: u64) {
     if key.len() == 0 { return }
+    s.allow_switch(key)
+    for i in 0..s.launch_stops.len() { if s.launch_stops[i].launch == key { s.launch_stops[i].launch = "" } }
     s.unsent.retain(|u| u.message.key != key)
     s.outbox.retain(|m| m.key != key)
     s.birth_done(key)
@@ -505,10 +515,14 @@ pub fn Store.succeeded(mut s: Store, key: str, now: u64) {
 /// The server refused a command, or its answer was lost: undo what we showed and say why.
 pub fn Store.failed(mut s: Store, key: str, what: str, why: str) {
     if what.len() == 0 { return }
-    // A choice of a model that another one replaced is no longer of interest.
-    if what == CHANGE_MODEL && s.pending.find_index(|p| p.key == key) is .None { return }
+    if what == CHANGE_MODEL {
+        // A superseded choice can still belong to an earlier submission. Never undo the newer UI.
+        s.refuse_switch(key, why)
+        if s.pending.find_index(|p| p.key == key) is .None { return }
+    }
     s.error = .Some("$what failed. $why")
     if key.len() == 0 { return }
+    s.launch_stops.retain(|stop| stop.launch != key)
     if s.birth_failed(key, why) { return }
     let i = s.outbox.find_index(|m| m.key == key) ?? { s.revert(key); return }
     // A definitive refusal may already have a receipt and its attachment leases may have expired.

@@ -1,0 +1,110 @@
+/// Launch receipts and the shell stream are independent. Neither one always arrives first.
+namespace t3desktop.client
+
+fn launch_shell(id: str) -> str {
+    "{\"id\":${quoted(id)},\"projectId\":\"project-1\",\"status\":\"running\",\"title\":\"Running\",\"latestRunId\":\"run\",\"activeRunId\":\"run\"}"
+}
+
+fn launching(mut l: Link) -> (str, str) needs { std.sys.Random, std.sys.Clock } {
+    connected(mut l, S)
+    l.act(.NewThread { project_id: "project-1" }, S)
+    let id = l.store.view(1).open_thread ?? ""
+    l.act(.Send { thread_id: id.clone(), text: "start", attachments: [] }, S)
+    let frames = messages(mut l)
+    assert frames.len() == 1 && frames[0].contains("orchestration.launchThread")
+    (id, frames[0].clone())
+}
+
+fn stops(mut l: Link) -> Vec<str> {
+    l.take_frames().filter(|f| f.contains("\"thread.stop\"") || f.contains("\"run.interrupt\""))
+}
+
+test "stop between launch and shell update reaches the accepted thread once in either reply order" {
+    provide { std.sys.Host } {
+        for order in ["reply", "shell", "already accepted", "older server"] {
+            let l = Link.new()
+            let (id, frame) = launching(mut l)
+            let ack = finished(member(frame, "id")?, "null")
+            l.store.thread_stop = order != "older server"
+            if order == "already accepted" { assert l.received(ack, S) }
+            l.act(.Interrupt(id.clone()), 2 * S)
+            if order != "already accepted" { assert stops(mut l).len() == 0 }
+            if order == "reply" || order == "older server" { assert l.received(ack, 3 * S) }
+            if order == "shell" { l.store.shell_values(listed(launch_shell(id)))? }
+            assert l.tick(3 * S)
+            if order == "older server" {
+                assert stops(mut l).len() == 0
+                l.store.shell_values(listed(launch_shell(id)))?
+                assert l.tick(4 * S)
+            }
+            let stop = stops(mut l)
+            assert stop.len() == 1
+            let p = member(stop[0], "payload")?
+            assert member(p, "threadId")? == id && member(p, "commandId")? != member(member(frame, "payload")?, "commandId")?
+            if order == "older server" {
+                assert member(p, "type")? == "run.interrupt" && member(p, "runId")? == "run" && member(p, "holdQueue")? == "true"
+            } else { assert member(p, "type")? == "thread.stop" }
+            if order == "shell" { assert l.received(ack, 5 * S) }
+            else { l.store.shell_values(listed(launch_shell(id)))? }
+            assert l.tick(5 * S) && stops(mut l).len() == 0 && l.store.outbox.len() == 0
+        }
+    }
+}
+
+test "a rejected first launch or Stop before upload cannot stop a later launch of that draft" {
+    provide { std.sys.Host } {
+        for sent in [true, false] {
+            let s = world()?
+            let _ = act(mut s, .NewThread { project_id: "project-1" })
+            let id = s.view(0).open_thread ?? ""
+            s.know("a", "file.txt", 1)
+            let first = act(mut s, .Send { thread_id: id.clone(), text: "first", attachments: if sent { [] } else { ["a"] } })
+            assert act(mut s, .Interrupt(id.clone())).len() == 0
+            if sent { s.failed(key(first, 0), "Send", "Refused.") }
+            assert s.unsent.len() == 1 && s.flush().len() == 0
+            let next = act(mut s, .Send { thread_id: id.clone(), text: "later", attachments: [] })
+            assert next.len() == 1 && tag(next, 0) == "orchestration.launchThread"
+            s.succeeded(key(next, 0), 2)
+            s.shell_values(listed(launch_shell(id)))?
+            assert s.flush().len() == 0
+        }
+    }
+}
+
+test "a full reconnect snapshot retires only matching drafts and subscribes after a lost launch reply" {
+    provide { std.sys.Host } {
+        for stopped in [false, true] {
+            let l = Link.new()
+            let (id, frame) = launching(mut l)
+            if stopped { l.act(.Interrupt(id.clone()), 2 * S) }
+            l.closed(3 * S, .Lost)
+            l.store.drafts.push(Draft { thread: t3desktop.model.Thread { id: "keep", project_id: "project-1", title: "Keep", unsent: true }, selection: "null" })
+            l.connecting(4 * S)
+            l.opened(4 * S)
+            let handshake = l.take_frames()
+            let snapshot = SHELL_START.replace("\"threads\":[]", "\"threads\":[${launch_shell(id)}]")
+            assert l.received(wire.rpc.chunk(id_of(handshake, "subscribeServerConfig"), CONFIG), 4 * S)
+            assert l.received(wire.rpc.chunk(id_of(handshake, "orchestration.subscribeShell"), snapshot), 4 * S)
+            assert l.store.draft(id) is .None && l.store.draft("keep") is .Some(_)
+            let view = l.store.view(1)
+            assert view.threads.filter(|t| t.id == id).len() == 1 && view.open_thread == .Some(id.clone())
+            assert l.tick(5 * S)
+            let frames = l.take_frames()
+            let sub = id_of(frames, "orchestration.subscribeThread")
+            assert sub != "" && l.watching == id
+            let replay = frames.filter(|f| f.contains("orchestration.launchThread"))
+            if stopped {
+                assert replay.len() == 0 && frames.filter(|f| f.contains("\"thread.stop\"")).len() == 1
+            } else {
+                assert replay.len() == 1 && member(replay[0], "payload")? == member(frame, "payload")?
+                assert l.received(finished(member(replay[0], "id")?, "null"), 6 * S)
+            }
+            let message = member(member(member(frame, "payload")?, "initialMessage")?, "messageId")?
+            let page = "[{\"kind\":\"snapshot\",\"snapshotSequence\":9,\"projection\":{\"runs\":[],\"messages\":[{\"id\":\"$message\",\"role\":\"user\",\"text\":\"start\",\"attachments\":[]}],\"visibleTurnItems\":[]}}]"
+            assert l.received(wire.rpc.chunk(sub, page), 7 * S)
+            let _ = l.store.settle(7 * S)
+            assert l.store.outbox.len() == 0 && l.store.unsent.len() == 0
+            assert l.tick(8 * S) && stops(mut l).len() == 0
+        }
+    }
+}
