@@ -103,6 +103,8 @@ What that machine settled, for itself at least:
 - Neither Defender nor SmartScreen objected to the unsigned `t3.exe`. It was unpacked from an archive that no
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
+- A real Claude Code turn asked for its command, ran it once approved and answered. The real Codex started, but it
+  wanted to read a file first, so its turn was stopped, and an approved command of it is still to be seen.
 
 ## Second: build there, only after the user's yes
 
@@ -144,8 +146,11 @@ cd out\windows-src; blood check server
 one of the two builds points at the build.
 
 Unit tests: `$env:BLOODCODE_TEST = "server/src/platform server/src/cli wire"`, then `build.ps1`.
-Start with these. Tests with stand-in shell scripts (`#!/bin/sh`) in `provider`, `terminal`, `vcs` and
-`config` were not ported, so failures there say nothing yet.
+Start with these. 56 of their 72 passed. The tests were not ported, so what fails on Windows says little yet: they
+expect `/` in paths and Unix file modes, put paths into JSON without escaping them, look for Git only in
+`/usr/bin`, or use stand-in shell scripts (`#!/bin/sh`). With `core.autocrlf` on, "files go back" fails as well;
+the original's tests switch that off. Each failure was looked at, and what it is about was tried in a running
+server where that was in doubt. Porting them is still to be done.
 
 ## Known gaps
 
