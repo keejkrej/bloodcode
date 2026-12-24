@@ -141,7 +141,7 @@ const seal = createHmac("sha256", key).update(id + " " + ends).digest("hex");
 login.token = [id, ends, seal].join(".");
 fs.writeFileSync(item, JSON.stringify(login));
 // No wait after the command. Closing must drain this one revocation.
-await completed(await launch(["signed-in", "sign-out"]), "immediate quit after local sign-out");
+await completed(await launch(["no-relay", "sign-out"]), "immediate quit after local sign-out");
 check("sign-out of an expired device reaches the relay before quit", !await registeredDesktop());
 check("local sign-out revokes all four machine sessions", await until(async () => {
   const left = await Promise.all(machines.map(({ env }) => localSessions(env)));
