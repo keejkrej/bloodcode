@@ -60,18 +60,15 @@ export default async (t) => {
   await wrote(reviews, (v) => v.event === "APPROVE" && v.commit_id === t.head, "an approval needs no words")
   await shot("approved")
 
-  const rerun = await seen("Run failed checks again…", "button")
-  if (rerun.length) {
-    await press("Run failed checks again…", "button")
-    say(await wait("Run failed checks of acme/app #5 again?"), "running checks again asks first, by name")
-    await still("and starts nothing yet")
-    await press("Run again", "button")
-    for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
-    await sleep(800)
-    const now = writes().slice(before); before = writes().length
-    say(now.length > 0 && now.every((r) => /^POST repos\/acme\/app\/actions\/(runs\/900\/rerun-failed-jobs|jobs\/1[12]\/rerun)$/.test(r.name)) && new Set(now.map((r) => r.name)).size === now.length, "only the failed checks run again, each once")
-    say(await reads(/The +failed +checks +run +again/), "and it says so")
-  } else say(true, "this server cannot run checks again, so it is not offered")
+  await press("Run failed checks again…", "button")
+  say(await wait("Run failed checks of acme/app #5 again?"), "running checks again asks first, by name")
+  await still("and starts nothing yet")
+  await press("Run again", "button")
+  for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
+  await sleep(800)
+  const now = writes().slice(before); before = writes().length
+  say(now.length > 0 && now.every((r) => /^POST repos\/acme\/app\/actions\/(runs\/900\/rerun-failed-jobs|jobs\/1[12]\/rerun)$/.test(r.name)) && new Set(now.map((r) => r.name)).size === now.length, "only the failed checks run again, each once")
+  say(await reads(/The +failed +checks +run +again/), "and it says so")
 
   // Its checks failed, so the host may only merge it later.
   await press("Auto-merge (merge)…", "button")
@@ -83,13 +80,20 @@ export default async (t) => {
   say((await seen("Rebase and merge")).length === 0, "a way the repository does not allow is not there")
   await press("Squash and merge")
   await press("Auto-merge (squash and merge)…", "button"); await wait("Auto-merge acme/app #5?")
+  // From here the host needs seconds for each answer, so the panel reads for a while after a write.
+  change((s) => { s.slow = 1500 })
   await press("Auto-merge (squash and merge)", "button")
   await wrote("EnablePullRequestAutoMerge", (v) => JSON.stringify(v).includes("SQUASH") && JSON.stringify(v).includes("PR_5"), "a second press gives the host the order, with the chosen way")
   say(await reads(/The +Git +host +merges +it +once +its +rules +allow/), "and it says that the host will do it")
+  say((await seen(/^Auto-merge .*…$/, "button")).length === 0, "until it was read again, the same order is not offered twice")
   await press("Pull request actions", "button")
+  say(await wait("Reading it again…"), "and a menu says that it is being read"); await shot("reading")
+  say(await wait(/^Disable auto-merge…/, { ms: 30000 }), "the open menu gets the new entries by itself")
   await press(/^Disable auto-merge…/); await wait("Disable auto-merge of acme/app #5?")
   await press("Disable auto-merge", "button")
   await wrote("DisablePullRequestAutoMerge", () => true, "and it can be taken back")
+  say(await wait(/^Auto-merge .*…$/, { role: "button", ms: 30000 }), "then it is offered again")
+  change((s) => { s.slow = 0 })
 
   // Everything is fine now, and then someone pushes.
   const checks = (c) => rollup([["unit", 11, c], ["lint", 12, c], ["build", 13, "SUCCESS"]])

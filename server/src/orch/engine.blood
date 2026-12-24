@@ -37,6 +37,8 @@ pub enum Mail {
 pub struct Orchestration {
     mail: std.sync.Sink<Mail>
     path: str
+    /// The file with the user's settings.
+    settings: str
     asked: std.sync.Shared<std.sync.Mutex<Asked>>
     answers: std.sync.Sink<Answer>
     pub board: Board
@@ -51,27 +53,28 @@ linear struct Asked { last: u64, answers: std.sync.Channel<Answer> }
 const PATIENCE_NS: u64 = 30_000_000_000
 
 /// Settles what an earlier server left behind in the database file `path`, then opens the way in,
-/// so that no client can see or send anything before. `clients` is where frames for clients go.
-pub fn Orchestration.open(path: str, mail: std.sync.Channel<Mail>, clients: std.sync.Channel<t3.core.Frame>) -> Orchestration
-    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sqlite.Error } {
+/// so that no client can see or send anything before. `settings` is the file with the user's, and
+/// `clients` is where frames for clients go.
+pub fn Orchestration.open(path: str, settings: str, mail: std.sync.Channel<Mail>, clients: std.sync.Channel<t3.core.Frame>) -> Orchestration
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } fails { sqlite.Error } {
     let db = sqlite.Db.open(path, .ReadWrite)?
     patient(db)
     if (try begin_log_run(db, iso(now_ms()))) is .Err(e) {
         sqlite.Db.close(move db)
         fail sqlite.Error { message: "$e" }
     }
-    let (_, stuck) = recover(db, now_ms(), RESTART)
+    let (_, stuck) = recover(db, now_ms(), RESTART, restart_settings(settings))
     for s in stuck { std.sys.Stdio.eprintln("orchestration: a thread could not be settled after the restart: $s") }
     if (try end_deleted_work(db)) is .Err(e) { std.sys.Stdio.eprintln("orchestration: work of deleted threads could not be ended: $e") }
     if (try recover_tasks(db, now_ms())) is .Err(e) { std.sys.Stdio.eprintln("orchestration: the schedules could not be settled after the restart: $e") }
     sqlite.Db.close(move db)
     let answers = std.sync.Channel.unbounded<Answer>()
     let heard = answers.sink()
-    Orchestration { mail: mail.sink(), path: path.clone(), asked: std.sync.Shared.new_mutex(Asked { last: 0, answers }), answers: move heard, board: Board.new(clients.sink()) }
+    Orchestration { mail: mail.sink(), path: path.clone(), settings: settings.clone(), asked: std.sync.Shared.new_mutex(Asked { last: 0, answers }), answers: move heard, board: Board.new(clients.sink()) }
 }
 
 pub fn Orchestration.share(o: Orchestration) -> Orchestration {
-    Orchestration { mail: o.mail.share(), path: o.path.clone(), asked: o.asked.share(), answers: o.answers.share(), board: o.board.share() }
+    Orchestration { mail: o.mail.share(), path: o.path.clone(), settings: o.settings.clone(), asked: o.asked.share(), answers: o.answers.share(), board: o.board.share() }
 }
 pub fn Orchestration.release(move o: Orchestration) {
     let Orchestration { mail, asked, answers, board, .. } = move o
@@ -149,7 +152,7 @@ pub fn handle(o: Orchestration, git: t3.vcs.Git, tag: str, payload: str, to: t3.
                 .Err(e) => .Fail(watch_error(thread, e))
             }
         }
-        "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "projects.mutate" | "scheduledTasks.list" | "scheduledTasks.subscribe" | "scheduledTasks.upsert"
+        "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "orchestration.forceStopThread" | "projects.mutate" | "scheduledTasks.list" | "scheduledTasks.subscribe" | "scheduledTasks.upsert"
         | "scheduledTasks.setEnabled" | "scheduledTasks.delete" | "scheduledTasks.runNow" | "scheduledTasks.rotateWebhookToken" | "scheduledTasks.listWebhookDeliveries" | "scheduledTasks.getWebhookDelivery" => {
             let _ = o.mail.send(.Call { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
             .Streaming
@@ -226,7 +229,7 @@ struct Viewer { to: t3.core.Target, thread: str, input: J, sent: i64 }
 const BATCH: u64 = 256
 
 /// What the engine keeps in memory.
-struct State { setup: Setup, streams: Streams, viewers: Vec<Viewer>, readers: Vec<Reader>, crew: Crew, parked: Vec<Parked> = [], later: Vec<Later> = [], live: Vec<(str, str)> = [], tasks: Timetable, settling: Settling = Settling {}, identified: i64 = 0 }
+struct State { setup: Setup, streams: Streams, viewers: Vec<Viewer>, readers: Vec<Reader>, crew: Crew, parked: Vec<Parked> = [], later: Vec<Later> = [], live: Vec<(str, str)> = [], tasks: Timetable, settling: Settling = Settling {}, identified: i64 = 0, resumes_at: i64 = 0 }
 
 /// A message that waits until its thread's worktree is there.
 struct Parked { to: t3.core.Target, payload: str, thread: str }
@@ -277,6 +280,8 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
         .Err(e) => std.sys.Stdio.eprintln("orchestration: the titles an earlier server left could not be read: $e")
     }
     hand_out(mut s, ways)
+    // First, so that what a task or a schedule comes to is not taken for its end.
+    go_on(db, mut s, door.settings, ways)
     tend_tasks(db, mut s, [], ways)
     match (try threads_to_wake(db)) {
         .Ok(ids) => { for id in ids { publish(db, mut s, start_next(db, s.setup, id, now_ms()), ways) } }
@@ -286,6 +291,7 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
     while running {
         let until = if s.streams.due() is .Some(at) { at } else { now_ms() + 60000 }
         if s.tasks.known { until = std.num.min(until, std.num.min(s.tasks.at, s.settling.at)) }
+        until = std.num.min(until, s.resumes_at)
         let wait: u64 = (std.num.max(until - now_ms(), 0i64) * 1000000).to_u64()
         let post: Vec<Mail> = []
         let got = mail.recv_timeout(wait)
@@ -359,6 +365,7 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
         take_events(db, mut s, mut events, ways)
         if s.streams.due() is .Some(at) { if at <= now_ms() { flush_text(db, mut s, false, ways) } }
         if running && !s.setup.closing {
+            if s.resumes_at <= now_ms() { go_on(db, mut s, door.settings, ways) }
             keep_tasks(db, mut s, ways)
             keep_settling(db, mut s, ways)
         }
@@ -366,8 +373,28 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
     flush_text(db, mut s, true, ways)
     if !s.setup.closing { return }
     // The next server, perhaps another release, finds every thread settled.
-    let (_, stuck) = recover(db, now_ms(), SHUTDOWN)
+    let (_, stuck) = recover(db, now_ms(), SHUTDOWN, restart_settings(door.settings))
     for why in stuck { std.sys.Stdio.eprintln("orchestration: a thread could not be settled at the end: $why") }
+}
+
+/// Lets the work go on that a restart cut and that is due.
+fn go_on(db: sqlite.Db, mut s: State, settings: str, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let (due, next) = due_resumes(db, now_ms()) catch { e => {
+        std.sys.Stdio.eprintln("orchestration: the work that is to go on could not be read: $e")
+        (Vec<Resume>.new(), now_ms() + 60000)
+    } }
+    s.resumes_at = next
+    if due.len() == 0 { return }
+    let wishes = restart_settings(settings)
+    for r in due {
+        let (tx, why) = resume(db, s.setup, wishes, r, now_ms())
+        if why.len() > 0 { std.sys.Stdio.eprintln("orchestration: ${r.run} does not go on by itself: $why") }
+        publish(db, mut s, tx, ways)
+        if why.len() == 0 { continue }
+        // Who waited for it learns that nothing more comes.
+        s.tasks.moved = true
+        tend_tasks(db, mut s, [r.thread.clone()], ways)
+    }
 }
 
 /// Sends the projects again, now with their repositories, to clients that watch the thread list.
@@ -470,6 +497,7 @@ fn publish(db: sqlite.Db, mut s: State, tx: Tx, ways: Ways) needs { sqlite.Raw, 
     for n in tx.titles { let _ = ways.errands.send(.Title(n.clone())) }
     keep_live(mut s.live, tx.live)
     if tx.tasks { s.tasks.changed = true }
+    if tx.resumes { s.resumes_at = 0 }
     for r in tx.rested {
         if r.0.len() == 0 { s.settling.at = 0 } else {
             s.settling.rested.retain({ q => q.0 != r.0 || (r.1.len() == 0 && q.1.len() > 0) })
@@ -596,6 +624,7 @@ fn take_command(db: sqlite.Db, mut s: State, tag: str, input: J, ways: Ways) -> 
     // A command sees all the text the provider wrote before it.
     if s.streams.due() is .Some(_) { flush_text(db, mut s, true, ways) }
     if tag.starts_with("scheduledTasks.") { return answer_task(db, mut s, tag, input, ways) }
+    if tag == "orchestration.forceStopThread" { return force_stop(db, mut s, input, ways) }
     if tag == AGENT && input.str_or("tag", "").starts_with("scheduledTasks.") { return agent_schedule(db, mut s, input, ways) }
     let done = match tag {
         "projects.mutate" => mutate_project(db, s.setup, input, ms)

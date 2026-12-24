@@ -1,0 +1,63 @@
+/// Force stop: for an agent that ignores Stop. Its process ends whatever it is doing, and its turn
+/// is over without its word.
+namespace t3.orch
+
+const FORCED: str = "Force stopped by user"
+
+fn not_forced(id: str, newer: bool, why: str) -> str {
+    let e = obj([("_tag", .Str("OrchestrationV2ForceStopThreadError")), ("threadId", .Str(id.clone()))])
+    if newer { e.set("reason", .Str("superseded")) }
+    if !why.is_empty() { e.set("cause", obj([("name", .Str("Error")), ("message", .Str(why.clone()))])) }
+    e.text()
+}
+
+/// The run it acts on: the active one, else the last that began. What waits never ran.
+fn forced_run(db: sqlite.Db, id: str) -> (J, bool, bool) needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let _ = live_thread(db, id)?
+    if active_run(db, id)? is .Some(run) { return (run.clone(), true, running_turn(db, id, run.str_or("activeAttemptId", ""))?.is_some()) }
+    (record(db, "runs", id, "status <> 'queued'", [])? ?? J.Null, false, false)
+}
+
+/// Ends what a turn that is over left running, as wanted: the next prompt does not speak of it.
+fn settle_left(db: sqlite.Db, id: str, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let tx = Tx.new("server:force-stop:$id:$ms", ms)
+    begin(db)?
+    let done = try {
+        for o in records(db, "provider_threads", id, "1", [])? { settle_background(db, mut tx, id, o.str_or("id", ""), true)? }
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Err(e) { rollback(db); fail e }
+    tx
+}
+
+fn force_stop(db: sqlite.Db, mut s: State, input: J, ways: Ways) -> t3.core.Reply
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let id = input.str_or("threadId", "")
+    let (run, active, turn) = forced_run(db, id) catch {
+        ReadError.Store { message } => return .Fail(not_forced(id, false, message))
+        Refusal.Reason { message } => return .Fail(not_forced(id, false, message))
+        _ => return .Fail(not_forced(id, false, "The thread cannot be stopped."))
+    }
+    let name = run.str_or("id", "")
+    if input.str_at("runId") is .Some(seen) { if seen != name { return .Fail(not_forced(id, true, "")) } }
+    let _ = s.crew.halt(id)
+    // First, so that a message that waited gets a process of its own.
+    let _ = ways.providers.send(.Stop { thread_id: id.clone() })
+    if turn {
+        let ended: Vec<t3.core.ProviderEvent> = [t3.core.ProviderEvent { thread_id: id.clone(), run_id: name, kind: .TurnInterrupted }]
+        s.streams.forced = ended[0].run_id.clone()
+        take_events(db, mut s, mut ended, ways)
+        s.streams.forced = ""
+    } else if active {
+        let c = obj([("type", .Str("run.interrupt")), ("commandId", .Str("server:force-stop:$name:${now_ms()}")), ("threadId", .Str(id.clone())), ("runId", .Str(name)),
+            ("reason", .Str(FORCED)), ("allowAlreadySettled", .Bool(true))])
+        let done = dispatch_command(db, s.setup, c, now_ms())
+        publish(db, mut s, done.tx, ways)
+        if done.reply is .Fail(why) { return .Fail(not_forced(id, false, why)) }
+    } else {
+        let tx = settle_left(db, id, now_ms()) catch { e => return .Fail(not_forced(id, false, "$e")) }
+        publish(db, mut s, tx, ways)
+    }
+    .Value("{\"outcome\":\"released\",\"sharedWithThreadIds\":[]}")
+}

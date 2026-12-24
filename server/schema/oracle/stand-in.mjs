@@ -6,13 +6,18 @@ import { join } from "node:path";
 
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// Answers of a model that started again have names of their own, too.
+let answered = 0;
+
 /** Starts the model and writes the home's settings, with the Codex instances `codex` and `second`. */
 export async function startModel(root, home) {
   // Answers every message with its last words, and titles with TITLE=…. With ASK in it, and in plan
   // mode, it asks the user a question first.
+  // With RUN in it, it wants to run a command that nobody allows.
   const asked = [];
-  let answered = 0;
   const said = (content) => (typeof content === "string" ? content : (content ?? []).map((c) => c.text ?? `[${c.type}]`).join(""));
+  /** `slow` tells of which prompts to take long over, besides those with SLOW in them, `long` how long. */
+  const out = { asked, slow: null, long: 4000, close: () => (model.close(), model.closeAllConnections()) };
   const model = createServer(async (request, response) => {
     let body = "";
     for await (const chunk of request) body += chunk;
@@ -25,13 +30,14 @@ export async function startModel(root, home) {
     const aside = Boolean(input.text?.format) || last.includes("Predict the human user's next message");
     const number = aside ? "aside" : ++answered;
     asked.push({ kind: input.text?.format ? "json" : aside ? "aside" : "turn", talk: own });
-    if (last.includes("SLOW")) await wait(4000);
+    if (last.includes("SLOW") || (!aside && out.slow?.test(last))) await wait(out.long);
     const text = input.text?.format
       ? JSON.stringify({ title: /TITLE=(\w+)/.exec(last)?.[1]?.replaceAll("_", " ") ?? "Stub title", needsRefinement: false })
       : `Answer to: ${last.split("User message:\n").at(-1).replace(/^user: /, "").slice(0, 40)}`;
     const asks = last.includes("ASK") && !input.input.slice(input.input.findLastIndex((i) => i.role === "user")).some((i) => i.type === "function_call_output");
+    const runs = !aside && last.includes("RUN");
     const question = { questions: [{ id: "color", header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cold" }] }] };
-    const item = !aside && asks ? { type: "function_call", id: `fc_${number}`, call_id: `call_${number}`, name: "request_user_input", arguments: JSON.stringify(question), status: "completed" } : { type: "message", id: `msg_${number}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+    const item = runs ? { type: "function_call", id: `fc_${number}`, call_id: `call_${number}`, name: "exec_command", arguments: JSON.stringify({ cmd: "touch made.txt" }), status: "completed" } : !aside && asks ? { type: "function_call", id: `fc_${number}`, call_id: `call_${number}`, name: "request_user_input", arguments: JSON.stringify(question), status: "completed" } : { type: "message", id: `msg_${number}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
     const usage = { input_tokens: 1000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 1010 };
     const answer = { id: `resp_${number}`, object: "response", status: "completed", output: [item], usage };
     response.writeHead(200, { "content-type": "text/event-stream" });
@@ -68,5 +74,5 @@ export async function startModel(root, home) {
     textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna" },
   }));
   await wait(3000);
-  return { asked, close: () => (model.close(), model.closeAllConnections()) };
+  return out;
 }

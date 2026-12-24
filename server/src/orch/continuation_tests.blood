@@ -1,0 +1,236 @@
+namespace t3.orch
+
+/// A home with one project, for threads whose turn a restart cuts.
+priv struct Trial { setup: Setup, streams: Streams, ms: i64 }
+
+priv fn Trial.tell(mut t: Trial, db: sqlite.Db, c: J) -> Tx needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let done = dispatch_command(db, t.setup, c, t.ms)
+    if done.reply is .Fail(e) { fail ReadError.Store { message: e.clone() } }
+    done.tx
+}
+
+/// Makes a thread and sends its first message. `more` is what else the thread and the message say.
+priv fn Trial.begin(mut t: Trial, db: sqlite.Db, id: str, text: str, more: str, said: str) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let model = "\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"}"
+    let _ = t.tell(db, over("{\"type\":\"thread.create\",\"commandId\":\"new-$id\",\"threadId\":\"$id\",\"projectId\":\"p\",\"title\":\"$id\",$model,\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\",\"branch\":null,\"worktreePath\":null,\"createdBy\":\"user\",\"creationSource\":\"web\"}", more))?
+    let _ = t.tell(db, over("{\"type\":\"message.dispatch\",\"commandId\":\"say-$id\",\"threadId\":\"$id\",\"messageId\":\"m-$id\",\"text\":\"$text\",\"attachments\":[],\"dispatchMode\":{\"type\":\"start_immediately\"},\"createdBy\":\"user\",\"creationSource\":\"web\"}", said))?
+}
+
+priv fn over(text: str, more: str) -> J {
+    let out = J.stored(text)
+    if J.stored(more) is .Obj(fields) { for f in fields { out.set(f.key, f.value.clone()) } }
+    out
+}
+
+/// What the provider says of the thread's newest run.
+priv fn Trial.hear(mut t: Trial, db: sqlite.Db, id: str, kind: t3.core.ProviderEventKind) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let run = rows(db, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status <> 'queued' ORDER BY ordinal DESC LIMIT 1", [.Text(id.clone())])?[0][0].text()
+    let (_, lost) = record_events(db, t.setup, mut t.streams, [t3.core.ProviderEvent { thread_id: id.clone(), run_id: run, kind: kind.clone() }], t.ms)
+    if lost.len() > 0 { fail ReadError.Store { message: lost[0].clone() } }
+}
+
+/// A server that ends and the next that starts; or only the start, after a crash. Returns, for each
+/// thread that was to go on, why it did not, or nothing.
+priv fn Trial.restart(mut t: Trial, db: sqlite.Db, crash: bool, settings: str) -> Map<str, str> needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let wishes = J.stored(settings)
+    let stuck: Vec<str> = []
+    if !crash { stuck.append_cloned(recover(db, t.ms, SHUTDOWN, wishes).1) }
+    t.ms += 1000
+    stuck.append_cloned(recover(db, t.ms, RESTART, wishes).1)
+    if stuck.len() > 0 { fail ReadError.Store { message: stuck[0].clone() } }
+    t.go(db, wishes)?
+}
+
+priv fn Trial.go(mut t: Trial, db: sqlite.Db, wishes: J) -> Map<str, str> needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+    let out: Map<str, str> = Map.new()
+    for r in due_resumes(db, t.ms)?.0 {
+        let (tx, why) = resume(db, t.setup, wishes, r, t.ms)
+        out.insert(r.thread.clone(), if why.len() > 0 { why } else if tx.provider.len() == 1 { "goes on" } else { "said nothing" })
+    }
+    out
+}
+
+priv fn Trial.states(t: Trial, db: sqlite.Db, id: str) -> str needs { sqlite.Raw } fails { ReadError } {
+    std.text.join(rows(db, "SELECT status FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY ordinal", [.Text(id.clone())])?.map({ r => r[0].text() }), " ")
+}
+
+
+priv fn Trial.new(db: sqlite.Db, folder: str) -> Trial needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let t = Trial { setup: Setup {}, streams: Streams.new(), ms: 1800000000000 }
+    let _ = mutate_project(db, t.setup, obj([("type", .Str("project.create")), ("commandId", .Str("p")), ("projectId", .Str("p")), ("title", .Str("p")), ("workspaceRoot", .Str(folder.clone()))]), t.ms)
+    t
+}
+
+const TAKEN: t3.core.ProviderEventKind = .SessionStarted { native_id: "s" }
+
+test "a turn that a restart cut goes on once, unless something speaks against it" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("goes-on")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        for crash in [false, true] {
+            let t = Trial.new(db, paths.base_dir)
+            let n = if crash { "crash" } else { "end" }
+            for name in ["cut", "stopped", "asked", "put-off", "done", "off"] {
+                t.begin(db, "$n-$name", "hello", "{}", "{}")?
+                t.hear(db, "$n-$name", TAKEN)?
+            }
+            t.begin(db, "$n-gone", "hello", "{\"worktreePath\":\"${paths.base_dir}/no-such-folder\"}", "{}")?
+            t.hear(db, "$n-gone", TAKEN)?
+            t.begin(db, "$n-tidied", "/compact", "{}", "{}")?
+            t.hear(db, "$n-tidied", TAKEN)?
+            t.begin(db, "$n-unsent", "hello", "{}", "{}")?
+            let _ = t.tell(db, J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"stop-$n\",\"threadId\":\"$n-stopped\",\"runId\":\"run:thread:$n-stopped:ordinal:1\"}"))?
+            t.hear(db, "$n-asked", .Request { request_id: "1", kind: "approval_request", data: "{\"requestKind\":\"command\"}" })?
+            let _ = t.tell(db, J.stored("{\"type\":\"thread.settle\",\"commandId\":\"settle-$n\",\"threadId\":\"$n-put-off\"}")) catch { _ => Tx.new("", 0) }
+            t.hear(db, "$n-done", .TurnCompleted)?
+            let went = t.restart(db, crash, "{\"projectSettingsOverrides\":{\"other\":{\"continueThreadsAfterServerUpdate\":false}}}")?
+            assert went.lookup("$n-cut") == .Some("goes on")
+            assert went.lookup("$n-stopped") == .Some("it was stopped")
+            assert went.lookup("$n-gone") == .Some("its folder is gone")
+            assert went.lookup("$n-tidied") == .Some("it was a command to the provider")
+            assert went.lookup("$n-asked").is_none() && went.lookup("$n-done").is_none()
+            assert t.states(db, "$n-cut")? == "cancelled starting" && t.states(db, "$n-asked")? == "cancelled"
+            // A message of the user that no provider took up is sent again when the server ended as asked.
+            assert went.lookup("$n-unsent") == if crash { Option<str>.None } else { .Some("goes on") }
+            assert t.states(db, "$n-unsent")? == if crash { "queued" } else { "starting" }
+            // Nothing is left to do, however often it is asked.
+            assert due_resumes(db, t.ms)?.0.len() == 0
+            // With the setting off nothing more goes on, and the message waits for the user.
+            assert t.restart(db, true, "{\"continueThreadsAfterServerUpdate\":false}")?.keys().len() == 0
+            assert t.states(db, "$n-cut")? == "cancelled cancelled" && t.states(db, "$n-unsent")? == "queued"
+        }
+    }
+}
+
+test "a turn that cuts the server short again and again is left alone at last" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("goes-on-and-on")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        t.begin(db, "a", "hello", "{}", "{}")?
+        t.begin(db, "tool", "hello", "{}", "{\"createdBy\":\"agent\",\"creationSource\":\"mcp\"}")?
+        t.hear(db, "a", TAKEN)?
+        for n in 1..6 {
+            let went = t.restart(db, true, "{}")?
+            assert went.lookup("a") == if n < 4 { .Some("goes on") } else if n == 4 { .Some("too many restarts cut it") } else { Option<str>.None }
+            // What an agent sent is handed over again, too, as long as no provider took it up.
+            assert went.lookup("tool") == if n < 4 { .Some("goes on") } else { Option<str>.None }
+            if n < 4 { t.hear(db, "a", TAKEN)? }
+        }
+        assert t.states(db, "a")? == "cancelled cancelled cancelled cancelled" && t.states(db, "tool")? == "cancelled"
+    }
+}
+
+test "a continuation that the provider did not take up is tried again later" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("goes-on-later")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["late", "halted", "refused"] {
+            t.begin(db, id, "hello", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+        }
+        assert t.restart(db, true, "{}")?.keys().len() == 3
+        t.hear(db, "refused", .Item { item_id: "e", kind: "error", status: "failed", title: "", data: "{\"failure\":{\"class\":\"validation_error\",\"message\":\"no\"}}" })?
+        for id in ["late", "halted", "refused"] { t.hear(db, id, .TurnFailed { message: "no" })? }
+        assert child_end(db, "late")?.is_none() && child_end(db, "refused")?.is_some()
+        // Stop reaches what is only about to start.
+        let _ = t.tell(db, J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"stop\",\"threadId\":\"halted\",\"runId\":\"run:thread:halted:ordinal:2\"}"))?
+        assert child_end(db, "halted")?.is_some()
+        for (wait, tries) in [(60000i64, 3u64), (180000, 4)] {
+            assert due_resumes(db, t.ms)?.1 == t.ms + wait
+            t.ms += wait
+            assert t.go(db, J.Obj([]))?.lookup("late") == .Some("goes on")
+            assert std.text.split(t.states(db, "late")?, " ").len() == tries
+            t.hear(db, "late", .TurnFailed { message: "no" })?
+        }
+        assert due_resumes(db, t.ms)?.1 == NEVER && child_end(db, "late")?.is_some()
+        assert t.states(db, "halted")? == "cancelled failed" && t.states(db, "refused")? == "cancelled failed"
+    }
+}
+
+test "the setting may differ for a project, and settings that cannot be read stop everything" {
+    let own = J.stored("{\"continueThreadsAfterServerUpdate\":false,\"projectSettingsOverrides\":{\"p\":{\"continueThreadsAfterServerUpdate\":true}},\"providerInstances\":{\"x\":{\"enabled\":false},\"y\":{}}}")
+    assert goes_on(own, "p") && !goes_on(own, "q") && goes_on(J.Obj([]), "p") && !goes_on(.Null, "p")
+    assert is_disabled(own, "x") && !is_disabled(own, "y") && !is_disabled(own, "z")
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/settings.json"
+        assert goes_on(restart_settings(file), "p")
+        for (text, wanted) in [("{}", true), ("{ // no\n\"continueThreadsAfterServerUpdate\": false, }", false), ("{\"broken", false)] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            assert goes_on(restart_settings(file), "p") == wanted
+        }
+    }
+}
+
+test "a person's Stop reaches the tasks, an interrupt does not, and an open question keeps one open" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stop-tasks")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["cut", "halted"] {
+            t.begin(db, id, "hello", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            for name in ["works", "asks"] {
+                let _ = t.tell(db, J.stored("{\"type\":\"delegated_task.request\",\"commandId\":\"$id-$name\",\"threadId\":\"$id\",\"task\":\"$name\",\"mode\":\"async\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"runtimeMode\":\"full-access\",\"interactionMode\":\"default\"}"))?
+                t.hear(db, task_part("thread", "$id-$name"), TAKEN)?
+            }
+            t.hear(db, task_part("thread", "$id-asks"), .Request { request_id: "1", kind: "user_input_request", data: "{\"questions\":[]}" })?
+        }
+        let _ = t.tell(db, J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"interrupt\",\"threadId\":\"cut\",\"runId\":\"run:thread:cut:ordinal:1\"}"))?
+        let _ = t.tell(db, J.stored("{\"type\":\"thread.stop\",\"commandId\":\"stop\",\"threadId\":\"halted\"}"))?
+        for name in ["works", "asks"] {
+            let (cut, halted) = (task_part("thread", "cut-$name"), task_part("thread", "halted-$name"))
+            assert !is_stopping(db, (active_run(db, cut)? ?? J.Null).str_or("id", ""))? && is_stopping(db, (active_run(db, halted)? ?? J.Null).str_or("id", ""))?
+        }
+        // The answer to a question may come after the restart, unless the task was stopped too.
+        let _ = t.restart(db, true, "{\"continueThreadsAfterServerUpdate\":false}")?
+        assert child_end(db, task_part("thread", "cut-works"))?.is_some() && child_end(db, task_part("thread", "cut-asks"))?.is_none()
+        assert child_end(db, task_part("thread", "halted-asks"))?.is_some()
+        let _ = t.tell(db, J.stored("{\"type\":\"thread.stop\",\"commandId\":\"stop-late\",\"threadId\":\"cut\"}"))?
+        assert child_end(db, task_part("thread", "cut-asks"))?.is_some()
+    }
+}
+
+test "Codex is told where another agent's message is, and gets the user's as it is" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("references")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let (run, codex, claude) = (J.stored("{\"id\":\"r\",\"threadId\":\"a\",\"ordinal\":2}"), J.stored("{\"driver\":\"codex\"}"), J.stored("{\"driver\":\"claudeAgent\"}"))
+        let long = std.text.repeat("word ", 200)
+        let sent = obj([("id", .Str("m")), ("threadId", .Str("a")), ("createdBy", .Str("agent")), ("creationSource", .Str("mcp")), ("senderThreadId", .Str("b")), ("text", .Str(long.clone()))])
+        let read = "Read the message with t3_thread_read {\"threadId\":\"a\",\"itemId\":\"turn-item:message:m\",\"maxCharsPerItem\":20000}"
+        assert as_reference(db, run, codex, sent, true)?.is_str("text", read) && as_reference(db, run, claude, sent, true)?.is_str("text", long)
+        // Its task, a short message, one of the user and a command stay as they are.
+        assert as_reference(db, with(run, [("ordinal", J.int(1))]), codex, sent, true)?.is_str("text", long)
+        for (key, value) in [("text", "ok"), ("text", "/review $long"), ("createdBy", "user")] {
+            let other = with(sent, [(key.clone(), J.Str(value.clone()))])
+            assert as_reference(db, run, codex, other, true)?.str_or("text", "") == other.str_or("text", "")
+        }
+        for (ids, said) in [("[\"x\"]", "Delegated task finished. Read the result with task_status {\"taskId\":\"x\"}"), ("[\"x\",\"y\"]", "Delegated tasks finished. Call task_status once per taskId in [\"x\",\"y\"]")] {
+            assert as_reference(db, run, codex, with(sent, [("delegatedCompletion", J.stored("{\"taskIds\":$ids}"))]), false)?.is_str("text", said)
+        }
+    }
+}
