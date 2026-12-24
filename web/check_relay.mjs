@@ -193,11 +193,11 @@ try {
   const map = await wait(/^This browser, 4 machines$/)
   const list = await nodes()
   requireThat("the Environments map lists four online machines and no pairing action", map && machines.every((m) => find(list, new RegExp("^" + m.name + ", Online"))) && !find(list, /Add environment|Pairing link/))
-  await press("Close settings", "button")
+  await key("Escape")
   await press(/^Review Studio, Example, on Studio,/)
   phase = "rename the selected thread"
   await key("k", 4); await pause(250); await type("Rename thread"); await pause(250); await key("Enter")
-  if (!await wait(/^Thread name$/)) throw new Error(phase)
+  if (!await wait(/^Thread title$/)) throw new Error(phase)
   await key("a", 4); await type("Studio edited"); await key("Enter")
   requireThat("a write reaches only the selected machine", await until(() => machines.every((m) => title(m) === (m.name === "Studio" ? "Studio edited" : "Review " + m.name))))
   const remembered = () => js('sessionStorage.getItem("bloodcode:fleet:open")')
@@ -249,6 +249,7 @@ try {
   await lab.boot()
   requireThat("a real pending token exchange shows approval without pairing", await wait(/^Lab, Waiting for approval/) &&
     pending(lab) === 1 && await wait(/^Office, Online/) && issuer.tokens === 1)
+  await press(/^List$/) // The account stands below the map.
   await press(/^Sign out…$/)
   await press(/^Sign out$/)
   phase = "wait for the dashboard to sign out"
