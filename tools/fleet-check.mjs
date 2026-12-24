@@ -137,6 +137,12 @@ const parts = {
     set(0);
     r = await go("count:4", "on:3", "is:signin", ...both, "keychain:-128", "forget", "count:3", "error");
     check("after that it wants a code; one whose session cannot be deleted is removed, with a hint", r.code === 0 && r.lines.some((l) => /error: .*Revoke it on that machine/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    set(0);
+    r = await go("count:3", "on:1", "is:online", "keychain:-128", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", "error", "is:online");
+    check("a refused replacement works for this launch only", r.code === 0 && r.lines.some((l) => /error: .*only until this app quits/.test(l)));
+    set(0);
+    r = await go("count:3", "on:1", "is:signin", "machines");
+    check("restarting cannot reuse the previous Keychain entry with the new roster", r.code === 0 && machines(r).some((l) => /no matching session/.test(l)), machines(r));
     await Promise.all([box.stop(), hub.stop(), late.stop()]);
   },
   /** What is shown of a machine that is off when the app starts, and what is kept for that. */
