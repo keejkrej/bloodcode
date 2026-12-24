@@ -88,7 +88,7 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   `secrets_win_check.c` checks it.
 - Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen: the
   toolkit's own `screenshot` writes nothing for a real window on Windows, only for a render without one.
-- The toolkit blurs nothing there, so the light settings window covers what lies behind it more than on the Mac.
+- The toolkit blurs nothing there: menus are solid (`App.blurs`), and the settings window covers what lies behind it more.
 
 `tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
 
@@ -198,7 +198,7 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 - Voice on Windows is `native_voice_win.c`: SAPI, whose recogniser and voices work without a network. The
   newer recogniser of Windows sends free dictation to Microsoft and is not used, so dictation is there only
   for languages whose older recogniser is installed, and is less exact than on the Mac. Without one the
-  microphone's button stays away.
+  microphone's button stays away. `native_mic_win.c` lists microphones and runs the ten second test.
 - `pages_win_check.sh OUT_EXE` builds both without Blood into a program that tries them on Windows with a real
   mouse and keys; `windows-try/40-preview.ps1` and `50-voice.ps1` run the app's own checks there.
 - Voice settings: `voice_set.blood`, `voice_mics.blood`, `mic_trial.blood` (the ten second test), `voice_words.blood` (the

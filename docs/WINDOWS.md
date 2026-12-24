@@ -216,6 +216,9 @@ Each of the first two is refused with a message.
 - Blood's Direct3D code draws 4096 triangles and 4096 strokes a frame and drops the rest without a word. A sidebar with
   many environments takes 10,331, so the clang of `sysroot-windows.sh` builds that one file with 32,768 of each.
   `desktop/src/shell/frame_tests.blood` holds every demo screen under it.
+- The same build puts thin plain lines on whole pixels. At 150 % a border was otherwise one pixel wide in one place and two in another.
+- That Direct3D code does not blur, so menus stay solid and Settings has no "Glass opacity". The window's own three buttons lie over the
+  welcome page too.
 - `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
   controls 6). It takes the place of the resource that Blood makes, so there is only one manifest.
 - `native_console_win.c` lets the windowed program write to the console it was started from, for `--headless-render`,
@@ -235,6 +238,11 @@ sent a message to a stand-in for Claude and ran commands in a terminal, in a fol
 `desktop/src/model/ground.blood` holds what differs by system: the names of keys, paths and words such as "File Explorer".
 The toolkit's `cmd` is Ctrl on Windows, and `keys.blood` follows the original's `mod+` rules with it. In a terminal
 Ctrl+letter goes to the shell, except the window's own shortcuts there, Ctrl+C with a selection and Ctrl+V.
+
+An installed app reads `app\source.json` for the repository to look for newer versions in, as the Mac app does from its resources.
+
+Not there on Windows: SnapShots, words of the dictionary for dictation (Windows' recogniser takes none), and the load and process
+list of the machine in Diagnostics.
 
 ## The background service
 
