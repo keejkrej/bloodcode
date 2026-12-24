@@ -5,8 +5,8 @@ import fs from "node:fs";
 import { createInterface } from "node:readline";
 
 const [name, delay = "0"] = process.argv.slice(2);
-const { STARTED, TOKEN, PROFILE, T3CODE_THREAD_ID } = process.env;
-if (STARTED) fs.appendFileSync(STARTED, `${JSON.stringify({ name, args: process.argv.slice(3), pid: process.pid, cwd: process.cwd(), thread: T3CODE_THREAD_ID, token: TOKEN && crypto.createHash("sha1").update(TOKEN).digest("hex"), profile: PROFILE })}\n`);
+const { STARTED, TOKEN, PROFILE, BLOODCODE_THREAD_ID } = process.env;
+if (STARTED) fs.appendFileSync(STARTED, `${JSON.stringify({ name, args: process.argv.slice(3), pid: process.pid, cwd: process.cwd(), thread: BLOODCODE_THREAD_ID, inherited: Boolean(process.env.T3CODE_THREAD_ID), token: TOKEN && crypto.createHash("sha1").update(TOKEN).digest("hex"), profile: PROFILE })}\n`);
 const answer = (m) => process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...m })}\n`);
 createInterface({ input: process.stdin }).on("line", async (line) => {
   const { id, method, params } = JSON.parse(line);
