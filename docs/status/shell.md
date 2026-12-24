@@ -152,11 +152,14 @@ be opened without signing in. The account connects other machines and lists thos
   `settings_kit.blood` the cards, rows and controls; `settings.blood` reading, storing and the actions;
   `settings_rows.blood` rows made from a table, and "Applying settings for …"; `settings_scope.blood` the settings of all
   machines at once. With several machines that is what a page starts with: a change goes to every connected one, and
-  where they differ the control says "Mixed". Providers, tasks and a project's own settings stay with one. Each page is a file `settings_NAME.blood`
-  with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
+  where they differ the control says "Mixed". Providers, tasks, tools and a project's own settings stay with one. The
+  default actions are a list for each machine: a change is made in every list, not copied from one.
+  Each page is a file `settings_NAME.blood` with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
   `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+  Pages about this device alone (General, Appearance, Chat, Diffs, Labs) do not follow it. On others, what is kept
+  on this device can only be read until all projects are chosen (`App.is_locked`).
 - Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
   (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
   `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
@@ -175,6 +178,8 @@ be opened without signing in. The account connects other machines and lists thos
   dictionary) and `voice_tidy.blood`, which has the server clean a transcript up; without an answer in 60 s the words stay as heard.
 - Keybindings: `keymap.blood` (names, conflicts, conditions as a tree), `keys_act.blood`, `settings_keybindings.blood` and
   `settings_when.blood`. The rules are the server's (`Data.keys`), so a change there or in the file holds at once.
+  With several machines the page lists and changes those of the chosen ones (`App.page_keys`), but the app follows the
+  first machine's. So the shortcut of an action goes to all of them, wherever the action is.
 - Fonts and sizes: `type.blood` and `settings_type.blood`. Glass menus and sliding panels: `glass.blood`.
 - SnapShots, Mac only: `snap.blood`, `snap_setup.blood`, `snap_io.blood`, `native_snap.m`.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
@@ -291,8 +296,8 @@ be opened without signing in. The account connects other machines and lists thos
   the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview
   width, shared panel width, math, rich text composer, resizing images, side chat target, load balancing, usage
   providers and text generators, browser profiles, the floating preview, key and mouse presses in recordings,
-  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
-  and importing projects and scripts. Panels do not open by themselves for subagents.
+  screen reader announcements and a thread's state in the window's title, hosts other than GitHub, issue trackers,
+  pull request routing, worktree layouts, own picture files as project icons, and importing projects and scripts. Panels do not open by themselves for subagents.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
