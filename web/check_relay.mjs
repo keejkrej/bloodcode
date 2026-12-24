@@ -190,10 +190,10 @@ try {
   requireThat("one sign-in opens four sets of threads with identical ids", issuer.tokens === 1 && new Set(machines.flatMap(keys)).size === 4)
   requireThat("the account page never offers pairing or exposes a test host", await js('!document.querySelector("#notice form") && !globalThis.t3page'))
   await environments()
-  const map = await wait(/^This app, 4 machines$/)
+  const map = await wait(/^This browser, 4 machines$/)
   const list = await nodes()
   requireThat("the Environments map lists four online machines and no pairing action", map && machines.every((m) => find(list, new RegExp("^" + m.name + ", Online"))) && !find(list, /Add environment|Pairing link/))
-  await press(/^Back/)
+  await press("Close settings", "button")
   await press(/^Review Studio, Example, on Studio,/)
   phase = "rename the selected thread"
   await key("k", 4); await pause(250); await type("Rename thread"); await pause(250); await key("Enter")
@@ -222,7 +222,7 @@ try {
   requireThat("an offline machine keeps its threads beside the live ones", await wait(/^Review Lab, Example, on Lab, which is offline/) && await sidebar())
   await reload()
   await environments()
-  requireThat("after a cold reload the offline machine stays on the map", await wait(/^Lab, Offline/) && await wait(/^This app, 4 machines$/))
+  requireThat("after a cold reload the offline machine stays on the map", await wait(/^Lab, Offline/) && await wait(/^This browser, 4 machines$/))
   phase = "restart Lab"
   await lab.boot()
   requireThat("Lab automatically reconnects with no pairing or extra login", await wait(/^Lab, Online/) && issuer.tokens === 1)
