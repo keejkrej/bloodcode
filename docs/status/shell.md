@@ -217,8 +217,7 @@ be opened without signing in. The account connects other machines and lists thos
 - Terminals in the right panel, "add selection to composer" and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
 - The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
-  Files, Linked items, Device or Subagents in the right panel; no project scripts in the details; no tooltips;
-  threads without a project; the blur behind dialogs.
+  Files, Linked items, Device or Subagents in the right panel; no project scripts in the details; the blur behind dialogs.
 - Thread groups, moving a thread to another project: not in the model.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.

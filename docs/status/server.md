@@ -147,6 +147,7 @@ Each of these is refused with a message or an error, except where noted.
 
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
+- Going on by itself when a usage limit ends (`limitRecovery`, `usageLimitContinuationOfRunId`), and answers in a given shape (`outputSchema`).
 - IPv6 listeners.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
