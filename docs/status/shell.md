@@ -60,10 +60,15 @@ system's frame, shadow, snapping and animations but no title bar: the app's top 
 place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 shows its snap layouts there.
 `App.lights_w`, `App.head_left` and `App.caption_w` are the only questions the views ask about either system.
 
-- Alt opens a menu with the Mac menu bar's commands. F11 is full screen. Ctrl+Q follows the quit setting;
-  the X and Alt+F4 end the app at once, as in the original.
+- Alt alone opens a menu with the Mac menu bar's commands; F10 stays a key for programs in a terminal. F11 is
+  full screen. Ctrl+Q follows the quit setting, also from a page of the browser panel; the X and Alt+F4 end the
+  app at once, as in the original.
+- `strip_controls` in `host.blood` lists what can be pressed in the title bar's strip. The rest of it moves the window.
+- A place counts in points of its screen, so `desktop-settings.json` keeps that screen's scale beside it
+  (`scalePercent`). `native_win_place.h` finds the screen again; `native_win_place_check.c` tries it with several.
 - One app runs per Bloodcode home. A second start hands its `bloodcode://` link over (`t3_shell_claim`), shows the
-  window and ends. Beside a link every other argument is ignored, because a web page may have written it.
+  window and ends. Beside a link every other argument is ignored, also by the C
+  side's own look at the command line, because a web page may have written it.
 - `native_win_files.c` has dropped files, thumbnails (WIC) and the hint for Ctrl+Q; `native_win_toast.c` the
   notifications, through WinRT. A click opens the thread's link, so the scheme has to be registered.
 - `notify.blood` decides what is worth a notification. The Mac has none yet.

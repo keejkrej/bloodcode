@@ -5,6 +5,7 @@
 #include <math.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wincodec.h>
@@ -86,11 +87,16 @@ static IDropTargetVtbl DROP_CALLS = { drop_query, drop_ref, drop_ref, drop_enter
 static IDropTarget g_target = { &DROP_CALLS };
 
 // The toolkit has COM on this thread but not the part of it that drags need.
-void t3_shell_take_drops(HWND win) { if (SUCCEEDED(OleInitialize(NULL))) RegisterDragDrop(win, &g_target); }
+static HRESULT g_taking = E_FAIL;
+void t3_shell_take_drops(HWND win) {
+    g_taking = OleInitialize(NULL);
+    if (SUCCEEDED(g_taking)) g_taking = RegisterDragDrop(win, &g_target);
+    if (FAILED(g_taking)) fprintf(stderr, "t3desktop: files cannot be dropped on the window (0x%08lx)\n", (unsigned long)g_taking);
+}
 
 // Goes through what a drag from Explorer would call, with Explorer's own object for the file.
 int32_t t3_shell_test_drop(const uint8_t *path, uint64_t len, uint32_t step) {
-    wchar_t *wide = t3_wide(path, len);
+    wchar_t *wide = SUCCEEDED(g_taking) ? t3_wide(path, len) : NULL;
     if (!wide) return 0;
     for (wchar_t *c = wide; *c; c++) if (*c == L'/') *c = L'\\';
     IShellItem *item = NULL;

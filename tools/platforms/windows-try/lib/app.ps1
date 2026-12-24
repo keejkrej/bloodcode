@@ -102,7 +102,7 @@ function Measure-Colors([string]$Path, $Window = $null) {
   } finally { $picture.Dispose() }
 }
 
-# As a click on the window's X. The app and its server must then end by themselves.
+# Closes the window as the taskbar does; 30-shell.ps1 clicks the X itself. The app and its server must then end by themselves.
 function Stop-App($Process, [int]$Seconds = 30) {
   foreach ($w in Get-Windows $Process) { [BloodcodeTry.Win]::PostMessageW($w.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
   if (-not $Process.WaitForExit($Seconds * 1000)) { throw "The app did not end within $Seconds seconds of closing its window." }

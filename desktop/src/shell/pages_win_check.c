@@ -49,6 +49,8 @@ static bool g_ok, g_quiet;
 void *t3_win_window(void) { return g_win; }
 bool t3_shell_is_quiet(void) { return g_quiet; }
 void t3_shell_wake(int32_t why) { (void)why; }
+static int g_quits;
+void t3_win_quit_key(bool again) { (void)again; g_quits++; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)b;
     if (kind == 7) snprintf(g_last_key, sizeof g_last_key, "%c+%llu", (char)a, (unsigned long long)mods);
@@ -257,6 +259,17 @@ int main(int argc, char **argv) {
     t3_shell_preview_start(1);
     COLORREF c = 0;
 
+    // After the workflow took away what says where the runtime is.
+    if (argc > 3 && !strcmp(argv[3], "missing")) {
+        t3_shell_preview_open(1, LEN(site));
+        pump(500);
+        said("without the runtime the page says so", number(g_state[1], "code", 0) == -9004 && !loads(1), g_state[1]);
+        said("and trying again does no harm", t3_shell_preview_open(1, LEN(site)) == 1 && t3_shell_preview_do(1, 5, 0) == 1, "");
+        t3_shell_preview_clear();
+        pump(300);
+        return g_failed != 0;
+    }
+
     uint64_t began = GetTickCount64();
     said("it takes an address", t3_shell_preview_open(1, LEN(site)) == 1, "");
     t3_shell_preview_place(1, 240.0f, 60.0f, 640.0f, 520.0f);
@@ -296,6 +309,9 @@ int main(int argc, char **argv) {
     said("and the keys follow it", t3_shell_preview_focused() == 1, "");
     for (const char *p = "BLOOD"; *p; p++) key((WORD)*p, false);
     js_is("the user's typing", 1, "return said.textContent", "\"Hello blood\"");
+    key('Q', true);
+    pump(300);
+    said("Ctrl+Q asks the app, and the page keeps the keys", g_quits == 1 && t3_shell_preview_focused() == 1, g_last_key);
     key('L', true);
     pump(300);
     said("a chord goes to the app", !strcmp(g_last_key, "l+1") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);
@@ -374,7 +390,7 @@ int main(int argc, char **argv) {
     said("a file is not opened", !strcmp(title(1), "Pressed 4"), g_state[1]);
     click(1, "moved");
     pump(800);
-    said("nor by a redirect", !strstr(g_state[1], "file:"), g_state[1]);
+    said("nor by a redirect", !strstr(g_state[1], "file:") && strstr(g_state[1], "\"failed\":\"http://127.0.0.1:48791/to-file\""), g_state[1]);
     t3_shell_preview_open(1, LEN(site));
     loaded(1, 8000);
     pump(300);
