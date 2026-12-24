@@ -53,6 +53,7 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
         b.add(.Get, "/ws", SOCKET)?
         let methods = [httpd.Method.Get, httpd.Method.Post, httpd.Method.Put, httpd.Method.Delete]
         for i in 0..4 { b.add(methods[i], "/api/*rest", OTHER_API[i])? }
+        link_routes(mut b)?
         area_routes(mut b)?
     }
 
@@ -75,6 +76,14 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
         if is_agent_route(meta.route_id) { return }
         let _ = try head.headers.set("access-control-allow-origin", "*")
         let _ = try head.headers.set("access-control-expose-headers", "etag,content-range,content-encoding")
+    }
+
+    fn pull(_meta: httpd.RequestMeta, flight: httpd.FlightId, mut out: std.bytes.Bytes) -> httpd.PullStep {
+        std.sync.Shared.with_mutex(live, |mut l| -> httpd.PullStep { l.pull_feed(flight.raw, mut out) })
+    }
+
+    fn on_close(meta: httpd.RequestMeta, _reason: httpd.StreamCloseReason) {
+        if meta.route_id == LINK_STREAM { std.sync.Shared.with_mutex(live, |mut l| l.feed_closed(meta.conn_id.raw())) }
     }
 
     fn on_upgrade(_meta: httpd.RequestMeta, flight: httpd.FlightId, move detached: httpd.DetachedConn) -> Option<httpd.DetachedConn> {
@@ -105,6 +114,7 @@ fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.S
     std.sync.Shared.with_mutex(live, |mut l| -> httpd.Outcome {
         if relayed(l.setup.relay_key, marker) is .None { return .Reply(httpd.Response.empty(400)) }
         l.door = door
+        if meta.route_id == LINK_STREAM { return link_stream(mut l, meta.conn_id.raw(), req, now) }
         answer(mut l, meta.route_id, path, req, now)
     })
 }
@@ -180,12 +190,20 @@ fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: httpd.Request, now: i6
 {
     let query = (try std.bytes.to_str(req.query())).ok() ?? ""
     match route {
-        ENVIRONMENT => .Reply(packed(json(200, l.environment()), req.header("accept-encoding")))
+        ENVIRONMENT => {
+            // The marker is verified before dispatch. Keep the two views out of shared caches.
+            let remote = req.header("x-t3-relay") is .Some(_)
+            let hidden = remote && (try session_of(l, req, now)) is .Err(_)
+            let response = packed(json(200, l.environment(hidden)), req.header("accept-encoding"))
+            if remote { .Reply(secret(move response)) } else { .Reply(move response) }
+        }
         READINESS => .Reply(readiness(l, query))
         SESSION => .Reply(session_state(l, req, now))
         BROWSER_SESSION => .Reply(browser_session(mut l, req, now))
         TOKEN => .Reply(token(mut l, req, now))
         SOCKET => upgrade(mut l, req, query, now)
+        LINK_PAIR => .Reply(secret(link_pair(mut l, req, now)))
+        r if is_link_route(r) => .Reply(link_answer(mut l, r, req, now))
         _ => {
             let who: Result<t3.auth.Session, t3.auth.Refusal> = try session_of(l, req, now)
             match who {
@@ -309,7 +327,7 @@ fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response nee
     let key: Option<str> = match proof { .Some(p) => .Some(p.thumbprint.clone()), .None => .None }
     let made: Result<t3.auth.Issued, t3.auth.Refusal> = try {
         let grant = t3.auth.consume(l.db, l.desktop, given, wanted, now, key)?
-        if grant.subject == t3.auth.CONNECT_SUBJECT && key is .Some(k) {
+        if t3.auth.is_vouched(grant.subject) && key is .Some(k) {
             t3.auth.trust_device(l.db, k, client, now)?
             l.access_resync(now)?
         }
@@ -322,9 +340,7 @@ fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response nee
         let method = if key is .Some(_) { "dpop-access-token" } else { "bearer-access-token" }
         let binding: Option<t3.auth.Binding> = .None
         if proof is .Some(p) {
-            // Only plain pairing links renew. What came over T3 Connect asks the relay again, so
-            // that unlinking cuts it off.
-            let renews = grant.subject == t3.auth.PAIRING_SUBJECT
+            let renews = t3.auth.renews(grant.subject)
             if renews { t3.auth.spend_proof(spent, p, now)? }
             binding = .Some(t3.auth.Binding { thumbprint: p.thumbprint.clone(), window_ms: if renews { .Some(t3.auth.RENEWAL_WINDOW_MS) } else { .None } })
         }
@@ -387,6 +403,7 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
                 json(200, "{\"revoked\":${!ended.is_empty()}}")
             }
             REVOKE_OTHERS => {
+                l.link_codes = []
                 let ended = t3.auth.revoke_other_sessions(l.db, session.id, now)?
                 l.sessions_ended(ended)
                 l.access_resync(now)?
@@ -412,9 +429,13 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
 
 fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Random } {
     let body = body_json(req) ?? return httpd.Response.empty(400)
-    if t3.config.get(body, "access") is .Some(_) || t3.config.get(body, "purpose") is .Some(_) { return unsupported("pairing codes for agents and linked environments") }
-    let scopes = t3.auth.standard_scopes()
-    if t3.config.get(body, "scopes") is .Some(list) {
+    let access = t3.config.get_str(body, "access")
+    let is_link = t3.config.get_str(body, "purpose") == .Some("peer-link")
+    if is_link && !l.links.enabled { return link_reads(403, "linked_environments_off") }
+    if !is_link && (t3.config.get(body, "access") is .Some(_) || t3.config.get(body, "purpose") is .Some(_)) { return unsupported("pairing codes for agents") }
+    if is_link && !t3.auth.is_link_access(access ?? "") { return httpd.Response.empty(400) }
+    let scopes = if access is .Some(level) { t3.auth.mcp_client_scopes(level) } else { t3.auth.standard_scopes() }
+    if !is_link && t3.config.get(body, "scopes") is .Some(list) {
         scopes = []
         for v in t3.config.items_of(list) {
             let s = match v { .Str { value } => value.clone(), _ => return httpd.Response.empty(400) }
@@ -427,17 +448,20 @@ fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: httpd.Reques
     // Nobody hands out more than they hold.
     if t3.auth.missing_scope(session.scopes, scopes) is .Some(scope) { return scope_missing(scope) }
     let key: Option<str> = .None
-    if t3.config.get_bool(body, "bindToSessionKey") == .Some(true) {
+    if !is_link && t3.config.get_bool(body, "bindToSessionKey") == .Some(true) {
         if session.thumbprint is .None { return invalid_request("session_key_required") }
         key = session.thumbprint.clone()
     }
-    let made: Result<t3.auth.PairingLink, t3.auth.Refusal> = try t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, filled(body, "label"), t3.auth.PAIRING_TTL_MS, now, key)
+    let made: Result<t3.auth.PairingLink, t3.auth.Refusal> = try {
+        if is_link { link_code(l, access ?? "", filled(body, "label"), now)? } else { t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, filled(body, "label"), t3.auth.PAIRING_TTL_MS, now, key)? }
+    }
     match made {
         .Err(e) => refused(e, "pairing_credential_issuance_failed")
         .Ok(link) => {
-            l.link_added(link)
+            if !is_link { l.link_added(link) }
+            let used_for = if is_link { ",\"access\":\"${access ?? ""}\",\"purpose\":\"peer-link\"" } else { "" }
             let label = match link.label { .Some(s) => ",\"label\":${std.json.encode<str>(s)}", .None => "" }
-            json(200, "{\"id\":\"${link.id}\",\"credential\":\"${link.credential}\"$label,\"expiresAt\":\"${t3.config.iso(link.expires_ms)}\"}")
+            json(200, "{\"id\":\"${link.id}\",\"credential\":\"${link.credential}\"$label,\"expiresAt\":\"${t3.config.iso(link.expires_ms)}\"$used_for}")
         }
     }
 }

@@ -3,11 +3,52 @@
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Everything below marked as
 working was run on macOS (arm64), on fresh test homes. What was run on Linux is in `docs/PLATFORMS.md`; what was run on Windows in `docs/WINDOWS.md`, and no real `launchctl` or `systemctl` was called.
 
-## Works
+## Bloodcode service and relay
+
+A fresh installation listens on `127.0.0.1:4773`. If the default port is occupied it chooses a free
+one and records the address in `userdata/server-runtime.json`. An explicit `--port` must be free.
+An unattended start creates no pairing credential. The local `bloodcode pair` command is available
+for direct access. Access through a relay uses the signed-in client and no code entered by a person.
+
+1. Run `bloodcode relay prepare --json` in each Bloodcode home. It creates a private machine key and
+   prints its public key. Preparing the key leaves initial settings import to the first server start.
+2. Add the public keys and display names to the owner relay's `RELAY_MACHINES` array. Each entry has
+   the form `{"key":"<public hex>","name":"Office"}`.
+3. Start the server with `bloodcode serve` or install its per-user service with `bloodcode service install`.
+   Run `bloodcode relay join https://<relay-host> --name Office` from the same home. The relay can admit
+   clients to this machine, so use only a relay you control. The server stores its pin and reconnects.
+4. `bloodcode relay status --json` reports the current connection. `bloodcode relay leave` removes
+   the pin and revokes sessions and outstanding grants from that relay. `bloodcode service uninstall`
+   stops and removes the registered service while preserving user data.
+
+| Host | Per-user service | Autostart |
+| --- | --- | --- |
+| macOS | `dev.bloodcode.service` in `~/Library/LaunchAgents/dev.bloodcode.service.plist` | Login, with KeepAlive |
+| Linux | `bloodcode.service` in the systemd user unit directory | User manager startup, with lingering for operation after logout |
+| Windows | `bloodcode-<domain>-<user>` and `%LOCALAPPDATA%\bloodcode\bloodcode-task.xml` | User logon and a one-minute retry while signed in, at least privilege |
+
+The service stages its executable and adjacent `client/` under `runtime/versions` and tests the new
+copy before stopping the old service. macOS also has a stable launcher in `runtime/launcher-blood`.
+On Unix the state and secrets directories are created with mode 0700. The private key, registration
+file, service state and generated `service.env` use mode 0600. A Windows install relies on the
+user profile's access controls. Service files contain no relay credential.
+
+`node server/src/way/check.mjs BLOODCODE RELAY --feed` starts a built server and relay with fresh
+temporary homes and a local account provider. It checks refusal of unknown machines, management
+scopes, discovery privacy, reconnect, leave, and changes to a synthetic thread. The feed carries
+thread identifiers and event kinds and times. It sends at most 128 waiting ids per snapshot and
+64 changes per message. It keeps up to 256 unsent changes while reconnecting.
+
+`node server/src/cli/launcher-check.mjs BLOODCODE` runs the real launcher with two staged versions
+in a temporary Unix home. It verifies the selected client, file permissions, startup output,
+and shutdown of the server child. Service manager tests use stand-ins. No production service
+or Windows ACL was tested in this round.
+
+## Earlier compatibility comparisons
 
 | Area | What was checked against the official server |
 | --- | --- |
-| HTTP | `/`, SPA routes, assets and missing files give the same status, size and content type. The client comes from `T3CODE_CLIENT_DIR`, or `client/` beside the binary. |
+| HTTP | `/`, SPA routes, assets and missing files give the same status, size and content type. The client comes from `BLOODCODE_CLIENT_DIR`, or `client/` beside the binary. |
 | Static files | The media types, `Cache-Control`, validators, 304s and `Vary` of 27 paths and 28 variations of a request are the official server's, apart from the differences below. gzip and deflate are offered. All 1108 files of the official client came back intact in both. |
 | Web client | The official client loads, pairs, connects and reaches the home page in headless Chrome. See `orchestration.md` for what it shows there. |
 | Socket | Effect RPC with numeric and string ids, the Ack window, frame parts, heartbeat, interrupts. |
@@ -19,22 +60,23 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 | Shared sessions | One home was used by the official server, then ours, then the official one again. Sessions issued by each worked on the other, and one revoked by ours stayed revoked. The database passed `integrity_check`. |
 | Home | Ownership lock in both directions (exit 78). An older database, from migration 134 on, is upgraded at the start with a copy beside it. A newer one is refused and left byte for byte the same (exit 76). |
 | Desktop | `--bootstrap-fd` with `mode: desktop`: sign-in with the app's token, and exit within about a second of the launcher going away. Tried with a script that plays the app, not with the app itself. |
-| `--lan` | `serve --lan`, `up --lan` and `T3CODE_LAN` listen on all IPv4 addresses, close connections from outside private networks, and print the address and pairing link the official CLI picks. The runtime record, the sign-in policy and a 401 without a login are the same. The default stays loopback. |
+| `--lan` | `serve --lan`, `up --lan` and `BLOODCODE_LAN` listen on all IPv4 addresses, close connections from outside private networks, and print the address and pairing link the official CLI picks. The runtime record, the sign-in policy and a 401 without a login are the same. The default stays loopback. |
 | Service | `t3 service install`, `uninstall`, `restart`, `status` and `t3 up`. Run end to end on macOS as a made-up user in a temporary folder, with a fake `launchctl`: install, start, pair, stop, a server that dies, a home another server holds, reinstall, uninstall. The commands recorded were in the original's order, and `plutil` accepts the plist. |
 | `t3 update` | Says which build runs and how to build a newer one, exits with 1, and downloads nothing. |
 | Web client's files | Sent with `nosniff`, a page also with `frame-ancestors 'none'`. A folder marked `.t3-web-client` is ours: the policy in its page's `<meta>` tag is sent as a header too, so change it there only. The official client's page keeps the short policy. `web/check.sh` passes. |
 | CLI | `t3 [path]`, `start`, `serve`, `pair`, `auth …`, `status`, `doctor` (inspect), `project add/remove/rename` (needs a running server), `--help`, `--version`. Output was compared line by line with the official CLI on one home. |
 
-`--base-dir` wins over `T3CODE_HOME`, then the desktop app's home, then `~/.t3`. `pair` without
-`--base-dir` inside a linked git worktree looks in that worktree's `.t3`, as the original does.
+`--base-dir` wins over `BLOODCODE_HOME`, then the desktop app's home, then `~/.bloodcode`. `T3CODE_HOME` is never read.
+All of the program's names are in `wire/src/identity.blood`. `pair` without
+`--base-dir` inside a linked git worktree looks in that worktree's `.bloodcode`.
 
 ## Different on purpose
 
 - A blank `--base-dir ""` counts as left out. The original takes it as `~/.t3`.
 - `pair`, `status` and `doctor` do not suggest `--tailscale` or `--fix`, which this build lacks.
-- `t3 up` sets up the service, pairing and T3 Connect. Where the original goes on to Tailscale, it says that this build lacks it and changes nothing.
+- `bloodcode up --yes` defaults to a local service. LAN access needs an explicit choice and relay setup is separate.
 - `service install` copies this binary and its `client/` to `runtime/versions/<version>+blood.<hash>` and its launcher to `runtime/launcher-blood`. It never touches the official versions there.
-- Our unit has the original's name, because only one of the two can serve a home, and the mark `T3CODE_SERVICE_BUILD=bloodcode`. A unit without the mark is described, never replaced, restarted or removed.
+- Bloodcode uses dedicated service names and checks the ownership marker and home before a service change.
 - Under our launcher the server listens on loopback unless `service.env` or `up --lan` says otherwise. The launcher gives a stopping server 15 seconds.
 - An instance of another driver is kept as it is, and a change to one is refused. A variable that takes its value from a secret provider can be kept but not added.
 - A variable sent as "value kept" that has no saved value is refused. The original saves it without a value.
@@ -51,22 +93,18 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 Each of these is refused with a message or an error, except where noted.
 
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
-- `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `T3CODE_TAILSCALE_SERVE` only prints a warning.
+- `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
 - IPv6 listeners.
-- Running the self-hosted relay's connector inside the server. It is optional: `t3-relay` runs beside
-  the server and needs none of this. `Setup.relay_key` is what an inner connector would send as
-  `X-T3-Relay`; nothing sets it, so a request to the API, `/ws` or `/mcp` with that header gets 400.
-  The web client's files do not look at it. Tested in unit tests only.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
   and the check before an update that the running launcher can roll back safely.
 - Managed policies. When an administrator's policy file or macOS configuration profile exists, `serve`, `up`,
-  `pair`, `service install`, `connect link` and the other commands that start or open the server refuse with exit
+  `pair`, `service install`, `relay join` and the other commands that start or open the server refuse with exit
   code 77, whatever the policy says. So `limits.mcpGateway`, `remote` and every other key are not carried out.
   On Windows a policy from Group Policy or Intune (registry key `HKLM\SOFTWARE\Policies\T3Tools\T3Code`) is looked
   for with `RegOpenKeyExW`, and a registry that cannot be read counts as one with a policy. Run on Windows without that
   key, and refused there by a build that looked for a key that exists. Not run with a real policy.
-- MCP servers are saved, with their secrets, but no agent gets them yet.
+- `eager` of an MCP server is saved but has no effect: Claude and Codex start every server with the session. See `providers.md`.
 - A provider instance under an impossible name is left out of the settings, but still stands in the list of
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.

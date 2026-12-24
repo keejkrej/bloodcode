@@ -1,44 +1,103 @@
-/// Signing in through someone else's account service, with OAuth 2.1 and PKCE. The rest of the
-/// relay only sees who came back, so another way to sign in needs a second file like this one.
-namespace relay.hub
+/// Railway OpenID Connect. Only the server exchanges the code and sees the ID token.
+/// The public HTTPS endpoints and expected issuer are pinned independently of the token.
+namespace relayd.hub
 
-/// A sign-in under way in one browser.
 pub struct Login {
-    /// The hash of the browser's cookie, so that nobody else can finish it.
     pub cookie: str
     pub state: str
+    pub nonce: str
     pub verifier: str
     pub until_ms: i64
-    /// Who it is, once known, while the setup code is still missing.
-    pub who: Option<str> = .None
-    pub tries: u64 = 0
-    /// Whom the browser's address counts as.
+    pub used: bool = false
     pub from: str = ""
+    /// A native app sign-in never implicitly signs in its browser.
+    pub ask: Option<AppAsk> = .None
 }
 
 pub const LOGIN_MS: i64 = 600_000
 pub const MAX_LOGINS: u64 = 64
 
-pub struct SignInJob { pub conn: u32, pub code: str, pub verifier: str, pub back: str }
-pub struct SignedIn { pub conn: u32, pub who: Option<str>, pub problem: str = "" }
+pub struct SignInJob { pub conn: u32, pub code: str, pub verifier: str, pub back: str, pub nonce: str, pub until_ms: i64 }
+pub struct SignedIn { pub conn: u32, pub nonce: str, pub who: Option<str>, pub problem: str = "" }
 
-/// Where the browser goes to sign in.
-pub fn authorize_url(s: SignIn, back: str, state: str, verifier: str) -> str {
-    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
-    let out = "${s.base}/auth?response_type=code&scope=openid&code_challenge_method=S256&code_challenge=$challenge&state=$state&client_id="
+fn SignIn.issuer(s: SignIn) -> str {
+    if local_issuer(s.base) { s.base[0..s.base.len() - 6].clone() } else { "https://backboard.railway.com" }
+}
+
+pub fn authorize_url(s: SignIn, back: str, l: Login) -> Option<str> needs { authcrypto.Native } {
+    let challenge = digest_of(l.verifier)?
+    let out = "${s.base}/auth?response_type=code&scope=openid&code_challenge_method=S256&code_challenge=$challenge&state=${l.state}&nonce=${l.nonce}&client_id="
     std.enc.push_percent(mut out, s.client_id, .Form)
     out.push("&redirect_uri=")
     std.enc.push_percent(mut out, back, .Form)
-    out
+    .Some(out)
 }
 
 @derive(std.Json)
-struct Token { access_token: str }
-@derive(std.Json)
-struct Person { sub: str }
+struct Discovery {
+    issuer: str
+    authorization_endpoint: str
+    token_endpoint: str
+    jwks_uri: str
+    id_token_signing_alg_values_supported: Vec<str>
+}
 
-/// Turns the code into a person. The token is used once and forgotten.
-fn person_of(s: SignIn, job: SignInJob) -> str needs { http.Client } fails { relay.Trouble } {
+@derive(std.Json)
+struct Token { id_token: str }
+
+/// Resolve a signing key only against the provider's JWKS. Never follow URLs or keys from a JWT.
+fn railway_signature(keys: std.json.Value, header: jwt.RawHeader, input: [u8], signature: [u8]) -> bool needs { authcrypto.Native } {
+    let kid = header.kid.clone() ?? return false
+    if kid.is_empty() || kid.len() > 200 || header.alg != "ES256" { return false }
+    let count = match keys { .List { items } => items.len(), _ => return false }
+    if count > 64 { return false }
+    let verified = false
+    for i in 0..count {
+        let k = keys.at(i) ?? return false
+        if json_text(k, "kid") != kid { continue }
+        if verified || json_text(k, "kty") != "EC" || json_text(k, "crv") != "P-256" || json_text(k, "alg") != "ES256" || json_text(k, "use") != "sig" { return false }
+        let x = decoded32(json_text(k, "x")) ?? return false
+        let y = decoded32(json_text(k, "y")) ?? return false
+        if !authcrypto.verify_es256(x.view_of(), y.view_of(), input, signature) { return false }
+        verified = true
+    }
+    verified
+}
+
+/// jwt checks the compact JOSE framing, algorithm, signature, audience, issuer and lifetimes.
+/// Only the registered client is trusted as audience, even with multiple entries in an aud array.
+fn railway_subject(s: SignIn, token: str, keys: std.json.Value, nonce: str, now: i64) -> Option<str> needs { authcrypto.Native } {
+    let validation = jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(), now, require_exp: true, require_iat: true, reject_future_iat: true
+        issuer: .Some(s.issuer()), audience: .Some(s.client_id.clone()), require_sub: true
+    }
+    let id = jwt.verify_with(token, ["ES256"], validation, 64) { header, input, sig =>
+        railway_signature(keys, header, input, sig)
+    } ?? return .None
+    if id.header.typ is .Some(kind) && std.text.ascii_lower_str(kind) != "jwt" { return .None }
+    if id.claims.aud is .Some(.Many(list)) && list.len() != 1 { return .None }
+    let claims = std.json.decode_value_bytes(std.bytes.of_str(id.payload_json), 16) ?? return .None
+    let azp: Option<std.json.Value> = try claims.get("azp")
+    if azp is .Some(_) && json_text(claims, "azp") != s.client_id { return .None }
+    if nonce.is_empty() || !authcrypto.equal(nonce, json_text(claims, "nonce")) { return .None }
+    let who = id.claims.sub.clone() ?? return .None
+    if valid_owner(who) { .Some(who) } else { .None }
+}
+
+/// ClientFetch never follows redirects. Bound all three responses, including the public keys.
+fn signin_request(r: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { relay.Trouble } {
+    let got = http.Client.execute(r.clone().with_max_response_bytes(131_072).with_timeout(http.ClientTimeout { total_ms: 10_000 }))
+        ?? fail relay.Trouble { message: "The sign-in service cannot be reached." }
+    if got.status != 200 { fail relay.Trouble { message: "The sign-in service did not accept the request." } }
+    got
+}
+
+fn subject_of(s: SignIn, job: SignInJob) -> str needs { authcrypto.Native, http.Client, std.sys.Clock } fails { relay.Trouble } {
+    let failed = relay.Trouble { message: "The answer from Railway could not be verified. Please sign in again." }
+    if relay.now_ms() >= job.until_ms { fail failed }
+    let metadata = signin_request(http.ClientRequest.get("${s.base}/.well-known/openid-configuration"))?
+    let d = std.json.decode_bytes<Discovery>(metadata.body.view_of()) ?? fail failed
+    if d.issuer != s.issuer() || d.authorization_endpoint != "${s.base}/auth" || d.token_endpoint != "${s.base}/token" || d.jwks_uri != "${s.base}/jwks" || !d.id_token_signing_alg_values_supported.contains("ES256") { fail failed }
     let body = "grant_type=authorization_code&code="
     std.enc.push_percent(mut body, job.code, .Form)
     body.push("&redirect_uri=")
@@ -49,38 +108,26 @@ fn person_of(s: SignIn, job: SignInJob) -> str needs { http.Client } fails { rel
     user.push(":")
     std.enc.push_percent(mut user, s.secret, .Form)
     let basic = std.enc.base64_str(std.bytes.of_str(user), .Standard)
-    let failed = relay.Trouble { message: "The sign-in service did not accept the answer." }
-    try {
-        let ask = http.ClientRequest.post("${s.base}/token")
-            .with_header("authorization", "Basic $basic")?
-            .with_header("content-type", "application/x-www-form-urlencoded")?
-            .with_text_body(body)
-        let got = http.Client.execute(ask)?
-        if got.status != 200 { fail failed }
-        let token = std.json.decode<Token>(std.bytes.to_str(got.body.view_of())?)?
-        let me = http.Client.execute(http.ClientRequest.get("${s.base}/me").with_header("authorization", "Bearer ${token.access_token}")?)?
-        if me.status != 200 { fail failed }
-        let who = std.json.decode<Person>(std.bytes.to_str(me.body.view_of())?)?
-        if who.sub.is_empty() || who.sub.len() > 200 { fail failed }
-        who.sub
-    } catch {
-        relay.Trouble { message } => fail relay.Trouble { message }
-        _ => fail relay.Trouble { message: "The sign-in service cannot be reached." }
-    }
+    let ask = http.ClientRequest.post(d.token_endpoint).with_header("authorization", "Basic $basic") ?? fail failed
+    let form = ask.with_header("content-type", "application/x-www-form-urlencoded") ?? fail failed
+    let got = signin_request(form.with_text_body(body))?
+    let token = std.json.decode_bytes<Token>(got.body.view_of()) ?? fail failed
+    let keys = signin_request(http.ClientRequest.get(d.jwks_uri))?
+    let jwks = std.json.decode_value_bytes(keys.body.view_of(), 16) ?? fail failed
+    let who = railway_subject(s, token.id_token, jwks.get("keys") ?? fail failed, job.nonce, relay.now_ms() / 1000)
+    who ?? fail failed
 }
 
-/// Asks the sign-in service, away from the thread that carries traffic.
 pub fn run_signin(s: SignIn, jobs: std.sync.Channel<SignInJob>, done: std.sync.Channel<SignedIn>, waker: std.sys.Waker)
-    needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { authcrypto.Native, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
 {
-    // Only a stand-in on this very machine is reached without encryption.
-    let local = s.base.starts_with("http://")
+    let local = local_issuer(s.base)
     let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
     while (try jobs.recv()) is .Ok(job) {
-        let who: Result<str, relay.Trouble> = try { provide { http.ClientFetch(policy) } { person_of(s, job)? } }
+        let who: Result<str, relay.Trouble> = try { provide { http.ClientFetch(policy) } { subject_of(s, job)? } }
         let _ = match who {
-            .Ok(sub) => done.send(SignedIn { conn: job.conn, who: .Some(sub.clone()) })
-            .Err(e) => done.send(SignedIn { conn: job.conn, who: .None, problem: e.message.clone() })
+            .Ok(p) => done.send(SignedIn { conn: job.conn, nonce: job.nonce.clone(), who: .Some(p.clone()) })
+            .Err(e) => done.send(SignedIn { conn: job.conn, nonce: job.nonce.clone(), who: .None, problem: e.message.clone() })
         }
         waker.wake()
     }

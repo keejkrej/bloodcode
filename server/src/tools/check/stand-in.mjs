@@ -9,7 +9,7 @@
 //   CALL tool {…} calls one of T3's own tools with the credential of this session, and says the answer
 //   SAY text      ends the turn with this text
 //   FAIL text     ends the turn with an error
-// Anything else is answered with "done".
+// Anything else is answered with "done". While the file WORK/go/refuse is there, Codex takes no prompt.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -37,7 +37,7 @@ if (kind === "codex" && !args.includes("app-server")) process.exit(1);
 log({ started: args.filter((a) => a.length < 200) });
 
 let servers = {};
-let thread = process.env.T3CODE_THREAD_ID ?? "";
+let thread = process.env.BLOODCODE_THREAD_ID ?? process.env.T3CODE_THREAD_ID ?? "";
 const remember = (found, whose = thread) => {
   servers = found;
   mkdirSync(join(work, "sessions"), { recursive: true });
@@ -54,7 +54,7 @@ let turns = 0;
 /** Follows the steps in a prompt. `voice` says how this provider talks. */
 async function perform(prompt, voice, stopped) {
   mkdirSync(join(work, "prompts"), { recursive: true });
-  writeFileSync(join(work, "prompts", `${Date.now()}-${process.pid}-${++turns}.json`), JSON.stringify({ thread: voice.thread, prompt, context: voice.context }));
+  writeFileSync(join(work, "prompts", `${Date.now()}-${process.pid}-${++turns}.json`), JSON.stringify({ thread: voice.thread, prompt, context: voice.context, args, cwd: process.cwd() }));
   let last = "done";
   for (const line of prompt.split("\n").map((l) => l.replace(/^(?:Task|Prompt): /, "").trim())) {
     if (stopped()) return;
@@ -89,7 +89,7 @@ if (kind === "codex") {
   const note = (method, params) => write({ method, params, emittedAtMs: Date.now() });
   const load = (p, id) => {
     const config = p.config ?? {};
-    const whose = config["shell_environment_policy.set.T3CODE_THREAD_ID"] ?? thread;
+    const whose = config["shell_environment_policy.set.BLOODCODE_THREAD_ID"] ?? config["shell_environment_policy.set.T3CODE_THREAD_ID"] ?? thread;
     remember(Object.fromEntries(Object.entries(config).filter(([k]) => k.startsWith("mcp_servers.")).map(([k, v]) => [k.slice(12), v])), whose);
     log({ load: Object.keys(p), config: Object.keys(config) });
     native.set(id, { cwd: p.cwd, thread: whose, servers });
@@ -156,6 +156,7 @@ if (kind === "codex") {
     const m = JSON.parse(line);
     if (m.method === undefined) { pending.get(m.id)?.(m.result ?? m.error); pending.delete(m.id); return; }
     if (m.id === undefined) return;
+    if (m.method === "turn/start" && existsSync(join(work, "go", "refuse"))) { log({ refused: true }); write({ id: m.id, error: { code: -32000, message: "not now" } }); return; }
     if (m.method === "turn/start") { log({ turn: Object.keys(m.params), permissions: [m.params.approvalPolicy, m.params.sandboxPolicy, m.params.model, m.params.effort] }); write({ id: m.id, result: turn(m.params) }); return; }
     const answer = answers[m.method];
     if (!answer) log({ unknown: m.method });

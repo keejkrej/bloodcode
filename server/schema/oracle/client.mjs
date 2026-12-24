@@ -1,9 +1,20 @@
 // A small RPC client for differential tests, against the official server or ours.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const TOKEN_TYPE = "urn:ietf:params:oauth:token-type:access_token";
+
+/** The original emits a login code. For an unattended Bloodcode, ask its local CLI explicitly. */
+export function pairingForTest(log, binary, env) {
+  const text = readFileSync(log, "utf8");
+  if (!binary) return /(?:token=|Token: )([A-Za-z0-9]+)/.exec(text)?.[1];
+  if (!text.includes("Bloodcode server is ready.")) return;
+  if (!env.BLOODCODE_HOME || /[\\/]\.t3[\\/]?$/.test(env.BLOODCODE_HOME)) throw new Error("Missing isolated Bloodcode home");
+  const made = spawnSync(binary, ["auth", "pairing", "create", "--json", "--base-dir", env.BLOODCODE_HOME], { env, encoding: "utf8", timeout: 10000 });
+  if (made.status !== 0) throw new Error("Could not issue a test credential");
+  try { return JSON.parse(made.stdout).credential; } catch { throw new Error("Malformed pairing response"); }
+}
 
 /** Trades a pairing token for a bearer token and keeps it in `tokenFile` for later calls. */
 export async function bearer(origin, tokenFile, pairing) {

@@ -41,7 +41,8 @@ pub fn read_thread(db: sqlite.Db, thread_id: str) -> Option<J> needs { sqlite.Ra
     .Some(thread)
 }
 
-/// A turn item with the columns visibility and ordering read, and its wire JSON.
+/// A turn item with the columns visibility and ordering read. A thread can hold tens of thousands,
+/// so its wire JSON is loaded only for the ones that are sent: see [[bodies_of]].
 struct Item {
     id: str
     thread_id: str
@@ -49,13 +50,12 @@ struct Item {
     node_id: Option<str>
     kind: str
     status: str
-    message_id: str
+    message_id: str = ""
     /// Of a user message: how it came in, and whether the user wrote it.
-    intent: str
-    by_user: bool
-    v1_import: bool
+    intent: str = ""
+    by_user: bool = false
     ordinal: i64
-    body: J
+    body: J = .Null
 }
 
 struct Run { id: str, ordinal: i64, status: str, unstarted: bool }
@@ -68,30 +68,100 @@ struct Attempt { run_id: str, root_node_id: str, status: str }
 /// What a fork needs from its source, and what the thread itself shows.
 struct Local { thread: J, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item> }
 
+/// Every item of a thread in order, without bodies. Two indexes hold all of it, and only the
+/// messages of the user are looked at themselves.
 fn read_items(db: sqlite.Db, thread_id: str) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let messages: Map<i64, str> = Map.new()
+    let named = """
+        SELECT rowid, json_extract(payload_json, '$$.messageId') FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+        WHERE thread_id = ? AND type IN ('user_message', 'assistant_message') AND json_valid(payload_json)
+        """
+    for r in rows(db, named, [.Text(thread_id.clone())])? { messages.insert(r[0].int(), r[1].text()) }
+    let inputs: Map<i64, (str, bool)> = Map.new()
+    let asked = """
+        SELECT rowid, json_extract(payload_json, '$$.inputIntent'), json_extract(payload_json, '$$.createdBy') IS 'user'
+        FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND type = 'user_message'
+        """
+    for r in rows(db, asked, [.Text(thread_id.clone())])? { inputs.insert(r[0].int(), (r[1].text(), r[2].int() == 1)) }
     let out: Vec<Item> = []
     let sql = """
-        SELECT turn_item_id, thread_id, run_id, node_id, type, status, ordinal, payload_json,
-          CASE WHEN type IN ('user_message', 'assistant_message') THEN json_extract(payload_json, '$$.messageId') END,
-          CASE WHEN type = 'user_message' THEN json_extract(payload_json, '$$.inputIntent') END,
-          run_id IS NULL AND json_extract(payload_json, '$$.historyOrigin') = 'v1_import',
-          type = 'user_message' AND json_extract(payload_json, '$$.createdBy') = 'user'
-        FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC
+        SELECT rowid, turn_item_id, run_id, node_id, type, status, ordinal FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx
+        WHERE thread_id = ? AND inline_work_output >= 0 ORDER BY ordinal ASC, turn_item_id ASC
         """
     for r in rows(db, sql, [.Text(thread_id.clone())])? {
-        let kind = r[4].text()
-        let body = if item_needs_wire(kind) {
-            let j = J.stored(r[7].text())
-            wire_item(mut j)
-            J.Raw(j.text())
-        } else { J.Raw(r[7].text()) }
-        out.push(Item {
-            id: r[0].text(), thread_id: r[1].text(), run_id: r[2].opt_text(), node_id: r[3].opt_text(), kind,
-            status: r[5].text(), ordinal: r[6].int(), body, message_id: r[8].text(),
-            intent: r[9].text(), v1_import: r[10].int() == 1, by_user: r[11].int() == 1,
-        })
+        let item = Item { id: r[1].text(), thread_id: thread_id.clone(), run_id: r[2].opt_text(), node_id: r[3].opt_text(), kind: r[4].text(), status: r[5].text(), ordinal: r[6].int() }
+        if item.kind is "user_message" | "assistant_message" { item.message_id = messages.lookup(r[0].int()) ?? "" }
+        if item.kind == "user_message" && inputs.lookup(r[0].int()) is .Some((intent, by_user)) { item.intent = intent; item.by_user = by_user }
+        out.push(item)
     }
     out
+}
+
+fn sent_body(kind: str, stored: str) -> J {
+    if !item_needs_wire(kind) { return .Raw(stored.clone()) }
+    let j = J.stored(stored)
+    wire_item(mut j)
+    .Raw(j.text())
+}
+
+/// The wire JSON of these items, of any thread.
+fn bodies_of(db: sqlite.Db, ids: Vec<str>) -> Map<str, J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Map<str, J> = Map.new()
+    if ids.is_empty() { return out }
+    let sql = "SELECT item.turn_item_id, item.type, item.payload_json FROM json_each(?) AS wanted CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value"
+    for r in rows(db, sql, [.Text(J.Arr(ids.map({ id => J.Str(id.clone()) })).text())])? { out.insert(r[0].text(), sent_body(r[1].text(), r[2].text())) }
+    out
+}
+
+/// A stored tool can have much more output than a client sees. Bound each
+/// batch by stored bytes, but decide when to stop by bytes after wire trimming.
+/// At least the newest row must always be available, even if it alone is huge.
+/// An older null body in a bounded read marks a row that cannot fit.
+fn with_bodies(db: sqlite.Db, list: Vec<Row>, first: u64 = 0, budget: i64 = 0) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
+    let sizes: Map<str, i64> = Map.new()
+    if budget > 0 {
+        let ids: Vec<str> = []
+        for i in first..list.len() { if list[i].body.is_null() { ids.push(list[i].source_item.clone()) } }
+        for r in rows(db, """
+            SELECT item.turn_item_id, octet_length(item.payload_json) FROM json_each(?) AS wanted
+            CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value
+            """, [.Text(id_list(ids))])? { sizes.insert(r[0].text(), r[1].int()) }
+    }
+    let out = list.clone()
+    let end = list.len()
+    let used: i64 = 0
+    while end > first {
+        let at = end
+        let stored: i64 = 0
+        let ids: Vec<str> = []
+        while at > first {
+            let row = list[at - 1].clone()
+            if row.body.is_null() {
+                let size = sizes.lookup(row.source_item) ?? 0
+                if stored > 0 && stored + size > OPEN_BYTES { break }
+                // A body that passes through unchanged can be ruled out on
+                // size alone. An older item is never taken across this one.
+                if budget > 0 && at < list.len() && !item_needs_wire(row.kind) && used + size > budget { break }
+                ids.push(row.source_item.clone())
+                stored += size
+            }
+            at -= 1
+        }
+        if at == end { break }
+        let bodies = bodies_of(db, ids)?
+        for i in at..end {
+            if out[i].body.is_null() { out[i].body = bodies.lookup(out[i].source_item) ?? J.Null }
+            if out[i].body is .Raw(s) { used += s.len().to_i64() }
+        }
+        if budget > 0 && used > budget { break }
+        end = at
+    }
+    out
+}
+
+fn items_with_bodies(db: sqlite.Db, list: Vec<Item>) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let bodies = bodies_of(db, list.map({ i => i.id.clone() }))?
+    list.map({ i => { let item = i.clone(); item.body = bodies.lookup(i.id) ?? J.Null; item } })
 }
 
 fn read_local(db: sqlite.Db, thread_id: str) -> Local needs { sqlite.Raw } fails { ReadError } {
@@ -109,14 +179,17 @@ fn read_local(db: sqlite.Db, thread_id: str) -> Local needs { sqlite.Raw } fails
     Local { thread, runs, attempts, items: read_items(db, thread_id)? }
 }
 
+/// The runs whose items are not shown: true for all of them, false for the message that waits.
+fn hidden_runs(runs: Vec<Run>) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for r in runs { if r.status == "rolled_back" { out.insert(r.id.clone(), true) } else if held(r) { out.insert(r.id.clone(), false) } }
+    out
+}
+
 /// Whether a stored item is shown: not from a rolled back run, not still queued, and not the end
 /// of an attempt that a restart replaced.
-fn shown(item: Item, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item>) -> bool {
-    if item.run_id is .Some(id) {
-        for r in runs {
-            if r.id == id && (r.status == "rolled_back" || (held(r) && item.intent == "queued_turn")) { return false }
-        }
-    }
+fn shown(item: Item, hidden: Map<str, bool>, attempts: Vec<Attempt>, items: Vec<Item>) -> bool {
+    if item.run_id is .Some(id) && hidden.lookup(id) is .Some(whole) && (whole || item.intent == "queued_turn") { return false }
     if item.kind != "run_interrupt_result" { return true }
     let .Some(run) = item.run_id else { return true }
     let .Some(node) = item.node_id else { return true }
@@ -130,6 +203,7 @@ struct Row {
     source_item: str
     item_thread: str
     kind: str
+    /// Null until it is loaded.
     body: J
     run_id: Option<str> = .None
     ordinal: i64 = 0
@@ -235,17 +309,22 @@ fn inherited_rows(source: Local, source_rows: Vec<Row>, run_id: str, taken: Vec<
         }
     }
     let imported = source.thread.is_str("historyOrigin", "v1_import")
+    let hidden = hidden_runs(runs)
+    let came: Map<str, bool> = Map.new()
+    for r in source.runs { if r.ordinal <= last { came.insert(r.id.clone(), false) } }
+    for id in taken { if came.lookup(id).is_some() { came.insert(id.clone(), true) } }
     for item in source.items {
-        if !shown(item, runs, source.attempts, source.items) { continue }
+        if !shown(item, hidden, source.attempts, source.items) { continue }
         let belongs = match item.run_id {
             .None => imported
-            .Some(id) => taken.contains(id) && source.runs.any({ r => r.id == id && r.ordinal <= last })
+            .Some(id) => came.lookup(id) ?? false
         }
         if belongs { out.push(item_row(item, "inherited")) }
     }
     out
 }
 
+/// Every row the thread shows, without bodies.
 fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
     let out: Vec<Row> = []
     let own = local.thread.str_or("id", "")
@@ -257,38 +336,11 @@ fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs {
         for row in inherited_rows(source, above, run, fork_run_ids(db, own)?) { out.push(row.clone()) }
         out.push(fork_marker(local.thread, from, run))
     }
+    let hidden = hidden_runs(local.runs)
     for item in local.items {
-        if shown(item, local.runs, local.attempts, local.items) { out.push(item_row(item, "local")) }
+        if shown(item, hidden, local.attempts, local.items) { out.push(item_row(item, "local")) }
     }
     out
-}
-
-struct Placed { ordinal: i64, sent: Spoken }
-
-/// A message, and whether an opening holds it whatever it shows: a finished helper's report and a
-/// workflow's script are read from elsewhere in a client.
-struct Spoken { id: str, run_id: str, always: bool, body: J }
-
-/// Messages in the order of the turn items that show them; the rest follow by age.
-fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: Vec<Item>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
-    let first: Map<str, i64> = Map.new()
-    for item in items {
-        if item.message_id.len() == 0 { continue }
-        let known = first.lookup(item.message_id) ?? 9007199254740991
-        if item.ordinal < known { first.insert(item.message_id.clone(), item.ordinal) }
-    }
-    let placed: Vec<Placed> = []
-    let sql = """
-        SELECT message_id, payload_json, COALESCE(run_id, ''),
-          json_extract(payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(payload_json, '$$.workflowScript') IS 1
-        FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND KEPT ORDER BY created_at ASC, message_id ASC
-        """
-    for r in kept_rows(db, thread_id, window, "messages", sql)? {
-        let sent = Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
-        placed.push(Placed { ordinal: first.lookup(sent.id) ?? 9007199254740991, sent })
-    }
-    placed.sort_by_key({ p => p.ordinal })
-    placed.map({ p => p.sent.clone() })
 }
 
 /// The latest event of one thread.
@@ -319,10 +371,13 @@ fn slim_handoffs(db: sqlite.Db, thread_id: str, window: Option<Cohort>) -> Vec<J
 fn parsed(records: Vec<J>) -> Vec<J> { records.map({ r => J.stored(r.text()) }) }
 
 /// The projection of `thread_id` in wire form, and where what it leaves out can be read.
-pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
-    let local = read_local(db, thread_id)?
+pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent, prune: bool = false) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
     let windowed = extent != .Whole
-    let near = near_items(local, extent is .Opening { .. })
+    let local = if windowed {
+        let .Some(thread) = read_thread(db, thread_id)? else { fail .NotFound { thread_id: thread_id.clone() } }
+        Local { thread, items: [], runs: [], attempts: [] }
+    } else { read_local(db, thread_id)? }
+    let near = if windowed { near_items(db, thread_id, extent is .Opening { .. })? } else { Near { items: [], rows: [] } }
     let item_ids = (if windowed { near.items } else { local.items }).map({ i => i.id.clone() })
     let window: Option<Cohort> = if windowed { .Some(cohort_of(db, thread_id, item_ids)?) } else { .None }
     let out = J.Obj([])
@@ -356,10 +411,19 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
     out.set("providerThreads", .Arr(provider_threads))
     out.set("providerTurns", .Arr(table(db, thread_id, window, "provider_turns", "provider_thread_id ASC, ordinal ASC")?))
     out.set("runtimeRequests", .Arr(table(db, thread_id, window, "runtime_requests", "created_at ASC, runtime_request_id ASC")?))
-    let messages = read_messages(db, thread_id, window, local.items)?
-    out.set("messages", .Arr(messages.map({ m => m.body.clone() })))
+    out.set("messages", .Arr(if windowed { [] } else { read_messages(db, thread_id, .None)?.map({ m => m.body.clone() }) }))
     out.set("plans", .Arr(table(db, thread_id, window, "plans", "plan_id ASC")?))
-    out.set("turnItems", .Arr(local.items.map({ i => i.body.clone() })))
+    // An opening chooses its items at the end.
+    let own: Map<str, J> = Map.new()
+    let items: Vec<J> = []
+    if !windowed {
+        for r in rows(db, "SELECT turn_item_id, type, payload_json FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC", [.Text(thread_id.clone())])? {
+            let body = sent_body(r[1].text(), r[2].text())
+            own.insert(r[0].text(), body.clone())
+            items.push(body)
+        }
+    }
+    out.set("turnItems", .Arr(items))
     out.set("checkpointScopes", .Arr(table(db, thread_id, window, "checkpoint_scopes", "ordinal_within_parent ASC, scope_id ASC")?))
     let checkpoints = parsed(table(db, thread_id, window, "checkpoints", "scope_id ASC, ordinal_within_scope ASC")?)
     for c in mut checkpoints { wire_checkpoint(mut c) }
@@ -371,17 +435,24 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
         "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) AND KEPT ORDER BY rowid ASC")?.map({ r => J.Raw(r[0].text()) })))
     out.set("visibleTurnItems", .Null)
     out.set("updatedAt", local.thread.copy_at("updatedAt") ?? J.Null)
-    if windowed {
+    if window is .Some(cohort) {
         let by_turns = extent is .Opening { .. }
         let asked = open_cards(db, thread_id)?
-        let cards: Vec<Item> = []
-        for i in local.items { if asked.contains(i.id) { cards.push(i.clone()) } }
-        let prompt: Option<(Row, bool)> = if extent == (Extent.Opening { prompt: true }) { leading_prompt(local, near) } else { .None }
-        let rest = cut_to_window(mut out, near, near_rows(db, local, near, by_turns)?, cards, prompt, messages, thread_sequence(db, thread_id)?)
+        let cards: Vec<Item> = if asked.is_empty() { [] } else {
+            item_headers(db, thread_id, "i.turn_item_id IN (SELECT value FROM json_each(?2))",
+                [.Text(J.Arr(asked.map({ id => J.Str(id.clone()) })).text())])?
+        }
+        let prompt: Option<(Row, bool)> = if extent == (Extent.Opening { prompt: true }) { leading_prompt(db, local.thread, near)? } else { .None }
+        let choice = near_rows(db, local, near, by_turns)?
+        let choice_bodies = with_bodies(db, choice, opening_reach(choice), OPEN_BYTES)?
+        let requests = items_with_bodies(db, near.items.filter({ i => i.kind == "run_interrupt_request" }))?
+        let rest = cut_to_window(db, mut out, near, choice_bodies, requests, items_with_bodies(db, cards)?, prompt, cohort, prune, thread_sequence(db, thread_id)?)?
         return (out, rest)
     }
     let visible: Vec<J> = []
-    for row in visible_rows(db, local, [])? { visible.push(row_json(row, visible.len())) }
+    let all = visible_rows(db, local, [])?
+    for row in mut all { if row.body.is_null() { row.body = own.lookup(row.source_item) ?? J.Null } }
+    for row in with_bodies(db, all)? { visible.push(row_json(row, visible.len())) }
     out.set("visibleTurnItems", .Arr(visible))
     (out, Rest {})
 }
@@ -404,8 +475,8 @@ pub fn provider_thread_defaults(mut t: J) {
 pub struct Snapshot { pub sequence: i64, pub projection: J, pub rest: Rest }
 
 /// The projection with the thread's sequence. A deleted thread is gone.
-pub fn read_snapshot(db: sqlite.Db, thread_id: str, extent: Extent) -> Snapshot needs { sqlite.Raw } fails { ReadError } {
-    let (projection, rest) = read_projection(db, thread_id, extent)?
+pub fn read_snapshot(db: sqlite.Db, thread_id: str, extent: Extent, prune: bool = false) -> Snapshot needs { sqlite.Raw } fails { ReadError } {
+    let (projection, rest) = read_projection(db, thread_id, extent, prune)?
     if projection.get("thread") is .Some(t) && !t.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
     Snapshot { sequence: thread_sequence(db, thread_id)?, projection, rest }
 }

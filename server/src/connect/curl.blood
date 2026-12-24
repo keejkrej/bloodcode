@@ -42,9 +42,11 @@ fn Road.program(w: Road) -> Option<str> needs { std.sys.Fs } {
 /// Whether requests can be made at all.
 pub fn Road.works(w: Road) -> bool needs { std.sys.Fs } { w.program() is .Some(_) }
 
+fn one_line(text: str) -> bool { !std.bytes.of_str(text).any({ b => b < 32 || b == 127 }) }
+
 /// `text` as curl's configuration reads it, or `None` when it could end its line.
 fn config_text(text: str) -> Option<str> {
-    if std.bytes.of_str(text).any({ b => b < 32 || b == 127 }) { return .None }
+    if !one_line(text) { return .None }
     .Some("\"${std.text.replace(std.text.replace(text, "\\", "\\\\"), "\"", "\\\"")}\"")
 }
 
@@ -57,24 +59,36 @@ fn body_text(b: httpd.ClientBody) -> Option<str> {
     match b { .Empty => .Some(""), .Text { data } | .Json { data } => .Some(data.clone()), .Bytes { data } => (try std.bytes.to_str(data.view_of())).ok() }
 }
 
+/// The longest body that goes in with the rest of what curl is told. It reads lines only so long.
+const INLINE_BODY: u64 = 1_048_576
+
+/// Send bytes unchanged through a private file whenever they cannot be a configuration line.
+fn needs_file(b: httpd.ClientBody) -> bool {
+    match body_text(b) { .Some(text) => text.len() > INLINE_BODY || !one_line(text), .None => true }
+}
+
 /// What curl is to do. It goes in through its input, so no other process sees a token in it.
-fn config_of(r: httpd.ClientRequest, trust: str) -> Result<str, httpd.RequestError> {
+/// `body_file` holds the body, when that [[needs_file]]. `endless`: the answer is read as it comes.
+fn config_of(r: httpd.ClientRequest, trust: str, body_file: str = "", endless: bool = false) -> Result<str, httpd.RequestError> {
     if !r.url.starts_with("https://") { return .Err(.Insecure) }
     let bad: Result<str, httpd.RequestError> = .Err(.InvalidUrl { detail: "a control character in the request" })
-    let lines: Vec<str> = ["silent", "show-error", "globoff", "include", "http1.1", "tlsv1.2", "proto = \"=https\"", "proto-redir = \"=https\"", "noproxy = \"*\"", "user-agent = \"t3\"", "write-out = \"\\n%{http_code} %{size_download}\""]
+    let lines: Vec<str> = ["silent", "show-error", "globoff", "include", "http1.1", "tlsv1.2", "proto = \"=https\"", "proto-redir = \"=https\"", "noproxy = \"*\"", "user-agent = \"t3\""]
+    if endless { lines.push("no-buffer") } else { lines.push("write-out = \"\\n%{http_code} %{size_download}\"") }
     lines.push("url = ${config_text(r.url) ?? return bad}")
     lines.push("connect-timeout = ${seconds(r.timeout.connect_ms)}")
-    lines.push("max-time = ${seconds(r.timeout.total_ms)}")
-    lines.push("max-filesize = ${r.max_response_bytes}")
-    if r.timeout.idle_ms < r.timeout.total_ms { lines.push("speed-limit = 1"); lines.push("speed-time = ${std.num.max(r.timeout.idle_ms / 1000, 1u64)}") }
+    if !endless {
+        lines.push("max-time = ${seconds(r.timeout.total_ms)}")
+        lines.push("max-filesize = ${r.max_response_bytes}")
+    }
+    if !endless && r.timeout.idle_ms < r.timeout.total_ms { lines.push("speed-limit = 1"); lines.push("speed-time = ${std.num.max(r.timeout.idle_ms / 1000, 1u64)}") }
     if !trust.is_empty() { lines.push("cacert = ${config_text(trust) ?? return bad}") }
     for h in r.headers.entries() { lines.push("header = ${config_text("${h.name}: ${(try std.bytes.to_str(h.value.view_of())).ok() ?? return bad}") ?? return bad}") }
     // Without this curl waits for a server's leave before it sends a longer body.
     lines.push("header = \"Expect:\"")
-    let body = body_text(r.body) ?? return bad
+    let body = if body_file.is_empty() { body_text(r.body) ?? return bad } else { "" }
     if !(r.body is .Empty) || r.method is .Post {
         if !r.headers.contains("content-type") { lines.push("header = \"Content-Type:${if r.body.default_content_type() is .Some(kind) { " $kind" } else { "" }}\"") }
-        lines.push("data-raw = ${config_text(body) ?? return bad}")
+        lines.push(if body_file.is_empty() { "data-raw = ${config_text(body) ?? return bad}" } else { "data-binary = ${config_text("@$body_file") ?? return bad}" })
     }
     match r.method {
         .Get if r.body is .Empty => {}
@@ -107,30 +121,54 @@ fn Road.trust(w: Road) -> str needs { std.sys.Fs, std.sys.Random } fails { std.s
             std.text.Builder.finish(move out)
         }
     }
-    let path = t3.platform.join(w.temp, "t3-ca-${t3.config.uuid()}.pem")
+    w.own_file("ca", std.bytes.of_str(text))?
+}
+
+/// A new file that only this user can read.
+fn Road.own_file(w: Road, what: str, bytes: [u8]) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let path = t3.platform.join(w.temp, "t3-$what-${t3.config.uuid()}")
     std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?)?
     errdefer { let _ = try std.sys.Fs.remove(path) }
-    std.sys.write_text(path, text)?
+    std.sys.Fs.write(path, std.slice.to_vec(bytes))?
     path
 }
+
+/// The body of a request in a file, when it cannot go to curl in another way. The caller removes it.
+fn Road.body_file(w: Road, r: httpd.ClientRequest) -> str needs { std.sys.Fs, std.sys.Random } fails { httpd.ClientError } {
+    if !needs_file(r.body) { return "" }
+    let made: Result<str, std.sys.IoError> = match r.body {
+        .Bytes { data } => try w.own_file("body", data.view_of())
+        .Text { data } | .Json { data } => try w.own_file("body", std.bytes.of_str(data))
+        .Empty => return ""
+    }
+    match made { .Ok(path) => path.clone(), .Err(_) => fail failed(r, .Transport { detail: "the request could not be written down for curl" }) }
+}
+
+fn remove_file(path: str) needs { std.sys.Fs } { if !path.is_empty() { let _ = try std.sys.Fs.remove(path) } }
 
 /// What curl wrote and how it ended.
 struct Ran { code: i64, out: std.bytes.Bytes, err: str }
 
-/// Runs curl to its end. It is stopped, and gone, when this returns: also when the answer grows past
-/// `limit`, when time is up, and when the task that asked is cancelled.
-fn run_curl(w: Road, config: str, limit: u64, within_ms: u64) -> Result<Ran, httpd.RequestError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let cmd = std.sys.command(w.program() ?? return .Err(.Transport { detail: NO_CURL.clone() }))
+/// Starts curl and tells it what to do.
+fn started(w: Road, config: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Fs } fails { httpd.RequestError } {
+    let cmd = std.sys.command(w.program() ?? fail httpd.RequestError.Transport { detail: NO_CURL.clone() })
     // The first argument keeps every `.curlrc` out.
     cmd.args = ["-q", "--config", "-"]
     cmd.env = .Some(w.env.clone())
     let options = std.sys.SpawnOptions.piped()
     // Ctrl+C in a terminal ends it together with us.
     options.own_group = false
-    let child = std.sys.spawn_io(cmd, options) catch { _ => return .Err(.Transport { detail: "curl did not start" }) }
-    let until = std.sys.Clock.now() + within_ms * 1_000_000
+    let child = std.sys.spawn_io(cmd, options) catch { _ => fail httpd.RequestError.Transport { detail: "curl did not start" } }
     let _ = try child.write_all(std.bytes.of_str(config))
     child.close_stdin()
+    move child
+}
+
+/// Runs curl to its end. It is stopped, and gone, when this returns: also when the answer grows past
+/// `limit`, when time is up, and when the task that asked is cancelled.
+fn run_curl(w: Road, config: str, limit: u64, within_ms: u64) -> Result<Ran, httpd.RequestError> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let child = started(w, config) catch { why => return .Err(why.clone()) }
+    let until = std.sys.Clock.now() + within_ms * 1_000_000
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
     let stopped: Option<httpd.RequestError> = .None
@@ -157,7 +195,11 @@ fn curl_failed(code: i64, said: str, host: str) -> httpd.RequestError {
         7 => .Connect { detail }
         28 => .Timeout { phase: .Total }
         35 => .Tls { kind: .Handshake, detail }
-        51 | 58 | 60 | 77 | 80 | 83 | 90 | 91 => .Tls { kind: .BadCert, detail }
+        51 | 58 | 60 | 77 | 80 | 83 | 90 | 91 => {
+            let why = std.text.ascii_lower_str(said)
+            let kind: httpd.TlsErrorKind = if why.contains("expired") { .Expired } else if why.contains("subject name") || why.contains("does not match") { .HostnameMismatch } else if why.contains("issuer") || why.contains("self") || why.contains("untrusted") { .UnknownCa } else { .BadCert }
+            .Tls { kind, detail }
+        }
         _ => .Transport { detail }
     }
 }
@@ -173,6 +215,23 @@ fn head_end(b: [u8], from: u64) -> Option<u64> {
     .None
 }
 
+/// The head that starts at `from`: its status, its headers and where it ends.
+fn read_head(b: [u8], from: u64) -> Option<(u16, httpd.ClientHeaders, u64)> {
+    let end = head_end(b, from)?
+    let lines = std.text.split(lossy(b[from..end]), "\n")
+    let first = std.text.split(lines[0].trim().clone(), " ")
+    if first.len() < 2 || !first[0].starts_with("HTTP/") { return .None }
+    let code = std.text.parse_i64(first[1]) ?? return .None
+    if code < 100 || code > 599 { return .None }
+    let headers = httpd.ClientHeaders.new()
+    for i in 1u64..lines.len() {
+        let colon = std.text.find(lines[i], ":") ?? continue
+        let (name, value) = (lines[i][0..colon].clone(), lines[i][colon + 1..].trim().clone())
+        headers.append(name, value) catch { _ => {} }
+    }
+    .Some((code.to_u16(), headers, end))
+}
+
 /// An answer as curl wrote it: heads, the body, and at the very end the status and the body's length.
 /// The length counts, so nothing that a server sends can pass for another part.
 fn read_curl(b: [u8]) -> Option<httpd.ClientResponse> {
@@ -184,24 +243,14 @@ fn read_curl(b: [u8]) -> Option<httpd.ClientResponse> {
     let (status, length) = (std.text.parse_i64(last[0]) ?? return .None, std.text.parse_i64(last[1]) ?? return .None)
     let at: u64 = 0
     loop {
-        let end = head_end(b, at)?
-        let lines = std.text.split(lossy(b[at..end]), "\n")
-        let first = std.text.split(lines[0].trim().clone(), " ")
-        if first.len() < 2 || !first[0].starts_with("HTTP/") { return .None }
-        let code = std.text.parse_i64(first[1]) ?? return .None
+        let (code, headers, end) = read_head(b, at)?
         at = end
         // Interim answers come first, each with a head of its own.
-        if code >= 100 && code < 200 { continue }
-        if code != status || code > 599 || length < 0 || at + length.to_u64() >= mark { return .None }
-        let headers = httpd.ClientHeaders.new()
-        for i in 1u64..lines.len() {
-            let colon = std.text.find(lines[i], ":") ?? continue
-            let (name, value) = (lines[i][0..colon].clone(), lines[i][colon + 1..].trim().clone())
-            headers.append(name, value) catch { _ => {} }
-        }
+        if code < 200 { continue }
+        if code.to_i64() != status || length < 0 || at + length.to_u64() >= mark { return .None }
         // Without a length of its own nobody can tell a whole answer from one that was cut off.
         if length > 0 && !headers.contains("content-length") && !headers.contains("transfer-encoding") { return .None }
-        return .Some(httpd.ClientResponse { status: code.to_u16(), headers, body: std.slice.to_vec(b[at..at + length.to_u64()]) })
+        return .Some(httpd.ClientResponse { status: code, headers, body: std.slice.to_vec(b[at..at + length.to_u64()]) })
     }
 }
 
@@ -213,8 +262,10 @@ fn too_large(r: httpd.ClientRequest, seen: u64) -> httpd.ClientError {
 
 fn ask_curl(w: Road, r: httpd.ClientRequest) -> httpd.ClientResponse needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { httpd.ClientError } {
     let trust = w.trust() catch { _ => fail failed(r, .Tls { kind: .UnknownCa, detail: "the certificate authorities cannot be read" }) }
-    defer { if !trust.is_empty() { let _ = try std.sys.Fs.remove(trust) } }
-    let config = match config_of(r, trust) { .Ok(text) => text, .Err(kind) => fail failed(r, kind) }
+    defer remove_file(trust)
+    let body = w.body_file(r)?
+    defer remove_file(body)
+    let config = match config_of(r, trust, body) { .Ok(text) => text, .Err(kind) => fail failed(r, kind) }
     let max = r.max_response_bytes
     let ran = match run_curl(w, config, max + CURL_HEAD_BYTES, r.timeout.total_ms + CURL_GRACE_MS) { .Ok(done) => move done, .Err(kind) => fail failed(r, kind) }
     if ran.out.len() > max + CURL_HEAD_BYTES || ran.code == 63 { fail too_large(r, ran.out.len()) }
@@ -229,39 +280,48 @@ fn ask_curl(w: Road, r: httpd.ClientRequest) -> httpd.ClientResponse needs { std
 /// Answers whose bodies are still to be read. curl has ended before one gets here.
 struct Bodies { cap: httpd.BodyMintCap, next: u32, open: Vec<(u32, Vec<u8>, u64)> }
 
+fn new_bodies() -> std.sync.Shared<std.sync.Mutex<Bodies>> { std.sync.Shared.new_mutex(Bodies { cap: httpd.next_client_issuer(), next: 0, open: [] }) }
+
+fn hold_body(store: std.sync.Shared<std.sync.Mutex<Bodies>>, answer: httpd.ClientResponse) -> httpd.OpenedResponse {
+    let handle = std.sync.Shared.with_mutex(store, |mut s| -> httpd.BodyHandle {
+        s.next += 1
+        s.open.push((s.next, answer.body.clone(), 0))
+        httpd.BodyHandle.mint(s.cap, s.next, 0)
+    })
+    httpd.OpenedResponse.new(answer.status, answer.headers.clone(), move handle)
+}
+
+/// The next part of a body, or `None` when it is not one of these.
+fn read_held(store: std.sync.Shared<std.sync.Mutex<Bodies>>, handle: httpd.BodyHandle, max_bytes: u64) -> Option<httpd.ClientBodyChunk> {
+    std.sync.Shared.with_mutex(store, |mut s| -> Option<httpd.ClientBodyChunk> {
+        let (slot, _) = httpd.BodyHandle.parts(s.cap, handle)?
+        for i in 0..s.open.len() {
+            if s.open[i].0 != slot { continue }
+            let at = s.open[i].2
+            let end = std.num.min(s.open[i].1.len(), at + max_bytes)
+            let data = s.open[i].1.slice(at, end)
+            s.open[i].2 = end
+            return .Some(httpd.ClientBodyChunk { data, done: end == s.open[i].1.len() })
+        }
+        .None
+    })
+}
+
+fn drop_held(store: std.sync.Shared<std.sync.Mutex<Bodies>>, move handle: httpd.BodyHandle) {
+    std.sync.Shared.with_mutex(store, |mut s| {
+        if httpd.BodyHandle.unpack(s.cap, move handle) is .Some((slot, _)) { s.open = s.open.filter({ b => b.0 != slot }) }
+    })
+}
+
 /// The client for everything that leaves this machine for T3 Connect.
 pub layer Curl(w: Road): httpd.Client needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    let store: std.sync.Shared<std.sync.Mutex<Bodies>> = std.sync.Shared.new_mutex(Bodies { cap: httpd.next_client_issuer(), next: 0, open: [] })
+    let store: std.sync.Shared<std.sync.Mutex<Bodies>> = new_bodies()
 
-    fn open(req: httpd.ClientRequest) -> httpd.OpenedResponse fails { httpd.ClientError } {
-        let answer = ask_curl(w, req)?
-        let handle = std.sync.Shared.with_mutex(store, |mut s| -> httpd.BodyHandle {
-            s.next += 1
-            s.open.push((s.next, answer.body.clone(), 0))
-            httpd.BodyHandle.mint(s.cap, s.next, 0)
-        })
-        httpd.OpenedResponse.new(answer.status, answer.headers.clone(), move handle)
-    }
+    fn open(req: httpd.ClientRequest) -> httpd.OpenedResponse fails { httpd.ClientError } { hold_body(store, ask_curl(w, req)?) }
     fn read_body(mut handle: httpd.BodyHandle, max_bytes: u64) -> httpd.ClientBodyChunk fails { httpd.ClientError } {
-        let part: Option<httpd.ClientBodyChunk> = std.sync.Shared.with_mutex(store, |mut s| -> Option<httpd.ClientBodyChunk> {
-            let (slot, _) = httpd.BodyHandle.parts(s.cap, handle)?
-            for i in 0..s.open.len() {
-                if s.open[i].0 != slot { continue }
-                let at = s.open[i].2
-                let end = std.num.min(s.open[i].1.len(), at + max_bytes)
-                let data = s.open[i].1.slice(at, end)
-                s.open[i].2 = end
-                return .Some(httpd.ClientBodyChunk { data, done: end == s.open[i].1.len() })
-            }
-            .None
-        })
-        part ?? fail httpd.invalid_body_handle_error(.Get, "", "not a body of this client")
+        read_held(store, handle, max_bytes) ?? fail httpd.invalid_body_handle_error(.Get, "", "not a body of this client")
     }
-    fn close_body(move handle: httpd.BodyHandle) fails { httpd.ClientError } {
-        std.sync.Shared.with_mutex(store, |mut s| {
-            if httpd.BodyHandle.unpack(s.cap, move handle) is .Some((slot, _)) { s.open = s.open.filter({ b => b.0 != slot }) }
-        })
-    }
+    fn close_body(move handle: httpd.BodyHandle) fails { httpd.ClientError } { drop_held(store, move handle) }
     fn execute_all(reqs: [httpd.ClientRequest], max_in_flight: u64) -> Vec<Result<httpd.ClientResponse, httpd.ClientError>> {
         let _ = max_in_flight
         let out: Vec<Result<httpd.ClientResponse, httpd.ClientError>> = []
@@ -281,6 +341,26 @@ test "nothing in a request can become a line of its own for curl" {
     }
     assert config_of(httpd.ClientRequest.get("http://x.test/"), "") is .Err(.Insecure)
     assert config_of(httpd.ClientRequest.get("https://x.test/\nfile"), "") is .Err(_)
+}
+
+test "a short upload with control bytes travels unchanged through a private file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let w = Road { programs: [], env: [], temp: dir.path().clone(), extra: "" }
+        let upload = "https://peer.test/api/attachments/upload/example"
+        assert !needs_file(httpd.ClientRequest.post(upload).with_bytes_body([65, 66]).body)
+        for control in [10u8, 0u8, 13u8, 9u8, 127u8, 255u8] {
+            let bytes: Vec<u8> = [65, control, 66]
+            let r = httpd.ClientRequest.post(upload).with_bytes_body(bytes.clone())
+            let path = w.body_file(r)?
+            assert !path.is_empty() && std.sys.Fs.read(path)? == bytes
+            let Ok(config) = config_of(r, "", path) else { assert false; return }
+            assert config.contains("data-binary = ") && !config.contains("data-raw = ")
+            remove_file(path)
+            assert !std.sys.Fs.exists(path)?
+        }
+    }
 }
 
 fn read_text(text: str) -> Option<(u16, str)> {

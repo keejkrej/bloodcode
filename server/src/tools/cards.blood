@@ -1,0 +1,199 @@
+/// The card in which an agent asks its user to link another machine. The user's client answers it with
+/// that machine's addresses and a pairing code, which go straight to the link: never into the
+/// transcript, an event or the agent's view. The agent does not wait; it is told how it went.
+namespace t3.tools
+
+fn card_named(thread: str, who: str, key: str) -> str { "turn-item:link-request:${t3.orch.encode_part(thread)}:$who:${t3.orch.encode_part(key)}" }
+
+/// How a card stands, as the tool answers.
+fn card_answer(card: t3.orch.J) -> t3.orch.J {
+    let status = card.str_or("linkStatus", "")
+    match status {
+        "pending" => t3.orch.obj([("status", .Str(status)), ("turnItemId", field(card, "id"))])
+        "linked" => t3.orch.obj([("status", .Str(status)), ("environmentId", field(card, "linkedEnvironmentId")), ("label", .Str(card.str_at("linkedLabel") ?? card_target(card))), ("access", field(card, "linkedAccess"))])
+        "failed" => t3.orch.obj([("status", .Str(status)), ("message", .Str(card.str_or("failure", "The link could not be made.")))])
+        _ => t3.orch.obj([("status", .Str(status))])
+    }
+}
+
+/// What words call the machine that was asked for.
+fn card_target(card: t3.orch.J) -> str { card.str_at("url") ?? card.str_at("environmentId") ?? "a machine" }
+
+/// The command that puts a card into a new state. What was asked goes with every one.
+fn card_command(id: str, card: t3.orch.J, outcome: Vec<(str, t3.orch.J)>) -> t3.orch.J {
+    let c = picked(card, ["threadId", "runId", "nodeId", "url", "reason", "environmentId", "hint", "requestedAccess"])
+    c.set("type", .Str("link_request.record"))
+    c.set("commandId", .Str(id.clone()))
+    c.set("turnItemId", field(card, "id"))
+    for (key, value) in outcome { c.set(key, value.clone()) }
+    c
+}
+
+fn linked_outcome(l: t3.peers.Link) -> Vec<(str, t3.orch.J)> {
+    [("linkStatus", .Str("linked")), ("linkedEnvironmentId", .Str(l.environment.clone())), ("linkedLabel", .Str(l.label.clone())), ("linkedAccess", .Str(l.access.clone()))]
+}
+
+/// A link to that machine that still holds. An expired one needs a new code, which only a card asks for.
+fn usable_link(peers: t3.peers.Peers, environment: str) -> Option<t3.peers.Link> needs { sqlite.Raw, std.sys.Clock } fails { t3.peers.LinkError } {
+    let link = peers.get(environment)? ?? return .None
+    if link.expired(t3.config.now_ms()) { .None } else { .Some(link) }
+}
+
+fn all_names(names: Vec<str>) -> t3.orch.J {
+    let out: Vec<t3.orch.J> = []
+    for n in names { out.push(.Str(n.clone())) }
+    .Arr(out)
+}
+
+/// `t3_environment_link`.
+fn environment_link(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let me = d.at_work()?
+    check_may_link(me, OUR_LINKS)?
+    check_link_project(d.areas.peers, me)?
+    let id = d.caller.thread.clone()
+    let key = input.str_at("clientRequestId")
+    if !input.lacks("url") && !input.lacks("environmentId") { fail wrong("invalid_request", "Pass either environmentId or url, not both. Pass neither to let the user pick the machine.") }
+    if input.str_at("environmentId") is .Some(environment) {
+        let found = usable_link(d.areas.peers, environment) catch { e => fail link_failure(e) }
+        if found is .Some(link) {
+            if key is .Some(k) { close_as_linked(d, card_named(id, d.name(), k), link)? }
+            return t3.orch.obj([("status", .Str("linked")), ("environmentId", .Str(link.environment.clone())), ("label", .Str(link.label.clone())), ("access", .Str(link.access.clone()))])
+        }
+    }
+    let name = card_named(id, d.name(), key ?? t3.config.uuid())
+    if key.is_some() {
+        let old = d.record("turn_items", id, "turn_item_id = ?2", [.Text(name.clone())])?
+        if !old.is_null() { return card_answer(old) }
+    }
+    let run = d.asking_run("Asking to link an environment requires an active run owned by this MCP provider session.")?
+    let card = picked(input, ["url", "environmentId", "hint", "requestedAccess"])
+    card.set("reason", .Str(input.str_or("reason", "")))
+    card.set("id", .Str(name.clone()))
+    card.set("threadId", .Str(id))
+    card.set("runId", field(run, "id"))
+    card.set("nodeId", field(run, "rootNodeId"))
+    if d.areas.orchestration.order(card_command(d.command_id("link-pending", key), card, [("linkStatus", .Str("pending"))])) is .Some(why) { fail wrong("orchestration_error", "Could not record the link request: $why") }
+    t3.orch.obj([("status", .Str("pending")), ("turnItemId", .Str(name))])
+}
+
+/// The caller's own run, which a card belongs to.
+fn Desk.asking_run(d: Desk, why: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let run = d.record("runs", d.caller.thread, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
+    if run.is_null() || run.lacks("rootNodeId") || !run.is_str("providerInstanceId", d.caller.instance) { fail wrong("parent_not_active", why) }
+    run
+}
+
+/// Ends a card that still waits when its agent asks again for a machine linked meanwhile. Nobody is
+/// told: the call itself answers with the link.
+fn close_as_linked(d: Desk, name: str, link: t3.peers.Link) needs { sqlite.Raw } fails { Failure } {
+    let peers = d.areas.peers
+    if !peers.begin_answer(name) { return }
+    let done: Result<(), Failure> = try {
+        let card = d.record("turn_items", d.caller.thread, "turn_item_id = ?2", [.Text(name.clone())])?
+        if card.is_str("linkStatus", "pending") {
+            let outcome = linked_outcome(link)
+            outcome.push(("answeringTurnItemIds", all_names(peers.answering())))
+            if d.areas.orchestration.order(card_command("link-request:$name:linked-on-retry", card, outcome)) is .Some(why) { fail wrong("orchestration_error", "Could not close the link request: $why") }
+        }
+    }
+    peers.end_answer(name)
+    done?
+}
+
+/// What the agent hears of an answer: how it went and what to do next.
+fn card_news(card: t3.orch.J, outcome: t3.orch.J) -> (str, str, str) {
+    let target = card_target(card)
+    match outcome.str_or("linkStatus", "") {
+        "linked" => {
+            let (label, access, id) = (outcome.str_or("linkedLabel", target), outcome.str_or("linkedAccess", ""), outcome.str_or("linkedEnvironmentId", ""))
+            ("The user linked $label with $access access. Pass environmentId $id to act there: to run a task there and report back in this conversation, use delegate_task with target.environmentId $id. Use t3_thread_handoff only when the user asks to move this conversation there.", "completed", "Linked $label")
+        }
+        "failed" => ("Linking $target failed: ${outcome.str_or("failure", "the other environment refused")}. Call t3_environment_link again if the user still wants it.", "failed", "Could not link $target")
+        _ => ("The user declined to link $target.", "cancelled", "Declined to link $target")
+    }
+}
+
+fn card_failed(why: str) -> Vec<(str, t3.orch.J)> { [("linkStatus", .Str("failed")), ("failure", .Str(why.clone()))] }
+
+/// Does what the user chose, and says how that went.
+fn card_outcome(peers: t3.peers.Peers, card: t3.orch.J, answer: t3.orch.J) -> Vec<(str, t3.orch.J)>
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, httpd.HostLookup, std.tasks.Tasks }
+{
+    match answer.str_or("type", "") {
+        "use-existing" => {
+            let found: Result<Option<t3.peers.Link>, t3.peers.LinkError> = try usable_link(peers, answer.str_or("environmentId", ""))
+            match found {
+                .Ok(.Some(link)) => linked_outcome(link)
+                .Ok(.None) => card_failed("That environment is no longer linked here, or its link expired. Link it again.")
+                .Err(e) => card_failed(e.message)
+            }
+        }
+        "link" => {
+            // An older server put the id of whatever answered at an address beside it. A code for that
+            // machine must not go to that address.
+            if !card.lacks("url") && !card.lacks("environmentId") && !answer.lacks("environmentId") { return card_failed("This request is from before an update. Ask for the link again.") }
+            let urls: Vec<str> = []
+            for u in strings_at(answer, "urls") { urls.push(u.trim().clone()) }
+            let wish = t3.peers.Wish { urls, code: answer.str_or("pairingCode", "").trim().clone(), access: answer.str_or("access", ""), expected: answer.str_at("environmentId"), expected_label: answer.str_at("label") }
+            let made: Result<t3.peers.Linked, t3.peers.LinkError> = try peers.link(wish)
+            match made { .Ok(l) => linked_outcome(l.link), .Err(e) => card_failed(e.message) }
+        }
+        _ => [("linkStatus", .Str("declined"))]
+    }
+}
+
+fn card_error(reason: str) -> t3.core.Reply { .Fail(t3.orch.obj([("_tag", .Str("PeerLinkRequestError")), ("reason", .Str(reason.clone()))]).text()) }
+
+/// Whether a client's answer is one. Its code is never repeated in what is said about it.
+fn is_card_answer(answer: t3.orch.J) -> bool {
+    match answer.str_or("type", "") {
+        "decline" => true
+        "use-existing" => !answer.str_or("environmentId", "").trim().is_empty()
+        "link" => !answer.str_or("pairingCode", "").trim().is_empty() && t3.peers.is_access(answer.str_or("access", "")) && !strings_at(answer, "urls").is_empty() && !strings_at(answer, "urls").any({ u => u.trim().is_empty() })
+        _ => false
+    }
+}
+
+/// `peerLinks.answerRequest`: the user's answer to a card. It may come long after the run that asked.
+pub fn answer_link_card(areas: t3.rpc.Areas, payload: str) -> t3.core.Reply
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, httpd.HostLookup, std.tasks.Tasks }
+{
+    let v = t3.orch.J.stored(payload)
+    let answer = field(v, "answer")
+    let name = v.str_or("turnItemId", "")
+    if !is_card_answer(answer) || name.is_empty() { return .Defect("The answer is not described well enough.") }
+    if !areas.peers.begin_answer(name) { return card_error("already_answered") }
+    let said = answer_card(areas, v.str_or("threadId", ""), name, answer)
+    areas.peers.end_answer(name)
+    said
+}
+
+fn answer_card(areas: t3.rpc.Areas, thread: str, name: str, answer: t3.orch.J) -> t3.core.Reply
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, httpd.HostLookup, std.tasks.Tasks }
+{
+    let found = areas.orchestration.card(thread, name) catch { _ => return card_error("load_failed") }
+    let card = found ?? t3.orch.J.Null
+    if !card.is_str("type", "link_request") || card.lacks("runId") || card.lacks("nodeId") { return card_error("not_found") }
+    if !card.is_str("linkStatus", "pending") { return card_error("already_answered") }
+    if !answer.is_str("type", "decline") && !areas.peers.allows(card.str_or("projectId", "")) { return card_error("not_found") }
+    let outcome = card_outcome(areas.peers, card, answer)
+    let command = card_command("", card, outcome)
+    command.set("commandId", .Str("link-request:$name:${command.str_or("linkStatus", "")}"))
+    let (text, how, summary) = card_news(card, command)
+    command.set("wake", t3.orch.obj([("messageId", .Str("message:link-request:$name")), ("text", .Str(text)),
+        ("notification", t3.orch.obj([("source", t3.orch.obj([("kind", .Str("background_task"))])), ("outcome", .Str(how)), ("summary", .Str(summary))]))]))
+    command.set("answeringTurnItemIds", all_names(areas.peers.answering()))
+    // Stop may have closed the card meanwhile. It keeps that; the link stands and the settings list it.
+    if areas.orchestration.order(command).is_some() { return card_error("record_failed") }
+    .Value("null")
+}
+
+test "an answer to a card says how it went, and never repeats the code" {
+    let card = t3.orch.J.stored("{\"id\":\"c\",\"url\":\"http://attic\"}")
+    let linked = t3.orch.J.stored("{\"linkStatus\":\"linked\",\"linkedEnvironmentId\":\"e1\",\"linkedLabel\":\"Attic\",\"linkedAccess\":\"auto\"}")
+    let (text, how, summary) = card_news(card, linked)
+    assert text.starts_with("The user linked Attic with auto access. Pass environmentId e1") && how == "completed" && summary == "Linked Attic"
+    assert card_news(card, t3.orch.J.stored("{\"linkStatus\":\"declined\"}")).0 == "The user declined to link http://attic."
+    assert is_card_answer(t3.orch.J.stored("{\"type\":\"link\",\"pairingCode\":\"SECRET\",\"access\":\"auto\",\"urls\":[\"http://a\"]}"))
+    for bad in ["{}", "{\"type\":\"link\"}", "{\"type\":\"link\",\"pairingCode\":\"SECRET\",\"access\":\"root\",\"urls\":[\"http://a\"]}", "{\"type\":\"link\",\"pairingCode\":\"SECRET\",\"access\":\"auto\",\"urls\":[]}", "{\"type\":\"use-existing\"}"] { assert !is_card_answer(t3.orch.J.stored(bad)) }
+}

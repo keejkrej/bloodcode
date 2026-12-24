@@ -70,6 +70,8 @@ check("and its own is found again", await until(async () => (await request(r.por
 
 const counters = await Promise.all([me.open(`${r.origin}/speed`), new Browser("203.0.113.9").open(`${r.origin}/speed`)]);
 check("the relay's counters are not there unless asked for", counters.every((a) => a.status === 404), counters.map((a) => a.status));
+const heap = await me.open(`${r.origin}/speed/plain`, { form: { x: "y".repeat(100_000) } });
+check("and it takes no long uploads of its own", heap.status === 413, heap.status);
 
 // ---- strangers who arrive as machines ----
 const masked = (p) => { const f = frame(p), n = f.length - p.length; f[1] |= 0x80; return Buffer.concat([f.subarray(0, n), Buffer.alloc(4), f.subarray(n)]); };
@@ -80,7 +82,7 @@ async function arrive(key, from, wants, way) {
   let rest = Buffer.alloc(0), up = false;
   k.on("data", (d) => {
     rest = Buffer.concat([rest, d]);
-    if (!up) { const end = rest.indexOf("\r\n\r\n"); if (end < 0) return; rest = rest.subarray(end + 4); up = true; setTimeout(() => k.write(masked(word({ Hello: { version: "2", key: key.key, nonce: n, wants, name: "far", system: "x" } }))), way); }
+    if (!up) { const end = rest.indexOf("\r\n\r\n"); if (end < 0) return; rest = rest.subarray(end + 4); up = true; setTimeout(() => k.write(masked(word({ Hello: { version: "3", key: key.key, nonce: n, wants, name: "far", system: "x" } }))), way); }
     while (rest.length >= 2) {
       let size = rest[1] & 127, from = 2;
       if (size === 126) { if (rest.length < 4) return; size = rest.readUInt16BE(2); from = 4; }

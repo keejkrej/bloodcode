@@ -1,6 +1,6 @@
 /// What the relay remembers: its owner, machines, sign-ins and what happened. Everything is held
 /// in memory and written through to one SQLite file. No tokens of a machine and no traffic.
-namespace relay.hub
+namespace relayd.hub
 
 pub struct Machine {
     /// Its public key, which is its identity.
@@ -10,6 +10,8 @@ pub struct Machine {
     pub title: str
     pub system: str
     pub server: str = ""
+    /// The number that its T3 Code server has everywhere.
+    pub environment: str = ""
     pub added_ms: i64
     pub seen_ms: i64
     /// Something changed that is not written down yet.
@@ -17,16 +19,37 @@ pub struct Machine {
 }
 
 /// A browser signed in to the dashboard. Only the hash of its cookie is kept.
-pub struct Session { pub hash: str, pub made_ms: i64, pub agent: str, pub opened: Vec<str> = [] }
+pub struct Session { pub hash: str, pub device: str, pub made_ms: i64, pub agent: str, pub opened: Vec<str> = [] }
+
+/// A program on a device, signed in through the browser. Its key stays there; this is the key's name.
+@derive(Eq, Show)
+pub struct Device { pub id: str, pub jkt: str, pub name: str, pub made_ms: i64, pub seen_ms: i64 }
+
+/// A machine gave this device a code, so it may have sessions there. They end with the device.
+@derive(Eq, Show)
+pub struct Grant { pub device: str, pub machine: str, pub ended: bool = false }
 
 @derive(Eq, Show)
 pub struct Happened { pub at_ms: i64, pub what: str }
 
+pub struct Ending { pub device: str, pub browser: str = "" }
+
+/// Never send a browser session hash to a machine. Derive the grant ID before accepting
+/// the session so that revoking it never depends on a fresh digest.
+fn browser_id(hash: str) -> Option<str> needs { authcrypto.Native } {
+    let digest = hash_of("browser $hash")?
+    .Some("browser-$digest")
+}
+
 pub linear struct Book {
     db: bsqlite.Database
-    pub owner: Option<str>
     pub machines: Vec<Machine>
     pub sessions: Vec<Session>
+    pub devices: Vec<Device>
+    pub grants: Vec<Grant>
+    /// A failed transaction denies the device here while the next save retries it.
+    pub pending_ends: Vec<Ending> = []
+    pub pending_drops: Vec<str> = []
     pub log: Vec<Happened>
     /// The relay's own signing key.
     pub seed: [u8; 32]
@@ -36,16 +59,22 @@ pub linear struct Book {
     way: str
 }
 
-struct Read { owner: Option<str>, window: str, way: str, machines: Vec<Machine>, sessions: Vec<Session>, log: Vec<Happened>, seed: [u8; 32] }
+struct Read { window: str, way: str, machines: Vec<Machine>, sessions: Vec<Session>, devices: Vec<Device>, grants: Vec<Grant>, log: Vec<Happened>, seed: [u8; 32] }
 
 pub const SESSION_MS: i64 = 2_592_000_000
 const MAX_SESSIONS: u64 = 50
+/// A device that never came in this long is signed out.
+pub const DEVICE_MS: i64 = 7_776_000_000
+const MAX_DEVICES: u64 = 50
 pub const MAX_MACHINES: u64 = 100
 const MAX_LOG: u64 = 200
 
-const SCHEMA: [str; 4] = [
+const SCHEMA: [str; 7] = [
+    "CREATE TABLE IF NOT EXISTS proofs (mark TEXT PRIMARY KEY, until_ms INTEGER NOT NULL)"
     "CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
-    "CREATE TABLE IF NOT EXISTS machines (key TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, title TEXT NOT NULL, system TEXT NOT NULL, server TEXT NOT NULL, added_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS machines (key TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, title TEXT NOT NULL, system TEXT NOT NULL, server TEXT NOT NULL, added_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL, environment TEXT NOT NULL DEFAULT '')"
+    "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, jkt TEXT NOT NULL, name TEXT NOT NULL, made_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS grants (device TEXT NOT NULL, machine TEXT NOT NULL, ended INTEGER NOT NULL)"
     "CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, made_ms INTEGER NOT NULL, agent TEXT NOT NULL, opened TEXT NOT NULL)"
     "CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, what TEXT NOT NULL)"
 ]
@@ -58,21 +87,22 @@ fn cell_int(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
     match rows.cell(r, c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
 }
 
-pub fn hash_of(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))) }
+pub fn hash_of(secret: str) -> Option<str> needs { authcrypto.Native } { .Some(std.enc.hex_str(authcrypto.sha256(secret)?)) }
 
-pub fn Book.open(folder: str, now: i64) -> Book needs { std.sys.Fs, std.sys.Random } fails { relay.Trouble } {
+pub fn Book.open(folder: str, now: i64) -> Book needs { authcrypto.Native, std.sys.Fs, std.sys.Random } fails { relay.Trouble } {
     let path = std.path.join(folder, "relay.db")
     let db = bsqlite.Database.open_rw(path) catch { e => fail relay.Trouble { message: "Cannot open $path: $e" } }
     let started: Result<Read, bsqlite.Error> = try {
         for sql in SCHEMA { let _ = db.exec(sql)? }
+        // Made by an earlier relay, the table lacks its newest column.
+        let newest: Result<bsqlite.RowSet, bsqlite.Error> = try db.query("SELECT environment FROM machines LIMIT 1")
+        if newest is .Err(_) { let _ = db.exec("ALTER TABLE machines ADD COLUMN environment TEXT NOT NULL DEFAULT ''")? }
         let facts = db.query("SELECT name, value FROM facts")?
-        let owner: Option<str> = .None
         let window = ""
         let way = ""
         let seed: Option<[u8; 32]> = .None
         for r in 0..facts.len() {
             match cell_text(facts, r, 0) {
-                "owner" => { owner = .Some(cell_text(facts, r, 1)) }
                 "window" => { window = cell_text(facts, r, 1) }
                 "way" => { way = cell_text(facts, r, 1) }
                 "seed" => { seed = relay.key_of(cell_text(facts, r, 1)) }
@@ -85,28 +115,39 @@ pub fn Book.open(folder: str, now: i64) -> Book needs { std.sys.Fs, std.sys.Rand
             seed = relay.key_of(made)
         }
         let machines: Vec<Machine> = []
-        let found = db.query("SELECT key, label, title, system, server, added_ms, seen_ms FROM machines ORDER BY added_ms")?
+        let found = db.query("SELECT key, label, title, system, server, added_ms, seen_ms, environment FROM machines ORDER BY added_ms")?
         for r in 0..found.len() {
-            machines.push(Machine { key: cell_text(found, r, 0), label: cell_text(found, r, 1), title: cell_text(found, r, 2), system: cell_text(found, r, 3), server: cell_text(found, r, 4), added_ms: cell_int(found, r, 5), seen_ms: cell_int(found, r, 6) })
+            machines.push(Machine { key: cell_text(found, r, 0), label: cell_text(found, r, 1), title: cell_text(found, r, 2), system: cell_text(found, r, 3), server: cell_text(found, r, 4), added_ms: cell_int(found, r, 5), seen_ms: cell_int(found, r, 6), environment: cell_text(found, r, 7) })
         }
         let sessions: Vec<Session> = []
         let known = db.query("SELECT hash, made_ms, agent, opened FROM sessions ORDER BY made_ms")?
         for r in 0..known.len() {
             let opened: Vec<str> = []
             for label in std.text.split(cell_text(known, r, 3), " ") { if !label.is_empty() { opened.push(label.clone()) } }
-            sessions.push(Session { hash: cell_text(known, r, 0), made_ms: cell_int(known, r, 1), agent: cell_text(known, r, 2), opened })
+            let hash = cell_text(known, r, 0)
+            let device = browser_id(hash) ?? ""
+            sessions.push(Session { hash, device, made_ms: cell_int(known, r, 1), agent: cell_text(known, r, 2), opened })
         }
+        let devices: Vec<Device> = []
+        let there = db.query("SELECT id, jkt, name, made_ms, seen_ms FROM devices ORDER BY made_ms")?
+        for r in 0..there.len() { devices.push(Device { id: cell_text(there, r, 0), jkt: cell_text(there, r, 1), name: cell_text(there, r, 2), made_ms: cell_int(there, r, 3), seen_ms: cell_int(there, r, 4) }) }
+        let grants: Vec<Grant> = []
+        let given = db.query("SELECT device, machine, ended FROM grants")?
+        for r in 0..given.len() { grants.push(Grant { device: cell_text(given, r, 0), machine: cell_text(given, r, 1), ended: cell_int(given, r, 2) != 0 }) }
         let log: Vec<Happened> = []
         let past = db.query("SELECT at_ms, what FROM (SELECT id, at_ms, what FROM log ORDER BY id DESC LIMIT 200) ORDER BY id")?
         for r in 0..past.len() { log.push(Happened { at_ms: cell_int(past, r, 0), what: cell_text(past, r, 1) }) }
-        Read { owner, window, way, machines, sessions, log, seed: seed ?? [0; 32] }
+        Read { window, way, machines, sessions, devices, grants, log, seed: seed ?? [0; 32] }
     }
     match move started {
         .Err(e) => { bsqlite.Database.close(move db); fail relay.Trouble { message: "Cannot read $path: $e" } }
         .Ok(r) => {
-            let Read { owner, window, way, machines, sessions, log, seed } = move r
-            let book = Book { db: move db, owner: move owner, machines: move machines, sessions: move sessions, log: move log, seed, window: move window, way: move way }
-            book.expire(now)
+            let Read { window, way, machines, sessions, devices, grants, log, seed } = move r
+            if sessions.any(|s| s.device.is_empty()) {
+                bsqlite.Database.close(move db)
+                fail relay.Trouble { message: "Cannot restore browser grant identities." }
+            }
+            let book = Book { db: move db, machines: move machines, sessions: move sessions, devices: move devices, grants: move grants, log: move log, seed, window: move window, way: move way }
             move book
         }
     }
@@ -132,9 +173,80 @@ pub fn Book.happened(mut b: Book, what: str, now: i64) needs { std.sys.Fs, std.s
     let _ = b.write("DELETE FROM log WHERE id <= (SELECT MAX(id) FROM log) - ?", [bsqlite.OwnedVal.Int(MAX_LOG.to_i64())])
 }
 
-pub fn Book.own(mut b: Book, who: str) needs { std.sys.Fs, std.sys.Stdio } {
-    b.owner = .Some(who.clone())
-    let _ = b.write("INSERT OR REPLACE INTO facts (name, value) VALUES ('owner', ?)", [text(who)])
+// ---- programs on devices ----
+
+pub fn Book.device(b: Book, id: str) -> Option<u64> { b.devices.find_index(|d| d.id == id) }
+fn Book.active_device(b: Book, id: str, now: i64) -> Option<u64> { b.devices.find_index(|d| d.id == id && d.seen_ms + DEVICE_MS > now) }
+
+pub fn Book.add_device(mut b: Book, d: Device) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.pending_ends.is_empty() { return false }
+    if !b.write("INSERT INTO devices (id, jkt, name, made_ms, seen_ms) VALUES (?, ?, ?, ?, ?)", [text(d.id), text(d.jkt), text(d.name), bsqlite.OwnedVal.Int(d.made_ms), bsqlite.OwnedVal.Int(d.seen_ms)]) { return false }
+    b.devices.push(d.clone())
+    true
+}
+
+/// Keep the renewal deadline precise across restarts.
+fn Book.device_seen(mut b: Book, i: u64, now: i64) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.write("UPDATE devices SET seen_ms = ? WHERE id = ?", [bsqlite.OwnedVal.Int(now), text(b.devices[i].id)]) { return false }
+    b.devices[i].seen_ms = now
+    true
+}
+
+/// Remembers that this device asked a machine for a code.
+pub fn Book.grant(mut b: Book, device: str, machine: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.pending_ends.is_empty() { return false }
+    if b.grants.find_index(|g| g.device == device && g.machine == machine) is .Some(i) { return !b.grants[i].ended }
+    if !b.write("INSERT INTO grants (device, machine, ended) VALUES (?, ?, 0)", [text(device), text(machine)]) { return false }
+    b.grants.push(Grant { device: device.clone(), machine: machine.clone() })
+    true
+}
+
+/// Forgets a device. What it has at machines is left to do. `false` when that could not be saved.
+pub fn Book.end_device(mut b: Book, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    b.revoke(Ending { device: id.clone() })
+}
+
+fn Book.revoke(mut b: Book, end: Ending) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = b.save_end(end)
+    // Deny the device immediately even if the volume is full. Report the failure to the
+    // operator and hold off on new grants until this revocation is durable.
+    if !saved && b.pending_ends.find_index(|pending| pending.device == end.device) is .None { b.pending_ends.push(end.clone()) }
+    if end.browser.is_empty() { b.devices = b.devices.filter { d => d.id != end.device } }
+    else { b.sessions = b.sessions.filter { s => s.hash != end.browser } }
+    for k in 0..b.grants.len() { if b.grants[k].device == end.device { b.grants[k].ended = true } }
+    saved
+}
+
+fn Book.save_end(mut b: Book, end: Ending) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.write("BEGIN", []) { return false }
+    let browser = !end.browser.is_empty()
+    let sql = if browser { "DELETE FROM sessions WHERE hash = ?" } else { "DELETE FROM devices WHERE id = ?" }
+    if b.write("UPDATE grants SET ended = 1 WHERE device = ?", [text(end.device)]) &&
+        b.write(sql, [text(if browser { end.browser } else { end.device })]) && b.write("COMMIT", []) { return true }
+    let _ = b.write("ROLLBACK", [])
+    false
+}
+
+fn Book.retry_ends(mut b: Book) needs { std.sys.Fs, std.sys.Stdio } {
+    while !b.pending_ends.is_empty() {
+        let id = b.pending_ends[0].clone()
+        if !b.save_end(id) { break }
+        let _ = b.pending_ends.try_remove(0)
+    }
+    while !b.pending_drops.is_empty() {
+        let key = b.pending_drops[0].clone()
+        if !b.save_drop(key) { break }
+        let _ = b.pending_drops.try_remove(0)
+    }
+}
+
+/// Keep a machine off the public path until all its older, signed-out sessions are gone.
+fn Book.blocked(b: Book, machine: str) -> bool { b.grants.find_index(|g| g.machine == machine && g.ended) is .Some(_) }
+
+/// A machine ended what this device had there.
+pub fn Book.forgotten(mut b: Book, device: str, machine: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.pending_ends.find_index(|pending| pending.device == device) is .Some(_) || !b.write("DELETE FROM grants WHERE ended = 1 AND device = ? AND machine = ?", [text(device), text(machine)]) { return }
+    b.grants = b.grants.filter { g => !(g.ended && g.device == device && g.machine == machine) }
 }
 
 /// The machine that shows the common window: the chosen one, or the first.
@@ -162,8 +274,8 @@ pub fn label_for(name: str, chance: str) -> str {
 }
 
 pub fn Book.add(mut b: Book, m: Machine) needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = b.write("INSERT OR REPLACE INTO machines (key, label, title, system, server, added_ms, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        [text(m.key), text(m.label), text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.added_ms), bsqlite.OwnedVal.Int(m.seen_ms)])
+    let _ = b.write("INSERT OR REPLACE INTO machines (key, label, title, system, server, added_ms, seen_ms, environment) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [text(m.key), text(m.label), text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.added_ms), bsqlite.OwnedVal.Int(m.seen_ms), text(m.environment)])
     b.machines.push(m.clone())
 }
 
@@ -171,28 +283,44 @@ pub fn Book.add(mut b: Book, m: Machine) needs { std.sys.Fs, std.sys.Stdio } {
 pub fn Book.save(mut b: Book, i: u64) needs { std.sys.Fs, std.sys.Stdio } {
     b.machines[i].unsaved = false
     let m = b.machines[i].clone()
-    let _ = b.write("UPDATE machines SET title = ?, system = ?, server = ?, seen_ms = ? WHERE key = ?", [text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.seen_ms), text(m.key)])
+    let _ = b.write("UPDATE machines SET title = ?, system = ?, server = ?, seen_ms = ?, environment = ? WHERE key = ?", [text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.seen_ms), text(m.environment), text(m.key)])
 }
 
-/// Forgets the machine with this key. `false` when that could not be saved.
+/// Disconnect immediately. If storage fails, keep the grant records until both deletes commit.
 pub fn Book.drop(mut b: Book, key: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     b.machines = b.machines.filter { m => m.key != key }
-    b.write("DELETE FROM machines WHERE key = ?", [text(key)])
+    if b.save_drop(key) { return true }
+    if !b.pending_drops.contains(key) { b.pending_drops.push(key.clone()) }
+    false
+}
+
+fn Book.save_drop(mut b: Book, key: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.write("BEGIN", []) { return false }
+    if b.write("DELETE FROM grants WHERE machine = ?", [text(key)]) &&
+        b.write("DELETE FROM machines WHERE key = ?", [text(key)]) && b.write("COMMIT", []) {
+        b.grants = b.grants.filter { g => g.machine != key }
+        return true
+    }
+    let _ = b.write("ROLLBACK", [])
+    false
 }
 
 /// Signs a browser in and returns the value of its cookie.
-pub fn Book.sign_in(mut b: Book, agent: str, now: i64) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+pub fn Book.sign_in(mut b: Book, agent: str, now: i64) -> str needs { authcrypto.Native, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if !b.pending_ends.is_empty() { return "" }
     let secret = relay.random_hex(32)
-    let s = Session { hash: hash_of(secret), made_ms: now, agent: relay.tidy(agent, 60) }
-    if b.sessions.len() >= MAX_SESSIONS { let _ = b.sign_out(b.sessions[0].hash.clone()) }
-    let _ = b.write("INSERT INTO sessions (hash, made_ms, agent, opened) VALUES (?, ?, ?, '')", [text(s.hash), bsqlite.OwnedVal.Int(now), text(s.agent)])
+    let hash = hash_of(secret) ?? return ""
+    let device = browser_id(hash) ?? return ""
+    let s = Session { hash, device, made_ms: now, agent: relay.tidy(agent, 60) }
+    if b.sessions.len() >= MAX_SESSIONS && !b.sign_out(b.sessions[0].hash.clone()) { return "" }
+    if !b.write("INSERT INTO sessions (hash, made_ms, agent, opened) VALUES (?, ?, ?, '')", [text(s.hash), bsqlite.OwnedVal.Int(now), text(s.agent)]) { return "" }
     b.sessions.push(s)
     secret
 }
 
-pub fn Book.session(b: Book, secret: str, now: i64) -> Option<u64> {
+pub fn Book.session(b: Book, secret: str, now: i64) -> Option<u64> needs { authcrypto.Native } {
     if secret.len() != 64 { return .None }
-    let hash = hash_of(secret)
+    let hash = hash_of(secret)?
     b.sessions.find_index(|s| s.hash == hash && s.made_ms + SESSION_MS > now)
 }
 
@@ -204,15 +332,16 @@ pub fn Book.opened(mut b: Book, session: u64, label: str) needs { std.sys.Fs, st
 
 /// Ends a session. `false` when that could not be saved.
 pub fn Book.sign_out(mut b: Book, hash: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if b.sessions.find_index(|s| s.hash == hash) is .Some(i) { let _ = b.sessions.try_remove(i) }
-    b.write("DELETE FROM sessions WHERE hash = ?", [text(hash)])
+    let session = b.sessions.find_index(|s| s.hash == hash) ?? return false
+    let device = b.sessions[session].device.clone()
+    b.revoke(Ending { device, browser: hash.clone() })
 }
 
 /// Ends every session, this one too. `false` when that could not be saved, so that a restart would
 /// bring them back.
 pub fn Book.sign_out_all(mut b: Book) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    b.sessions.clear()
-    b.write("DELETE FROM sessions", [])
+    let sessions = b.sessions.clone()
+    let saved = true
+    for s in sessions { if !b.sign_out(s.hash) { saved = false } }
+    saved
 }
-
-fn Book.expire(mut b: Book, now: i64) { b.sessions = b.sessions.filter { s => s.made_ms + SESSION_MS > now } }

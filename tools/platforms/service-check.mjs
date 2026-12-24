@@ -49,9 +49,9 @@ if (client !== beside) {
   fs.mkdirSync(client);
   fs.writeFileSync(path.join(client, "index.html"), "<!doctype html><title>stand-in client</title>");
 }
-env.T3CODE_CLIENT_DIR = client;
+env.BLOODCODE_CLIENT_DIR = env.T3CODE_CLIENT_DIR = client;
 
-/** A T3 home whose service listens on this port only and starts no agent. */
+/** A Bloodcode home whose service listens on this port only and starts no agent. */
 function makeHome(name) {
   const home = path.join(root, name);
   const state = path.join(home, "userdata");
@@ -59,7 +59,7 @@ function makeHome(name) {
   const off = (driver) => ({ driver, enabled: false });
   fs.writeFileSync(path.join(state, "settings.json"), JSON.stringify({ providerInstances: { codex: off("codex"), claudeAgent: off("claudeAgent") } }));
   // With the mark that Windows' own editors put first.
-  fs.writeFileSync(path.join(home, "service.env"), `\ufeffT3CODE_PORT=${port}\r\nT3CODE_HOST=127.0.0.1\r\n`);
+  fs.writeFileSync(path.join(home, "service.env"), `\ufeffBLOODCODE_PORT=${port}\r\nBLOODCODE_HOST=127.0.0.1\r\n`);
   return { home, runtime: path.join(home, "runtime"), log: path.join(state, "logs", "boot-service.log") };
 }
 const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
@@ -77,10 +77,10 @@ finish(root);
 
 /** The launcher as the task starts it, without a task. */
 async function byHand() {
-  const at = makeHome("t3 home");
+  const at = makeHome("bloodcode home");
   const unit = `bloodcode-check-${randomBytes(6).toString("hex")}.xml`;
   const version = (n) => `0.0.0+blood.check${n}`;
-  const entry = (n) => path.join(at.runtime, "versions", version(n), windows ? "t3.exe" : "t3");
+  const entry = (n) => path.join(at.runtime, "versions", version(n), windows ? "bloodcode.exe" : "bloodcode");
   for (const n of [1, 2]) {
     const dir = path.dirname(entry(n));
     fs.mkdirSync(dir, { recursive: true });
@@ -103,7 +103,7 @@ async function byHand() {
   const first = start(entry(1), words);
   const one = await served(at);
   check("the launcher starts the selected build, with service.env", one, read(at.log));
-  check("and its log has what the server says", read(at.log).includes("T3 Code server is ready."), read(at.log));
+  check("and its log has what the server says", read(at.log).includes("Bloodcode server is ready."), read(at.log));
   const second = start(entry(1), words);
   check("a second launcher waits for the first", (await within(second.gone, 2500)) === "still running" && (await served(at)) === one, read(at.log));
   second.end();
@@ -112,7 +112,7 @@ async function byHand() {
   select(2);
   ask("restart");
   const two = await served(at, one);
-  check("asked to restart, it starts the build that is selected now", two && read(at.log).includes(`Restarting with t3@${version(2)}`), read(at.log));
+  check("asked to restart, it starts the build that is selected now", two && read(at.log).includes(`Restarting with bloodcode@${version(2)}`), read(at.log));
   ask("stop");
   const how = await within(first.gone, 25000);
   check(`asked to stop, it ends the server and itself (${how})`, how === 0 && (await silent(2000)), read(at.log));
@@ -143,7 +143,7 @@ async function asTask() {
     const said = spawnSync(binary, [...args, "--base-dir", at.home], { ...hidden, env: { ...env, ...more } });
     return { status: said.status, said: `${said.stdout}${said.stderr}` };
   };
-  const on = { T3CODE_CHECK_TASK: id };
+  const on = { T3CODE_CHECK_TASK: id, BLOODCODE_CHECK_TASK: id };
   const mark = path.join(at.home, "check-task");
 
   const unmarked = t3(on, "service", "install");
@@ -156,7 +156,7 @@ async function asTask() {
   if (unmarked.status !== 1 || unset.status !== 1 || xml(theirs) !== own) return check("the user's own task is as before", xml(theirs) === own);
   try {
     const made = t3(on, "service", "install");
-    check("install registers the task", made.status === 0 && xml(name).includes("T3 Code server (bloodcode "), made);
+    check("install registers the task", made.status === 0 && xml(name).includes("Bloodcode server (bloodcode "), made);
     const one = await served(at);
     check("and the task starts the server", one, read(at.log));
     const status = t3(on, "service", "status");
@@ -166,7 +166,7 @@ async function asTask() {
     const two = await served(at, one);
     check("restart starts another server", again.status === 0 && two, { ...again, log: read(at.log) });
     // What a terminal of the service's own has.
-    const inside = t3({ ...on, T3_BOOT_SERVICE_UNIT: `${name}.xml` }, "service", "restart");
+    const inside = t3({ ...on, BLOODCODE_BOOT_SERVICE_UNIT: `${name}.xml` }, "service", "restart");
     const three = await served(at, two);
     check("restart from inside is left to the launcher", inside.said.includes("Queued") && three, { ...inside, log: read(at.log) });
     schtasks("/End", "/TN", name);

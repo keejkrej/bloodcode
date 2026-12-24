@@ -1,0 +1,184 @@
+/// The routes with which another T3 Code server links to this one. The rules are in
+/// `server/src/auth/links.blood`; this file reads requests and writes answers.
+namespace t3.web
+
+const LINK_REGISTER: u32 = 130
+const LINK_DECISION: u32 = 131
+const LINK_TRADE: u32 = 132
+const LINK_REVOKE: u32 = 133
+const LINK_HISTORY: u32 = 134
+const LINK_ITEM: u32 = 135
+const LINK_STREAM: u32 = 136
+const LINK_PAIR: u32 = 137
+
+/// Long enough for a client to reach this machine and use its code, and no longer.
+const CLIENT_CODE_MS: i64 = 180_000
+const CLIENT_NAME: u64 = 80
+
+/// Routes answered with the shared state locked. None of them waits for anything.
+fn link_routes(mut b: httpd.RouterBuilder) fails { httpd.RouteConflict } {
+    b.add(.Post, "/oauth/mcp/register", LINK_REGISTER)?
+    b.add(.Post, "/oauth/mcp/decision", LINK_DECISION)?
+    b.add(.Post, "/oauth/mcp/token", LINK_TRADE)?
+    b.add(.Post, "/oauth/mcp/revoke", LINK_REVOKE)?
+    b.add(.Get, "/api/links/thread/stream", LINK_STREAM)?
+    b.add(.Post, "/api/peer-link/client-pairing", LINK_PAIR)?
+    b.add_with_plan(.Get, "/api/links/thread/history", LINK_HISTORY, .Worker {})?
+    b.add_with_plan(.Get, "/api/links/thread/item", LINK_ITEM, .Worker {})?
+}
+
+fn is_link_route(route: u32) -> bool { route >= LINK_REGISTER && route <= LINK_REVOKE }
+
+/// The address under which the client reached this server.
+fn origin_of(req: httpd.Request) -> str {
+    let url = signed_url(req)
+    let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
+    url[0..url.len() - path.len()].clone()
+}
+
+fn link_refused(r: t3.auth.LinkRefusal) -> httpd.Response {
+    match r.error {
+        "body" => httpd.Response.empty(400)
+        "page" => json(400, "{\"_tag\":\"AuthMcpApprovalError\",\"message\":${std.json.encode<str>(r.why)}}")
+        _ => json(400, "{\"error\":\"${r.error}\",\"error_description\":${std.json.encode<str>(r.why)}}")
+    }
+}
+
+fn link_answer(mut l: t3.rpc.Live, route: u32, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+    let text = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
+    let reply = link_step(mut l, route, req, text, now) catch {
+        t3.auth.LinkRefusal { error, why } => link_refused(t3.auth.LinkRefusal { error, why })
+        _ => if route == LINK_TRADE { json(400, "{\"error\":\"invalid_grant\",\"error_description\":\"The session could not be issued.\"}") } else { link_refused(t3.auth.LinkRefusal { error: "page", why: "The code could not be checked. Try again." }) }
+    }
+    secret(move reply)
+}
+
+fn link_step(mut l: t3.rpc.Live, route: u32, req: httpd.Request, text: str, now: i64) -> httpd.Response
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random } fails { t3.auth.LinkRefusal, t3.auth.Refusal }
+{
+    if route == LINK_REVOKE {
+        // Whoever holds a token may end it, and never learns whether it was one.
+        if form(text, "token") is .Some(token) { l.sessions_ended(t3.auth.end_link(l.db, l.key, token, now)?) }
+        return httpd.Response.empty(200)
+    }
+    if !l.links.enabled { return link_reads(403, "linked_environments_off") }
+    let key = t3.config.secret(l.setup.paths, "mcp-oauth-signing-key") catch { _ => fail t3.auth.Refusal.Internal("no signing key") }
+    let origin = origin_of(req)
+    match route {
+        LINK_REGISTER => json(201, t3.auth.register_link(key, text)?)
+        LINK_DECISION => {
+            let body = body_json(req) ?? return httpd.Response.empty(400)
+            json(200, "{\"redirectTo\":${std.json.encode<str>(t3.auth.approve_link(l.db, key, mut l.link_codes, origin, body, now)?)}}")
+        }
+        _ => {
+            let made = t3.auth.trade_link_code(l.db, key, l.key, mut l.link_codes, origin, |name: str| -> Option<str> { form(text, name) }, describe_client(l, req), now)?
+            l.session_changed(made.session.id, now)?
+            json(200, "{\"access_token\":\"${made.token}\",\"token_type\":\"Bearer\",\"expires_in\":${(made.session.expires_ms - now) / 1000},\"scope\":\"${std.text.join(made.session.scopes, " ")}\"}")
+        }
+    }
+}
+
+/// A one-time code with which another machine links to this one, with `access` and no more. It is
+/// not shown among the codes for signing in.
+fn link_code(l: t3.rpc.Live, access: str, label: Option<str>, now: i64) -> t3.auth.PairingLink needs { sqlite.Raw, std.sys.Random } fails { t3.auth.Refusal } {
+    t3.auth.create_pairing_link(l.db, t3.auth.mcp_client_scopes(access), "${t3.auth.LINK_SUBJECT}$access", label, t3.auth.PAIRING_TTL_MS, now)?
+}
+
+fn link_reads(status: u16, error: str) -> httpd.Response { json(status, "{\"error\":\"$error\"}").with_header("cache-control", "no-store") }
+
+/// The linked machine that asks to read a thread, or what it is told instead. Every link may read.
+fn link_reader(l: t3.rpc.Live, req: httpd.Request, now: i64) -> Result<t3.auth.LinkedCaller, httpd.Response> needs { sqlite.Raw } {
+    if req.header("origin") is .Some(_) { return .Err(link_reads(403, "origin_not_allowed")) }
+    if !l.links.enabled { return .Err(link_reads(403, "linked_environments_off")) }
+    let token = after_scheme(req.header("authorization") ?? "", "bearer ") ?? return .Err(link_reads(401, "unauthorized"))
+    let who: Result<t3.auth.LinkedCaller, t3.auth.Refusal> = try t3.auth.linked_caller(l.db, l.key, token, now)
+    // A linked machine takes 401 for the end of its link, so a failure here says something else.
+    match who { .Ok(w) => .Ok(w.clone()), .Err(.Internal(_)) => .Err(link_reads(503, "unavailable")), .Err(_) => .Err(link_reads(401, "unauthorized")) }
+}
+
+/// Opens the stream of a thread, which `t3.rpc.Feeds` then fills.
+fn link_stream(mut l: t3.rpc.Live, conn: u64, req: httpd.Request, now: i64) -> httpd.Outcome needs { sqlite.Raw } {
+    let who = match move link_reader(l, req, now) { .Ok(w) => w, .Err(answer) => return .Reply(move answer) }
+    let query = (try std.bytes.to_str(req.query())).ok() ?? ""
+    let thread = (param(query, "thread") ?? "")
+    if thread.is_empty() { return .Reply(link_reads(400, "invalid_request")) }
+    let there: Result<bool, t3.orch.ReadError> = try t3.orch.has_thread(l.db, thread, l.links)
+    match there { .Ok(yes) => if !yes { return .Reply(link_reads(404, "thread_not_found")) }, .Err(_) => return .Reply(link_reads(500, "thread_read_failed")) }
+    let input = t3.orch.obj([("threadId", .Str(thread)), ("acceptBoundedSnapshot", .Bool(true))])
+    for (flag, name) in [("compactTurnItems", "acceptCompactTurnItems"), ("dedupeBodies", "acceptDedupedBodies"), ("compactIds", "acceptCompactIds"), ("textDeltas", "acceptTextDeltas"), ("compactItemBodies", "acceptCompactItemBodies")] {
+        if param(query, flag) == .Some("1") { input.set(name, .Bool(true)) }
+    }
+    let session = t3.auth.Session { id: who.session.clone(), subject: "", method: "", scopes: [], issued_ms: now, expires_ms: who.expires_ms }
+    let id = l.open_feed(conn, session, input, param(query, "ifSnapshotMatches") ?? "", now) ?? return .Reply(link_reads(500, "thread_read_failed"))
+    let head = httpd.ResponseHead.new(200)
+    for (name, value) in [("content-type", "text/event-stream"), ("cache-control", "no-store, no-transform"), ("x-accel-buffering", "no"), ("t3-link-expires-at", t3.config.iso(who.expires_ms))] { let _ = try head.headers.set(name, value) }
+    .Pull { head, flight: httpd.FlightId.new(id) }
+}
+
+/// Older turns of a thread, or one of its items in full.
+fn link_read(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, route: u32, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Clock } {
+    let asked = std.sync.Shared.with_mutex(live, |mut l| -> Result<t3.auth.LinkedCaller, httpd.Response> { link_reader(l, req, now) })
+    let who = match move asked { .Ok(w) => w, .Err(answer) => return move answer }
+    let shared = std.sync.Shared.with_mutex(live, |mut l| -> Option<t3.rpc.Areas> { l.share_areas() })
+    let links = std.sync.Shared.with_mutex(live, |mut l| -> t3.config.LinkPolicy { l.links.clone() })
+    let query = (try std.bytes.to_str(req.query())).ok() ?? ""
+    let key = if route == LINK_ITEM { (param(query, "item") ?? "") } else { (param(query, "cursor") ?? "") }
+    match move shared {
+        .None => httpd.Response.empty(404)
+        .Some(areas) => {
+            let (status, text) = t3.orch.linked_read(areas.orchestration, route == LINK_ITEM, (param(query, "thread") ?? ""), key, links)
+            t3.rpc.Areas.release(move areas)
+            if status == 200 { json(200, text).with_header("cache-control", "no-store").with_header("t3-link-expires-at", t3.config.iso(who.expires_ms)) } else { link_reads(status, text) }
+        }
+    }
+}
+
+fn pair_refused(status: u16, kind: str, message: str) -> httpd.Response { json(status, "{\"_tag\":\"EnvironmentHttp${kind}Error\",\"message\":${std.json.encode<str>(message)}}") }
+
+/// Makes a one-time code with which a client of a linked machine signs in here, or with which that
+/// client links a third machine to this one. Only a link with full access may: its agents run as this
+/// machine's user and could make such a code themselves, and any lower link would gain by it.
+fn link_pair(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Random } {
+    if req.header("origin") is .Some(_) { return pair_refused(403, "Forbidden", "This route does not accept browser requests.") }
+    let stranger = "Only a linked environment's session is accepted here."
+    let token = after_scheme(req.header("authorization") ?? "", "bearer ") ?? return pair_refused(401, "Unauthorized", stranger)
+    let who = t3.auth.linked_caller(l.db, l.key, token, now) catch {
+        t3.auth.Refusal.Internal(_) => return pair_refused(500, "InternalServer", "The session could not be checked.")
+        _ => return pair_refused(401, "Unauthorized", stranger)
+    }
+    if !l.links.enabled { return pair_refused(403, "Forbidden", "Linked environments are turned off here.") }
+    if who.access != "full-access" { return pair_refused(403, "Forbidden", "Only a full-access link may pair a client here.") }
+    let body = body_json(req) ?? return httpd.Response.empty(400)
+    let v = t3.orch.J.stored((try std.bytes.to_str(req.body_bytes())).ok() ?? "")
+    let name = filled(body, "clientLabel") ?? return httpd.Response.empty(400)
+    if !t3.auth.valid_link_name(name) { return httpd.Response.empty(400) }
+    let asked: Vec<str> = []
+    let list = match v.get("scopes") { .Some(.Arr(l)) => l.clone(), _ => return httpd.Response.empty(400) }
+    for s in list {
+        let text = match s { .Str(t) => t.clone(), _ => "" }
+        if !t3.auth.is_scope(text) { return httpd.Response.empty(400) }
+        asked.push(text)
+    }
+    let access = ""
+    if v.get("link") is .Some(link) { access = link.str_or("access", ""); if !t3.auth.is_link_access(access) { return httpd.Response.empty(400) } }
+    let via = std.text.strip_prefix(who.label, "${wire.CLIENT_LABEL} · ") ?? std.text.strip_prefix(who.label, "T3 Code · ") ?? who.label
+    let scopes: Vec<str> = []
+    for s in t3.auth.standard_scopes() { if asked.contains(s) { scopes.push(s.clone()) } }
+    if access.is_empty() && scopes.is_empty() { return pair_refused(403, "Forbidden", "The client holds no access a pairing could carry.") }
+    let made: Result<t3.auth.PairingLink, t3.auth.Refusal> = try {
+        if !access.is_empty() { link_code(l, access, .Some("Link · via $via"), now)? }
+        else {
+            let short = ""
+            let n: u64 = 0
+            for c in std.text.chars(name) { if n == CLIENT_NAME { break }; short.push_char(c); n += 1 }
+            t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, .Some("$short · via $via"), CLIENT_CODE_MS, now)?
+        }
+    }
+    match made {
+        .Err(_) => pair_refused(500, "InternalServer", "The pairing could not be created.")
+        .Ok(link) => {
+            if access.is_empty() { l.link_added(link) }
+            json(200, "{\"credential\":\"${link.credential}\",\"expiresAt\":\"${t3.config.iso(link.expires_ms)}\"}")
+        }
+    }
+}

@@ -1,0 +1,168 @@
+/// Threads that linked machines move here, and the uploads that carry their work. A thread arrives once:
+/// its id follows from where it came from, so a repeated import finds the first one's thread.
+namespace t3.tools
+
+const OWNER_ONLY: str = "Only the caller that prepared a pending upload can import it."
+const UPLOAD_GONE: str = "The upload was not found. Upload it again."
+const NOT_PENDING: str = "The file must be a pending upload from t3_attachment_prepare_upload."
+const ARRIVAL: str = "an arrival"
+
+fn reply_value(r: t3.core.Reply) -> t3.orch.J fails { Failure } {
+    match r {
+        .Value(text) => t3.orch.J.stored(text)
+        .Fail(text) => fail refusal_of(t3.orch.J.stored(text))
+        .Defect(text) => fail wrong("invalid_request", text)
+        _ => fail wrong("orchestration_error", "The server did not answer.")
+    }
+}
+
+/// `t3_attachment_prepare_upload`.
+fn prepare_upload(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let _ = d.at_work()?
+    let now = t3.config.now_ms()
+    let out = reply_value(t3.files.upload_url(d.home.paths.base_dir, t3.provider.js.parse(field(input, "upload").text()) ?? .Null, now))?
+    d.areas.workspace.tools.own_upload(out.str_or("attachmentId", ""), d.whose(), now)
+    // Another machine reached this one by an address of its own, which its request names.
+    let base = if d.caller.link is .None { d.areas.workspace.tools.base() } else { d.caller.base.clone() }
+    if !base.is_empty() { out.set("uploadUrl", .Str("$base${out.str_or("relativeUrl", "")}")) }
+    out
+}
+
+/// `t3_attachment_discard`.
+fn discard_upload(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs } fails { Failure } {
+    let _ = d.at_work()?
+    let id = input.str_or("attachmentId", "")
+    if !d.areas.workspace.tools.owns_upload(id, d.whose()) { fail wrong("invalid_request", "Only the caller that prepared a pending upload can discard it.") }
+    t3.files.delete_upload(d.home.paths.base_dir, id)
+    d.areas.workspace.tools.forget_upload(id)
+    t3.orch.obj([])
+}
+
+/// The file of an upload that the caller prepared and that no message has taken.
+fn own_file(d: Desk, id: str) -> str needs { std.sys.Fs } fails { Failure } {
+    if !id.starts_with("pending-") { fail wrong("thread_not_found", NOT_PENDING) }
+    if !d.areas.workspace.tools.owns_upload(id, d.whose()) { fail wrong("thread_not_found", OWNER_ONLY) }
+    t3.files.attachment_file(d.home.paths.base_dir, id) ?? fail wrong("thread_not_found", UPLOAD_GONE)
+}
+
+/// The widest mode a provider offers that is no wider than `mode`.
+fn offered_mode(modes: Vec<str>, mode: str) -> str {
+    if modes.is_empty() || modes.contains(mode) { return mode.clone() }
+    let best = "approval-required"
+    for m in modes { if t3.orch.runtime_rank(m) <= t3.orch.runtime_rank(mode) && t3.orch.runtime_rank(m) > t3.orch.runtime_rank(best) { best = m.clone() } }
+    best
+}
+
+/// `t3_thread_import`: takes in a thread that a linked machine moves here. Until the thread is stored
+/// every failure means that it did not arrive, which the other machine reads from the code.
+fn thread_import(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failure } {
+    if d.caller.link is .None { fail wrong("capability_denied", "Only a linked environment moving a thread here can import one.") }
+    let me = d.at_work()?
+    let (runtime, interaction) = child_modes(me, input)?
+    for m in members(input, "messages") { if t3.orch.parse_iso(m.str_or("createdAt", "")) is .None { fail wrong("invalid_request", "Every message needs a createdAt that is a date.") } }
+    if input.lacks("projectId") { fail wrong("invalid_request", "A move needs a project or a No project folder.") }
+    let project = d.project(input.str_or("projectId", ""))?
+    if project.is_null() { fail wrong("invalid_request", "The project was not found.") }
+    if !members(input, "subagentBranches").is_empty() && input.lacks("bundle") { fail wrong("invalid_request", "Subagent branches require a Git bundle.") }
+    let chosen = field(input, "modelSelection")
+    let (instance, options) = (chosen.str_or("instanceId", ""), options_list(field(chosen, "options")))
+    let modes: Vec<str> = []
+    let model = t3.orch.J.Null
+    for p in d.providers() { if p.is_str("instanceId", instance) { modes = strings_at(p, "supportedRuntimeModes"); model = find_model(p, chosen.str_or("model", "")) ?? t3.orch.J.Null } }
+    check_agent_mode(me, .Null, instance, options, model)?
+    runtime = offered_mode(modes, runtime)
+    let model_kept = t3.orch.obj([("instanceId", .Str(instance)), ("model", field(chosen, "model"))])
+    if !options.is_empty() { model_kept.set("options", .Arr(options)) }
+    let from = field(input, "source")
+    let id = t3.orch.imported_id(from.str_or("environmentId", ""), from.str_or("threadId", ""), from.str_or("handoffId", ""))
+    let title = input.str_or("title", "").trim().clone()
+    // One at a time: two that touch one repository must not race.
+    let tools = d.areas.workspace.tools
+    while !tools.begin_move(ARRIVAL) {
+        if !tools.is_wanted(d.caller.call) { fail wrong("orchestration_error", "The call was given up while another thread arrived here.") }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS })
+    }
+    let made: Result<bool, Failure> = try arrive(d, me, id, project, input, t3.orch.obj([("type", .Str("thread.import")), ("commandId", .Str("command:thread-import:$id")), ("threadId", .Str(id.clone())), ("projectId", field(project, "id")), ("title", .Str(title.clone())),
+        ("modelSelection", model_kept.clone()), ("runtimeMode", .Str(runtime.clone())), ("interactionMode", .Str(interaction.clone())), ("createdBy", .Str("agent")), ("creationSource", .Str("mcp"))]))
+    tools.end_move(ARRIVAL)
+    let created = made?
+    t3.orch.obj([("threadId", .Str(id.clone())), ("projectId", field(project, "id")), ("created", .Bool(created)), ("runId", go_on(d, id, title, input, from, model_kept, runtime, interaction)?)])
+}
+
+/// Stores the thread unless it is here already. Gives whether it is new.
+fn arrive(d: Desk, me: t3.orch.J, id: str, project: t3.orch.J, input: t3.orch.J, command: t3.orch.J) -> bool needs { sqlite.Raw, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let origin = field(me, "linkOrigin")
+    let there = d.thread(id)?
+    if !there.is_null() {
+        if !there.is_str("projectId", project.str_or("id", "")) { fail wrong("orchestration_error", "This handoff was already imported into another project (${there.str_or("projectId", "")}).") }
+        if field(there, "linkOrigin").str_or("sessionId", "") != origin.str_or("sessionId", "") { fail wrong("orchestration_error", "This handoff was already imported over another link.") }
+        return false
+    }
+    let c = command.clone()
+    c.set("linkOrigin", origin.clone())
+    c.set("messages", field(input, "messages"))
+    if !input.lacks("group") && d.home.settings().is_true("threadGroupsEnabled") { c.set("group", field(input, "group")) }
+    let bundle = field(input, "bundle")
+    let git = d.areas.workspace.repos.git
+    let checkout: Option<Unpacked> = .None
+    if !bundle.is_null() {
+        let upload = bundle.str_or("attachmentId", "")
+        let file = own_file(d, upload)?
+        let tried: Result<Unpacked, Failure> = try make_checkout(d, project, input, bundle, file, t3.orch.fence_of(me) is .None)
+        // An upload is good for one try.
+        t3.files.delete_upload(d.home.paths.base_dir, upload)
+        d.areas.workspace.tools.forget_upload(upload)
+        let done = match move tried { .Ok(x) => x, .Err(e) => fail wrong("thread_not_found", e.message) }
+        c.set("worktreePath", .Str(done.worktree.clone()))
+        if done.branch is .Some(b) { c.set("branch", .Str(b.clone())) }
+        let carried: Vec<t3.orch.J> = members(input, "subagentBranches").map({ s => field(s, "branch") })
+        if !carried.is_empty() { c.set("movedSubagentBranches", .Arr(carried)) }
+        checkout = .Some(done)
+    }
+    if d.areas.orchestration.order(c) is .Some(_) {
+        // A checkout stays with its thread if that was stored after all.
+        if d.thread(id)?.is_null() {
+            if checkout is .Some(done) { take_back(git, done) }
+            fail wrong("orchestration_error", "The thread could not be imported.")
+        }
+    }
+    true
+}
+
+fn make_checkout(d: Desk, project: t3.orch.J, input: t3.orch.J, bundle: t3.orch.J, file: str, trusted: bool) -> Unpacked needs { sqlite.Raw, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let git = d.areas.workspace.repos.git
+    let root = project.str_or("workspaceRoot", "")
+    let id = field(input, "source").str_or("handoffId", "")
+    if !is_move_name(id) { fail wrong("refused", "The move is not described in a way this version understands.") }
+    let parent = t3.vcs.worktrees_dir(git, root) catch { e => fail wrong("refused", e.message) }
+    let branch = bundle.str_at("branch")
+    let name = (branch ?? "").replace("/", "-").trim().clone()
+    if name.is_empty() || name == "." || name == ".." { name = "handoff-$id" }
+    let folder = std.path.join(std.path.join(parent, (try std.path.file_name(std.path.normalize(root))).ok() ?? "repository"), name)
+    // An earlier move of the same branch may still have its checkout there.
+    if (try std.sys.Fs.exists(folder)).ok() ?? true { folder = "$folder-${first_characters(id, 8).0}" }
+    let extras: Vec<(str, str)> = members(input, "subagentBranches").map({ s => (s.str_or("branch", ""), s.str_or("commit", "")) })
+    let settings = project_settings(d.home.settings(), project.str_or("id", ""))
+    unpack(git, Unpacking { root, worktree: folder, id, bundle: file.clone(), branch, tip: bundle.str_or("tip", ""), snapshot: bundle.str_or("snapshot", ""), extras, submodules: !settings.is_str("worktreeSubmodules", "none"), trusted })?
+}
+
+/// Starts the thread's first turn here, once however often it is asked. Gives the run, if there is one:
+/// the thread has arrived even when its turn could not start.
+fn go_on(d: Desk, id: str, title: str, input: t3.orch.J, from: t3.orch.J, model: t3.orch.J, runtime: str, interaction: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let .Some(words) = input.str_at("continuationPrompt") else { return .Null }
+    let message = "$id:continue"
+    // Its user may have given the thread wider modes since it arrived, which this link must not use.
+    let limits = t3.orch.obj([("runtimeMode", .Str(runtime.clone())), ("interactionMode", .Str(interaction.clone()))])
+    if !t3.orch.is_wider(d.thread(id)?, limits) {
+        let _ = d.areas.orchestration.order(t3.orch.obj([("type", .Str("message.dispatch")), ("commandId", .Str("command:thread-import:$id:continue")), ("threadId", .Str(id.clone())), ("messageId", .Str(message.clone())),
+            ("linkedSender", t3.orch.obj([("environmentId", field(from, "environmentId")), ("threadId", field(from, "threadId")), ("title", .Str(title.clone()))])),
+            ("text", .Str(words)), ("attachments", .Arr([])), ("modelSelection", model.clone()), ("dispatchMode", t3.orch.obj([("type", .Str("start_immediately"))])), ("createdBy", .Str("agent")), ("creationSource", .Str("mcp"))]))
+    }
+    field(d.record("runs", id, "json_extract(payload_json, '$.userMessageId') = ?2", [.Text(message)])?, "id")
+}
+
+test "a thread that arrives runs in a mode its provider has, and never in a wider one" {
+    assert offered_mode([], "auto") == "auto" && offered_mode(["auto", "full-access"], "auto") == "auto"
+    assert offered_mode(["approval-required", "auto-accept-edits", "full-access"], "auto") == "auto-accept-edits"
+    assert offered_mode(["full-access"], "auto") == "approval-required"
+}

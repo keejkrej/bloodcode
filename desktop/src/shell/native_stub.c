@@ -18,9 +18,13 @@ int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) { (
 int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) { (void)host; (void)ch; (void)mods; return 0; }
 int32_t t3_shell_test_menu(uint32_t tag) { (void)tag; return 0; }
 int32_t t3_shell_test_unseen(void) { return 0; }
+void t3_shell_quit_mode(uint32_t mode) { (void)mode; }
+void t3_shell_show_window(void) {}
+int32_t t3_shell_test_window(uint32_t what) { (void)what; return 0; }
 
 int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *url, uint64_t len) { (void)tab; (void)url; (void)len; return 0; }
 int32_t t3_shell_preview_do(uint64_t tab, uint32_t what, uint32_t n) { (void)tab; (void)what; (void)n; return 0; }
+int32_t t3_shell_preview_find(uint64_t tab, uint64_t request, const uint8_t *query, uint64_t len, uint32_t backwards) { (void)tab; (void)request; (void)query; (void)len; (void)backwards; return 0; }
 void t3_shell_preview_place(uint64_t tab, float x, float y, float w, float h) { (void)tab; (void)x; (void)y; (void)w; (void)h; }
 uint64_t t3_shell_preview_focused(void) { return 0; }
 void t3_shell_preview_focus(uint64_t tab) { (void)tab; }

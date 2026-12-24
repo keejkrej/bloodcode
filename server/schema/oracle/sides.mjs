@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bearer, connect } from "./client.mjs";
+import { bearer, connect, pairingForTest } from "./client.mjs";
 import { startModel } from "./stand-in.mjs";
 
 const { PATH, USER, HOME, T3CODE_HOME } = process.env;
@@ -30,15 +30,15 @@ export class Side {
     this.model = await startModel(this.root, this.home);
     const settings = join(this.home, "userdata/settings.json");
     writeFileSync(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), telemetryEnabled: false, ...this.settings }));
-    const env = { HOME, PATH, USER, TMPDIR: process.env.TMPDIR ?? "/tmp", SHELL: "/bin/zsh", T3CODE_HOME: this.home, T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
-    if (this.kind === "ours") env.T3CODE_CLIENT_DIR = join(dirname(this.programs.official), "client");
+    const env = { HOME, PATH, USER, TMPDIR: process.env.TMPDIR ?? "/tmp", SHELL: "/bin/zsh", T3CODE_HOME: this.home, BLOODCODE_HOME: this.home, T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
+    if (this.kind === "ours") env.BLOODCODE_CLIENT_DIR = env.T3CODE_CLIENT_DIR = join(dirname(this.programs.official), "client");
     const file = openSync(this.log, "w", 0o600);
     this.began = new Date().toISOString();
     this.child = spawn(this.programs[this.kind], ["serve", "--host", "127.0.0.1", "--port", String(this.port), "--base-dir", this.home, "--no-browser", join(this.root, "p")], { env, stdio: ["ignore", file, file] });
     running.add(this.child);
     this.gone = new Promise((done) => this.child.on("exit", () => (running.delete(this.child), done())));
     for (let i = 0; ; i++) {
-      const pairing = /(?:token=|Token: )([A-Za-z0-9]+)/.exec(readFileSync(this.log, "utf8"))?.[1];
+      const pairing = pairingForTest(this.log, this.kind === "ours" && this.programs.ours, env);
       if (pairing) {
         this.origin = `http://127.0.0.1:${this.port}`;
         this.token = await bearer(this.origin, join(this.dir, "bearer"), pairing);

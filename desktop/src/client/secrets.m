@@ -12,7 +12,7 @@
 bool t3_shell_is_quiet(void);
 
 static pthread_mutex_t gate = PTHREAD_MUTEX_INITIALIZER;
-// The sessions by machine, for the T3 home `home`; nil until they have been read.
+// The sessions by machine, for the Bloodcode home `home`; nil until they have been read.
 static NSMutableDictionary<NSString *, NSString *> *held;
 static NSString *home;
 // Why they could not be read the last time, and written.
@@ -21,7 +21,7 @@ static OSStatus trouble, unwritten;
 static NSString *text(const uint8_t *at, uint64_t len) { return [[NSString alloc] initWithBytes:at length:len encoding:NSUTF8StringEncoding]; }
 
 static NSMutableDictionary *item(NSString *store) {
-    return [@{ (id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"T3 Code machine sessions", (id)kSecAttrAccount : store } mutableCopy];
+    return [@{ (id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"Bloodcode machine sessions", (id)kSecAttrAccount : store } mutableCopy];
 }
 
 static OSStatus open_store(NSString *store, bool ask_again) {
@@ -37,12 +37,13 @@ static OSStatus open_store(NSString *store, bool ask_again) {
     NSData *data = CFBridgingRelease(found);
     if (trouble == errSecItemNotFound) { trouble = errSecSuccess; held = [NSMutableDictionary dictionary]; }
     if (trouble != errSecSuccess || held) return trouble;
-    held = [NSMutableDictionary dictionary];
-    // What cannot be read is lost either way: its machines ask for a new code.
+    // A damaged or unrecognized item must not be overwritten as if it were empty.
     id all = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
-    if ([all isKindOfClass:NSDictionary.class]) {
-        for (id k in all) if ([k isKindOfClass:NSString.class] && [all[k] isKindOfClass:NSString.class]) held[k] = all[k];
+    if (![all isKindOfClass:NSDictionary.class]) return trouble = errSecDecode;
+    for (id k in all) {
+        if (![k isKindOfClass:NSString.class] || ![all[k] isKindOfClass:NSString.class]) return trouble = errSecDecode;
     }
+    held = [all mutableCopy];
     return errSecSuccess;
 }
 
@@ -61,7 +62,7 @@ static OSStatus keep(NSMutableDictionary *next) {
     OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)value);
     if (st == errSecItemNotFound) {
         [q addEntriesFromDictionary:value];
-        q[(id)kSecAttrLabel] = @"T3 Code machine sessions";
+        q[(id)kSecAttrLabel] = @"Bloodcode machine sessions";
         st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
     }
     if (st == errSecSuccess) held = next;

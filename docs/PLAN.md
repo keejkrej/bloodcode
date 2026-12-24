@@ -1,143 +1,148 @@
 # Plan and team contract
 
-bloodcode reimplements T3 Code's `t3` server/CLI and desktop app in Blood. It must replace them in
-place: same `~/.t3` files, same database, same flags, same wire protocol. The compatibility target is
-T3 `0.1.18-nightly.20261223.6701`: database migration 181, orchestration protocol 2. Homes from migration
-134 on are upgraded when the server starts. `server/schema/release/README.md` says how to follow the next release.
+Read the [source build and usage guide](../README.md) first. These rules apply to development and
+verification. Prepare source and documentation for public `main`. Keep private builds, machine
+details, personal information, credentials and machine-specific paths out of files and commits.
 
-## Since 2026-12-24: beside T3 Code, not in its place
+## Product direction
 
-T3 Connect lets only the official apps sign in, so the user decided for an own solution, apart from T3 Code. This
-overrides everything else in this repository that speaks of replacing it in place:
+Bloodcode is an unofficial server, CLI and desktop app in Blood. It runs alongside T3 Code.
+The old in-place switch and T3 Connect experiments are historical. Never install over T3 Code,
+reuse its database, take over its service or redirect its command or links.
 
-- **An identity of its own**, defined in one place: app "Bloodcode", command `bloodcode`, home `~/.bloodcode`, variable
-  `BLOODCODE_HOME`, port 4773, own names for the background service, the link scheme and the app. Installing, running, updating
-  and removing it never touches T3 Code: not its home, service, port, command or links. **`T3CODE_HOME` is not our home**: the official
-  T3 sets it for its agents and terminals, and following it would open the user's live data. `--base-dir` still names any folder.
-- **Settings are copied once, data never.** At the first start the settings of T3 Code are read, if there are any: preferences, keys,
-  themes, provider instances with what they need to run, MCP servers. No threads, projects, database, sessions, machine identity,
-  links or anything of T3 Connect. The official home is only read.
-- **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
-- **Machines are reached through our relay** with "Login with Railway" in the app: sign in once, see all machines, connected. No codes
-  for a person to carry. T3 Connect code stays in the tree but is off and not offered.
-- **What stays:** the wire protocol, the database format and the comparisons with the official server. They are how we know that things work, and
-  they let our app talk to an official server and the other way round.
-- The repository is public. No personal names, addresses, machine names or domains in files or commits.
+- [Identity](../wire/src/identity.blood) defines the app, `bloodcode` command, `~/.bloodcode`
+  home, `BLOODCODE_HOME`, port 4773, service names, cookies and link scheme. `--base-dir` wins
+  over the environment. Bloodcode must ignore `T3CODE_HOME`, which may point to a live account.
+- [First start](../server/src/config/copy.blood) may read regular `settings.json`,
+  `client-settings.json` and `keybindings.json` files from the usual T3 Code settings directory
+  once for a fresh default home. Rebuild only allowlisted display preferences, built-in theme
+  choices and validated navigation or appearance shortcuts. Skip custom homes and existing
+  settings. Never import threads, projects, links, credentials, permissions, executable paths,
+  provider definitions, scripts or MCP servers. Default to supervised threads. Browser control
+  and preview exposure require an explicit choice.
+- The desktop can run a local server or control a remote one. Each machine that runs work needs
+  its own Bloodcode server and separately installed providers. Android is being staged as a client.
+- For remote access, each server's [built-in connector](../server/src/way) dials out to the owner's
+  relay. The operator configures a single Railway owner and registers machine public keys in advance.
+  **Login with Railway** discovers these machines without asking anyone to transfer codes. Keep
+  T3 Connect disabled. Test the [owner flow](../tools/desktop-relay.mjs) with local stand-ins.
+- App connections and trust between servers are distinct. Seeing two machines in an app must
+  never authorize an agent on one to work on the other. Such access requires a separate,
+  directional grant. Report unsupported operations honestly.
 
-**The wire protocol is the seam.** The server must satisfy the official web client, and the desktop
-app must work against the official server. So each side is tested against the real thing, not
-against the other side's assumptions.
+## Comparisons with T3 Code
 
-## References (absolute paths, read-only)
+Use protocol and schema comparisons to test behavior on synthetic data. They establish only the
+cases tested. The [schema reference](../server/src/store/release.blood) tracks
+`0.1.18-nightly.20261223.6701`, migration 181, with upgrade fixtures back to 134.
+[Orchestration protocol 2](../server/src/rpc/live.blood) is the current comparison target.
+Some older [status reports](status) use build 6627. Record the versions actually compared.
 
-`R=/Volumes/SSD/mac-offload/workspace/personal/bloodcode/.ref`
+- Keep reference checkouts read-only. In the T3 Code source, see `packages/contracts/src` and
+  `docs/internals`. In Blood, see `skills/blood`, `pkg` and `apps/bterm`.
+- See [following a release](../server/schema/release/README.md) for comparing schemas and
+  obtaining a checked reference executable. Point `T3_OFFICIAL` explicitly at that executable
+  when using [the oracle](../tools/oracle.sh) with a free test port and a fresh isolated home.
+  Use client files from the same reference build. Keep raw [RPC frames](../tools/rpc.mjs) private.
+- Check the server against the reference client and the desktop against the reference server
+  where isolation permits. Test Bloodcode's own features against its own components.
 
-- `$R/t3code`: original source. Contracts in `packages/contracts/src`, internals in `docs/internals`.
-- `$R/blood`: Blood source, docs, `pkg/` and `apps/bterm` (a full `pkg/ui` app). Start with
-  `skills/blood/SKILL.md`, then `skills/blood/references/`.
-- `$R/fixtures/home`: a private copy of a real T3 home (327 threads). Copy it before writing to it.
-  Its contents are personal: never quote them in code, commits, tests, logs or reports.
-- `tools/oracle.sh PORT HOME`: the official server on an isolated home.
-- `tools/rpc.mjs ORIGIN PAIRING_TOKEN METHOD [JSON] [--ms N]`: prints raw frames from either server.
-- The official server of the target: `node server/schema/release/follow.mjs official 0.1.18-nightly.20261223.6701`
-  prints the path of a checked download; `T3_OFFICIAL=PATH tools/oracle.sh PORT HOME` runs it. The status pages were
-  written against 6627, which `oracle.sh` still runs by default.
-- Official web client files of 6627: `/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/client`
+### Open comparisons for build 6701
 
-## What 6701 still needs
-
-| Area | Change |
+| Area | Remaining work |
 | --- | --- |
-| B1 | Managed policies, with the new keys `mcpGateway` and `remote`: a server with a policy refuses to start, on Windows also for one in the registry. Stays so until somebody needs policies |
-| B2 | Calling `Git.restore_worktree` and `Git.forget_worktree` when a thread's worktree is gone |
-| B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
+| B1 | Managed policies, including `mcpGateway` and `remote`. Refuse startup when a policy is present, including in the Windows registry, until enforcement is implemented. |
+| B2 | Call `Git.restore_worktree` and `Git.forget_worktree` when a thread's worktree is gone. |
+| B4 | Check `eager` MCP servers, CommandRelay and StdioMcp changes, `childNeedsStop` excluding rolled-back runs, and the workflow trigger query. |
 
-Strike a line when it is done. Do not claim a capability before the server does what it promises.
+Remove an item once the behavior is verified. Advertise a capability only when it works.
 
 ## Safety
 
-1. `~/.t3` is live: the T3 server running these agents uses it. Start every shell command with
-   `. tools/dev-env.sh AREA` (`b1` to `f3`). It sets `T3CODE_HOME` to an isolated home, which both
-   the official T3 and ours use when `--base-dir` is missing. Never unset it, never point it or
-   `--base-dir` at `~/.t3`, and never touch `~/.t3/userdata`. Your own checkout may sit under
-   `~/.t3/worktrees`; working inside it is fine. For more homes, use `$T3CODE_HOME-NAME`.
-2. Never run a server that executes work (ours or the official one) on a copy of the fixture. It
-   could resume real threads in real checkouts. Use a fresh home; the fixture is for reads.
-3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name. A PID is yours only when you kept it from
-   the start and the process that has it now began then: systems use numbers again, parents' numbers too, so never
-   follow parent PIDs to find what to end. (On 2026-12-24 a check on Windows ended seven strangers that way.)
-4. Never print or commit tokens or secrets. Real provider calls: only a trivial prompt, in a temp
-   directory, on the cheapest model, a few times at most.
-5. Don't push, publish, or change files outside your checkout and temp directories.
-6. A check with a real provider approves only the exact command it asked for and declines every
-   other request. It never runs with full access. Agents read this machine's own instructions and
-   can reach its open terminals and apps: one check approved everything, and the agent typed into
-   a live terminal pane. If an agent looks for terminals, sessions or apps outside the test
-   folder, stop the turn.
-7. `gh`, Git remotes and other tools here are signed in as a real person. Never write through them:
-   no pull request, comment, review, merge, label, push, fork or issue on any real host. Read-only
-   calls may touch public repositories only. Test writes against a stand-in `gh` or a local fake
-   API, and local bare repositories. A test must fail closed if its stand-in is missing.
-8. Nothing a person at this machine would notice: no visible windows, sound, microphone, macOS
-   permission prompts, notifications, or changes to login items. Never run `launchctl` or write to
-   `~/Library/LaunchAgents`. What needs one of these stays untested, and your report says so.
-   Simulators and emulators are fine for M1, run through T3 Code's device tools.
-9. Schedules, delegated work and agent tools start real work. Run them only on fresh homes with a
-   stand-in provider; stop the server afterwards. The rules on real providers (4 and 6) still hold.
-10. The user's live T3 is linked to T3 Connect. Never read, copy or use anything in
-   `~/.t3/userdata/secrets`: a second server with that identity would take over the real tunnel.
-   Never contact the production relay, its sign-in service or the hosted app, and never sign in.
-   Tests use a local stand-in relay on a fresh home, chosen explicitly through `T3CODE_RELAY_URL`
-   and the matching sign-in settings, and fail closed when those are missing. The one run against
-   production is the user's, with the user present.
-11. `railway` here is signed in as the user. Never run it: no project, service, variable, domain or
-   deploy, and no listing of what is there. Only the lead may, and only for the throwaway project
-   `homeport-test`, which the user approved on 2026-12-24; anything else needs a new yes.
+1. **Isolate every shell.** On macOS and Linux, export `BLOODCODE_HOMES` pointing to a private
+   temporary directory and start each shell command with `. tools/dev-env.sh AREA` from the root.
+   Use your own lowercase area name. [The script](../tools/dev-env.sh) sets `BLOODCODE_HOME`
+   and `T3CODE_HOME` to separate test homes. On Windows follow the [isolation rules](WINDOWS.md)
+   and set both variables to separate fresh directories. Never unset them or point either
+   variable or `--base-dir` at a live home. For more homes use `$BLOODCODE_HOME-NAME`.
+   A checkout under `~/.t3/worktrees` is fine. Never touch live `~/.t3/userdata`, including
+   its secrets. Test the import only with a synthetic user directory.
+2. Use fresh homes with invented data. Never start a server on a copy of a real home or a
+   private fixture. It could resume work in real checkouts. Private fixtures are read-only.
+   Never quote their contents in code, commits, logs, tests or reports.
+3. Stop only processes you started and tracked from launch. Verify their identity and start
+   time before signalling them. PIDs can be reused. Never follow parent PIDs to decide what
+   to stop. Never use `pkill`, `killall` or terminate by name.
+4. Keep tokens, pairing links and secrets out of output, logs and commits. Capture or suppress
+   startup output that contains credentials. Use stand-in providers by default. Any explicitly
+   authorized real provider check is limited to a few trivial prompts in a temporary directory
+   on the cheapest model.
+5. Keep changes in the assigned checkout and temporary directories. Do not push, publish,
+   deploy, install software or change a live service as part of development checks.
+6. In an authorized real provider check, approve only the exact command requested and decline
+   everything else. Never grant full access. Stop the turn if an agent looks for terminals,
+   sessions or apps outside the test directory.
+7. Treat `gh`, Git remotes and other signed-in tools as live accounts. No writes to real hosts,
+   including pull requests, comments, reviews, merges, labels, pushes, forks or issues. Limit
+   read-only calls to public repositories. Test writes with a stand-in `gh`, a local fake API
+   and local bare repositories. Fail closed if a stand-in is missing.
+8. Keep checks invisible and silent. Avoid visible windows, sound, microphone access, OS
+   permission prompts, notifications and changes to login items. Never run `launchctl` or write
+   to `~/Library/LaunchAgents`. Use T3 Code's device tools for permitted simulator or emulator
+   work. Record checks that require a real service manager or user interaction as unverified.
+9. Schedules, delegated work and agent tools can start real work. Run these checks only in fresh
+   homes with stand-in providers. Stop the test server afterwards.
+10. Never contact production relays, sign-in services or hosted apps during tests. Never sign in
+    to a real account. Use explicit loopback relay and sign-in fixtures. For legacy Connect tests
+    set `T3CODE_RELAY_URL` and the matching sign-in settings to the stand-ins. Fail closed if
+    any fixture is missing. Leave live acceptance checks to the owner.
+11. Do not run the Railway CLI or inspect, create or change hosted resources. This plan grants
+    no deployment or publication authority. A past trial grants no ongoing permission. Any live
+    action needs explicit user authorization for that action and target in the current task.
 
 ## Areas
 
-Edit only your own area. `core.blood` and `model.blood` are contracts: if one needs a change, make
-the smallest additive change and list it in your report.
+Edit only your own area. For shared contracts such as `core.blood` and `model.blood`, make the
+smallest additive change needed and list it in your report.
 
 | Area | Owns |
-|---|---|
+| --- | --- |
 | B1 server | `server/src/{main.blood,cli,http,rpc,auth,config}` |
 | B2 orchestration | `server/src/{store,orch}`, `server/schema` |
 | B3 providers | `server/src/{provider,vcs,terminal,files,pulls}` |
-| B4 agent tools | `server/src/tools`: the MCP endpoint, T3's agent tools, delegated work |
+| B4 agent tools | `server/src/tools` for MCP, agent tools and delegated work |
 | F1 client | `desktop/src/client`, `desktop/src/model` |
 | F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
 | F3 chat | `desktop/src/chat`, `web` |
-| M1 mobile | `mobile`: the iPhone and Android apps |
-| R1 relay | `relay`: the self-hosted way to reach a machine, its Railway setup |
-| P1 platforms | `tools/platforms`, and small platform branches in any server area: Linux x64 and arm64, then Windows x64 |
+| M1 mobile | `mobile` for the phone clients |
+| R1 relay | `relay` and its Railway configuration |
+| P1 platforms | `tools/platforms` and small server changes for Linux x64 and arm64 and Windows x64 |
 
-Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
+Namespaces follow folders, for example `t3.orch` and `t3desktop.chat`.
 
-**Backend entry points.** Each area exposes one function that B1 calls for every request:
-
-`pub fn handle(tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>, ...) -> t3.core.Reply`
-
-It returns `.Unknown` for methods it doesn't own. An unsupported method is a typed failure or
-`Unknown request tag`, never a fake success. B2 sends `ProviderCommand` to B3 and receives
-`ProviderEvent`, both over channels.
+**Backend entry points.** [RPC dispatch](../server/src/rpc/areas.blood) passes each area its
+request. The handler returns `.Unknown` for methods it does not own. Unsupported methods must
+give a typed failure or `Unknown request tag`. B2 sends `ProviderCommand` to B3 and receives
+`ProviderEvent` over channels.
 
 **Desktop entry points.** `client` turns server traffic into `model.Data` and carries out
-`model.Action`, on a worker that wakes the UI. `shell` draws the window and calls `chat.draw` for the
-open thread. Views never do I/O.
+`model.Action` on a worker that wakes the UI. `shell` draws the window and calls `chat.draw`
+for the open thread. Views never do I/O.
 
 ## Working in Blood
 
-- `tools/dev-env.sh` also sets `PATH` and `BLOOD_JOBS=2`. Six agents share 10 cores and 16 GB.
-- Iterate with `blood test -k NAME path`, then `blood check` and `blood lint` on your area once at
-  the end. Split independent slow commands and run them side by side, each with its own `--db`.
+- The development script sets `PATH` and defaults `BLOOD_JOBS` to 2. Follow the
+  [native build prerequisites](../transport/README.md) before compiling or testing.
+- Iterate with `blood test -k NAME path`, then run `blood check` and `blood lint` on the
+  changed area. Give concurrent commands separate stores with `--db`.
 - `blood map --sig 'pkg.*'` and `blood show NAME` answer most API questions.
-- Traps kill the process: use fallible operations on anything from the network, disk or a provider.
-- `bsqlite` cannot open T3's database (FTS5 trigram). Use the `sqlite` package here.
+- Traps kill the process. Use fallible operations for network, disk and provider input.
+- Use this workspace's `sqlite` package for the FTS5 trigram database.
 
 ## Done means
 
-- Tests cover the behavior, with fixtures captured from the official server where one exists.
-- You ran it against the real counterpart and say exactly what you saw.
-- `docs/status/<area>.md` lists what works, what is missing compared with the original, and what
-  you did not verify. A gap written down is fine; a hidden one is not.
+- Tests cover the behavior with synthetic data and reference fixtures where available.
+- Report exactly what ran, against which builds, and what remains unverified. Isolation takes
+  precedence over running a comparison.
+- Keep the relevant [component report](status) current with working features, known gaps
+  and checks that still need a user or a different platform.

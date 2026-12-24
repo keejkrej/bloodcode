@@ -2,6 +2,7 @@
 // and only what they can do here.
 // usage: node catalog.gen.mjs CAPTURE.json
 // CAPTURE.json is the official answer to `tools/list`: `check/pulls.mjs --tools CAPTURE.json` writes one.
+// `t3_thread_import` is listed only to a linked machine and has to be added from its list.
 import { readFileSync, writeFileSync } from "node:fs";
 
 /** The tools that work here. One that does not must not be listed: an agent would rely on it. */
@@ -14,7 +15,8 @@ export const offered = [
   "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests", "list_thread_pull_requests", "watch_pull_request", "unwatch_pull_request",
   "list_issues", "read_issue", "link_issue", "unlink_issue", "list_thread_issues",
   "pull_request_read", "pull_request_list", "pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "pull_request_merge", "ci_logs", "ci_rerun",
-  "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
+  "t3_environment_read", "t3_environment_links", "t3_environment_unlink", "t3_environment_link", "t3_environment_preferences_update", "t3_worktree_status", "t3_worktree_list", "send_to_user",
+  "t3_thread_handoff", "t3_thread_import", "t3_attachment_prepare_upload", "t3_attachment_discard",
   "preview_status", "preview_open", "preview_navigate", "preview_snapshot", "preview_act", "preview_evaluate", "preview_wait_for", "t3_preview_close",
 ];
 
@@ -27,9 +29,11 @@ export const changes = {
     choices: { "schedule.type": ["interval", "fixed_time", "once"] },
     words: [[/ or `webhookUrl` \(creation only.*$/, "."], [", {type:'once',runAt}, or {type:'webhook'}.", ", or {type:'once',runAt}."]],
   },
+  // Unknown to this server, so the other machine says what to do about them.
+  t3_thread_import: { without: ["scratch", "worktreePath", "branch"] },
   t3_thread_wait: { without: ["untilOutput"] },
   t3_thread_launch: {
-    without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "delegatedFrom", "workflowRun", "workspaceStrategy.repositories"],
+    without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "workflowRun", "workspaceStrategy.repositories"],
     words: [[" Outside a thread: `projectId` or `scratch`.", ""], ["Omit it and `attachments` for idle.", "Omit it for idle."]],
   },
   // Stacks, private pull requests and reports on them are not there yet.

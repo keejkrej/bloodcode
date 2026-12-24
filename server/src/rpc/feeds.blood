@@ -1,0 +1,139 @@
+/// Threads that linked machines read here as they go on. Each is one plain HTTP answer that stays
+/// open: server-sent events with the items of a client's own thread subscription. The hub fills a
+/// feed as if it were a socket, and the HTTP server takes from it what its connection can carry.
+namespace t3.rpc
+
+/// Behind a tunnel an idle answer is cut after about 100 seconds.
+const PING_MS: i64 = 20_000
+/// How soon an open feed ends after its link is revoked here.
+const CHECK_MS: i64 = 30_000
+const FEEDS_OF_ONE: u64 = 100
+const PULL_BYTES: u64 = 65_536
+const FEED_REQUEST: str = "feed"
+
+struct Feed {
+    id: u64
+    /// The connection, by which the HTTP server says that it closed.
+    conn: u64
+    session: str
+    door: u32
+    /// Hash of the snapshot that the reader still has.
+    known: str
+    tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    over: bool = false
+    wrote_ms: i64
+    checked_ms: i64
+}
+
+/// A listener that carries feeds, to tell it when there is more to send.
+linear struct Outlet { door: u32, handle: httpd.ServerHandle }
+
+pub linear struct Feeds { list: Vec<Feed>, outlets: Vec<Outlet> }
+
+pub fn Feeds.new() -> Feeds { Feeds { list: [], outlets: Vec.new_linear<Outlet>() } }
+pub fn Feeds.release(move f: Feeds) {
+    let Feeds { outlets, .. } = move f
+    for o in move outlets { let Outlet { handle, .. } = move o; httpd.ServerHandle.release(move handle) }
+}
+
+/// From now on `handle` serves the listener `door`.
+pub fn Live.serves(mut l: Live, door: u32, move handle: httpd.ServerHandle) {
+    l.feeds.forget(door)
+    l.feeds.outlets.push_linear(Outlet { door, handle: move handle })
+}
+
+fn Feeds.forget(mut f: Feeds, door: u32) {
+    let i: u64 = 0
+    while i < f.outlets.len() {
+        if f.outlets[i].door != door { i += 1; continue }
+        let Outlet { handle, .. } = f.outlets.swap_remove(i) ?? break
+        httpd.ServerHandle.release(move handle)
+    }
+}
+
+fn Feeds.ring(f: Feeds, door: u32) { for i in 0..f.outlets.len() { if f.outlets[i].door == door { f.outlets[i].handle.wake() } } }
+
+/// Opens a feed of `thread` and asks for the first items. `None`: this link has too many open.
+pub fn Live.open_feed(mut l: Live, conn: u64, session: t3.auth.Session, input: t3.orch.J, known: str, now: i64) -> Option<u64> {
+    let open: u64 = 0
+    for f in l.feeds.list { if f.session == session.id { open += 1 } }
+    if open >= FEEDS_OF_ONE { return .None }
+    l.last_flight += 1
+    let id = l.last_flight
+    l.feeds.list.push(Feed { id, conn, session: session.id.clone(), door: l.door, known: known.clone(), wrote_ms: now, checked_ms: now })
+    // The link is checked already. It may read threads and is asked for no other right here.
+    let reader = session.clone()
+    reader.scopes = ["orchestration:read"]
+    let _ = l.mail.send(Mail.Ask(Job.Call { session: reader, to: t3.core.Target { conn: id, request: FEED_REQUEST }, tag: "orchestration.subscribeThread", payload: input.text() }))
+    l.waker.wake()
+    .Some(id)
+}
+
+/// Takes a message for a feed. `false` means that nobody reads it any more.
+fn Live.feed(mut l: Live, frame: t3.core.Frame, now: i64) -> bool {
+    let i = l.feeds.list.find_index(|f| f.id == frame.to.conn) ?? return false
+    if l.feeds.list[i].over { return true }
+    let v = t3.orch.J.stored(frame.text)
+    if v.get("values") is .Some(.Arr(items)) { for item in items { l.feeds.list[i].take(item) } } else { l.feeds.list[i].over = true }
+    l.feeds.list[i].wrote_ms = now
+    // A reader this far behind starts again from a new snapshot.
+    if l.feeds.list[i].tx.len() > MAX_HELD { l.feeds.list[i].tx.clear(); l.feeds.list[i].over = true }
+    l.feeds.ring(l.feeds.list[i].door)
+    true
+}
+
+fn Feed.take(mut f: Feed, item: t3.orch.J) {
+    let text = item.text()
+    if !f.known.is_empty() && item.is_str("kind", "snapshot") && std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) == f.known { text = "{\"kind\":\"synchronized\"}" }
+    f.tx.push_str("data: ")
+    f.tx.push_str(text)
+    f.tx.push_str("\n\n")
+}
+
+/// Once a second: signs of life, and the end of feeds whose link is gone.
+fn Live.tend_feeds(mut l: Live, now: i64) needs { sqlite.Raw } {
+    for i in 0..l.feeds.list.len() {
+        if l.feeds.list[i].over { continue }
+        if now - l.feeds.list[i].checked_ms >= CHECK_MS {
+            l.feeds.list[i].checked_ms = now
+            l.feeds.list[i].over = !t3.auth.is_live_link(l.db, l.feeds.list[i].session, now)
+            if l.feeds.list[i].over {
+                l.feeds.list[i].tx.clear()
+                l.feeds.ring(l.feeds.list[i].door)
+                continue
+            }
+        }
+        if now - l.feeds.list[i].wrote_ms >= PING_MS { l.feeds.list[i].wrote_ms = now; l.feeds.list[i].tx.push_str(": ping\n\n") }
+        l.feeds.ring(l.feeds.list[i].door)
+    }
+}
+
+/// Ends the feeds for which `wanted` holds.
+fn Live.end_feeds(mut l: Live, wanted: |str, u32| -> bool) {
+    for i in 0..l.feeds.list.len() {
+        if !wanted(l.feeds.list[i].session, l.feeds.list[i].door) { continue }
+        l.feeds.list[i].tx.clear()
+        l.feeds.list[i].over = true
+        l.feeds.ring(l.feeds.list[i].door)
+    }
+}
+
+/// Gives the HTTP server the next part of a feed.
+pub fn Live.pull_feed(mut l: Live, id: u64, mut out: std.bytes.Bytes) -> httpd.PullStep {
+    let i = l.feeds.list.find_index(|f| f.id == id) ?? return .Done
+    let some = std.num.min(l.feeds.list[i].tx.len(), PULL_BYTES)
+    if some > 0 {
+        out.push_bytes(l.feeds.list[i].tx.view_of()[0..some])
+        l.feeds.list[i].tx.consume(some)
+        return .More
+    }
+    if l.feeds.list[i].over { .Done } else { .Wait }
+}
+
+/// The connection of a feed closed, so nobody needs its thread any more.
+pub fn Live.feed_closed(mut l: Live, conn: u64) {
+    let i = l.feeds.list.find_index(|f| f.conn == conn) ?? return
+    let gone = l.feeds.list.try_remove(i) ?? return
+    let _ = l.mail.send(Mail.Ask(Job.Cancel { to: t3.core.Target { conn: gone.id, request: "" } }))
+    l.waker.wake()
+}

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Tries a built `t3` on this machine, without touching the T3 Code that may already run here.
+# Tries a built `bloodcode` on this machine, without touching the T3 Code that may already run here.
 # usage: check.sh T3_BINARY [PORT] [--without-service]     (PORT and the two after it must be free; by default they are looked for)
 #
 # Run it as an ordinary user. It needs git, and Node 22 or newer: without one it fetches a pinned
@@ -20,7 +20,7 @@ case "$(uname -m)" in
     aarch64) kind=linux-arm64 sum=1d72b6c0f94bed300f455af7a57c373b1b899cf6768c51176b336a200db5de31 ;;
     *) echo "check: no Node for $(uname -m)" >&2; exit 2 ;;
 esac
-tools=$(mktemp -d "${TMPDIR:-/tmp}/t3-check-node.XXXXXX")
+tools=$(mktemp -d "${TMPDIR:-/tmp}/bloodcode-check-node.XXXXXX")
 trap 'rm -rf "$tools"' EXIT
 trap 'exit 130' INT TERM HUP
 url=https://nodejs.org/dist/$version/node-$version-$kind.tar.xz

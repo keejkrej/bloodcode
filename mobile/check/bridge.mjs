@@ -15,7 +15,7 @@ const origin = `http://127.0.0.1:${PORT}`;
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 // An agent must not inherit the address of whatever runs this check.
 const env = Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
-Object.assign(env, { T3CODE_HOME: HOME_DIR, BLOODCODE_HOME: HOME_DIR, T3CODE_RELAY_URL: "https://localhost:1", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", CLAUDE_CONFIG_DIR: `${HOME_DIR}/claude`, CODEX_HOME: `${HOME_DIR}/codex` });
+Object.assign(env, { T3CODE_HOME: path.join(path.dirname(HOME_DIR), "official"), BLOODCODE_HOME: HOME_DIR, T3CODE_RELAY_URL: "https://localhost:1", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", CLAUDE_CONFIG_DIR: `${HOME_DIR}/claude`, CODEX_HOME: `${HOME_DIR}/codex` });
 let server;
 const startServer = async () => {
   server = spawn(T3, ["serve", "--host", "127.0.0.1", "--port", PORT, "--base-dir", HOME_DIR, "--no-browser", repo], { env, stdio: "ignore" });

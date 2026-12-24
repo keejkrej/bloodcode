@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bearer, connect } from "./client.mjs";
+import { bearer, connect, pairingForTest } from "./client.mjs";
 
 const [ours, official, workDir, firstPort, ...homes] = process.argv.slice(2);
 const work = resolve(workDir);
@@ -27,8 +27,8 @@ async function up(kind, home, port) {
   rmSync(log, { force: true });
   const { PATH, USER, TMPDIR = "/tmp", HOME, T3CODE_HOME } = process.env;
   if (!T3CODE_HOME || /\/\.t3\/?$/.test(T3CODE_HOME)) throw new Error("source tools/dev-env.sh first");
-  const env = { HOME, PATH, USER, TMPDIR, SHELL: "/bin/zsh", T3CODE_HOME: home, T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
-  if (kind === "ours") env.T3CODE_CLIENT_DIR = join(dirname(official), "client");
+  const env = { HOME, PATH, USER, TMPDIR, SHELL: "/bin/zsh", T3CODE_HOME: home, BLOODCODE_HOME: home, T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
+  if (kind === "ours") env.BLOODCODE_CLIENT_DIR = env.T3CODE_CLIENT_DIR = join(dirname(official), "client");
   const folder = join(home, "empty");
   mkdirSync(folder, { recursive: true });
   const file = openSync(log, "w", 0o600);
@@ -37,7 +37,7 @@ async function up(kind, home, port) {
   const gone = new Promise((done) => child.on("exit", () => (running.delete(child), done())));
   const origin = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
-    const token = /(?:token=|Token: )([A-Za-z0-9]+)/.exec(readFileSync(log, "utf8"))?.[1];
+    const token = pairingForTest(log, kind === "ours" && ours, env);
     if (token) return { origin, token: await bearer(origin, `${home}.${kind}.bearer`, token), stop: () => (child.kill("SIGTERM"), gone), log };
     if (i > 300 || child.exitCode !== null) throw new Error(`${kind} did not start on ${home}, see ${log}`);
     await sleep(100);
@@ -143,7 +143,7 @@ async function check(home, at) {
   // Any other command refuses an old home and leaves it as it is.
   const db = join(both.ours, "userdata/statev2.sqlite");
   const before = [readFileSync(db), existsSync(`${db}-wal`) ? readFileSync(`${db}-wal`) : ""].map(String).join();
-  const refused = spawnSync(ours, ["auth", "session", "list", "--base-dir", both.ours], { encoding: "utf8", env: { ...process.env, T3CODE_HOME: both.ours } });
+  const refused = spawnSync(ours, ["auth", "session", "list", "--base-dir", both.ours], { encoding: "utf8", env: { ...process.env, T3CODE_HOME: both.ours, BLOODCODE_HOME: both.ours } });
   const same = [readFileSync(db), existsSync(`${db}-wal`) ? readFileSync(`${db}-wal`) : ""].map(String).join() === before;
   lines.push(`another command: exit ${refused.status}, the database ${same ? "unchanged" : "CHANGED"}`);
   if (!same || refused.status !== 76) bad++;

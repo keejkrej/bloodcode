@@ -27,6 +27,7 @@ fresh test homes. Linux was not tried.
 | Stop, with agents that an agent started | They stop too. Replays and stand-ins only. |
 | Going back also puts the Git index back | Tests on local repositories, and orchestration's check against the official server's record. |
 | Forks: a new session from a point of another one | `tools/claude-fork-check.mjs` runs the real Claude program through the whole server in front of a stand-in model: a fork of the end, a fork of an earlier turn, a fork going on, the source going on, and a fork whose source session is gone, which starts from the written conversation. The source's session file did not change. Codex forks ran the same way in orchestration's own check, in all 32 cases like the official server. |
+| The user's MCP servers | See [below](#the-users-mcp-servers). |
 | Another provider, fresh context, `/compact` | Orchestration's check (`server/schema/driver/check.sh`), with the real Codex program and a stand-in model. |
 | Pull requests and issues on GitHub | See below. |
 | Provider list | Both CLIs' version, sign-in, models, skills and (Codex) usage limits, compared field by field with the official server on the same machine. `server.getConfig`, `server.refreshProviders`, `providerStatuses` events, and `provider.auth.subscribe` / `provider.install.subscribe`, which always say idle. |
@@ -76,6 +77,41 @@ optionally `check`, a name; without it every failed check starts again. It answe
 needs the scope of `pullRequests.runAction`. `capabilities.rerunChecks` in `pullRequests.detail` is true for who may
 write to the repository, and otherwise absent.
 
+## The user's MCP servers
+
+Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_servers.blood`,
+`provider/servers.blood`), chosen as the original chooses them:
+
+- **Which:** the servers in the settings, then what the project adds, replaces or switches, then the thread's
+  own switches (`toolOverrides`). They are the same for every provider instance: the original has no choice for one.
+  Skills that are off, and servers of the agent's own configuration that are off, are left out in the same way.
+- **Variables:** `${NAME}`, `${NAME:-default}` and `${env:NAME}` are looked up in the server's environment, then in the
+  login shell, again for each session. A server that names a variable that is not set is left out.
+- **Secrets** go to the agent over its standard input. The real check looked through the arguments of every process
+  during each model call, and afterwards through every file under the test's folder: only the secret store had them.
+  If a saved environment value, HTTP header or OAuth client secret cannot be read, the whole affected server stays
+  unavailable. Other configured servers remain usable. Restoring the credential takes effect on the next new session.
+  Provider exits use fixed error descriptions. An integration test has each scripted CLI print the entire MCP
+  configuration to standard error and checks that no event includes its dummy credential.
+- **A server that does not start** does not stop the turn. The provider list names it (`mcpStartupFailures`), as the
+  original's does, until it works, its settings change or it is switched off. The thread also gets one notice, which the
+  original does not have. It says whether the server could not be started or reached, wants a sign-in, did not answer,
+  lacks a variable, or is missing a saved credential. It never repeats the agent's own error text, which can hold a secret. The agent's own servers
+  appear only in the list.
+- **A server that never answers** held Claude's first turn for 32 seconds and Codex's for 11. New sessions then leave it
+  out for 15 minutes, and started in under two seconds. A changed configuration is tried at once.
+- **Changes** reach a thread with its next turn, which gets a new process and goes on with the conversation. While the
+  agent still has work in the background, the old process stays.
+- **Permission:** the agent asks before it uses a tool of these servers, except in full access.
+- **Folders sent over a link with less than full access** keep HTTP servers from this app's settings. They skip all
+  MCP commands, including absolute executables that might load code from the working directory. Claude starts with
+  strict MCP configuration. Codex must confirm that its own commands are off before opening the thread. If the
+  provider cannot enforce these restrictions the turn fails with an explanation. The original allows command
+  servers here. This restriction follows the checkout and its subfolders until the owner explicitly trusts it.
+
+`tools/mcp-check.mjs` runs all of this with the real programs (Claude Code 2.1.358, Codex 0.180) behind the whole server.
+The model and the MCP servers are stand-ins.
+
 ## Running the checks
 
 ```
@@ -83,6 +119,7 @@ blood test server/src/provider        # also vcs, terminal, files
 node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]    # no model is called
 node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 node tools/claude-fork-check.mjs PATH/TO/t3 PORT     # a stand-in model
+node tools/mcp-check.mjs PATH/TO/t3 PORT [claude|codex]    # a stand-in model; uses PORT and PORT+1; about a minute
 node tools/idle-check.mjs PATH/TO/t3 PORT            # stand-ins; takes two and a half minutes
 node tools/steer-check.mjs PATH/TO/t3 PORT [claude|codex|old-claude|old-codex …]    # stand-in models; uses PORT and PORT+1
 node tools/pulls-write-check.mjs PATH/TO/t3 PORT     # a stand-in gh, which fails when it is missing
@@ -107,10 +144,11 @@ conversation can go back, without the rest of the server.
 ## For orchestration
 
 - **Live output.** `CommandOutput { item_id, text }` carries what a running command printed so far, at most its last 64 KiB. It replaces the earlier one and is never stored; before, Codex's output went into the event log 2.5 times a second. The finished item has the whole output, and one that was stopped has what was printed.
-- **Messages into a running turn.** `StartTurn.steer` holds the message's id when it is meant for the turn that runs under `run_id`. Such a message never starts a turn. When the agent did not read it, `SteerDeclined { message_id }` comes with that run, also after the run's end, and the message then gets a run of its own, in its place by when it was sent. After a Stop it is only told as not delivered, like in the original.
+- **Queued messages and steers** carry their id in `StartTurn.queued_message` or `StartTurn.steer`. The user item stays pending until the agent confirms it with `MessageRead`. A successful turn can also confirm its opening prompt. A `SteerDeclined` can come after the run ends and gives the unread message a run of its own in the original order. Stop cancels outstanding input to that run and reports unconfirmed delivery.
+  - A missing receipt on restart or a `MessageUnconfirmed` from the provider pauses the message in the queue with its model, files and context. A warning asks the user to check for actions already taken. This run does not continue automatically. A new message leaves the queue held, where the original server releases it. Use `queue.resume` to release all or `queued-run.start` to send just one. The scripted check in `server/schema/oracle/turns.mjs` kills and restarts the engine twice to cover both kinds of input.
   - Claude: a turn that ends with unread messages stays open, because Claude goes on with them by itself. That is one run. After a Stop it would do so too, so its process is ended at once and the next message resumes the conversation.
   - Codex: a message counts as read once Codex has recorded it. What it took but did not record by the turn's end is given back.
-  - A Claude that does not tell what becomes of a message (without `command_lifecycle`) keeps the run open for up to 5 seconds after its last word.
+  - Older Claude versions without `command_lifecycle` keep the run open for up to five seconds after their last word. After that the process is stopped and the missing receipt is reported.
 - **Titles.** `Rename { thread_id, title }` reaches a session that runs, and `StartTurn.title` one that does not. A title the provider refused or never confirmed is sent again with the next turn.
 - **Going back.** `TurnMark { native_id }` names a point to go back to, and `StartTurn.resume_at` goes back to it before the turn runs. Send `resume_at` again with each turn until one has reported a `TurnMark`: a turn that failed earlier may not have gone back. A Claude turn without any message from the assistant has no mark.
 - **Whether it can.** Ask `Workspace.why_no_rewind(instance_id, native_id)` before any file changes. It gives the reason as text, or nothing when the provider can. It takes about half a second for Codex and no model call. Codex refuses threads with legacy history. A turn with `resume_at` in such a thread fails without running.
@@ -168,19 +206,28 @@ the provider has not named it yet. The original goes by the provider, so there i
 
 - `projects.readFile` refuses paths and links that lead out of the workspace. The original reads any file on the machine, so opening a file outside the project from a chat link fails here.
 - Listings leave out links that lead outside.
-- Terminals keep `T3CODE_HOME` when the server was given one, so a `t3` started in them never reaches `~/.t3` by accident. The original removes every `T3CODE_*` variable.
+- Terminals and agents get `BLOODCODE_HOME` and `BLOODCODE_THREAD_ID`, and keep the `T3CODE_*` variables the user has. The original removes every `T3CODE_*` variable.
 - Creating a pull request is refused before the commit. The original fails afterwards when it cannot.
 
 ## Missing
 
 Providers:
 
+- MCP servers that need a sign-in (OAuth). They are named as such, but nobody can sign in from T3 Code, and the original's
+  gateway that holds the sign-in is missing. A header with a token works, and a registered `oauth` client is passed on.
+- Command servers start with every session, each in a process of its own. The original starts one on first use unless it is
+  marked `eager`, and shares it. That mark is saved and has no effect here.
+- With a `--settings` file among Claude's launch arguments, skills and own servers that are off stay on. Settings given as
+  JSON are merged.
+- On macOS a program of Apple's own that runs as a Codex MCP server and listens on a port keeps an idle session open, because
+  its mark cannot be read.
+- Threads of delegated work report failing MCP servers like any other. In the original they do not.
 - Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
 - Signing in to a provider, and installing or updating one, from T3 Code. Each fails with a typed error.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
 - A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that tells it as not delivered.
-- A message into a running turn is stored as delivered at once. When the server is killed before the agent read it, it is not sent again; the original keeps it as pending. One that was read late also keeps its place in the chat, before the end of the reply it came into.
+- A message read late keeps its place in the chat, before the end of the reply it came into. Older Bloodcode versions recorded delivery on submission, so a restart cannot tell which of those messages the agent read.
 - A custom Claude model whose name is an alias such as `opus` is not kept from meaning Claude Code's own.
 - Work Claude starts by itself after a background task ends is dropped. MCP questions are cancelled, with a notice.
 - Claude's usage limits. Its models are a fixed list.
@@ -234,5 +281,7 @@ Files:
 - A review guide by a real model, and the push of a rebased stack with the real sign-in of `gh`. The way that sign-in reaches Git was tried with a made-up `gh` and a local server.
 - Once, on a busy machine, the web client waited more than 20 seconds for a pull request. It never happened again, so the cause is not known. Since then every call has a time limit and refreshes have places of their own.
 - Once in seven runs, `tools/workspace-check.mjs` waited over two minutes for Claude's skills in one folder. The cause is not known, and it did not happen in 25 more runs. The server had no child, used no processor time and ended normally, so it was not a CLI or a file that hung. Ruled out: a message lost in the queues of the standard library (1.4 million round trips), or between socket and scan (7,200 requests with quick stand-ins, 800 with answers of 1.8 MB), a stray close of a descriptor (every `close` of four runs was watched), and a hanging `ps` in the check (3,500 calls under load). What remains is a socket that closed without the check noticing. The check now fails when its socket closes, and after 90 seconds says whether the server still answers, lists its children and saves a sample of its threads.
+- MCP servers with a real model, one behind a real sign-in service, and all of it on Windows, where the login shell is not
+  asked for variables.
 - A fork with a real model. Both programs were real, the model was not.
 - Linux, and projects with very many files.

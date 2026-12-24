@@ -2,7 +2,7 @@
 // usage: node relay/check/attacks.mjs T3_RELAY
 import net from "node:net";
 import path from "node:path";
-import { approve, Browser, check, finish, frame, identity, link, messages, nonce, online, onward, pause, relay, request, root, SETUP, signIn, signInService, standInServer, start, stop, transcript, until, word, wordOf } from "./stand.mjs";
+import { approve, Browser, check, finish, frame, identity, link, messages, nonce, online, onward, pause, relay, request, root, signIn, signInService, standInServer, start, stop, transcript, until, word, wordOf } from "./stand.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -10,15 +10,14 @@ import { execFileSync } from "node:child_process";
 const program = path.resolve(process.argv[2]);
 const app = await signInService();
 const r = await relay(program, app);
-const secrets = [app.secret, SETUP];
+const secrets = [app.secret];
 
 // ---- signing in ----
 const thief = new Browser("203.0.113.66");
 const me = new Browser("198.51.100.7");
 let page = await me.open(`${r.origin}/signin`);
-check("a stranger's setup code is refused", (await me.open(`${r.origin}/setup`, { form: { code: "not-the-setup-code" } })).status === 403);
-check("nobody sets it up without signing in", (await thief.open(`${r.origin}/setup`, { form: { code: SETUP } })).status === 403);
-await me.open(`${r.origin}/setup`, { form: { code: SETUP } });
+check("the owner needs no setup code", page.status === 200 && !page.body.includes("Setup code"));
+check("nobody can claim the relay with a setup code", (await thief.open(`${r.origin}/setup`, { form: { code: "none" } })).status === 401);
 app.person = "person-2";
 page = await thief.open(`${r.origin}/signin`);
 check("another person's account is refused", page.status === 403 && page.body.includes("belongs to someone else"), page.body);
@@ -79,7 +78,7 @@ const messagesOf = (s, each) => { let rest = Buffer.alloc(0); s.on("data", (d) =
 const publicKey = (seed) => { const k = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "hex")]), format: "der", type: "pkcs8" }); return crypto.createPublicKey(k).export({ format: "der", type: "spki" }).subarray(-32).toString("hex"); };
 const victim = publicKey(A.key.seed);
 const liar = identity();
-const hello = (key, n, wants = "Attach") => word({ Hello: { version: "2", key, nonce: n, wants, name: "x", system: "x" } });
+const hello = (key, n, wants = "Attach") => word({ Hello: { version: "3", key, nonce: n, wants, name: "x", system: "x" } });
 const refusal = (heard) => heard.find((w) => w.Refused)?.Refused.why;
 const [imitated, unknown, early, old] = await Promise.all([
   (() => { const n = nonce(); return machine({ open: (ws) => ws.send(hello(victim, n)), word: (ws, w) => w.Challenge && ws.send(word({ Proof: { signature: liar.sign("machine", transcript(victim, n, w.Challenge.key, w.Challenge.nonce)) } })) }); })(),
@@ -260,7 +259,7 @@ async function fakeRelay(act, { first, origin } = {}) {
   });
   return { origin: `http://connect.localhost:${server.address().port}`, heard, close: () => { server.closeAllConnections(); server.close(); } };
 }
-const task = { Pair: { label: "x", ticket: "" } };
+const task = { Pair: { label: "x", ticket: "", device: "", jkt: "" } };
 const commands = async () => (await import("node:fs")).readFileSync(path.join(good.home, "commands"), "utf8").trim().split("\n").length;
 await me.open(`${target}/open`, { form: {} });
 const before = await commands();
@@ -283,7 +282,7 @@ check("a relay that did not prove itself cannot dismiss a machine", rude.heard.f
 check("a relay gives out no address but its own", c4.said.includes("not its own") && !c4.said.includes("Online") && c4.exitCode === null, c4.said);
 await Promise.all([stop(c3), stop(c4)]);
 rude.close(); elsewhere.close();
-const second = start(program, ["serve"], { PORT: "1", RELAY_DATA: r.data, RELAY_DOMAIN: r.domain, RELAY_KEY: "k".repeat(40) });
+const second = start(program, ["serve"], { PORT: "1", RELAY_DATA: r.data, RELAY_DOMAIN: r.domain, RELAY_KEY: "k".repeat(40), RELAY_SESSION_SECRET: nonce() });
 check("a second relay on the same volume does not start", await until(() => second.exitCode === 1, 14000) && second.said.includes("exactly one"), second.said);
 await stop(r.child);
 const swapped = await relay(program, app, { port: r.port });

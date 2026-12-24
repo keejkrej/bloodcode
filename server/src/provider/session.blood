@@ -4,7 +4,14 @@ namespace t3.provider
 
 /// Only the machine of the thread's driver is used; a pattern could not lend it out for changes.
 /// `instance` is the account it talks as: only that one can go on in its session.
-struct Machine { instance: str, conversation: str, is_codex: bool, codex: Codex, claude: Claude }
+struct Machine {
+    instance: str, conversation: str, is_codex: bool, codex: Codex, claude: Claude
+    /// What the running process was given: as the settings said, the servers with their variables
+    /// filled in, and what to tell about those that were left out.
+    tools: t3.config.AgentTools = t3.config.AgentTools {}
+    given: Vec<t3.config.AgentServer> = []
+    left_out: Vec<(str, ServerState)> = []
+}
 
 /// What a process was started with. A turn that needs something else needs another process.
 @derive(Eq, Show)
@@ -29,14 +36,17 @@ pub struct Host {
     pub patience: Patience = Patience {}
     /// Who has a thread open.
     viewers: Option<Viewers>
+    /// Which MCP servers did not start.
+    servers: ServerBoard
     priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
 }
 
 /// Commands waiting for each thread's worker. A thread has an entry while it has a worker.
 struct Boxes { waiting: Map<str, Vec<t3.core.ProviderCommand>>, closing: bool = false }
 
-pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None, move tools: Option<t3.tools.Toolbox> = .None, move viewers: Option<Viewers> = .None) -> Host {
-    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, tools, viewers, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
+pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None, move tools: Option<t3.tools.Toolbox> = .None, move viewers: Option<Viewers> = .None, move servers: Option<ServerBoard> = .None) -> Host {
+    let board = match move servers { .Some(b) => move b, .None => ServerBoard.new() }
+    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, tools, viewers, servers: move board, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
 }
 
 /// Whether `run_sessions` is ending, so that nothing else should make the server wait.
@@ -44,7 +54,8 @@ fn Host.is_closing(h: Host) -> bool { h.boxes.with_mutex({ mut b => b.closing })
 
 /// Call after `run_sessions` has returned.
 pub fn Host.close(move h: Host) {
-    let Host { events, guard, boxes, repos, scans, tools, viewers, .. } = move h
+    let Host { events, guard, boxes, repos, scans, tools, viewers, servers, .. } = move h
+    servers.release()
     match move repos { .Some(r) => r.release(), .None => {} }
     match move scans { .Some(s) => s.release(), .None => {} }
     match move tools { .Some(t) => t.release(), .None => {} }
@@ -170,12 +181,24 @@ fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> n
     let .Some(program) = find_binary(i.binary, host.around.path) else { return .Err("Could not find `${i.binary}`. Install it or set its path in settings.") }
     if !((try std.sys.Fs.exists(t.cwd)).ok() ?? false) { return .Err("The working directory ${t.cwd} does not exist.") }
     let args: Vec<str> = []
+    let sent = is_from_link(t)
     if i.driver == "codex" {
         args = ["app-server", "-c", "thread_unload_delay_secs=0"]
         for a in i.launch_args { args.push(a.clone()) }
+        if sent {
+            if i.launch_args.contains("--") { return .Err("The Codex launch arguments end before the restrictions for this linked folder can be applied.") }
+            args.append_cloned(codex_distrust(t.cwd))
+        }
     } else {
         args = claude_args(t)
         for a in i.launch_args { args.push(a.clone()) }
+        if sent {
+            if relative_argument(i.launch_args) is .Some(name) { return .Err("The launch argument $name of ${i.id} names a file in the thread's folder, whose files came from a linked machine without full access. Give the full path in settings, or give this thread full access.") }
+            if adds_servers(i.launch_args) { return .Err("The launch arguments of ${i.id} could start MCP servers in this folder from a linked machine without full access. Remove those arguments to continue.") }
+            if managed_servers() { return .Err(MANAGED_MCP) }
+            if !args.contains("--strict-mcp-config") { args.push("--strict-mcp-config") }
+            args.append_cloned(claude_own_settings())
+        }
     }
     let env = instance_env(i, host.around, host.home)
     .Ok((i.driver, Launch { instance: i.id.clone(), program, args, env, cwd: t.cwd.clone() }))
@@ -281,6 +304,9 @@ fn m_line(mut m: Machine, line: str, mut out: Out) { if m.is_codex { m.codex.lin
 
 fn m_start(host: Host, mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
     if !turn.conversation.is_empty() { m.conversation = turn.conversation.clone() }
+    if turn.folder == .Trusted { t3.vcs.trust_sent(turn.cwd) }
+    // A conversation that goes on was told already.
+    if (turn.resume.is_none() || turn.fork) && !m_busy(m) && is_from_link(turn) { claude_notice(mut out, "sent-folder:${turn.run_id}", SENT_NOTICE) }
     if !m.is_codex { m.claude.skills = named_skills(host, turn) }
     if m.is_codex { m.codex.start(turn.clone(), mut out) } else { m.claude.start(turn.clone(), image_blocks(turn.images), mut out) }
 }
@@ -292,7 +318,7 @@ fn named_skills(host: Host, turn: t3.core.StartTurn) -> Map<str, SkillTarget> ne
     if mentions(turn.prompt).is_empty() { return out }
     for i in load_instances(host.home, host.around.user_home) {
         if i.id != turn.instance_id { continue }
-        let place = t3.provider.skills.Place { user_home: host.around.user_home.clone(), cwd: turn.cwd.clone(), env: instance_env(i, host.around, host.home), launch_args: i.launch_args.clone(), managed: t3.provider.skills.managed_folder() }
+        let place = t3.provider.skills.Place { user_home: host.around.user_home.clone(), cwd: if is_from_link(turn) { "" } else { turn.cwd.clone() }, env: instance_env(i, host.around, host.home), launch_args: i.launch_args.clone(), managed: t3.provider.skills.managed_folder() }
         for raw in t3.provider.skills.claude_skills(place) {
             let s = t3.provider.js.parse(raw) ?? continue
             if !(t3.provider.js.opt_flag(s, "enabled") ?? true) || !(t3.provider.js.opt_flag(s, "userInvocable") ?? true) { continue }
@@ -329,6 +355,78 @@ fn m_unequip(host: Host, thread: str, mut m: Machine) {
     m.codex.access = .None
     m.claude.access = .None
     if host.tools is .Some(box) { box.revoke(thread) }
+    host.servers.left(thread)
+}
+
+/// The tools the settings now have for a turn. While they cannot be read there are no servers, and
+/// what was off stays off.
+fn tools_for(host: Host, t: t3.core.StartTurn, had: t3.config.AgentTools) -> t3.config.AgentTools needs { std.sys.Fs } {
+    t3.config.agent_tools(wire.Paths.under(host.home), t.project_id, t.tool_overrides, is_from_link(t)) ?? t3.config.AgentTools { skills_off: had.skills_off.clone(), own_off: had.own_off.clone() }
+}
+
+/// Whether a turn needs a process with other tools. Work in the background would end with this one,
+/// so it goes on until that is done.
+fn needs_other_tools(host: Host, m: Machine, t: t3.core.StartTurn, ms: u64) -> bool needs { std.sys.Fs } { !m_has_work(m, ms) && tools_for(host, t, m.tools) != m.tools }
+
+/// Gives the process about to start the user's MCP servers, and says what it must not load.
+fn m_serve(host: Host, turn: t3.core.StartTurn, mut m: Machine) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    m.tools = tools_for(host, turn, m.tools)
+    m.given.clear()
+    m.left_out.clear()
+    for (name, _) in m.tools.unavailable { m.left_out.push((name.clone(), .MissingCredential)) }
+    let known = host.around.vars.filter({ v => !agent_mark(v.0) })
+    known.push(("BLOODCODE_THREAD_ID", turn.thread_id.clone()))
+    let unknown = t3.config.variables_in(m.tools.servers).filter({ n => !agent_mark(n) && !known.any({ v => v.0 == n }) })
+    let shell = known.filter({ v => v.0 == "SHELL" }).map({ v => v.1.clone() })
+    for v in shell_variables(unknown, if shell.is_empty() { "" } else { shell[0].clone() }) { known.push((v.0.clone(), v.1.clone())) }
+    let now = std.sys.Clock.now() / 1_000_000
+    for s in m.tools.servers {
+        let (server, lacking) = t3.config.filled(s, known)
+        if !lacking.is_empty() { m.left_out.push((s.name.clone(), .Unset { names: std.text.join(lacking, " and ") })) }
+        else if host.servers.is_stalled(stall_key(turn.instance_id, server), now) { m.left_out.push((s.name.clone(), .Slow)) }
+        else { m.given.push(server) }
+    }
+    if m.is_codex {
+        m.codex.http_only = is_from_link(turn)
+        m.codex.servers = m.given.map({ s => (s.name.clone(), codex_server(s, turn.thread_id)) })
+        m.codex.skills_off = m.tools.skills_off.clone()
+        m.codex.own_off = m.tools.own_off.clone()
+    } else {
+        m.claude.servers = m.given.map({ s => (s.name.clone(), claude_server(s, turn.thread_id)) })
+        m.claude.skills_off = m.tools.skills_off.clone()
+    }
+}
+
+/// Passes on what the agent said of its MCP servers: to the provider list, and to the thread when one
+/// that T3 Code gave it is missing.
+fn tell_servers(host: Host, thread: str, project: str, run: str, mut m: Machine, mut out: Out) needs { std.sys.Fs } {
+    if m.left_out.is_empty() && out.servers.is_empty() { return }
+    for (name, state) in out.servers {
+        for s in m.given {
+            if s.name != name { continue }
+            if state == .Slow { host.servers.stall(stall_key(m.instance, s), out.ms) } else if state == .Ready { host.servers.unstall(stall_key(m.instance, s)) }
+        }
+    }
+    let all = m.left_out.clone()
+    all.append_cloned(out.servers)
+    m.left_out.clear()
+    out.servers.clear()
+    let settings = t3.config.load_settings(wire.Paths.under(host.home)).value
+    for (name, state) in all {
+        let report = ServerReport { thread: thread.clone(), instance: m.instance.clone(), name: name.clone(), defined_by: "agent", project: if project.is_empty() { .None } else { .Some(project.clone()) }, can_disable: !m.is_codex || !name.contains(".") }
+        let definition: Option<bool> = .None
+        for (blocked, scope) in m.tools.unavailable { if blocked == name { definition = .Some(scope) } }
+        if definition.is_some() && state != .MissingCredential { continue }
+        for s in m.tools.servers {
+            if s.name == name { definition = .Some(s.in_project) }
+        }
+        if definition is .Some(local) {
+            report.defined_by = if local { "project" } else { "settings" }
+            if !local { report.project = .None }
+            report.entry = t3.config.server_entry(settings, report.project, name)
+        }
+        if host.servers.report(report, state) && report.defined_by != "agent" && state != .Ready { claude_notice(mut out, "mcp-server:$run:$name", server_notice(name, state)) }
+    }
 }
 
 /// Runs one process from its first turn until it ends, idles out or no longer fits the next turn.
@@ -338,12 +436,14 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
         for a in m.claude.resume_args(first) { args.push(a.clone()) }
         m.claude.launched()
     }
+    m_serve(host, first, mut m)
+    if !m.is_codex { switch_off_for_claude(mut args, m.tools) }
     m_equip(host, thread, first.project_id, launch.instance, mut m)
     // Under this name only the tools of the credential just made are meant.
     if m.claude.access.is_some() { args.push("--allowedTools"); args.push(t3.tools.claude_allowed(first.runtime_mode)) }
     let env = launch.env.clone()
     // What the agent starts is told whose it is.
-    env.push("T3CODE_THREAD_ID=$thread")
+    env.push("BLOODCODE_THREAD_ID=$thread")
     let cmd = t3.platform.command_of(launch.program, args, env)
     cmd.cwd = launch.cwd.clone()
     match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
@@ -439,13 +539,14 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         }
         if !m_busy(m) && queue.len() > 0 {
             // A running process holds the whole conversation, so going back takes a new one.
-            if queue[0].resume_at.is_some() || queue[0].fork || !m.holds(queue[0]) || !fits(host, launch, queue[0]) || is_replaced(program) {
+            if queue[0].resume_at.is_some() || queue[0].fork || !m.holds(queue[0]) || !fits(host, launch, queue[0]) || needs_other_tools(host, m, queue[0], out.ms) || is_replaced(program) {
                 m_left(mut m, mut out)
                 deliver(host, thread, run, mut out)
                 return run
             }
             if (try queue.remove(0)).ok() is .Some(t) {
                 run = t.run_id.clone()
+                said = ""
                 if host.tools is .Some(box) { box.touch(thread, std.sys.Clock.wall().ns / 1_000_000) }
                 m_start(host, mut m, t, mut out)
             }
@@ -476,7 +577,9 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         }
         if (try child.read_stderr_within(mut errors, 0)).ok() is .Some(n) {
             if n > 0 {
-                said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096)
+                // Only Claude's resume diagnostics affect what the next turn can do. Never put
+                // the stream itself in an event. It can contain an entire MCP configuration.
+                if !m.is_codex { said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096) }
                 errors.clear()
             }
         }
@@ -506,12 +609,13 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             greeted = true
             if host.scans is .Some(s) { let _ = s.send(Scan { instance: first.instance_id.clone(), cwd: launch.cwd.clone(), again: true }) }
         }
+        tell_servers(host, thread, first.project_id, run, mut m, mut out)
         if out.events.len() > 0 || m_busy(m) || m_has_work(m, out.ms) { idle.stir(out.ms) }
         follow_files(host, launch.cwd, out)
         deliver(host, thread, run, mut out)
         // 4. When to give up on it.
         let why = ""
-        if !open { why = exit_reason(launch.program, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
+        if !open { why = exit_reason(m.is_codex, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
         if m_stopping(m) {
             if stop_since == 0 { stop_since = out.ms }
             if out.ms > stop_since + host.interrupt_limit_ms { why = "The provider did not stop in time." }
@@ -569,8 +673,10 @@ fn fits(host: Host, launch: Launch, t: t3.core.StartTurn) -> bool needs { std.sy
     } else { false }
 }
 
-fn exit_reason(program: str, said: str) -> str {
-    let name = t3.platform.file_name(program) ?? program.clone()
-    let t = said.trim()
-    if t.is_empty() { "$name stopped before finishing." } else { "$name stopped before finishing: $t" }
+/// Only fixed descriptions may reach the transcript, even for a diagnostic we recognize.
+fn exit_reason(codex: bool, said: str) -> str {
+    if codex { return "Codex stopped before finishing." }
+    if said.contains("No conversation found") { return "No conversation found. Claude Code could not resume this session." }
+    if said.contains("No message found with message.uuid") { return "Claude Code could not find the message to resume from." }
+    "Claude Code stopped before finishing."
 }

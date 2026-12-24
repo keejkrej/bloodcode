@@ -28,6 +28,9 @@ const REACHABILITY: u32 = 125
 const UNLINK: u32 = 126
 const PREFERENCES: u32 = 127
 const LIVE_ACTIVITY: u32 = 128
+const WAY: u32 = 140
+const WAY_JOIN: u32 = 141
+const WAY_LEAVE: u32 = 142
 
 /// The largest answer of these, a whole thread with its transcript.
 pub const AREA_RESPONSE_BYTES: u64 = 268_435_456
@@ -48,6 +51,9 @@ fn area_routes(mut b: httpd.RouterBuilder) fails { httpd.RouteConflict } {
     b.add_with_plan(.Post, "/api/connect/unlink", UNLINK, .Worker {})?
     b.add_with_plan(.Post, "/api/connect/preferences", PREFERENCES, .Worker {})?
     b.add_with_plan(.Post, "/api/connect/live-activity-preference", LIVE_ACTIVITY, .Worker {})?
+    b.add_with_plan(.Get, "/api/relay", WAY, .Worker {})?
+    b.add_with_plan(.Post, "/api/relay/join", WAY_JOIN, .Worker {})?
+    b.add_with_plan(.Post, "/api/relay/leave", WAY_LEAVE, .Worker {})?
     let methods = [httpd.Method.Get, httpd.Method.Post, httpd.Method.Put, httpd.Method.Delete, httpd.Method.Options, httpd.Method.Patch]
     for i in 0..6 { b.add_with_plan(methods[i], "/mcp", AGENT_TOOLS[i], .Worker {})? }
     // Reading and compressing the client's larger files would hold up everyone's requests elsewhere.
@@ -58,7 +64,7 @@ fn area_routes(mut b: httpd.RouterBuilder) fails { httpd.RouteConflict } {
 fn is_agent_route(id: u32) -> bool { id >= AGENT_TOOLS[0] && id <= AGENT_TOOLS[5] }
 
 /// Answers the routes of [[area_routes]], several at once. Only the sign-in waits for the shared state.
-pub layer Areas(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>): httpd.WorkerHandler needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, httpd.Client, httpd.HostLookup } {
+pub layer Areas(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>): httpd.WorkerHandler needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Clock, httpd.Client, httpd.HostLookup, std.tasks.Tasks } {
     fn handle(meta: httpd.RequestMeta, mut req: httpd.Request, _body: httpd.CompletedBody) -> httpd.Outcome {
         let accept = req.header("accept-encoding")
         if meta.route_id == CLIENT { return .Reply(client_file(files, (try std.bytes.to_str(req.path())).ok() ?? "/", req)) }
@@ -70,24 +76,25 @@ pub layer Areas(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.s
         }
         if meta.route_id == HEALTH || meta.route_id == MINT { return .Reply(relay_asks(live, meta.route_id, req)) }
         if is_agent_route(meta.route_id) {
-            let (shared, frames, home) = std.sync.Shared.with_mutex(live, |mut l| -> (Option<t3.rpc.Areas>, std.sync.Sink<t3.core.Frame>, t3.tools.Home) { (l.share_areas(), l.out.share(), t3.tools.Home { environment: l.setup.environment_id.clone(), about: l.environment(), db: l.setup.paths.db.clone(), paths: l.setup.paths.clone() }) })
+            let (shared, frames, home) = std.sync.Shared.with_mutex(live, |mut l| -> (Option<t3.rpc.Areas>, std.sync.Sink<t3.core.Frame>, t3.tools.Home) { (l.share_areas(), l.out.share(), t3.tools.Home { environment: l.setup.environment_id.clone(), about: l.environment(), db: l.setup.paths.db.clone(), paths: l.setup.paths.clone(), key: l.key.clone() }) })
             defer std.sync.Sink.release(move frames)
             return match move shared {
                 .None => .Reply(httpd.Response.empty(404))
                 .Some(areas) => {
-                    let reply = agent_tools(areas, home, frames, req, now)
+                    let reply = agent_tools(live, areas, home, frames, req, now)
                     t3.rpc.Areas.release(move areas)
                     .Reply(reply)
                 }
             }
         }
+        if meta.route_id == LINK_HISTORY || meta.route_id == LINK_ITEM { return .Reply(link_read(live, meta.route_id, req, now)) }
         let who: Result<t3.auth.Session, t3.auth.Refusal> = std.sync.Shared.with_mutex(live, |mut l| -> Result<t3.auth.Session, t3.auth.Refusal> { try session_of(l, req, now) })
         let session = match who { .Err(e) => return .Reply(not_signed_in(e, req)), .Ok(s) => s }
         let shared = std.sync.Shared.with_mutex(live, |mut l| -> Option<t3.rpc.Areas> { l.share_areas() })
         match move shared {
             .None => .Reply(httpd.Response.empty(404))
             .Some(areas) => {
-                let reply = if meta.route_id >= HEALTH { connect_route(live, areas.connect, meta.route_id, session, req) } else if meta.route_id == PROJECT_MUTATE { mutate_project(areas, session, req) } else if meta.route_id == PULL_DIFF { pull_diff(areas, session, req) } else { read_area(areas, session, req) }
+                let reply = if meta.route_id >= WAY { way_route(live, areas.way, meta.route_id, session, req, now) } else if meta.route_id >= HEALTH { connect_route(live, areas.connect, meta.route_id, session, req) } else if meta.route_id == PROJECT_MUTATE { mutate_project(areas, session, req) } else if meta.route_id == PULL_DIFF { pull_diff(areas, session, req) } else { read_area(areas, session, req) }
                 t3.rpc.Areas.release(move areas)
                 .Reply(packed(move reply, accept))
             }
@@ -95,15 +102,15 @@ pub layer Areas(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.s
     }
 }
 
-/// What T3 Code's own agents ask for. Their credential is no session of a client.
-fn agent_tools(areas: t3.rpc.Areas, home: t3.tools.Home, out: std.sync.Sink<t3.core.Frame>, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+/// What Bloodcode's own agents ask for. Their credential is no session of a client.
+fn agent_tools(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, home: t3.tools.Home, out: std.sync.Sink<t3.core.Frame>, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } {
     let method = match req.method() { .Get => "GET", .Post => "POST", .Delete => "DELETE", _ => "" }
     let ask = t3.tools.Ask {
-        method, host: req.header("host"), origin: req.header("origin"), authorization: req.header("authorization"), accept: req.header("accept")
+        method, host: req.header("host"), https: is_https(req), origin: req.header("origin"), authorization: req.header("authorization"), accept: req.header("accept")
         session: req.header("mcp-session-id"), version: req.header("mcp-protocol-version"), method_header: req.header("mcp-method"), name_header: req.header("mcp-name")
-        direct: req.header("t3-direct-tools").is_some(), body: (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
+        direct: req.header("t3-direct-tools").is_some(), mode_limit: req.header("t3-mode-limit"), sender: req.header("t3-sender-thread"), label: req.header("t3-link-label"), questions: req.header("t3-question-cursor"), body: (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
     }
-    let said = t3.tools.answer(areas, home, out, ask, now)
+    let said = t3.tools.answer(live, areas, home, out, ask, now)
     let reply = httpd.Response.text(said.status, said.body)
     for h in said.headers { reply = if h.0 == "content-type" { reply.with_content_type(h.1) } else { reply.with_header(h.0, h.1) } }
     reply

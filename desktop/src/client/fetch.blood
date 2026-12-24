@@ -51,16 +51,7 @@ fn exchange(o: Origin, path: str, req: http.ClientRequest) -> http.ClientRespons
 fn read_answer(mut s: http.Socket, most: u64, until: u64) -> http.ClientResponse
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError }
 {
-    let first = next_line(mut s, until)?
-    if first.len() < 12 || !first.starts_with("HTTP/1.") { fail .Refused { status: 0, why: "No T3 server answers there." } }
-    let status = std.num.parse_u64(first[9..12].clone()) ?? fail .Refused { status: 0, why: "No T3 server answers there." }
-    let out = http.ClientResponse { status: status.to_u16() }
-    for n in 0..200 {
-        let line = next_line(mut s, until)?
-        if line.len() == 0 { break }
-        let colon = place_of(line, ":") ?? continue
-        if n < 199 { let _ = try { out.headers.append(line[..colon].clone(), line[colon + 1..].trim())?; true } catch { _ => false } }
-    }
+    let out = read_head(mut s, until)?
     let body = std.bytes.Bytes.new()
     if (out.headers.get("transfer-encoding") ?? "").contains("chunked") {
         loop {
@@ -83,6 +74,22 @@ fn read_answer(mut s: http.Socket, most: u64, until: u64) -> http.ClientResponse
     out
 }
 
+fn read_head(mut s: http.Socket, until: u64) -> http.ClientResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+    let first = next_line(mut s, until)?
+    if first.len() < 12 || !(first.starts_with("HTTP/1.1 ") || first.starts_with("HTTP/1.0 ")) || !first.is_char_boundary(12) || (first.len() > 12 && first.byte(12) != 32) {
+        fail .Refused { status: 0, why: "No T3 server answers there." }
+    }
+    let status = std.num.parse_u64(first[9..12].clone()) ?? fail .Refused { status: 0, why: "No T3 server answers there." }
+    let out = http.ClientResponse { status: status.to_u16() }
+    for _ in 0..200 {
+        let line = next_line(mut s, until)?
+        if line.len() == 0 { return out }
+        let colon = place_of(line, ":") ?? fail broke_off()
+        out.headers.append(line[..colon].clone(), line[colon + 1..].trim()) ?? fail broke_off()
+    }
+    fail broke_off()
+}
+
 fn next_line(mut s: http.Socket, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
     let line: Option<str> = s.read_line_str(16_384, until) ?? fail broke_off()
     line ?? fail broke_off()
@@ -98,12 +105,119 @@ fn read_exactly(mut s: http.Socket, mut body: std.bytes.Bytes, size: u64, most: 
     }
 }
 
+/// Tells a machine's thread about one of its jobs.
+fn came(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, c: Came) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        let i = h[0].slot(slot) ?? return
+        // Only the last word on how far one is counts.
+        let list = std.mem.replace(mut h[0].slots[i].came, [])
+        if !c.over { list.retain(|x| x.over || x.id != c.id) }
+        list.push(c.clone())
+        h[0].slots[i].came = move list
+        ring_raw(h[0].slots[i].wake)
+    })
+}
+
+/// How long a file may stand still on its way, and how often it is said how far it is.
+const STILL_NS: u64 = 30_000_000_000
+const TOLD_NS: u64 = 200_000_000
+
+/// Writes what `job.path` answers to `job.to` as it comes. The file appears there once it is whole.
+fn fetch_file(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, url: str, job: Job) -> (u16, str)
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
+{
+    let o = Origin.parse(url) ?? return (0, "This address may not be used.")
+    let s: http.Socket = try {
+        let fd = open_tcp(o)?
+        if o.secure { secured(move fd, o, std.sys.Clock.now() + STILL_NS)? } else { try { http.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
+    } catch { e => return (0, e.message()) }
+    let said: Result<u16, str> = try {
+        let until = std.sys.Clock.now() + STILL_NS
+        s.write_all(std.bytes.of_str("GET ${job.path} HTTP/1.1\r\nhost: ${o.authority()}\r\naccept-encoding: identity\r\nconnection: close\r\n\r\n"), until)?
+        s.flush(until)?
+        let head = read_head(mut s, until)?
+        if head.status != 200 { .Err(if head.status == 404 { "The file is not there any more, or it may not be read." } else { "The server answered ${head.status}." }) }
+        else { copy_body(hub, slot, job, mut s, head)?; .Ok(head.status) }
+    } catch {
+        DialError.Refused { why, .. } => .Err(why)
+        std.sys.IoError { .. } => .Err("It did not come whole, or could not be written to ${job.to}.")
+        _ => .Err("The T3 server broke off its answer.")
+    }
+    s.close()
+    match said { .Ok(status) => (status, ""), .Err(why) => (0, why) }
+}
+
+fn copy_body(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: http.Socket, head: http.ClientResponse)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { DialError, std.sys.IoError, tls.Error }
+{
+    let out = std.sys.AtomicFile.create(job.to, 0o600)?
+    let whole = try { pour(hub, slot, job, mut s, head, mut out)?; "" } catch { std.sys.IoError { .. } => "It did not come whole, or could not be written to ${job.to}.", DialError.Refused { why, .. } => why, _ => "The T3 server broke off its answer." }
+    if whole != "" { out.abort(); fail .Refused { status: 0, why: whole } }
+    out.commit()?
+}
+
+fn pour(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: http.Socket, head: http.ClientResponse, mut out: std.sys.AtomicFile)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { DialError, std.sys.IoError, tls.Error }
+{
+    // EOF alone cannot distinguish a whole file from a broken connection.
+    let size = download_size(head)?
+    let chunked = size is .None
+    let (got, told): (u64, u64) = (0, std.sys.Clock.now())
+    // What is left of the piece that is being read, of the whole file when it is not cut up.
+    let left: u64 = size ?? 0
+    loop {
+        if std.tasks.scope_cancelled() { fail broke_off() }
+        let until = std.sys.Clock.now() + STILL_NS
+        if chunked && left == 0 {
+            left = chunk_size(next_line(mut s, until)?) ?? fail broke_off()
+            if left == 0 {
+                // The last chunk ends with a complete trailer section, even when it is empty.
+                read_trailers(mut s, until)?
+                break
+            }
+        } else if left == 0 { break }
+        let buf = std.bytes.Bytes.new()
+        let most: u64 = std.num.min(left, 262_144)
+        let n = s.read(mut buf, most, until)?
+        if n == 0 { fail broke_off() }
+        out.write_all(buf.view_of())?
+        got += n
+        left = left.saturating_sub(n)
+        if chunked && left == 0 && next_line(mut s, until)? != "" { fail broke_off() }
+        let now = std.sys.Clock.now()
+        if now >= told + TOLD_NS { told = now; came(hub, slot, Came { id: job.id, over: false, got, size: size ?? 0 }) }
+    }
+    came(hub, slot, Came { id: job.id, over: false, got, size: got })
+}
+
+/// One unambiguous length, or None for chunked transfer. A partial response cannot replace a file.
+fn download_size(head: http.ClientResponse) -> Option<u64> fails { DialError } {
+    let lengths = head.headers.get_all("content-length")
+    let transfers = head.headers.get_all("transfer-encoding")
+    if head.headers.contains("content-range") { fail broke_off() }
+    for coding in head.headers.get_all("content-encoding") { if std.text.ascii_lower_str(coding) != "identity" { fail broke_off() } }
+    if transfers.len() == 1 && lengths.len() == 0 && std.text.ascii_lower_str(transfers[0]) == "chunked" { return .None }
+    if transfers.len() != 0 || lengths.len() != 1 { fail broke_off() }
+    for b in std.bytes.of_str(lengths[0]) { if b < 48 || b > 57 { fail broke_off() } }
+    .Some(std.num.parse_u64(lengths[0]) ?? fail broke_off())
+}
+
+fn read_trailers(mut s: http.Socket, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+    for _ in 0..200 {
+        let line = next_line(mut s, until)?
+        if line == "" { return }
+        if !line.contains(":") { fail broke_off() }
+    }
+    fail broke_off()
+}
+
 /// The size at the start of a chunk's line.
 fn chunk_size(line: str) -> Option<u64> {
     let n: u64 = 0
     let any = false
     for b in std.bytes.of_str(line) {
-        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() } else if b >= 97 && b <= 102 { (b - 87).to_u64() } else if b >= 65 && b <= 70 { (b - 55).to_u64() } else { break }
+        if b == ';' { break }
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() } else if b >= 97 && b <= 102 { (b - 87).to_u64() } else if b >= 65 && b <= 70 { (b - 55).to_u64() } else { return .None }
         if n > 0xffff_ffff { return .None }
         n = n * 16 + d
         any = true
@@ -119,7 +233,7 @@ test "only addresses of the IPv6 kind take our own way" {
     assert six("https://a.example/[::1]") is .None && six("http://127.0.0.1:1/") is .None && six("http://[2001:db8::1]/") is .None
 }
 
-test "chunk sizes are read, whatever follows them" {
+test "chunk sizes allow extensions after a semicolon" {
     assert chunk_size("1a;x=1") == .Some(26) && chunk_size("0") == .Some(0) && chunk_size("FF") == .Some(255) && chunk_size("") is .None && chunk_size("zz") is .None && chunk_size("ffffffffffffffffff") is .None
 }
 

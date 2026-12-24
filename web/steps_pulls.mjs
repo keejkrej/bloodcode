@@ -33,7 +33,7 @@ export function prepare({ root, home, agent }) {
   const kept = Object.fromEntries(["USER", "LOGNAME", "LANG", "LC_ALL"].filter((n) => process.env[n]).map((n) => [n, process.env[n]]))
   return {
     repo: app,
-    env: { ...kept, T3CODE_HOME: home, DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", ...extra },
+    env: { ...kept, T3CODE_HOME: home, BLOODCODE_HOME: home, DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", ...extra },
     settings: { textGenerationModelSelection: { instanceId: "codex", model: "stand-in" }, providerInstances: { codex: { driver: "codex", enabled: true }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: claude } } } },
     more: { requests, git, change, head },
   }
