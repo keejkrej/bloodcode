@@ -43,7 +43,7 @@ export default async (t) => {
   const id = (await (await fetch(`${more.two.url}/.well-known/t3/environment`)).json()).environmentId
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the page opens with the server it came from")) return
+  if (!say(await wait("Add project", { role: "button" }), "the page opens with the server it came from")) return
   await t.words()
   // High enough for all of the page about machines.
   await page.size(1200, 1900, 1, false); await sleep(300)

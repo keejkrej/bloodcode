@@ -7,7 +7,7 @@ export default async (t) => {
   const inside = async (w, h) => (await t.js("[innerWidth, innerHeight, document.querySelector('canvas').clientWidth].join()")) === `${w},${h},${w}` && (await t.seen("Message")).some((n) => n.x >= 0 && n.x + n.w <= w && n.y + n.h <= h)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
   await words()
 

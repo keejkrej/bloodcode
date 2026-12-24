@@ -48,7 +48,7 @@ export default async (t) => {
   const efforts = async () => (await seen(/^Reasoning: /)).map((n) => n.label)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
 
   // A new thread, before its first message.

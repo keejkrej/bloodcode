@@ -4,7 +4,7 @@ export default async (t) => {
   const send = async (text) => { await press("Message"); await type(text); await reads(new RegExp(text.slice(0, 8).replace("/", "/ ?"))); await key("Enter") }
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
 
   await send("AGENT needle")
