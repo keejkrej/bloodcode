@@ -39,7 +39,13 @@ Remove-Item "$Out\secrets-check.*" -ErrorAction SilentlyContinue
 
 # ---- The app's own check in a window that is seen, with the demo's data
 $shots = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'self-test')).FullName
-Save-Screen "$shots\drop.png" # The file it lets go over the window.
+# The file it lets go over the window, orange so that swapped colors are seen.
+$sheet = [Drawing.Bitmap]::new(300, 200)
+$ink = [Drawing.Graphics]::FromImage($sheet)
+$ink.Clear([Drawing.Color]::FromArgb(240, 120, 20))
+$ink.Dispose()
+$sheet.Save("$shots\drop.png", [Drawing.Imaging.ImageFormat]::Png)
+$sheet.Dispose()
 $env:BLOODCODE_TEST_SEEN = '1'
 $p = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$shots`"", '--base-dir', "`"$Out\home\self-test`"" -PassThru -RedirectStandardOutput "$Out\self-test.out" -RedirectStandardError "$Out\self-test.log"
 $null = $p.Handle
@@ -49,7 +55,7 @@ if (-not $p.HasExited) { $p.Kill(); Say 'the self-test ends' $false }
 $p.WaitForExit()
 $told = @(Get-Content -LiteralPath "$Out\self-test.log")
 $told | Write-Output
-Say "the self-test: $(@($told -match '^ok ').Count) points" ($p.ExitCode -eq 0 -and @($told -match '^ok ').Count -ge 18 -and -not ($told -match '^FAIL'))
+Say "the self-test: $(@($told -match '^ok ').Count) points" ($p.ExitCode -eq 0 -and @($told -match '^ok ').Count -ge 19 -and -not ($told -match '^FAIL'))
 
 # On a computer in use it must not come into view.
 $quiet = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'home\unseen')).FullName
@@ -60,7 +66,7 @@ Save-Screen "$Out\0-unseen.png"
 if (-not $p.WaitForExit(60000)) { $p.Kill() }
 $told = @(Get-Content -LiteralPath "$Out\unseen.log")
 $told | Select-Object -First 3
-Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok the window is out of sight'))
+Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok +the window is out of sight'))
 
 # ---- The real window with its server
 $env:BLOODCODE_HOME = "$Out\home\real"
