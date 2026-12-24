@@ -5,14 +5,20 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { open, sleep } from "./chrome.mjs"
 
-const [t3, port, out, client, home, repo] = process.argv.slice(2)
+const [t3, port, out, client, home, firstRepo] = process.argv.slice(2)
+// `STEPS` names another file, to try something out. It may bring its own repository, settings and
+// environment for the server, as when `gh` has to be a stand-in.
+const plan = await import(process.env.STEPS ?? "./steps.mjs")
+const own = plan.prepare?.({ root: dirname(firstRepo), home, agent: join(dirname(fileURLToPath(import.meta.url)), "../desktop/src/shell/stand_in_claude.mjs") }) ?? {}
+const repo = own.repo ?? firstRepo
 const origin = `http://127.0.0.1:${port}`
 const agent = join(dirname(fileURLToPath(import.meta.url)), "../desktop/src/shell/stand_in_claude.mjs")
 writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
   defaultRuntimeMode: "approval-required",
   providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: agent } } },
+  ...own.settings,
 }))
-const env = { ...process.env, T3CODE_CLIENT_DIR: client }
+const env = { ...(own.env ?? process.env), T3CODE_CLIENT_DIR: client }
 
 let server = null, away = false
 // Also when this process ends in the middle, as when nobody reads its output any more.
@@ -78,8 +84,7 @@ try {
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
   const steps = { page, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
-  // `STEPS` names another file, to try something out.
-  await (await import(process.env.STEPS ?? "./steps.mjs")).default(steps)
+  await plan.default({ ...steps, ...own.more })
 
   const errors = page.errors.filter((e) => !(away && /ERR_CONNECTION_REFUSED/.test(e)))
   say(errors.length === 0, `the page had no errors${errors.length ? `: ${[...new Set(errors)].slice(0, 5).join(" | ").slice(0, 600)}` : ""}`)
