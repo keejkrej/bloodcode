@@ -145,6 +145,10 @@ All of the program's names are in `wire/src/identity.blood`. `pair` without
 
 Each of these is refused with a message or an error, except where noted.
 
+- Storage clean-up deletes old browser captures and rotated logs (`server/src/care`). It never removes a worktree:
+  a thread whose worktree is gone could not go on yet. The report says so when such a rule is on.
+- Diagnostics: no traces, no battery or lock state, read and write figures only on Linux, and no processes on Windows.
+  Only program names are sent, as arguments can hold secrets.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
 - IPv6 listeners.

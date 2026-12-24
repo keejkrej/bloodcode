@@ -31,7 +31,7 @@ export default async (t) => {
   const act = async (item) => { await press("Actions for Tidy up"); await wait(item); await press(item) }
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
 
   // Tall enough for the whole form.

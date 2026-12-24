@@ -53,7 +53,7 @@ export default async (t) => {
   })()`)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the page opens with the server it came from")) return
+  if (!say(await wait("Add project", { role: "button" }), "the page opens with the server it came from")) return
   await t.words()
 
   await environments()

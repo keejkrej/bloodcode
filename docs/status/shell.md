@@ -235,7 +235,10 @@ be opened without signing in. The account connects other machines and lists thos
   dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
   font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
   entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, storage clean-up, default actions, and one change for all environments at once.
+  hosts and issue trackers, clean-up rules for worktrees, default actions, and one change for all environments at once.
+- Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
+  server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
+  About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.
