@@ -64,6 +64,6 @@ if (args.includes("-p")) {
     else if (text.includes("question")) ask("AskUserQuestion", { questions: [{ question: "Which colour?", header: "Colour", multiSelect: false, options: [{ label: "Green", description: "Like grass" }, { label: "Blue", description: "Like the sea" }] }] }, (yes, answer) => end(`You chose ${Object.values(answer.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`));
     else if (text.includes("wait")) say(message("assistant", [{ type: "text", text: "Waiting until you stop me." }]));
     else if (text.includes("long")) end(Array.from({ length: 60 }, (_, i) => `Paragraph ${i + 1} of the long answer, with **some** \`code\` in it.`).join("\n\n"));
-    else end("Hello from the stand-in agent.");
+    else end(`Hello from the stand-in agent. You wrote: ${text}`);
   });
 }

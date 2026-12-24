@@ -12,6 +12,7 @@ SRC=mobile/android OUT=out/mobile/android APK=out/mobile/bloodcode.apk
 mkdir -p "$OUT/lib/arm64-v8a" "$OUT/classes"
 
 blood build mobile --emit cdylib --target android-arm64 -o "$OUT/lib/arm64-v8a/libt3mobile.so" --db .blood/android
+"$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm -D --defined-only "$OUT/lib/arm64-v8a/libt3mobile.so" | grep -q " T JNI_OnLoad$" || { echo "the library does not export JNI_OnLoad" >&2; exit 1; }
 "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-debug "$OUT/lib/arm64-v8a/libt3mobile.so"
 
 "$TOOLS/aapt2" compile --dir $SRC/res -o "$OUT/res.zip"

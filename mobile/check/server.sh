@@ -19,7 +19,9 @@ cat > "$HOME_DIR/userdata/settings.json" <<J
 J
 SERVER=
 start_server() {
-    "$T3" serve --host 127.0.0.1 --port "$PORT" --base-dir "$HOME_DIR" --no-browser "$REPO" >/dev/null 2>&1 &
+    # An agent must not inherit the address of whatever runs this check.
+    env -i PATH="$PATH" HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" T3CODE_HOME="$HOME_DIR" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 \
+        CLAUDE_CONFIG_DIR="$HOME_DIR/claude" CODEX_HOME="$HOME_DIR/codex" "$T3" serve --host 127.0.0.1 --port "$PORT" --base-dir "$HOME_DIR" --no-browser "$REPO" >/dev/null 2>&1 &
     SERVER=$!
     for _ in $(seq 100); do curl -fso /dev/null "http://127.0.0.1:$PORT/api/auth/session" && return; sleep 0.1; done
     echo "the server did not start" >&2; exit 1

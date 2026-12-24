@@ -157,9 +157,9 @@ static jbyteArray app_take(JNIEnv *e, jclass c, jlong h) {
     return a;
 }
 
-JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *v, void *reserved) {
-    (void)reserved;
-    vm = v;
+// Blood 0.0.20 only exports what Blood itself exports, so JNI_OnLoad is in `src/android.blood`.
+int32_t t3m_android_load(uint64_t v) {
+    vm = (JavaVM *)(uintptr_t)v;
     JNIEnv *e;
     if ((*vm)->GetEnv(vm, (void **)&e, JNI_VERSION_1_6) != JNI_OK) return JNI_ERR;
     jclass p = (*e)->FindClass(e, "dev/bloodcode/phone/Painter"), n = (*e)->FindClass(e, "dev/bloodcode/phone/Native");
