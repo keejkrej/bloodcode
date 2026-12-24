@@ -1,0 +1,95 @@
+/// A Mac server can lose its PTY masters before the guard sees EOF. A terminal's
+/// other groups still have its session ID even if the shell has already exited.
+namespace t3.provider
+
+pub const GUARD_COMMAND: str = "__guard"
+
+@derive(Copy, Eq, Show)
+@repr(C)
+struct GuardProcess { pid: i32, parent: i32, group: i32, session: i32, born: u64 }
+
+shareable extern service GuardSys {
+    @target(os = "macos")
+    fn parent() -> i32 = "bc_guard_parent";
+    @target(os = "macos")
+    fn info(pid: i32, mut item: GuardProcess) -> i32 = "bc_guard_info";
+    @target(os = "macos")
+    fn pids(@ptr mut list: [i32], count: i32, @ptr leaders: [i32], n: i32) -> i32 = "bc_guard_pids";
+    @target(os = "macos")
+    fn signal(leader: GuardProcess, job: GuardProcess, sig: i32) -> i32 = "bc_guard_signal";
+}
+
+fn guard_process(pid: i32) -> Option<GuardProcess> needs { GuardSys } {
+    if std.os.target() is .MacOs {
+        let item = GuardProcess { pid: 0, parent: 0, group: 0, session: 0, born: 0 }
+        if GuardSys.info(pid, mut item) == 1 { return .Some(item) }
+    }
+    .None
+}
+
+/// Read only registrations from this server, while the registered child is
+/// still its own group leader. A second registration replaces a retired PID.
+fn guard_line(mut live: Vec<GuardProcess>, parent: i32, line: str) needs { GuardSys } {
+    if line.len() < 3 || (!line.starts_with("+ ") && !line.starts_with("- ")) { return }
+    let n = std.num.parse_i64(line[2..].trim()) ?? return
+    if n <= 1 || n > 2_147_483_647 { return }
+    let pid = n.to_i32()
+    live.retain(|p| p.pid != pid)
+    if !line.starts_with("+ ") { return }
+    let p = guard_process(pid) ?? return
+    if p.parent == parent && p.group == pid && p.born > 0 { live.push(p) }
+}
+
+fn guarded_by(leader: GuardProcess, job: GuardProcess) -> bool {
+    if job.pid == leader.pid { return job.born == leader.born && job.group == leader.group && job.session == leader.session }
+    // Providers and fetches own only their process group. A PTY starts a new session.
+    job.born >= leader.born && job.session == leader.session && (job.group == leader.group || leader.session == leader.pid)
+}
+
+/// Snapshot the survivors once. Escalate only against that same set, rechecking
+/// identity and session membership immediately before each individual signal.
+fn stop_guarded(live: Vec<GuardProcess>) needs { GuardSys, std.sys.Clock } {
+    if live.is_empty() { return }
+    if std.os.target() is .MacOs {
+        let scratch: Vec<i32> = [0]
+        let leaders = live.map({ p => p.pid })
+        let capacity = GuardSys.pids(mut scratch, 0, leaders, leaders.len().to_i32()) + 64
+        let ids: Vec<i32> = Vec.filled(capacity.to_u64(), 0)
+        let count = GuardSys.pids(mut ids, capacity, leaders, leaders.len().to_i32())
+        let sent: Vec<(GuardProcess, GuardProcess)> = []
+        for i in 0..count.to_u64() {
+            let job = guard_process(ids[i]) ?? continue
+            for leader in live {
+                if !guarded_by(leader, job) { continue }
+                let sig: i32 = if leader.session == leader.pid { 1 } else { 15 }
+                if GuardSys.signal(leader, job, sig) == 1 { sent.push((leader, job)) }
+                break
+            }
+        }
+        if sent.is_empty() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        for (leader, job) in sent { let _ = GuardSys.signal(leader, job, 9) }
+    }
+}
+
+/// Private entry point of this server's guard. No PIDs come from command-line arguments.
+pub fn watch_server() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        provide { GuardSys } {
+            let parent = GuardSys.parent()
+            if parent <= 1 { return 1 }
+            let live: Vec<GuardProcess> = []
+            loop {
+                let line = std.bytes.Bytes.new()
+                while line.len() < 32 {
+                    let n = std.sys.Stdio.read_in_max(mut line, 1) ?? return 1
+                    if n == 0 { stop_guarded(live); return 0 }
+                    if line.view_of()[line.len() - 1] == 10 { break }
+                }
+                if line.len() == 32 { return 1 }
+                guard_line(mut live, parent, line.into_str_lossy())
+            }
+        }
+    }
+    1
+}
