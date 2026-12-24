@@ -143,20 +143,30 @@ BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 # Blood builds for Microsoft's names and calling rules, which mingw-w64 shares on this processor. C files
 # are compiled the GNU way, as these headers want it, and a link gets the libraries and start-up code. Clang's own
 # headers have three instructions of no use here in assembly too; their include guards leave those out.
+# Blood's Direct3D code draws 4096 triangles and as many strokes a frame and drops the rest in silence. Icons and round
+# corners are made of them, so a long sidebar needs more: this raises both (desktop/src/shell/frame_tests.blood counts).
 # For a windowed program BLOODCODE_WINDOWS_SUBSYSTEM is windows, and the compiled resource BLOODCODE_WINDOWS_RES
 # takes the place of the one that Blood makes, which has neither an icon nor our version.
 cat > "$work/root/bin/clang" <<W
 #!/bin/sh
 case " \$* " in
     *" -c "*.[ci]" "|*" -E "*.c" ")
-        n=\$#
+        n=\$# own=
         while [ \$n -gt 0 ]; do
             a=\$1; shift; n=\$((n - 1))
-            case "\$a" in --target=*) a=--target=x86_64-w64-windows-gnu ;; esac
+            case "\$a" in
+                --target=*) a=--target=x86_64-w64-windows-gnu ;;
+                */win/d3d12_win.c)
+                    own=\$(mktemp -d) || exit 1
+                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/' "\$a" > "\$own/d3d12_win.c" || exit 1
+                    [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
+                    set -- "\$@" -iquote "\${a%/*}"; a=\$own/d3d12_win.c ;;
+            esac
             set -- "\$@" "\$a"
         done
-        exec '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
-            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H "\$@" ;;
+        '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
+            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H "\$@"
+        code=\$?; [ -z "\$own" ] || rm -rf "\$own"; exit \$code ;;
     *" -fuse-ld=lld "*)
         if [ -n "\${BLOODCODE_WINDOWS_RES:-}" ]; then
             res=
