@@ -1,6 +1,6 @@
 // What a person does on their first visit, on a wide window, a narrow one and a phone.
 export default async (t) => {
-  const { page, say, wait, words, reads, press, shot, key, type, sleep } = t
+  const { page, say, wait, words, reads, lost, press, shot, key, type, sleep } = t
   const kept = () => t.js("location.href + document.title + JSON.stringify({ ...localStorage, ...sessionStorage })")
   const send = async (text) => { await press("Message"); await type(text); await reads(new RegExp(text.slice(0, 8))); await key("Enter") }
 
@@ -34,17 +34,18 @@ export default async (t) => {
 
   await send("QUESTION")
   say(await reads(/Which color\?/), "a question appears")
-  await press("Blue", "button")
   await shot("question")
+  await press("Blue", "button")
   if ((await t.seen("Submit answer", "button")).length) await press("Submit answer", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
   await t.stop()
-  say(await reads(/Disconnected|Reconnecting|Not connected/i), "a server that goes away is noticed")
+  say(await reads(/disconnected/), "a server that goes away is noticed")
   await press("Message"); await type("WRITE back.txt third"); await shot("cut")
   await t.start()
-  await reads(/WRITE back/); await sleep(1500); await key("Enter")
-  say(await t.fileComes("back.txt", "third"), "it connects again by itself, and the message kept in the composer can be sent")
+  say(await lost(/disconnected|Offline|Connecting/), "it connects again by itself")
+  await press("Message"); await key("Enter")
+  say(await t.fileComes("back.txt", "third"), "the message written meanwhile can be sent")
   say(await reads(/Wrote back\.txt\./), "and the answer appears")
 
   await page.go(t.origin)
@@ -55,5 +56,6 @@ export default async (t) => {
   await page.size(760, 620); await sleep(500)
   say(await inside(760, 620), "everything fits a window of 760 by 620"); await shot("small")
   await page.size(390, 844, 3, true); await sleep(500)
-  say(await inside(390, 844), "and a phone"); await shot("phone"); await t.dump()
+  say(await inside(390, 844), "and a phone"); await shot("phone")
+  await press("Toggle sidebar"); say(await wait("Close sidebar"), "where the threads slide in"); await shot("phone-threads"); await t.dump()
 }

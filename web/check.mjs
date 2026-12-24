@@ -14,7 +14,7 @@ writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
 }))
 const env = { ...process.env, T3CODE_CLIENT_DIR: client }
 
-let server = null
+let server = null, away = false
 const listening = async () => { try { return (await fetch(`${origin}/.well-known/t3/environment`)).ok } catch { return false } }
 async function start() {
   const log = openSync(join(home, "server.log"), "a")
@@ -23,12 +23,15 @@ async function start() {
   throw new Error("the server did not start; see server.log in the home")
 }
 async function stop() {
-  if (!server) return
-  const gone = new Promise((r) => server.on("exit", r))
-  server.kill("SIGTERM")
-  await Promise.race([gone, sleep(8000).then(() => server?.kill("SIGKILL"))])
-  await gone
+  const old = server
   server = null
+  away = true
+  if (!old || old.exitCode !== null) return
+  const gone = new Promise((r) => old.on("exit", r))
+  old.kill("SIGTERM")
+  const slow = setTimeout(() => old.kill("SIGKILL"), 8000)
+  await gone
+  clearTimeout(slow)
 }
 
 let failed = 0
@@ -49,6 +52,11 @@ try {
     return null
   }
   // The conversation's words are drawn, not told; the painter notes them when asked to.
+  const lost = async (want, ms = 20000) => {
+    // Between two tries it is gone for a moment too.
+    for (let end = Date.now() + ms, n = 0; Date.now() < end; await sleep(100)) { n = want.test(await words()) ? 0 : n + 1; if (n === 5) return true }
+    return false
+  }
   const words = () => js("(t3page.host.painter.read ??= [], t3page.host.painter.read.join(' '))")
   const reads = async (want, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) if (want.test(await words())) return true; console.log(`     it reads: ${(await words()).slice(0, 700)}`); return false }
   const press = async (want, role) => {
@@ -63,12 +71,12 @@ try {
   const dump = async () => writeFileSync(join(out, "screen.json"), JSON.stringify(await nodes(), null, 1))
   const file = (name) => { const p = join(repo, name); return existsSync(p) ? readFileSync(p, "utf8").trim() : "" }
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
-  const steps = { page, js, mouse, key, type, nodes, seen, wait, press, words, reads, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
+  const steps = { page, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
   // `STEPS` names another file, to try something out.
   await (await import(process.env.STEPS ?? "./steps.mjs")).default(steps)
 
-  const errors = page.errors.filter((e) => !(steps.down && /ERR_CONNECTION|WebSocket connection to/.test(e)))
+  const errors = page.errors.filter((e) => !(away && /ERR_CONNECTION_REFUSED/.test(e)))
   say(errors.length === 0, `the page had no errors${errors.length ? `: ${[...new Set(errors)].slice(0, 5).join(" | ").slice(0, 600)}` : ""}`)
   const other = page.requests.filter((u) => !/^(data|blob|about):/.test(u) && new URL(u).host !== `127.0.0.1:${port}`)
   say(other.length === 0, `nothing was asked of another address${other.length ? `: ${other.slice(0, 3)}` : ""}`)

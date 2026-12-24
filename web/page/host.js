@@ -117,6 +117,12 @@ export class Host {
     new ResizeObserver(resized).observe(this.canvas.parentElement)
     const watchScale = () => matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change", () => { resized(); watchScale() }, { once: true })
     watchScale()
+    // A phone's keyboard covers the page's lower part, which then has to do with less.
+    if (TOUCH && window.visualViewport) {
+      const room = () => { this.canvas.parentElement.style.bottom = `${Math.max(0, innerHeight - visualViewport.height - visualViewport.offsetTop)}px` }
+      on(visualViewport, "resize", room)
+      on(visualViewport, "scroll", room)
+    }
 
     let finger = null, hold = 0, glide = 0
     on(this.canvas, "pointerdown", (e) => {
