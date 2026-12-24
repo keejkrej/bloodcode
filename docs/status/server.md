@@ -52,9 +52,10 @@ Each of these is refused with a message or an error, except where noted.
 - Large request heads. pkg/http allows 32 header fields and 8 KiB, both fixed, and answers 431 above
   that; the official server still read a head of 15 kB. A made-up worst case, a Chrome `fetch` with
   DPoP, tracing and the fields Cloudflare's tunnel adds, has 31 fields. A few more would be refused.
-- The self-hosted relay's hook-up. `Setup.relay_key` is what its connector must send as
-  `X-T3-Relay`; nothing sets it yet, so any request to the API, `/ws` or `/mcp` with that header gets 400. The
-  web client's files do not look at it. Tested in unit tests only.
+- Running the self-hosted relay's connector inside the server. It is optional: `t3-relay` runs beside
+  the server and needs none of this. `Setup.relay_key` is what an inner connector would send as
+  `X-T3-Relay`; nothing sets it, so a request to the API, `/ws` or `/mcp` with that header gets 400.
+  The web client's files do not look at it. Tested in unit tests only.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
@@ -77,6 +78,10 @@ Each of these is refused with a message or an error, except where noted.
 - `server/src/rpc/areas.blood` offers RPC calls to each area's `handle`, and `server/src/http/areas.blood` does the same for `/api/…`.
 - A handler that streams also gets the tag `t3.core.CANCEL` when a client drops a request or leaves.
 - After load the client still asks for `subscribeProjectClones`, `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
+- `t3-relay` runs beside the server and relies on: `pid`, `port` and `serverVersion` in
+  `userdata/server-runtime.json`; `credential` in what `t3 auth pairing create --json --ttl 5m
+  --label X --base-dir DIR` prints; and requests that arrive from 127.0.0.1 with the public name as
+  Host and `X-Forwarded-For/-Host/-Proto`, which are listed under the forwarded address, IPv4 or IPv6.
 
 ## Running the checks
 
