@@ -151,5 +151,5 @@ no trash, port list or "open in editor" on any system yet, so there was nothing 
 first time it downloads mingw-w64's free headers and import libraries from Debian's snapshot archive,
 pinned in `sysroot-windows.sh`. The program needs only DLLs that are part of Windows 10 and 11.
 
-It has never been run. How to build it on Windows, how to check it there, what to try first and what is
+It has never been run. `tools/platforms/windows-bundle.sh` makes the folder for a first run there. How to build it on Windows, how to check it there, what to try first and what is
 missing is in [WINDOWS.md](WINDOWS.md).

@@ -1,8 +1,8 @@
 # The server on Windows x64: handover
 
 State on 2026-12-24. All of this was written on a Mac. `t3.exe` builds and links there, and
-**it was never run**, nor were the PowerShell scripts. This page is for the person or agent who starts with
-a checkout on a real Windows machine.
+**it was never run**, nor were the PowerShell scripts. This page is for the person or agent who tries it
+on a real Windows machine.
 
 ## Leave the T3 Code in use alone
 
@@ -14,63 +14,59 @@ a checkout on a real Windows machine.
   machine. Ask that person first.
 - The other rules in `docs/PLAN.md` hold too.
 
-## Build
+## First run: with what a Mac built
 
-The machine needs Windows 10 or 11, Git, LLVM 16 or newer (`clang`, `lld-link`) and Visual Studio's
-C++ build tools with a Windows SDK. Installing them needs the user's yes:
+This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T3 Code needs anyway.
 
-```powershell
-winget install LLVM.LLVM
-winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
-```
+1. On the Mac, in the checkout:
 
-Then, in the checkout:
+   ```sh
+   . tools/dev-env.sh platforms
+   tools/platforms/windows-bundle.sh          # makes out/windows-bundle, about 70 MB
+   ```
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\platforms\build.ps1      # out\windows-x64\t3.exe
-```
+2. Copy that folder as a whole to a new folder on the Windows machine, such as `D:\t3-try`. It holds:
 
-It fetches Blood 0.0.21 (118 MB), SQLite's source and, if there is no Node 22, Node, all pinned, into
-`%LOCALAPPDATA%\bloodcode`. It installs nothing. The first build should take a few minutes.
+   | | |
+   | --- | --- |
+   | `t3.exe` | The server, from `tools/platforms/build.sh windows-x64`. It needs no other file to start. |
+   | `client\` | Our web client, from `web/build`. The server looks for it beside `t3.exe`. |
+   | `tools\test-server.mjs`, `tools\workspace-check.mjs`, `tools\platforms\*` | The check. The scripts find each other by these places. |
+   | `node\node.exe` | Node 24, only for the check. T3 Code itself does not use it. |
+   | `WINDOWS.md`, `COMMIT.txt` | This page, and the commit all of it was built from. |
 
-Blood itself need not be installed. The project uses 0.0.20, but 0.0.21 is the first for Windows, and
-with it the desktop app's packages cannot be resolved. So the script builds the server alone, in a
-copy at `out\windows-src` that it makes anew each time. Change code in the checkout. To have
-`blood` in a shell for `check`, `test` and `show`, run a build once, then:
+   There is no installer and nothing to undo: to be rid of it, delete the folder.
 
-```powershell
-$c = "$env:LOCALAPPDATA\bloodcode"; $b = "$c\blood-0.0.21-win32-x64"
-$env:PATH = "$b\bin;$env:PATH"; $env:BLOOD_STD_STORE = "$b\share\blood\std-store"
-$env:BLOOD_PKG_CACHE = "$c\packages-0.0.21"; $env:BLOOD_TOOLCHAIN = 'local'; $env:BLOOD_CPU = 'generic'
-cd out\windows-src; blood check server
-```
+3. In that folder on Windows:
 
-**Without build tools** on that machine, build on a Mac and copy the one file:
-`tools/platforms/build.sh windows-x64`. It links with mingw-w64's libraries instead of Microsoft's,
-so a fault seen in only one of the two builds points at the build.
+   ```powershell
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\t3.exe
+   ```
 
-For the web client run `web/build OUT_DIR` on a Mac or Linux and copy the folder to `client\` beside
-`t3.exe`. The check below does without it.
+4. Then go through the list under "Never run" by hand.
 
-## Check
+To try a change, edit it in a checkout, build `t3.exe` on the Mac again and copy that one file. Stop the
+server first: Windows does not replace a program that runs.
 
-```powershell
-powershell -ExecutionPolicy Bypass -File tools\platforms\check.ps1 out\windows-x64\t3.exe
-```
+## What the check does
 
-It needs Git, takes a minute or two, and is safe beside a T3 in use: everything is in one new temporary folder, there
-is no option for another home, port 3773 is refused, Codex and Claude Code are stand-ins, and
-it stops only what it started. It leaves one trace: it opens PowerShell in a terminal as T3 Code does,
-so the user's profile runs, and the few lines typed stay in PowerShell's history.
+It takes a few minutes and is safe beside a T3 in use: everything is in one new temporary folder, there
+is no option for another home, port 3773 is refused, Codex and Claude Code are stand-ins, it stops only
+what it started, and it opens no window.
+
+T3 Code starts PowerShell with the user's profile, as the original does. The check must not, so it makes a
+`pwsh.exe` of its own in the temporary folder (`own-shell.ps1`), which the server finds first and which
+starts Windows PowerShell without profile and typing history. If that one cannot be made, for example
+because the machine's rules forbid unknown programs, the check stops before it opens a terminal. So it does
+not show how PowerShell 7 or a real profile behaves; step 9 below does.
 
 `docs/PLATFORMS.md` lists what it checks. Parts of their own for Windows: Codex as npm's batch file, Claude
 Code as an unknown batch file with `&` in its name, a setup script in PowerShell, file names that
 reach hidden streams (`a.txt:x`) or leave the folder with `\`, folder junctions in place of links,
 Ctrl+C in place of SIGTERM (`ctrl-c.ps1`), and that `t3 service install` refuses.
 
-Unit tests: `$env:BLOODCODE_TEST = "server/src/platform server/src/cli wire"`, then `build.ps1`.
-Start with these. Tests with stand-in shell scripts (`#!/bin/sh`) in `provider`, `terminal`, `vcs` and
-`config` were not ported, so failures there say nothing yet.
+The checks of the agents' tools and pull requests (`server/src/tools/check`, `tools/stand-ins.mjs`) and the
+database driver's (`server/schema/driver`) run on macOS and Linux only.
 
 ## Never run: try in this order
 
@@ -92,7 +88,10 @@ the step by hand.
 | 11 | `--lan` (firewall, see above) | `cli/lan.blood`, `platform/windows.blood` | The address and adapter name; a caller from outside private networks is closed at once. |
 | 12 | `t3 up`, `t3 status`, `t3 project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. |
 | 13 | Scheduled tasks: next run, a gate script, the time zone shown | `orch/schedule.blood`, `platform/windows_path.blood` | Gate scripts run in `cmd.exe`, as the original's do. The zone's name comes from `icu.dll`; without it `UTC` is shown, though times stay right. |
-| 14 | A home on another drive, with blanks, umlauts, over 260 characters | `platform/paths.blood` | |
+| 14 | An older home is brought up to date | `store/upgrade.blood` | Only on a home made for this, never on a copy of the user's. The backup beside the database, and its size. |
+| 15 | An agent uses T3's own tools: starts a thread, asks for a browser | `tools`, `provider/session.blood` | Codex and Claude Code reach the server's `/mcp` address with their token. |
+| 16 | Pull requests of a project, with the user's `gh` | `pulls` | Reading only: `gh` is signed in as a real person. `gh.exe` is found, links and local branches match. |
+| 17 | A home on another drive, with blanks, umlauts, over 260 characters | `platform/paths.blood` | |
 
 Things only a real machine can settle:
 
@@ -101,6 +100,44 @@ Things only a real machine can settle:
 - How long reading `PATH` takes at start: it runs PowerShell once, and again with the user's profile when Node is not found.
 - Whether Defender or SmartScreen objects to an unsigned `t3.exe`.
 - Whether `Win32_Process`, which only the check script uses, is allowed there. The server uses `CreateToolhelp32Snapshot`.
+
+## Second: build there, only after the user's yes
+
+This is worth it once the first run shows that there is much to change. It needs LLVM 16 or newer (`clang`, `lld-link`) and Visual Studio's
+C++ build tools with a Windows SDK, several gigabytes that stay installed. **Ask the user before installing them:**
+
+```powershell
+winget install LLVM.LLVM
+winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+```
+
+Then, in the checkout:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\build.ps1      # out\windows-x64\t3.exe
+```
+
+It fetches Blood 0.0.21 (118 MB), SQLite's source and, if there is no Node 22, Node, all pinned, into
+`%LOCALAPPDATA%\bloodcode`. It installs nothing. The first build should take a few minutes.
+
+Blood itself need not be installed. The project uses 0.0.20, but 0.0.21 is the first for Windows, and
+with it the desktop app's packages cannot be resolved. So the script builds the server alone, in a
+copy at `out\windows-src` that it makes anew each time. Change code in the checkout. To have
+`blood` in a shell for `check`, `test` and `show`, run a build once, then:
+
+```powershell
+$c = "$env:LOCALAPPDATA\bloodcode"; $b = "$c\blood-0.0.21-win32-x64"
+$env:PATH = "$b\bin;$env:PATH"; $env:BLOOD_STD_STORE = "$b\share\blood\std-store"
+$env:BLOOD_PKG_CACHE = "$c\packages-0.0.21"; $env:BLOOD_TOOLCHAIN = 'local'; $env:BLOOD_CPU = 'generic'
+cd out\windows-src; blood check server
+```
+
+`t3.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
+one of the two builds points at the build.
+
+Unit tests: `$env:BLOODCODE_TEST = "server/src/platform server/src/cli wire"`, then `build.ps1`.
+Start with these. Tests with stand-in shell scripts (`#!/bin/sh`) in `provider`, `terminal`, `vcs` and
+`config` were not ported, so failures there say nothing yet.
 
 ## Known gaps
 
