@@ -24,7 +24,7 @@ In them `shell/stand_in_claude.mjs` takes the place of the `claude` program: it 
 writes only the files that a message like `WRITE a.txt one` names.
 
 States: `timeline running steps scrolled others draft long files commands models modes approval answers
-question chosen several offline diff split unfolded nowrap terminal queue editing paused paused-edit skills family crew agents
+question chosen several offline diff split unfolded nowrap terminal queue editing paused paused-edit retry skills family crew agents
 aside fork side`.
 
 The checks use homes of their own and a temp project. The two with a provider run on Claude Haiku and
@@ -62,8 +62,9 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | Streaming: one answer arrived in 7 pieces, from 272 to 1,987 characters | Real window, official server |
 | Staying at the end, not moving when scrolled up | Tests, `--measure` |
 | While a turn runs: queue or steer (`followUpBehavior`, Cmd+Enter for the other), move, edit, remove, send first; the next one starts by itself | Real window, official server; tests and PNGs |
-| After recovery, inspect all messages marked `queueHeld`, edit or remove them and deliberately choose Resume queue. The original model, files and context stay with each message. | Simulated snapshots and events, headless clicks at 360 and 900 pt, light and dark PNGs. Server restart still needs an integrated check. |
+| After recovery, inspect all messages marked `queueHeld`, edit or remove them and deliberately choose Resume queue. The original model, files and context stay with each message. Resume sends the displayed thread’s `snapshotSequence` and ordered `expectedHeldRunIds` so the server can reject concurrent changes. | Simulated snapshots and events, headless clicks at 360 and 900 pt, light and dark PNGs. Server restart still needs an integrated check. |
 | Sending saves the provider, model, options and destination before upload or reconnect. Only `OrchestratorProviderSelectionBusyError` defers a provider change. Other refusals show the error and restore the previous choice. | Client tests with delayed uploads, failures, retries and out-of-order replies |
+| Messages go in submission order per thread. Stop prevents uploads from dispatching later. A stopped or failed submission has its own Retry and Discard controls alongside the next draft. The open client keeps the original text, model, options and file references in memory. An uncertain retry keeps its command ID. A confirmed refusal requires a fresh command ID. | Simulated uploads, disconnects, failed launches and side chats, headless clicks at 360 and 900 pt. Local files must still be available for uploads. |
 | Downloads replace the destination atomically with private permissions after a complete HTTP 200 response. Closing the connection or timing out before a signed URL arrives frees the destination. | Local loopback and simulated disconnects. Responses ending only at EOF are refused because completeness cannot be checked. |
 | Command output grows while the command runs, and is complete afterwards | Real window, official server |
 | Output and diffs the server leaves out load when opened | Output: real server. Diffs: tests only |
