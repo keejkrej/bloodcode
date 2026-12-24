@@ -1,0 +1,439 @@
+/// `t3 connect`: signs in to T3 Connect, links this machine, says how it stands and undoes it.
+/// Files and texts are the original's, so either program carries on where the other one stopped.
+namespace t3.cli
+
+const LIVE_WAIT_MS: u64 = 5_000
+/// The server's probes run one after another, after its wait for a new address.
+const LOOK_WAIT_MS: u64 = 40_000
+const REACHABLE_WAIT_MS: i64 = 60_000
+
+fn secrets_of(paths: wire.Paths) -> t3.connect.Secrets { t3.connect.Secrets { dir: paths.secrets_dir.clone() } }
+
+/// The home's link, for a command. The home is made first if it is new.
+fn open_link(paths: wire.Paths) -> t3.connect.Connect needs { sqlite.Raw, std.sys.Fs, std.sys.Random } fails { Failed } {
+    sqlite.Db.close(open_home(paths)?)
+    let id = t3.config.environment_id(paths) catch { _ => fail Failed { message: "Cannot read this machine's id in ${paths.base_dir}." } }
+    t3.connect.Connect.open(paths, id, true, t3.platform.os_name(), t3.platform.arch_name())
+}
+
+fn tools_in(paths: wire.Paths) -> t3.connect.Tools { t3.connect.tools_of(paths.base_dir, t3.platform.os_name(), t3.platform.arch_name()) }
+
+/// What became of a request to the home's running server.
+enum Live {
+    NotRunning
+    /// It was killed, and its record is still there.
+    Gone
+    Did(std.json.Value)
+    Failed(str)
+}
+
+/// Asks the home's server something about its link.
+fn ask_server(paths: wire.Paths, scope: str, path: str, within_ms: u64) -> Live needs { sqlite.Raw, std.sys.Host, http.HostLookup } {
+    if t3.config.read_runtime(paths) is .None { return .NotRunning }
+    if t3.config.running(paths) is .None { return .Gone }
+    let db = match (try open_home(paths)) { .Ok(d) => d, .Err(e) => return .Failed(e.message.clone()) }
+    defer sqlite.Db.close(move db)
+    let done: Result<Live, Failed> = try {
+        let v = visit(paths, db, [scope.clone()])? ?? return .Gone
+        defer leave(db, v)
+        match v.ask_within(http.ClientRequest.post("${v.origin}$path").with_json_body("{}"), within_ms)? {
+            .Answer { status, body } => if status >= 200 && status < 300 { Live.Did(body) } else { Live.Failed(turned_down(status, body).message) }
+            .Refused => Live.Failed("The server refused the connection.")
+        }
+    }
+    match move done { .Ok(l) => l, .Err(e) => .Failed(e.message.clone()) }
+}
+
+pub fn run_connect(args: Args) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { Failed } {
+    if args.get("dev-url") is .Some(_) { fail Failed { message: "--dev-url is not implemented in this t3." } }
+    let extra = t3.connect.extra_roots()
+    provide { t3.connect.Roots(extra) } { provide { http.ClientFetch(t3.connect.NET) } { connect_command(this_host(args), args)? } }
+}
+
+fn connect_command(h: Host, args: Args) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, http.Client } fails { Failed } {
+    let paths = wire.Paths.under(h.base)
+    match args.command {
+        "connect" => {
+            if args.get("for") is .Some(address) { return request_machine(h, paths, args, address)? }
+            if args.has("json") { fail Failed { message: "\nERROR\n  --json needs --for." } }
+            return set_up(h, args, Wanted { connect: .Some(true), lan: .None, yes: false, headless: args.has("headless") })?
+        }
+        "connect login" => {
+            let c = open_link(paths)?
+            defer t3.connect.Connect.release(move c)
+            say("T3 Connect\n")
+            say("✓ Signed in${as_whom(authorize(c, args.has("headless"))?)}")
+        }
+        "connect link" => link_command(paths, args)?
+        "connect publish" => publish_command(paths, args)?
+        "connect status" => say(link_status(paths, args)?)
+        "connect unlink" => { let _ = disconnect(paths, args, false)? }
+        "connect logout" => { let _ = disconnect(paths, args, true)? }
+        "connect request status" => say(request_status(paths, args)?)
+        "connect request cancel" => cancel_command(paths, args)?
+        _ => fail Failed { message: "t3 ${args.command} is not implemented in this t3." }
+    }
+    0
+}
+
+fn as_whom(identity: Option<str>) -> str { match identity { .Some(name) => " as $name", .None => "" } }
+
+fn stage_text(s: t3.connect.Stage) -> str {
+    match s {
+        .Checking => "Checking existing installation"
+        .Waiting => "Waiting for installation lock"
+        .Downloading => "Downloading"
+        .Verifying => "Verifying download"
+        .Installing => "Installing"
+        .Validating => "Validating executable"
+        .Activating => "Activating installation"
+    }
+}
+
+/// How much a person hears about fetching cloudflared.
+@derive(Copy, Eq)
+enum Telling { All, Briefly, Nothing }
+
+fn tell_stage(how: Telling, s: t3.connect.Stage) needs { std.sys.Stdio } {
+    match how {
+        .All => say("Relay client: ${stage_text(s)}...")
+        .Briefly => if s is .Downloading { say("Installing the T3 Connect relay client...") }
+        .Nothing => {}
+    }
+}
+
+/// Makes sure there is a cloudflared and returns its version, or `None` when the person said no.
+fn need_relay_client(tools: t3.connect.Tools, how: Telling) -> Option<str> needs { std.sys.Host, http.Client } fails { Failed } {
+    if tools.resolve() is .Found { version, .. } { return .Some(version.clone()) }
+    if tools.resolve() is .Missing && how == .All && ask("The T3 relay client is required for T3 Connect. Download and install version ${t3.connect.CLOUDFLARED_VERSION}?", false) != .Some(true) { return .None }
+    match sure(try tools.install(|s| { tell_stage(how, s) }))? {
+        .Found { version, .. } => .Some(version.clone())
+        _ => fail Failed { message: "Could not install the T3 relay client." }
+    }
+}
+
+/// A sign-in made for a link, with whose it is.
+struct Linked { identity: Option<str> }
+
+/// Signs in and notes that this home wants a link, which its server then makes. With `quiet` the
+/// person has already chosen T3 Connect, so nothing is asked about cloudflared.
+fn want_connect(c: t3.connect.Connect, headless: bool, publish_only: bool, quiet: bool) -> Option<Linked> needs { std.sys.Host, http.Client } fails { Failed } {
+    if !publish_only {
+        let version = need_relay_client(c.tools, if quiet { .Briefly } else { .All })? ?? {
+            say("T3 Connect setup cancelled. The relay client was not installed.")
+            return .None
+        }
+        if !quiet { say("✓ Relay client ready · cloudflared $version") }
+    }
+    let identity = authorize(c, headless)?
+    sure(try t3.connect.want_link(c.secrets, .Some(if publish_only { .PublishOnly } else { .Managed })))?
+    if sure(try t3.connect.drop_revoked(c.secrets))? { say("Replacing the link T3 Connect revoked.") }
+    if publish_only { sure(try c.secrets.set(t3.connect.PUBLISH_ACTIVITY, "true"))? }
+    .Some(Linked { identity })
+}
+
+fn link_command(paths: wire.Paths, args: Args) needs { sqlite.Raw, std.sys.Host, http.Client } fails { Failed } {
+    let c = open_link(paths)?
+    defer t3.connect.Connect.release(move c)
+    let only = args.has("publish-only")
+    say("T3 Connect\n")
+    let linked = want_connect(c, args.has("headless"), only, false)? ?? return
+    let purpose = if only { "publish agent activity (no managed tunnel)" } else { "make this machine reachable" }
+    let next = if t3.config.running(paths) is .Some(_) {
+        "A T3 Code server is already running. Restart it to $purpose: run `${host_command("service restart", args)}` for the background service, or stop the server and start it again."
+    } else if only { "Start T3 to $purpose." } else { "Start the server with `${host_command("serve", args)}` to $purpose." }
+    say("✓ Authorized${as_whom(linked.identity)}\n\nNext\n  $next")
+}
+
+fn publish_command(paths: wire.Paths, args: Args) needs { sqlite.Raw, std.sys.Host } fails { Failed } {
+    sqlite.Db.close(open_home(paths)?)
+    let s = secrets_of(paths)
+    let on = !args.has("disable")
+    sure(try s.set(t3.connect.PUBLISH_ACTIVITY, "$on"))?
+    let linked = sure(try s.has(t3.connect.LINKED_USER))?
+    let mode = sure(try t3.connect.desired_mode(s))?
+    if !on {
+        // The next start would make a link that only publishes. One with a tunnel stays.
+        if !linked && mode == .Some(.PublishOnly) {
+            sure(try t3.connect.want_link(s, .None))?
+            say("Cancelled the pending publish-only T3 Connect link.")
+        }
+        say("Publishing agent activity disabled.")
+        return
+    }
+    say("Publishing agent activity enabled.")
+    if linked { return }
+    if !sure(try s.has(t3.connect.CLI_TOKEN))? {
+        say("Run `${host_command("connect login", args)}` first so this environment can be authorized to publish.")
+    } else if mode is .Some(_) {
+        say("A T3 Connect link is already pending. Start T3 to finish provisioning it; publishing starts once it links.")
+    } else {
+        sure(try t3.connect.want_link(s, .Some(.PublishOnly)))?
+        say("Restart T3 to finish authorizing this environment to publish (no managed tunnel is created).")
+    }
+}
+
+/// A look at the tunnel, from the server's answer.
+fn is_reachable(look: std.json.Value) -> bool { t3.config.get_str(look, "status") == .Some("reachable") }
+
+fn reachable_text(look: std.json.Value) -> str {
+    let out = "Tunnel connected"
+    if t3.config.get_i64(look, "readyConnections") is .Some(n) { out.push(" · $n connection${if n == 1 { "" } else { "s" }}") }
+    if t3.config.get_str(look, "protocol") is .Some(p) && p != "" { out.push(" · ${std.text.ascii_upper_str(p)}") }
+    out
+}
+
+fn unreachable_text(look: std.json.Value) -> str {
+    let hint = match t3.config.get_str(look, "hint") { .Some(h) if h != "" => "\n  $h", _ => "" }
+    "✕ T3 Connect is NOT reachable from other devices\n  ${t3.config.get_str(look, "reason") ?? ""}$hint\n  Fix: ${t3.config.get_str(look, "fix") ?? ""}\n  More info: ${t3.connect.help_page(t3.config.get_str(look, "cause") ?? "")}"
+}
+
+fn check_live(paths: wire.Paths) -> Option<std.json.Value> needs { sqlite.Raw, std.sys.Host, http.HostLookup } {
+    match ask_server(paths, "relay:read", "/api/connect/reachability", LOOK_WAIT_MS) { .Did(look) => .Some(look), _ => .None }
+}
+
+fn client_lines(c: t3.connect.Client) -> str {
+    match c {
+        .Found { path, source, version } => {
+            let from = match source { .OnPath => "PATH", .Managed => "managed install", .Override => "configured override" }
+            "  Relay client: available via $from\n    Path: $path\n    Version: $version"
+        }
+        .Missing => "  Relay client: not installed"
+        .Unsupported => "  Relay client: unsupported on ${t3.platform.os_name()}-${t3.platform.arch_name()}\n    Managed version: ${t3.connect.CLOUDFLARED_VERSION}"
+    }
+}
+
+/// How a home's link stands, as its files have it.
+struct LinkView { desired: bool, signed_in: bool, linked: bool, revoked: bool, user: Option<str>, relay: Option<str>, publishes: bool, publish_only: bool }
+
+fn look_at_link(s: t3.connect.Secrets) -> LinkView needs { std.sys.Fs } fails { Failed } {
+    let mode = sure(try t3.connect.desired_mode(s))?
+    let user = sure(try s.get(t3.connect.LINKED_USER))?
+    LinkView {
+        // An app that made the link leaves the tunnel's file and the relay's credential, but nothing of the CLI's.
+        desired: mode is .Some(_) || sure(try s.has(t3.connect.TUNNEL_CONFIG))?
+        signed_in: sure(try s.has(t3.connect.CLI_TOKEN))? || sure(try s.has(t3.connect.CREDENTIAL))?
+        linked: user is .Some(_), revoked: user is .Some(_) && sure(try s.has(t3.connect.REVOKED))?
+        user, relay: sure(try s.get(t3.connect.RELAY_URL))?
+        publishes: sure(try s.get(t3.connect.PUBLISH_ACTIVITY))? == .Some("true"), publish_only: mode == .Some(.PublishOnly)
+    }
+}
+
+fn LinkView.json(v: LinkView, client: t3.connect.Client, look: Option<std.json.Value>) -> str {
+    let relay_client = match client {
+        .Found { path, source, version } => {
+            let from = match source { .OnPath => "path", .Managed => "managed", .Override => "override" }
+            "{\"status\":\"available\",\"executablePath\":${json_text(path)},\"source\":\"$from\",\"version\":\"$version\"}"
+        }
+        .Missing => "{\"status\":\"missing\",\"version\":\"${t3.connect.CLOUDFLARED_VERSION}\"}"
+        .Unsupported => "{\"status\":\"unsupported\",\"platform\":\"${t3.platform.os_name()}\",\"arch\":\"${t3.platform.arch_name()}\",\"version\":\"${t3.connect.CLOUDFLARED_VERSION}\"}"
+    }
+    let mode = if v.publish_only { "publish_only" } else { "managed" }
+    let seen = match look { .Some(l) => t3.config.text_of(l), .None => "null" }
+    let compact = "{\"desired\":${v.desired},\"authenticated\":${v.signed_in},\"linked\":${v.linked},\"revoked\":${v.revoked},\"cloudUserId\":${json_or_null(v.user)},\"relayUrl\":${json_or_null(v.relay)},\"publishAgentActivity\":${v.publishes},\"relayClient\":$relay_client,\"linkMode\":\"$mode\",\"reachability\":$seen}"
+    std.json.format_pretty(compact) ?? compact
+}
+
+fn LinkView.text(v: LinkView, client: t3.connect.Client, look: Option<std.json.Value>, link: str, service: str) -> str {
+    let only = v.desired && v.publish_only
+    let state = if v.revoked { "removed from T3 Connect" } else if v.linked { "provisioned" } else if v.desired && v.signed_in { "pending server startup" } else { "not provisioned" }
+    let next = if v.desired && v.linked && !v.revoked { "" }
+        else if !v.signed_in { "Run `$link` to authorize and enable T3 Connect." }
+        else if v.revoked { "Run `$link` to link this environment again." }
+        else if !v.desired { "Run `$link` to enable T3 Connect." }
+        else if only { "Start T3 to provision the environment link." }
+        else { "Start T3 to provision the environment link and launch its managed tunnel." }
+    let out = "T3 Connect\n  Exposure: ${if only { "publish-only" } else if v.desired { "enabled" } else { "disabled" }}\n  Authorization: ${if v.signed_in { "stored credential" } else { "missing" }}\n  Environment link: $state\n  Relay: ${v.relay ?? "not provisioned"}\n  Publish agent activity: ${if v.publishes { "enabled" } else { "disabled" }}\n${client_lines(client)}"
+    if only { out.push("\n\nThis link only publishes agent activity. Remote access through T3 Connect is off, so other devices need their own route to this machine, such as LAN or Tailscale.") }
+    else if v.desired {
+        out.push(match look {
+            .None => "\n\nNo running server answered, so reachability was not checked. Check the background service with `$service`."
+            .Some(l) => if is_reachable(l) { "\n\n✓ Other devices can reach this machine · ${reachable_text(l)}" } else { "\n\n${unreachable_text(l)}" }
+        })
+    }
+    if next != "" { out.push("\n\nNext: $next") }
+    out
+}
+
+fn link_status(paths: wire.Paths, args: Args) -> str needs { sqlite.Raw, std.sys.Host, http.HostLookup } fails { Failed } {
+    let v = look_at_link(secrets_of(paths))?
+    let client = tools_in(paths).resolve()
+    // A link that only publishes has no tunnel to reach this machine by.
+    let look: Option<std.json.Value> = if v.desired && !v.publish_only { check_live(paths) } else { .None }
+    if args.has("json") { v.json(client, look) } else { v.text(client, look, host_command("connect link", args), host_command("service status", args)) }
+}
+
+/// Ends the link: here, in the running server and at the relay. What fails is said, and the rest
+/// is done all the same. Returns whether a running server kept its tunnel.
+fn disconnect(paths: wire.Paths, args: Args, sign_out: bool) -> bool needs { sqlite.Raw, std.sys.Host, http.HostLookup, http.Client } fails { Failed } {
+    let c = open_link(paths)?
+    defer t3.connect.Connect.release(move c)
+    let s = c.secrets
+    sure(try t3.connect.want_link(s, .None))?
+    // The request goes first, so that the server cannot link by it after its own unlink.
+    let open = sure(try t3.connect.take_host_request(s))?
+    if open is .Some(request) && request.is_active() { let _ = try c.cancel_request(request) }
+    let live = ask_server(paths, "relay:write", "/api/connect/unlink", LIVE_WAIT_MS)
+    let relay: Result<Option<bool>, t3.connect.Problem> = try c.unlink_at_relay()
+    sure(try t3.connect.forget_link(s))?
+    if sign_out { sure(try t3.connect.forget_token(s))? }
+
+    let kept = live is .Failed(_)
+    match live {
+        .Failed(why) => log("T3 Connect disconnect operation failed (live-server-unlink): $why\nT3 Connect is disabled, but the running server could not stop its tunnel.\nRestart that server to stop the connector.")
+        _ => say("T3 Connect is disabled locally.")
+    }
+    // Nobody stops the connector of a server that was killed until the next one starts.
+    if live is .Gone { log("The server that ran T3 Connect is gone, but its cloudflared process may still be running.\nStop that process if it is.") }
+    match relay {
+        .Ok(.Some(true)) => say("Revoked the relay-side environment record.")
+        .Ok(.Some(false)) => {}
+        .Ok(.None) => log("The relay-side environment record was not revoked.\nDeregister it from the T3 Connect page of your T3 account, or run `${host_command("connect login", args)}` and retry.")
+        .Err(e) => {
+            log("T3 Connect disconnect operation failed (relay-environment-unlink): ${e.message()}")
+            log(if sign_out { "Could not revoke the relay-side environment record before signing out.\nThe stored CLI authorization was still removed locally." }
+                else { "Could not revoke the relay-side environment record yet.\nRun `${host_command("connect unlink", args)}` again when the relay is reachable, or deregister it from the T3 Connect page of your T3 account." })
+        }
+    }
+    if sign_out { say("Signed out of T3 Connect locally.\nThe background service is managed separately with `t3 service`.") }
+    kept
+}
+
+/// How many characters a line has.
+fn columns(line: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(line) { if (b & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+/// `text` in a box, red where the terminal shows colours.
+fn alert_box(text: str) -> str needs { std.sys.Env, std.sys.Stdio } {
+    let lines = std.text.split(text, "\n")
+    let width: u64 = 0
+    for l in lines { width = std.num.max(width, columns(l)) }
+    let bar = ""
+    for _ in 0..width + 2 { bar.push("─") }
+    let out: Vec<str> = ["┌$bar┐"]
+    for l in lines {
+        let padded = l.clone()
+        for _ in 0..width - columns(l) { padded.push(" ") }
+        out.push("│ $padded │")
+    }
+    out.push("└$bar┘")
+    let red = std.sys.Stdio.is_tty(1) && std.sys.Env.var_non_empty("NO_COLOR") is .None
+    std.text.join(out.map { l => if red { "\u{1b}[1;31m$l\u{1b}[0m" } else { l.clone() } }, "\n")
+}
+
+/// Waits for a server that just started to prove that other devices reach it. A tunnel that does
+/// not work must not look like a finished setup.
+fn wait_reachable(paths: wire.Paths, patience_ms: i64) -> bool needs { sqlite.Raw, std.sys.Host, http.HostLookup } {
+    say("Checking T3 Connect...")
+    let until = t3.config.now_ms() + patience_ms
+    let last: Option<std.json.Value> = .None
+    loop {
+        if check_live(paths) is .Some(look) {
+            if is_reachable(look) { say("✓ T3 Connect is reachable."); return true }
+            last = .Some(look.clone())
+        }
+        if t3.config.now_ms() >= until { break }
+        std.time.sleep(std.time.Duration { ns: 5_000_000_000 })
+    }
+    log(alert_box(match last {
+        .Some(look) => unreachable_text(look)
+        .None => "✕ Could not check T3 Connect\n  The T3 server on this machine did not answer.\n  Fix: run `t3 service status`, then `t3 connect status`."
+    }))
+    false
+}
+
+const ALREADY_LINKED: str = "This machine is already linked to T3 Connect. Nothing changed."
+
+/// One `@`, a name before it, and a dot inside what follows.
+fn is_address(text: str) -> bool {
+    let parts = std.text.split(text, "@")
+    if parts.len() != 2 || parts[0].is_empty() || std.bytes.of_str(text).any({ b => b <= 32 }) { return false }
+    let at = std.text.rfind(parts[1], ".") ?? return false
+    at > 0 && at + 1 < parts[1].len()
+}
+
+fn request_json(r: t3.connect.HostRequest, status: str, error: Option<str>, service: Option<str>) -> str {
+    let more = match service { .Some(text) => ",\"service\":${json_text(text)}", .None => "" }
+    let compact = "{\"requestId\":${json_text(r.id)},\"status\":${json_text(status)},\"code\":${json_text(r.code())},\"for\":${json_text(r.address)},\"expiresAt\":${json_text(r.expires)},\"lastError\":${json_or_null(error)}$more}"
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Has the background service run, so that something is there to link once the request is approved.
+fn keep_serving(h: Host, paths: wire.Paths, args: Args) -> str needs { sqlite.Raw, std.sys.Host } {
+    let serve = host_command("serve", args)
+    let done: Result<str, Failed> = try {
+        let b = this_build(client_dir())?
+        let service = h.status(.Some(b.version.clone()))
+        if !service.supported { return "No background service on this machine. Keep `$serve` running so it can link after approval." }
+        match h.install(b, false)? { .Same => "Background service running.", change => change_text(change, b.version, h.log_path()) }
+    }
+    match done {
+        .Ok(text) => text
+        .Err(e) => {
+            let next = if t3.config.running(paths) is .Some(_) { "T3 Code is running here. Keep it running so it can link after approval." } else { "Start `$serve` to finish linking." }
+            "Background service not ready: ${e.message} $next"
+        }
+    }
+}
+
+/// `t3 connect --for`: asks an account to add this machine, without signing in here.
+fn request_machine(h: Host, paths: wire.Paths, args: Args, given: str) -> u8 needs { sqlite.Raw, std.sys.Host, http.Client } fails { Failed } {
+    let address = given.trim().clone()
+    if !is_address(address) { fail Failed { message: "\nERROR\n  Enter a valid email address." } }
+    let c = open_link(paths)?
+    defer t3.connect.Connect.release(move c)
+    let json = args.has("json")
+    if sure(try t3.connect.is_linked(c.secrets))? {
+        say(if json { "{\"status\":\"already_linked\",\"message\":\"$ALREADY_LINKED\"}" } else { ALREADY_LINKED.clone() })
+        return 0
+    }
+    let _ = need_relay_client(c.tools, .Nothing)?
+    let relay = sure(try t3.connect.relay_url())?
+    let r = sure(try c.file_request(relay, address, std.sys.Env.hostname() ?? "", t3.platform.os_name(), t3.platform.arch_name(), t3.rpc.SERVER_VERSION))?
+    let service = keep_serving(h, paths, args)
+    say(if json { request_json(r, r.status, .None, .Some(service)) } else {
+        "Asked to add this machine to the T3 account for ${r.address}.\n\n  Verification code  ${r.code()}\n  Expires            ${r.expires}\n\nOn a device signed in to that account, open T3 Connect, check that the code matches, and add the machine.\nIt connects by itself after approval, even after a restart. This command can exit now.\n$service\nCheck: `${host_command("connect request status", args)}`"
+    })
+    0
+}
+
+fn saved_request(paths: wire.Paths) -> t3.connect.HostRequest needs { std.sys.Fs } fails { Failed } {
+    sure(try t3.connect.read_host_request(secrets_of(paths)))? ?? fail Failed { message: "\nERROR\n  No T3 Connect request on this machine." }
+}
+
+fn request_words(status: str, error: Option<str>) -> str {
+    match status {
+        "pending" => if error is .Some(e) { "Waiting for approval. Last check: $e" } else { "Waiting for approval." }
+        "approved" => if error is .Some(e) { "Approved. Linking failed and will retry: $e" } else { "Approved. Linking now." }
+        "linked" => "Linked. This machine is on T3 Connect."
+        "cancelled" => if error is .Some(e) { "Cancelled. $e" } else { "Cancelled." }
+        _ => {
+            let name = match status { "rejected" => "Rejected", "expired" => "Expired", _ => "Failed" }
+            "$name. ${error ?? "Run `t3 connect --for <email>` to ask again."}"
+        }
+    }
+}
+
+fn request_status(paths: wire.Paths, args: Args) -> str needs { std.sys.Fs, std.sys.Clock } fails { Failed } {
+    let r = saved_request(paths)?
+    // The server keeps the record current, but may not run.
+    let late = r.is_active() && r.expires <= t3.config.iso(t3.config.now_ms())
+    let status = if late { "expired" } else { r.status.clone() }
+    let error: Option<str> = if late { .None } else { r.error.clone() }
+    if args.has("json") { return request_json(r, status, error, .None) }
+    "T3 Connect request for ${r.address}\n  Status             ${request_words(status, error)}\n  Verification code  ${r.code()}\n  Expires            ${r.expires}"
+}
+
+fn cancel_command(paths: wire.Paths, args: Args) needs { sqlite.Raw, std.sys.Host, http.Client } fails { Failed } {
+    let r = saved_request(paths)?
+    let status = r.status.clone()
+    if r.is_active() {
+        let c = open_link(paths)?
+        defer t3.connect.Connect.release(move c)
+        status = sure(try c.withdraw_request(r))?
+    }
+    say(if args.has("json") { request_json(r, status, r.error, .None) } else if status == "cancelled" { "Request cancelled. It cannot be approved now." } else { "The request was already $status." })
+}
