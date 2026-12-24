@@ -52,11 +52,19 @@ async function fetched(url, name, sum) {
   const right = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex") === sum;
   if (cachedFile(file)) return right() ? file : stop(`${file} is damaged; delete it and try again`);
   console.log(`downloading ${url}`);
-  // Compiling OpenSSL takes minutes, and a connection kept from before it is dead by then.
-  const answer = await fetch(url).catch(() => fetch(url));
-  if (!answer.ok) stop(`${url} answered ${answer.status}`);
+  // A connection breaks off now and then, and one kept from before OpenSSL was compiled is dead by then.
+  let bytes;
+  for (let tries = 1; !bytes; tries++) {
+    try {
+      const answer = await fetch(url);
+      if (!answer.ok) throw new Error(`${url} answered ${answer.status}`);
+      bytes = Buffer.from(await answer.arrayBuffer());
+    } catch (e) {
+      if (tries === 5) stop(`cannot fetch ${url}: ${e.cause?.message ?? e.message}`);
+      await new Promise((done) => setTimeout(done, tries * 2000));
+    }
+  }
   const part = `${file}.${process.pid}.part`;
-  const bytes = Buffer.from(await answer.arrayBuffer());
   if (createHash("sha256").update(bytes).digest("hex") !== sum) stop(`${url} is not the expected file`);
   fs.writeFileSync(part, bytes, { flag: "wx", mode: 0o600 });
   fs.renameSync(part, file);
@@ -195,12 +203,13 @@ cacheDirectory(env.BLOOD_PKG_CACHE);
 const store = path.join(root, ".blood", "store-windows-src");
 fs.mkdirSync(path.dirname(store), { recursive: true });
 const program = path.join(blood, kind.program);
-const run = (args, hint) => {
+const run = (args, hint, tries = 1) => {
   const done = spawnSync(program, args, { cwd: copy, env, stdio: "inherit" });
+  if (done.status !== 0 && tries > 1) return run(args, hint, tries - 1);
   if (done.status !== 0) stop(`blood ${args.join(" ")} failed${done.error ? `: ${done.error.message}` : ""}. ${hint}`);
 };
 // Its own packages come from its public repository through Git, as the lock file pins them.
-run(["pkg", "fetch"], "It needs Git and a way to github.com.");
+run(["pkg", "fetch"], "It needs Git and a way to github.com.", 4);
 // Blood 0.0.21 rejects two immutable borrows from 0.0.20. Use its verified stream
 // implementation in this private build only, keeping the server's request-limit patches.
 const stream = "server/reactor_stream.blood";

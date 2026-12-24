@@ -36,7 +36,7 @@ trap 'rm -rf "$work"' EXIT
 fetch() { # URL FILE SHA256
     if [ ! -f "$cache/downloads/$2" ]; then
         say "downloading $2"
-        curl -fsSL --retry 3 --max-time 300 "$1" -o "$work/$2"
+        curl -fsSL --retry 5 --retry-all-errors --max-time 300 "$1" -o "$work/$2"
         got=$(shasum -a 256 "$work/$2" | cut -d' ' -f1)
         [ "$got" = "$3" ] || { say "$2 has checksum $got, expected $3"; return 1; }
         mv "$work/$2" "$cache/downloads/$2"
@@ -162,13 +162,12 @@ case " \$* " in
                     [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
                     # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
                     at=\$(cd "\${a%/*}" && pwd)/d3d12_win.c
-                    printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml"
-                    set -- "\$@" -ivfsoverlay "\$own/overlay.yaml" ;;
+                    printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml" ;;
             esac
             set -- "\$@" "\$a"
         done
         '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
-            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H "\$@"
+            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H \${own:+-ivfsoverlay "\$own/overlay.yaml"} "\$@"
         code=\$?; [ -z "\$own" ] || rm -rf "\$own"; exit \$code ;;
     *" -fuse-ld=lld "*)
         if [ -n "\${BLOODCODE_WINDOWS_RES:-}" ]; then
