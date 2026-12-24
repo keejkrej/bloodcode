@@ -234,6 +234,7 @@ static void after(double s, dispatch_block_t what) { dispatch_after(dispatch_tim
 }
 @end
 
+// 0 for nothing, 1 for both, 2 for reading aloud only, 3 for dictation only.
 int32_t t3_shell_voice_can(void) { return 1; }
 
 static NSString *string(const uint8_t *text, uint64_t len) { return [[NSString alloc] initWithBytes:text length:len encoding:NSUTF8StringEncoding] ?: @""; }

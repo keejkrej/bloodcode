@@ -97,7 +97,7 @@ async function nativeOpenSSL() {
     make(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe"), ["-xf", archive], temp);
     make("perl.exe", ["Configure", "VC-WIN64A", "no-shared", "no-module", "no-dso", "no-engine",
       "no-autoload-config", "no-legacy", "no-async", "no-sock", "no-apps", "no-docs", "no-tests"], source);
-    make("nmake.exe", ["build_libs"], source);
+    make("nmake.exe", ["/NOLOGO", "/S", "build_libs"], source);
     fs.mkdirSync(path.join(staged, "lib"), { recursive: true });
     fs.cpSync(path.join(source, "include/openssl"), path.join(staged, "include/openssl"), { recursive: true });
     for (const lib of ["ssl", "crypto"]) {
@@ -160,7 +160,16 @@ async function localTerminal() {
     }
   }
 }
-if (withDesktop) await localTerminal();
+/** The header of Edge's WebView2 for the browser panel, by the pin of the cross build. */
+async function webviewHeader() {
+  const script = fs.readFileSync(path.join(here, "sysroot-windows.sh"), "utf8");
+  const [, name, version] = script.match(/^webview=(microsoft\.web\.webview2\.([0-9.]+)\.nupkg)\r?$/m) ?? stop("cannot find WebView2 in sysroot-windows.sh");
+  const [, sum] = script.match(/^webview_sum=([0-9a-f]{64})\r?$/m) ?? stop("cannot find WebView2's checksum in sysroot-windows.sh");
+  const file = "build/native/include/WebView2.h";
+  const sdk = unpacked(await fetched(`https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${version}/${name}`, name, sum), `webview2-${version}`, sum, [file]);
+  fs.copyFileSync(path.join(sdk, file), path.join(copy, "desktop/src/shell/WebView2.h"));
+}
+if (withDesktop) { await localTerminal(); if (windows) await webviewHeader(); }
 change("workspace.blood", /members: \[[^\]]*\]\s+toolchain: "[^"]*"/, `members: ${JSON.stringify([...members, ...(withDesktop ? ["vendor/terminal"] : [])])}\n    toolchain: "${BLOOD}"`);
 fs.copyFileSync(path.join(here, withDesktop ? "windows-desktop-package.lock" : "windows-package.lock"), path.join(copy, "package.lock"));
 // Windows has no SQLite to link with, so it is compiled in.

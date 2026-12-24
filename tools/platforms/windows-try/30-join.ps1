@@ -17,8 +17,8 @@ try {
   $owner = (Get-Content -LiteralPath $state -Raw | ConvertFrom-Json).pid
   $app = Start-App "$Package\app\Bloodcode.exe" $Out 48742
   $window = Wait-For 'window' { Get-Windows $app | Where-Object { $_.W -gt 300 -and $_.H -gt 200 } | Select-Object -First 1 } 60 $app
-  # The app keeps its session with the server it joined.
-  Wait-For 'session with the running server' { Test-Path -LiteralPath "$Out\home\userdata\native-client-session" } 60 $app | Out-Null
+  # The app keeps its session with a server it joined, sealed for the user.
+  Wait-For 'session with the running server' { Test-Path -LiteralPath "$Out\home\userdata\native-client-sessions.sealed" } 60 $app | Out-Null
   Start-Sleep -Seconds 5
   Save-Screen "$Out\joined.png"
   $servers = @(Get-Process -Name bloodcode -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq "$Package\bloodcode.exe" })
