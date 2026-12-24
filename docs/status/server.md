@@ -36,14 +36,19 @@ The separate origin gets no browser cookie, agent tools or relay management acce
 dashboard uses its own origin checks independently of this setting.
 
 The service stages its executable and adjacent `client/` under `runtime/versions` and tests the new
-copy before stopping the old service. macOS also has a stable launcher in `runtime/launcher-blood`.
+copy before stopping the old service. Every manager starts a stable launcher in
+`runtime/launcher-blood`. Its digest is recorded separately from the active release, so a running
+Windows task can change releases without replacing its own executable. The CLI and launcher
+check the service-state protocol and selected release before starting it.
 On Unix the state, secrets and service runtime directories are created with mode 0700. The private
 key, registration file, service state and generated `service.env` use mode 0600. A Windows install
 relies on the user profile's access controls. Service files contain no relay credential.
 
 The CLI checks both the registration on disk and the command loaded by the user's service
 manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
-drop-in alone. Restart also checks the selected build and launcher before stopping the service.
+drop-in alone. A restart queued from inside the macOS service repeats those checks when it runs.
+If Windows rejects an update, the CLI restores the previous task file and service state, then
+restarts a previously enabled task after verifying it. The CLI reports a failed recovery.
 A malformed signing key blocks startup and stays in place for recovery.
 
 `node server/src/way/check.mjs BLOODCODE RELAY --feed` starts a built server and relay with fresh
