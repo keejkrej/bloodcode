@@ -12,6 +12,12 @@ pub struct Claude {
     priv run: Option<t3.core.StartTurn> = .None
     priv last_run: str = ""
     priv stopping: bool = false
+    /// Set while a copy of another conversation is being made. Until Claude has said anything in the
+    /// copy, it is not stored and cannot be resumed, so its id is reported only then.
+    priv copying: bool = false
+    priv copy: str = ""
+    /// Set when no copy could be made; the process is then of no use.
+    priv unforked: bool = false
     /// The conversation to resume, once Claude has said anything in it.
     priv session: str = ""
     priv said: str = ""
@@ -73,6 +79,8 @@ pub fn Claude.overdue(c: Claude, ms: u64) -> Option<str> {
     if c.run.is_none() || !c.about.is_empty() || ms < c.started_ms + CODEX_START_DEADLINE_MS { return .None }
     .Some("Claude Code did not answer within 2 minutes.")
 }
+/// Whether the process was to go on in a copy and could not make it.
+pub fn Claude.unusable(c: Claude) -> bool { c.unforked && c.run.is_none() }
 pub fn Claude.is_stopping(c: Claude) -> bool { c.stopping }
 
 pub fn claude_permission_mode(turn: t3.core.StartTurn) -> str {
@@ -127,6 +135,19 @@ pub fn claude_args(turn: t3.core.StartTurn) -> Vec<str> {
 /// The arguments that make a new process continue the conversation. A mark that Claude Code does not
 /// find ends the process with a message, so the turn fails.
 pub fn Claude.resume_args(mut c: Claude, turn: t3.core.StartTurn) -> Vec<str> {
+    c.copying = turn.fork
+    if turn.fork {
+        // The machine never holds the source's id, so nothing can go on in the source.
+        c.session = ""
+        c.named = ""
+        let args: Vec<str> = ["--resume", turn.resume.clone() ?? ""]
+        if turn.resume_at is .Some(mark) {
+            args.push("--resume-session-at")
+            args.push(mark.clone())
+        }
+        args.push("--fork-session")
+        return args
+    }
     if turn.resume_at is .Some(mark) {
         if turn.resume is .Some(id) { c.session = id.clone() }
         return ["--resume", c.session.clone(), "--resume-session-at", mark.clone()]
@@ -150,6 +171,8 @@ fn claude_control(mut c: Claude, body: str, kind: str, mut out: Out) {
 /// Forgets what the old process knew. Call before feeding lines from a new one.
 pub fn Claude.launched(mut c: Claude) {
     c.initialized = false
+    c.unforked = false
+    c.copy = ""
     c.about = ""
     claude_unnamed(mut c)
     c.tails.clear()
@@ -331,7 +354,7 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
             out.opened = true
             c.model = t3.provider.js.text(v, "model")
             let id = t3.provider.js.text(v, "session_id")
-            if !id.is_empty() && id != c.said {
+            if c.copying { c.copy = id.clone() } else if !id.is_empty() && id != c.said {
                 c.said = id.clone()
                 out.emit(.SessionStarted { native_id: id })
             }
@@ -479,6 +502,11 @@ fn claude_assistant(mut c: Claude, v: std.json.Value, mut out: Out) {
     // What a failed request says is repeated by the result, which becomes the error.
     if c.run.is_none() || t3.provider.js.text(m, "model") == "<synthetic>" { return }
     c.session = t3.provider.js.word(v, "session_id") ?? c.session.clone()
+    if c.copying {
+        c.copying = false
+        c.said = c.session.clone()
+        out.emit(.SessionStarted { native_id: c.session.clone() })
+    }
     c.mark = t3.provider.js.word(v, "uuid") ?? c.mark.clone()
     let id = t3.provider.js.text(m, "id")
     let live = id == c.message
@@ -887,6 +915,8 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
         }
     }
     let failed = t3.provider.js.flag(v, "is_error") || t3.provider.js.text(v, "subtype") != "success"
+    let errors = std.text.join(t3.provider.js.texts(v, "errors"), "\n")
+    if failed && !c.stopping && claude_unforked(mut c, errors, mut out) { return }
     let total = t3.provider.js.sub(v, "usage")
     let spent = (t3.provider.js.int(total, "input_tokens") ?? 0) + (t3.provider.js.int(total, "output_tokens") ?? 0) > 0
     claude_usage(mut c, total, if !failed && !c.stopping { "complete" } else if spent { "partial" } else { "unavailable" }, mut out)
@@ -900,13 +930,20 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
         claude_finish(mut c, .TurnCompleted, mut out)
         return
     }
-    let errors = std.text.join(t3.provider.js.texts(v, "errors"), "\n")
     let message = t3.provider.js.word(v, "result") ?? (if errors.is_empty() { "Claude Code stopped: ${t3.provider.js.text(v, "subtype")}" } else { errors.clone() })
     let status = t3.provider.js.int(v, "api_error_status")
     if message.starts_with("No conversation found") { c.session = "" }
     let code = t3.provider.js.word(v, "api_error_type")
     if code.is_none() { if status is .Some(n) { code = .Some("$n") } }
     claude_fail(mut c, if status == .Some(429) { "usage_limit" } else { "provider_error" }, message, code, mut out)
+}
+
+/// Whether the process gave up before it had a copy. Claude Code reads the prompt only after that.
+fn claude_unforked(mut c: Claude, message: str, mut out: Out) -> bool {
+    if !c.copying || !c.copy.is_empty() { return false }
+    c.unforked = true
+    claude_finish(mut c, .ForkFailed { message: message.clone() }, mut out)
+    true
 }
 
 fn claude_fail(mut c: Claude, class: str, message: str, code: Option<str>, mut out: Out) {
@@ -947,6 +984,7 @@ pub fn Claude.exited(mut c: Claude, detail: str, mut out: Out) {
     if c.run.is_none() { return }
     if c.stopping { claude_finish(mut c, .TurnInterrupted, mut out) } else {
         if detail.contains("No conversation found") { c.session = "" }
+        if claude_unforked(mut c, detail, mut out) { return }
         claude_fail(mut c, "transport_error", detail, .None, mut out)
     }
 }

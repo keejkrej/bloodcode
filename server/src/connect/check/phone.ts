@@ -1,7 +1,7 @@
 // What a phone, the hosted web app or another computer does over T3 Connect, with the official
 // clients' own code: sign the requests, ask the relay for the machine, connect, open the socket.
 // phone.ts DIR BASEPORT KEYFILE USER STEP...  The key stays in KEYFILE, so runs share one device.
-// Steps: list status connect exchange session socket rpc:TAG watch:TAG:SECONDS unlink
+// Steps: list status connect exchange session socket rpc:TAG[:JSON] watch:TAG:SECONDS register activity pause:SECONDS unlink
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttps from "node:https";
@@ -80,7 +80,7 @@ const main = Effect.gen(function* () {
     setTimeout(() => resolve({ _tag: "TIMEOUT" }), 6000);
   });
   for (const step of steps) {
-    const [name, tag, more] = step.split(/:(.*?)(?::|$)/);
+    const [, name, tag, more] = step.match(/^([^:]*):?([^:]*):?(.*)$/s)!;
     switch (name) {
       case "list": print(step, machines); break;
       case "status": print(step, yield* relay.getEnvironmentStatus({ clerkToken, scopes: ["environment:status"], environmentId })); break;
@@ -122,12 +122,19 @@ const main = Effect.gen(function* () {
         })));
         break;
       }
-      case "rpc": print(step, JSON.stringify(yield* Effect.promise(() => call(tag!))).slice(0, 600)); break;
+      case "rpc": print(`rpc:${tag}`, JSON.stringify(yield* Effect.promise(() => call(tag!, more ? JSON.parse(more) : {}))).slice(0, 600)); break;
       case "watch":
         void call(tag!);
         yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, Number(more || 2) * 1000)));
         print(step, JSON.stringify(chunks).slice(0, 1500));
         break;
+      case "register":
+        print(step, yield* relay.registerDevice({ clerkToken, payload: { deviceId: "stand-in-phone", label: "Stand-in phone", platform: "ios", iosMajorVersion: 26,
+          bundleId: "com.t3tools.t3code", apsEnvironment: "production", pushToken: "aa".repeat(32), pushToStartToken: "bb".repeat(32),
+          preferences: { liveActivitiesEnabled: true, notificationsEnabled: true, notifyOnApproval: true, notifyOnInput: true, notifyOnCompletion: true, notifyOnFailure: true } } }));
+        break;
+      case "activity": print(step, yield* relay.getAgentActivitySnapshot({ clerkToken })); break;
+      case "pause": yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, Number(tag) * 1000))); break;
       case "unlink": print(step, yield* relay.unlinkEnvironment({ clerkToken, environmentId })); break;
       default: throw new Error(`unknown step ${step}`);
     }

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
-// Stands in for the `claude` program in past_check.sh, so that turns can run without a model. It
-// speaks as much of Claude Code's stream-json as the server listens to, and does one thing: the
-// message "WRITE name words" puts the words into that file of its folder. No network, no other files.
+// Stands in for the `claude` program in past_check.sh and web/check.sh, so that turns can run
+// without a model. It speaks as much of Claude Code's stream-json as the server listens to, and
+// takes three orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
+// does so once it is allowed, and "QUESTION" asks which color. No network, no other files.
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -22,9 +23,19 @@ if (args.includes("-p")) {
   const session_id = after("--resume") ?? randomUUID();
   const model = after("--model") ?? "claude-haiku-5-5";
   let begun = false;
+  const waiting = new Map();
+  const permission = (tool_name, input) => new Promise((done) => {
+    const request_id = randomUUID();
+    waiting.set(request_id, done);
+    say({ type: "control_request", request_id, request: { subtype: "can_use_tool", tool_name, input, tool_use_id: `toolu_${randomUUID()}` } });
+  });
   const message = (role, content) => ({ type: role, uuid: randomUUID(), session_id, parent_tool_use_id: null, message: { id: `msg_${randomUUID()}`, role, content, usage: { input_tokens: 1, output_tokens: 1 } } });
-  createInterface({ input: process.stdin }).on("line", (line) => {
+  createInterface({ input: process.stdin }).on("line", async (line) => {
     const m = JSON.parse(line);
+    if (m.type === "control_response") {
+      waiting.get(m.response.request_id)?.(m.response.response ?? {});
+      waiting.delete(m.response.request_id);
+    }
     if (m.type === "control_request") {
       const response = m.request.subtype === "initialize" ? { commands: [], models: [], account: { email: "stand-in@example.com", subscriptionType: "max", tokenSource: "claude.ai" } } : {};
       say({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response } });
@@ -43,7 +54,18 @@ if (args.includes("-p")) {
       writeFileSync(file_path, `${order[2]}\n`);
       say(message("user", [{ type: "tool_result", tool_use_id: id, content: "File written" }]));
     }
-    const words = order ? `Wrote ${basename(order[1])}.` : `Saw ${pictures} picture${pictures === 1 ? "" : "s"}.`;
+    const ask = text.match(/ASK (\S+) (\S+)/);
+    let answer = "";
+    if (ask) {
+      const got = await permission("Bash", { command: `echo ${ask[2]} > ${basename(ask[1])}`, description: "Write a word to a file" });
+      if (got.behavior === "allow") writeFileSync(join(process.cwd(), basename(ask[1])), `${ask[2]}\n`);
+      answer = got.behavior === "allow" ? `Allowed to write ${basename(ask[1])}.` : `Not allowed to write ${basename(ask[1])}.`;
+    }
+    if (/QUESTION/.test(text)) {
+      const got = await permission("AskUserQuestion", { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cool" }] }] });
+      answer = `You chose ${Object.values(got.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`;
+    }
+    const words = answer ? answer : order ? `Wrote ${basename(order[1])}.` : `Saw ${pictures} picture${pictures === 1 ? "" : "s"}.`;
     say(message("assistant", [{ type: "text", text: words }]));
     say({ type: "result", subtype: "success", is_error: false, uuid: randomUUID(), session_id, result: words, num_turns: 1, usage: { input_tokens: 1, output_tokens: 1 }, modelUsage: {} });
   });
