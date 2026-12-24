@@ -190,12 +190,46 @@ export function command(program, home, args, env = {}) {
 export const online = (connector) => until(() => connector.child.said.match(/Online at (\S+)/)?.[1]);
 
 /** Starts a server that works on a fresh home and never on the user's. */
-export async function server(program, home, { client } = {}) {
+export async function server(program, home, { client, settings } = {}) {
   const port = await freePort();
-  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
+  if (settings) fs.writeFileSync(path.join(home, "userdata", "settings.json"), JSON.stringify(settings));
   const child = start(program, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser"], { T3CODE_HOME: home, ...(client && { T3CODE_CLIENT_DIR: client }) });
   if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(() => true, () => false), 40000))) throw new Error(`the t3 server did not start: ${child.said}`);
   return { child, port, home };
+}
+
+/** Trades a one-time code for a token, through the machine's public address. */
+export async function tokenOf(origin, code, address = "198.51.100.7") {
+  const url = new URL(origin);
+  const res = await request(url.port, {
+    method: "POST", host: url.host, path: "/oauth/token", headers: { "content-type": "application/x-www-form-urlencoded", "x-forwarded-for": address },
+    body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: code, subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", requested_token_type: "urn:ietf:params:oauth:token-type:access_token", client_label: "check" }).toString(),
+  });
+  if (res.status !== 200) throw new Error(`no token: ${res.status} ${res.body}`);
+  return JSON.parse(res.body).access_token;
+}
+/** A client's socket with a server at any address, as the web client and the phone app hold it. */
+export async function rpc(origin, bearer) {
+  const url = new URL(origin);
+  const got = await request(url.port, { method: "POST", host: url.host, path: "/api/auth/websocket-ticket/rpc", headers: { authorization: `Bearer ${bearer}` }, body: "" });
+  if (got.status !== 200) throw new Error(`no ticket: ${got.status}`);
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(JSON.parse(got.body).ticket)}`);
+  await new Promise((ok, no) => { socket.onopen = ok; socket.onerror = () => no(new Error("the socket did not open")); });
+  const open = new Map();
+  let ids = 0;
+  const client = { closed: 0 };
+  socket.onclose = () => { client.closed = Date.now(); for (const q of open.values()) q.end({ _tag: "Closed" }); };
+  socket.onmessage = ({ data }) => {
+    for (const m of [JSON.parse(data)].flat()) {
+      const q = open.get(m.requestId);
+      if (m._tag === "Chunk") { q?.each(m.values, data.length); socket.send(JSON.stringify({ _tag: "Ack", requestId: m.requestId })); } else if (m._tag === "Exit") q?.end(m.exit);
+    }
+  };
+  client.stream = (tag, payload = {}, each = () => {}) => { const id = String(++ids); const q = { each }; q.ended = new Promise((done) => (q.end = done)); open.set(id, q); socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] })); return q; };
+  client.call = (tag, payload) => client.stream(tag, payload).ended;
+  client.close = () => socket.close();
+  return client;
 }
 
 /** Stands in for the local `t3` server and its command: records what arrives, and answers on order. */
