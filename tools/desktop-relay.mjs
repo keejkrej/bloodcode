@@ -17,8 +17,10 @@ const leaf = certificate("relay", "DNS:connect.localhost,DNS:*.connect.localhost
 const front = await freePort();
 const domain = "connect.localhost:" + front;
 const origin = "https://" + domain;
+// Deliberately give all four servers the same label. The dashboard owns their names.
+const serverLabel = "Same computer";
 const envFor = (name) => ({
-  HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name),
+  HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name, { environmentName: serverLabel }),
   BLOODCODE_RELAY_CA: ca.pem,
 });
 
@@ -43,7 +45,7 @@ for (const name of ["Office", "Workshop", "Studio", "Lab"]) {
     const { copyLongHome, threadId } = await import("./long-home.mjs");
     const setup = copyLongHome(fs.mkdtempSync(path.join(root, "long-")), fixture);
     Object.assign(env, setup.extra, { BLOODCODE_HOME: setup.home });
-    fs.writeFileSync(path.join(setup.home, "userdata/settings.json"), JSON.stringify({ ...setup.settings, environmentName: name }), { mode: 0o600 });
+    fs.writeFileSync(path.join(setup.home, "userdata/settings.json"), JSON.stringify({ ...setup.settings, environmentName: serverLabel }), { mode: 0o600 });
     const file = largeFile(setup.repo), to = path.join(root, "through-relay.dmg");
     transfer = { file, to, digest: hash(file), steps: [`thread:${threadId}`, "shown", `download:${file} ${to}`, "downloaded"] };
   }
@@ -73,13 +75,15 @@ const door = net.createServer((a) => {
 }).listen(front, "127.0.0.1");
 await once(door, "listening");
 
-for (const { env, name } of machines) {
+for (const machine of machines) {
+  const { env, name } = machine;
   const child = start(server, ["serve", "--port", "0", "--host", "127.0.0.1", "--no-browser"], env);
   const runtime = path.join(env.BLOODCODE_HOME, "userdata/server-runtime.json");
   if (!(await until(() => fs.existsSync(runtime) && JSON.parse(fs.readFileSync(runtime)).pid === child.pid, 30000))) {
     throw new Error("Loopback server failed to start");
   }
   const link = await control(env, "join", origin, "--name", name);
+  machine.label = new URL(link.url).hostname.split(".")[0];
   if (!check(name + " joins its own HTTPS subdomain", link.state === "online" && new URL(link.url).host.endsWith("." + domain))) {
     throw new Error("Could not register machine");
   }
@@ -127,6 +131,13 @@ if (!await until(() => again.said.includes("> signed-out"), 30000)) throw new Er
 check("a restart needs no new login", railway.tokens === 1);
 await browser.open(origin + "/signin");
 const logins = railway.tokens;
+const office = machines[0].label;
+const renamed = await browser.open(origin + "/machines/" + office + "/rename", { form: { title: "Lounge" }, headers: { "hx-request": "true" } });
+check("a live dashboard rename reaches only its intended machine", renamed.body.includes("Lounge") && await until(() => {
+  const rows = JSON.parse(fs.readFileSync(path.join(data, "native-client-machines.json"))).machines;
+  return rows.length === machines.length && machines.every(({ label, name }) =>
+    rows.some((row) => row.relayed === "https://" + label + "." + domain && row.name === (label === office ? "Lounge" : name)));
+}, 15000));
 const devices = (await browser.open(origin + "/devices")).body;
 const deviceId = devices.match(/<h2>Desktop Check<\/h2>[\s\S]*?name="id" value="([^"]+)"/)?.[1];
 if (!deviceId) throw new Error("Desktop not registered in dashboard");
