@@ -1,0 +1,190 @@
+/// The way in through a relay that the user hosts: `relay/shared` keeps the connection, and this decides
+/// whether there is one, remembers it, and says how it stands. One thread serves it ([[run]]); everyone
+/// else only looks or asks here, so a relay that hangs holds up nobody.
+namespace t3.way
+
+/// The relay and its pinned public key. The machine’s private key lives in its own file.
+const LINK_FILE: str = "bloodcode-relay-link.bin"
+
+const MACHINE_KEY: str = "bloodcode-machine-key"
+
+/// Prepares a private key before the service starts. Only the public part goes to the relay operator.
+pub fn prepare(paths: wire.Paths) -> str needs { std.sys.Fs, std.sys.Random } fails { Refused } {
+    let seed: Vec<u8> = try {
+        t3.config.prepare_home(paths)?
+        t3.config.secret(paths, MACHINE_KEY)?
+    } catch { _ => fail Refused { message: "Cannot prepare the private machine key." } }
+    let key = relay.key_of(std.enc.hex_str(seed.view_of())) ?? fail Refused { message: "The saved machine key is invalid." }
+    relay.public_of(key)
+}
+
+fn seed_in(secrets_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let bytes = std.sys.Fs.read(t3.platform.join(secrets_dir, "$MACHINE_KEY.bin")) ?? return .None
+    if bytes.len() == 32 { .Some(std.enc.hex_str(bytes.view_of())) } else { .None }
+}
+
+@derive(Eq, std.Json)
+struct Joined { link: relay.Link, name: str }
+
+@derive(Eq)
+enum Phase {
+    Off
+    /// Connecting with a public key the owner registered at the relay.
+    Joining
+    Online
+    /// It is tried again and again.
+    Away
+}
+
+struct State {
+    joined: Option<Joined> = .None
+    phase: Phase = .Off
+    /// What went wrong last, until something goes right.
+    problem: str = ""
+    /// Rises with every wish of a person, so that work for an older one ends.
+    turn: u64 = 0
+    stopping: bool = false
+}
+
+pub struct Way {
+    state: std.sync.Shared<std.sync.Mutex<State>>
+    secrets_dir: str
+    /// Wake the thread that serves this: while it waits, and while it serves a connection.
+    bell: std.sync.Sink<()>
+    waker: std.sys.Waker
+}
+
+/// Why something cannot be done, in words for a person.
+@derive(Eq, Show)
+pub struct Refused { pub message: str }
+
+pub fn Way.open(secrets_dir: str, move bell: std.sync.Sink<()>, move waker: std.sys.Waker) -> Way needs { std.sys.Fs } {
+    let joined: Option<Joined> = (try std.json.decode<Joined>(std.sys.Fs.read_text(t3.platform.join(secrets_dir, LINK_FILE)) ?? "")).ok()
+    if joined is .Some(j) {
+        let link = j.clone()
+        link.link.seed = seed_in(secrets_dir) ?? ""
+        joined = if saved(link) { .Some(link) } else { .None }
+    }
+    let phase: Phase = if joined is .Some(_) { .Away } else { .Off }
+    Way { state: std.sync.Shared.new_mutex(State { joined, phase }), secrets_dir: secrets_dir.clone(), bell, waker }
+}
+
+fn saved(j: Joined) -> bool {
+    relay.key_of(j.link.seed) is .Some(_) && relay.key_of(j.link.relay_key) is .Some(_) && !j.link.origin.is_empty()
+        && (try relay.place_of(j.link.relay)) is .Ok(_)
+}
+
+pub fn Way.linked(w: Way) -> bool { std.sync.Shared.with_mutex(w.state, |mut s| -> bool { s.joined is .Some(_) }) }
+
+pub fn Way.share(w: Way) -> Way { Way { state: w.state.share(), secrets_dir: w.secrets_dir.clone(), bell: w.bell.share(), waker: w.waker.share() } }
+
+pub fn Way.release(move w: Way) {
+    let Way { state, bell, waker, .. } = move w
+    std.sync.Shared.release_mutex(move state)
+    std.sync.Sink.release(move bell)
+    std.sys.Waker.release(move waker)
+}
+
+fn Way.read(w: Way) -> State { std.sync.Shared.with_mutex(w.state, |mut s| -> State { s.clone() }) }
+
+fn Way.ring(w: Way) { let _ = w.bell.send(()); w.waker.wake() }
+
+/// Connects only with a key already authorized at the relay. There is no interactive fallback.
+pub fn Way.join(w: Way, address: str, name: str) needs { std.sys.Fs } fails { Refused } {
+    let to = relay.place_of(address.trim()) catch { relay.Trouble { message } => fail Refused { message } }
+    let called = relay.tidy(name, 80)
+    let added = std.sync.Shared.with_mutex(w.state, |mut s| -> Result<bool, Refused> { try {
+        let seed = seed_in(w.secrets_dir) ?? fail Refused { message: "Run bloodcode relay prepare and register the public key first." }
+        let j = Joined { link: relay.Link { relay: to.origin(), seed }, name: if called.is_empty() { "Machine" } else { called.clone() } }
+        if s.joined is .Some(old) {
+            if old.link.relay == j.link.relay && old.link.seed == j.link.seed { return .Ok(false) }
+            fail Refused { message: "This machine already has a relay. Leave it before joining another." }
+        }
+        s.joined = .Some(j)
+        s.phase = .Joining
+        s.problem = ""
+        s.turn += 1
+        true
+    } })
+    if added? { w.ring() }
+}
+
+/// Saves the public identity the first time a relay accepts this machine. A simultaneous leave
+/// holds the same lock, so the file cannot come back after that command returns.
+fn Way.keep(w: Way, turn: u64, link: relay.Link) -> bool needs { std.sys.Fs, std.sys.Random } {
+    std.sync.Shared.with_mutex(w.state, |mut s| -> bool {
+        if s.turn != turn || s.stopping { return false }
+        let j = s.joined.clone() ?? return false
+        j.link = link.clone()
+        let disk = j.clone()
+        disk.link.seed = ""
+        if !saved(j) || (try t3.config.write_atomic(w.link_file(), std.json.encode<Joined>(disk))) is .Err(_) {
+            s.joined = .None
+            s.problem = "Cannot save the relay in this home."
+            s.phase = .Off
+            s.turn += 1
+            return false
+        }
+        s.joined = .Some(j)
+        true
+    })
+}
+
+/// Leaves the relay and forgets its pinned key. The reusable local key by itself authorizes no relay.
+pub fn Way.leave(w: Way) needs { std.sys.Fs } fails { Refused } {
+    let removed = std.sync.Shared.with_mutex(w.state, |mut s| -> bool {
+        if (try std.sys.Fs.remove(w.link_file())) is .Err(e) && !(e.kind is .NotFound) { return false }
+        s.joined = .None
+        s.phase = .Off
+        s.problem = ""
+        s.turn += 1
+        true
+    })
+    if !removed { fail Refused { message: "Cannot remove the relay configuration from this home." } }
+    w.ring()
+}
+
+/// Tells the thread that serves this to end.
+pub fn Way.stop(w: Way) {
+    std.sync.Shared.with_mutex(w.state, |mut s| { s.stopping = true })
+    w.ring()
+}
+
+fn Way.link_file(w: Way) -> str { t3.platform.join(w.secrets_dir, LINK_FILE) }
+
+/// How it stands, for the app and the command line.
+pub fn Way.json(w: Way) -> str { w.read().json() }
+
+fn State.json(s: State) -> str {
+    let word = match s.phase { .Off => "off", .Joining => "joining", .Online => "online", .Away => "away" }
+    let out = "{\"state\":\"$word\""
+    if s.joined is .Some(j) {
+        out.push(",\"relay\":${text(j.link.relay)},\"name\":${text(j.name)},\"key\":${text(relay.fingerprint(relay.public_of(relay.key_of(j.link.seed) ?? [0; 32])))}")
+        if !j.link.origin.is_empty() { out.push(",\"url\":${text(j.link.origin)}") }
+    }
+    if !s.problem.is_empty() { out.push(",\"problem\":${text(s.problem)}") }
+    out.push("}")
+    out
+}
+
+fn text(s: str) -> str { std.json.encode<str>(s) }
+
+/// The wish at hand and its number, or nothing once the server ends.
+fn Way.wish(w: Way) -> Option<(Option<Joined>, u64)> {
+    std.sync.Shared.with_mutex(w.state, |mut s| -> Option<(Option<Joined>, u64)> { if s.stopping { .None } else { .Some((s.joined.clone(), s.turn)) } })
+}
+
+/// Whether work for the wish with this number should end.
+fn Way.is_over(w: Way, turn: u64) -> bool { std.sync.Shared.with_mutex(w.state, |mut s| -> bool { s.stopping || s.turn != turn }) }
+
+/// Changes the state for the wish with this number, unless a newer one came.
+fn Way.update(w: Way, turn: u64, change: |mut State| -> ()) -> bool {
+    std.sync.Shared.with_mutex(w.state, |mut s| -> bool { if s.turn != turn { return false }; change(mut s); true })
+}
+
+test "the relay status shows no private key and no pairing code" {
+    let link = relay.Link { relay: "https://connect.example.com", relay_key: "ab", seed: "cd" }
+    let s = State { joined: .Some(Joined { link, name: "Example" }), phase: .Joining }
+    assert s.json() == "{\"state\":\"joining\",\"relay\":\"https://connect.example.com\",\"name\":\"Example\",\"key\":\"${relay.fingerprint(relay.public_of([0; 32]))}\"}"
+    assert (State {}).json() == "{\"state\":\"off\"}"
+}
