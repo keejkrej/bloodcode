@@ -7,6 +7,10 @@ struct Sched {
     on: bool = true
     /// Counted as running, which makes `/Run` do nothing.
     counted: bool = false
+    /// The scheduler accepts these /Run requests, but the launcher never acquires the lock.
+    missed_runs: u64 = 0
+    /// The scheduler accepts this command, then stops answering ownership queries.
+    hide_after: str = ""
     /// The launcher has its lock.
     locked: bool = false
     /// The launcher does what the request file says.
@@ -29,6 +33,7 @@ layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost 
         let (code, text) = std.sync.Shared.with_mutex(s, |mut t| -> (i64, str) {
             t.asked.push(std.text.join(args, " "))
             for (verb, code) in t.refused { if args[0] == verb { return (code, "ERROR: ") } }
+            if args[0] == t.hide_after { t.refused.push(("/Query", 5)) }
             if args[0] == "/Create" {
                 if given == "" { return (1, "ERROR: ") }
                 t.xml = .Some(given.clone())
@@ -39,7 +44,12 @@ layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost 
             match args[0] {
                 "/Query" => return (0, "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n${if t.on { xml } else { std.text.replace(xml, "  <Settings>\n", "  <Settings>\n    <Enabled>false</Enabled>\n") }}")
                 "/Change" => { t.on = args.contains("/ENABLE") }
-                "/Run" => { if t.on && !t.counted && !t.locked { t.counted = true; t.locked = true } }
+                "/Run" => {
+                    if t.on && !t.counted && !t.locked {
+                        t.counted = true
+                        if t.missed_runs > 0 { t.missed_runs -= 1 } else { t.locked = true }
+                    }
+                }
                 "/End" => { t.counted = false; if t.end_reaches { t.locked = false } }
                 "/Delete" => { t.xml = .None; t.counted = false }
                 _ => { return (1, "") }
@@ -250,6 +260,14 @@ test "from inside its own service a command leaves the stop to the launcher" {
             assert h.install(two, false)? is .Queued
             assert told(s) == ["/Create"] && std.sys.Fs.read_text(h.runtime(REQUEST_FILE))? == "restart"
             assert h.status(.Some(two.version.clone())).problems == ["restart-pending"] && xml_of(s).contains(launcher_entry(h.base)) && !xml_of(s).contains(two.version)
+            // The running task cannot replace itself, but an external installer can.
+            std.sys.Fs.remove(h.runtime(".restart-pending"))?
+            assert h.install(two, false)? is .Same && std.sys.Fs.read_text(launcher_entry(h.base))? == "binary one"
+            h.inside = false
+            assert !h.status(.Some(two.version.clone())).current && h.install(two, false)? is .Updated
+            assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Run"]
+            assert h.status(.Some(two.version.clone())).current && std.sys.Fs.read_text(launcher_entry(h.base))? == "binary two"
+            h.inside = true
             h.uninstall()?
             assert told(s) == ["/Delete /F"] && std.sys.Fs.read_text(h.runtime(REQUEST_FILE))? == "stop" && !std.sys.Fs.exists(h.unit_path)?
         } }
@@ -413,6 +431,126 @@ test "a failed task update restores the previous XML, selection and enabled task
             assert std.sys.Fs.read_text(h.runtime(".restart-pending"))? == "previous\n"
             assert std.sys.Fs.read(h.unit_path)? == original && std.sys.Fs.read_text(h.runtime("service-state.json"))? == state
             assert xml_of(s) == registration
+        } }
+    }
+}
+
+test "an old Windows task keeps running until its replacement is registered" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("migrate-task")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        let s = std.sync.Shared.new_mutex(Sched {})
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), FakeTasks(s, "$root/t3 home") } {
+            let h = task_host(root)
+            let one = fake_build(root, "first")?
+            let two = fake_build(root, "second")?
+            assert h.install(one, false)? is .Installed
+            let _ = told(s)
+            let legacy = "0.1.18-nightly.1+blood.0123456789ab"
+            let old = std.text.replace(xml_of(s), launcher_entry(h.base), build_entry(h.base, legacy))
+            let state = state_text(legacy)
+            t3.config.write_private(h.unit_path, task_bytes(old))?
+            t3.config.write_atomic(h.runtime("service-state.json"), state)?
+            t3.config.write_atomic(h.runtime(".restart-pending"), "previous")?
+            std.sys.Fs.remove_tree(launcher_dir(h.base))?
+            change(s, |mut t| { t.xml = .Some(old.clone()); t.refused = [("/Create", 5)] })
+            let failure = message_of(try h.install(two, false))
+            assert failure.contains("exit code 5") && !failure.contains("Recovery also failed")
+            assert told(s) == ["/Create"] && xml_of(s) == old && std.sys.Fs.read(h.unit_path)? == task_bytes(old)
+            assert std.sys.Fs.read_text(h.runtime("service-state.json"))? == state && std.sys.Fs.read_text(h.runtime(".restart-pending"))? == "previous"
+            assert std.sync.Shared.with_mutex(s, |mut t| -> bool { t.on && t.locked && t.counted && t.waited == 0 })
+            assert !std.sys.Fs.exists(h.runtime(REQUEST_FILE))?
+            change(s, |mut t| { t.refused = [] })
+            assert h.install(two, false)? is .Updated
+            assert told(s) == ["/Create", "/Change /DISABLE", "/End", "/Change /ENABLE", "/Run"]
+            assert h.status(.Some(two.version.clone())).current && xml_of(s).contains(launcher_entry(h.base))
+        } }
+    }
+}
+
+test "scheduler acknowledgement without a launcher fails first install and rolls back an update" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("task-timeout")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        let s = std.sync.Shared.new_mutex(Sched { missed_runs: 1 })
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), FakeTasks(s, "$root/t3 home") } {
+            let h = task_host(root)
+            let one = fake_build(root, "first")?
+            let two = fake_build(root, "second")?
+            assert message_of(try h.install(one, false)).contains("did not start within 10 seconds")
+            assert told(s) == ["/Create", "/Run", "/End"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 10000 && !t.counted })
+            assert !h.status(.Some(one.version.clone())).current && std.sys.Fs.exists(h.runtime(".restart-pending"))?
+            assert h.install(one, false)? is .Updated && h.status(.Some(one.version.clone())).current
+            let _ = told(s)
+            change(s, |mut t| { t.missed_runs = 1 })
+            let failed = message_of(try h.install(two, false))
+            assert failed.contains("did not start within 10 seconds") && !failed.contains("Recovery also failed")
+            assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Run", "/End", "/Change /ENABLE", "/Run"]
+            assert h.status(.Some(one.version.clone())).current && is_complete(h.base, one.version)
+            assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+
+            // If ownership becomes unclear, neither /End nor a recovery /Run is safe.
+            change(s, |mut t| { t.missed_runs = 1; t.hide_after = "/Run" })
+            let unclear = message_of(try h.install(two, false))
+            assert unclear.contains("did not start within 10 seconds") && unclear.contains("Recovery also failed")
+            assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Run"]
+            assert std.sync.Shared.with_mutex(s, |mut t| -> bool { t.counted && !t.locked })
+            assert is_complete(h.base, one.version) && selected_version(h.base)? == two.version
+        } }
+    }
+}
+
+test "an uncertain migration leaves a compatible selection and never stops the old launcher" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("uncertain-migration")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        let s = std.sync.Shared.new_mutex(Sched {})
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), FakeTasks(s, "$root/t3 home") } {
+            let h = task_host(root)
+            let one = fake_build(root, "first")?
+            let two = fake_build(root, "second")?
+            assert h.install(one, false)? is .Installed
+            let _ = told(s)
+            let legacy = "0.1.18-nightly.1+blood.0123456789ab"
+            let old = std.text.replace(xml_of(s), launcher_entry(h.base), build_entry(h.base, legacy))
+            let state = state_text(legacy)
+            t3.config.write_private(h.unit_path, task_bytes(old))?
+            t3.config.write_atomic(h.runtime("service-state.json"), state)?
+            t3.config.write_atomic(h.runtime(".restart-pending"), "previous")?
+
+            // The file fits. The private writer's temporary name exceeds the
+            // per-component limit, after the state and pending marker were written.
+            let blocked = h.clone()
+            let task = (blocked.task ?? return).clone()
+            task.file = "${std.text.repeat("x", 232)}.xml"
+            blocked.unit_path = t3.platform.join(t3.platform.parent(h.unit_path) ?? "", task.file)
+            let long = std.text.replace(old, TASK_FILE, task.file)
+            blocked.task = .Some(task)
+            std.sys.Fs.write_durable(blocked.unit_path, task_bytes(long), .Ordered)?
+            change(s, |mut t| { t.xml = .Some(long.clone()) })
+            let failed = message_of(try blocked.install(two, false))
+            assert failed.contains("prepare the replacement scheduled task") && !failed.contains("Recovery also failed")
+            assert told(s).is_empty() && xml_of(s) == long && std.sys.Fs.read(blocked.unit_path)? == task_bytes(long)
+            assert std.sys.Fs.read_text(h.runtime("service-state.json"))? == state && std.sys.Fs.read_text(h.runtime(".restart-pending"))? == "previous"
+
+            // /Create succeeds but the manager can no longer confirm whose task
+            // is registered. Its new launcher must already have usable state.
+            change(s, |mut t| { t.xml = .Some(old.clone()); t.hide_after = "/Create" })
+            assert (try h.install(two, false)).is_err()
+            assert told(s) == ["/Create"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.on && t.locked && t.counted && t.waited == 0 })
+            assert h.unit_text() == .Some(xml_of(s))
+            assert xml_of(s).contains(launcher_entry(h.base)) && h.launcher_current(two.version)
+            assert selected_version(h.base)? == two.version && std.sys.Fs.exists(h.runtime(".restart-pending"))?
+            assert !std.sys.Fs.exists(h.runtime(REQUEST_FILE))? && is_complete(h.base, one.version)
         } }
     }
 }
