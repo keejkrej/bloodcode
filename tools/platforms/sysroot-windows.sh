@@ -160,7 +160,10 @@ case " \$* " in
                     own=\$(mktemp -d) || exit 1
                     sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/' "\$a" > "\$own/d3d12_win.c" || exit 1
                     [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
-                    set -- "\$@" -iquote "\${a%/*}"; a=\$own/d3d12_win.c ;;
+                    # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
+                    at=\$(cd "\${a%/*}" && pwd)/d3d12_win.c
+                    printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml"
+                    set -- "\$@" -ivfsoverlay "\$own/overlay.yaml" ;;
             esac
             set -- "\$@" "\$a"
         done

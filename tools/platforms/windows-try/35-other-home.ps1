@@ -46,7 +46,7 @@ function Open-Link([string]$Link) {
 try {
   $window = Wait-For 'window' { Get-Windows $app | Where-Object { $_.W -gt 300 -and $_.H -gt 200 } | Select-Object -First 1 } 60 $app
   # The self-test has ended, so the only app is this one.
-  $door = [BloodcodeTry.Door]::FindWindowExW([IntPtr](-3), [IntPtr]::Zero, 'BloodcodeDoor', $null)
+  $door = [BloodcodeTry.Door]::FindWindowExW([IntPtr](-3), [IntPtr]::Zero, 'BloodcodeDoor', [NullString]::Value)
   $name = [Text.StringBuilder]::new(256)
   [BloodcodeTry.Win]::GetWindowTextW($door, $name, 256) | Out-Null
   if ("$name" -notmatch '^Bloodcode-[0-9a-f]{16}$') { throw "Unexpected name of the running app: $name" }

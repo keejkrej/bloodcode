@@ -240,6 +240,11 @@ static void fit(Page *p) {
         h = p->wide >= 1.0 ? p->high : fmax(240.0, all.bottom / one);
     } else if (p->wide >= 1.0 && p->high >= 1.0) {
         double part = fmin(1.0, fmin(w / p->wide, h / p->high)), to = fmax(1.0, floor(p->wide * part));
+        // The page counts whole points: a little narrower, until its height comes out as chosen.
+        for (int i = 0; i < 16 && to - i > 1.0; i++) {
+            double high = ceil(p->high * (to - i) / p->wide);
+            if (high <= h && floor(high * p->wide / (to - i)) == p->high) { to -= i; break; }
+        }
         x = floor(x + (w - to) / 2.0);
         w = to;
         h = fmax(1.0, fmin(h, ceil(p->high * w / p->wide)));
