@@ -25,19 +25,20 @@ const prepare = (place) => {
   return {};
 };
 
-/** Stands between the two machines. `loses`: swallows the answer to this many imports; `eats`: the calls. */
+/** Stands between the two machines. Of an import of a thread in `loses` the answer gets lost, in `eats` the call. */
 async function relay(to) {
-  const state = { loses: 0, eats: 0, seen: [] };
+  const state = { loses: [], eats: [], seen: [] };
   const server = createServer((ask, answer) => {
     const parts = [];
     ask.on("data", (d) => parts.push(d));
     ask.on("end", () => {
       const body = Buffer.concat(parts);
       const moves = ask.url === "/mcp" && body.includes('"t3_thread_import"');
-      if (moves) state.seen.push(JSON.parse(body).params.arguments);
-      if (moves && state.eats > 0) { state.eats -= 1; ask.socket.destroy(); return; }
+      const title = moves && JSON.parse(body).params.arguments.title;
+      if (moves) state.seen.push(title);
+      if (state.eats.includes(title)) { ask.socket.destroy(); return; }
       const on = request(`${to}${ask.url}`, { method: ask.method, headers: ask.headers }, (got) => {
-        if (moves && state.loses > 0) { state.loses -= 1; got.resume(); got.on("end", () => ask.socket.destroy()); return; }
+        if (state.loses.includes(title)) { got.resume(); got.on("end", () => ask.socket.destroy()); return; }
         answer.writeHead(got.statusCode, got.headers);
         got.pipe(answer);
       });
@@ -104,7 +105,7 @@ await comparePairs("moves", "4561", async ({ name, near, keep: note, a, b, here,
       keep("moved twice", said(await move("bakes")));
       keep("nothing begins here any more", said(await a.rpc("orchestration.dispatchCommand", { type: "message.dispatch", commandId: "late", threadId: "bakes", messageId: "late", text: "x", attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" } })));
       // The same import again finds the thread.
-      check(`${name}: one import`, wire.seen.filter((s) => s.title === "bakes").length === 1);
+      check(`${name}: one import`, wire.seen.filter((t) => t === "bakes").length === 1);
     };
     const asks = async () => {
       const { call } = await a.agent("asks", "codex", worktree("asks"));
@@ -168,21 +169,19 @@ await comparePairs("moves", "4561", async ({ name, near, keep: note, a, b, here,
     };
     await Promise.all([whole(), asks(), changes(), lacks(), root()]);
 
-    // Its answer gets lost twice, and both know of one thread in the end. The original looks again every half minute.
-    await idle("lost", worktree("lost"));
-    wire.loses = 2;
-    keep("nobody knows", said(await move("lost")));
-    check(`${name}: it goes on moving`, (await state("lost"))?.state === "departing");
-    const late = keep("found in the end", await ended("lost", 40_000));
-    if (late?.threadId) keep("only once", [(await b.read(late.threadId)).messages.length, git(b.repo, "worktree", "list").split("\n").filter((l) => l.includes("lost")).length]);
-
-    // The calls get lost, and the other machine forgets the files when it restarts.
-    await idle("again", worktree("again"));
-    wire.eats = 2;
-    keep("nobody knows of the second", said(await move("again")));
+    // Of one the answers get lost, of the other the calls. Then both machines restart, and the other
+    // one forgets the files nobody took. Both know of one thread each in the end.
+    await Promise.all(["lost", "again"].map((t) => idle(t, worktree(t))));
+    wire.loses = ["lost"];
+    wire.eats = ["again"];
+    for (const [t, e] of await Promise.all(["lost", "again"].map(async (t) => [t, said(await move(t))]))) keep(`nobody knows: ${t}`, e);
+    check(`${name}: both go on moving`, (await state("lost"))?.state === "departing" && (await state("again"))?.state === "departing");
     await Promise.all([b.restart(), a.restart()]);
-    const again = keep("sent anew", await ended("again", 60_000));
-    if (again?.threadId) keep("with its files", await arrived(again));
+    wire.loses = wire.eats = [];
+    for (const t of ["lost", "again"]) {
+      const late = keep(`found in the end: ${t}`, await ended(t, 40_000));
+      if (late?.threadId) keep(`only once: ${t}`, [await arrived(late), git(b.repo, "worktree", "list").split("\n").filter((l) => l.includes(t)).length]);
+    }
 
     // With less access the thread runs there within that.
     keep("linked again to read", said(await linked("read-only")));
