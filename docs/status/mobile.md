@@ -27,14 +27,18 @@ corresponding machine for details and closes the connections when work is comple
 relay history covers brief interruptions. After a longer gap or relay restart, a snapshot
 restores outstanding requests, but completed turns may have aged out of history.
 
-Tap an alert to open its thread. A full approval offers **Approve** and **Decline**. A
-question offers **Reply**, with choices when available. Completed or failed turns can also
-take a reply. Review clipped requests and multipart questions in the app. Notification
-content is hidden on the lock screen. Actions require an unlocked phone and the app checks
-that the current request still matches before it answers. The phone waits for the server to
-confirm the exact command. If the server refuses or the answer times out, check the thread
-before retrying. Unsent text stays alongside the draft. Opening the app during restoration
-also leaves pending replies in their threads for review.
+Tap an alert to open its thread. **Approve** and **Decline** appear only for a short,
+single-line command that matches the active request in the same run. Use **Open to review**
+for other requests, clipped commands and multipart questions. A single question can offer
+**Reply**, with choices when available. Completed or failed turns can also take a reply.
+
+Alerts hide their content on the lock screen. Actions require an unlocked phone. The app
+checks that the request still matches before answering and waits for confirmation of that
+exact command. The 40-second reply window includes time spent restoring the account and
+reconnecting. If the server refuses or the answer times out, check the thread before
+retrying. The thread offers **Retry** or **Discard** for submitted messages that the
+machine did not confirm. If an answer never reached the outbox, the app keeps its text
+with the draft for review.
 
 ### Build
 
@@ -47,6 +51,7 @@ defaults to version code 1. Set `BLOODCODE_VERSION_CODE` for an update without G
 From the repository root, replace the example with the relay's HTTPS origin.
 
 ```sh
+export BLOODCODE_HOMES="$(mktemp -d)"
 . tools/dev-env.sh m1
 export BLOOD_JOBS=1
 BLOOD_DB="$PWD/.blood/m1-android" mobile/android/build.sh --relay https://relay.example.org
@@ -68,12 +73,17 @@ the sign-in. Only that app has the matching verifier and key.
 - Authorization uses PKCE with S256 and DPoP with a P-256 key in Android Keystore.
   The pending browser state expires in ten minutes. The host consumes the verifier before
   exchanging the callback. Tokens stay in the host. A second Keystore key seals session
-  records, the thread cache and drafts. Android backups and device transfers are disabled.
+  records, the thread cache and drafts. If Android cannot read the saved account or
+  drafts, **Retry** attempts to reopen the same records. The app waits before loading a
+  session or saving changes. Android backups and device transfers are disabled.
 - The system picker grants one image. A camera app can write only to its temporary output
   URI. The app requests neither storage nor camera permission. It re-encodes each chosen
   photo as a JPEG up to 2048 pixels on the longer side, stripping metadata. A draft can
-  have up to eight pictures. The app drops temporary pictures on removal, successful
-  upload, sign-out or process restart. Unsent photo attachments do not survive restart.
+  have up to eight pictures. The app keeps its private copy through upload and a refused
+  submission so **Retry** can upload it again. It removes the copy after the machine
+  accepts the message, when the user removes or discards it, or when the machine leaves
+  the account. Sign-out and process restart clear all temporary photos. Unsent photo
+  attachments do not survive restart.
 - Sign-out stops connections and alerts, records that the account is being removed, then
   requests revocation from the relay. The phone can renew an expired token for this last
   request. If Android stops the app during revocation, startup finishes removal before
@@ -110,8 +120,9 @@ mobile/check.sh apk
   temporary trust store, a local signed identity provider, one real relay and four
   pre-enrolled local servers. It checks TLS rejection, callback validation, renewal,
   machine approval, authenticated RPC and API requests, feed recovery, late replies after
-  session or route retirement, notification queues and revocation after an interrupted
-  sign-out. The TLS fixture returns one expired response to exercise the renewal path.
+  session or route retirement, secure-storage failures, notification queues and revocation
+  after an interrupted sign-out. The TLS fixture returns one expired response to exercise
+  the renewal path.
   Test events use synthetic rows in a temporary server database. The test substitutes a
   JVM key pair and the Android SDK's Gson JAR for Keystore and the Android JSON
   reader. The APK has no Gson dependency.
@@ -124,7 +135,29 @@ mobile/check.sh apk
   matching Java classes. Set `ANDROID_LINT` if the tool is outside `cmdline-tools/latest/bin`.
   The iPhone simulator build also completed.
 
-The checks above do not exercise Android's installed browser, Keystore, system permission
-dialogs, notification shade, process restart, camera, keyboard or real network changes.
-A device run is still needed. The timeline is drawn on a canvas and has limited screen
-reader and selection support.
+## Android device checks
+
+A separate ARM64 Android 16 emulator run used Chrome, Android Keystore and four local
+servers. A loopback identity provider signed the test login. A disposable test package
+kept the same Java bytecode and native library as the test APK and trusted a temporary
+certificate authority only for the local relay and its machine hosts. The distributed
+app uses Android's standard certificate trust.
+
+- The browser callback completed sign-in even after the app process was killed. One
+  machine required explicit approval at that machine. All four then came online.
+- Denying notification permission left the service off. After granting it, the test
+  declined a command, chose an answer and replied to a completed turn in the notification
+  shade. The server confirmed the answers. Tapping the completion opened its thread.
+- An encrypted draft survived process death. Making a saved record unreadable produced
+  a recovery dialog. The app left all records unchanged on **Retry**. Restoring the
+  original test record brought back the draft without another login.
+- The system picker and emulated camera both attached images. Removing an image deleted
+  the private copy. A test endpoint then acknowledged an upload without storing it. The
+  server refused the message for the missing image. **Retry** uploaded the image again
+  and produced one accepted message with the matching JPEG. **Discard** after a second
+  refusal removed the private copy without another upload.
+- Interrupting sign-out during a network wait left the app signed out and completed
+  revocation at the next launch.
+
+Real Railway login, physical camera hardware and network handovers remain untested. The
+timeline is drawn on a canvas and has limited screen reader and selection support.
