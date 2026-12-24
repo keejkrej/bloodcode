@@ -14,7 +14,7 @@ blood build t3probe.main -o probe
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or streams, links, renew
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or streams, links, renew, resume
 node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
 ```
@@ -36,8 +36,8 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
   machines. Settings belong to `Data.settings_of`, which the settings page names.
 - The list is in `userdata/native-client-machines.json` in the app's home, with no secret in it. Sessions are in the
   login Keychain on macOS, elsewhere in files only the user can read, as in every check. `credential.blood` has the two kinds:
-  the official server ties its session to a key made here (DPoP) and we renew it before it ends; ours gives a plain
-  one for 30 days, and then asks for a new code.
+  a server that offers it ties its session to a key made here (DPoP), and we renew it before it ends; others give a plain
+  one for 30 days, and then ask for a new code.
 - `https` and `wss` check the certificate and the name against the system's roots. Plain `http` goes only to this
   computer, private networks and Tailscale's range, and is shown as not encrypted. A session made over an
   encrypted connection never goes out over a plain one.
@@ -52,6 +52,7 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 | A session that was ended elsewhere: "Sign in again", and a new code brings it back | Client alone |
 | A session with the official server is renewed with the same key | Client alone |
 | One machine killed while a thread counts on another: the count never waits, only that machine is offline, its threads stay in the list, it returns by itself | Client alone, real window, browser |
+| A cut connection, idle or in the middle of a turn, and a server that restarts: the list and the open thread go on without a snapshot, on ours, on 6627 (which names no log) and on 6701 | Client alone, read off the wire |
 | The same message to three machines runs in the right folder on each | Client alone, real window, browser |
 | A link between two official machines made, seen and removed; our own server says it cannot | Client alone |
 | 20,000 threads on four machines, release build: merging 0.9 ms, a frame 3.4 ms, news 2.4 ms, a filter 0.5 ms, a palette search 8.5 ms | `speed_tests.blood`, `fleet.blood` |
@@ -134,7 +135,7 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 ## Missing compared with the original
 
 - Machines: T3 Connect, SSH, finding machines by itself, load balancing, and sharing pull requests between them. Our
-  own server has no links between machines, no key-bound sessions and no IPv6.
+  own server has no links between machines.
 - A machine that is offline when the app starts shows no threads until it answers: nothing is kept on disk.
 - Moving a thread from one machine to another.
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
@@ -162,5 +163,3 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 - `data()` copies the whole state. The worker publishes at most every 16 ms, but a very long open
   thread is copied each time it changes.
 - `Data.error` stays until the next action or `DismissError`; reconnecting does not clear it.
-- The shell list is reloaded in full on each reconnect, because this server version gives no
-  resume point for it.

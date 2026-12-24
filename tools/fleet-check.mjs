@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|streams|links|renew
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|streams|links|renew|resume
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,7 +14,7 @@ import { check, finish, pause, running, until } from "./test-server.mjs";
 const [probe, ours, official, first, part] = process.argv.slice(2);
 const base = Number(first);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${part}-`)));
-const { children, environment, homeOf, repoOf, machine, certificate, proxy } = fleet(root);
+const { children, environment, homeOf, repoOf, machine, certificate, proxy, tap } = fleet(root);
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
 function drive(home, port, steps, { pem, on = {} } = {}) {
@@ -130,6 +130,38 @@ const parts = {
     check("our own server refuses a link with a reason", /does not support/.test(why.at(-1) ?? ""), why);
     far.close();
     await Promise.all([one.stop(), two.stop(), box.stop()]);
+  },
+  /** What a lost connection costs: each server is asked to go on where it was, and does. */
+  async resume() {
+    const all = [["ours", ours], ["official", official]].map(([name, binary], i) => ({ name, m: machine(name, binary, base + 1 + i), at: base + 3 + i }));
+    await Promise.all(all.map((a) => a.m.start()));
+    for (const a of all) a.t = await tap(a.at, a.m.port);
+    const steps = ["count:1", "is:online"], on = {};
+    for (const a of all) steps.push(`pair:http://127.0.0.1:${a.at} ${await a.m.code()}`, "job");
+    steps.push("count:3");
+    all.forEach((a, i) => {
+      const n = i + 1, mid = 2100 + n, idle = 2200 + n, over = 4300 + n;
+      steps.push(`on:${n}`, "is:online", `add:${repoOf(a.name)}`, "wait:1500", "new", "wait:300", "model:claudeAgent/claude-haiku-4-5", "send:COUNT 40", "wait:1500", `wait:${mid}`, "is:online", "idle", `wait:${idle}`, "is:online", `wait:${over}`, "is:online", "wait:500");
+      on[`wait:${mid}`] = on[`wait:${idle}`] = () => a.t.cut();
+      on[`wait:${over}`] = async () => { await a.m.stop(); await a.m.start(); };
+    });
+    const r = await drive(local, base, steps, { on }).done;
+    show(r);
+    check("the probe came to its end", r.code === 0);
+    const full = (c) => c.items.filter((i) => i.v.kind === "snapshot" && !i.v.resolvedRepositoryIdentityRoots).reduce((n, i) => n + i.size, 0);
+    for (const a of all) {
+      const asked = a.t.calls.filter((c) => /subscribe(Thread|Shell)$/.test(c.tag));
+      if (process.env.KEEP) for (const c of asked) console.log(`     ${a.name} round ${c.round} ${c.tag} ${JSON.stringify(c.payload)} -> ${c.items.slice(0, 6).map((i) => `${i.v.kind}:${i.size}`).join(" ")} (${c.items.length})`);
+      const named = asked.some((c) => c.items.some((i) => i.v.eventLogId));
+      for (const what of ["Thread", "Shell"]) {
+        const again = asked.filter((c) => c.tag.endsWith(what) && c.round > 1);
+        check(`${a.name}: every return names its place in the ${what === "Shell" ? "list" : "thread"}, and its log when the server has named one`, again.length >= 3 && again.every((c) => c.payload.afterSequence !== undefined && Boolean(c.payload.eventLogId) === named), again.map((c) => c.payload));
+        check(`${a.name}: a cut connection costs no snapshot`, again.slice(0, 2).every((c) => full(c) === 0), again.map(full));
+        console.log(`     after a restart of the server: ${full(again.at(-1)) || "no"} bytes of snapshot`);
+      }
+    }
+    all.forEach((a) => a.t.close());
+    await Promise.all(all.map((a) => a.m.stop()));
   },
   /** A session that ends is renewed before it does. */
   async renew() {
