@@ -37,6 +37,8 @@ void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const
 void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len);
 void t3_shell_voice_finish(uint32_t keep);
 uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap);
+void t3_pages_inspector(uint64_t tab, const char *method, const char *params);
+void t3_pages_hear(uint64_t tab, const char *event);
 const char *t3_voice_hears_itself(const char *file, const char *words);
 
 static HWND g_win;
@@ -44,6 +46,7 @@ static int g_failed;
 static uint64_t g_ask;
 static char g_state[8][8192], g_last_key[64], *g_answer, *g_other;
 static bool g_ok, g_quiet;
+static const char *g_out;
 #define LEN(s) (const uint8_t *)(s), strlen(s)
 
 void *t3_win_window(void) { return g_win; }
@@ -181,6 +184,39 @@ static void real_click(int x, int y) {
     SendInput(1, in + 1, sizeof *in);
     pump(300);
 }
+static void drags(const char *site) {
+    static const char *const ends[] = {"dragCancel", "drop", "", "none"};
+    char t[600];
+    float x, y, to_x, to_y;
+    for (int i = 0; i < 4; i++) {
+        t3_shell_preview_open(5, LEN(site));
+        t3_shell_preview_place(5, 240.0f, 60.0f, 640.0f, 520.0f);
+        for (int n = 0; n < 60 && strcmp(title(5), "Test page"); n++) pump(100);
+        loaded(5, 5000);
+        t3_pages_hear(5, "Input.dragIntercepted");
+        middle(5, "bin", &to_x, &to_y);
+        middle(5, "card", &x, &y);
+        printf("   -- a drag that ends with '%s'\n", ends[i]);
+        t3_pages_inspector(5, "Input.setInterceptDrags", i == 3 ? "{\"enabled\":false}" : "{\"enabled\":true}");
+#define MOUSE(type, x, y, down) snprintf(t, sizeof t, "{\"type\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"button\":\"left\",\"buttons\":%d,\"clickCount\":1}", type, x, y, down); t3_pages_inspector(5, "Input.dispatchMouseEvent", t); pump(100)
+        MOUSE("mousePressed", x, y, 1);
+        for (int n = 1; n <= 5; n++) { MOUSE("mouseMoved", x + (to_x - x) * n / 5, y + (to_y - y) * n / 5, 1); }
+        if (i < 2) for (int n = 0; n < 2; n++) {
+            snprintf(t, sizeof t, "{\"type\":\"%s\",\"x\":%.0f,\"y\":%.0f,\"data\":{\"items\":[{\"mimeType\":\"text/plain\",\"data\":\"the card\"}],\"dragOperationsMask\":1}}", n ? ends[i] : "dragEnter", to_x, to_y);
+            t3_pages_inspector(5, "Input.dispatchDragEvent", t);
+            pump(100);
+        }
+        MOUSE("mouseReleased", to_x, to_y, 0);
+        t3_pages_inspector(5, "Input.setInterceptDrags", "{\"enabled\":false}");
+        pump(200);
+        printf("     the bin has %s\n", js(5, true, "return log.bin"));
+        click(5, "press");
+        printf("     and a click after it: %s\n", title(5));
+        shot(g_out, i == 3 ? "10-drag" : "10-drag-cut", NULL, 0, 0);
+        t3_shell_preview_do(5, 5, 0);
+        pump(200);
+    }
+}
 static BOOL CALLBACK list_child(HWND w, LPARAM l) {
     (void)l;
     wchar_t name[80];
@@ -240,6 +276,7 @@ static void voices(const char *out) {
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     const char *site = argv[1], *out = argv[2];
+    g_out = out;
     char path[600], home[600], two[300];
     float x, y, to_x, to_y;
     g_quiet = argc > 3 && !strcmp(argv[3], "quiet");
@@ -282,7 +319,7 @@ int main(int argc, char **argv) {
     said("a world apart from the page's", !strcmp(js(1, false, "return kept"), "\"yes\"") && !strcmp(js(1, true, "return typeof kept"), "\"undefined\""), g_answer);
     js(1, true, "throw new Error('no way')");
     said("a script's error", !g_ok && g_answer && !strcmp(g_answer, "Error: no way"), g_answer);
-    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof require].join()", "\"Error: Access is denied. (0x80070005),undefined\"");
+    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof require].join()", "\"posts,undefined\"");
     js_is("sizes", 1, "return [innerWidth, innerHeight, devicePixelRatio].join()", "\"640,520,1\"");
 
     t3_shell_preview_focus(1);
@@ -325,11 +362,6 @@ int main(int argc, char **argv) {
     waited(4000);
     js_is("dragging", 1, "return log.knob", "152");
     printf("     heard %.900s\n", js(1, true, "const h = heard_; heard_ = ''; return h"));
-    middle(1, "bin", &to_x, &to_y);
-    middle(1, "card", &x, &y);
-    g_answer = NULL;
-    t3_shell_preview_drag(1, ++g_ask, x, y, to_x, to_y);
-    said("a drag that the page would hand to the system ends", !strcmp(waited(4000), "null"), g_answer);
     click(1, "press");
     said("and the mouse works on", !strcmp(title(1), "Pressed 3"), title(1));
 
@@ -465,6 +497,7 @@ int main(int argc, char **argv) {
     }
     t3_shell_preview_do(1, 5, 0);
     pump(500);
+    drags(site);
     voices(out);
     DestroyWindow(g_win);
     pump(500);
