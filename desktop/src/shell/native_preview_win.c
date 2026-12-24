@@ -16,7 +16,7 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 bool t3_shell_is_quiet(void);
 void *t3_win_window(void);
 
-enum { EV_KEY = 7, EV_HOTKEY = 11, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4, MOD_CTRL = 8 };
+enum { EV_KEY = 7, EV_HOTKEY = 11, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4 };
 enum { NOT_SHOWN = -9002, CRASHED = -9003, NO_BROWSER = -9004 };
 // How long after an agent's work a dialog waits for its answer, how long after its click a file
 // picker is taken for its own, when either is given up, and how long a page out of sight stays awake.
@@ -89,6 +89,8 @@ static ICoreWebView2Environment *g_env;
 static bool g_env_waits, g_waking, g_lent, g_dragging;
 // The page that had the keys when the user left the window.
 static uint64_t g_left;
+// A window check has no real keys: the page they are said to go to.
+static uint64_t g_played;
 
 static wchar_t *wide_path(const char *s) {
     wchar_t *out = wide(s, strlen(s));
@@ -704,7 +706,7 @@ static void heard_key(Ear *e, void *a, void *b) {
     if (c >= 'A' && c <= 'Z') c += 32;
     if (c <= ' ' || c >= 0x7f || (!alt && c < 0x80 && strchr("cxvazy", (int)c))) return;
     ICoreWebView2AcceleratorKeyPressedEventArgs_put_Handled(what, TRUE);
-    PostMessageW(g_hub, WM_CHORD, MOD_CMD | MOD_CTRL | (shift ? MOD_SHIFT_KEY : 0) | (alt ? MOD_OPT : 0), (LPARAM)c);
+    PostMessageW(g_hub, WM_CHORD, MOD_CMD | (shift ? MOD_SHIFT_KEY : 0) | (alt ? MOD_OPT : 0), (LPARAM)c);
 }
 
 // ---- opening and closing
@@ -893,7 +895,7 @@ static void drag_step(void);
 static void film_frame(Page *p);
 static LRESULT CALLBACK hub_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_NEWS) { g_waking = false; blood_ui_post_event(g_host, EV_HOTKEY, 0, EV_WAKE_PREVIEW, 0); return 0; }
-    if (msg == WM_CHORD) { SetFocus(window()); blood_ui_post_event(g_host, EV_KEY, w, l, 0); SetTimer(win, T_LENT, 150, NULL); return 0; }
+    if (msg == WM_CHORD) { g_played = 0; SetFocus(window()); blood_ui_post_event(g_host, EV_KEY, w, l, 0); SetTimer(win, T_LENT, 150, NULL); return 0; }
     if (msg == WM_BOX) { box_done((Box *)l); return 0; }
     if (msg == WM_TIMER) {
         if (w == T_TICK) tick();
@@ -1498,6 +1500,7 @@ int32_t t3_shell_preview_film_end(uint64_t tab, uint64_t ask) {
 
 // The tab whose page gets the keys, or 0. A page keeps them while the user is in another window.
 uint64_t t3_shell_preview_focused(void) {
+    if (t3_shell_is_quiet()) return page(g_played) && page(g_played)->shown ? g_played : 0;
     if (g_left && page(g_left) && page(g_left)->shown) return g_left;
     for (Page *p = g_pages; p; p = p->next) if (p->shown && p->keys) return p->tab;
     return 0;
@@ -1506,6 +1509,7 @@ uint64_t t3_shell_preview_focused(void) {
 // Gives the keys to a page, or with 0 back to the app.
 void t3_shell_preview_focus(uint64_t tab) {
     Page *p = page(tab);
+    if (t3_shell_is_quiet()) { g_played = tab; return; }
     if (p && p->shown) {
         if (GetForegroundWindow() != window()) { g_left = tab; return; }
         if (p->keys) return;
@@ -1521,6 +1525,32 @@ void t3_shell_preview_focus(uint64_t tab) {
 
 // Once after each chord a page passed on: whether the app is through with it.
 int32_t t3_shell_preview_returned(void) { bool was = g_lent; g_lent = false; return was ? 1 : 0; }
+
+// The window checks' mouse and keys, where they are over a page or go to one. False when it is not so.
+bool t3_preview_test_press(float x, float y) {
+    for (Page *p = g_pages; p; p = p->next) if (p->shown && p->view && x >= p->x && y >= p->y && x < p->x + p->w && y < p->y + p->h) {
+        g_played = p->tab;
+        cdp(p, L"Emulation.setFocusEmulationEnabled", args("{\"enabled\":true}"), NULL, 0, NULL);
+        for (int i = 0; i < 2; i++) mouse(p, i ? "mouseReleased" : "mousePressed", (x - p->x) / p->scale, (y - p->y) / p->scale, 1, !i);
+        return true;
+    }
+    g_played = 0;
+    return false;
+}
+bool t3_preview_test_key(uint32_t ch, uint32_t mods) {
+    Page *p = page(t3_shell_preview_focused());
+    if (!p) return false;
+    if (mods & MOD_CMD) { PostMessageW(g_hub, WM_CHORD, mods, (LPARAM)ch); return true; }
+    UINT vk = ch >= 'a' && ch <= 'z' ? ch - 32 : ch == 0x7f ? VK_BACK : ch;
+    Text t = {0}, up = {0};
+    putf(&t, "{\"type\":\"%s\",\"windowsVirtualKeyCode\":%u", ch < ' ' || ch >= 0x7f ? "rawKeyDown" : "keyDown", vk);
+    if (ch >= ' ' && ch < 0x7f) { char one[2] = {(char)(mods & MOD_SHIFT_KEY ? vk : ch), 0}; put(&t, ",\"text\":", 8); put_json(&t, one); }
+    put(&t, "}", 1);
+    putf(&up, "{\"type\":\"keyUp\",\"windowsVirtualKeyCode\":%u}", vk);
+    cdp(p, L"Input.dispatchKeyEvent", t, NULL, 0, NULL);
+    cdp(p, L"Input.dispatchKeyEvent", up, NULL, 0, NULL);
+    return true;
+}
 
 // ---- news and scripts
 

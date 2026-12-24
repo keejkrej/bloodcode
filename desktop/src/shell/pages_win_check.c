@@ -296,7 +296,7 @@ int main(int argc, char **argv) {
     js_is("the user's typing", 1, "return said.textContent", "\"Hello blood\"");
     key('L', true);
     pump(300);
-    said("a chord goes to the app", !strcmp(g_last_key, "l+9") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);
+    said("a chord goes to the app", !strcmp(g_last_key, "l+1") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);
     said("which is told when it is through", t3_shell_preview_returned() == 1, "");
     js(1, true, "document.getElementById('name').focus(); window.focus(); return 1");
     pump(300);
