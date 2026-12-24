@@ -18,7 +18,7 @@ overrides everything else in this repository that speaks of replacing it in plac
   themes, provider instances with what they need to run, MCP servers. No threads, projects, database, sessions, machine identity,
   links or anything of T3 Connect. The official home is only read.
 - **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
-- **Machines are reached through our relay** with a Google sign-in in the app: sign in once, see all machines, connected. No codes
+- **Machines are reached through our relay** with "Login with Railway" in the app: sign in once, see all machines, connected. No codes
   for a person to carry. T3 Connect code stays in the tree but is off and not offered.
 - **What stays:** the wire protocol, the database format and the comparisons with the official server. They are how we know that things work, and
   they let our app talk to an official server and the other way round.
