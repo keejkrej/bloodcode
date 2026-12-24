@@ -55,6 +55,8 @@ against the other side's assumptions.
    Tests use a local stand-in relay on a fresh home, chosen explicitly through `T3CODE_RELAY_URL`
    and the matching sign-in settings, and fail closed when those are missing. The one run against
    production is the user's, with the user present.
+11. `railway` here is signed in as the user. Never run it: no project, service, variable, domain or
+   deploy, and no listing of what is there. The user approves the first deployment.
 
 ## Areas
 
@@ -71,6 +73,8 @@ the smallest additive change and list it in your report.
 | F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
 | F3 chat | `desktop/src/chat`, `web` |
 | M1 mobile | `mobile`: the iPhone and Android apps |
+| R1 relay | `relay`: the self-hosted way to reach a machine, its Railway setup |
+| P1 platforms | `tools/platforms`, and small platform branches in any server area: Linux x64 and arm64, then Windows x64 |
 
 Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
 
