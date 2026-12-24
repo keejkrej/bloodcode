@@ -97,6 +97,13 @@ be opened without signing in. The account connects other machines and lists thos
   `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
 - `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
   the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
+- Behind the sidebar's foot (`sidebar_foot.blood`): `hub*.blood` are the pages for pull requests and issues of every machine, with
+  filters and saved views (kept in our preferences); `usage*.blood` is the usage window, with the limits of every account side
+  by side and the history that the servers count. `hiddenNavigationEntries` hides the links.
+- The command palette: `palette.blood` (state and keys), `palette_pages.blood` (projects, appearance, themes, files, text in
+  files, new projects and clones), `palette_search.blood` and `palette_view.blood`.
+- The sidebar: `side_scope.blood` filters by projects and machines, `side_picks.blood` has the selection of several threads with
+  its menu and the recent searches, `side_found.blood` shows messages that match a search.
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `bloodcode://` links, which screens exist, dropped files and small pictures.
@@ -202,7 +209,9 @@ be opened without signing in. The account connects other machines and lists thos
 | Right-click menu, title-bar buttons, menu bar and opening a `bloodcode://threads/ENV/THREAD` link over 4 KiB | Hidden window with AppKit events |
 | Legacy T3 Code thread links, new-thread prompts up to 8,000 Unicode characters and pairing invitations that need confirmation | Input and parsing tests |
 | Window place and size kept between runs | Real window |
-| Sidebar: pinned, active, working, settled, search, project scope, grouping, rename, keys | Tests and PNGs |
+| Sidebar: pinned, active, working, settled, search in titles and messages, filter by projects and machines, several threads at once, rename, keys | Tests and PNGs |
+| Pull requests and issues of every machine, usage window (`--state hub-*`, `usage-*`) | Tests, and PNGs beside the original |
+| The palette's pages: projects, appearance, files, new project, clone (`--state palette-*`) | Tests, PNGs beside the original, and `tools/starts-check.mjs SERVER PORT` against a real server |
 | Bar, details, right panel, hover card, letters for accounts, and "New thread in..." in the palette, laid out as in the original (`--state work` and `work-*`) | Tests, and PNGs beside the original |
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
 | Settings window: closing in three ways, search with `/`, arrows, Tab stays inside, reset arrows, restoring defaults, a project's own settings, text fields, narrow windows | Tests; PNGs beside the original's; `web/steps_settings.mjs` in a real browser |
@@ -253,8 +262,14 @@ be opened without signing in. The account connects other machines and lists thos
 
 - "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
-- The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
+- The window's frame: no
   Device in the right panel; the blur behind dialogs.
+- Pull requests and issues: people's pictures, quick actions on a row, changing an issue's title, labels and assignees, linking an
+  issue to an existing thread, reactions, artifacts, stacks and guides on the page.
+- Usage: own prices for models, using a reset credit (the number shows), and external sources of quotas.
+- Workflows: the original has the page behind a lab switch; our server has nothing to fill it.
+- Palette: the file's own icon, a rank by use, sharing with a guest, port forwards. A clone shows no progress.
+- Sidebar: a project on several machines is listed once for each; only the first word found in a message is marked.
 - Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
 - Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
   open the linked items. The running task is the first open one of the plan, because the plan does not say.

@@ -311,7 +311,7 @@ pub fn claude_commands(listed: Vec<std.json.Value>) -> Vec<str> {
 }
 
 /// `facts` is Claude Code's answer to `initialize`.
-pub fn claude_snapshot(i: Instance, home: str, version: str, facts: std.json.Value, now: str) -> str {
+pub fn claude_snapshot(i: Instance, home: str, version: str, facts: std.json.Value, now: str, usage: std.json.Value = .Null) -> str {
     let models: Vec<str> = []
     let slugs: Vec<str> = []
     for m in t3.provider.js.items(t3.provider.js.parse(CLAUDE_MODELS) ?? .Null) {
@@ -340,6 +340,7 @@ pub fn claude_snapshot(i: Instance, home: str, version: str, facts: std.json.Val
     let o = snapshot_head(i, home)
     snapshot_tail(mut o, true, .Some(version.clone()), if ok { "ready" } else { "error" }, auth, now, if ok { "" } else { "Claude is not signed in. Run `claude auth login`, then refresh." }, models, commands, [])
     o.opt_raw("updateRequiredModels", required_models(false, version, []))
+    o.opt_raw("usageLimits", claude_limits(usage, now))
     o.done()
 }
 
@@ -374,7 +375,7 @@ struct Heard { rest: std.bytes.Bytes, said: Map<str, std.json.Value> }
 
 /// Reads for a moment. Whether there is more to wait for: replies to `ids` are missing and the CLI
 /// still talks.
-fn hear(mut child: std.sys.IoChild, mut h: Heard, ids: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+fn hear(mut child: std.sys.IoChild, mut h: Heard, ids: Vec<str>, late: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
     let open = true
     match (try child.read_stdout_within(mut h.rest, 200_000_000)) {
         .Ok(n) => open = n > 0
@@ -387,16 +388,20 @@ fn hear(mut child: std.sys.IoChild, mut h: Heard, ids: Vec<str>) -> bool needs {
         if (try h.rest.to_str_range(at, end)).ok() is .Some(line) {
             let v = t3.provider.js.parse(line) ?? .Null
             let id = reply_id(v)
-            if ids.contains(id) { h.said.insert(id, v) }
+            if ids.contains(id) || late.contains(id) { h.said.insert(id, v) }
         }
         at = end + 1
     }
     drop_front(mut h.rest, at)
-    open && h.said.len() < ids.len()
+    open && (ids.any({ id => !h.said.contains(id) }) || late.any({ id => !h.said.contains(id) }))
 }
 
-/// Runs a provider CLI, sends `lines`, and collects the replies to `ids` until all are in.
-fn ask(host: Host, program: str, args: Vec<str>, env: Vec<str>, lines: Vec<str>, ids: Vec<str>, cwd: str = "") -> Map<str, std.json.Value> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+/// How long a reply that is only good to have is waited for once the others are in.
+const LATE_NS: u64 = 6_000_000_000
+
+/// Runs a provider CLI, sends `lines`, and collects the replies to `ids` until all are in. Those to
+/// `late` may be missing.
+fn ask(host: Host, program: str, args: Vec<str>, env: Vec<str>, lines: Vec<str>, ids: Vec<str>, cwd: str = "", late: Vec<str> = []) -> Map<str, std.json.Value> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let cmd = t3.platform.command_of(program, args, env)
     cmd.cwd = if cwd.is_empty() { host.around.user_home.clone() } else { cwd.clone() }
     let opts = std.sys.SpawnOptions.piped()
@@ -407,7 +412,10 @@ fn ask(host: Host, program: str, args: Vec<str>, env: Vec<str>, lines: Vec<str>,
         guard_add(host.guard, pid)
         let _ = try child.write_all("${std.text.join(lines, "\n")}\n")
         let until = std.sys.Clock.now() + PROBE_LIMIT_NS
-        while hear(mut child, mut heard, ids) && std.sys.Clock.now() < until && !host.is_closing() {}
+        let short = false
+        while hear(mut child, mut heard, ids, late) && std.sys.Clock.now() < until && !host.is_closing() {
+            if !short && late.len() > 0 && !ids.any({ id => !heard.said.contains(id) }) { short = true; until = std.num.min(until, std.sys.Clock.now() + LATE_NS) }
+        }
         child.close_stdin()
         let _ = try child.wait_within(1_000_000_000)
         child.abort()
@@ -424,18 +432,26 @@ fn default_home(i: Instance, around: Surroundings) -> str {
     t3.platform.join(around.user_home, if i.driver == "codex" { ".codex" } else { ".claude" })
 }
 
+priv fn answer_to(said: Map<str, std.json.Value>, id: str) -> std.json.Value { t3.provider.js.sub(t3.provider.js.sub(said.lookup(id) ?? .Null, "response"), "response").clone() }
+
 /// Claude Code's answer to `initialize` in `cwd`: account, models and commands. Null without one.
 /// Hooks and MCP servers stay off, so that asking does not run anything of the user's.
-fn claude_facts(host: Host, program: str, env: Vec<str>, cwd: str = "") -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    if t3.vcs.is_sent(cwd) && managed_servers() { return std.json.object().finish() }
+fn claude_facts(host: Host, program: str, env: Vec<str>, cwd: str = "") -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } { claude_answers(host, program, env, cwd, false).0 }
+
+/// The same, and with `limits` what is left of the subscription.
+fn claude_answers(host: Host, program: str, env: Vec<str>, cwd: str, limits: bool) -> (std.json.Value, std.json.Value) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if t3.vcs.is_sent(cwd) && managed_servers() { return (std.json.object().finish(), .Null) }
     let args: Vec<str> = ["--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio",
         if t3.vcs.is_sent(cwd) { "--setting-sources=user" } else { "--setting-sources=user,project,local" }, "--settings", "{\"disableAllHooks\":true}", "--no-session-persistence"]
     // With servers set by an administrator the CLI refuses this flag, and needs it no more.
     if !((try std.sys.Fs.exists(t3.platform.join(t3.provider.skills.managed_folder(), "managed-mcp.json"))).ok() ?? false) { args.push("--strict-mcp-config") }
     let quiet = env.clone()
     for kv in ["ENABLE_CLAUDEAI_MCP_SERVERS=false", "CLAUDE_CODE_AUTO_CONNECT_IDE=0", "CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL=1"] { quiet.push(kv.clone()) }
-    let said = ask(host, program, args, quiet, [r#"{"type":"control_request","request_id":"probe","request":{"subtype":"initialize","hooks":null}}"#], ["probe"], cwd)
-    t3.provider.js.sub(t3.provider.js.sub(said.lookup("probe") ?? .Null, "response"), "response")
+    let lines: Vec<str> = [r#"{"type":"control_request","request_id":"probe","request":{"subtype":"initialize","hooks":null}}"#]
+    let late: Vec<str> = []
+    if limits { lines.push(r#"{"type":"control_request","request_id":"usage","request":{"subtype":"get_usage"}}"#); late.push("usage") }
+    let said = ask(host, program, args, quiet, lines, ["probe"], cwd, late)
+    (answer_to(said, "probe"), answer_to(said, "usage"))
 }
 
 /// What an instance offers in one folder, as the `skills` and `slashCommands` of its snapshot.
@@ -495,8 +511,8 @@ pub fn check_instance(host: Host, i: Instance) -> str needs { std.sys.Process, s
         return idle_snapshot(i, home, .None, iso_now(), "`${i.binary} --version` did not report a version.")
     }
     if i.driver == "claudeAgent" {
-        let facts = claude_facts(host, program, env)
-        if !facts.is_null() { return claude_snapshot(i, home, v, facts, iso_now()) }
+        let (facts, usage) = claude_answers(host, program, env, "", true)
+        if !facts.is_null() { return claude_snapshot(i, home, v, facts, iso_now(), usage) }
         return idle_snapshot(i, home, .Some(v), iso_now(), "Claude Code did not answer when asked for its account and models.")
     }
     let said = ask(host, program, ["app-server"], env, [

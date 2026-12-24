@@ -1,0 +1,120 @@
+/// Adds the requests up by day or hour, model and folder. Follows `usageAggregation.ts`.
+namespace t3.usage
+
+/// The question of a client: days in its own zone, or the hours since `since`.
+@derive(Eq, Show)
+struct Window { since_day: str, until_day: str, zone: str, hours: bool = false, since: i64 = 0, until: i64 = 0 }
+
+struct Bucket {
+    day: str, hour: str, provider: str, model: str, source: str
+    tokens: Tokens = Tokens {}
+    cost: f64 = 0.0, saved: f64 = 0.0, priced: i64 = 0
+    split: Option<(f64, f64, f64, f64)> = .None
+    fast: f64 = 0.0, ultra: f64 = 0.0, premium: f64 = 0.0
+    records: i64 = 0, unpriced: i64 = 0, unpriced_tokens: i64 = 0, reported: i64 = 0
+    sessions: Map<str, bool>
+}
+
+/// A request that has copies, until all of them were seen. `bucket` is none outside the window.
+struct Held { record: Record, bucket: Option<u64> }
+
+struct Sum { window: Window, zone: Zone, buckets: Vec<Bucket>, ix: Map<str, u64>, held: Vec<Held>, held_ix: Map<str, u64>, days: Map<i64, str> }
+
+const HOUR_LONG: i64 = 3_600_000
+const QUARTER: i64 = 900_000
+
+fn Sum.new(window: Window, zone: Zone) -> Sum { Sum { window: window.clone(), zone: zone.clone(), buckets: [], ix: Map.new(), held: [], held_ix: Map.new(), days: Map.new() } }
+
+/// The day of a moment. Clocks change on the quarter hour, so one answer serves all of it.
+fn Sum.day(mut s: Sum, at: i64) -> str needs { std.sys.Clock } {
+    let slot = div_floor(at, QUARTER)
+    if s.days.get_cloned(slot) is .Some(d) { return d }
+    let day = day_text(div_floor(slot * QUARTER + s.zone.ahead_at(slot * QUARTER), 86_400_000))
+    s.days.insert(slot, day.clone())
+    day
+}
+
+fn Sum.has(mut s: Sum, at: i64) -> bool needs { std.sys.Clock } {
+    if s.window.hours { return at >= s.window.since && at < s.window.until }
+    let day = s.day(at)
+    day >= s.window.since_day && day <= s.window.until_day
+}
+
+priv fn Sum.place(mut s: Sum, r: Record, provider: str, source: str) -> Option<u64> needs { std.sys.Clock } {
+    if !s.has(r.at) { return .None }
+    let day = s.day(r.at)
+    let hour = if s.window.hours { t3.config.iso(s.window.since + (r.at - s.window.since) / HOUR_LONG * HOUR_LONG) } else { "" }
+    let key = "$day\n$hour\n$provider\n${r.model}\n$source"
+    if s.ix.get_cloned(key) is .Some(i) { return .Some(i) }
+    s.ix.insert(key, s.buckets.len())
+    s.buckets.push(Bucket { day, hour, provider: provider.clone(), model: r.model.clone(), source: source.clone(), sessions: Map.new() })
+    .Some(s.buckets.len() - 1)
+}
+
+/// Adds one request. Whether it counts for its folder: a copy of an earlier one does not.
+fn Sum.add(mut s: Sum, r: Record, provider: str, source: str, prices: Prices, own: Prices) -> bool needs { std.sys.Clock } {
+    if r.key != "" && s.held_ix.get_cloned(r.key) is .Some(i) { if s.held[i].bucket is .Some(_) { s.held[i].record.join(r) }; return false }
+    let b = s.place(r, provider, source)
+    if r.key != "" { s.held_ix.insert(r.key.clone(), s.held.len()); s.held.push(Held { record: r.clone(), bucket: b }) }
+    let i = b ?? return false
+    if r.key == "" { s.buckets[i].count(r, prices, own) }
+    if r.session != "" { s.buckets[i].sessions.insert(r.session.clone(), true) }
+    true
+}
+
+fn Sum.close(mut s: Sum, prices: Prices, own: Prices) {
+    let held = std.mem.replace(mut s.held, [])
+    for h in held { if h.bucket is .Some(i) { s.buckets[i].count(h.record, prices, own) } }
+    s.buckets.sort_by { a, b => std.text.cmp("${a.day}\n${a.hour}\n${a.provider}\n${a.model}\n${a.source}", "${b.day}\n${b.hour}\n${b.provider}\n${b.model}\n${b.source}") }
+}
+
+priv fn Bucket.count(mut b: Bucket, r: Record, prices: Prices, own: Prices) {
+    let (t, u) = (r.tokens, b.tokens)
+    b.tokens = Tokens { fresh: u.fresh + t.fresh, cached: u.cached + t.cached, stored: u.stored + t.stored, long: 0, said: u.said + t.said, thought: u.thought + t.thought }
+    b.records += 1
+    let set = own.all.get_cloned(r.model.trim().clone())
+    let told: Option<f64> = if set is .None && r.reported is .Some(x) && x >= 0.0 { .Some(x) } else { .None }
+    let rate = first(set, prices.of(r.model))
+    let .Some(rate) = rate else {
+        if told is .Some(x) { b.cost += x; b.reported += 1 } else { b.unpriced += 1; b.unpriced_tokens += t.fresh + t.cached + t.stored + t.said }
+        return
+    }
+    let price = rate.at(t, r.speed)
+    let bill = price.bill(t)
+    if bill.saved is .Some(x) { b.saved += x; b.priced += t.cached }
+    let list = bill.sum()
+    if told is .Some(x) && list <= 0.0 { b.cost += x; b.reported += 1; return }
+    let scale = if told is .Some(x) { x / list } else { 1.0 }
+    if told is .Some(_) { b.reported += 1 }
+    let cost = told ?? list
+    b.cost += cost
+    let (i, a, w, o) = b.split ?? (0.0, 0.0, 0.0, 0.0)
+    b.split = .Some((i + bill.input * scale, a + bill.read * scale, w + bill.write * scale, o + bill.output * scale))
+    match r.speed { .Standard => (), .Fast => b.fast += cost, .Ultra => b.ultra += cost }
+    if !(r.speed is .Standard) { b.premium += (list - rate.at(t, .Standard).bill(t).sum()) * scale }
+}
+
+fn number_text(x: f64) -> str { std.json.Value.from_f64(x).encode() }
+priv fn cents(x: f64) -> f64 { std.f64.round(x * 1_000_000.0) / 1_000_000.0 }
+
+fn Bucket.json(b: Bucket) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("day", b.day)
+    if b.hour != "" { o.text("hourStart", b.hour) }
+    o.text("provider", b.provider)
+    o.text("model", b.model)
+    o.text("sourcePath", b.source)
+    let t = b.tokens
+    o.raw("totals", "{\"uncachedInputTokens\":${t.fresh},\"cachedInputTokens\":${t.cached},\"cacheCreationTokens\":${t.stored},\"outputTokens\":${t.said},\"reasoningTokens\":${t.thought}}")
+    o.raw("costUsd", number_text(b.cost))
+    o.raw("cacheSavingsUsd", number_text(b.saved))
+    if t.cached > 0 { o.int("pricedCachedInputTokens", b.priced) }
+    if b.split is .Some((i, r, w, out)) { o.raw("categoryCostUsd", "{\"input\":${number_text(cents(i))},\"cacheRead\":${number_text(cents(r))},\"cacheWrite\":${number_text(cents(w))},\"output\":${number_text(cents(out))}}") }
+    for x in [("fastCostUsd", b.fast), ("ultrafastCostUsd", b.ultra), ("speedPremiumUsd", b.premium)] { if cents(x.1) != 0.0 { o.raw(x.0, number_text(cents(x.1))) } }
+    o.text("costSource", if b.unpriced == b.records { "unpriced" } else if b.reported == b.records { "providerReported" } else { "modelPriced" })
+    o.int("records", b.records)
+    o.int("unpricedRecords", b.unpriced)
+    o.int("unpricedTokens", b.unpriced_tokens)
+    o.int("sessions", b.sessions.len().to_i64())
+    o.done()
+}
