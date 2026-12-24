@@ -4,7 +4,8 @@
 //
 // Steps: command decline stop resume steer question image live-output tools. In `tools` the agent may
 // call one of T3 Code's own tools, which only reads, and nothing else. `live-output` also gives the
-// thread a new title meanwhile, and looks for it in the provider's own record. Without a list the first four run, one short turn each
+// thread a new title meanwhile, and looks for it in the provider's own record. `idle` waits until the
+// server has closed the idle agent, and says how long the first word then takes. Without a list the first four run, one short turn each
 // on a cheap model. The home and the repository are temporary. The providers keep a transcript of
 // each conversation as they always do.
 //
@@ -307,7 +308,34 @@ const parts = {
     check(what, seen.status === "completed" && drink.test(last) && !other.test(last), { picked, last, ...seen });
   },
 };
-for (const step of ["command", "decline", "stop", "steer", "image", "question", "live-output", "tools"]) {
+/** Three turns: in a new process, in the same one, and after the server closed it. How long each took to say something. */
+parts.idle = async (name) => {
+  const threadId = `${name}-idle`;
+  // Not the programs the server asks for models and limits.
+  const alive = () => server.family().filter((p) => (name === "codex" ? /app-server.*thread_unload_delay/ : /stream-json(?!.*--no-session-persistence)/).test(p.command)).length;
+  const first = {};
+  const ask = async (when) => {
+    const view = server.stream("orchestration.subscribeThread", { threadId });
+    await until(() => view.got.length > 0);
+    const old = view.got.length;
+    const from = Date.now();
+    const words = until(() => view.got.slice(old).some((v) => /"type":"assistant_message"[^{}]*"text":"[^"]|"text":"[^"][^{}]*"type":"assistant_message"/.test(JSON.stringify(v))) && Date.now() - from, 60000);
+    const seen = await turn(name, "Reply with only the word OK. Use no tool.", { threadId });
+    first[when] = await words;
+    // An open view would keep an idle Codex.
+    view.stop();
+    return seen;
+  };
+  await thread(threadId, name);
+  const seen = [await ask("new"), await ask("running")];
+  const there = alive() > 0;
+  const closed = there && await until(async () => alive() === 0 || pause(500).then(() => false), 150000);
+  seen.push(await ask("resumed"));
+  const what = `${name}: an idle agent is closed after two minutes and goes on with the next message`;
+  if (usable(what, seen.find((s) => s.elsewhere) ?? seen[2], true)) check(what, closed && seen.every((s) => s.status === "completed"), { there, closed, status: seen.map((s) => s.status) });
+  console.log(`     ${name}: first word after ${first.new} ms in a new process, ${first.running} ms in a running one, ${first.resumed} ms after a resume`);
+};
+for (const step of ["command", "decline", "stop", "steer", "image", "question", "live-output", "tools", "idle"]) {
   if (steps.has(step)) await Promise.all(names.map((name) => parts[step](name)));
 }
 
