@@ -1,0 +1,90 @@
+# Web client status
+
+Code: `web`. The desktop's own screens, store and connection, compiled to WebAssembly and served by `t3`
+from `client/`. Checked on 2026-12-24 against our own server in headless Chrome.
+
+## Try it
+
+```sh
+. tools/dev-env.sh f3
+web/build out/client                                     # about 10 s when little changed, else up to a minute
+web/check.sh /ABSOLUTE/t3 48912 out/web-shots out/client # about 30 s; pictures in out/web-shots
+desktop/bundle                                           # puts it beside the bundled t3; then leave out/client away
+```
+
+`web/build` needs lld and llvm 22 from Homebrew. `t3` serves the `client/` beside it, or `T3CODE_CLIENT_DIR`.
+`STEPS=/ABSOLUTE/file.mjs web/check.sh …` runs other steps than `web/steps.mjs`.
+
+## How it fits together
+
+- The page stands in for the window system. The functions that `ui.WindowHost` calls (`blood_ui_*`) are
+  written in JavaScript in `page/host.js`, so the desktop's `Runner`, update and drawing run unchanged.
+- `page/paint.js` draws on a 2D canvas. Fonts are the system's; the icons in `page/icons.js` are our own.
+- `client/link.blood` in the desktop is the connection without any I/O: the desktop's worker and the page
+  both feed it and carry out what it asks for. `shell/loop.blood` is the same for the window's loop.
+- `src/main.blood` runs one turn when the page has news, and never waits. `src/page.blood` has the calls to
+  the page. Everything that happened comes through one inbox.
+- `page/server.js` signs in and holds the socket. The session is a cookie that scripts cannot read. The
+  pairing code is taken out of the address at once and is never stored, shown or sent in an address.
+- Elements over the canvas, not visible, tell screen readers about controls. The check presses those.
+- `web/wasm-ld` works around the linker leaving a function address of `ui` at zero, which stopped the program.
+
+## Works
+
+All of this is in `web/check.sh`, on a real server with a stand-in for `claude`:
+
+- Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
+- Adding a project, a new thread, typing without a click, sending, the answer arriving.
+- An approval with the exact command (nothing runs before it), and a question with choices.
+- The changes of a turn, a terminal, a dropped picture that reaches the agent.
+- The server going away and coming back; a message written meanwhile is still there and can be sent.
+- 760 by 620, and a phone's 390 by 844, where the threads slide in over the chat.
+- No page errors, no request to another address, no code or token in an address, no icon without a drawing.
+- The browser may keep the program, scripts and styles for good; their names carry a hash.
+
+Seen by hand in the same browser: a wrong pairing code, typing a code, settings, appearance and own themes,
+keybindings, palette, model menu, light look.
+
+| Size | Bytes | Compressed |
+| --- | --- | --- |
+| `app.wasm` | 5,587,786 | 2,012,210 |
+| Scripts | 60,621 | 22,087 |
+
+## Not checked
+
+- Safari, Firefox, a real phone and its keyboard, input methods for Chinese or Japanese, VoiceOver.
+- A server over https, or through a proxy or tunnel.
+- Speed was not measured in the browser. A very long thread was not opened there.
+
+## Missing
+
+- Choosing a folder in a dialog, Finder, full screen, the browser panel and voice. A path is typed instead.
+- Importing and exporting themes, and themes the server publishes. Own themes stay in this browser.
+- `keybindings.json` of the server is not read; the default keys apply. Some keys, such as Cmd+W and Cmd+T,
+  stay with the browser.
+- The text of a conversation is not told to screen readers, and the browser's own search does not find it.
+  The desktop does not tell it either.
+- No service worker, notifications or installing as an app.
+
+## Wanted from the server
+
+- `X-Content-Type-Options: nosniff` on the client's files, as `/api/assets` already has it.
+- The policy in the page's `<meta>` tag (`web/page/index.html`) as a header too, joined to
+  `frame-ancestors 'none'`. Only for our own client: the official one needs a wider policy.
+
+## In the way of several machines side by side
+
+- Ready: a `Link` holds one connection with its own `Data`, and nothing about "the server" is global.
+- The page holds one `Link` and one socket (`State.l`, `page/server.js`). Its calls need to say which one.
+- Threads and projects carry no machine yet; ids of two servers could be equal.
+- The session is a cookie of the page's own address. Another machine needs CORS on its `/api`, and a bearer
+  token with a socket ticket. That token would lie where scripts can read it.
+- The page's policy allows only its own address (`connect-src 'self'`).
+- A page over https cannot reach a machine over plain http.
+- Drafts, the open thread and cached settings are stored once per page, not per machine.
+- Pictures and uploads go to the page's own server.
+
+## Known limits
+
+- This compiler's unoptimized WebAssembly is refused by browsers, so `web/build` always optimizes.
+- After a program error the page stops and has to be loaded again.
