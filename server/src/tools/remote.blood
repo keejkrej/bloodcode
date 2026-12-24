@@ -4,16 +4,16 @@ namespace t3.tools
 
 /// Who speaks to another machine: a thread here with its modes as they are now, and the name under
 /// which its keys go, so that a repeat over there is known as one.
-struct Voice { here: str, who: str, me: t3.orch.J }
+struct Voice { here: str, who: str, me: t3.orch.J, deadline: i64 = 0 }
 
 fn Desk.voice(d: Desk, me: t3.orch.J) -> Voice { Voice { here: d.home.environment.clone(), who: d.whose(), me: me.clone() } }
 /// The same name for a parent thread at every time, so that a stop sent again after a restart is
 /// recorded there once.
 fn follower_voice(here: str, parent: t3.orch.J) -> Voice { Voice { here: here.clone(), who: "remote-task:${parent.str_or("id", "")}", me: parent.clone() } }
 
-/// Sends a call there. The second value says what that machine can do.
-fn send_there(peers: t3.peers.Peers, v: Voice, tool: str, given: t3.orch.J, environment: str, questions: Option<str> = .None) -> (t3.orch.J, Vec<str>)
-    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+/// Prepare the exact request, including the key used to look it up across a restart.
+fn errand_for(peers: t3.peers.Peers, v: Voice, tool: str, given: t3.orch.J, environment: str, questions: Option<str> = .None) -> t3.peers.Errand
+    needs { sqlite.Raw, std.sys.Clock } fails { Failure }
 {
     check_may_link(v.me, OUR_LINKS)?
     check_link_project(peers, v.me)?
@@ -24,10 +24,35 @@ fn send_there(peers: t3.peers.Peers, v: Voice, tool: str, given: t3.orch.J, envi
     let sender = (v.here.clone(), v.me.str_or("id", ""), v.me.str_or("title", ""))
     let errand = t3.peers.Errand { environment: environment.clone(), project: v.me.str_or("projectId", ""), tool: tool.clone(), change: changes_there(tool, input), input, runtime: v.me.str_or("runtimeMode", "approval-required"), interaction: v.me.str_or("interactionMode", "plan"), sender: .Some(sender), questions: questions.clone() }
     if tool == "t3_thread_wait" { errand.limit_ms = (given.int_at("timeoutMs") ?? WAIT_MS) + 60_000 }
-    peers.call(errand) catch { e => fail far_failure(e) }
+    errand
 }
 
-fn remote_of(task: t3.orch.J) -> t3.orch.J { field(task, "remoteChild") }
+fn past_deadline(ms: i64) -> Result<(t3.orch.J, Vec<str>), t3.peers.Refused> needs { std.tasks.Tasks } {
+    if ms > 0 { let _ = try std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+    .Err(t3.peers.Refused { code: "orchestration_error", message: "The linked environment did not answer before the deadline.", transport: true, uncertain: ms > 0 })
+}
+
+/// Bound the whole call, including discovery, the handshake and any session renewal.
+fn ask_by(peers: t3.peers.Peers, e: t3.peers.Errand, deadline: i64) -> Result<(t3.orch.J, Vec<str>), t3.peers.Refused>
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks }
+{
+    if deadline == 0 { return try peers.call(e) }
+    let ms = deadline - t3.config.now_ms()
+    if ms <= 0 { return past_deadline(0) }
+    let bounded = e.clone()
+    bounded.limit_ms = std.num.min(ms, e.limit_ms)
+    race { try peers.call(bounded), past_deadline(ms) }
+}
+
+/// Sends a call there. The second value says what that machine can do.
+fn send_there(peers: t3.peers.Peers, v: Voice, tool: str, given: t3.orch.J, environment: str, questions: Option<str> = .None) -> (t3.orch.J, Vec<str>)
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let errand = errand_for(peers, v, tool, given, environment, questions)?
+    match ask_by(peers, errand, v.deadline) { .Ok(reply) => reply.clone(), .Err(e) => fail far_failure(e) }
+}
+
+fn remote_of(task: t3.orch.J) -> t3.orch.J { task.copy_at("remoteChild") ?? field(task, "remoteLaunch") }
 
 /// Stops the task's thread there as its Stop button does. `key` names the stop.
 fn stop_there(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, key: str, reason: Option<str>)
@@ -39,21 +64,13 @@ fn stop_there(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, key: str, reas
     let _ = send_there(peers, v, "t3_thread_interrupt", input, remote.str_or("environmentId", ""))?
 }
 
-/// Whether only the task's own run is to be stopped there: it still waits behind others, or is too old
-/// to be listed and not the one at work.
-fn stops_one_run(read: t3.orch.J, run: str) -> bool {
-    for r in members(read, "recentRuns") { if r.is_str("runId", run) { return r.is_str("status", "queued") } }
-    !field(read, "thread").is_str("activeRunId", run)
-}
-
-/// Stops the task there, and nothing else where its thread does more.
+/// A task owns one run. A read of the active run followed by Stop would race the next message.
 fn stop_task_there(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, key: str, reason: Option<str>)
     needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
 {
-    let run = remote.str_at("runId") ?? return stop_there(peers, v, remote, key, reason)?
+    if remote.is_true("stopThread") { return stop_there(peers, v, remote, key, reason)? }
+    let run = remote.str_at("runId") ?? fail wrong("run_not_found", "This remote task has no recorded run to interrupt safely.")
     let (thread, environment) = (remote.str_or("threadId", ""), remote.str_or("environmentId", ""))
-    let (read, _) = send_there(peers, v, "t3_thread_read", t3.orch.obj([("threadId", .Str(thread.clone())), ("limit", t3.orch.J.int(1)), ("runLimit", t3.orch.J.int(50))]), environment)?
-    if !stops_one_run(read, run) { return stop_there(peers, v, remote, key, reason)? }
     let input = t3.orch.obj([("threadId", .Str(thread.clone())), ("runId", .Str(run)), ("clientRequestId", .Str("$key:$thread"))])
     if reason is .Some(why) { input.set("reason", .Str(why.clone())) }
     let _ = send_there(peers, v, "t3_thread_interrupt", input, environment)?
@@ -127,12 +144,13 @@ fn without_agent_modes(d: Desk, instance: str, options: Vec<t3.orch.J>) -> Vec<t
 }
 
 /// `delegate_task` to a linked machine. Gives the id of the task.
-fn delegate_there(d: Desk, me: t3.orch.J, input: t3.orch.J, environment: str) -> str
+fn delegate_there(d: Desk, me: t3.orch.J, input: t3.orch.J, environment: str, deadline: i64) -> str
     needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
 {
     check_may_link(me, OUR_LINKS)?
     check_link_project(d.areas.peers, me)?
     let v = d.voice(me)
+    v.deadline = deadline
     let key = input.str_at("clientRequestId") ?? t3.config.uuid()
     let command = d.command_id("remote-delegate", .Some(key.clone()))
     let task = t3.orch.delegated_id(command)
@@ -140,7 +158,7 @@ fn delegate_there(d: Desk, me: t3.orch.J, input: t3.orch.J, environment: str) ->
     let run = (t3.orch.active_run(d.db, d.caller.thread) catch { e => fail unreadable(e) }) ?? t3.orch.J.Null
     let turn = (t3.orch.delegating_turn(d.db, d.caller.thread, run) catch { e => fail unreadable(e) }) ?? t3.orch.J.Null
     if turn.is_null() || !run.is_str("providerInstanceId", d.caller.instance) { fail wrong("parent_not_active", "Delegated tasks require an active run owned by this MCP provider session.") }
-    // Asked before anything starts there: a thread that is launched but not recorded has to be stopped again.
+    // The engine checks again when reserving this task, together with the parent run and turn.
     if t3.orch.room_problem(d.db, d.caller.thread) is .Some(why) { fail wrong("orchestration_error", "Unable to create delegated task: $why") }
     let target = field(input, "target")
     let mine = field(me, "modelSelection")
@@ -168,29 +186,100 @@ fn delegate_there(d: Desk, me: t3.orch.J, input: t3.orch.J, environment: str) ->
     launch.set("message", .Str(words.clone()))
     launch.set("clientRequestId", .Str("delegate:${d.caller.thread}:$key"))
     launch.set("delegatedFrom", t3.orch.obj([("environmentId", .Str(d.home.environment.clone())), ("threadId", .Str(d.caller.thread.clone())), ("title", field(me, "title"))]))
-    // Discovering the project or model may have taken longer than the parent's turn.
-    if (t3.orch.delegating_turn(d.db, d.caller.thread, run) catch { e => fail unreadable(e) }).is_none() {
-        fail wrong("parent_not_active", "The provider turn that requested the task is no longer active.")
+    let request = errand_for(d.areas.peers, v, "t3_thread_launch", launch, environment)?
+    let link = (d.areas.peers.get(environment) catch { e => fail link_failure(e) }) ?? fail wrong("invalid_request", "This environment is not linked to $environment. t3_environment_links lists the linked ones.")
+    if link.expired(t3.config.now_ms()) || !t3.peers.permits(t3.peers.grant(link.access, request.runtime, request.interaction), request.tool, true) {
+        fail wrong("capability_denied", "The calling agent or link does not have permission for this tool.")
     }
-    let (made, _) = send_there(d.areas.peers, v, "t3_thread_launch", launch, environment) catch { e => {
-        if apart && e.code == "invalid_request" && e.message.contains("baseRef") {
-            fail wrong("invalid_request", "This linked environment does not yet support isolation \"worktree\" on delegate_task. Update the peer, omit isolation, or use t3_thread_launch with environmentId and an explicit workspaceStrategy.baseRef.")
-        }
-        fail e.clone()
-    } }
-    let link = (try d.areas.peers.get(environment)).ok() ?? .None
-    let remote = t3.orch.obj([("environmentId", .Str(environment.clone())), ("threadId", field(made, "threadId")), ("label", .Str(if link is .Some(l) { l.label.clone() } else { environment.clone() })), ("title", .Str(title.clone()))])
-    if !made.lacks("runId") { remote.set("runId", field(made, "runId")) }
-    let fields: Vec<(str, t3.orch.J)> = [("parentRunId", field(run, "id")), ("task", .Str(words)), ("driver", .Str("remote")), ("modelSelection", field(made, "modelSelection")), ("remoteChild", remote.clone()), ("completionWake", .Str(if input.is_str("mode", "wait") { "settled_only" } else { "always" }))]
+    if t3.config.now_ms() >= deadline { fail wrong("orchestration_error", "The wait ended before the remote launch could be requested.") }
+    // Repeated commands return the same receipt. Only the call whose claim was committed sends
+    // the launch. All other calls and the restart follower can only look up this exact key.
+    let claim = t3.config.uuid()
+    let pending = t3.orch.obj([("environmentId", .Str(environment.clone())), ("projectId", field(launch, "projectId")), ("label", .Str(link.label.clone())), ("title", .Str(title.clone())),
+        ("linkedAt", .Str(link.linked_at.clone())), ("clientRequestId", field(request.input, "clientRequestId")), ("claim", .Str(claim.clone()))])
+    let fields: Vec<(str, t3.orch.J)> = [("parentRunId", field(run, "id")), ("task", .Str(words)), ("driver", .Str("remote")), ("modelSelection", field(launch, "modelSelection")), ("remoteLaunch", pending.clone()), ("completionWake", .Str(if input.is_str("mode", "wait") { "settled_only" } else { "always" }))]
     fields.push(("parentTurnId", field(turn, "id")))
     if !input.lacks("title") { fields.push(("title", .Str(title))) }
-    let done: Result<t3.orch.J, Failure> = try d.command("delegated_task.remote.request", command, d.caller.thread, fields)
-    if done is .Err(_) {
-        // Nobody here would ever stop it.
-        let _ = try stop_there(d.areas.peers, follower_voice(d.home.environment, me), remote, "stop", .None)
-        fail wrong("orchestration_error", "Unable to record the delegated task.")
+    let _ = d.command("delegated_task.remote.request", command, d.caller.thread, fields)?
+    let saved = own_task(d, task)?
+    if !field(saved, "remoteLaunch").is_str("claim", claim) { return task }
+    let duty = Duty { key: task.clone(), parent: d.caller.thread.clone(), task: task.clone() }
+    if !saved.lacks("result") || t3.config.now_ms() >= deadline {
+        complete_task(d.areas, d.db, duty, "failed", "The launch ended here before it was sent.", .Some("stopped"), .None, [("launchRefused", .Bool(true))])?
+        return task
+    }
+    match ask_by(d.areas.peers, request, deadline) {
+        .Ok((made, _)) => {
+            // A malformed acknowledgement or a local write failure is recoverable by the follower.
+            let _ = try attach_launch(d.areas, duty, pending, made)
+        }
+        .Err(e) => {
+            if e.uncertain { return task }
+            let problem = if apart && e.code == "invalid_request" && e.message.contains("baseRef") {
+                wrong("invalid_request", "This linked environment does not yet support isolation \"worktree\" on delegate_task. Update the peer, omit isolation, or use t3_thread_launch with environmentId and an explicit workspaceStrategy.baseRef.")
+            } else { far_failure(e) }
+            complete_task(d.areas, d.db, duty, "failed", problem.message, .Some("stopped"), .None, [("launchRefused", .Bool(true))])?
+            fail problem
+        }
     }
     task
+}
+
+/// A lost launch reply is never a reason to run the task again. The same confirmation is safe
+/// from the original call and from a follower that has found this request in the peer's list.
+fn attach_launch(areas: t3.rpc.Areas, duty: Duty, pending: t3.orch.J, made: t3.orch.J) fails { Failure } {
+    if made.str_or("threadId", "").is_empty() || made.str_or("runId", "").is_empty() || (!made.lacks("projectId") && !made.is_str("projectId", pending.str_or("projectId", ""))) {
+        fail wrong("orchestration_error", "The linked environment has not identified the task's thread and run.")
+    }
+    let c = t3.orch.obj([("type", .Str("delegated_task.remote.launched")), ("commandId", .Str("command:remote-task-launched:${duty.task}")), ("threadId", .Str(duty.parent.clone())),
+        ("taskId", .Str(duty.task.clone())), ("clientRequestId", field(pending, "clientRequestId")), ("childThreadId", field(made, "threadId")), ("childRunId", field(made, "runId")), ("modelSelection", field(made, "modelSelection"))])
+    if areas.orchestration.order(c) is .Some(why) { fail wrong("orchestration_error", why) }
+}
+
+/// Never take the latest run: the owner could already have sent another message. On a long
+/// thread the original launch is outside recentRuns, but its first message still names the run.
+fn launch_run(read: t3.orch.J) -> Option<str> {
+    for r in members(read, "recentRuns") { if r.int_at("ordinal") == .Some(1) { return r.str_at("runId") } }
+    for item in members(read, "items") {
+        if item.int_at("position") == .Some(0) && item.is_str("type", "user_message") { return item.str_at("runId") }
+    }
+    .None
+}
+
+/// A missing entry can also mean the request is still in flight. Back off and check again,
+/// even for a cancelled task. There is no retry of the original mutation.
+fn find_launch(areas: t3.rpc.Areas, v: Voice, d: Duty, pending: t3.orch.J)
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let environment = pending.str_or("environmentId", "")
+    let project = pending.str_or("projectId", "")
+    let unsure = wrong("orchestration_error", "The linked environment has not yet confirmed this launch.")
+    if project.is_empty() || pending.str_or("clientRequestId", "").is_empty() { fail unsure }
+    for archived in [false, true] {
+        let query = t3.orch.obj([("projectId", .Str(project.clone())), ("limit", t3.orch.J.int(2)), ("archived", .Bool(archived))])
+        let request = errand_for(areas.peers, v, "t3_thread_list", query, environment)?
+        // The stored key has already been scoped to the caller. Do not scope it a second time.
+        request.input.set("clientRequestId", field(pending, "clientRequestId"))
+        let (found, _) = match ask_by(areas.peers, request, v.deadline) { .Ok(reply) => reply.clone(), .Err(e) => fail far_failure(e) }
+        let rows = members(found, "threads")
+        if rows.is_empty() { continue }
+        if rows.len() != 1 || !found.lacks("nextCursor") || found.int_at("total") != .Some(1) { fail unsure }
+        let thread = rows[0].str_or("threadId", "")
+        if thread.is_empty() || !rows[0].is_str("projectId", project) { fail unsure }
+        // A peer that ignores the filter might show the parent's only other child. Before we
+        // attach it or send a stop, verify that a key never used to launch anything finds none.
+        request.input.set("clientRequestId", .Str(far_key(v.who, "lookup:${d.task}")))
+        let (control, _) = match ask_by(areas.peers, request, v.deadline) { .Ok(reply) => reply.clone(), .Err(e) => fail far_failure(e) }
+        if control.int_at("total") != .Some(0) || !members(control, "threads").is_empty() { fail unsure }
+        let ask = t3.orch.obj([("threadId", .Str(thread.clone())), ("limit", t3.orch.J.int(1)), ("runLimit", t3.orch.J.int(1)), ("afterPosition", t3.orch.J.int(-1)), ("maxCharsPerItem", t3.orch.J.int(1))])
+        let (read, _) = send_there(areas.peers, v, "t3_thread_read", ask, environment)?
+        let head = field(read, "thread")
+        let source = field(head, "delegatedFrom")
+        if !head.is_str("threadId", thread) || !head.is_str("projectId", project) || !source.is_str("environmentId", v.here) || !source.is_str("threadId", d.parent) { fail unsure }
+        let run = launch_run(read) ?? fail unsure
+        return attach_launch(areas, d, pending, t3.orch.obj([("threadId", .Str(thread)), ("runId", .Str(run))]))?
+    }
+    fail unsure
 }
 
 /// A message to the thread of a finished task there gives it more to do, which is a task again.
@@ -217,22 +306,30 @@ fn follow_up(d: Desk, me: t3.orch.J, environment: str, input: t3.orch.J, sent: t
 }
 
 /// What a thread knows of its task on another machine.
-fn read_remote(d: Desk, task: t3.orch.J, timed_out: bool) -> t3.orch.J
+fn read_remote(d: Desk, task: t3.orch.J, timed_out: bool, refresh: bool) -> t3.orch.J
     needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
 {
     let (id, remote) = (task.str_or("id", ""), remote_of(task))
     let over = !task.lacks("result")
-    let status = if over { state_of_run(task.str_or("status", "")) } else { working_state(run_there(d, remote) ?? (if task.is_str("status", "pending") { "queued" } else { "running" })) }
+    let saved = if task.is_str("status", "pending") { "queued" } else { "running" }
+    let status = if over { state_of_run(task.str_or("status", "")) } else if refresh && !timed_out { working_state(run_there(d, remote) ?? saved) } else { saved }
     let state = field(task, "completionDelivery")
     if over && !state.is_str("state", "acknowledged") && (!state.is_str("state", "disposed") || state.is_true("sharedRemoteResult")) {
         let run = d.record("runs", d.caller.thread, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
         let _ = d.command("delegated_task.acknowledge", d.command_id("task-status-acknowledge", .None), d.caller.thread, [("taskId", .Str(id.clone())), ("runId", field(run, "id"))])?
     }
-    t3.orch.obj([("taskId", .Str(id.clone())), ("childThreadId", .Null), ("remoteChild", picked(remote, ["environmentId", "threadId", "label"])), ("link", .Str(link_text(remote.str_or("environmentId", ""), remote.str_or("threadId", ""), remote.str_or("title", "")))),
+    let out = t3.orch.obj([("taskId", .Str(id.clone())), ("childThreadId", .Null),
         ("childRunId", .Null), ("childNodeId", .Str(id)), ("status", .Str(status.clone())), ("workState", .Str(if over { "result_available" } else { "working" })), ("hasPendingChildRuns", .Bool(false)),
         ("providerInstanceId", field(task, "providerInstanceId")), ("model", field(task, "model")), ("executedModel", field(task, "executedModel")), ("options", field(task, "modelSelection").copy_at("options") ?? .Arr([])),
         ("summary", field(task, "result")), ("resultContextTransferId", .Null), ("latestTerminalRunId", .Null), ("latestTerminalStatus", if over { .Str(status) } else { .Null }), ("latestTerminalSummary", .Null),
         ("latestTerminalResultContextTransferId", .Null), ("hasPendingQuestion", .Bool(false)), ("pendingApproval", .Null), ("waitTimedOut", .Bool(timed_out))])
+    if !task.lacks("remoteChild") {
+        out.set("remoteChild", picked(remote, ["environmentId", "threadId", "label"]))
+        out.set("link", .Str(link_text(remote.str_or("environmentId", ""), remote.str_or("threadId", ""), remote.str_or("title", ""))))
+    } else if !over {
+        out.set("next", .Str("The launch is unconfirmed. This server will check for it without sending it again. Use this task id to cancel."))
+    }
+    out
 }
 
 /// A run that is over but whose task is not: its answer is still on the way.
@@ -245,42 +342,36 @@ fn run_there(d: Desk, remote: t3.orch.J) -> Option<str>
     let run = remote.str_at("runId") ?? return .None
     let me = (try d.thread(d.caller.thread)).ok() ?? return .None
     let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("limit", t3.orch.J.int(1)), ("runLimit", t3.orch.J.int(50))])
-    let (read, _) = (try send_there(d.areas.peers, follower_voice(d.home.environment, me), "t3_thread_read", ask, remote.str_or("environmentId", ""))).ok() ?? return .None
+    let v = follower_voice(d.home.environment, me)
+    v.deadline = t3.config.now_ms() + FIRST_PAUSE_MS
+    let (read, _) = (try send_there(d.areas.peers, v, "t3_thread_read", ask, remote.str_or("environmentId", ""))).ok() ?? return .None
     for r in members(read, "recentRuns") { if r.is_str("runId", run) { return r.str_at("status") } }
     .None
 }
 
-/// `task_cancel` for a task on another machine. It ends here even if it cannot be stopped there;
-/// then `follow.blood` keeps trying.
-fn cancel_remote(d: Desk, me: t3.orch.J, task: t3.orch.J, input: t3.orch.J) -> t3.orch.J
-    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
-{
-    let (id, remote) = (task.str_or("id", ""), remote_of(task))
-    let v = follower_voice(d.home.environment, me)
-    let key = "cancel:${t3.orch.encode_part(d.whose())}:${input.str_at("clientRequestId") ?? t3.config.uuid()}"
+/// Record the decision locally before acknowledging it. Only the durable follower contacts the
+/// peer, even if the launch reply is still missing or a previous stop's reply was lost.
+fn cancel_remote(d: Desk, task: t3.orch.J, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = task.str_or("id", "")
+    if !task.lacks("result") { return t3.orch.obj([("taskId", .Str(id)), ("status", .Str(state_of_run(task.str_or("status", ""))))]) }
+    if task.lacks("remoteLaunch") && remote_of(task).str_or("runId", "").is_empty() {
+        fail wrong("task_not_cancellable", "This remote task has no recorded run to interrupt safely.")
+    }
     let reason = input.str_at("reason")
-    let fields: Vec<(str, t3.orch.J)> = [("taskId", .Str(id.clone()))]
-    if remote.copy_at("stopCount") is .Some(n) { fields.push(("stopCount", n)) }
-    if !task.lacks("result") {
-        let status = state_of_run(task.str_or("status", ""))
-        // Its result stands, whether or not the stop gets there.
-        if (try stop_there(d.areas.peers, v, remote, key, reason)) is .Ok(_) {
-            fields.append_cloned([("status", t3.orch.J.Str(status.clone())), ("result", field(task, "result")), ("stoppedThere", t3.orch.J.Str("stopped"))])
-            let _ = try d.command("delegated_task.remote.complete", d.command_id("remote-task-complete", .None), d.caller.thread, fields)
-        }
-        return t3.orch.obj([("taskId", .Str(id)), ("status", .Str(status))])
-    }
     let words = if reason is .Some(why) { "Cancelled: $why" } else { "Cancelled." }
-    match (try stop_task_there(d.areas.peers, v, remote, key, reason)) {
-        .Ok(_) => fields.push(("stoppedThere", .Str("stopped")))
-        .Err(e) => words = "$words It could not be stopped in ${remote.str_or("label", "")} and may still run there: ${e.message}"
-    }
-    fields.append_cloned([("status", t3.orch.J.Str("cancelled")), ("result", t3.orch.J.Str(words))])
-    let _ = d.command("delegated_task.remote.complete", d.command_id("remote-task-complete", .None), d.caller.thread, fields) catch { _ => fail wrong("orchestration_error", "Unable to record the cancellation.") }
-    t3.orch.obj([("taskId", .Str(id)), ("status", .Str("cancel_requested"))])
+    let fields: Vec<(str, t3.orch.J)> = [("taskId", .Str(id.clone())), ("status", .Str("cancelled")), ("result", .Str(words))]
+    if reason is .Some(why) { fields.push(("stopReason", .Str(why.clone()))) }
+    let _ = d.command("delegated_task.remote.complete", d.command_id("remote-task-cancel", .None), d.caller.thread, fields)?
+    let saved = own_task(d, id)?
+    let status = if saved.is_str("status", "cancelled") { "cancel_requested" } else { state_of_run(saved.str_or("status", "")) }
+    t3.orch.obj([("taskId", .Str(id)), ("status", .Str(status))])
 }
 
-test "a task that waits behind others is stopped alone" {
-    let read = t3.orch.J.stored(r#"{"thread":{"activeRunId":"a"},"recentRuns":[{"runId":"a","status":"running"},{"runId":"q","status":"queued"},{"runId":"d","status":"completed"}]}"#)
-    assert stops_one_run(read, "q") && stops_one_run(read, "long ago") && !stops_one_run(read, "a") && !stops_one_run(read, "d")
+test "recovery identifies the launch run, never a later run in its thread" {
+    let read = t3.orch.J.stored(r#"{"thread":{"activeRunId":"second"},"recentRuns":[{"runId":"second","ordinal":2},{"runId":"first","ordinal":1}]}"#)
+    assert launch_run(read) == .Some("first")
+    read.set("recentRuns", t3.orch.J.stored(r#"[{"runId":"second","ordinal":2}]"#))
+    assert launch_run(read).is_none()
+    read.set("items", t3.orch.J.stored(r#"[{"type":"user_message","runId":"first","position":0}]"#))
+    assert launch_run(read) == .Some("first")
 }
