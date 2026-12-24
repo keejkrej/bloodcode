@@ -258,8 +258,9 @@ app talking to our server about links.
 
 ## Not verified
 
-- The nine [additional preview operations](#local-browser-previews) still need an end-to-end
-  check with the native browser panel.
+- The [native window check](../../server/src/tools/check/window.mjs) checks whether the panel advertises
+  the nine [additional preview operations](#local-browser-previews). The updated check and the
+  operations themselves still need a run with the native panel.
 - A completed tool call by real Codex. Its two allowed turns reached the endpoint but went for tools other
   than the one named (`t3_thread_wait`, then `delegate_task`, which was declined), so both were stopped.
 - A real agent that delegates, or uses a browser, pull requests or schedules.
