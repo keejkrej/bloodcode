@@ -24,7 +24,8 @@ In them `shell/stand_in_claude.mjs` takes the place of the `claude` program: it 
 writes only the files that a message like `WRITE a.txt one` names.
 
 States: `timeline running steps scrolled others draft long files commands models modes approval answers
-question chosen several offline diff split unfolded nowrap terminal queue editing skills`.
+question chosen several offline diff split unfolded nowrap terminal queue editing skills family crew agents
+aside fork side`.
 
 The checks use homes of their own and a temp project. The two with a provider run on Claude Haiku and
 keep to rule 6 of the plan (`shell/live_guard.blood`): the thread is supervised before anything is
@@ -43,6 +44,7 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 - `place.blood` is where a new thread will work (current checkout or new worktree, and its base branch)
   and the card that shows the worktree being made ready.
 - `turns.blood` is "Edit from here" and what a turn changed. `pictures.blood` shows attached pictures.
+- `family.blood` is forks, side chats and agents: see [forks-and-agents.md](forks-and-agents.md).
 - `diffs.blood` is the diff panel, `terminal.blood` the terminal pane.
 - The shell holds one `State` for all threads; drafts, open rows and scroll places are kept per thread in it.
   `shell/drafts.blood` writes the drafts to disk.
@@ -99,7 +101,7 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
 ## Missing compared with the original
 
 - Menus: `#` pull requests; threads, machines, models and projects under `@`; `:` to insert a skill's
-  text; the original's own `/secret`, `/side`, `/btw`, `/fork` and `/clear`. Skills stay plain text
+  text; the original's own `/secret` and `/clear`. Skills stay plain text
   instead of chips. Models that only one folder has are ignored.
 - Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
 - Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
