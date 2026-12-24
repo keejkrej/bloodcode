@@ -84,7 +84,7 @@ const make = async (client, id, title) => {
   const by = { createdBy: "user", creationSource: "web" };
   const order = (type, commandId, more) => client.call("orchestration.dispatchCommand", { type, commandId, threadId: id, ...more });
   ok(await client.call("projects.mutate", { commandId: `project-${id}`, projectId: "p", type: "project.create", title: "p", workspaceRoot: repo }));
-  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null }));
+  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null }));
   ok(await order("message.dispatch", `say-${id}`, { ...by, messageId: `say-${id}`, text: `TITLE=${title} hello`, attachments: [], dispatchMode: { type: "start_immediately" } }));
   return until(async () => { const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value; return t?.runs?.[0]?.status === "completed" && t; });
 };
@@ -118,7 +118,7 @@ try {
   check("Bloodcode started there listens on its own port", own && own.environmentId !== who.environmentId);
   check("and works in its own home", read("server-runtime.json").port === OURS);
   const preferences = read("settings.json"), clientPreferences = read("client-settings.json");
-  check("only known preferences arrived", preferences.defaultAppearance === "dark" && preferences.enableProviderUpdateChecks === false
+  check("only known preferences arrived", preferences.defaultAppearance === "dark" && !Object.hasOwn(preferences, "enableProviderUpdateChecks")
     && !preferences.providerInstances && !preferences.textGenerationModelSelection && clientPreferences.wordWrap === false && !("unknown" in clientPreferences));
   check("the first window gets a receipt", readFileSync(join(home, "userdata/preferences-imported"), "utf8") === "1\n");
   const issued = spawnSync(ours, ["auth", "session", "issue", "--token-only"], { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 });
