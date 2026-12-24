@@ -1,6 +1,6 @@
 // Runs a server on a home of its own in a temporary folder, and talks to it as a client does.
 // Used by the checks beside it.
-import { execFile, execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -107,37 +107,136 @@ const environment = (home) => ({
 
 export const powershell = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "";
 const quiet = { encoding: "utf8", windowsHide: true, maxBuffer: 1 << 26 };
-// The command line comes in base64, because PowerShell writes through an old code page.
-const listing = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
-  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks, [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }"];
-const listed = (out) => out.split("\n").map((line) => line.trim().split(" ")).filter((words) => words.length >= 3)
-  .map(([pid, parent, born, command = ""]) => ({ pid, parent, born: BigInt(born || 0), command: Buffer.from(command, "base64").toString("utf8") }));
+// Discover ancestry and birth times first. Only the second, PID-restricted query may read arguments.
+function listing(ids) {
+  const fields = "ProcessId,ParentProcessId,CreationDate" + (ids ? ",CommandLine" : "");
+  const where = ids ? " WHERE " + ids.map((pid) => `ProcessId=${pid}`).join(" OR ") : "";
+  // Encode the selected command lines before PowerShell writes through an old code page.
+  const command = ids ? " + ' ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine))" : "";
+  return ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+    `Get-CimInstance -Query 'SELECT ${fields} FROM Win32_Process${where}' -ErrorAction Stop | Where-Object { $null -ne $_.CreationDate } | ForEach-Object { ('{0} {1} {2}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks)${command} }`];
+}
+const listed = (out) => out.split("\n").filter((line) => line.trim()).map((line) => {
+  const [pid, parent, born, command] = line.trim().split(" ");
+  if (![pid, parent, born].every((field) => /^\d+$/.test(field))) throw new Error("Invalid process metadata");
+  return { pid, parent, born, ...(command && { command: Buffer.from(command, "base64").toString("utf8") }) };
+});
 
-const table = () => {
-  if (windows) return listed(execFileSync(powershell, listing, quiet));
-  if (process.platform !== "linux") {
-    return execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8", timeout: 20000 })
-      .split("\n")
-      .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
-      .filter(Boolean)
-      .map(([, pid, parent, command]) => ({ pid, parent, command }));
-  }
-  // A small Linux system may have no `ps`.
+function stat(pid) {
+  const line = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+  // The name can contain spaces and parentheses. The remaining fields start at field 3.
+  const fields = line.slice(line.lastIndexOf(")") + 2).split(" ");
+  if (fields[0] !== "Z") return { pid, parent: fields[1], born: fields[19] };
+}
+const same = (a, b) => a && b && a.pid === b.pid && a.parent === b.parent && a.born === b.born;
+function linuxTable(targets) {
   const rows = [];
-  for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+  for (const pid of targets?.keys() ?? fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
     try {
-      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
-      const [state, parent] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
-      const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/, "").replaceAll("\0", " ");
-      if (state !== "Z") rows.push({ pid, parent, command });
-    } catch {
-      // It ended meanwhile.
+      const row = stat(pid);
+      if (!row) continue;
+      if (targets) {
+        if (!same(row, targets.get(pid))) continue;
+        row.command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/, "").replaceAll("\0", " ");
+        if (!same(row, stat(pid))) continue;
+      }
+      rows.push(row);
+    } catch (error) {
+      // A process may end, or belong to an inaccessible namespace.
+      if (!["ENOENT", "ESRCH", "EACCES", "EPERM"].includes(error.code)) throw error;
     }
   }
   return rows;
-};
+}
 
-export const running = (pattern) => table().filter((p) => pattern.test(p.command));
+function table(selected) {
+  if (selected?.length === 0) return [];
+  const targets = selected && new Map(selected.map((p) => [p.pid, p]));
+  if (process.platform === "linux") return linuxTable(targets);
+  const ids = targets && [...targets.keys()];
+  const columns = "pid=,ppid=,lstart=";
+  const args = ids ? ["-ww", "-p", ids.join(","), "-o", columns + ",command="] : ["-axo", columns];
+  const result = spawnSync(windows ? powershell : "ps", windows ? listing(ids) : args,
+    { ...quiet, timeout: 20000, env: { ...process.env, LC_ALL: "C", TZ: "UTC" } });
+  // ps exits 1 if all selected processes disappeared.
+  if (!windows && ids && result.status === 1 && !result.stdout && !result.stderr) return [];
+  if (result.error || result.status !== 0 || result.stderr || (!ids && !result.stdout.trim())) throw new Error("Process listing failed");
+  const rows = windows ? listed(result.stdout) : result.stdout.split("\n").filter(Boolean).map((line) => {
+    const match = line.trim().match(/^(\d+)\s+(\d+)\s+(\w+\s+\w+\s+\d+\s+\d+:\d+:\d+\s+\d{4})(?:\s+(.*))?$/);
+    if (!match) throw new Error("Invalid process metadata");
+    const [, pid, parent, date, command] = match;
+    const born = Date.parse(date + " UTC");
+    if (!Number.isFinite(born)) throw new Error("Invalid process start time");
+    return { pid, parent, born, command };
+  });
+  return targets ? rows.filter((p) => same(p, targets.get(p.pid)) && p.command !== undefined) : rows;
+}
+
+const tracked = new Set();
+const identity = (p) => `${p.pid}:${p.born}`;
+/** Follow only an explicitly registered ChildProcess and children reached through its live ancestry.
+ * Keep birth times for detached processes. A PID or a matching argument alone never establishes ownership. */
+export function trackChild(child) {
+  const pid = String(child.pid), seen = new Set();
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  let born;
+  function tree(rows) {
+    if (ended()) return [];
+    const root = rows.find((p) => p.pid === pid && p.parent === String(process.pid));
+    if (!root) return [];
+    // The argument check may supply its own PID/PPID-only rows.
+    if (root.born !== undefined) {
+      born ??= root.born;
+      if (root.born !== born) return [];
+    }
+    const found = new Map([[pid, root]]);
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const p of rows) {
+        const parent = found.get(p.parent);
+        if (!parent || found.has(p.pid)) continue;
+        // On Windows a recycled parent number can still be recorded on an older orphan.
+        if (parent.born !== undefined && BigInt(p.born) < BigInt(parent.born)) continue;
+        found.set(p.pid, p);
+        grew = true;
+      }
+    }
+    return [...found.values()];
+  }
+  function remember(rows = table()) {
+    const members = tree(rows);
+    for (const p of members.slice(1)) seen.add(identity(p));
+    return members;
+  }
+  function live(rows = table()) {
+    const [root] = remember(rows);
+    const left = rows.filter((p) => seen.has(identity(p)));
+    if (ended() && !left.length) tracked.delete(live);
+    return root ? [root, ...left] : left;
+  }
+  tracked.add(live);
+  // A list takes about a second on Windows. The periodic sample never needs command lines.
+  const later = () => !ended() && execFile(powershell, listing(), { ...quiet, timeout: 20000 }, (error, out) => {
+    if (!error) remember(listed(out));
+    if (!ended()) setTimeout(later, 500).unref();
+  });
+  if (windows) later();
+  else {
+    const timer = setInterval(remember, 300).unref();
+    child.once("exit", () => clearInterval(timer));
+  }
+  return {
+    seen, remember,
+    family: (rows) => tree(rows ?? table(remember())).slice(1),
+    leftovers: () => live().filter((p) => p.pid !== pid),
+  };
+}
+
+export function running(pattern) {
+  if (!tracked.size) return [];
+  const rows = table();
+  return table([...tracked].flatMap((live) => live(rows))).filter((p) => pattern.test(p.command));
+}
 
 /**
  * Asks a program to stop, or ends it. Windows knows no signals, and Node ends a program there
@@ -156,10 +255,10 @@ export function send(child, signal) {
 
 /**
  * `settings` is written before the first start; T3_CHECK_SETTINGS names a file to use when a check
- * has none of its own. `marks` are commands only this check would run.
+ * has none of its own.
  * `extra` is added to the server's environment, or replaces parts of it.
  */
-export async function startServer(binary, port, { root, home, settings, marks = [], extra = {}, callTimeoutMs = 0 }) {
+export async function startServer(binary, port, { root, home, settings, extra = {}, callTimeoutMs = 0 }) {
   binary = path.resolve(binary);
   const file = path.join(home, "userdata", "settings.json");
   if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
@@ -171,8 +270,11 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   const env = { ...environment(home), ...extra };
   const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore", windowsHide: true });
   // A check that breaks off must not leave its server behind.
-  process.once("exit", () => child.kill("SIGTERM"));
+  const stopOnExit = () => child.kill("SIGTERM");
+  process.once("exit", stopOnExit);
+  child.once("exit", () => process.off("exit", stopOnExit));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
+  const { family, remember, leftovers, seen } = trackChild(child);
   let token;
   const signIn = async () => {
     if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
@@ -241,8 +343,9 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   const LONG_MS = 90000;
   const explain = async (tag) => {
     const answers = await Promise.race([stream("server.getConfig").ended.then(() => "answers"), pause(5000).then(() => "does not answer")]);
-    console.log(`     ${tag} has waited ${LONG_MS / 1000} s. The server ${answers} other requests. Its children: ${JSON.stringify(family().map((p) => p.command.slice(0, 80)))}`);
-    if (process.platform !== "darwin") return;
+    const members = remember();
+    console.log(`     ${tag} has waited ${LONG_MS / 1000} s. The server ${answers} other requests. Its children: ${JSON.stringify(members.slice(1).map((p) => p.pid))}`);
+    if (process.platform !== "darwin" || !members.length) return;
     const file = path.join(os.tmpdir(), `t3-waits-${child.pid}.txt`);
     // `sample` itself has hung on macOS.
     execFile("/usr/bin/sample", [String(child.pid), "2", "-file", file], { timeout: 20000 }, (error) => console.log(error ? "     No sample could be taken." : `     Where its threads are: ${file}`));
@@ -255,29 +358,6 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     return request.ended.finally(() => clearTimeout(late));
   };
 
-  const family = (rows = table()) => {
-    const born = new Map(rows.map((p) => [p.pid, p.born]));
-    const found = new Set([String(child.pid)]);
-    for (let grew = true; grew; ) {
-      grew = false;
-      // Windows gives a dead process's number to a new one, which then looks like the parent of its orphans.
-      for (const { pid, parent } of rows) if (found.has(parent) && !found.has(pid) && !(born.get(pid) < born.get(parent))) { found.add(pid); grew = true; }
-    }
-    found.delete(String(child.pid));
-    return rows.filter(({ pid }) => found.has(pid));
-  };
-  // A process that leaves the server's tree is remembered from when it was in it.
-  const seen = new Map();
-  const remember = (rows) => { for (const p of family(rows)) seen.set(`${p.pid} ${p.command}`, p); };
-  // A list takes about a second on Windows, so there it is made beside the check and not in its way.
-  let watching = true;
-  const later = () => watching && execFile(powershell, listing, quiet, (error, out) => { if (!error && watching) remember(listed(out)); setTimeout(later, 500).unref(); });
-  if (windows) later();
-  const watch = windows ? undefined : setInterval(remember, 300);
-  /** Everything on this machine that comes from this check, wherever it hangs in the process tree. */
-  const leftovers = () =>
-    table().filter((p) => p.pid !== String(process.pid) && p.pid !== String(child.pid) &&
-      (seen.has(`${p.pid} ${p.command}`) || p.command.includes(root) || marks.some((mark) => mark.test(p.command))));
   /** Sends a request with its path exactly as given, dots and all, and without a session. */
   const ask = (method, where, { headers = {}, body } = {}) =>
     new Promise((done, failed) => {
@@ -310,16 +390,15 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     async stop(signal = "TERM") {
       stopping = true;
       remember();
-      watching = false;
-      clearInterval(watch);
       const from = Date.now();
       send(child, signal);
       const how = await Promise.race([gone, pause(15000).then(() => "still running")]);
       check(`the server ends on ${windows && signal !== "KILL" ? "Ctrl+C" : `SIG${signal}`} (${how}, ${Date.now() - from} ms)`, how !== "still running");
       await until(() => leftovers().length === 0, 5000);
       // Reported and left alone: only the server is ours to kill.
-      check(`none of the ${seen.size} processes seen below it is left on this machine`, leftovers().length === 0, leftovers());
-      if (how === "still running") child.kill("SIGKILL");
+      const remaining = leftovers().map((p) => p.pid);
+      check(`none of the ${seen.size} processes seen below it is left on this machine`, remaining.length === 0, remaining);
+      if (how === "still running") send(child, "KILL");
     },
   };
 }
