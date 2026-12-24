@@ -23,6 +23,8 @@ Package {
 }
 P
 cd "$1"
+# The compiler binds its database to the first workspace that opened it.
+export BLOOD_DB="$PWD/.blood/store-driver"
 out=$2
 shift 2
 blood pkg lock >/dev/null
