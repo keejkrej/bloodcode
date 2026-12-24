@@ -4,6 +4,8 @@ export default async (t) => {
   const kept = () => t.js("location.href + document.title + JSON.stringify({ ...localStorage, ...sessionStorage })")
   const send = async (text) => { await press("Message"); await type(text); await reads(new RegExp(text.slice(0, 8))); await key("Enter") }
 
+  const inside = async (w, h) => (await t.js("[innerWidth, innerHeight, document.querySelector('canvas').clientWidth].join()")) === `${w},${h},${w}` && (await t.seen("Message")).some((n) => n.x >= 0 && n.x + n.w <= w && n.y + n.h <= h)
+
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
@@ -32,5 +34,26 @@ export default async (t) => {
 
   await send("QUESTION")
   say(await reads(/Which color\?/), "a question appears")
-  await shot("question"); await t.dump()
+  await press("Blue", "button")
+  await shot("question")
+  if ((await t.seen("Submit answer", "button")).length) await press("Submit answer", "button")
+  say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
+
+  await t.stop()
+  say(await reads(/Disconnected|Reconnecting|Not connected/i), "a server that goes away is noticed")
+  await press("Message"); await type("WRITE back.txt third"); await shot("cut")
+  await t.start()
+  await reads(/WRITE back/); await sleep(1500); await key("Enter")
+  say(await t.fileComes("back.txt", "third"), "it connects again by itself, and the message kept in the composer can be sent")
+  say(await reads(/Wrote back\.txt\./), "and the answer appears")
+
+  await page.go(t.origin)
+  await wait("Message"); await words()
+  say(await reads(/Wrote back\.txt\./), "after a reload it is still signed in, with the same thread open")
+  await shot("reloaded")
+
+  await page.size(760, 620); await sleep(500)
+  say(await inside(760, 620), "everything fits a window of 760 by 620"); await shot("small")
+  await page.size(390, 844, 3, true); await sleep(500)
+  say(await inside(390, 844), "and a phone"); await shot("phone"); await t.dump()
 }
