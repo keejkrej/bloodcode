@@ -48,7 +48,7 @@ export function prepare(binary, name, settings) {
   return machine;
 }
 
-export const machineEnv = (machines) => ({ RELAY_MACHINES: JSON.stringify(machines.map(({ name, key }) => ({ name, key }))) });
+export const machineEnv = (machines) => ({ RELAY_TEST_LINK: "", RELAY_MACHINES: JSON.stringify(machines.map(({ name, key }) => ({ name, key }))) });
 
 export async function machineRequest(device, origin, where, { token, form, method = form ? "POST" : "GET" } = {}) {
   const url = new URL(origin);

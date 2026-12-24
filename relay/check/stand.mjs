@@ -167,7 +167,7 @@ export async function relay(program, app, { port, data = fs.mkdtempSync(path.joi
   port ??= await freePort();
   const domain = `connect.localhost:${port}`;
   const child = start(program, ["serve"], {
-    PORT: String(port), RELAY_DATA: data, RELAY_SESSION_SECRET: sessionSecret, ...(key ? { RELAY_KEY: key } : { RELAY_SIGNIN_URL: app.url, RELAY_SIGNIN_ID: app.id, RELAY_SIGNIN_SECRET: app.secret, RELAY_OWNER: app.owner }),
+    PORT: String(port), RELAY_DATA: data, RELAY_SESSION_SECRET: sessionSecret, RELAY_TEST_LINK: "yes", ...(key ? { RELAY_KEY: key } : { RELAY_SIGNIN_URL: app.url, RELAY_SIGNIN_ID: app.id, RELAY_SIGNIN_SECRET: app.secret, RELAY_OWNER: app.owner }),
     RELAY_ADDRESS_HEADER: "x-forwarded-for", ...(shared ? { RAILWAY_PUBLIC_DOMAIN: domain, RELAY_SHARE_NAME: "yes" } : { RELAY_DOMAIN: domain }), ...env,
   });
   const up = await until(() => request(port, { host: "healthcheck.railway.app", path: "/-relay/health" }).then((r) => r.status === 200, () => child.exitCode !== null));
