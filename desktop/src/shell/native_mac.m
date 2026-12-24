@@ -329,7 +329,7 @@ uint64_t t3_shell_take_link(uint8_t *out, uint64_t cap) {
         while (g_links.count > 0) {
             NSData *url = g_links.firstObject;
             [g_links removeObjectAtIndex:0];
-            if (url.length > cap) continue;
+            if (url.length > cap) return url.length;
             memcpy(out, url.bytes, url.length);
             return url.length;
         }
