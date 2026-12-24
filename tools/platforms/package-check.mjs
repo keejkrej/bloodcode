@@ -88,6 +88,18 @@ try {
   const program = windows ? "bloodcode.exe" : "bloodcode";
   const expected = sha(join(payload, program));
   assert.equal(sha(join(bin, program)), expected);
+  // A rehashed binary for the wrong CPU must not replace a working installation.
+  const exe = join(payload, program), sums = join(source, "SHA256SUMS");
+  const originalSums = readFileSync(sums, "utf8"), wrong = readFileSync(exe);
+  if (windows) wrong.writeUInt16LE(0xaa64, wrong.readUInt32LE(0x3c) + 4); // ARM64 PE
+  else wrong.writeUInt16LE(folder.endsWith("x64") ? 183 : 62, 18); // EM_AARCH64 / EM_X86_64
+  writeFileSync(exe, wrong);
+  writeFileSync(sums, originalSums.replace(expected, sha(exe)));
+  assert.match(install(false), /wrong architecture/i);
+  assert.equal(sha(join(bin, program)), expected);
+  assert.ok(!existsSync(join(base, ".install-lock")));
+  writeFileSync(exe, readFileSync(join(bin, program)));
+  writeFileSync(sums, originalSums);
   if (!windows) for (const dir of [base, bin, join(bin, program)]) assert.equal(lstatSync(dir).mode & 0o777, 0o700);
   for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir), { mode: 0o700 });
   if (!windows) for (const dir of [base, bin, join(base, "userdata"), join(base, "runtime")]) {
@@ -135,7 +147,7 @@ try {
   assert.equal(sha(join(bin, program)), expected);
   assert.equal(sha(join(bin, "client/index.html")), sha(join(work, "index")));
   assert.ok(!existsSync(join(base, ".install-lock")));
-  console.log("ok  " + folder + " archive, private install, preservation on upgrade, refusal of reverse aliases, unsafe state files, unrelated directories and damaged payloads");
+  console.log("ok  " + folder + " archive, private install, preservation on upgrade, refusal of wrong architectures, reverse aliases, unsafe state files, unrelated directories and damaged payloads");
 } finally {
   rmSync(work, { recursive: true, force: true });
 }

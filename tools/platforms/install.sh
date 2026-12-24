@@ -89,6 +89,20 @@ while read -r sum file; do
   count=$((count + 1))
 done <"$manifest"
 [ "$count" = 17 ] && [ -s "$work/new/bloodcode" ] && [ -s "$work/new/client/index.html" ] || fail "incomplete installation"
+# Check the staged ELF64 executable before swapping the existing installation.
+# The canonical directory identifies the package even in a cross-platform rehearsal.
+elf=$(od -An -v -tx1 -N20 "$work/new/bloodcode" | tr -d '[:space:]')
+case "$elf" in
+  7f454c46020101??????????????????02003e00) cpu=x86_64 ;;
+  7f454c46020101??????????????????0200b700) cpu=aarch64 ;;
+  *) fail "expected an x64 or arm64 Linux executable" ;;
+esac
+case "${source_dir##*/}:$cpu" in
+  bloodcode-linux-x64:aarch64|bloodcode-linux-arm64:x86_64) fail "wrong architecture for this package" ;;
+esac
+if [ "$(uname -s)" = Linux ] && [ "$(uname -m)" != "$cpu" ]; then
+  fail "wrong architecture for this Linux machine"
+fi
 chmod 700 "$work/new/bloodcode"
 printf 'Bloodcode server\n' >"$work/new/$marker"
 if [ -e "$dest" ]; then
