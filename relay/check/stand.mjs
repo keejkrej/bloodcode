@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -101,10 +102,10 @@ export async function signInService() {
   return app;
 }
 
-/** One request with full control over its head. `host` decides what the relay sees. */
+/** One request with full control over its head. `host` decides what the relay sees. Without a port it goes to that host, over https. */
 export function request(port, { method = "GET", host, path: where = "/", headers = {}, body, agent } = {}) {
   return new Promise((done, failed) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: where, agent, headers: { host, ...headers, ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) } }, (res) => {
+    const req = (port ? http : https).request({ host: port ? "127.0.0.1" : host, port: port || 443, method, path: where, agent, headers: { host, ...headers, ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) } }, (res) => {
       const parts = [];
       res.on("data", (p) => parts.push(p));
       res.on("end", () => done({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString() }));
@@ -142,13 +143,13 @@ export class Browser {
   }
 }
 
-/** Starts a relay with a fresh state folder, or an earlier one. */
-export async function relay(program, app, { port, data = fs.mkdtempSync(path.join(root, "data-")), env = {}, shared = false } = {}) {
+/** Starts a relay with a fresh state folder, or an earlier one. With `key` people sign in with that instead of an account. */
+export async function relay(program, app, { port, data = fs.mkdtempSync(path.join(root, "data-")), env = {}, shared = false, key } = {}) {
   port ??= await freePort();
   const domain = `connect.localhost:${port}`;
   const child = start(program, ["serve"], {
-    PORT: String(port), RELAY_DATA: data, RELAY_SIGNIN_URL: app.url, RELAY_SIGNIN_ID: app.id, RELAY_SIGNIN_SECRET: app.secret, RELAY_SETUP_CODE: "setup-code-of-this-check",
-    RELAY_ADDRESS_HEADER: "x-forwarded-for", ...(shared ? { RAILWAY_PUBLIC_DOMAIN: domain } : { RELAY_DOMAIN: domain }), ...env,
+    PORT: String(port), RELAY_DATA: data, ...(key ? { RELAY_KEY: key } : { RELAY_SIGNIN_URL: app.url, RELAY_SIGNIN_ID: app.id, RELAY_SIGNIN_SECRET: app.secret, RELAY_SETUP_CODE: "setup-code-of-this-check" }),
+    RELAY_ADDRESS_HEADER: "x-forwarded-for", ...(shared ? { RAILWAY_PUBLIC_DOMAIN: domain, RELAY_SHARE_NAME: "yes" } : { RELAY_DOMAIN: domain }), ...env,
   });
   const up = await until(() => request(port, { host: "healthcheck.railway.app", path: "/-relay/health" }).then((r) => r.status === 200, () => child.exitCode !== null));
   if (!up || child.exitCode !== null) throw new Error(`the relay did not start: ${child.said}`);

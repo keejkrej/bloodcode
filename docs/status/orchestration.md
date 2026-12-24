@@ -1,6 +1,6 @@
 # Orchestration: projects, threads and runs (B2)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Code: `server/src/orch` (one
+State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261223.6701 (migration 181). Code: `server/src/orch` (one
 namespace, `t3.orch`), its place in the server (`server/src/rpc/areas.blood`,
 `server/src/http/areas.blood`, `server/src/cli/serve.blood`) and the checks in `server/schema`.
 
@@ -15,7 +15,7 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Pages of long threads: `acceptBoundedSnapshot`, `acceptHistoryGap`, HTTP `/bounded` and `/history` with `throughEntryId`, `throughStart` and `view=conversation` | 305 answers about 16 made-up threads, next to the official server on the same database: 302 equal. The other three follow a cursor whose inherited row is gone; there the official page leaves out about 240 rows and ours does not. On a copy of a real database, following the pages of 327 threads gave all 29,461 rows once. |
 | Writes: `dispatchCommand`, `launchThread`, `projects.mutate`, `/api/projects/mutate` | The same 44 commands on an empty database gave 44 equal answers, 44 equal events, and equal receipts, effects and projects. |
 | Waiting messages: `queued-run.edit`, `.reorder`, `.start`, `.cancel`, `queued-message.promote-to-steer`; `subscribeCommandOutput` | 43 commands and 9 parts of a command's output against the official server's record: 0 differ. F3's `work_check.sh` passed once in the real window. |
-| Runs: follow-ups, queue, steering, replacing a turn, stop, approvals, questions (also those answered by a message), failures, a dead provider, a killed server, deletion while running, opening threads while events come | Twelve scenarios with a scripted provider, through the engine. |
+| Runs: follow-ups, queue, steering, replacing a turn, stop, approvals, questions (also those answered by a message), failures, a dead provider, a killed server, deletion while running, opening threads while events come | Fourteen scenarios with a scripted provider, through the engine. |
 | Checkpoints around each run, `getTurnDiff`, `getFullThreadDiff`, `checkpoint.rollback` | Nine scenarios in Git repositories, compared with the official server's. A refused rewind changes no file. For real, once with Claude and once with Codex: told two words, went back to the first, the agent knew only that one and the files were back. |
 | Launches in a new worktree: `preparing`, setup scripts, branch names, stopping and retrying a launch | `launches.mjs` against both servers in the same repository. What differs is listed below. |
 | Titles for new threads, and `regenerateTitle` | `titles.mjs` with a stand-in for `codex`: 17 equal prompts, and equal titles, events, effects and receipts, but for one event named below. No real model was asked. |
@@ -23,6 +23,9 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Tasks that run by themselves: all `scheduledTasks.*` calls, time zones and daylight saving, "run now", new thread, same thread or fresh session, queueing or joining a turn, gate commands, runs missed or cut short while the server was off | `schedules.mjs`: 120,000 questions about the next run in 15 time zones, 0 differ. `tasks.mjs` against both servers with a stand-in model: the same runs, prompts, threads, rows and receipts, also after a restart with 16 tasks that were due, late, missed or cut short. Differences are listed below. In the official web client's settings page I made a task from a template, ran it and changed it, on both servers. |
 | Threads that settle by themselves: after some days, when a linked pull request is done, delegated threads, and silent scheduled runs | `settles.mjs` ages 19 threads while the server is off: the same 11 settled at the same times. Silent scheduled runs have no check of their own. |
 | Thread groups: `thread.group.set`, new threads, forks | `settles.mjs groups`: 14 commands, the resulting threads and events are equal. |
+| Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Two servers starting at once: one upgrades, the other refuses. |
+| Following a release: `server/schema/release/follow.mjs` shows new migrations, tables, calls and fields, and records a new version | Used for 6627 to 6701. |
+| Places in the event log (`eventLogId`): a cursor goes on only in the run of the server that gave it, or one that kept the log | Through the engine, across a restart. |
 | Official web client | Headless Chrome, with a throwaway build that has a scripted agent: sign in, open the project, send a message, watch the text arrive, approve a command, stop a turn, reload. Not repeated since the first round. |
 | Official CLI | `project add` and `project rename` against our server. |
 | Same home, both servers | Projects and threads written by one were listed equally by the other, in both directions. |
@@ -140,15 +143,22 @@ Other threads and runs:
 - `/compact` in an empty thread is accepted; the original refuses it.
 - Commands for issues, tool overrides and limits.
 
+New in 6701 and not done here:
+
+- `deleteOldToolCalls`: the setting is kept, but nothing is deleted. The capability is not claimed. Threads
+  the original already cleaned up open correctly.
+- `continuation` with `resumeRunId` on `thread.metadata.update`, and `thread.background-work.settle`.
+- `approvalBatch`, and watches on pull requests. Notes about a restart that name their run.
+
 Reads:
 
 - `subscribePromptSuggestion`, `getWorktreeThreadIds`, `getNativeChildWork`.
 - `detach` on `/history`: a jump far back brings every row on the way, up to 4,000, not only those around the target.
 - `fields` and `subagentId` of `getThreadProjection`.
-- `eventLogId` cursors always get a new snapshot, and text arrives as whole records, not deltas.
-- `If-None-Match` for bounded snapshots, and a size limit on transcripts.
+- Text arrives as whole records, not deltas. A size limit on transcripts.
+- A history cursor whose row was removed by the original's step cleanup gives the rest of that run again.
 - Transcripts still in the old v1 tables.
-- Search ranks more simply, and messages written here leave the columns `search_text` and `cjk_bigrams` empty.
+- Search ranks more simply.
 
 Projects:
 
@@ -182,6 +192,10 @@ These need a server on a fresh home, and compare best with a second, official on
 - `schedules.mjs`: when a schedule runs next, compared with the original's own code. It needs no server.
 - `web-client.mjs`: the official web client in headless Chrome.
 - `rewind-real.mjs`: two short turns and a question with a real provider. Only when needed.
+
+- `upgrades.mjs`, `upgrade-homes.mjs`, `search-text.mjs`: older databases, see `server/schema/release/README.md`.
+
+`T3_OFFICIAL` names the official program that `tools/oracle.sh` starts, when it is not the installed one.
 
 Record new fixtures with `scenario.mjs` and `capture.mjs` against an official server on a fresh
 home, then `sanitize.py`.

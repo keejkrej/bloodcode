@@ -1,0 +1,254 @@
+/// Which linked pull requests a thread watches. What a watch has seen is kept in the link, so that
+/// news is told once. Reading GitHub happens elsewhere: its news arrives as
+/// `thread.pull-request-watch.sync`, which may carry a message that wakes the thread.
+namespace t3.orch
+
+pub fn is_watch_command(kind: str) -> bool { kind is "thread.pull-request.watch" | "thread.pull-request-watch.sync" | "thread.pull-request-watch.checks-reopen" }
+
+pub fn change_watch(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    match kind {
+        "thread.pull-request.watch" => set_watching(db, mut tx, c, id)?
+        "thread.pull-request-watch.sync" => sync_watches(db, setup, mut tx, c, id)?
+        _ => reopen_checks(db, mut tx, c, id)?
+    }
+}
+
+fn link_named(links: Vec<J>, key: str) -> Option<u64> { links.find_index({ l => !is_hidden(l) && pull_key(l) == key }) }
+
+fn put_away(thread: J) -> bool { thread.is_str("settledOverride", "settled") || !thread.lacks("settledAt") || !thread.lacks("archivedAt") }
+
+fn set_watching(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let watching = c.is_true("watching")
+    if watching {
+        if c.copy_at("link") is .Some(l) { check_link(c, l, false)? }
+        if put_away(thread) { refuse("Thread $id is settled or archived and cannot watch pull requests.")? }
+        // Such a thread reports to its parent, which looks after the pull request.
+        if thread.path("lineage", "relationshipToParent") is .Some(.Str(r)) { if r == "subagent" { refuse("Thread $id is a subagent; its parent thread watches pull requests.")? } }
+        if c.path("link", "source") is .Some(.Str(source)) { if source == "agent" {
+            // An agent's order that crossed Stop does not count.
+            if latest_executed(db, id)? is .Some(run) { if is_stopping(db, run.str_or("id", ""))? { refuse("Thread $id was stopped.")? } }
+        } }
+    }
+    let key = pull_key(c)
+    let links = thread_links(thread)
+    let at = link_named(links, key)
+    if watching && c.has("expectedEndedWatch") { if at is .Some(i) {
+        // Somebody stopped it since the sender looked, so it stays stopped.
+        let ended = if links[i].path("endedWatch", "startedAt") is .Some(.Str(s)) { s.clone() } else { "" }
+        if !links[i].has("watch") && ended != c.str_or("expectedEndedWatch", "") { return }
+    } }
+    if at is .None && watching { if c.copy_at("link") is .Some(l) {
+        let old = links.find(|x| pull_key(x) == key)
+        let link = new_link(c.str_or("host", ""), c.str_or("repository", ""), c.int_at("number") ?? 0, l.str_or("url", ""), l.str_or("source", "agent"), tx.now)
+        if l.copy_at("repositoryWebUrl") is .Some(web) { link.set("repositoryWebUrl", web) }
+        if old is .Some(o) { for k in ["repositoryWebUrl", "endedWatch"] { if o.copy_at(k) is .Some(v) { link.default(k, v) } } }
+        links.retain({ x => pull_key(x) != key })
+        links.push(link)
+        at = .Some(links.len() - 1)
+    } }
+    let i = at ?? return
+    if !watching {
+        if !links[i].has("watch") { return }
+        set_watch(mut links[i], .None)
+    } else {
+        let watch = links[i].copy_at("watch") ?? new_watch(links[i], c, tx.now)
+        with_until(mut watch, c.str_at("until"))
+        if (links[i].copy_at("watch") ?? J.Null).same(watch) { return }
+        set_watch(mut links[i], .Some(watch))
+    }
+    let next = thread.clone()
+    next.set("pullRequests", .Arr(links))
+    next.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, id, "thread.pull-request-synced", instance_of(thread), move next)?
+}
+
+/// A watch that begins now. It goes on from the last one of this link, so as not to repeat its news.
+fn new_watch(link: J, c: J, now: str) -> J {
+    let w = obj([("startedAt", .Str(now.clone())), ("headSha", .Null), ("failedChecks", .Arr([])), ("passed", .Bool(false)), ("passedChecks", .Arr([])), ("conflicting", .Bool(false))])
+    let before = link.copy_at("endedWatch")
+    if before is .Some(b) {
+        for key in ["headSha", "failedChecks", "passed", "passedChecks", "conflicting", "rebaseRequired", "awaitingBaseline", "owedChecks", "awaitingApproval", "checksAwaitedSince"] {
+            if b.copy_at(key) is .Some(v) { w.set(key, v) }
+        }
+    } else { w.set("awaitingBaseline", .Str("all")) }
+    let pending = if c.has("checksPending") { c.is_true("checksPending") } else {
+        let told = if link.path("snapshot", "checksState") is .Some(.Str(s)) { s == "pending" } else { false }
+        told || (if before is .Some(b) { b.is_true("checksPending") } else { false })
+    }
+    if pending { w.set("checksPending", .Bool(true)) }
+    w.set("remarksThrough", .Str(now.clone()))
+    w.set("remarkIds", .Arr([]))
+    w.set("wakes", J.int(0))
+    w
+}
+
+/// Absent means until every check has finished.
+fn with_until(mut watch: J, until: Option<str>) {
+    if until is .Some(u) { if u == "merged" { watch.set("until", .Str(u.clone())) } else { watch.remove("until") } }
+}
+
+fn reopen_checks(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let pushed = c.is_true("afterPush")
+    let links: Vec<J> = []
+    let changed = false
+    for l in thread_links(thread) {
+        let link = l.clone()
+        if l.copy_at("watch") is .Some(w) { if pushed || w.has("checksPending") {
+            changed = true
+            let watch = w.clone()
+            watch.remove("checksPending")
+            if pushed { watch.set("pushedAt", .Str(tx.now.clone())) }
+            link.set("watch", watch)
+        } }
+        links.push(link)
+    }
+    if !changed { return }
+    let next = thread.clone()
+    next.set("pullRequests", .Arr(links))
+    emit(db, mut tx, id, "thread.pull-request-synced", instance_of(thread), move next)?
+}
+
+/// Whether what is known of a pull request ends a watch. One that was closed before the watch began
+/// may have been opened again.
+fn snapshot_ends(link: J, started: str) -> bool {
+    let s = link.copy_at("snapshot") ?? return false
+    s.is_str("state", "merged") || (s.is_str("state", "closed") && (parse_iso(s.str_or("syncedAt", "")) ?? 0) >= (parse_iso(started) ?? 0))
+}
+
+const OVERTAKEN: str = "The pull request watch ended, its thread settled or a push replaced its head while it was read."
+
+/// Records what a read of GitHub found for one or more watches of a thread, and wakes the thread if
+/// it is told to. Nothing is recorded when a watch is not the one that was read.
+fn sync_watches(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let entries: Vec<J> = [c.clone()]
+    if c.get("others") is .Some(.Arr(more)) { for m in more { entries.push(m.clone()) } }
+    let wake = c.copy_at("wake")
+    if wake is .Some(w) { entries[0].set("includesRemarks", .Bool(w.is_true("includesRemarks"))) }
+    let links = thread_links(thread)
+    let outdated = false
+    for e in entries {
+        let i = link_named(links, pull_key(e)) ?? refuse_overtaken()?
+        let watch = links[i].copy_at("watch") ?? refuse_overtaken()?
+        let ends = e.lacks("watch")
+        if !watch.is_str("startedAt", e.str_or("startedAt", "")) { refuse(OVERTAKEN)? }
+        if !ends && !(watch.copy_at("pushedAt") ?? J.Null).same(e.copy_at("pushedAtBefore") ?? J.Null) { refuse(OVERTAKEN)? }
+        if wake is .Some(_) {
+            // A push while it was read makes the news about checks that of a replaced commit.
+            if !ends && !e.is_true("includesRemarks") && e.has("checksPendingBefore") && !watch.has("checksPending") { refuse(OVERTAKEN)? }
+            if !ends && snapshot_ends(links[i], e.str_or("startedAt", "")) { outdated = true }
+        }
+    }
+    if wake is .Some(_) && (put_away(thread) || (outdated && entries.len() > 1)) { refuse(OVERTAKEN)? }
+    for e in entries {
+        let i = link_named(links, pull_key(e)) ?? continue
+        let link = links[i].clone()
+        let old = link.copy_at("watch") ?? J.Null
+        if e.lacks("watch") {
+            if e.copy_at("endedWatch") is .Some(w) { link.set("watch", w) }
+            set_watch(mut link, .None)
+        } else {
+            let watch = e.copy_at("watch") ?? J.Null
+            // Only the agent says until when.
+            with_until(mut watch, .Some(old.str_or("until", "checks")))
+            if e.has("checksPendingBefore") && !old.has("checksPending") { watch.remove("checksPending") }
+            set_watch(mut link, .Some(watch))
+        }
+        emit(db, mut tx, id, "thread.pull-request-link-updated", instance_of(thread), link)?
+    }
+    let w = wake ?? return
+    if outdated { return }
+    let stamps: Vec<J> = []
+    let sections: Vec<J> = if w.copy_at("sections") is .Some(.Arr(all)) { all.clone() } else { [] }
+    for n in 0..entries.len() {
+        let e = entries[n].clone()
+        let s = obj([("host", .Str(std.text.ascii_lower_str(e.str_or("host", "")))), ("repository", .Str(std.text.ascii_lower_str(e.str_or("repository", "")))), ("number", J.int(e.int_at("number") ?? 0)), ("watchStartedAt", .Str(e.str_or("startedAt", "")))])
+        // Remarks are worth reading whatever is pushed after them.
+        s.set("headSha", if e.is_true("includesRemarks") || e.lacks("watch") { J.Null } else { (e.copy_at("watch") ?? J.Null).copy_at("headSha") ?? J.Null })
+        if e.lacks("watch") { s.set("watchEnded", .Bool(true)) }
+        if entries.len() > 1 && n < sections.len() { s.set("section", sections[n].clone()) }
+        stamps.push(s)
+    }
+    let notice = w.copy_at("notification") ?? J.Null
+    let source = notice.copy_at("source") ?? J.Null
+    source.set("pullRequest", stamps[0].clone())
+    if stamps.len() > 1 { source.set("otherPullRequests", .Arr(stamps[1..stamps.len()].to_vec())) }
+    notice.set("source", source)
+    dispatch_message(db, setup, mut tx, obj([("type", .Str("message.dispatch")), ("commandId", c.copy_at("commandId") ?? .Null), ("threadId", .Str(id.clone())), ("messageId", w.copy_at("messageId") ?? .Null),
+        ("text", w.copy_at("text") ?? .Null), ("notification", notice), ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("queue_after_active"))])),
+        ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]), id)?
+}
+
+fn refuse_overtaken<T>() -> T fails { Refusal } { fail Refusal.Reason { message: OVERTAKEN } }
+
+/// Stop ends the thread's watches, too. The agent is to order them again if the user goes on.
+pub fn stop_watches(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let thread = read_thread(db, id)? ?? return
+    let links = thread_links(thread)
+    if !links.any({ l => l.has("watch") }) { return }
+    for l in mut links {
+        let w = l.copy_at("watch") ?? continue
+        w.set("stoppedAt", .Str(tx.now.clone()))
+        l.set("watch", w)
+        set_watch(mut l, .None)
+    }
+    let next = thread.clone()
+    next.set("pullRequests", .Arr(links))
+    emit(db, mut tx, id, "thread.pull-request-synced", instance_of(thread), move next)?
+}
+
+/// Whether the news a waiting message brings has been overtaken: its watch was stopped or replaced,
+/// the pull request ended, or something was pushed since.
+pub fn is_old_news(thread: J, message: J, all: Vec<J>) -> bool {
+    let stamps = stamps_of(message)
+    let links = thread_links(thread)
+    !stamps.is_empty() && stamps.all({ s => stamp_is_old(links, s, all) })
+}
+
+fn stamps_of(message: J) -> Vec<J> {
+    let out: Vec<J> = []
+    if message.path("notification", "source") is .Some(source) {
+        if !source.is_str("kind", "monitor") { return out }
+        if source.copy_at("pullRequest") is .Some(s) { out.push(s) }
+        if source.get("otherPullRequests") is .Some(.Arr(more)) { for s in more { out.push(s.clone()) } }
+    }
+    out
+}
+
+fn stamp_is_old(links: Vec<J>, stamp: J, messages: Vec<J>) -> bool {
+    let started = stamp.str_or("watchStartedAt", "")
+    let i = link_named(links, pull_key(stamp)) ?? return true
+    let link = links[i].clone()
+    let watch = link.copy_at("watch")
+    let ended = link.copy_at("endedWatch") ?? J.Null
+    if stamp.is_true("watchEnded") { return !(watch ?? ended).is_str("startedAt", started) }
+    let .Some(w) = watch else {
+        // A watch that ended with a last message still owes the ones before it.
+        let owed = false
+        for m in messages { for s in stamps_of(m) { if s.is_true("watchEnded") && s.is_str("watchStartedAt", started) && pull_key(s) == pull_key(stamp) { owed = true } } }
+        return !owed || !ended.is_str("startedAt", started) || snapshot_ends(link, started)
+    }
+    !w.is_str("startedAt", started) || (!stamp.lacks("headSha") && !w.is_str("headSha", stamp.str_or("headSha", ""))) || snapshot_ends(link, started)
+}
+
+fn old_after(links: str, stamp: str) -> bool {
+    let named = "\"host\":\"github.com\",\"repository\":\"o/n\",\"number\":5"
+    let message = J.stored("{\"notification\":{\"source\":{\"kind\":\"monitor\",\"pullRequest\":{$named,\"watchStartedAt\":\"2026-01-01T00:00:00.000Z\",$stamp}}}}")
+    is_old_news(J.stored("{\"pullRequests\":[{$named,\"source\":\"agent\",$links}]}"), message, [message.clone()])
+}
+
+test "waiting news is dropped once something overtook it" {
+    let head = r#""headSha":"a""#
+    let watch = r#""watch":{"startedAt":"2026-01-01T00:00:00.000Z","headSha":"a"}"#
+    assert !old_after(watch, head)
+    // Something was pushed since. Remarks, which name no commit, are still worth reading.
+    let pushed = r#""watch":{"startedAt":"2026-01-01T00:00:00.000Z","headSha":"b"}"#
+    assert old_after(pushed, head) && !old_after(pushed, r#""headSha":null"#)
+    // The watch was stopped, or another one began.
+    let ended = r#""endedWatch":{"startedAt":"2026-01-01T00:00:00.000Z"}"#
+    assert old_after(ended, head) && !old_after(ended, r#""watchEnded":true"#)
+    assert old_after(r#""watch":{"startedAt":"2026-01-02T00:00:00.000Z","headSha":"a"}"#, head)
+    assert old_after("$watch,\"snapshot\":{\"state\":\"merged\"}", head)
+}

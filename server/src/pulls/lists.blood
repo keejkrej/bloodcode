@@ -1,0 +1,430 @@
+/// Pull requests of many repositories in one list, newest change first.
+namespace t3.pulls
+
+const LIST_LIMIT: i64 = 99
+const REPOSITORIES_AT_ONCE: u64 = 100
+const SEARCH_ROWS: i64 = 100
+const MOST_ROWS: u64 = 1000
+
+/// Where a repository's part of the list goes on: at everything changed at `before` or earlier,
+/// without the ones in `seen`, which changed at that very time and were handed out already.
+@derive(Eq, Show)
+struct Cursor { before: str, delivered: i64, seen: Vec<i64>, resume: str = "" }
+
+fn Cursor.parse(raw: str) -> Option<Cursor> {
+    let parts = std.text.split(raw, "|")
+    if parts.len() < 3 || parts.len() > 4 { return .None }
+    let before = parts[0].clone()
+    if before.len() < 20 || before.len() > 40 || !before.contains("T") || before.contains(" ") { return .None }
+    for c in before.chars() { if !((c >= 48 && c <= 58) || c == 43 || c == 45 || c == 46 || c == 84 || c == 90) { return .None } }
+    let delivered = (try std.text.parse_i64(parts[1])).ok() ?? return .None
+    let seen: Vec<i64> = []
+    if !parts[2].is_empty() { for n in std.text.split(parts[2], ",") { seen.push((try std.text.parse_i64(n)).ok() ?? return .None) } }
+    .Some(Cursor { before, delivered, seen, resume: if parts.len() == 4 { parts[3].clone() } else { "" } })
+}
+
+fn updated_at(row: std.json.Value) -> str { t3.provider.js.text(row, "updatedAt") }
+fn number_at(row: std.json.Value) -> i64 { t3.provider.js.int(row, "number") ?? 0 }
+
+fn cursor_at(previous: Option<Cursor>, boundary: str, fetched: Vec<std.json.Value>, delivered: u64) -> str {
+    let seen: Vec<i64> = []
+    let count = delivered.to_i64()
+    if previous is .Some(c) {
+        count += c.delivered
+        if c.before == boundary { seen = c.seen.clone() }
+    }
+    for row in fetched { if updated_at(row) == boundary && !seen.contains(number_at(row)) { seen.push(number_at(row)) } }
+    "$boundary|$count|${std.text.join(seen.map({ n => "$n" }), ",")}"
+}
+
+fn Place.cursor_key(p: Place) -> str { "${p.host} ${std.text.ascii_lower_str(p.repository)}" }
+
+struct Filters { any: bool, draft: str, review: str, checks: str, labels: Vec<Vec<str>>, without: Vec<str>, author: str }
+
+fn words_of(v: std.json.Value) -> Vec<str> { t3.provider.js.items(v).map({ x => (x.as_str() ?? "").trim().clone() }).filter({ x => !x.is_empty() }) }
+
+fn Filters.read(v: std.json.Value, viewer: str) -> Filters {
+    let author = t3.provider.js.text(v, "author").trim().clone()
+    let me = std.text.ascii_lower_str(author)
+    if me == "me" || me == "@me" { author = viewer.clone() }
+    Filters {
+        any: !v.is_null(), draft: t3.provider.js.text(v, "draft"), review: t3.provider.js.text(v, "review"), checks: t3.provider.js.text(v, "checks")
+        labels: t3.provider.js.list(v, "labels").map({ g => words_of(g) }).filter({ g => !g.is_empty() }), without: words_of(t3.provider.js.sub(v, "excludedLabels")), author
+    }
+}
+
+fn quoted(s: str) -> str { "\"${std.text.replace(s, "\"", "").trim()}\"" }
+
+fn search_phrase(s: str) -> str { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" }
+
+struct Wanted { state: str, involvement: str, viewer: str, query: str, filters: Filters, limit: i64 }
+
+/// GitHub's search words for a wish. None when a repository's name could not be one, because the
+/// rest of it would then change the meaning of the search.
+fn Wanted.search(w: Wanted, repositories: Vec<str>, before: str) -> Option<str> {
+    let out: Vec<str> = ["is:pr"]
+    match w.state { "open" => out.push("is:open"), "closed" => { out.push("is:closed"); out.push("is:unmerged") }, "merged" => out.push("is:merged"), _ => {} }
+    if w.involvement == "authored" { out.push("author:${w.viewer}") }
+    if w.involvement == "reviewing" { out.push("review-requested:${w.viewer}") }
+    if !w.query.trim().is_empty() { out.push(search_phrase(w.query.trim().clone())) }
+    if !before.is_empty() { out.push("updated:<=$before") }
+    for g in w.filters.labels { out.push("label:${std.text.join(g.map({ l => quoted(l) }), ",")}") }
+    for l in w.filters.without { out.push("-label:${quoted(l)}") }
+    if !w.filters.author.is_empty() { out.push("author:${quoted(w.filters.author)}") }
+    if !w.filters.draft.is_empty() { out.push("draft:${w.filters.draft == "only"}") }
+    match w.filters.review { "approved" | "none" => out.push("review:${w.filters.review}"), "changes-requested" => out.push("review:changes_requested"), "review-required" => out.push("review:required"), _ => {} }
+    if !w.filters.checks.is_empty() { out.push("status:${if w.filters.checks == "passing" { "success" } else { "failure" }}") }
+    out.push("sort:updated-desc")
+    if repositories.is_empty() { return .None }
+    for r in repositories {
+        if !is_repository(r) { return .None }
+        out.push("repo:$r")
+    }
+    .Some(std.text.join(out, " "))
+}
+
+/// Whether a name can stand for a repository of GitHub in a path or a search.
+pub fn is_repository(s: str) -> bool {
+    let parts = std.text.split(s, "/")
+    if parts.len() != 2 { return false }
+    for p in parts {
+        if p.is_empty() || p == "." || p == ".." { return false }
+        for c in p.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 45 || c == 46 || c == 95) { return false } }
+    }
+    true
+}
+
+fn same_word(a: str, b: str) -> bool { std.text.ascii_lower_str(a.trim().clone()) == std.text.ascii_lower_str(b.trim().clone()) }
+
+fn author_of(row: std.json.Value) -> str { t3.provider.js.text(t3.provider.js.sub(row, "author"), "login") }
+
+/// The people asked to review; a team is `team:` and its short name.
+fn asked_of(row: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in nodes(row, "reviewRequests") {
+        let who = t3.provider.js.sub(r, "requestedReviewer")
+        if t3.provider.js.word(who, "login") is .Some(l) { out.push(l) } else if t3.provider.js.word(who, "slug") is .Some(s) { out.push("team:$s") }
+    }
+    out
+}
+
+fn Filters.keep(f: Filters, row: std.json.Value) -> bool {
+    if !f.any { return true }
+    let labels = nodes(row, "labels").map({ l => t3.provider.js.text(l, "name") })
+    if !f.draft.is_empty() && t3.provider.js.flag(row, "isDraft") != (f.draft == "only") { return false }
+    if !f.review.is_empty() && (review_decision(row) ?? "none") != f.review { return false }
+    if !f.checks.is_empty() && (commit_checks_state(row) ?? "") != f.checks { return false }
+    for g in f.labels { if !labels.any({ l => g.any({ x => same_word(x, l) }) }) { return false } }
+    if labels.any({ l => f.without.any({ x => same_word(x, l) }) }) { return false }
+    f.author.is_empty() || same_word(f.author, author_of(row))
+}
+
+/// `PullRequestListEntry`.
+fn entry_json(p: Place, row: std.json.Value, viewer: str, asked: bool, observed: i64) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.opt_raw("stack", stack_json(row))
+    o.text("viewer", viewer)
+    o.text("provider", "github")
+    o.text("host", p.host)
+    o.text("projectId", p.project)
+    o.text("projectTitle", p.title)
+    o.text("repository", p.repository)
+    o.int("number", number_at(row))
+    for key in ["title", "url"] { o.text(key, t3.provider.js.text(row, key)) }
+    o.raw("author", or_null(actor(t3.provider.js.sub(row, "author"))))
+    o.text("headBranch", t3.provider.js.text(row, "headRefName"))
+    o.text("baseBranch", t3.provider.js.text(row, "baseRefName"))
+    o.text("state", state_of(row))
+    o.flag("isDraft", t3.provider.js.flag(row, "isDraft"))
+    o.text("mergeability", mergeability(row))
+    for key in ["additions", "deletions"] { o.int(key, t3.provider.js.int(row, key) ?? 0) }
+    for key in ["createdAt", "updatedAt"] { o.text(key, t3.provider.js.text(row, key)) }
+    o.int("observedAt", observed)
+    o.opt("checksState", commit_checks_state(row))
+    o.flag("viewerReviewRequested", !same_word(author_of(row), viewer) && (asked || asked_of(row).any({ l => same_word(l, viewer) })))
+    o.raw("labels", labels_json(row))
+    o.opt("reviewDecision", review_decision(row))
+    o.done()
+}
+
+/// Rows of a search or a listing, over as many pages as `wanted` rows take.
+struct Rows { rows: Vec<std.json.Value>, raw: u64, more: bool }
+
+fn is_row(row: std.json.Value) -> bool { number_at(row) > 0 && t3.provider.js.has(row, "headRefName") }
+
+fn Gh.search(g: Gh, query: str, wanted: u64, stats: bool) -> Rows needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let out = Rows { rows: [], raw: 0, more: false }
+    let after: Option<str> = .None
+    while out.raw < wanted {
+        let first = std.num.min(SEARCH_ROWS, (wanted - out.raw).to_i64())
+        let o = t3.provider.js.Obj.new()
+        o.text("q", query)
+        o.int("first", first)
+        o.opt("after", after)
+        o.flag("stats", stats)
+        let found = t3.provider.js.sub(g.query_some("PullRequestSearchWithStacks", o.done(), false)?, "search")
+        if found.is_null() { fail unreadable("GitHub returned an unreadable response.") }
+        let page = t3.provider.js.list(found, "nodes")
+        out.raw += page.len()
+        for row in page { if is_row(row) { out.rows.push(row.clone()) } }
+        after = next_cursor(found)
+        out.more = after is .Some(_)
+        // A page that ends early says that GitHub gave up on time, not that there is no more.
+        if after is .None || page.len().to_i64() < first { break }
+    }
+    out
+}
+
+/// The listing of one repository, for the rare one that GitHub's search does not know.
+fn Gh.listing(g: Gh, p: Place, w: Wanted) -> Rows needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let out = Rows { rows: [], raw: 0, more: false }
+    let after: Option<str> = .None
+    let states = match w.state { "open" => "[\"OPEN\"]", "closed" => "[\"CLOSED\"]", "merged" => "[\"MERGED\"]", _ => "null" }
+    while out.raw < MOST_ROWS && out.rows.len().to_i64() < w.limit {
+        let o = t3.provider.js.Obj.new()
+        o.text("owner", p.owner())
+        o.text("name", p.name())
+        o.raw("states", states)
+        o.int("first", SEARCH_ROWS)
+        o.opt("after", after)
+        o.flag("stats", true)
+        let found = js_at(g.query_some("PullRequestList", o.done(), false)?, ["repository", "pullRequests"])
+        if found.is_null() { fail gone() }
+        let page = t3.provider.js.list(found, "nodes")
+        out.raw += page.len()
+        for row in page {
+            if !is_row(row) || !w.filters.keep(row) { continue }
+            let asked = asked_of(row)
+            let involved = match w.involvement { "authored" => same_word(author_of(row), w.viewer), "reviewing" => asked.any({ l => l.starts_with("team:") || same_word(l, w.viewer) }), _ => true }
+            if involved { out.rows.push(row.clone()) }
+        }
+        after = next_cursor(found)
+        out.more = after is .Some(_)
+        if after is .None { break }
+    }
+    out
+}
+
+/// Asks once more for what GitHub was still working out: whether open pull requests can be merged.
+fn Gh.settle_mergeability(g: Gh, mut rows: Vec<std.json.Value>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let ids: Vec<str> = []
+    for r in rows { if state_of(r) == "open" && mergeability(r) == "unknown" { ids.push(t3.provider.js.text(r, "id")) } }
+    if ids.is_empty() { return }
+    std.sys.Clock.sleep(std.time.Duration { ns: 350_000_000 })
+    let start = 0u64
+    while start < ids.len() {
+        let some = ids[start..std.num.min(start + 100, ids.len())].to_vec()
+        start += 100
+        let told = (try g.query_some("PullRequestMergeability", "{\"ids\":${t3.provider.js.strings(some)}}", false)).ok() ?? return
+        for n in t3.provider.js.list(told, "nodes") {
+            for i in 0..rows.len() {
+                let r = rows[i]
+                let same = ["id", "updatedAt", "headRefName", "baseRefName"].all({ k => t3.provider.js.text(r, k) == t3.provider.js.text(n, k) })
+                if same && t3.provider.js.text(n, "state") == "OPEN" { rows[i] = with_text(r, "mergeable", t3.provider.js.text(n, "mergeable")) }
+            }
+        }
+    }
+}
+
+fn with_text(v: std.json.Value, key: str, value: str) -> std.json.Value {
+    let o = t3.provider.js.Obj.new()
+    for k in t3.provider.js.keys(v) { if k != key { o.raw(k, t3.provider.js.raw(v, k, "null")) } }
+    o.text(key, value)
+    t3.provider.js.parse(o.done()) ?? v.clone()
+}
+
+/// What one repository adds to a list.
+struct Batch { key: str, entries: Vec<(str, str)>, error: Option<str>, more: bool, next: Option<str> }
+
+fn read_error(p: Place, t: Trouble) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("projectId", p.project)
+    o.text("projectTitle", p.title)
+    o.text("message", match t.why {
+        .Limited => "${p.repository} could not be read due to a rate limit. Try again later."
+        .NotFound => "${p.repository} could not be read. The signed-in account may not have access to it."
+        _ => "${p.repository} could not be read."
+    })
+    match t.why { .Limited => o.text("reason", "rate-limited"), .NotFound => o.text("reason", "not-found"), .Forbidden => o.text("reason", "forbidden"), _ => {} }
+    o.done()
+}
+
+fn entries_of(p: Place, rows: Vec<std.json.Value>, w: Wanted, observed: i64, asked: bool) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for r in rows { if w.filters.keep(r) { out.push((updated_at(r), entry_json(p, r, w.viewer, asked, observed))) } }
+    out
+}
+
+/// Reads one repository by its own, where a failure is only its own.
+fn Gh.list_alone(g: Gh, p: Place, w: Wanted, cursor: Option<Cursor>, raw_cursor: Option<str>) -> Batch needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let at = now_ms()
+    let plain = cursor is .None && w.query.trim().is_empty()
+    let read = try {
+        let query = w.search([p.repository.clone()], if cursor is .Some(c) { c.before.clone() } else { "" }) ?? fail unreadable("A repository was named that GitHub cannot address.")
+        let seen = if cursor is .Some(c) { c.seen.len() } else { 0u64 }
+        let found = g.search(query, w.limit.to_u64() + 1 + seen, true)?
+        if found.rows.is_empty() && plain { (g.listing(p, w)?, false) } else { (found, true) }
+    }
+    match read {
+        .Err(t) => Batch { key: p.cursor_key(), entries: [], error: .Some(read_error(p, t)), more: cursor is .Some(_), next: raw_cursor.clone() }
+        .Ok((found, continues)) => {
+            let fresh = found.rows.filter({ r => !(if cursor is .Some(c) { updated_at(r) == c.before && c.seen.contains(number_at(r)) } else { false }) })
+            let more = found.more || fresh.len().to_i64() > w.limit
+            fresh.truncate(w.limit.to_u64())
+            g.settle_mergeability(mut fresh)
+            let next: Option<str> = if continues && more && !fresh.is_empty() { .Some(cursor_at(cursor, updated_at(fresh[fresh.len() - 1]), fresh, fresh.len())) } else { .None }
+            Batch { key: p.cursor_key(), entries: entries_of(p, fresh, w, at, w.involvement == "reviewing" && continues), error: .None, more, next }
+        }
+    }
+}
+
+fn cursor_for(cursors: std.json.Value, p: Place) -> (Option<Cursor>, Option<str>) {
+    let raw = t3.provider.js.opt_text(cursors, p.cursor_key()) ?? return (.None, .None)
+    (Cursor.parse(raw), .Some(raw))
+}
+
+/// Reads up to a hundred repositories with one search. A repository without rows is read by itself
+/// where that may only mean that its rows are older than the first page, or that the search does not
+/// know it.
+fn Pulls.list_together(p: Pulls, chunk: Vec<Place>, w: Wanted, cursors: std.json.Value) -> Vec<Batch> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let (first, _) = cursor_for(cursors, chunk[0])
+    let seen = 0u64
+    for c in chunk { if cursor_for(cursors, c).0 is .Some(x) { seen += x.seen.len() } }
+    let at = now_ms()
+    let read = try {
+        let query = w.search(chunk.map({ c => c.repository.clone() }), if first is .Some(c) { c.before.clone() } else { "" }) ?? fail unreadable("A repository was named that GitHub cannot address.")
+        p.gh.search(query, std.num.min(w.limit + 1, SEARCH_ROWS).to_u64() + seen, false)?
+    }
+    let out: Vec<Batch> = []
+    let .Ok(found) = read else {
+        // One bad name or repository must not hide the others.
+        for c in chunk {
+            let (cursor, raw) = cursor_for(cursors, c)
+            out.push(p.gh.list_alone(c, w, cursor, raw))
+        }
+        return out
+    }
+    let fresh = found.rows.filter({ r =>
+        !chunk.any({ c => same_word(c.repository, repository_of(r)) && (if cursor_for(cursors, c).0 is .Some(x) { x.before == updated_at(r) && x.seen.contains(number_at(r)) } else { false }) })
+    })
+    let more = found.more || fresh.len().to_i64() > w.limit
+    fresh.truncate(w.limit.to_u64())
+    p.gh.settle_mergeability(mut fresh)
+    let boundary = ""
+    for r in fresh { if boundary.is_empty() || updated_at(r) < boundary { boundary = updated_at(r) } }
+    for c in chunk {
+        let own = fresh.filter({ r => same_word(c.repository, repository_of(r)) })
+        let (cursor, raw) = cursor_for(cursors, c)
+        if !own.is_empty() { p.note_searchable(c.repository) } else if (first is .None && more) || !p.is_searchable(c, w.viewer) {
+            out.push(p.gh.list_alone(c, w, cursor, raw))
+            continue
+        }
+        let next: Option<str> = if more && !boundary.is_empty() { .Some(cursor_at(cursor, boundary, own, own.len())) } else { .None }
+        out.push(Batch { key: c.cursor_key(), entries: entries_of(c, own, w, at, w.involvement == "reviewing"), error: .None, more, next })
+    }
+    out
+}
+
+fn repository_of(row: std.json.Value) -> str { t3.provider.js.text(t3.provider.js.sub(row, "repository"), "nameWithOwner") }
+
+fn Pulls.note_searchable(p: Pulls, repository: str) needs { std.sys.Clock } { p.put("search|${std.text.ascii_lower_str(repository)}", "yes") }
+
+/// Whether GitHub's search has the repository at all. Asked at most once an hour.
+fn Pulls.is_searchable(p: Pulls, place: Place, viewer: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let key = "search|${std.text.ascii_lower_str(place.repository)}"
+    if p.peek(key, 3_600_000) is .Some(known) { return known == "yes" }
+    let all = Wanted { state: "all", involvement: "all", viewer: viewer.clone(), query: "", filters: Filters.read(.Null, ""), limit: 1 }
+    let query = all.search([place.repository.clone()], "") ?? return false
+    let found = (try p.gh.search(query, 1, false)).ok() ?? return false
+    p.put(key, if found.rows.is_empty() { "no" } else { "yes" })
+    !found.rows.is_empty()
+}
+
+/// `PullRequestListResult`, or the error a client gets with an empty one inside.
+fn Pulls.list(p: Pulls, input: std.json.Value) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let cursors = t3.provider.js.sub(input, "cursors")
+    if !cursors.is_null() {
+        for key in t3.provider.js.keys(cursors) {
+            if Cursor.parse(t3.provider.js.text(cursors, key)) is .None { return .Err(operation_error("list", "The list could not be carried on from where it left off.", false)) }
+        }
+    }
+    let seen: Vec<str> = []
+    let served: Vec<Place> = []
+    let hosts: Vec<(str, str, i64)> = []
+    for place in p.places_like(input) {
+        if seen.contains(place.cursor_key()) { continue }
+        seen.push(place.cursor_key())
+        if place.kind == "github" && place.host == "github.com" { served.push(place.clone()); continue }
+        match hosts.find_index({ h => h.0 == place.host }) { .Some(i) => hosts[i].2 += 1, .None => hosts.push((place.host.clone(), place.kind.clone(), 1)) }
+    }
+    let selected = served.filter({ c => cursors.is_null() || t3.provider.js.has(cursors, c.cursor_key()) })
+    let viewer: Result<str, Trouble> = if served.is_empty() { .Ok("") } else { try p.viewer(false) }
+    let providers: Vec<str> = []
+    if !served.is_empty() {
+        let o = t3.provider.js.Obj.new()
+        o.text("host", "github.com")
+        o.text("kind", "github")
+        o.flag("searchesOnHost", true)
+        o.raw("actions", t3.provider.js.raw(t3.provider.js.parse(CAPABILITIES) ?? .Null, "actions", "[]"))
+        o.int("projectCount", served.len().to_i64())
+        o.flag("configured", viewer is .Ok(_))
+        o.raw("detail", if viewer is .Err(t) { t3.provider.js.q(requirement_of(t)) } else { "null" })
+        providers.push(o.done())
+    }
+    for (host, kind, count) in hosts {
+        providers.push("{\"host\":${t3.provider.js.q(host)},\"kind\":${t3.provider.js.q(kind)},\"searchesOnHost\":false,\"actions\":[],\"projectCount\":$count,\"configured\":false,\"detail\":\"This host cannot be browsed here yet.\"}")
+    }
+    if viewer is .Err(t) {
+        let errors = selected.map({ c => read_error(c, t) })
+        let empty = "{\"viewers\":{},\"providers\":${t3.provider.js.array(providers)},\"entries\":[],\"errors\":${t3.provider.js.array(errors)},\"truncated\":false,\"nextCursors\":{}}"
+        return .Err(trouble_json("list", t, empty))
+    }
+    let who = (move viewer).ok() ?? ""
+    let involvement = t3.provider.js.opt_text(input, "involvement") ?? "all"
+    let w = Wanted { state: t3.provider.js.text(input, "state"), involvement, viewer: who.clone(), query: t3.provider.js.text(input, "query"), filters: Filters.read(t3.provider.js.sub(input, "filters"), who), limit: std.num.clamp(t3.provider.js.int(input, "limit") ?? LIST_LIMIT, 1, 500) }
+    // Repositories that go on at the same time can be asked about together.
+    let groups: Vec<(str, Vec<Place>)> = []
+    for c in selected {
+        let at = if cursor_for(cursors, c).0 is .Some(x) { x.before } else { "" }
+        match groups.find_index({ x => x.0 == at && x.1.len() < REPOSITORIES_AT_ONCE }) { .Some(i) => groups[i].1.push(c.clone()), .None => groups.push((at, [c.clone()])) }
+    }
+    let entries: Vec<(str, str)> = []
+    let errors: Vec<str> = []
+    let next = t3.provider.js.Obj.new()
+    let goes_on = false
+    let cut = false
+    for (_, chunk) in groups {
+        for b in p.list_together(chunk, w, cursors) {
+            entries.append_cloned(b.entries)
+            if b.error is .Some(e) { errors.push(e.clone()) }
+            if b.more { cut = true }
+            if b.next is .Some(n) { next.text(b.key, n); goes_on = true }
+        }
+    }
+    entries.sort_by({ a, b => b.0.cmp(a.0) })
+    let o = t3.provider.js.Obj.new()
+    o.raw("viewers", if served.is_empty() { "{}" } else { "{\"github.com\":${t3.provider.js.q(who)}}" })
+    o.raw("providers", t3.provider.js.array(providers))
+    o.raw("entries", t3.provider.js.array(entries.map({ e => e.1.clone() })))
+    o.raw("errors", t3.provider.js.array(errors))
+    o.flag("truncated", cut || goes_on)
+    o.raw("nextCursors", next.done())
+    .Ok(o.done())
+}
+
+test "a list goes on after what was handed out" {
+    let rows = t3.provider.js.items(t3.provider.js.parse(r#"[{"number":3,"updatedAt":"2026-01-02T00:00:00Z"},{"number":2,"updatedAt":"2026-01-01T00:00:00Z"}]"#) ?? .Null)
+    let raw = cursor_at(.None, "2026-01-01T00:00:00Z", rows, 2)
+    assert raw == "2026-01-01T00:00:00Z|2|2"
+    let .Some(c) = Cursor.parse(raw) else { assert false; return }
+    assert cursor_at(.Some(c), "2026-01-01T00:00:00Z", rows, 1) == "2026-01-01T00:00:00Z|3|2"
+    assert Cursor.parse("2026-01-01T00:00:00Z|x|") is .None && Cursor.parse("2026-01-01T00:00:00Z repo:x/y|1|") is .None && Cursor.parse("2026-01-01T00:00:00Z|0|") is .Some(_)
+}
+
+test "a wish becomes GitHub's search words" {
+    let f = t3.provider.js.parse(r#"{"draft":"hide","review":"changes-requested","checks":"failing","labels":[["a b","c"],["d"]],"excludedLabels":["no\"t"],"author":"@me"}"#) ?? .Null
+    let w = Wanted { state: "closed", involvement: "reviewing", viewer: "me-login", query: "say \"hi\"", filters: Filters.read(f, "me-login"), limit: 5 }
+    let .Some(q) = w.search(["o/n", "o/m"], "2026-01-01T00:00:00Z") else { assert false; return }
+    assert q == r#"is:pr is:closed is:unmerged review-requested:me-login "say \"hi\"" updated:<=2026-01-01T00:00:00Z label:"a b","c" label:"d" -label:"not" author:"me-login" draft:false review:changes_requested status:failure sort:updated-desc repo:o/n repo:o/m"#
+    assert w.search(["o/n is:open"], "") is .None && w.search(["../n"], "") is .None
+}

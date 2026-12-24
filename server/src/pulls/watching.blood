@@ -1,0 +1,530 @@
+/// Watches pull requests for threads. It reads what may have changed, and wakes a thread when there
+/// is news. A cheap look at every watched pull request decides which ones to read.
+namespace t3.pulls
+
+const SWEEP_MS: i64 = 120_000
+const CHECKS_MS: i64 = 30_000
+/// Right after a push GitHub still tells the checks of the old commit.
+const PUSH_GRACE_MS: i64 = 30_000
+const MOST_FAILURES: i64 = 8
+/// How long nothing has to change before everything is read anyway: with a cheap look, and without.
+const REREAD_MS: i64 = 1_800_000
+const BLIND_REREAD_MS: i64 = 600_000
+
+struct Target { thread: str, project: str, ends: bool, link: std.json.Value, watch: Watch }
+
+fn Target.key(t: Target) -> str { "${t.thread} ${t.watch.started}" }
+
+/// The threads of a project that watch the same pull request.
+struct Flock { key: str, name: str, targets: Vec<Target> }
+
+/// The cheap look: what counts for the checks and the state, and what for the remarks.
+@derive(Eq, Show)
+struct Print { status: str, remarks: str }
+
+/// How a pull request was when it was last read.
+struct Seen { at: i64, print: Option<Print>, snapshot: str, going: bool, running: bool, whole: bool, watches: Vec<str> }
+
+/// News that goes out once every pull request of this round has been read, so that a thread gets one message.
+struct Parcel { key: str, target: Target, next: Option<Watch>, ended: Option<Watch>, wake: Wake }
+
+/// A command of an agent that closes pull requests, or any one if it names none.
+struct Closing { thread: str, item: str, numbers: Vec<i64> }
+
+struct Lookout {
+    last: i64
+    swept: i64 = 0
+    polled: i64 = 0
+    seen: Map<str, Seen> = Map.new()
+    failures: Map<str, i64> = Map.new()
+    closings: Vec<Closing> = []
+    /// Closing commands that finished. They count until their thread's pull requests are read.
+    finished: Vec<str> = []
+    parcels: Vec<Parcel> = []
+}
+
+fn Pulls.watch(p: Pulls, door: t3.orch.Orchestration) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    while !p.gh.is_stopped() {
+        if (try sqlite.Db.open(p.db, .ReadOnly)).ok() is .Some(db) {
+            let k = Lookout { last: one_int(db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events") }
+            while !p.gh.is_stopped() {
+                k.look(p, db, door)
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+            }
+            sqlite.Db.close(move db)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+    }
+}
+
+fn Lookout.look(mut k: Lookout, p: Pulls, db: sqlite.Db, door: t3.orch.Orchestration) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    if p.gh.program.is_empty() { return }
+    let names = p.wishes.with_mutex({ mut w => let all = w.watched.clone(); w.watched = []; all })
+    let (threads, again) = k.hear(db)
+    let now = now_ms()
+    let all = now - k.swept >= SWEEP_MS
+    let checks = !all && now - k.polled >= CHECKS_MS && k.seen.keys().any({ key => if k.seen.lookup(key) is .Some(s) { s.running } else { false } })
+    if !all && !checks && names.is_empty() && threads.is_empty() && again.is_empty() { return }
+    let flocks = flocks_in(db)
+    for f in flocks {
+        for t in f.targets { if again.contains(t.thread) { k.seen.remove(f.key); if !names.contains(f.name) { names.push(f.name.clone()) } } }
+        if names.contains(f.name) { continue }
+        // A watch that began, or whose checks have to be read again after a push.
+        for t in f.targets {
+            if !threads.contains(t.thread) { continue }
+            let known = if k.seen.lookup(f.key) is .Some(s) { s.watches.contains(t.key()) } else { false }
+            if !known || t.watch.pending is .None { names.push(f.name.clone()); break }
+        }
+    }
+    if all {
+        k.swept = now
+        k.polled = now
+        for key in k.seen.keys() { if !flocks.any({ f => f.key == key }) { k.seen.remove(key) } }
+        for key in k.failures.keys() { if !flocks.any({ f => f.key == key }) { k.failures.remove(key) } }
+        k.pass(p, door, flocks, false)
+    } else {
+        if !names.is_empty() { k.pass(p, door, flocks.filter({ f => names.contains(f.name) }), false) }
+        if checks {
+            k.polled = now
+            k.pass(p, door, flocks.filter({ f => !names.contains(f.name) && k.runs(f) }), true)
+        }
+    }
+    let over = k.finished.clone()
+    k.closings.retain({ c => !over.contains(c.item) })
+    k.finished = []
+}
+
+/// Whether checks were running that a watch waits for.
+fn Lookout.runs(k: Lookout, f: Flock) -> bool {
+    let s = k.seen.lookup(f.key) ?? return false
+    s.running && f.targets.any({ t => t.watch.pending == .Some(true) && s.watches.contains(t.key()) })
+}
+
+/// Goes through what happened since the last look: the threads whose links changed, and those where a
+/// command that may have closed a pull request is over.
+fn Lookout.hear(mut k: Lookout, db: sqlite.Db) -> (Vec<str>, Vec<str>) needs { sqlite.Raw } {
+    let threads: Vec<str> = []
+    let again: Vec<str> = []
+    let top = one_int(db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events")
+    if top <= k.last { return (threads, again) }
+    let events = (try db.query("""
+        SELECT event_type, stream_id, COALESCE(json_extract(payload_json, '$$.status'), ''), COALESCE(json_extract(payload_json, '$$.type'), ''), COALESCE(json_extract(payload_json, '$$.id'), ''),
+          CASE WHEN event_type = 'turn-item.updated' THEN COALESCE(json_extract(payload_json, '$$.input'), '') ELSE '' END, COALESCE(json_extract(payload_json, '$$.exitCode'), 0)
+        FROM orchestration_events WHERE sequence > ?1 AND sequence <= ?2 AND (event_type IN ('thread.pull-request-synced', 'run.updated')
+          OR (event_type = 'turn-item.updated' AND ((json_extract(payload_json, '$$.type') = 'command_execution' AND json_extract(payload_json, '$$.input') LIKE '%gh%')
+            OR json_extract(payload_json, '$$.toolName') LIKE '%pull_request_merge')))
+        ORDER BY sequence
+        """, [.Int(k.last), .Int(top)])).ok() ?? return (threads, again)
+    k.last = top
+    for e in events {
+        let thread = e[1].text()
+        let status = e[2].text()
+        if e[0].text() == "thread.pull-request-synced" { if !threads.contains(thread) { threads.push(thread) }; continue }
+        if e[0].text() == "run.updated" {
+            let over = k.finished.clone()
+            if status is "completed" | "failed" | "cancelled" | "interrupted" { k.closings.retain({ c => c.thread != thread || over.contains(c.item) }) }
+            continue
+        }
+        let item = e[4].text()
+        if k.finished.contains(item) { continue }
+        k.closings.retain({ c => c.item != item })
+        let numbers = (if e[3].text() == "command_execution" { closed_by(e[5].text()) } else { merged_by_tool(t3.provider.js.parse(e[5].text()) ?? .Null) }) ?? continue
+        let open = status is "pending" | "running" | "in_progress" | "inProgress"
+        if open || (status == "completed" && e[6].int() == 0) { k.closings.push(Closing { thread: thread.clone(), item: item.clone(), numbers }) }
+        if !open { k.finished.push(item); if !again.contains(thread) { again.push(thread) } }
+    }
+    (threads, again)
+}
+
+/// The numbers a merge tool was given. An order to merge later closes nothing yet.
+fn merged_by_tool(input: std.json.Value) -> Option<Vec<i64>> {
+    let v = if t3.provider.js.has(input, "args") { t3.provider.js.sub(input, "args") } else { input.clone() }
+    if t3.provider.js.flag(v, "auto") { return .None }
+    .Some(if t3.provider.js.flag(v, "stack") || number_at(v) <= 0 { [] } else { [number_at(v)] })
+}
+
+/// Every pull request that some thread watches.
+fn flocks_in(db: sqlite.Db) -> Vec<Flock> needs { sqlite.Raw } {
+    let out: Vec<Flock> = []
+    let places: Map<str, u64> = Map.new()
+    let r = (try db.query("""
+        SELECT t.thread_id, t.project_id, $SETTLED OR json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS 'subagent' OR json_extract(t.payload_json, '$$.handoff.state') IS 'departed', json_extract(t.payload_json, '$$.pullRequests')
+        FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND json_extract(t.payload_json, '$$.handoff.state') IS NOT 'departing'
+          AND t.payload_json LIKE '%"watch":%' AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$$.pullRequests[0]') END) IS NOT NULL
+        ORDER BY t.updated_at ASC, t.thread_id ASC
+        """, [])).ok() ?? return out
+    for x in r {
+        for l in t3.provider.js.items(t3.provider.js.parse(x[3].text()) ?? .Null) {
+            if !is_github_link(l) || !t3.provider.js.has(l, "watch") { continue }
+            let name = link_name(l)
+            let key = "${x[1].text()}|$name"
+            let one = Target { thread: x[0].text(), project: x[1].text(), ends: x[2].int() == 1, link: l.clone(), watch: Watch.of(t3.provider.js.sub(l, "watch")) }
+            if places.lookup(key) is .Some(i) { out[i].targets.push(one) } else { places.insert(key.clone(), out.len()); out.push(Flock { key, name, targets: [one] }) }
+        }
+    }
+    out
+}
+
+/// Looks at some watched pull requests, reads those that need it, and tells the news.
+fn Lookout.pass(mut k: Lookout, p: Pulls, door: t3.orch.Orchestration, flocks: Vec<Flock>, only_checks: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let open: Vec<(Flock, Result<Place, str>)> = []
+    let wanted: Vec<(Place, i64)> = []
+    for f in flocks {
+        // Such a thread is done, or its parent looks after the pull request.
+        for t in f.targets { if t.ends { let _ = door.ask("orchestration.dispatchCommand", watch_order([Parcel { key: f.key.clone(), target: t.clone(), next: .None, ended: .None, wake: silent() }])) } }
+        let targets = f.targets.filter({ t => !t.ends })
+        if targets.is_empty() { continue }
+        let place = p.place_of(with_text(targets[0].link, "projectId", targets[0].project))
+        if place is .Ok(x) { wanted.push((x.clone(), number_at(targets[0].link))) }
+        open.push((Flock { key: f.key.clone(), name: f.name.clone(), targets }, place))
+    }
+    let looks: Result<Vec<std.json.Value>, Trouble> = try p.gh.many("PullRequestWatchFingerprint", wanted, false)
+    let limited = if looks is .Err(t) { t.why is .Limited } else { false }
+    let n = 0u64
+    for (f, place) in open {
+        if p.gh.is_stopped() { return }
+        match place {
+            .Err(e) => { let v = t3.provider.js.parse(e) ?? .Null; k.failed(p, door, f, Trouble { why: .Refused, message: t3.provider.js.word(v, "detail") ?? "" }) }
+            .Ok(at) => {
+                let print: Option<Print> = match looks { .Ok(all) => print_of(all[n]), .Err(_) => .None }
+                n += 1
+                if limited { let _ = k.end_merged(f); continue }
+                if only_checks { if k.seen.lookup(f.key) is .Some(s) { if s.print is .Some(old) { if print is .None || (if print is .Some(x) { x.status == old.status } else { false }) { continue } } } }
+                k.read(p, door, f, at, print)
+            }
+        }
+    }
+    k.send(door)
+}
+
+fn silent() -> Wake { Wake { text: "", outcome: "", summary: "" } }
+
+fn counts(v: std.json.Value) -> str {
+    let some = t3.provider.js.items(v).filter({ c => (t3.provider.js.int(c, "count") ?? 0) > 0 }).map({ c => "${t3.provider.js.text(c, "state")}:${t3.provider.js.int(c, "count") ?? 0}" })
+    some.sort_by({ a, b => a.cmp(b) })
+    std.text.join(some, ",")
+}
+
+fn newest_edit(v: std.json.Value) -> str {
+    let last = ""
+    for n in nodes(v, "nodes") { let at = t3.provider.js.text(n, "lastEditedAt"); if at.cmp(last) == .Greater { last = at } }
+    for n in t3.provider.js.list(v, "nodes") { let at = t3.provider.js.text(n, "lastEditedAt"); if at.cmp(last) == .Greater { last = at } }
+    last
+}
+
+fn total(pr: std.json.Value, key: str) -> i64 { t3.provider.js.int(t3.provider.js.sub(pr, key), "totalCount") ?? 0 }
+
+fn print_of(pr: std.json.Value) -> Option<Print> {
+    if pr.is_null() { return .None }
+    let contexts = contexts_of(pr)
+    let (comments, reviews) = (t3.provider.js.sub(pr, "comments"), t3.provider.js.sub(pr, "reviews"))
+    .Some(Print {
+        status: "${t3.provider.js.text(pr, "state")} ${t3.provider.js.text(pr, "mergeable")} ${t3.provider.js.text(pr, "headRefOid")} ${counts(t3.provider.js.sub(contexts, "checkRunCountsByState"))} ${counts(t3.provider.js.sub(contexts, "statusContextCountsByState"))} ${t3.provider.js.int(t3.provider.js.sub(pr, "mergeQueueRemovals"), "filteredCount") ?? 0}"
+        remarks: "${total(pr, "comments")} ${newest_edit(comments)} ${total(pr, "reviews")} ${newest_edit(reviews)} ${total(pr, "reviewThreads")}"
+    })
+}
+
+/// What the regular look at links knows, for when the cheap look fails.
+fn Flock.snapshot(f: Flock) -> str {
+    let out: Vec<str> = []
+    for t in f.targets {
+        let s = t3.provider.js.sub(t.link, "snapshot")
+        let parts: Vec<str> = []
+        for key in ["state", "updatedAt", "checksState", "mergeability", "reviewDecision", "isDraft"] { parts.push(t3.provider.js.raw(s, key, "null")) }
+        let one = std.text.join(parts, " ")
+        if !out.contains(one) { out.push(one) }
+    }
+    std.text.join(out, "\n")
+}
+
+/// Whether to read the pull request, and whether its remarks too.
+fn Seen.plan(s: Seen, f: Flock, print: Option<Print>, now: i64) -> (bool, bool) {
+    if f.targets.any({ t => !s.watches.contains(t.key()) }) { return (true, true) }
+    let due = f.targets.any({ t => t.watch.pending is .None || (if t.watch.waiting_since is .Some(at) { now - (t3.orch.parse_iso(at) ?? now) >= NO_CHECKS_MS } else { false }) })
+    let .Some(new) = print else {
+        let read = s.going || !s.whole || s.snapshot != f.snapshot() || now - s.at >= BLIND_REREAD_MS
+        return (read || due, read)
+    }
+    let old = s.print.clone() ?? Print { status: "", remarks: "" }
+    let remarks = old.remarks != new.remarks || !s.whole || now - s.at >= REREAD_MS
+    (remarks || due || old.status != new.status || s.going, remarks)
+}
+
+/// Ends the watches of a pull request that is known to be merged. Answers with the others.
+fn Lookout.end_merged(mut k: Lookout, f: Flock) -> Vec<Target> {
+    let left: Vec<Target> = []
+    for t in f.targets {
+        let s = t3.provider.js.sub(t.link, "snapshot")
+        if t3.provider.js.text(s, "state") == "merged" { k.over(f.key, t, s) } else { left.push(t.clone()) }
+    }
+    left
+}
+
+/// The pull request was merged or closed. An agent that just did that itself is not told.
+fn Lookout.over(mut k: Lookout, key: str, t: Target, v: std.json.Value) {
+    let number = number_at(t.link)
+    let own = k.closings.any({ c => c.thread == t.thread && (c.numbers.is_empty() || c.numbers.contains(number)) })
+    k.parcels.push(Parcel { key: key.clone(), target: t.clone(), next: .None, ended: .None, wake: if own { silent() } else { farewell(number, t3.provider.js.text(t.link, "url"), v) } })
+}
+
+fn Lookout.failed(mut k: Lookout, p: Pulls, door: t3.orch.Orchestration, f: Flock, t: Trouble) {
+    k.seen.remove(f.key)
+    let left = k.end_merged(f)
+    if left.is_empty() { k.failures.remove(f.key); return }
+    match t.why { .Limited => return, .Unreachable => { k.failures.remove(f.key); return }, _ => {} }
+    let n = (k.failures.lookup(f.key) ?? 0) + 1
+    k.failures.insert(f.key.clone(), n)
+    if n < MOST_FAILURES { return }
+    let unusable = t.why is .NoCli || t.why is .SignedOut
+    for x in left {
+        let number = number_at(x.link)
+        let what = "pull request #$number (${t3.provider.js.text(x.link, "url")})"
+        k.parcels.push(Parcel { key: f.key.clone(), target: x.clone(), next: .None, ended: .None, wake: Wake {
+            text: if unusable { "T3 Code stopped watching $what because the T3 Code server cannot use the host: ${t.message} Fix that on the server, then call watch_pull_request only if it is still open." }
+                else { "T3 Code stopped watching $what because it failed to read it from the host $MOST_FAILURES times in a row. Check it yourself, and call watch_pull_request only if it is still open." }
+            outcome: "failed", summary: "#$number: stopped watching, ${if unusable { "host not set up on the server" } else { "could not read it" }}"
+        } })
+    }
+}
+
+fn Lookout.read(mut k: Lookout, p: Pulls, door: t3.orch.Orchestration, f: Flock, place: Place, print: Option<Print>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let last = k.seen.lookup(f.key)
+    let (detail, talk) = if last is .Some(s) { s.plan(f, print, now) } else { (true, true) }
+    if !detail { return }
+    let number = number_at(f.targets[0].link)
+    let read: Result<str, Trouble> = try { let viewer = p.viewer(false)?; let c = p.gh.core(place, number, false)?; detail_json(c, place, viewer, now_ms()) }
+    let text = match read { .Ok(text) => text, .Err(t) => { k.failed(p, door, f, t); return } }
+    k.failures.remove(f.key)
+    p.put("${scope_key(place, number)}${detail_key("detail", t3.provider.js.parse("{\"projectId\":${t3.provider.js.q(place.project)}}") ?? .Null)}", text)
+    let v = t3.provider.js.parse(text) ?? .Null
+    if t3.provider.js.text(v, "state") != "open" {
+        k.seen.remove(f.key)
+        for t in f.targets { k.over(f.key, t, v) }
+        return
+    }
+    let remarks: Option<Vec<Said>> = if talk { (try p.gh.remarks(place, number)).ok() ?? .None } else { .None }
+    let look = Look.of(v)
+    let targets = f.targets.filter({ t => t.watch.pushed.is_empty() || t.watch.head is .None || (look.head is .Some(_) && look.head != t.watch.head) || now - (t3.orch.parse_iso(t.watch.pushed) ?? 0) >= PUSH_GRACE_MS })
+    let running = look.checks.any({ c => c.status == "pending" })
+    k.seen.insert(f.key.clone(), Seen {
+        at: if talk { now } else if last is .Some(s) { s.at } else { now }, print: print.clone(), snapshot: f.snapshot(), running
+        going: look.conflict is .None || running || look.checks.any({ c => c.status == "action-required" && !c.placeholder })
+        whole: if talk { remarks is .Some(_) } else if last is .Some(s) { s.whole } else { false }, watches: targets.map({ t => t.key() })
+    })
+    for t in targets {
+        let r = evaluate(t.watch, look, remarks, now)
+        if r.news.is_empty() {
+            let same = t.watch.clone()
+            same.pushed = ""
+            if r.next != same { k.parcels.push(Parcel { key: f.key.clone(), target: t.clone(), next: .Some(r.next.clone()), ended: .None, wake: silent() }) }
+            continue
+        }
+        let wake = wake_of(number, t3.provider.js.text(t.link, "url"), look.base, r)
+        k.parcels.push(if r.exhausted { Parcel { key: f.key.clone(), target: t.clone(), next: .None, ended: .Some(r.next.clone()), wake } } else { Parcel { key: f.key.clone(), target: t.clone(), next: .Some(r.next.clone()), ended: .None, wake } })
+    }
+}
+
+/// Every remark, or `None` when GitHub did not tell them all.
+fn Gh.remarks(g: Gh, place: Place, number: i64) -> Option<Vec<Said>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let v = t3.provider.js.parse(g.activity(place, number, false)?) ?? return .None
+    if t3.provider.js.flag(v, "reviewThreadsTruncated") { return .None }
+    let out = t3.provider.js.list(v, "comments").map({ c => Said.of(c) })
+    for t in t3.provider.js.list(v, "reviewThreads") {
+        let after = t3.provider.js.word(t, "nextCommentsCursor")
+        if after is .None { continue }
+        let known = t3.provider.js.list(t, "comments").len().to_i64()
+        for _ in 0..PAGES {
+            if after is .None { break }
+            let page = t3.provider.js.parse(g.thread_comments(place, number, t3.provider.js.text(t, "id"), after.clone(), false)?) ?? return .None
+            for c in t3.provider.js.list(page, "comments") {
+                let one = Said.of(c)
+                one.kind = "review-comment"
+                one.path = t3.provider.js.text(t, "path")
+                one.verdict = ""
+                out.push(one)
+                known += 1
+            }
+            known += t3.provider.js.int(page, "hiddenCount") ?? 0
+            let next = t3.provider.js.word(page, "nextCursor")
+            if next == after { return .None }
+            after = next
+        }
+        if known < (t3.provider.js.int(t, "commentCount") ?? 0) { return .None }
+    }
+    out.sort_by({ a, b => a.at.cmp(b.at) })
+    .Some(out)
+}
+
+/// One message for each thread. A watch that ended while it was read spoils the whole message, so
+/// then each goes by itself.
+fn Lookout.send(mut k: Lookout, door: t3.orch.Orchestration) needs { std.sys.Random } {
+    let parcels = k.parcels.clone()
+    k.parcels = []
+    let threads: Vec<str> = []
+    for x in parcels {
+        if !x.wake.text.is_empty() { if !threads.contains(x.target.thread) { threads.push(x.target.thread.clone()) } } else if !(door.ask("orchestration.dispatchCommand", watch_order([x.clone()])) is .Value(_)) { k.seen.remove(x.key) }
+    }
+    for thread in threads {
+        let all = parcels.filter({ x => x.target.thread == thread && !x.wake.text.is_empty() })
+        if all.len() > 1 && door.ask("orchestration.dispatchCommand", watch_order(all)) is .Value(_) { continue }
+        for x in all { if !(door.ask("orchestration.dispatchCommand", watch_order([x.clone()])) is .Value(_)) { k.seen.remove(x.key) } }
+    }
+}
+
+fn Parcel.fields(x: Parcel, mut o: t3.provider.js.Obj) {
+    o.text("host", "github.com")
+    o.text("repository", t3.provider.js.text(x.target.link, "repository"))
+    o.int("number", number_at(x.target.link))
+    o.text("startedAt", x.target.watch.started)
+    o.raw("watch", if x.next is .Some(w) { w.json() } else { "null" })
+    if x.target.watch.pending is .Some(p) { o.flag("checksPendingBefore", p) }
+    if !x.target.watch.pushed.is_empty() { o.text("pushedAtBefore", x.target.watch.pushed) }
+    if x.ended is .Some(w) { o.raw("endedWatch", w.json()) }
+}
+
+/// `thread.pull-request-watch.sync` for watches of one thread.
+fn watch_order(all: Vec<Parcel>) -> str needs { std.sys.Random } {
+    let id = t3.config.uuid()
+    let first = all[0]
+    let o = t3.provider.js.Obj.new()
+    o.text("type", "thread.pull-request-watch.sync")
+    o.text("commandId", "server:pr-watch:${first.target.thread}:$id")
+    o.text("threadId", first.target.thread)
+    first.fields(mut o)
+    if all.len() > 1 {
+        let others: Vec<str> = []
+        for x in all[1..all.len()].to_vec() {
+            let e = t3.provider.js.Obj.new()
+            x.fields(mut e)
+            if x.wake.remarks { e.flag("includesRemarks", true) }
+            others.push(e.done())
+        }
+        o.raw("others", t3.provider.js.array(others))
+    }
+    if first.wake.text.is_empty() { return o.done() }
+    let wake = together(all.map({ x => x.wake.clone() }))
+    let source = t3.provider.js.Obj.new()
+    source.text("kind", "monitor")
+    if !wake.batch.is_empty() { source.raw("approvalBatch", wake.batch) }
+    let notice = t3.provider.js.Obj.new()
+    notice.raw("source", source.done())
+    notice.text("outcome", wake.outcome)
+    notice.text("summary", wake.summary)
+    let w = t3.provider.js.Obj.new()
+    w.text("messageId", "message:pr-watch:$id")
+    w.text("text", wake.text)
+    w.raw("notification", notice.done())
+    if first.wake.remarks { w.flag("includesRemarks", true) }
+    if all.len() > 1 {
+        w.raw("sections", t3.provider.js.array(all.map({ x => "{\"text\":${t3.provider.js.q(x.wake.text)},\"outcome\":${t3.provider.js.q(x.wake.outcome)},\"summary\":${t3.provider.js.q(x.wake.summary)}}" })))
+    }
+    o.raw("wake", w.done())
+    o.done()
+}
+
+/// What an agent's order to watch came to. `state` is `merged` or `closed` when there is nothing to watch.
+pub struct Watched { pub watching: bool, pub before: bool, pub state: str = "", pub checks: str = "" }
+
+/// Starts or stops watching a pull request for a thread, and links it if needed. `ref` is a
+/// `PullRequestRef`, with its `url` if that is known. `until` is `checks`, `merged` or empty to keep
+/// what is set. Call it only for an explicit request.
+pub fn Pulls.set_watching(p: Pulls, thread: str, ref: std.json.Value, watching: bool, until: str) -> Result<Watched, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    let place = match p.place_of(with_text(ref, "host", "github.com")) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let number = number_at(ref)
+    let name = pull_name(place.repository, number)
+    let .Some(door) = p.door else { return .Err(operation_error("watch", "Threads are not available here.", false)) }
+    let (found, side, link) = p.link_named(thread, name)
+    if !found { return .Err(operation_error("watch", "Thread $thread was not found.", true)) }
+    if watching && side { return .Err(operation_error("watch", "This thread is a subagent, so it cannot watch pull requests. Its parent thread owns the pull request: finish your task and report back instead.", false)) }
+    let before = t3.provider.js.has(link, "watch")
+    if watching && t3.provider.js.text(t3.provider.js.sub(link, "snapshot"), "state") == "merged" { return .Ok(Watched { watching: false, before, state: "merged" }) }
+    let o = t3.provider.js.Obj.new()
+    o.text("type", "thread.pull-request.watch")
+    o.text("commandId", "server:mcp-pr-watch:$thread:${t3.config.uuid()}")
+    o.text("threadId", thread)
+    o.text("host", "github.com")
+    o.text("repository", t3.provider.js.word(link, "repository") ?? place.repository)
+    o.int("number", number)
+    o.flag("watching", watching)
+    let checks = ""
+    if watching {
+        let url = t3.provider.js.word(ref, "url") ?? t3.provider.js.word(link, "url") ?? "https://github.com/${place.repository}/pull/$number"
+        if !before {
+            let read: Result<Vec<Option<str>>, Trouble> = try p.gh.summaries([(place.clone(), number)], true)
+            match read {
+                .Ok(all) => {
+                    let .Some(text) = all[0] else { return .Err(operation_error("watch", "Pull request #$number of ${place.repository} was not found.", true)) }
+                    let v = t3.provider.js.parse(text) ?? .Null
+                    if is_over(v) { return .Ok(Watched { watching: false, before, state: t3.provider.js.text(v, "state") }) }
+                    checks = t3.provider.js.text(v, "checksState")
+                    o.flag("checksPending", checks == "pending")
+                }
+                .Err(t) => if t.why is .NoCli || t.why is .SignedOut { return .Err(trouble_json("watch", t, "")) }
+            }
+        }
+        o.raw("link", "{\"url\":${t3.provider.js.q(url)},\"source\":\"agent\"}")
+        if !until.is_empty() { o.text("until", until) }
+        o.raw("expectedEndedWatch", t3.provider.js.raw(t3.provider.js.sub(link, "endedWatch"), "startedAt", "null"))
+    }
+    match door.ask("orchestration.dispatchCommand", o.done()) {
+        .Value(_) => {}
+        .Fail(e) => { let v = t3.provider.js.parse(e) ?? .Null; return .Err(operation_error("watch", t3.provider.js.word(v, "detail") ?? t3.provider.js.word(v, "message") ?? "The thread cannot watch pull requests now.", false)) }
+        _ => return .Err(operation_error("watch", "The thread cannot watch pull requests now.", false))
+    }
+    let (_, _, after) = p.link_named(thread, name)
+    .Ok(Watched { watching: t3.provider.js.has(after, "watch"), before, checks })
+}
+
+/// Whether the thread is there and works for another one, and its link to a pull request.
+fn Pulls.link_named(p: Pulls, thread: str, name: str) -> (bool, bool, std.json.Value) needs { sqlite.Raw } {
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return (false, false, .Null)
+    let rows = (try db.query("SELECT json_extract(payload_json, '$$.lineage.relationshipToParent') IS 'subagent', COALESCE(json_extract(payload_json, '$$.pullRequests'), '[]') FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL", [.Text(thread.clone())])).ok()
+    let out = (false, false, std.json.Value.Null)
+    if rows is .Some(r) { for x in r {
+        let link = std.json.Value.Null
+        for l in t3.provider.js.items(t3.provider.js.parse(x[1].text()) ?? .Null) { if is_github_link(l) && link_name(l) == name { link = l.clone() } }
+        out = (true, x[0].int() == 1, link)
+    } }
+    sqlite.Db.close(move db)
+    out
+}
+
+test "a cheap look tells what changed" {
+    let raw = r#"{"state":"OPEN","mergeable":"MERGEABLE","headRefOid":"abc","comments":{"totalCount":2,"nodes":[{"lastEditedAt":null},{"lastEditedAt":"2026-01-02T00:00:00Z"}]},"reviews":{"totalCount":0,"nodes":[]},"reviewThreads":{"totalCount":1},"commits":{"nodes":[{"commit":{"statusCheckRollup":{"contexts":{"checkRunCountsByState":[{"state":"SUCCESS","count":3},{"state":"FAILURE","count":1},{"state":"QUEUED","count":0}],"statusContextCountsByState":[]}}}}]},"mergeQueueRemovals":{"filteredCount":0}}"#
+    let .Some(print) = print_of(t3.provider.js.parse(raw) ?? .Null) else { assert false; return }
+    assert print.status == "OPEN MERGEABLE abc FAILURE:1,SUCCESS:3  0" && print.remarks == "2 2026-01-02T00:00:00Z 0  1"
+    let now = t3.orch.parse_iso("2026-01-02T00:00:00Z") ?? 0
+    let target = Target { thread: "t", project: "p", ends: false, link: .Null, watch: Watch { started: "s", through: "s", pending: .Some(false) } }
+    let f = Flock { key: "k", name: "n", targets: [target.clone()] }
+    let seen = Seen { at: now, print: .Some(print.clone()), snapshot: f.snapshot(), going: false, running: false, whole: true, watches: ["t s"] }
+    assert seen.plan(f, .Some(print.clone()), now) == (false, false) && seen.plan(f, .Some(print.clone()), now + REREAD_MS) == (true, true)
+    assert seen.plan(f, .None, now) == (false, false) && seen.plan(f, .None, now + BLIND_REREAD_MS) == (true, true)
+    let more = print.clone()
+    more.remarks = "3"
+    assert seen.plan(f, .Some(more), now) == (true, true)
+    let failed = print.clone()
+    failed.status = "x"
+    assert seen.plan(f, .Some(failed), now) == (true, false)
+    // After a push the checks have to be read again, and a new watch needs everything.
+    f.targets[0].watch.pending = .None
+    assert seen.plan(f, .Some(print.clone()), now) == (true, false)
+    f.targets[0].watch.started = "later"
+    assert seen.plan(f, .Some(print), now) == (true, true)
+}
+
+fn a_parcel(n: i64, text: str) -> Parcel {
+    Parcel {
+        key: "k", next: .None, ended: .None, wake: Wake { text: text.clone(), outcome: "updated", summary: "#$n" }
+        target: Target { thread: "t", project: "p", ends: false, link: t3.provider.js.parse("{\"repository\":\"o/n\",\"number\":$n}") ?? .Null, watch: Watch { started: "s", through: "s", pushed: "x" } }
+    }
+}
+
+test "news of several pull requests travels in one order" {
+    provide { std.sys.Host } {
+        let v = t3.provider.js.parse(watch_order([a_parcel(1, "one"), a_parcel(2, "two")])) ?? .Null
+        assert t3.provider.js.text(v, "type") == "thread.pull-request-watch.sync" && t3.provider.js.text(v, "pushedAtBefore") == "x" && !t3.provider.js.has(v, "watch")
+        assert t3.provider.js.list(v, "others").len() == 1 && t3.provider.js.text(t3.provider.js.sub(v, "wake"), "text") == "one\n\ntwo" && t3.provider.js.list(t3.provider.js.sub(v, "wake"), "sections").len() == 2
+        assert !t3.provider.js.has(t3.provider.js.parse(watch_order([a_parcel(1, "")])) ?? .Null, "wake")
+    }
+}

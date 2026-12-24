@@ -8,7 +8,7 @@ if (!root) throw new Error("usage: node tools/github-queries.mjs T3CODE_CHECKOUT
 const folder = path.join(root, "packages/source-control-github/src/server");
 const files = ["pullRequestReads", "pullRequestListings", "pullRequestBatches", "pullRequestReviews", "pullRequestMutations", "sourceControlProvider", "issues"];
 // Bodies that several aliases of one request repeat, each with variables of its own.
-const batched = ["PullRequestSummaryWithStacks", "PullRequestStats", "PullRequestsByHead"];
+const batched = ["PullRequestSummaryWithStacks", "PullRequestStats", "PullRequestsByHead", "PullRequestWatchFingerprint", "IssueSearch", "IssueSearchWithStatus"];
 
 const parts = new Map();
 for (const file of files) {
@@ -47,7 +47,7 @@ for (const [name, part] of parts) {
 }
 lines.push('        _ => ""', "    }", "}", "", "/// What each part of a request for many things at once repeats, and the fragments it needs.", "fn batch(name: str) -> (str, str) {", "    match name {");
 for (const name of batched) {
-  const text = parts.get(name).text;
+  const text = parts.get(name).text.replace("@include(if:$mergeQueue)", "");
   const body = text.slice(text.indexOf("{") + 1, -1);
   lines.push(`        "${name}" => (r#"${typed(body)}"#, r#"${typed([...needs(body)].map((n) => parts.get(n).text).join(" "))}"#)`);
 }
