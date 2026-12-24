@@ -137,41 +137,102 @@ fn Desk.goes_on_soon(d: Desk, run: str) -> bool needs { sqlite.Raw } fails { Fai
     t3.orch.is_continued_soon(d.db, run) catch { e => fail unreadable(e) }
 }
 
-/// A run and those that its own tasks woke, until nothing of it is open.
-fn work_settled(d: Desk, id: str, run: t3.orch.J) -> Option<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
-    let counted: Vec<str> = [run.str_or("id", "")]
+/// A run and those that its own tasks woke. Keep the whole set even while one is
+/// active, so a linked wait can see requests from any of the runs it is waiting for.
+fn work_settled(db: sqlite.Db, id: str, run: t3.orch.J, mut counted: Map<str, t3.orch.J>) -> Option<t3.orch.J> needs { sqlite.Raw } fails { t3.orch.ReadError } {
     let last = run.clone()
-    for later in d.records("runs", id, "ordinal > ?2", [.Int(run.int_at("ordinal") ?? 0)])? {
-        let message = d.record("messages", id, "message_id = ?2", [.Text(later.str_or("userMessageId", ""))])?
+    let active = false
+    for row in t3.orch.rows(db, """
+        SELECT r.payload_json, json_extract(m.payload_json, '$$.delegatedCompletion.parentRunId')
+        FROM orchestration_v2_projection_runs AS r LEFT JOIN orchestration_v2_projection_messages AS m
+          ON m.thread_id = r.thread_id AND m.message_id = json_extract(r.payload_json, '$$.userMessageId')
+        WHERE r.thread_id = ?1 AND r.ordinal > ?2 ORDER BY r.ordinal, r.rowid
+        """, [.Text(id.clone()), .Int(run.int_at("ordinal") ?? 0)])? {
+        let later = t3.orch.J.stored(row[0].text())
         // Woken by one of them, or going on for one that was cut.
-        let of = later.str_at("restartContinuationOfRunId") ?? (message.copy_at("delegatedCompletion") ?? t3.orch.J.Null).str_or("parentRunId", "")
+        let of = later.str_at("restartContinuationOfRunId") ?? row[1].text()
         if of.is_empty() || !counted.contains(of) { continue }
-        counted.push(later.str_or("id", ""))
-        if !is_over(later.str_or("status", "")) { return .None }
-        last = later.clone()
+        counted.insert(later.str_or("id", ""), later.clone())
+        if !is_over(later.str_or("status", "")) { active = true }
+        last = later
     }
-    if d.goes_on_soon(last.str_or("id", ""))? { return .None }
-    let asked = t3.orch.await_answers(d.db, id) catch { e => fail unreadable(e) }
+    if active || t3.orch.is_continued_soon(db, last.str_or("id", ""))? { return .None }
+    let asked = t3.orch.await_answers(db, id)?
     if asked.any({ r => counted.contains(r.str_or("id", "")) }) { return .None }
-    for name in counted {
-        if d.records("subagents", id, "run_id = ?2 AND origin = 'app_owned' AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')", [.Text(name.clone())])?.len() > 0 { return .None }
+    for name in counted.keys() {
+        if t3.orch.records(db, "subagents", id, "run_id = ?2 AND origin = 'app_owned' AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')", [.Text(name.clone())])?.len() > 0 { return .None }
     }
     .Some(last)
 }
 
 fn look(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
-    let found = look_at(d, id, name, whole)?
-    if found.run.is_null() { return found }
-    if news_of(d, id, found.run.str_or("id", ""))? is .Some(blocked) { Found { run: found.run, done: true, result: .Null, questions: .Some(blocked.clone()) } } else { found }
-}
-
-fn look_at(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
     let run = awaited(d, id, name)?
     if run.is_null() { return Found { run, done: true, result: .Null } }
-    if !is_over(run.str_or("status", "")) || d.goes_on_soon(run.str_or("id", ""))? { return Found { run, done: false, result: .Null } }
-    if !whole { return Found { run, done: true, result: .Null } }
-    let end = if name.is_empty() { t3.orch.child_end(d.db, id) catch { e => fail unreadable(e) } } else { work_settled(d, id, run)? }
-    if end is .Some(last) { Found { run, done: true, result: last.clone() } } else { Found { run, done: false, result: .Null } }
+    let known: Option<str> = if d.caller.link is .Some(link) { link.questions.clone() } else { .None }
+    look_at(d.db, id, name, run, whole, known) catch { e => fail unreadable(e) }
+}
+
+fn look_at(db: sqlite.Db, id: str, name: str, run: t3.orch.J, whole: bool, known: Option<str>) -> Found needs { sqlite.Raw } fails { t3.orch.ReadError } {
+    let counted: Map<str, t3.orch.J> = Map.new()
+    counted.insert(run.str_or("id", ""), run.clone())
+    let over = is_over(run.str_or("status", "")) && !t3.orch.is_continued_soon(db, run.str_or("id", ""))?
+    let end: Option<t3.orch.J> = if !over || !whole { .None } else if name.is_empty() { t3.orch.child_end(db, id)? } else { work_settled(db, id, run, mut counted)? }
+    if known is .Some(cursor) {
+        if news_of(db, id, run, counted, cursor)? is .Some(blocked) { return blocked }
+    }
+    Found { run: run.clone(), done: if whole { end.is_some() } else { over }, result: end ?? .Null }
+}
+
+test "a linked wait follows requests from delegated completions and skips unrelated turns" {
+    provide { sqlite.Raw } {
+        let db = sqlite.Db.open(":memory:", .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script(r#"
+            CREATE TABLE orchestration_v2_effect_outbox(effect_id, status);
+            CREATE TABLE orchestration_v2_projection_subagents(thread_id, run_id, origin, status, completion_delivery_state, payload_json);
+            CREATE TABLE orchestration_v2_projection_runs(thread_id, run_id, ordinal, status, payload_json);
+            CREATE TABLE orchestration_v2_projection_messages(thread_id, message_id, payload_json);
+            CREATE TABLE orchestration_v2_projection_nodes(thread_id, node_id, run_id);
+            CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id, node_id, kind, status, payload_json);
+            INSERT INTO orchestration_v2_projection_runs VALUES
+                ('t','a',1,'completed','{"id":"a","ordinal":1,"status":"completed"}'),
+                ('t','b',2,'running','{"id":"b","ordinal":2,"status":"running","userMessageId":"wake"}'),
+                ('t','other',3,'queued','{"id":"other","ordinal":3,"status":"queued","userMessageId":"user"}');
+            INSERT INTO orchestration_v2_projection_messages VALUES ('t','wake','{"delegatedCompletion":{"parentRunId":"a"}}'), ('t','user','{}');
+            INSERT INTO orchestration_v2_projection_nodes VALUES ('t','child','b'), ('t','unrelated','other');
+            INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+                ('t','unrelated','user_input','pending','{"kind":"user_input","id":"skip","responseCapability":{"type":"live"}}'),
+                ('t','unrelated','command','pending','{"kind":"command","id":"skip-too","responseCapability":{"type":"live"}}');
+            "#)?
+        let first = t3.orch.J.stored(r#"{"id":"a","ordinal":1,"status":"completed"}"#)
+        let none = digest_of([])
+        assert !look_at(db, "t", "a", first, true, .Some(none.clone()))?.done
+        db.script(r#"INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+            ('t','child','user_input','pending','{"kind":"user_input","id":"q","responseCapability":{"type":"live"}}');"#)?
+        let asked = look_at(db, "t", "a", first, true, .Some(none.clone()))?
+        assert asked.done && asked.run.is_str("id", "b") && asked.result.is_null()
+        assert asked.questions is .Some((qs, approval)) && qs == ["q"] && approval.is_null()
+        assert !look_at(db, "t", "a", first, true, .None)?.done
+        assert look_at(db, "t", "a", first, false, .Some(none.clone()))?.questions.is_none()
+        let seen = digest_of(["q"])
+        assert !look_at(db, "t", "a", first, true, .Some(seen.clone()))?.done
+        db.script(r#"UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE node_id='child';
+            INSERT INTO orchestration_v2_projection_runtime_requests VALUES
+            ('t','child','command','pending','{"kind":"command","id":"approve","command":"private","responseCapability":{"type":"live"}}');"#)?
+        let waiting = look_at(db, "t", "a", first, true, .Some(seen))?
+        assert waiting.done && waiting.run.is_str("id", "b") && waiting.result.is_null()
+        let .Some((questions, approval)) = waiting.questions else { assert false; return }
+        let said = t3.orch.obj([("runId", field(waiting.run, "id")), ("pendingApproval", approval.clone())])
+        assert questions.is_empty() && pending_approval(said).is_str("requestId", "approve") && approval.lacks("command")
+        let known = request_cursor(questions, approval)
+        assert !look_at(db, "t", "a", first, true, .Some(known.clone()))?.done
+        db.script("UPDATE orchestration_v2_projection_runtime_requests SET status='resolved' WHERE node_id='child'")?
+        let cleared = look_at(db, "t", "a", first, true, .Some(known))?
+        assert cleared.questions is .Some((qs, a)) && qs.is_empty() && a.is_null()
+        db.script(r#"UPDATE orchestration_v2_projection_runs SET status='completed', payload_json='{"id":"b","ordinal":2,"status":"completed","userMessageId":"wake"}' WHERE run_id='b'"#)?
+        let end = look_at(db, "t", "a", first, true, .Some(none))?
+        assert end.done && end.run.is_str("id", "a") && end.result.is_str("id", "b") && end.questions.is_none()
+    }
 }
 
 fn wait_time(ms: i64) -> i64 fails { Failure } {
