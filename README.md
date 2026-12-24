@@ -75,9 +75,10 @@ blood --frozen pkg fetch
 ```
 
 For [reference comparisons](tools/oracle.sh), set `T3_OFFICIAL` to a trusted
-[reference executable](server/schema/release/README.md). The fallback looks only for build
-6627 under the user's T3 Code runtime. The oracle uses the supplied test directory as its
-own `HOME` and `T3CODE_HOME`. Keep any test profiles there.
+[reference executable](server/schema/release/README.md). Without an override, the oracle
+looks for the [server's pinned release](server/src/store/release.blood) in the user's T3 Code
+runtime. Set `T3_OFFICIAL` explicitly to repeat an older comparison. The oracle uses the
+supplied test directory as its own `HOME` and `T3CODE_HOME`. Keep any test profiles there.
 
 ### macOS on Apple silicon
 

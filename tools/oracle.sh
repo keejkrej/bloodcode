@@ -6,9 +6,16 @@ set -eu
 case "$1" in ''|*[!0-9]*) echo "oracle: expected a numeric port" >&2; exit 2 ;; esac
 [ "$1" -le 65535 ] 2>/dev/null || { echo "oracle: port out of range" >&2; exit 2; }
 
-# Preserve the original comparison build. Never pick an arbitrary t3 from PATH.
-version=0.1.18-nightly.20261222.6627
-T=${T3_OFFICIAL:-${HOME:?}/.t3/runtime/versions/$version/t3}
+# Follow the server's generated release pin. An explicit comparison build wins.
+T=${T3_OFFICIAL:-}
+if [ -z "$T" ]; then
+    release=$(dirname "$0")/../server/src/store/release.blood
+    version=$(sed -n 's/^pub const RELEASE: str = "\([^"]*\)"[[:space:]]*$/\1/p' "$release") || version=
+    case "$version" in
+        ''|[!0-9]*|*[!0-9A-Za-z.+-]*) echo "oracle: cannot read the release pin. Set T3_OFFICIAL" >&2; exit 1 ;;
+    esac
+    T=${HOME:?}/.t3/runtime/versions/$version/t3
+fi
 case "$T" in /*) ;; *) T=$PWD/$T ;; esac
 if [ ! -f "$T" ] || [ ! -x "$T" ]; then
     echo "oracle: set T3_OFFICIAL to a trusted reference executable" >&2
@@ -31,7 +38,8 @@ resolve_dir() {
         parent=${parent%/*}
         parent=${parent:-/}
     done
-    parent=$(CDPATH= cd -P -- "$parent" && pwd -P) || return 1
+    # Some shells retain the input spelling on case-insensitive volumes.
+    parent=$(CDPATH= cd -P -- "$parent" && env pwd -P) || return 1
     printf '%s%s\n' "${parent%/}" "$tail"
 }
 
