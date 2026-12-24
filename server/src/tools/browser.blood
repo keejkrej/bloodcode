@@ -1,0 +1,487 @@
+/// The browser panel of a connected app, lent to the agents. The app offers it on a long stream and
+/// answers each request by a call of its own, both in the shapes of the original's
+/// `previewAutomation.ts`. Which thread an agent works for comes from its credential, never from what
+/// it says.
+namespace t3.tools
+
+/// An app that lends its browser, and the stream on which it hears what to do.
+struct BrowserHost { client: str, connection: str, environment: str, to: t3.core.Target, can: Vec<str> }
+
+/// The app a thread's agent works with, and the tab it worked in last. An agent stays with one app,
+/// because another one has other sign-ins and pages.
+struct BrowserPin { thread: str, connection: str, tab: str = "", errand: u64 = 0 }
+
+/// Something asked of an app. `said` is what it answered.
+struct Errand { number: u64, connection: str, said: Option<t3.orch.J> = .None }
+
+struct Browsers { hosts: Vec<BrowserHost> = [], pins: Vec<BrowserPin> = [], errands: Vec<Errand> = [], count: u64 = 0 }
+
+fn Browsers.leave(mut b: Browsers, connection: str) {
+    b.hosts.retain({ h => h.connection != connection })
+    b.pins.retain({ p => p.connection != connection })
+    // Whoever waits for this app finds its errand gone.
+    b.errands.retain({ e => e.connection != connection })
+}
+
+fn chunk_of(to: t3.core.Target, event: t3.orch.J) -> t3.core.Frame { t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, t3.orch.J.Arr([event.clone()]).text()) } }
+
+/// The calls of an app that lends its browser, and `CANCEL` when it stops or leaves.
+pub fn handle(b: Toolbox, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Random } {
+    match tag {
+        "previewAutomation.connect" => {
+            let host = t3.orch.J.stored(payload)
+            let client = host.str_or("clientId", "")
+            if client.is_empty() || host.lacks("environmentId") { return .Defect("previewAutomation.connect needs clientId and environmentId") }
+            let connection = t3.config.uuid()
+            b.held.with_mutex({ mut h =>
+                // The same app came back: its older stream is of no use any more.
+                let older: Vec<str> = []
+                for x in h.browsers.hosts { if x.client == client { older.push(x.connection.clone()) } }
+                for x in older { h.browsers.leave(x) }
+                let _ = out.send(chunk_of(to, t3.orch.obj([("type", .Str("connected")), ("connectionId", .Str(connection.clone()))])))
+                h.browsers.hosts.push(BrowserHost { client: client.clone(), connection: connection.clone(), environment: host.str_or("environmentId", ""), to: to.clone(), can: strings_at(host, "supportedOperations") })
+            })
+            .Streaming
+        }
+        "previewAutomation.respond" => {
+            let said = t3.orch.J.stored(payload)
+            let connection = said.str_or("connectionId", "")
+            b.held.with_mutex({ mut h =>
+                // Only the app that was asked can answer.
+                let known = h.browsers.hosts.any({ x => x.connection == connection && x.client == said.str_or("clientId", "") && x.to.conn == to.conn })
+                if known { for i in 0..h.browsers.errands.len() {
+                    let e = h.browsers.errands[i]
+                    if e.connection == connection && "preview-${e.number}" == said.str_or("requestId", "") && e.said is .None { h.browsers.errands[i].said = .Some(said.clone()) }
+                } }
+            })
+            .Value("null")
+        }
+        x if x == t3.core.CANCEL => {
+            b.held.with_mutex({ mut h =>
+                let gone: Vec<str> = []
+                for x in h.browsers.hosts { if x.to.conn == to.conn && (to.request.is_empty() || x.to.request == to.request) { gone.push(x.connection.clone()) } }
+                for x in gone { h.browsers.leave(x) }
+            })
+            .Unknown
+        }
+        _ => .Unknown
+    }
+}
+
+/// What a tool needs an app to be able to do, or nothing for a tool that needs no browser.
+fn browser_need(tool: str) -> str {
+    match tool {
+        "preview_status" => "status"
+        "preview_open" => "open"
+        "preview_navigate" => "navigate"
+        "preview_snapshot" => "snapshot"
+        "preview_act" => "click"
+        "preview_evaluate" => "evaluate"
+        "preview_wait_for" => "waitFor"
+        "t3_preview_close" => "close"
+        _ => ""
+    }
+}
+
+/// What the apps here can do for a thread's agent.
+fn Toolbox.browser_can(b: Toolbox, thread: str, environment: str) -> Vec<str> {
+    b.held.with_mutex({ mut h =>
+        let pin = h.browsers.pins.find_index({ p => p.thread == thread })
+        let out: Vec<str> = []
+        for x in h.browsers.hosts {
+            if x.environment != environment { continue }
+            if pin is .Some(i) { if h.browsers.pins[i].connection != x.connection { continue } }
+            for o in x.can { if !out.contains(o) { out.push(o.clone()) } }
+        }
+        out
+    })
+}
+
+/// Whether an agent that starts now in this project finds the tools of a browser.
+pub fn Toolbox.lends_browser(b: Toolbox, home: str, project: str) -> bool needs { std.sys.Fs } {
+    let any = b.held.with_mutex({ mut h => !h.browsers.hosts.is_empty() })
+    any && may_browse(t3.orch.J.stored(t3.config.text_of(t3.config.load_settings(wire.Paths.under(home)).value)), project)
+}
+
+/// Whether the user lets agents of this project use the browser.
+fn may_browse(settings: t3.orch.J, project: str) -> bool {
+    let own = field(field(settings, "projectSettingsOverrides"), project)
+    let from = if own.has("enableAgentBrowserAccess") { own } else { settings.clone() }
+    from.is_true("enableAgentBrowserAccess")
+}
+
+fn Home.settings(h: Home) -> t3.orch.J needs { std.sys.Fs } { t3.orch.J.stored(t3.config.text_of(t3.config.load_settings(h.paths).value)) }
+
+/// How long an app may take to say that its time is up.
+const LATE_MS: i64 = 1_000
+const PAGE_MS: i64 = 15_000
+const BROWSER_LOOK_NS: i64 = 25_000_000
+
+/// One request to an app. `aside` is for a look that must not change which tab the agent works in.
+struct Wish { operation: str, input: t3.orch.J, tab: str = "", ms: i64 = 15_000, aside: bool = false }
+
+/// What came of choosing an app for a request.
+struct Sent { number: u64, connection: str, tab: str }
+
+fn send_wish(b: Toolbox, thread: str, environment: str, w: Wish, out: std.sync.Sink<t3.core.Frame>) -> Option<Sent> {
+    b.held.with_mutex({ mut h =>
+        let pin = h.browsers.pins.find_index({ p => p.thread == thread })
+        let pinned = if pin is .Some(i) { h.browsers.pins[i].connection.clone() } else { "" }
+        // The app that came last is the one the user has just opened.
+        let at: Option<u64> = .None
+        for i in 0..h.browsers.hosts.len() {
+            let x = h.browsers.hosts[i]
+            if x.environment == environment && x.can.contains(w.operation) && (pinned.is_empty() || x.connection == pinned) { at = .Some(i) }
+        }
+        match at {
+            .None => { let none: Option<Sent> = .None; none }
+            .Some(i) => {
+                let host = h.browsers.hosts[i].clone()
+                let number = h.browsers.count
+                h.browsers.count += 1
+                let tab = if !w.tab.is_empty() { w.tab.clone() } else if pin is .Some(p) { h.browsers.pins[p].tab.clone() } else { "" }
+                if pin is .None { h.browsers.pins.push(BrowserPin { thread: thread.clone(), connection: host.connection.clone() }) }
+                h.browsers.errands.push(Errand { number, connection: host.connection.clone() })
+                let request = t3.orch.obj([("requestId", .Str("preview-$number")), ("threadId", .Str(thread.clone()))])
+                if !tab.is_empty() { request.set("tabId", .Str(tab.clone())) }
+                request.set("tabIdExplicit", .Bool(!w.tab.is_empty()))
+                request.set("operation", .Str(w.operation.clone()))
+                request.set("input", w.input.clone())
+                request.set("timeoutMs", t3.orch.J.int(w.ms))
+                let _ = out.send(chunk_of(host.to, t3.orch.obj([("type", .Str("request")), ("connectionId", .Str(host.connection.clone())), ("request", request)])))
+                .Some(Sent { number, connection: host.connection.clone(), tab })
+            }
+        }
+    })
+}
+
+enum Heard { Waiting, Gone, Said(t3.orch.J) }
+
+fn hear(b: Toolbox, number: u64) -> Heard {
+    b.held.with_mutex({ mut h =>
+        match h.browsers.errands.find_index({ e => e.number == number }) {
+            .None => Heard.Gone
+            .Some(i) => match h.browsers.errands[i].said { .Some(j) => Heard.Said(j.clone()), .None => Heard.Waiting }
+        }
+    })
+}
+
+fn forget_errand(b: Toolbox, number: u64) { b.held.with_mutex({ mut h => h.browsers.errands.retain({ e => e.number != number }) }) }
+
+/// Ends the stream of an app that did not answer. It comes back by itself if it is well.
+fn drop_host(b: Toolbox, connection: str, out: std.sync.Sink<t3.core.Frame>) {
+    b.held.with_mutex({ mut h =>
+        for x in h.browsers.hosts { if x.connection == connection { let _ = out.send(t3.core.Frame { to: x.to.clone(), text: wire.rpc.success(x.to.request, "null") }) } }
+        h.browsers.leave(connection)
+    })
+}
+
+/// Notes the tab an answer was about, unless a later request was faster.
+fn keep_tab(b: Toolbox, thread: str, s: Sent, tab: str, only: str = "") {
+    b.held.with_mutex({ mut h =>
+        if h.browsers.pins.find_index({ p => p.thread == thread && p.connection == s.connection }) is .Some(i) {
+            let p = h.browsers.pins[i]
+            if p.errand <= s.number && (only.is_empty() || p.tab == only) { h.browsers.pins[i].tab = tab.clone(); h.browsers.pins[i].errand = s.number }
+        }
+    })
+}
+
+fn shortened(text: str, most: u64) -> str { if text.len() <= most { text.clone() } else { "${text[0..text.floor_char_boundary(most)]}…" } }
+
+/// What an app's failure means for the agent. The words of the app may quote a page, so they are short.
+priv fn browser_failure(operation: str, error: t3.orch.J) -> Failure {
+    let why = shortened(error.str_or("message", "").trim(), 500)
+    let tag = error.str_or("_tag", "")
+    let help = match tag {
+        "PreviewAutomationTabNotFoundError" => " Omit tabId to use the current tab, or call preview_open."
+        "PreviewAutomationInvalidSelectorError" => " Use aria-ref=<ref> from the latest snapshot in locator, or CSS in selector."
+        _ => ""
+    }
+    let known = tag is "PreviewAutomationTabNotFoundError" | "PreviewAutomationInvalidSelectorError" | "PreviewAutomationTargetNotEditableError" | "PreviewAutomationTimeoutError" | "PreviewAutomationUnsupportedClientError"
+    named(if known { tag } else { "PreviewAutomationExecutionError" }, "Preview automation $operation failed${if why.is_empty() { "." } else { ": $why" }}${if why.is_empty() || why.ends_with(".") || why.ends_with("…") || help.is_empty() { "" } else { "." }}$help")
+}
+
+const BROWSER_OFF: str = "MCP credential does not grant the preview capability: browser preview tools are off for this thread. Do not retry them. To check a page, use a headless browser from the shell, such as Playwright, or curl. The user can turn on \"Agent browser access\" in Settings."
+
+/// Asks an app and waits for its answer.
+fn Desk.browse(d: Desk, w: Wish) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let me = d.caller.thread
+    let box = d.areas.workspace.tools
+    if !may_browse(d.home.settings(), d.me()?.str_or("projectId", "")) { fail named("PreviewAutomationUnavailableError", BROWSER_OFF) }
+    let Some(s) = send_wish(box, me, d.home.environment, w, d.out) else { fail named("PreviewAutomationNoAvailableHostError", "No connected T3 Code app lends its browser for ${w.operation} now. Ask the user to open the desktop app here, or check a page with a headless browser from the shell, or curl.") }
+    let until = t3.config.now_ms() + w.ms + if w.aside { 0 } else { LATE_MS }
+    let heard = hear(box, s.number)
+    while heard is .Waiting && t3.config.now_ms() < until && box.is_wanted(d.caller.call) {
+        std.sys.Clock.sleep(std.time.Duration { ns: BROWSER_LOOK_NS })
+        heard = hear(box, s.number)
+    }
+    forget_errand(box, s.number)
+    let said = match heard {
+        .Said(j) => j.clone()
+        .Gone => fail named("PreviewAutomationClientDisconnectedError", "The T3 Code app that lent its browser disconnected during ${w.operation}. What was asked may have been done. Check with preview_status.")
+        .Waiting => {
+            // It may still do what it was asked, so nothing is sent twice.
+            if !w.aside && t3.config.now_ms() >= until { drop_host(box, s.connection, d.out) }
+            fail named("PreviewAutomationTimeoutError", "Preview automation ${w.operation} timed out after ${w.ms}ms.")
+        }
+    }
+    if !said.is_true("ok") {
+        let error = field(said, "error")
+        if error.is_str("_tag", "PreviewAutomationTabNotFoundError") && w.tab.is_empty() && !s.tab.is_empty() && !w.aside { keep_tab(box, me, s, "", s.tab) }
+        fail browser_failure(w.operation, error)
+    }
+    let result = field(said, "result")
+    if w.aside { return result }
+    if w.operation == "close" { if !s.tab.is_empty() { keep_tab(box, me, s, "", s.tab) } }
+    else if w.operation is "status" | "open" | "navigate" { if result.has("tabId") { keep_tab(box, me, s, result.str_or("tabId", "")) } }
+    else if !w.tab.is_empty() { keep_tab(box, me, s, w.tab) }
+    result
+}
+
+/// The input without what only this server reads, and with a reference as the app knows it.
+fn page_input(input: t3.orch.J) -> t3.orch.J {
+    let out = input.clone()
+    for k in ["tabId", "action"] { out.remove(k) }
+    for k in ["locator", "selector"] { if out.str_at(k) is .Some(at) { if at.starts_with("aria-ref=") { out.set(k, .Str(at[9..].clone())) } } }
+    out
+}
+
+fn time_for(input: t3.orch.J) -> i64 { input.int_at("timeoutMs") ?? PAGE_MS }
+
+fn Desk.browse_tab(d: Desk, operation: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    d.browse(Wish { operation: operation.clone(), input: page_input(input), tab: input.str_or("tabId", ""), ms: time_for(input) })?
+}
+
+/// Where a tab is, as an app must tell it. Clients check the answer against the tool's schema.
+fn told_status(operation: str, j: t3.orch.J) -> t3.orch.J fails { Failure } {
+    for k in ["available", "visible", "tabId", "url", "title", "loading"] { if !j.has(k) { fail named("PreviewAutomationMalformedResponseError", "The T3 Code app returned a malformed response for $operation.") } }
+    j.clone()
+}
+
+/// Adds the page an action was on, for the picture beside its row.
+fn Desk.with_page(d: Desk, tab: str, out: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } {
+    let page: Option<t3.orch.J> = (try d.browse(Wish { operation: "status", input: t3.orch.J.Obj([]), tab: tab.clone(), ms: 500, aside: true })).ok()
+    let done = out.clone()
+    if page is .Some(p) {
+        let url = p.str_or("url", "")
+        if url.len() <= 4096 && web_parts(url) is .Some(_) { done.set("toolIcon", t3.orch.obj([("_tag", .Str("website")), ("pageUrl", .Str(url))])) }
+    }
+    done
+}
+
+/// What the arguments of a tool lack that its listed schema does not say.
+fn browser_misfit(tool: str, input: t3.orch.J) -> Option<str> {
+    match tool {
+        "preview_open" => if !input.lacks("tabId") && !input.lacks("reuseExistingTab") && !input.is_true("reuseExistingTab") { return .Some("tabId cannot be combined with reuseExistingTab=false.") }
+        "preview_navigate" => if input.lacks("url") == input.lacks("target") { return .Some("Provide exactly one of url or target.") }
+        "preview_evaluate" => if input.str_or("expression", "").len() > 64_000 { return .Some("expression may have at most 64000 characters.") }
+        "preview_wait_for" => {
+            if !input.lacks("selector") && !input.lacks("locator") { return .Some("Provide at most one of selector or locator.") }
+            if input.lacks("selector") && input.lacks("locator") && input.lacks("text") && input.lacks("urlIncludes") { return .Some("Provide at least one wait condition.") }
+        }
+        _ => {}
+    }
+    .None
+}
+
+fn bad_browse(message: str) -> Failure { wrong("invalid_request", message) }
+
+/// What an action cannot be asked with. The listed schema takes every field for each of them.
+priv fn act_problem(input: t3.orch.J) -> Option<str> {
+    let action = input.str_or("action", "")
+    if !input.lacks("modifiers") && action != "press" { return .Some("$action does not take modifiers; only press does.") }
+    if !input.lacks("timeoutMs") { let ms = input.int_at("timeoutMs") ?? 0; if ms <= 0 || ms > 60_000 { return .Some("timeoutMs must be between 1 and 60000.") } }
+    let named_target: i64 = (if !input.lacks("selector") { 1i64 } else { 0i64 }) + (if !input.lacks("locator") { 1i64 } else { 0i64 })
+    match action {
+        "click" => {
+            if input.lacks("x") != input.lacks("y") { return .Some("Coordinates require both x and y.") }
+            if named_target + (if !input.lacks("x") { 1i64 } else { 0i64 }) != 1 { return .Some("Provide exactly one target.") }
+            if !input.lacks("clickCount") { let n = input.int_at("clickCount") ?? 0; if n < 1 || n > 3 { return .Some("Expected a value between 1 and 3\n  at [\"clickCount\"]") } }
+        }
+        "type" => {
+            if input.str_at("text") is .None { return .Some("Missing key\n  at [\"text\"]") }
+            if named_target > 1 { return .Some("Provide at most one of selector or locator.") }
+        }
+        "press" => if input.str_or("key", "").is_empty() { return .Some("Missing key\n  at [\"key\"]") }
+        "scroll" => {
+            if named_target > 1 { return .Some("Provide at most one of selector or locator.") }
+            if input.lacks("deltaX") && input.lacks("deltaY") { return .Some("Provide deltaX or deltaY.") }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// The tools for the browser. They wait for an app, so they count as waiting calls.
+fn with_browser(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failure } {
+    if name is "preview_status" | "preview_wait_for" | "preview_snapshot" { let _ = d.me()? } else { let _ = d.at_work()? }
+    if !d.areas.workspace.tools.start_waiting() { fail named("PreviewAutomationExecutionError", "T3 Code is busy with other calls. Nothing was done. Try again in a moment.") }
+    let said: Result<t3.orch.J, Failure> = try browse_tool(d, name, input)
+    d.areas.workspace.tools.stop_waiting()
+    match said { .Ok(j) => j.clone(), .Err(f) => fail f.clone() }
+}
+
+fn browse_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let tab = input.str_or("tabId", "")
+    match name {
+        "preview_status" => told_status("status", d.browse_tab("status", input)?)?
+        "preview_open" => {
+            let ask = input.clone()
+            let target = field(input, "target")
+            ask.remove("target")
+            // Agents often pass a dev server as both; the target says where it is.
+            if !target.is_null() { ask.remove("url") }
+            if ask.lacks("reuseExistingTab") { ask.set("reuseExistingTab", .Bool(true)) }
+            let shown = if ask.has("open") { ask.copy_at("open") } else { ask.copy_at("show") }
+            if shown is .Some(v) { ask.set("open", v.clone()); ask.set("show", v.clone()) }
+            let opened = told_status("open", d.browse_tab("open", ask)?)?
+            if target.is_null() || opened.lacks("tabId") { return opened }
+            told_status("navigate", d.browse(Wish { operation: "navigate", input: t3.orch.obj([("target", target)]), tab: opened.str_or("tabId", "") })?)?
+        }
+        "preview_navigate" => told_status("navigate", d.browse_tab("navigate", input)?)?
+        "preview_act" => {
+            if act_problem(input) is .Some(why) { fail bad_browse(why) }
+            let _ = d.browse_tab(input.str_or("action", ""), input)?
+            d.with_page(tab, t3.orch.J.Obj([]))
+        }
+        "preview_evaluate" => {
+            let value = d.browse_tab("evaluate", input)?
+            if value.text().len() > 64_000 { fail named("PreviewAutomationResultTooLargeError", "Preview automation evaluate produced a result larger than 64000 bytes.") }
+            d.with_page(tab, t3.orch.obj([("value", value)]))
+        }
+        "preview_wait_for" => {
+            let _ = d.browse_tab("waitFor", input)?
+            d.with_page(tab, t3.orch.J.Obj([]))
+        }
+        "preview_snapshot" => snapshot(d, input)?
+        _ => { let _ = d.browse(Wish { operation: "close", input: t3.orch.J.Obj([]), tab })?; t3.orch.J.Obj([]) }
+    }
+}
+
+const MOST_SNAPSHOT_BYTES: u64 = 20_000
+const FLOOR: u64 = 2_000
+
+fn half(n: u64) -> u64 { if n / 2 < FLOOR && n > FLOOR { FLOOR } else { n / 2 } }
+
+/// Cuts a page's text and outline to what an agent can take in, and says what is missing. Its logs go
+/// first, and the outline, which holds the references, last.
+priv fn fitted(page: t3.orch.J) -> (t3.orch.J, Vec<str>) {
+    let out = page.clone()
+    let omitted: Vec<str> = []
+    if page.str_or("url", "").len() > 2048 || page.str_or("title", "").len() > 2048 { omitted.push("url or title after 2048 characters") }
+    for k in ["url", "title"] { out.set(k, .Str(shortened(page.str_or(k, ""), 2048))) }
+    let words = page.str_or("visibleText", "")
+    let tree = page.str_or("accessibilityTree", "")
+    let logs: [str; 3] = ["actionTimeline", "networkEntries", "consoleEntries"]
+    for k in logs {
+        let all = members(page, k)
+        let kept = all[(if all.len() > 40 { all.len() - 40 } else { 0 })..].to_vec()
+        if kept.len() < all.len() { omitted.push("${all.len() - kept.len()} older $k") }
+        out.set(k, .Arr(kept))
+    }
+    let (w, t) = (std.num.min(words.len(), 8_000), std.num.min(tree.len(), 20_000))
+    loop {
+        out.set("visibleText", .Str(shortened(words, w)))
+        if !tree.is_empty() { out.set("accessibilityTree", .Str(shortened(tree, t))) }
+        if out.text().len() <= MOST_SNAPSHOT_BYTES { break }
+        let full = logs.find_index({ k => out.len_at(k) > 0 })
+        if full is .Some(i) {
+            omitted.push("${out.len_at(logs[i])} ${logs[i]}")
+            out.set(logs[i], .Arr([]))
+        } else if w > FLOOR { w = half(w) } else if t > FLOOR { t = half(t) } else if w > 0 { w = half(w) } else if t > 0 { t = half(t) } else { break }
+    }
+    if w < words.len() { omitted.push("visibleText after $w characters (use preview_evaluate for more)") }
+    if t < tree.len() { omitted.push("accessibilityTree after $t characters") }
+    (out, omitted)
+}
+
+/// The host of a page as part of a file's name.
+priv fn site_slug(url: str) -> str {
+    let (host, _) = web_parts(url) ?? return "site"
+    let out = ""
+    for c in host.chars() { if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_char(c) } else if !out.is_empty() && !out.ends_with("-") { out.push("-") } }
+    let short = out[0..std.num.min(out.len(), 40)].clone()
+    while short.ends_with("-") { short = short[0..short.len() - 1].clone() }
+    if short.is_empty() { "site" } else { short }
+}
+
+fn save_picture(d: Desk, url: str, png: Vec<u8>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let folder = t3.platform.join(d.home.paths.state_dir, "browser-artifacts")
+    let path = t3.platform.join(folder, "browser-screenshot-${site_slug(url)}-${t3.config.now_ms()}-${t3.config.uuid()[0..8]}.png")
+    let done: Result<(), std.sys.IoError> = try {
+        if !std.sys.Fs.exists(folder)? { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+        std.sys.Fs.write_atomic(path, png)?
+    }
+    if done.is_err() { fail named("PreviewScreenshotSaveError", "Could not save preview screenshot to $path.") }
+    path
+}
+
+fn said_text(text: str) -> t3.orch.J { t3.orch.obj([("type", .Str("text")), ("text", .Str(text.clone()))]) }
+
+/// Reads a page. The picture goes to the agent only when it asks, because it comes back with every
+/// later request to its model. The answer is a whole tool result, see [[write_answer]].
+fn snapshot(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let (image, save) = (input.is_true("includeImage"), input.is_true("save"))
+    let ask = input.clone()
+    for k in ["includeImage", "save"] { ask.remove(k) }
+    if save { ask.set("fullScreenshot", .Bool(true)) }
+    if !image && !save { ask.set("pixelsRequired", .Bool(false)) }
+    let page = d.browse_tab("snapshot", ask)?
+    let shot = field(page, "screenshot")
+    if page.str_at("url") is .None || shot.is_null() { fail named("PreviewAutomationMalformedResponseError", "The T3 Code app returned a malformed response for snapshot.") }
+    let data = shot.str_or("data", "")
+    if (image || save) && (data.is_empty() || !shot.is_str("mimeType", "image/png")) { fail bad_browse("Preview snapshot did not contain requested PNG pixels.") }
+    let url = page.str_or("url", "")
+    let short = shortened(url, 2048)
+    let path = ""
+    if save {
+        let whole = field(page, "fullScreenshot").str_or("data", data)
+        let png = std.enc.base64_decode_vec(std.bytes.of_str(whole), .Standard) catch { _ => fail bad_browse("Preview snapshot did not contain requested PNG pixels.") }
+        path = save_picture(d, url, png)?
+        if !image {
+            let saved = t3.orch.obj([("url", .Str(short)), ("screenshotPath", .Str(path))])
+            return t3.orch.obj([("content", .Arr([said_text(saved.text())])), ("structuredContent", saved)])
+        }
+    }
+    page.remove("fullScreenshot")
+    let size = t3.orch.obj([("mimeType", .Str("image/png"))])
+    for k in ["width", "height"] { size.set(k, field(shot, k)) }
+    page.set("screenshot", size)
+    if !path.is_empty() { page.set("screenshotPath", .Str(path)) }
+    let (shown, omitted) = fitted(page)
+    let content: Vec<t3.orch.J> = [said_text(t3.orch.obj([("url", .Str(short))]).text()), said_text(shown.text())]
+    if !omitted.is_empty() {
+        content.push(said_text("Snapshot text was bounded. Omitted: ${std.text.join(omitted, "; ")}."))
+        let missing: Vec<t3.orch.J> = []
+        for o in omitted { missing.push(.Str(o.clone())) }
+        shown.set("omitted", .Arr(missing))
+    }
+    if image { content.push(t3.orch.obj([("type", .Str("image")), ("data", .Str(data)), ("mimeType", .Str("image/png"))])) }
+    t3.orch.obj([("content", .Arr(content)), ("structuredContent", shown)])
+}
+
+priv fn act_told(text: str) -> Option<str> { act_problem(t3.orch.J.stored(text)) }
+
+test "an action says what it lacks" {
+    assert act_told(r#"{"action":"click","locator":"aria-ref=e1"}"#) is .None && act_told(r#"{"action":"click","x":1,"y":2}"#) is .None && act_told(r#"{"action":"scroll","deltaY":9}"#) is .None && act_told(r#"{"action":"press","key":"a","modifiers":["Shift"]}"#) is .None
+    assert act_told(r#"{"action":"click","x":1}"#) == .Some("Coordinates require both x and y.") && act_told(r#"{"action":"click"}"#) == .Some("Provide exactly one target.") && act_told(r#"{"action":"click","x":1,"y":2,"selector":"a"}"#) == .Some("Provide exactly one target.")
+    assert act_told(r#"{"action":"type","text":"","modifiers":[]}"#) == .Some("type does not take modifiers; only press does.") && act_told(r#"{"action":"scroll"}"#) == .Some("Provide deltaX or deltaY.") && act_told(r#"{"action":"press","key":"a","timeoutMs":60001}"#) is .Some(_)
+}
+
+test "a long page is cut, its references last" {
+    let long = ""
+    for _ in 0..3000 { long.push("abcdé ") }
+    let page = t3.orch.obj([("url", .Str("http://a")), ("title", .Str("A")), ("visibleText", .Str(long.clone())), ("accessibilityTree", .Str(long)), ("consoleEntries", .Arr([said_text("x")]))])
+    let (shown, omitted) = fitted(page)
+    assert shown.text().len() <= MOST_SNAPSHOT_BYTES && shown.len_at("consoleEntries") == 0 && omitted.len() == 3
+    assert shown.str_or("accessibilityTree", "").len() > shown.str_or("visibleText", "").len()
+    let (whole, none) = fitted(t3.orch.obj([("url", .Str("http://a")), ("title", .Str("A")), ("visibleText", .Str("hello"))]))
+    assert none.is_empty() && whole.is_str("visibleText", "hello") && !whole.has("accessibilityTree")
+}
+
+test "a picture is named after its site, and the switch of a project counts" {
+    assert site_slug("https://Example.com:80/x") == "example-com" && site_slug("http://127.0.0.1:3000") == "127-0-0-1" && site_slug("about:blank") == "site"
+    let settings = t3.orch.J.stored(r#"{"enableAgentBrowserAccess":true,"projectSettingsOverrides":{"p":{"enableAgentBrowserAccess":false},"q":{}}}"#)
+    assert may_browse(settings, "a") && may_browse(settings, "q") && !may_browse(settings, "p") && !may_browse(t3.orch.J.Null, "a")
+    assert browser_failure("click", t3.orch.obj([("_tag", .Str("x\"")), ("message", .Str("No"))])) == named("PreviewAutomationExecutionError", "Preview automation click failed: No")
+}

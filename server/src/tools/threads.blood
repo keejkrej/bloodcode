@@ -1,0 +1,538 @@
+/// `t3_thread_list`, `t3_thread_read` and `t3_thread_search`: what an agent may know of threads.
+namespace t3.tools
+
+/// The longest answer in bytes. A longer page ends early and says where to go on.
+const RESULT_BYTES: u64 = 30_000
+const ITEM_CHARS: i64 = 500
+const CUT_NOTE: str = "Some items are cut off (`textTruncated`). For the rest, raise `maxCharsPerItem`, or read again with that `itemId` and `textOffset=nextTextOffset`."
+
+/// How long a text is as JavaScript counts it, which is how the offsets of the original count.
+fn units(text: str) -> i64 {
+    let n: i64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b >= 240 { n += 2 } else if b < 128 || b >= 192 { n += 1 }
+    }
+    n
+}
+
+/// The byte where a unit begins. One inside a character counts as that character's begin, or with
+/// `up` as its end.
+fn byte_at(text: str, unit: i64, up: bool = false) -> u64 {
+    let n: i64 = 0
+    let i: u64 = 0
+    while i < text.len() && n < unit {
+        let b = text.byte(i)
+        let wide: i64 = if b >= 240 { 2 } else { 1 }
+        if n + wide > unit && !up { return i }
+        n += wide
+        i += if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
+    }
+    std.num.min(i, text.len())
+}
+
+/// A piece of a text, where it ends, and whether there is more.
+struct Page { from: u64, to: u64, end: i64, more: bool }
+
+fn page_of(text: str, offset: i64, limit: i64) -> Page {
+    let from = byte_at(text, offset)
+    let to = byte_at(text, offset + limit)
+    // A page of one unit still holds a character of two.
+    if to == from && from < text.len() { to = byte_at(text, offset + limit, true) }
+    Page { from, to, end: if to < text.len() || from < to { units(text[0..to]) } else { offset + limit }, more: to < text.len() }
+}
+
+test "pages of a text count as JavaScript does and never cut a character" {
+    let p = page_of("aé🍞b", 0, 3)
+    assert units("aé🍞b") == 5 && p.end == 2 && p.more && "aé🍞b"[p.from..p.to] == "aé"
+    let q = page_of("aé🍞b", 2, 1)
+    assert "aé🍞b"[q.from..q.to] == "🍞" && q.end == 4 && q.more
+    let r = page_of("aé🍞b", 4, 10)
+    assert "aé🍞b"[r.from..r.to] == "b" && !r.more
+    assert page_of("ab", 9, 5).from == 2 && !page_of("ab", 9, 5).more
+}
+
+/// Whether a thread shows an agent its provider runs itself, which takes no messages.
+fn is_read_only(thread: t3.orch.J) -> bool { (thread.copy_at("lineage") ?? t3.orch.J.Null).is_str("relationshipToParent", "subagent") && thread.is_str("creationSource", "provider") }
+
+/// The parts of a thread the list and the reader word alike.
+fn is_snoozed(t: t3.orch.J, now: i64) -> bool { if t3.orch.parse_iso(t.str_or("snoozedUntil", "")) is .Some(until) { until > now } else { false } }
+
+fn work_of(shell: t3.orch.J) -> Vec<t3.orch.J> {
+    let out: Vec<t3.orch.J> = []
+    for task in members(shell, "pendingBackgroundTasks") {
+        let one = t3.orch.J.Obj([])
+        for key in ["taskId", "runId", "kind", "description", "awaited"] { if task.copy_at(key) is .Some(v) { one.set(key, v) } }
+        let about = task.str_or("description", "")
+        if units(about) > ITEM_CHARS { one.set("description", .Str("${about[0..byte_at(about, ITEM_CHARS - 3)].trim_end()}...")) }
+        if task.is_str("kind", "subagent") { if task.copy_at("childThreadId") is .Some(child) { one.set("childThreadId", child) } }
+        out.push(one)
+    }
+    out
+}
+
+/// What the thread is doing. Work somebody waits for keeps it going after its turn.
+fn status_of(shell: t3.orch.J) -> str {
+    if shell.str_at("activityRunStatus") is .Some(s) { return s }
+    let status = shell.str_or("status", "idle")
+    if status != "failed" && members(shell, "pendingBackgroundTasks").any({ t => t.is_true("awaited") || !(t.str_or("kind", "") is "command" | "monitor") }) { return "waiting" }
+    status
+}
+
+/// How many pull requests a listed thread shows.
+const SHOWN_PULL_REQUESTS: u64 = 5
+
+fn link_state(l: t3.orch.J) -> str { (l.copy_at("snapshot") ?? t3.orch.J.Null).str_or("state", "") }
+fn link_moved(l: t3.orch.J) -> i64 { t3.orch.parse_iso((l.copy_at("snapshot") ?? t3.orch.J.Null).str_at("updatedAt") ?? l.str_or("linkedAt", "")) ?? 0i64 }
+
+fn pull_requests(shell: t3.orch.J) -> (Vec<t3.orch.J>, i64, i64) {
+    let seen = members(shell, "pullRequests").filter({ l => !l.is_str("source", "stack-dismissed") })
+    let open = seen.filter({ l => !(link_state(l) is "merged" | "closed") })
+    open.sort_by({ a, b => if a.lacks("watch") != b.lacks("watch") { if b.lacks("watch") { .Less } else { .Greater } } else { link_moved(b).cmp(link_moved(a)) } })
+    let shown: Vec<t3.orch.J> = []
+    for l in open {
+        if shown.len() == SHOWN_PULL_REQUESTS { break }
+        let watch = l.copy_at("watch") ?? t3.orch.J.Null
+        shown.push(t3.orch.obj([("host", .Str(std.text.lower(l.str_or("host", "")))), ("repository", l.copy_at("repository") ?? .Null), ("number", l.copy_at("number") ?? .Null), ("url", l.copy_at("url") ?? .Null),
+            ("source", l.copy_at("source") ?? .Null), ("state", (l.copy_at("snapshot") ?? t3.orch.J.Null).copy_at("state") ?? .Null), ("watching", .Bool(!watch.is_null())), ("watchStartedAt", watch.copy_at("startedAt") ?? .Null)]))
+    }
+    (shown, seen.len().to_i64(), open.len().to_i64())
+}
+
+fn list_row(d: Desk, shell: t3.orch.J, now: i64) -> t3.orch.J {
+    let id = shell.str_or("id", "")
+    let model = shell.copy_at("modelSelection") ?? t3.orch.J.Null
+    let line = shell.copy_at("lineage") ?? t3.orch.J.Null
+    let (shown, all, open) = pull_requests(shell)
+    let snoozed = is_snoozed(shell, now)
+    let out = t3.orch.obj([("threadId", .Str(id.clone())), ("projectId", shell.copy_at("projectId") ?? .Null), ("title", shell.copy_at("title") ?? .Null), ("link", .Str(d.link(id, shell.str_or("title", "")))),
+        ("createdBy", shell.copy_at("createdBy") ?? .Null), ("creationSource", shell.copy_at("creationSource") ?? .Null), ("status", .Str(status_of(shell))), ("latestRunId", shell.copy_at("latestRunId") ?? .Null),
+        ("providerInstanceId", model.copy_at("instanceId") ?? .Null), ("model", model.copy_at("model") ?? .Null), ("runtimeMode", shell.copy_at("runtimeMode") ?? .Null), ("interactionMode", shell.copy_at("interactionMode") ?? .Null),
+        ("linkedPullRequest", shell.copy_at("linkedPullRequest") ?? .Null), ("pullRequests", .Arr(shown)), ("pullRequestCount", t3.orch.J.int(all)), ("openPullRequestCount", t3.orch.J.int(open)),
+        ("settled", .Bool(shell.is_str("settledOverride", "settled"))), ("settledAt", shell.copy_at("settledAt") ?? .Null), ("snoozed", .Bool(snoozed)), ("snoozedUntil", if snoozed { shell.copy_at("snoozedUntil") ?? .Null } else { .Null }),
+        ("pinned", .Bool(!shell.lacks("pinnedAt"))), ("blockedOnThreadWait", .Bool(shell.is_true("blockedOnThreadWait"))), ("pendingBackgroundTasks", .Arr(work_of(shell))), ("waitingForInput", .Bool(!shell.lacks("pendingRuntimeRequest"))),
+        ("parentThreadId", line.copy_at("parentThreadId") ?? .Null), ("relationshipToParent", line.copy_at("relationshipToParent") ?? .Null)])
+    if is_read_only(shell) { out.set("readOnly", .Bool(true)) }
+    for key in ["delegatedFrom", "archivedAt"] { if !shell.lacks(key) { out.set(key, shell.copy_at(key) ?? .Null) } }
+    out.set("itemCount", shell.copy_at("visibleItemCount") ?? .Null)
+    for key in ["createdAt", "updatedAt"] { out.set(key, shell.copy_at(key) ?? .Null) }
+    out
+}
+
+fn Desk.shells(d: Desk, ids: Vec<str>) -> Vec<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
+    if ids.len() == 0 { return [] }
+    let found = t3.orch.read_shells_of(d.db, ids) catch { e => fail unreadable(e) }
+    let out: Vec<t3.orch.J> = []
+    for id in ids { for s in found { if s.is_str("id", id) { out.push(s.clone()) } } }
+    out
+}
+
+/// The project a call means: the one it names, which must exist, or the caller's own.
+fn Desk.project_of(d: Desk, me: t3.orch.J, given: Option<str>) -> str needs { sqlite.Raw } fails { Failure } {
+    let id = if given is .Some(named) { named.clone() } else { me.str_or("projectId", "") }
+    if given.is_some() && d.project(id)?.is_null() { fail wrong("invalid_request", "Project $id was not found.") }
+    id
+}
+
+/// The id a launch with this key gives its thread, so that a repeat finds it.
+fn Desk.launch_id(d: Desk, key: str) -> str { "mcp:launch:${hash_of(t3.orch.J.Arr([.Str(d.caller.thread.clone()), .Str(key.clone())]).text())}" }
+
+/// `t3_thread_list`.
+fn thread_list(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Clock } fails { Failure } {
+    let me = d.me()?
+    let all = input.is_true("allProjects")
+    let project = if all { "" } else { d.project_of(me, input.str_at("projectId"))? }
+    let now = t3.config.now_ms()
+    let archived = input.is_true("archived")
+    let statuses = strings_at(input, "statuses")
+    let params: Vec<sqlite.Val> = [.Text(project.clone()), .Text(if input.str_at("clientRequestId") is .Some(key) { d.launch_id(key) } else { "" })]
+    let found = d.rows("""
+        SELECT thread_id, title, json_extract(payload_json, '$$.settledOverride') IS 'settled', json_extract(payload_json, '$$.snoozedUntil')
+        FROM orchestration_v2_projection_threads
+        WHERE deleted_at IS NULL AND archived_at IS ${if archived { "NOT NULL" } else { "NULL" }} AND (?1 = '' OR project_id = ?1) AND (?2 = '' OR thread_id = ?2)
+          ${if input.get("includeSubagents") is .Some(.Bool(false)) { "AND json_extract(payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent'" } else { "" }}
+        ORDER BY updated_at DESC, rowid DESC
+        """, params)?
+    let ids: Vec<str> = []
+    let words = std.text.lower(input.str_or("titleContains", ""))
+    let settled = if input.get("settled") is .Some(.Bool(b)) { if b { 1 } else { 0 } } else { -1i64 }
+    let snoozed = if input.get("snoozed") is .Some(.Bool(b)) { if b { 1 } else { 0 } } else { -1i64 }
+    for r in found {
+        let asleep = (t3.orch.parse_iso(r[3].opt_text() ?? "") ?? 0i64) > now
+        if (settled >= 0 && r[2].int() != settled) || (snoozed >= 0 && asleep != (snoozed == 1)) || !std.text.lower(r[1].text()).contains(words) { continue }
+        ids.push(r[0].text())
+    }
+    let from = std.num.max(input.int_at("cursor") ?? 0i64, 0i64).to_u64()
+    let limit = std.num.min(std.num.max(input.int_at("limit") ?? 10i64, 1i64), 1000i64).to_u64()
+    if statuses.len() > 0 {
+        // What a thread is doing is only known from everything about it.
+        let kept: Vec<str> = []
+        for s in d.shells(ids)? { if statuses.contains(status_of(s)) { kept.push(s.str_or("id", "")) } }
+        ids = kept
+    }
+    let page: Vec<str> = []
+    for i in 0..ids.len() { if i >= from && i < from + limit { page.push(ids[i].clone()) } }
+    let head = t3.orch.obj([("projectId", if all { .Null } else { .Str(project) }), ("currentThreadId", .Str(d.caller.thread.clone())), ("threads", .Arr([])), ("nextCursor", .Null), ("total", t3.orch.J.int(ids.len().to_i64()))])
+    let rows: Vec<t3.orch.J> = []
+    let size = head.text().len() + 20
+    let next = from + limit
+    for s in d.shells(page)? {
+        let row = list_row(d, s, now)
+        size += row.text().len() + 1
+        if rows.len() > 0 && size > RESULT_BYTES {
+            for i in 0..page.len() { if s.is_str("id", page[i]) { next = from + i } }
+            break
+        }
+        rows.push(row)
+    }
+    head.set("threads", .Arr(rows))
+    if next < ids.len() { head.set("nextCursor", t3.orch.J.int(next.to_i64())) }
+    head
+}
+
+fn lines(parts: Vec<Option<str>>) -> str {
+    let out: Vec<str> = []
+    for p in parts { if p is .Some(s) { out.push(s.clone()) } }
+    std.text.join(out, "\n")
+}
+
+fn field(item: t3.orch.J, key: str) -> t3.orch.J { item.copy_at(key) ?? t3.orch.J.Null }
+
+/// The fields of an item by these names, as far as it has them.
+fn picked(item: t3.orch.J, keys: Vec<str>) -> t3.orch.J {
+    let out = t3.orch.J.Obj([])
+    for k in keys { if item.copy_at(k) is .Some(v) { out.set(k, v) } }
+    out
+}
+
+/// What an agent reads of a transcript row, as the original words each kind.
+fn words_of(item: t3.orch.J) -> Option<str> {
+    .Some(match item.str_or("type", "") {
+        "notification" => lines([item.str_at("summary"), item.str_at("detail")])
+        "user_message" | "assistant_message" | "reasoning" => item.str_or("text", "")
+        "proposed_plan" => item.str_or("markdown", "")
+        "todo_list" => {
+            let out: Vec<Option<str>> = [item.str_at("explanation")]
+            for s in members(item, "steps") { out.push(.Some("[${s.str_or("status", "")}] ${s.str_or("text", "")}")) }
+            lines(out)
+        }
+        "user_input_request" => if field(item, "questionAnswer").is_null() { field(item, "questions").text() } else {
+            let out = t3.orch.obj([("answers", field(item, "questionAnswer").copy_at("answers") ?? .Null)])
+            if field(item, "questionAnswer").len_at("attachmentsByQuestionId") > 0 { out.set("attachmentsByQuestionId", field(item, "questionAnswer").copy_at("attachmentsByQuestionId") ?? .Null) }
+            out.set("questions", field(item, "questions"))
+            out.text()
+        }
+        "file_change" => {
+            let count = if item.lacks("additions") && item.lacks("deletions") { Option<str>.None } else { Option.Some("+${item.int_at("additions") ?? 0} -${item.int_at("deletions") ?? 0}") }
+            lines([item.str_at("fileName"), count, if item.str_at("diffStr") is .Some(d) { Option.Some(d.clone()) } else { item.str_at("newStr") }])
+        }
+        "command_execution" => lines([.Some("$$ ${item.str_or("input", "")}"), item.str_at("output")])
+        "file_search" => picked(item, ["pattern", "results"]).text()
+        "web_search" => picked(item, ["patterns", "results"]).text()
+        "approval_request" => lines([.Some(item.str_at("prompt") ?? item.str_or("requestKind", "")), item.str_at("reason")])
+        "checkpoint" => field(item, "files").text()
+        "run_interrupt_request" | "run_interrupt_result" | "system_notice" => item.str_or("message", "")
+        "error" => field(item, "failure").str_or("message", "")
+        "compaction" => return item.str_at("summary")
+        "handoff" => item.str_at("summary") ?? "${item.str_or("strategy", "")} handoff to ${item.str_or("toProviderInstanceId", "")}"
+        "fork" => "Forked to thread ${item.str_or("targetThreadId", "")}."
+        "thread_created" => "Created thread ${item.str_or("targetThreadId", "")} with ${item.str_or("targetProviderInstanceId", "")} (${item.str_or("targetModel", "")})."
+        "secret_request" => "Asked the user for ${item.str_or("label", "")}: ${item.str_or("secretStatus", "")}."
+        "subagent" => item.str_at("result") ?? item.str_at("progress") ?? item.str_or("prompt", "")
+        "dynamic_tool" => {
+            let shown = t3.orch.obj([("toolName", field(item, "toolName"))])
+            if item.copy_at("input") is .Some(i) { shown.set("input", without_secret(i)) }
+            for k in ["output", "outputExpired"] { if item.copy_at(k) is .Some(v) { shown.set(k, v) } }
+            shown.text()
+        }
+        _ => return .None
+    })
+}
+
+const WITHHELD: str = "[withheld]"
+
+/// A schedule without the key its web hook is signed with.
+fn without_secret(input: t3.orch.J) -> t3.orch.J {
+    let schedule = input.copy_at("schedule") ?? t3.orch.J.Null
+    let signature = schedule.copy_at("signature") ?? t3.orch.J.Null
+    if signature.str_at("secret").is_none() { return input.clone() }
+    let out = input.clone()
+    signature.set("secret", .Str(WITHHELD))
+    schedule.set("signature", signature)
+    out.set("schedule", schedule)
+    out
+}
+
+/// Hides the last part of web hook addresses, which is all it takes to start their schedule.
+fn without_hook_keys(text: str) -> str {
+    if !text.contains("/hooks") { return text.clone() }
+    let out = ""
+    let rest = text.clone()
+    while (try std.text.find(rest, "/hooks")) is .Ok(at) {
+        let end = at + 6
+        out.push(rest[0..end])
+        rest = rest[end..rest.len()].clone()
+        // Then come a slash, a name, a slash and the key. Quoted JSON puts backslashes before a slash.
+        let i: u64 = 0
+        let slashes: u64 = 0
+        let wanted: u64 = if out.ends_with("/v1/hooks") || out.ends_with("\\/hooks") { 3 } else { 2 }
+        while i < rest.len() && slashes < wanted {
+            let b = rest.byte(i)
+            if b == '/' { slashes += 1 } else if b <= 32 || b == 34 || b == 39 { break }
+            i += 1
+        }
+        if slashes < wanted { continue }
+        let from = i
+        while i < rest.len() && (is_key_byte(rest.byte(i)) || rest.byte(i) == '%') { i += 1 }
+        out.push(rest[0..from])
+        if i > from { out.push(WITHHELD) }
+        rest = rest[i..rest.len()].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn is_key_byte(b: u8) -> bool { (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95 }
+
+test "the key of a web hook is not shown" {
+    assert without_hook_keys("at https://x.dev/api/hooks/daily/aB3-_x now") == "at https://x.dev/api/hooks/daily/[withheld] now"
+    assert without_hook_keys("https://x.dev/v1/hooks/0123456789abcdef/name/key%20\"") == "https://x.dev/v1/hooks/0123456789abcdef/name/[withheld]\""
+    assert without_hook_keys("src/hooks and /hooks/") == "src/hooks and /hooks/"
+}
+
+/// One row as the agent gets it. `keep` is the most units of text it may take.
+fn timeline_item(at: t3.orch.TimelineRow, item: t3.orch.J, message: t3.orch.J, offset: i64, keep: i64) -> t3.orch.J {
+    let said = words_of(item)
+    let text = without_hook_keys(said ?? "")
+    let p = page_of(text, offset, keep)
+    let out = t3.orch.obj([("position", t3.orch.J.int(at.position)), ("visibility", .Str(at.visibility.clone())), ("sourceThreadId", .Str(at.thread.clone())), ("itemId", .Str(at.item.clone()))])
+    if at.kind == "subagent" { out.set("subagentId", item.copy_at("subagentId") ?? .Null) }
+    let is_message = at.kind == "user_message" || at.kind == "assistant_message"
+    out.set("runId", item.copy_at("runId") ?? .Null)
+    out.set("messageId", if is_message { item.copy_at("messageId") ?? .Null } else { .Null })
+    out.set("createdBy", if message.has("idleCompaction") { .Str("system") } else { message.copy_at("createdBy") ?? .Null })
+    out.set("creationSource", message.copy_at("creationSource") ?? .Null)
+    if message.copy_at("senderThreadId") is .Some(from) { out.set("senderThreadId", from) }
+    out.set("type", .Str(at.kind.clone()))
+    if at.kind == "file_change" { if file_operation(item) is .Some(what) { out.set("fileOperation", what) } }
+    out.set("status", item.copy_at("status") ?? .Null)
+    let title = item.copy_at("title") ?? t3.orch.J.Null
+    if title is .Str(s) { if s.len() > 2000 { title = .Str(clipped(s, 2000)) } }
+    out.set("title", title)
+    if at.kind == "command_execution" && offset == 0 { if item.str_at("description") is .Some(why) {
+        let shown = without_hook_keys(why)
+        let first = page_of(shown, 0, keep)
+        out.set("commandDescription", .Str(shown[0..first.to].clone()))
+        if first.more { out.set("commandDescriptionTruncated", .Bool(true)) }
+    } }
+    out.set("text", if said is .Some(_) { .Str(text[p.from..p.to].clone()) } else { .Null })
+    if at.kind == "command_execution" {
+        // The command and what it printed once more, apart.
+        let split = std.num.min(2 + without_hook_keys(item.str_or("input", "")).len(), text.len())
+        let first = std.num.min(std.num.max(p.from, 2u64), split)
+        out.set("commandInput", .Str(text[first..std.num.max(std.num.min(p.to, split), first)].clone()))
+        if item.str_at("output").is_some() && p.to > split { out.set("commandOutput", .Str(text[std.num.min(std.num.max(p.from, split + 1), p.to)..p.to].clone())) }
+    }
+    out.set("textTruncated", .Bool(p.more))
+    if p.more { out.set("nextTextOffset", t3.orch.J.int(p.end)) }
+    out.set("updatedAt", item.copy_at("updatedAt") ?? .Null)
+    out
+}
+
+fn file_operation(item: t3.orch.J) -> Option<t3.orch.J> {
+    let changes = members(item, "changes")
+    if changes.len() == 0 { return item.copy_at("operation") }
+    if changes.len() > 1 { return .None }
+    let c = changes[0].clone()
+    .Some(.Str(match c.str_or("operation", "") {
+        "add" | "added" | "create" => "create"
+        "modify" | "modified" | "update" | "edit" => if !c.str_or("oldPath", "").is_empty() && !c.is_str("path", c.str_or("oldPath", "")) { "move" } else { "edit" }
+        "delete" | "deleted" => "delete"
+        "move" => "move"
+        _ => return .None
+    }))
+}
+
+/// A thread by the id an agent gave, whose link is often passed instead.
+fn Desk.readable(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let found = d.thread(id)?
+    if !found.is_null() { return found }
+    if id.starts_with("t3-thread://") || id.contains("](t3-thread://") {
+        let parts = std.text.split(id, "/")
+        let last = parts[parts.len() - 1].replace(")", "").replace(">", "")
+        fail wrong("thread_not_found", "`$id` is a thread link, not a thread id. Pass `$last` instead.")
+    }
+    fail wrong("thread_not_found", "Thread $id is no longer available.")
+}
+
+fn run_json(d: Desk, thread: str, run: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let model = run.copy_at("modelSelection") ?? t3.orch.J.Null
+    let out = t3.orch.obj([("runId", run.copy_at("id") ?? .Null), ("ordinal", run.copy_at("ordinal") ?? .Null), ("status", run.copy_at("status") ?? .Null), ("providerInstanceId", model.copy_at("instanceId") ?? .Null), ("model", model.copy_at("model") ?? .Null)])
+    let turn = d.record("provider_turns", thread, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])?
+    if turn.str_at("model") is .Some(ran) { out.set("executedModel", .Str(ran)) }
+    for key in ["requestedAt", "startedAt", "completedAt"] { out.set(key, run.copy_at(key) ?? .Null) }
+    out
+}
+
+fn take_fields(mut to: t3.orch.J, from: t3.orch.J, keys: Vec<str>) { for k in keys { to.set(k, from.copy_at(k) ?? .Null) } }
+
+/// The head of a read: the thread without its transcript.
+fn detail(d: Desk, thread: t3.orch.J, shell: t3.orch.J, runs: i64, items: i64, first: bool, now: i64) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let id = thread.str_or("id", "")
+    let row = list_row(d, shell, now)
+    let out = t3.orch.J.Obj([])
+    take_fields(mut out, row, ["threadId", "projectId", "title", "link", "createdBy", "creationSource", "status", "latestRunId"])
+    let active = shell.copy_at("activeRunId") ?? t3.orch.J.Null
+    if active.is_null() && shell.is_str("activityRunStatus", "waiting") {
+        active = if shell.is_str("status", "waiting") { shell.copy_at("latestRunId") ?? .Null } else { d.record("runs", id, "status = 'waiting'", [])?.copy_at("id") ?? .Null }
+    }
+    out.set("activeRunId", active)
+    take_fields(mut out, row, ["providerInstanceId", "model", "runtimeMode", "interactionMode", "linkedPullRequest"])
+    if (row.int_at("pullRequestCount") ?? 0) > 0 {
+        if first && (row.int_at("openPullRequestCount") ?? 0) > 0 { take_fields(mut out, row, ["pullRequests", "pullRequestCount", "openPullRequestCount"]) } else { take_fields(mut out, row, ["pullRequestCount"]) }
+    }
+    let naming = thread.copy_at("titleRegeneration") ?? t3.orch.J.Null
+    out.set("titleRegeneration", if naming.is_null() { .Null } else { t3.orch.obj([("requestId", naming.copy_at("requestId") ?? .Null), ("startedAt", naming.copy_at("startedAt") ?? .Null)]) })
+    if !thread.lacks("lastTitleRegeneration") { out.set("lastTitleRegeneration", thread.copy_at("lastTitleRegeneration") ?? .Null) }
+    for key in ["branch", "worktreePath"] { out.set(key, thread.copy_at(key) ?? .Null) }
+    take_fields(mut out, row, ["parentThreadId", "relationshipToParent"])
+    for key in ["readOnly", "delegatedFrom"] { if row.copy_at(key) is .Some(v) { out.set(key, v) } }
+    let pending = d.records("runtime_requests", id, "status = 'pending'", [])?
+    out.set("runCount", t3.orch.J.int(runs))
+    out.set("itemCount", t3.orch.J.int(items))
+    out.set("pendingRequestCount", t3.orch.J.int(pending.len().to_i64()))
+    let questions: Vec<t3.orch.J> = []
+    for r in pending { if r.is_str("kind", "user_input") { questions.push(r.copy_at("id") ?? .Null) } }
+    if questions.len() > 0 { out.set("pendingQuestionRequestIds", .Arr(questions)) }
+    out.set("archived", .Bool(!thread.lacks("archivedAt")))
+    take_fields(mut out, row, ["settled", "settledAt", "snoozed", "snoozedUntil"])
+    for key in ["pinned", "blockedOnThreadWait"] { if row.is_true(key) { out.set(key, .Bool(true)) } }
+    if row.len_at("pendingBackgroundTasks") > 0 { take_fields(mut out, row, ["pendingBackgroundTasks"]) }
+    take_fields(mut out, row, ["createdAt", "updatedAt"])
+    out
+}
+
+/// `t3_thread_read`.
+fn thread_read(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let me = d.me()?
+    let thread = d.readable(input.str_or("threadId", ""))?
+    let id = thread.str_or("id", "")
+    let all = t3.orch.read_timeline(d.db, id) catch { e => fail unreadable(e) }
+    let one = input.str_at("itemId")
+    let (after, before) = (input.int_at("afterPosition"), input.int_at("beforePosition"))
+    let activity = input.is_str("view", "activity")
+    let limit = std.num.min(std.num.max(input.int_at("limit") ?? 10i64, 1i64), 200i64).to_u64()
+    let newest = before.is_some() || after.is_none()
+    let low = after ?? -1
+    let high = before ?? 9_007_199_254_740_991
+    let view: Vec<t3.orch.TimelineRow> = []
+    for r in all { if (if one is .Some(want) { r.item == want } else { activity || r.kind is "user_message" | "assistant_message" | "proposed_plan" }) { view.push(r.clone()) } }
+    let fit = if one.is_some() { view.clone() } else { view.filter({ r => r.position > low && r.position < high }) }
+    let from: u64 = if newest && fit.len() > limit { fit.len() - limit } else { 0 }
+    let page: Vec<t3.orch.TimelineRow> = []
+    for i in from..fit.len() { if page.len() < limit { page.push(fit[i].clone()) } }
+    let more = if newest { view.len() > 0 && view[view.len() - 1].position >= high } else { fit.len() > page.len() }
+    let begins = if page.len() > 0 { page[0].position } else { low + 1 }
+    let earlier = view.len() > 0 && view[0].position < begins
+    let total = all.len().to_i64()
+    let first = after.is_none() && one.is_none() && (before.is_none() || high >= total)
+    let shells = d.shells([id.clone()])?
+    let runs = d.records("runs", id, "1 = 1", [])?
+    let head = detail(d, thread, if shells.len() > 0 { shells[0].clone() } else { thread.clone() }, runs.len().to_i64(), total, first, t3.config.now_ms())?
+    let shown = input.int_at("runLimit") ?? (if first { 1 } else { 0i64 })
+    let recent: Vec<t3.orch.J> = []
+    for i in 0..runs.len() { if recent.len().to_i64() < shown { recent.push(run_json(d, id, runs[runs.len() - 1 - i])?) } }
+    let out = t3.orch.obj([("thread", head), ("recentRuns", .Arr(recent))])
+    let spent = out.text().len() + CUT_NOTE.len() + 100
+    let budget = std.num.max(if spent < RESULT_BYTES { RESULT_BYTES - spent } else { 0u64 }, RESULT_BYTES / 2)
+    let keep = std.num.max(input.int_at("maxCharsPerItem") ?? ITEM_CHARS, 1i64)
+    let offset = if one.is_some() { std.num.max(input.int_at("textOffset") ?? 0i64, 0i64) } else { 0i64 }
+    let items: Vec<t3.orch.J> = []
+    let used: u64 = 0
+    for n in 0..page.len() {
+        let at = page[if newest { page.len() - 1 - n } else { n }].clone()
+        let item = if at.visibility == "synthetic" { at.body.clone() } else { d.record("turn_items", at.thread, "turn_item_id = ?2", [.Text(at.item.clone())])? }
+        let message = if at.kind is "user_message" | "assistant_message" { d.record("messages", at.thread, "message_id = ?2", [.Text(item.str_or("messageId", ""))])? } else { t3.orch.J.Null }
+        let row = timeline_item(at, item, message, offset, keep)
+        let size = row.text().len() + 1
+        if used + size > budget {
+            if items.len() > 0 { break }
+            // A single item that is too long is cut until it fits.
+            let less = std.num.min(keep, budget.to_i64())
+            while row.text().len() > budget && less > 1 {
+                less = less * 3 / 4
+                row = timeline_item(at, item, message, offset, less)
+            }
+        }
+        used += row.text().len() + 1
+        items.push(row)
+    }
+    let cut = items.len() < page.len()
+    if newest { items.reverse() }
+    told_of(d, me, id, items, runs)?
+    let last = if items.len() > 0 { items[items.len() - 1].copy_at("position") ?? t3.orch.J.Null } else { t3.orch.J.Null }
+    out.set("items", .Arr(items.clone()))
+    out.set("nextPosition", last)
+    out.set("hasMore", .Bool(more || (!newest && cut)))
+    if (earlier || (newest && cut)) && items.len() > 0 { out.set("earlierPosition", items[0].copy_at("position") ?? .Null) }
+    if items.any({ i => i.is_true("textTruncated") }) { out.set("note", .Str(CUT_NOTE)) }
+    out
+}
+
+/// Who reads the whole result of a task it gave out needs no message about it any more.
+fn told_of(d: Desk, me: t3.orch.J, child: str, items: Vec<t3.orch.J>, runs: Vec<t3.orch.J>) needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    for task in d.records("subagents", d.caller.thread, "child_thread_id = ?2 AND origin = 'app_owned' AND status IN ('completed', 'failed', 'cancelled', 'interrupted')", [.Text(child.clone())])? {
+        if (task.copy_at("completionDelivery") ?? t3.orch.J.Null).str_or("state", "") is "acknowledged" | "disposed" | "delivered" { continue }
+        let result = task.str_or("result", "")
+        let seen = items.any({ i => i.is_str("type", "assistant_message") && !i.is_true("textTruncated") && i.is_str("text", result) })
+        if !seen { continue }
+        // Reading is allowed when the agent's turn is over. Then it is told all the same.
+        let _ = try d.command("delegated_task.acknowledge", d.command_id("thread-read-acknowledge", .None), d.caller.thread, [("taskId", task.copy_at("id") ?? .Null), ("runId", d.record("runs", d.caller.thread, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?.copy_at("id") ?? .Null)])
+    }
+}
+
+/// `t3_thread_search`: threads whose names say it, then those where somebody said it.
+fn thread_search(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.me()?
+    let query = input.str_or("query", "")
+    let project = input.str_at("projectId") ?? me.str_or("projectId", "")
+    let limit = std.num.min(std.num.max(input.int_at("limit") ?? 10i64, 1i64), 50i64).to_u64()
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let phrase = std.text.join(words, " ")
+    // Best first: the title holds the phrase, the title holds every word, something else does.
+    let ranks: Vec<Vec<t3.orch.J>> = [[], [], []]
+    let titles: Map<str, str> = Map.new()
+    for r in d.rows("""
+        SELECT t.thread_id, t.title, COALESCE(json_extract(t.payload_json, '$$.branch'), ''), p.title,
+          COALESCE((SELECT group_concat('#' || json_extract(link.value, '$$.number') || ' ' || json_extract(link.value, '$$.repository'), ' ') FROM json_each(t.payload_json, '$$.pullRequests') AS link), '')
+        FROM orchestration_v2_projection_threads AS t JOIN projection_projects AS p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND p.deleted_at IS NULL AND t.project_id = ?1
+          AND json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent' AND json_extract(t.payload_json, '$$.lineage.sideChat') IS NOT 1
+        ORDER BY json_extract(t.payload_json, '$$.pinnedAt') IS NULL, json_extract(t.payload_json, '$$.settledOverride') IS 'settled', t.updated_at DESC
+        """, [.Text(project.clone())])? {
+        let (id, title) = (r[0].text(), r[1].text())
+        titles.insert(id.clone(), title.clone())
+        let low = std.text.lower(title)
+        let rest = std.text.lower("$title ${r[2].text()} ${r[3].text()} ${r[4].text()}")
+        if words.len() == 0 || !words.all({ w => rest.contains(w) }) { continue }
+        let rank: u64 = if low.contains(phrase) { 0 } else if words.all({ w => low.contains(w) }) { 1 } else { 2 }
+        ranks[rank].push(t3.orch.obj([("threadId", .Str(id.clone())), ("projectId", .Str(project.clone())), ("title", .Str(title.clone())), ("link", .Str(d.link(id, title))), ("source", .Str("title"))]))
+    }
+    let named: Vec<t3.orch.J> = []
+    for rank in ranks { for m in rank { named.push(m.clone()) } }
+    let answer = t3.orch.search_threads(d.db, query, .Arr([.Str(project.clone())]), 50) catch { e => fail unreadable(e) }
+    let spoken: Vec<t3.orch.J> = []
+    for m in members(answer, "matches") {
+        let id = m.str_or("threadId", "")
+        let .Some(title) = titles.lookup(id) else { continue }
+        if named.any({ n => n.is_str("threadId", id) }) { continue }
+        spoken.push(t3.orch.obj([("threadId", .Str(id.clone())), ("projectId", m.copy_at("projectId") ?? .Null), ("title", .Str(title.clone())), ("link", .Str(d.link(id, title))), ("source", m.copy_at("source") ?? .Null),
+            ("snippet", .Str(without_hook_keys(m.str_or("snippet", "")))), ("messageCreatedAt", m.copy_at("messageCreatedAt") ?? .Null)]))
+    }
+    // Some places stay for what was said.
+    let kept = limit - std.num.min(spoken.len(), limit / 5)
+    let out: Vec<t3.orch.J> = []
+    for m in named { if out.len() < kept { out.push(m.clone()) } }
+    for m in spoken { if out.len() < limit { out.push(m.clone()) } }
+    t3.orch.obj([("currentThreadId", .Str(d.caller.thread.clone())), ("matches", .Arr(out))])
+}

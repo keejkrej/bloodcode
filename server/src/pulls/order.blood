@@ -1,0 +1,102 @@
+/// Opens a pull request with words that the caller brings, as agents do.
+namespace t3.pulls
+
+/// `cwd` is the checkout whose branch gets the pull request. With `head` it is the worktree that has
+/// that branch checked out instead. `thread` is linked to it.
+pub struct Order {
+    pub cwd: str
+    pub project: str
+    pub thread: str = ""
+    pub title: str
+    pub body: str
+    pub base: Option<str> = .None
+    pub head: Option<str> = .None
+    pub draft: bool = false
+    pub private: bool = false
+    pub labels: Vec<str> = []
+}
+
+/// The pull request is open even when a later step failed: `labeled` is false when its labels could
+/// not be added, `not_drafted` says why it is no draft, and `hooks_skipped` that the repository has
+/// a hook for pushes that did not run.
+pub struct Ordered { pub opened: Opened, pub labeled: Option<bool> = .None, pub not_drafted: Option<str> = .None, pub hooks_skipped: bool = false }
+
+/// Finds the worktree that has a branch checked out.
+fn Pulls.worktree_of(p: Pulls, cwd: str, branch: str) -> str needs { std.sys.Process, std.sys.Fs } fails { t3.vcs.Refused } {
+    let g = p.git
+    if !t3.vcs.ref_exists(g, cwd, "refs/heads/$branch") { fail git_error("createPullRequest", cwd, "branch-missing", "This repository has no local branch $branch. Nothing was pushed.") }
+    let tree = t3.vcs.worktree_branches(g, cwd).lookup(branch) ?? fail git_error("createPullRequest", cwd, "branch-not-checked-out", "$branch is not checked out in any worktree of this repository. Nothing was pushed. Check it out in a worktree, then try again.")
+    // Git keeps the path of a worktree that was moved by hand, and anything may be there now.
+    let ours = common_of(g, cwd)
+    if ours is .None || ours != common_of(g, tree) { fail git_error("createPullRequest", cwd, "worktree-stale", "$tree, where Git lists $branch, is not a worktree of this repository now. Nothing was pushed. Run git worktree repair or prune, then try again.") }
+    tree.clone()
+}
+
+fn common_of(g: t3.vcs.Git, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let here = g.word(cwd, ["rev-parse", "--git-common-dir"]) ?? return .None
+    .Some(t3.vcs.real(if t3.platform.is_whole(here) { here } else { t3.platform.join(t3.vcs.real(cwd), here) }))
+}
+
+fn has_push_hook(g: t3.vcs.Git, cwd: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let path = g.word(cwd, ["rev-parse", "--git-path", "hooks/pre-push"]) ?? return false
+    (try std.sys.Fs.stat(if t3.platform.is_whole(path) { path } else { t3.platform.join(cwd, path) })).ok() is .Some(_)
+}
+
+/// Pushes the branch when GitHub lacks its commits, then opens its pull request once, or answers the
+/// one that is open already. Call it only for an explicit request, and never again after a failure:
+/// GitHub may have taken the first one.
+///
+/// The repository's own push hooks do not run, since nobody is here to approve them.
+pub fn Pulls.create_pull_request(p: Pulls, x: Order, out: std.sync.Sink<t3.core.Frame>) -> Ordered
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { t3.vcs.Refused } {
+    let op = "createPullRequest"
+    if x.private { fail git_error(op, x.cwd, "", "Private pull requests are not supported yet. Nothing was pushed.") }
+    if x.title.trim().is_empty() { fail git_error(op, x.cwd, "", "A pull request needs a title. Nothing was pushed.") }
+    let g = p.git
+    let cwd = if x.head is .Some(b) { p.worktree_of(x.cwd, b)? } else { x.cwd.clone() }
+    let state = g.remote_state(cwd)
+    let branch = state.branch.clone() ?? fail git_error(op, cwd, "detached-head", "Cannot create a pull request from detached HEAD.")
+    if x.head is .Some(b) && b != branch { fail git_error(op, cwd, "head-moved", "$b is no longer checked out at $cwd. No pull request was opened. Try again.") }
+    let target = g.push_target(cwd, branch)
+    let apart = if target is .Some(t) { t.elsewhere } else { false }
+    let sent: Option<Sent> = .None
+    let did = false
+    let skipped = false
+    if state.upstream is .None || state.ahead > 0 || apart {
+        p.check_head(op, cwd, branch)?
+        skipped = has_push_hook(g, cwd)
+        match (try g.push_with(cwd, .Some(branch.clone()), false)) {
+            .Ok(r) => {
+                did = r.pushed
+                if r.elsewhere is .Some((remote, name)) { sent = .Some(Sent { remote: remote.clone(), name: name.clone() }) }
+                if did { p.branch_changed(cwd) }
+            }
+            .Err(e) => fail git_error(op, cwd, "push-failed", "Could not push $branch: ${t3.provider.js.word(t3.provider.js.parse(e.json) ?? .Null, "detail") ?? e.message}")
+        }
+    }
+    let plan = p.plan(op, cwd, .Some(branch.clone()), sent, did, x.base.clone())?
+    let opened = if plan.found is .Some(f) { f.clone() } else { p.open(plan, x.title, x.body, x.draft, out)? }
+    p.link_opened(x.thread, "agent:${opened.number}", opened)
+    let done = Ordered { opened: opened.clone(), hooks_skipped: did && skipped }
+    if opened.number <= 0 {
+        if x.draft { done.not_drafted = .Some("The host does not list it yet.") }
+        if !x.labels.is_empty() { done.labeled = .Some(false) }
+        return done
+    }
+    let (repository, number) = parse_pull_url(opened.url) ?? return done
+    let ref = t3.provider.js.Obj.new()
+    ref.text("projectId", x.project)
+    ref.text("host", "github.com")
+    ref.text("repository", repository)
+    ref.int("number", number)
+    if x.draft && !(opened.draft ?? false) {
+        ref.text("action", "draft")
+        if p.call("pullRequests.runAction", t3.provider.js.parse(ref.done()) ?? .Null, out) is .Err(e) { done.not_drafted = .Some(t3.provider.js.word(t3.provider.js.parse(e) ?? .Null, "detail") ?? "GitHub refused it.") } else { done.opened.draft = .Some(true) }
+    }
+    if !x.labels.is_empty() {
+        ref.raw("labels", t3.provider.js.strings(x.labels))
+        ref.flag("applied", true)
+        done.labeled = .Some(p.call("pullRequests.setLabels", t3.provider.js.parse(ref.done()) ?? .Null, out) is .Ok(_))
+    }
+    done
+}

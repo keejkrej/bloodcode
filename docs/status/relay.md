@@ -27,12 +27,20 @@ Railway, and why `load` once lost an upload (`Error: aborted ... ECONNRESET`, 1 
   work without script. Its session cookie belongs to its own origin.
 - **All machines in one window** uses the web client's own `/pair?host=...` page. The machine that
   shows the window holds the tokens for the others, and the page says so by name.
+- **Two ways in, one at a time:** a secret key (`RELAY_KEY`) or an account with the sign-in service. The
+  relay keeps only a hash of the key, and a salted one beside the sessions. When that differs at the
+  start, or the way in changed, every session ends. With a key the owner's account is forgotten too.
+- Wrong keys are limited to 40 a minute from one address and 20 in ten seconds from all together. A
+  browser that signed in before carries a signed mark and has its own small allowance, so a flood
+  cannot keep its owner out.
+- Limits count the last address that the platform names, read from the head as it came. Visitors without
+  one count as a single visitor.
 - SQLite on the volume holds the owner, machines, keys, hashed sessions and activity.
 
 ## Checked
 
 `relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]` runs everything below on loopback, with fresh homes, a
-stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 32
+stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 37
 unit tests (`blood test 'relay.*' relay`).
 
 | Check | What it shows |
@@ -41,6 +49,7 @@ unit tests (`blood test 'relay.*' relay`).
 | `chat` | 50 MB up and down while an answer streams, then the connector and the relay cut. Clients come back and nothing is lost. Both servers. |
 | `window` | Two official servers in one window of headless Chrome, through the dashboard's buttons. |
 | `attacks` | Wrong state, replayed code, wrong user, stolen link code, a machine that imitates another, a page of a machine that uses the dashboard, smuggled requests, slow heads, forged and repeated asks, a relay with a changed key, `/mcp` unchanged, no secret in a log. |
+| `key` | Signing in with the key: wrong and short keys, keys in an address or from another page, floods, a changed key, both ways and back, one shared name, and the key in no log, file or page. |
 | `service` | Install, update and remove the background service, with a stand-in `launchctl`. |
 | `shared` | One machine without a domain of one's own. |
 | `load` | The table below. |
@@ -72,7 +81,7 @@ its edge treats bursts and long connections.
 ## Missing
 
 - Counts of running and waiting threads in the list.
-- Notifications, a passkey as a second lock, several users, and webhooks.
+- Notifications, a second factor, several users, and webhooks.
 - Connectors to download from the dashboard. They are built here and copied by hand.
 - TLS that ends on the machine, so that the relay could not read traffic.
 - With `approve on`, open sessions stay open, and the name of a waiting device comes from the relay.
