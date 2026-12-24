@@ -20,7 +20,7 @@ fresh test homes. Linux was not tried.
 | Written commit messages, and titles and bodies of pull requests | A stand-in for the CLIs that write them. When the text cannot be written, the action fails before it changes anything. |
 | Skills named in a message, and plain words around them | 40,008 made-up messages gave the same prompt parts as the original's code. |
 | A Claude model's options | A model runs with its own usual effort when none is chosen, and gets no option that it does not have. 2,560 choices equal the original's. |
-| Idle agents | A session without a turn closes after 30 minutes, but not while it has work that would end with it: a command or subagent in the background, a wake-up or a scheduled prompt of Claude's, or a program it started that listens on a port. That last one is looked at again each minute. A stand-in process with a short limit stayed exactly as long as its background command and its server ran; the messages are those the real Claude 2.1.357 sent. |
+| Idle agents | A session without a turn closes after the original's times: 2 minutes when the conversation can be resumed, 30 when it cannot. A Codex whose thread a client has open stays up to 8 minutes, unless its sign-in or its program changes. Nothing is closed while it has work that would end with it: a command or subagent in the background, a wake-up or a scheduled prompt of Claude's, or a program it started that listens on a port. `tools/idle-check.mjs` waits for the real two minutes with stand-ins: of 40 messages sent around the end, 19 went to the running process and 21 to one that resumed, and all were answered in their conversation. See "What closing an idle agent costs". |
 | What a turn used (`turnTokenUsage`) | Models, tokens of turns with added messages, and what subagents used beside it. 400 made-up Claude turns give the same as the original's function. Codex's models follow its settings and reroutes, in tests. |
 | Codex replaced by another version while a session runs | Seen with a copy of the real program: the session says so and the next turn starts a new one. |
 | Stop, with agents that an agent started | They stop too. Replays and stand-ins only. |
@@ -82,6 +82,7 @@ blood test server/src/provider        # also vcs, terminal, files
 node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]    # no model is called
 node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 node tools/claude-fork-check.mjs PATH/TO/t3 PORT     # a stand-in model
+node tools/idle-check.mjs PATH/TO/t3 PORT            # stand-ins; takes two and a half minutes
 node tools/pulls-write-check.mjs PATH/TO/t3 PORT     # a stand-in gh, which fails when it is missing
 node tools/pulls-watch-check.mjs PATH/TO/t3 PORT     # the same
 node tools/pulls-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT [NAME…]    # reads public GitHub
@@ -136,8 +137,26 @@ for each thread anyway. Twenty processes were ready within half a second.
 
 It is not worth building now. An own process keeps a crash, a stop that hangs, a changed setting and the thread's
 own credential away from other threads. Twenty sessions are also open only when twenty threads were used within the
-last 30 minutes. The official server closes an idle session that can be resumed after 2 minutes; doing the same
-would save most of this memory with a change of one number. Not measured: threads with a long history.
+last few minutes, see "Idle agents". Not measured: threads with a long history.
+
+## What closing an idle agent costs
+
+Time from sending a message to the first word of the answer, measured on 2026-12-24 with
+`tools/agent-check.mjs PATH/TO/t3 PORT both idle`: one trivial turn each, so the model's own time is in it and varies.
+
+| | New process | Running process | After a resume | Resume costs |
+| --- | --- | --- | --- | --- |
+| Claude Code 2.1.357, Haiku | 2.1 s | 1.1 s | 2.8 s | 1.7 s |
+| Codex, gpt-6-luna | 3.2 s | 1.3 s | 3.4 s | 2.2 s |
+
+With the real Claude program in front of a stand-in model that answers at once, medians of five: 0.40 s, 0.17 s and
+1.04 s. So about 0.9 s of it is Claude Code itself. These conversations had one or two turns; a long one, or one
+with many MCP servers, was not measured and will take longer.
+
+How the time counts: it begins again with everything the agent or T3 Code does. After it, a process whose program
+still serves a port waits the whole time once more. A message that arrives while that is looked up keeps the process;
+one that arrives while the process ends waits for the next, which resumes. A session "cannot be resumed" here when
+the provider has not named it yet. The original goes by the provider, so there it is never true of Codex or Claude.
 
 ## Different on purpose
 
@@ -163,6 +182,7 @@ Providers:
 - Skills: a deleted worktree is not replaced by its project's folder, plugin names are compared without Unicode normalization, plugins named in Claude's `--settings` argument count for skills but not for commands, and the folder list is not sent along with the server's config.
 - Names: no context from a linked GitHub issue, no new title on request or for a fork, and no other provider when usage limits are reached. The guard does not watch the CLIs that make names; after a SIGKILL of the server they end by themselves.
 - A title given inside Claude with `/rename` does not become the thread's title. A command that Claude starts in the background has no live output, as in the original. Commands of its subagents are not shown at all, so they have none either.
+- After the network changed, the original closes an idle session before its next turn, so that the agent does not wait on a dead connection. This server does not.
 - On Windows, and on a Linux without `ps` and `lsof`, a server that an agent started does not keep its idle session open. A background command does.
 - Usage limits refresh only when providers are checked again, not after each turn.
 

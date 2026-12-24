@@ -108,7 +108,8 @@ const run = (args, hint) => {
 };
 // Its own packages come from its public repository through Git, as the lock file pins them.
 run(["pkg", "fetch"], "It needs Git and a way to github.com.");
-if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" ")], "");
+// What a tag calls "unix" needs a Unix shell, its signals or its services.
+if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" "), ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
 else {
   run(["--db", store, "build", "server", "-o", out], "It needs LLVM 16 or newer (clang, lld-link) and Visual Studio's C++ build tools; see docs/WINDOWS.md.");
   console.log(out);

@@ -4,6 +4,7 @@
 # approves only the exact command it asked for. Anything else is declined, stops the turn and fails
 # this check (rule 6 in docs/PLAN.md). It takes under a minute.
 # usage: chat_check.sh APP T3_PROGRAM PORT OUT_DIR     (source tools/dev-env.sh first)
+[ -n "${T3_STRICT:-}" ] || exec sh "$(dirname "$0")/strict.sh" "$0" "$@"
 set -eu
 APP=$1; T3=$2; PORT=$3; mkdir -p "$4"; OUT=$(cd "$4" && pwd)
 HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-chat
