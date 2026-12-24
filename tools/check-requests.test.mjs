@@ -1,7 +1,8 @@
 // No server, provider or shell is started here.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { answerRequests, supervised, waitForModel } from "./check-requests.mjs";
+import { answerRequests, supervised, waitForModel, watchTurn } from "./check-requests.mjs";
+import { boundedCall } from "./test-server.mjs";
 
 const echo = { kind: "old-codex", script: "APPROVE echo hi", cwd: "/test" };
 const card = { type: "approval_request", requestKind: "command", prompt: "echo hi\ncwd /test" };
@@ -113,4 +114,52 @@ test("monitoring ends after the model call and a successful dispatch on the supe
   assert.deepEqual(t.sent, []);
   await assert.rejects(start(t, { read: () => ({ ...t.p, thread: { id: "elsewhere" } }) }), /Cannot verify/);
   assert.equal(t.sent[0][1].threadId, "th");
+});
+
+test("short, early, steer and MCP dispatches decline unrelated approvals while waiting for a reply", async () => {
+  for (const phase of ["short", "early", "steer", "mcp"]) {
+    const t = trial(phase === "mcp" ? { ...card, prompt: "mcp__good__peek: {}" } : { ...card, prompt: "echo unexpected" });
+    const dispatched = phase === "early" ? Promise.all([stalled, stalled]) : stalled;
+    const options = { threadId: "th", dispatched, read: () => t.p, order: t.order, timeoutMs: 200 };
+    const run = phase === "short" ? waitForModel({ ...options, short: true }) : watchTurn({
+      ...options, ready: () => false, expected: () => phase === "mcp" ? {} : echo,
+    });
+    await assert.rejects(run, /Unexpected request/);
+    assert.deepEqual(t.sent.map(([tag, r]) => [tag, r.decision ?? r.holdQueue]), [["runtime-request.respond", "decline"], ["run.interrupt", true]]);
+  }
+});
+
+test("a missing MCP dispatch reply still stops the new run after earlier turns completed", async () => {
+  const t = trial();
+  t.p.runs[0].status = "completed";
+  t.p.runtimeRequests = [];
+  await assert.rejects(watchTurn({ threadId: "th", dispatched: stalled, read: () => t.p, order: t.order,
+    ready: () => true, ordinal: 2, timeoutMs: 20 }), /before the deadline/);
+  assert.deepEqual(t.sent, [["run.interrupt", { threadId: "th", runId: "run:thread:th:ordinal:2", holdQueue: true }]]);
+});
+
+test("a stalled steer cannot leave even a completed RPC read waiting forever", async () => {
+  const t = trial();
+  t.p.runtimeRequests = [];
+  await assert.rejects(watchTurn({ threadId: "th", dispatched: stalled, read: () => t.p, order: t.order,
+    ready: () => true, timeoutMs: 20 }), /before the deadline/);
+  assert.equal(t.sent.at(-1)[0], "run.interrupt");
+  await assert.rejects(watchTurn({ threadId: "th", dispatched: Promise.reject(new Error("lost")), read: () => t.p,
+    order: t.order, ready: () => true, timeoutMs: 200 }), /Dispatch failed/);
+  assert.equal(t.sent.length, 2);
+});
+
+test("timed RPC cancels and settles only the stalled request, including with a closed socket", async () => {
+  for (const closed of [true, false]) {
+    const sent = [];
+    const request = { tag: "message.dispatch", ended: stalled, stop() {
+      sent.push("interrupt");
+      if (closed) throw new Error("closed");
+    }, end(exit) { sent.push(exit._tag); } };
+    await assert.rejects(boundedCall(request, 15), /message.dispatch timed out/);
+    assert.deepEqual(sent, ["interrupt", "Failure"]);
+    assert.equal(await boundedCall({ ...request, ended: Promise.resolve("done") }, 15), "done");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(sent.length, 2);
+  }
 });

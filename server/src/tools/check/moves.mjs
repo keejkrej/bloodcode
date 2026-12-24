@@ -4,7 +4,7 @@
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createServer, request } from "node:http";
+import { relay } from "./handoff-relay.mjs";
 import { join } from "node:path";
 import { comparePairs } from "./pairs.mjs";
 import { mcp } from "./mcp.mjs";
@@ -34,31 +34,6 @@ const prepare = (place) => {
   mkdirSync(join(place.root, "wt"));
   return {};
 };
-
-/** Stands between the two machines. Of an import of a thread in `loses` the answer gets lost, in `eats` the call. */
-async function relay(to) {
-  const state = { loses: [], eats: [], seen: [] };
-  const server = createServer((ask, answer) => {
-    const parts = [];
-    ask.on("data", (d) => parts.push(d));
-    ask.on("end", () => {
-      const body = Buffer.concat(parts);
-      const moves = ask.url === "/mcp" && body.includes('"t3_thread_import"');
-      const title = moves && JSON.parse(body).params.arguments.title;
-      if (moves) state.seen.push(title);
-      if (state.eats.includes(title)) { ask.socket.destroy(); return; }
-      const on = request(`${to}${ask.url}`, { method: ask.method, headers: ask.headers }, (got) => {
-        if (state.loses.includes(title)) { got.resume(); got.on("end", () => ask.socket.destroy()); return; }
-        answer.writeHead(got.statusCode, got.headers);
-        got.pipe(answer);
-      });
-      on.on("error", () => ask.socket.destroy());
-      on.end(body);
-    });
-  });
-  await new Promise((done) => server.listen(0, "127.0.0.1", done));
-  return Object.assign(state, { url: `http://127.0.0.1:${server.address().port}`, close: () => { server.closeAllConnections(); server.close(); } });
-}
 
 const said = (e) => (e._tag === "Success" ? { value: e.value ?? null } : (e.cause?.map((c) => [c._tag, c.error?._tag, c.error?.reason, c.error?.message ?? c.defect]) ?? e));
 // The name of a move, its files and its times differ from run to run.

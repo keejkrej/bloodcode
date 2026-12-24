@@ -137,6 +137,35 @@ final class NetCheck {
         throw new AssertionError("missing " + what);
     }
 
+    private static final class Local implements Logout.Local {
+        final Keys keys;
+        String marker;
+        boolean write = true, canDelete = true;
+        Local(Keys keys) { this.keys = keys; }
+        public boolean mark(String origin) { if (write) marker = origin; return write; }
+        public boolean erase() { if (canDelete) keys.saved.clear(); return canDelete; }
+        public boolean finish() { marker = null; return true; }
+    }
+
+    private static void noticeQueue() {
+        NoticeQueue queue = new NoticeQueue();
+        NoticeQueue.Action tap = new NoticeQueue.Action("a", "m/tap", null, 0);
+        NoticeQueue.Action first = new NoticeQueue.Action("a", "m/one", "first", 1);
+        NoticeQueue.Action second = new NoticeQueue.Action("b", "n/two", "second", 2);
+        queue.add(tap);
+        queue.add(first);
+        queue.add(second);
+        check("two replies survive restoration even when a tap is waiting for a window",
+            queue.next(false) == first && queue.next(false) == second && queue.next(false) == null && queue.next(true) == tap);
+        queue.add(first);
+        queue.add(second);
+        queue.removed("a");
+        check("retiring a machine drops only its own notification actions", queue.next(true) == second && queue.next(true) == null);
+        queue.add(first);
+        queue.clear();
+        check("sign-out clears every unprocessed notification action", queue.next(true) == null);
+    }
+
     public static void main(String[] args) throws Exception {
         String origin = args[0];
         Net n = new Net();
@@ -145,6 +174,7 @@ final class NetCheck {
             catch (SSLHandshakeException expected) { check("an untrusted relay receives no request", true); }
             return;
         }
+        noticeQueue();
         for (String bad : List.of(origin.replace("https:", "http:"), origin + "/", origin + "#x", origin + "?x",
                 "https://u@host", "https://a:0", "https://a:99999", "https://host:0443", "https://host./"))
             try { new Net.Place(bad); throw new AssertionError("bad origin accepted"); } catch (Net.Refused expected) { }
@@ -164,6 +194,9 @@ final class NetCheck {
         check("a restored session renews with a fresh proof and lists four live machines", resumed.restored()
             && !keys.get(account).startsWith("0 ") && d.machines.size() == 4 && d.machines.stream().allMatch(m -> m.online));
         Directory.Machine first = d.machines.stream().filter(m -> m.name.equals("Box 0")).findFirst().orElseThrow();
+        check("the shared roster keeps the authenticated relay names", d.roster().stream().allMatch(row ->
+            Boolean.TRUE.equals(row.get("account")) && d.machines.stream().anyMatch(m ->
+                m.id.equals(row.get("id")) && m.name.equals(row.get("name")))));
         refused("a roster cannot redirect machine credentials elsewhere", () -> new Directory(origin, Map.of("machines",
             List.of(Map.of("name", "a", "id", "box", "environmentId", "a", "url", "https://foreign.test", "online", true)))));
         Map<String, Object> ask = Map.of("t", "thread", "what", "asks", "machine", first.label, "thread", "abc");
@@ -211,10 +244,22 @@ final class NetCheck {
         check("a resumed feed starts with a snapshot at the cursor", before.roster != null && before.seq == question.seq);
         Feed.Update cleared = nextThread(second, replay, "clear", first);
         check("a duplicate event cannot cause a second update", second.accept(Map.of("t", "thread", "seq", cleared.seq)) == null);
-        refused("a missed event forces a fresh connection", () -> second.accept(Map.of("t", "thread", "seq", cleared.seq + 2)));
-        control("done");
-        nextThread(second, replay, "done", first);
+        check("ordinary disconnects resume at the last processed event", Feed.resume(cleared.seq, new IOException()) == cleared.seq);
+        long after;
+        try {
+            second.accept(Map.of("t", "thread", "seq", cleared.seq + 2));
+            throw new AssertionError("an event gap went unnoticed");
+        } catch (IOException gap) { after = Feed.resume(cleared.seq, gap); }
+        check("a gap discards the cursor instead of repeating the same replay", after == -1);
         again.close();
+        Net fresh = new Net();
+        Net.Wire snapshot = resumed.feed(fresh, after);
+        Feed reset = new Feed(origin);
+        Feed.Update current = reset.accept(read(snapshot.next()));
+        check("a fresh snapshot follows the gap", current.roster != null && current.seq >= cleared.seq);
+        control("done");
+        nextThread(reset, snapshot, "done", first);
+        fresh.close();
         Delay late = new Delay();
         Keys other = new Keys();
         String another = login(origin, other);
@@ -223,9 +268,26 @@ final class NetCheck {
         check("a late browser exchange cannot sign back in after logout", other.saved.isEmpty() && !expired.restored());
         resumed.retire();
         refused("a retired account cannot use the saved session", () -> resumed.list(n, ""));
-        check("explicit sign-out revokes the relay session", resumed.revoke(n));
+        // The app died immediately after persisting the marker. Only revocation,
+        // never the normal session or machine routes, may resume on the next launch.
+        Local device = new Local(keys);
+        device.mark(origin);
+        check("interrupted sign-out blocks restoration even with an old origin",
+            Logout.remembered(origin, origin, null) && !Logout.remembered(origin, origin, device.marker));
+        Relay restarted = new Relay(origin, keys, NetCheck::read);
+        String result = Logout.run(device, restarted, origin.equals(device.marker), n);
+        check("restarted sign-out revokes the original grant and erases saved credentials",
+            result.isEmpty() && device.marker == null && keys.saved.isEmpty() && !restarted.restored());
         try { relay.list(n, ""); throw new AssertionError("old token accepted"); }
         catch (Relay.SignedOut expected) { check("a second instance sees revocation", true); }
+        device.write = false;
+        keys.keep(account, old);
+        check("a failed marker write erases the token immediately without claiming remote success",
+            Logout.REMOTE_ERROR.equals(Logout.run(device, new Relay(origin, keys, NetCheck::read), true, n)) && keys.saved.isEmpty());
+        device.write = true;
+        device.canDelete = false;
+        check("incomplete local erasure keeps the sign-out marker and reports a failure",
+            Logout.LOCAL_ERROR.equals(Logout.run(device, new Relay(origin, keys, NetCheck::read), false, n)) && device.marker != null);
         n.close();
     }
 }

@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connect } from "./client.mjs";
+import { reviewedQueue } from "./reviewed-queue.mjs";
 import { carries } from "./carries.mjs";
 import { rewinds } from "./rewinds.mjs";
 
@@ -49,6 +50,7 @@ const model = { instanceId: "claudeAgent", model: "claude-haiku-5-5" };
 const send = (id, text, more = {}) =>
   thread(id, { type: "message.dispatch", messageId: `m-${step + 1}`, text, attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" }, ...more });
 const read = async (id) => ok(await client.call("orchestration.getThreadProjection", { threadId: id }));
+const resume = async (id) => thread(id, { type: "queue.resume", ...await reviewedQueue(client, id) });
 const create = async (id, more = {}) =>
   ok(await thread(id, { type: "thread.create", createdBy: "user", creationSource: "web", projectId: "turns", title: id, modelSelection: model, runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null, ...more }));
 /** Speaks for the provider about one run. */
@@ -358,7 +360,7 @@ async function turns() {
     await settled("cut", (x) => x.runs.filter((r) => r.status === "completed").length === 2);
     await quiet();
     assert.equal((await read("cut")).runs.find((r) => r.status === "queued").queueHeld, true);
-    ok(await thread("cut", { type: "queue.resume" }));
+    ok(await resume("cut"));
     voice(await next("StartTurn", { thread: "cut", prompt: "after" })).say("TurnCompleted");
     await calm(await settled("cut", (x) => x.runs.every((r) => ["cancelled", "completed"].includes(r.status))));
     ok(await send("unsent", "read this"));
@@ -367,7 +369,7 @@ async function turns() {
     await settled("unsent", (x) => x.runs.some((r) => r.status === "completed"));
     await quiet();
     assert.equal((await read("unsent")).runs.find((r) => r.status === "queued").queueHeld, true);
-    ok(await thread("unsent", { type: "queue.resume" }));
+    ok(await resume("unsent"));
     const c2 = await next("StartTurn", { thread: "unsent", prompt: "never read" });
     voice(c2).say("TurnCompleted");
     await calm(await settled("unsent", (x) => x.runs.every((r) => r.status === "completed")));
@@ -392,7 +394,8 @@ async function turns() {
     assert.deepEqual(held.runs.map((r) => [r.status, r.userMessageId, r.queueHeld]).slice(1), [["queued", "unconfirmed", true]]);
     assert.equal(held.messages.filter((m) => m.id === "unconfirmed").length, 1);
     assert(held.turnItems.some((i) => i.title === "Message delivery not confirmed" && i.level === "warning"));
-    ok(await thread("late", { type: "queue.resume" }));
+    refused(await thread("late", { type: "queue.resume" }), /paused queue changed/);
+    ok(await resume("late"));
     const second = await next("StartTurn", { thread: "late", prompt: "unconfirmed" });
     voice(second).started();
     await settled("late", (p) => p.runs.some((r) => r.id === second.run && r.status === "running"));
@@ -404,8 +407,12 @@ async function turns() {
     assert.deepEqual(again.runs.map((r) => r.status), ["cancelled", "cancelled", "queued"]);
     assert.equal(waiting.queueHeld, true);
     assert.equal(again.messages.find((m) => m.id === "unconfirmed").runId, waiting.id);
+    const stale = await reviewedQueue(client, "late");
     ok(await thread("late", { type: "queued-run.edit", runId: waiting.id, text: "checked" }));
-    ok(await thread("late", { type: "queue.resume" }));
+    refused(await thread("late", { type: "queue.resume", ...stale }), /paused queue changed/);
+    await quiet();
+    assert.equal((await read("late")).runs.find((r) => r.id === waiting.id).queueHeld, true);
+    ok(await resume("late"));
     const third = await next("StartTurn", { thread: "late", prompt: "checked" });
     voice(third).say("MessageRead", { id: "unconfirmed" });
     voice(third).say("TurnCompleted");

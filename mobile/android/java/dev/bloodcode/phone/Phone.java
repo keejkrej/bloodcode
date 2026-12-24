@@ -42,8 +42,7 @@ public final class Phone extends Application {
     private String incoming;
     private Net exchange;
     private long generation;
-    private Alerts.Alert alert;
-    private String alertReply;
+    private final NoticeQueue actions = new NoticeQueue();
     private Photos.Picker picker;
     private int photoNumber;
 
@@ -64,12 +63,22 @@ public final class Phone extends Application {
 
     private String state() { return "state " + origin; }
     private String visit() { return "browser " + origin; }
-    private boolean remembered() { return !origin.isEmpty() && origin.equals(prefs.getString("origin", "")); }
+    private boolean remembered() {
+        return Logout.remembered(origin, prefs.getString("origin", ""), prefs.getString(Logout.MARKER, null));
+    }
 
     private void restore() {
         Photos.clear(this);
         try {
             Relay relay = new Relay(origin, vault, Json::read);
+            String ending = prefs.getString(Logout.MARKER, null);
+            if (ending != null) {
+                main.post(() -> {
+                    openApp(null);
+                    finishSignOut(relay, origin.equals(ending));
+                });
+                return;
+            }
             if (remembered() && relay.restored()) {
                 vault.publicKey();
                 String saved = vault.get(state());
@@ -87,12 +96,16 @@ public final class Phone extends Application {
         main.post(() -> loaded(null, null, null));
     }
 
-    private void loaded(Relay relay, String saved, Login login) {
+    private void openApp(String saved) {
         long now = System.currentTimeMillis();
         app = Native.open(utf8(saved == null ? "{}" : saved), TimeZone.getDefault().getOffset(now) / 60000, now);
-        pending = login;
         if (window == null) signal(Native.HIDDEN, 1);
         else window.bind(app);
+    }
+
+    private void loaded(Relay relay, String saved, Login login) {
+        openApp(saved);
+        pending = login;
         if (relay != null) signedIn(relay);
         else {
             boolean ended = remembered();
@@ -228,6 +241,8 @@ public final class Phone extends Application {
         account(1, "");
         storage.execute(() -> {
             try {
+                if (prefs.contains(Logout.MARKER) && (!vault.forgetAll() || !prefs.edit().clear().commit()))
+                    throw new IOException("Sign-out is incomplete.");
                 vault.prepare();
                 Login login = Login.begin(System.currentTimeMillis());
                 String page = login.page(origin, vault);
@@ -310,31 +325,42 @@ public final class Phone extends Application {
     private void signOut(boolean explicit) {
         Connections old = connections;
         if (old == null) return;
-        long ending = ++generation;
         connections = null;
         old.retire();
-        prefs.edit().clear().apply();
+        finishSignOut(old.relay, explicit);
+    }
+
+    private void finishSignOut(Relay relay, boolean explicit) {
+        long ending = ++generation;
+        preparing = true;
         pending = null;
         incoming = null;
+        account(3, "");
         updatesOff("");
         discardPicker();
-        account(0, explicit ? "" : "The relay ended this session. Please sign in again.");
         storage.execute(() -> {
-            // Revoke with the in-memory token and its original key only. Even on a timeout,
-            // erase both Keystore entries before preparing another browser sign-in.
-            vault.clearTexts();
-            Photos.clear(this);
             Net net = new Net();
             Runnable timeout = () -> workers.execute(net.cancel());
             main.postDelayed(timeout, 8000);
             try {
-                if (explicit && !old.relay.revoke(net)) main.post(() -> {
-                    if (generation == ending) account(0, "Signed out here. The relay could not be reached to end the remote session.");
+                String outcome = Logout.run(new Logout.Local() {
+                    public boolean mark(String value) {
+                        return prefs.edit().clear().putString(Logout.MARKER, value).commit();
+                    }
+                    public boolean erase() {
+                        Photos.clear(Phone.this);
+                        return vault.forgetAll();
+                    }
+                    public boolean finish() { return prefs.edit().clear().commit(); }
+                }, relay, explicit, net);
+                main.post(() -> {
+                    if (generation != ending) return;
+                    preparing = false;
+                    account(0, outcome);
                 });
             } finally {
                 main.removeCallbacks(timeout);
                 net.close();
-                vault.forgetAll();
             }
         });
     }
@@ -343,6 +369,7 @@ public final class Phone extends Application {
 
     boolean wantsUpdates() { return remembered() && prefs.getBoolean("updates", false); }
     long cursor() { return prefs.getLong("cursor", -1); }
+    void resetCursor() { prefs.edit().remove("cursor").apply(); }
     void consumed(Feed.Update update) {
         if (wantsUpdates()) {
             alerts.reconcile(update);
@@ -378,8 +405,7 @@ public final class Phone extends Application {
 
     void updatesOff(String reason) {
         requesting = null;
-        alert = null;
-        alertReply = null;
+        actions.clear();
         prefs.edit().remove("updates").remove("cursor").apply();
         stopService(new Intent(this, WatchService.class));
         alerts.quiet("");
@@ -391,36 +417,38 @@ public final class Phone extends Application {
         if (!wantsUpdates()) return;
         Alerts.Alert tap = alerts.open(data);
         if (tap == null) return;
-        alert = tap;
-        alertReply = null;
+        actions.add(new NoticeQueue.Action(tap.machine, tap.thread, null, SystemClock.elapsedRealtime()));
         readyForAlerts();
     }
 
     void answer(Alerts.Alert response, String json) {
         if (!wantsUpdates()) return;
-        alert = response;
-        alertReply = json;
+        NoticeQueue.Action action = new NoticeQueue.Action(response.machine, response.thread, json, SystemClock.elapsedRealtime());
+        actions.add(action);
         readyForAlerts();
+        // A service can receive a reply during a cold start with no network. Do not
+        // send that answer much later if the roster eventually becomes available.
+        if (actions.contains(action)) main.postDelayed(() -> {
+            if (actions.contains(action)) alerts.progress(response, false);
+        }, 40_000);
     }
 
     void readyForAlerts() {
-        if (alert == null || connections == null || !connections.hasRoster()) return;
-        if (alertReply == null && window == null) return;
-        Relay.Route r = connections.route(alert.thread);
-        if (r != null && r.machine.label.equals(alert.machine)) {
-            if (alertReply == null || window != null) tell(Native.SHOW, 0, alert.thread, "");
-            else tell(Native.REPLIED, 0, alert.thread, alertReply);
+        if (connections == null || !connections.hasRoster() || !wantsUpdates()) return;
+        for (NoticeQueue.Action action; (action = actions.next(window != null)) != null; ) {
+            Relay.Route r = connections.route(action.thread);
+            if (r == null || !r.machine.label.equals(action.machine)) continue;
+            if (action.reply == null) tell(Native.SHOW, 0, action.thread, "");
+            else {
+                boolean late = SystemClock.elapsedRealtime() >= action.expires;
+                tell(Native.REPLIED, late ? 1 : 0, action.thread, action.reply);
+            }
         }
-        alert = null;
-        alertReply = null;
     }
 
     void removed(Relay.Route old) {
         if (picker != null && picker.route == old) discardPicker();
-        if (alert != null && old.machine.label.equals(alert.machine)) {
-            alert = null;
-            alertReply = null;
-        }
+        actions.removed(old.machine.label);
         alerts.removed(old.machine);
     }
 

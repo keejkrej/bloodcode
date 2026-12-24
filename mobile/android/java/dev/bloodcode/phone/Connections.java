@@ -163,6 +163,7 @@ final class Connections {
                 if (retired || monitor != this) return;
                 monitor = null;
                 if (problem instanceof Relay.SignedOut) { phone.expired(Connections.this); return; }
+                if (feed && Feed.resume(phone.cursor(), problem) < 0) phone.resetCursor();
                 if (visible && retry == 2000) phone.notice(problem instanceof SSLException
                     ? "The relay’s secure connection failed." : "Cannot reach the relay. Retrying…");
                 phone.main.postDelayed(reconnect, retry);
@@ -293,8 +294,13 @@ final class Connections {
                         throw new IOException("Unexpected upload.");
                     byte[] body = !file.isEmpty() ? Photos.read(phone, file) : method.equals("GET") ? null : Phone.utf8(text);
                     Net.Answer a = route.fetch(net, method, path, extra, body, signed);
-                    if (!file.isEmpty() && a.status >= 200 && a.status < 300) Photos.drop(phone, file);
-                    phone.main.post(() -> { if (current()) phone.tell(Native.FETCHED, n, a.body, Phone.utf8(job + " " + a.status)); });
+                    phone.main.post(() -> {
+                        if (!current()) return;
+                        int accepted = phone.tell(Native.FETCHED, n, a.body, Phone.utf8(job + " " + a.status));
+                        // A disconnect before this callback leaves the outbox needing the file.
+                        if (accepted != 0 && !file.isEmpty() && a.status >= 200 && a.status < 300)
+                            phone.storage.execute(() -> Photos.drop(phone, file));
+                    });
                 } catch (IOException e) {
                     phone.main.post(() -> {
                         if (!current()) return;

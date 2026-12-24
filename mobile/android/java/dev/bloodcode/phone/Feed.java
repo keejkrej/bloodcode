@@ -12,6 +12,15 @@ final class Feed {
 
     Feed(String origin) { this.origin = origin; }
 
+    @SuppressWarnings("serial")
+    private static final class Gap extends IOException {}
+
+    // Some historical events may now belong to removed machines. Replaying the same
+    // cursor can repeat that gap forever. A transport interruption can resume as usual.
+    static long resume(long processed, IOException failure) {
+        return failure instanceof Gap ? -1 : processed;
+    }
+
     static final class Update {
         final long seq;
         final Directory roster;
@@ -33,7 +42,7 @@ final class Feed {
         else {
             if (directory == null || !"thread".equals(tag)) throw new IOException("Feed has no roster.");
             if (index <= cursor) return null;
-            if (index != cursor + 1) throw new IOException("Missed an update.");
+            if (index != cursor + 1) throw new Gap();
         }
         Map<String, Object> hint = directory.news(event);
         cursor = index;

@@ -38,6 +38,7 @@ final class Alerts {
     static final class Alert {
         final String thread, request, token, machine;
         final boolean pending;
+        boolean responding;
         Alert(String thread, String request, String token, String machine, boolean pending) {
             this.machine = machine;
             this.pending = pending;
@@ -65,7 +66,12 @@ final class Alerts {
             String thread = b.getString("thread", "");
             String machine = b.getString("machine", "");
             if (thread.isEmpty() || machine.isEmpty()) manager.cancel(n.getTag(), ALERT_ID);
-            else active.put(thread, new Alert(thread, b.getString("request", ""), n.getTag(), machine, b.getBoolean("pending")));
+            else {
+                Alert a = new Alert(thread, b.getString("request", ""), n.getTag(), machine, b.getBoolean("pending"));
+                active.put(thread, a);
+                // The old process's callbacks cannot arrive now.
+                if (b.getBoolean("responding")) progress(a, false);
+            }
         }
     }
 
@@ -95,19 +101,35 @@ final class Alerts {
         return b.build();
     }
 
-    void post(JSONObject o, Directory.Machine machine) throws JSONException {
-        String thread = o.getString("thread"), what = o.getString("what"), text = o.getString("text");
-        Alert a = new Alert(thread, o.getString("request"), UUID.randomUUID().toString(), machine.label,
-            "asks".equals(what) || "question".equals(what) || "approval".equals(what));
+    private Notification.Builder base(Alert a) {
         Bundle extra = new Bundle();
-        extra.putString("thread", thread);
+        extra.putString("thread", a.thread);
+        extra.putBoolean("responding", a.responding);
         extra.putString("machine", a.machine);
         extra.putBoolean("pending", a.pending);
         extra.putString("request", a.request);
         Intent open = new Intent(app, MainActivity.class).setAction(OPEN).setData(Uri.parse(a.id("open")));
         PendingIntent tap = PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
-        Notification.Builder b = new Notification.Builder(app, UPDATES).setSmallIcon(R.drawable.notice).setExtras(extra)
-            .setContentIntent(tap).setVisibility(Notification.VISIBILITY_SECRET).setCategory(Notification.CATEGORY_MESSAGE)
+        return new Notification.Builder(app, UPDATES).setSmallIcon(R.drawable.notice).setExtras(extra)
+            .setContentIntent(tap).setVisibility(Notification.VISIBILITY_SECRET).setCategory(Notification.CATEGORY_MESSAGE);
+    }
+
+    /** Keep a non-actionable status until this exact reply is confirmed. */
+    void progress(Alert a, boolean waiting) {
+        if (active.get(a.thread) != a || !allowed()) return;
+        a.responding = true;
+        String text = waiting ? "Sending your reply…" : "Could not confirm your reply. Open the thread to check.";
+        try {
+            manager.notify(a.token, ALERT_ID, base(a).setContentTitle("Bloodcode").setContentText(text)
+                .setStyle(new Notification.BigTextStyle().bigText(text)).setOnlyAlertOnce(true).build());
+        } catch (SecurityException denied) { quiet(a.thread); }
+    }
+
+    void post(JSONObject o, Directory.Machine machine) throws JSONException {
+        String thread = o.getString("thread"), what = o.getString("what"), text = o.getString("text");
+        Alert a = new Alert(thread, o.getString("request"), UUID.randomUUID().toString(), machine.label,
+            "asks".equals(what) || "question".equals(what) || "approval".equals(what));
+        Notification.Builder b = base(a)
             .setContentTitle(o.getString("title")).setSubText(o.getString("place")).setContentText(text)
             .setStyle(new Notification.BigTextStyle().bigText(text));
         if (o.optBoolean("complete")) {
@@ -158,7 +180,7 @@ final class Alerts {
         for (Alert a : new ArrayList<>(active.values())) {
             int slash = a.thread.indexOf('/');
             Directory.Machine m = slash < 1 ? null : update.roster.find(a.thread.substring(0, slash));
-            if (m == null || !m.label.equals(a.machine) || a.pending && !open.contains(a.thread)) quiet(a.thread);
+            if (m == null || !m.label.equals(a.machine) || a.pending && !a.responding && !open.contains(a.thread)) quiet(a.thread);
         }
     }
 
@@ -175,7 +197,7 @@ final class Alerts {
         String kind = intent.getData().getLastPathSegment();
         if (!"text".equals(kind) && !"accept".equals(kind) && !"decline".equals(kind)) return;
         Alert a = find(intent.getDataString(), kind);
-        if (a == null) return;
+        if (a == null || a.responding) return;
         String answer = "";
         if ("text".equals(kind)) {
             Bundle results = RemoteInput.getResultsFromIntent(intent);
@@ -187,7 +209,7 @@ final class Alerts {
         fields.put("request", a.request);
         fields.put("how", kind);
         fields.put("text", answer);
-        quiet(a.thread);
+        progress(a, true);
         phone.answer(a, new JSONObject(fields).toString());
     }
 }
