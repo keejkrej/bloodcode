@@ -1,0 +1,157 @@
+/// Review guides: an agent reads a checkout of a pull request and writes a tour through it. One is
+/// written only when somebody asks, and nothing of it goes to GitHub.
+namespace t3.pulls
+
+/// The guide of a pull request that is being written, or that could not be written.
+struct GuideRun { key: str, id: str, head: str, running: bool, json: str }
+
+struct GuideJob { id: str, key: str, project: str, place: Place, root: str, remote: str, detail: std.json.Value, head: str }
+
+struct Guides { runs: Vec<GuideRun> = [], waiting: Vec<GuideJob> = [] }
+
+fn guide_key(p: Place, number: i64) -> str { std.text.ascii_lower_str("${p.host}/${p.repository}#$number") }
+
+fn guide_no(detail: str) -> str { operation_error("generateReviewGuide", detail, false) }
+
+/// The guide that was written last, or `null`.
+fn Pulls.stored_guide(p: Pulls, place: Place, number: i64) -> Result<str, str> needs { sqlite.Raw } {
+    let broken = operation_error("reviewGuide", "Could not read the stored review guide.", false)
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return .Err(broken)
+    defer sqlite.Db.close(move db)
+    let rows = (try db.query("SELECT guide_json FROM pull_request_review_guides WHERE host = ?1 AND repository = ?2 AND number = ?3", [.Text(std.text.ascii_lower_str(place.host)), .Text(std.text.ascii_lower_str(place.repository)), .Int(number)])).ok() ?? return .Err(broken)
+    .Ok(if rows.is_empty() { "null" } else { rows[0][0].text() })
+}
+
+fn Pulls.store_guide(p: Pulls, place: Place, number: i64, guide: str) -> bool needs { sqlite.Raw } {
+    let db = (try sqlite.Db.open(p.db, .ReadWrite)).ok() ?? return false
+    defer sqlite.Db.close(move db)
+    let _ = try db.query("PRAGMA busy_timeout=5000", [])
+    let done = try db.query("INSERT INTO pull_request_review_guides (host, repository, number, guide_json) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (host, repository, number) DO UPDATE SET guide_json = excluded.guide_json", [.Text(std.text.ascii_lower_str(place.host)), .Text(std.text.ascii_lower_str(place.repository)), .Int(number), .Text(guide.clone())])
+    done is .Ok(_)
+}
+
+/// `PullRequestReviewGuideResult`.
+fn guide_json(guide: str, run: str, head: str, started: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.raw("guide", guide)
+    o.raw("run", run)
+    o.raw("currentHeadSha", if head.is_empty() { "null" } else { t3.provider.js.q(head) })
+    if !started.is_empty() { o.raw("started", started) }
+    o.done()
+}
+
+fn Pulls.read_guide(p: Pulls, place: Place, number: i64, v: std.json.Value) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let guide = match p.stored_guide(place, number) { .Ok(g) => g, .Err(e) => return .Err(e) }
+    let detail = match (try p.about("detail", place, number, v)) { .Ok(d) => t3.provider.js.parse(d) ?? .Null, .Err(t) => return .Err(trouble_json("detail", t, "")) }
+    let key = guide_key(place, number)
+    let run = p.guides.with_mutex({ mut g => match g.runs.find_index({ r => r.key == key }) { .Some(i) => g.runs[i].json.clone(), .None => "null" } })
+    .Ok(guide_json(guide, run, t3.provider.js.text(detail, "headSha"), ""))
+}
+
+/// The remote to fetch the pull request from, if its repository is the project's own: its main
+/// one, or the fork that `origin` names.
+fn Pulls.own_remote(p: Pulls, root: str, place: Place) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let i = p.git.identity(root) ?? return .None
+    if i.repository.host == place.host && same_word(i.repository.path, place.repository) { return .Some(i.remote.clone()) }
+    let url = p.git.word(root, ["config", "--get", "remote.origin.url"]) ?? return .None
+    let o = t3.vcs.parse_remote(url) ?? return .None
+    if o.host == i.repository.host && o.host == place.host && same_word(o.path, place.repository) { .Some("origin") } else { .None }
+}
+
+/// Takes the pull request for a new run, or says what the run that already writes this very guide is.
+fn Pulls.claim_guide(p: Pulls, job: GuideJob, json: str) -> (str, bool) {
+    p.guides.with_mutex({ mut g =>
+        match g.runs.find_index({ r => r.key == job.key && r.running && r.head == job.head }) {
+            .Some(i) => (g.runs[i].json.clone(), false)
+            .None => {
+                g.runs.retain({ r => r.key != job.key })
+                g.runs.push(GuideRun { key: job.key.clone(), id: job.id.clone(), head: job.head.clone(), running: true, json: json.clone() })
+                // Nobody needs one for an older head that is still waiting.
+                g.waiting.retain({ w => w.key != job.key })
+                g.waiting.push(job.clone())
+                (json.clone(), true)
+            }
+        }
+    })
+}
+
+fn Pulls.owns_guide(p: Pulls, job: GuideJob) -> bool { p.guides.with_mutex({ mut g => g.runs.any({ r => r.id == job.id }) }) }
+
+/// Starts a guide for the pull request as it is now, unless one is being written for just that.
+/// The answer comes at once. [[write_guides]] does the work.
+fn Pulls.start_guide(p: Pulls, place: Place, number: i64, v: std.json.Value, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    if !t3.provider.guides_enabled(p.git.home) { return .Err(guide_no("Review guides are off. Turn them on in Settings → Source control & issues.")) }
+    let id = t3.provider.js.text(v, "projectId")
+    let project = p.project_named(id) ?? return .Err(operation_error("reviewGuide", "Could not identify this pull request's host.", false))
+    let remote = p.own_remote(project.root, place) ?? return .Err(guide_no("Guides are written from this project's checkout, and this pull request is in another repository. Write it from a project that is a checkout of that repository."))
+    p.changed(place, number, "invalidate", out)
+    let fresh = with_raw(v, "allowStale", "false")
+    let detail = match (try p.about("detail", place, number, fresh)) { .Ok(d) => t3.provider.js.parse(d) ?? .Null, .Err(t) => return .Err(trouble_json("detail", t, "")) }
+    let stored = match p.stored_guide(place, number) { .Ok(g) => g, .Err(e) => return .Err(e) }
+    let head = t3.provider.js.text(detail, "headSha")
+    if head.is_empty() { return .Err(guide_no("This host did not report the pull request's head commit.")) }
+    // Somebody may have looked again since, and an old click must not take the place of a newer one.
+    let latest = match (try p.about("detail", place, number, fresh)) { .Ok(d) => t3.provider.js.parse(d) ?? .Null, .Err(t) => return .Err(trouble_json("detail", t, "")) }
+    if t3.provider.js.text(latest, "headSha") != head { return .Err(guide_no("The pull request changed while the guide was starting. Try again.")) }
+    let at = std.sys.Clock.wall().ns
+    let key = guide_key(place, number)
+    let job = GuideJob { id: std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$key $at")))[0..32].clone(), key, project: id, place: place.clone(), root: project.root.clone(), remote, detail, head: head.clone() }
+    let (run, started) = p.claim_guide(job, "{\"_tag\":\"Running\",\"headSha\":${t3.provider.js.q(head)},\"startedAt\":${t3.provider.js.q(t3.provider.iso_now())}}")
+    .Ok(guide_json(stored, run, head, if started { "true" } else { "false" }))
+}
+
+/// Writes one guide after the other until the server stops. Several of these may run side by side.
+pub fn write_guides(w: t3.provider.Workspace) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    let p = w.pulls
+    while !p.gh.is_stopped() {
+        let next: Option<GuideJob> = p.guides.with_mutex({ mut g => if g.waiting.is_empty() { .None } else { let first = g.waiting[0].clone(); g.waiting = g.waiting[1..g.waiting.len()].to_vec(); .Some(first) } })
+        let job = next ?? { std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 }); continue }
+        let made = try { p.write_guide(job, w.namer())? }
+        p.guides.with_mutex({ mut g =>
+            if g.runs.find_index({ r => r.id == job.id }) is .Some(i) {
+                match made {
+                    .Ok(_) => g.runs.retain({ r => r.id != job.id })
+                    .Err(e) => {
+                        g.runs[i].running = false
+                        g.runs[i].json = "{\"_tag\":\"Failed\",\"headSha\":${t3.provider.js.q(job.head)},\"failedAt\":${t3.provider.js.q(t3.provider.iso_now())},\"detail\":${t3.provider.js.q(e.detail)}}"
+                    }
+                }
+            }
+        })
+    }
+}
+
+fn Pulls.write_guide(p: Pulls, job: GuideJob, namer: t3.provider.Namer) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } fails { t3.vcs.NoCheckout } {
+    let number = number_at(job.detail)
+    let ref = t3.provider.js.parse("{\"projectId\":${t3.provider.js.q(job.place.project)}}") ?? .Null
+    let activity = match (try p.about("activity", job.place, number, ref)) { .Ok(text) => t3.provider.js.parse(text) ?? .Null, .Err(t) => fail t3.vcs.NoCheckout { detail: t.message } }
+    let stack = t3.provider.js.parse((try p.about("stack", job.place, number, ref)).ok() ?? "null") ?? .Null
+    let place = p.git.review_place(job.root, t3.config.uuid())?
+    let made = try { p.guide_in(job, number, activity, t3.provider.js.list(stack, "layers"), place, namer)? }
+    p.git.drop_review(place)
+    let guide = made?
+    // A newer run took over, and its guide is the one to keep.
+    if p.owns_guide(job) && !p.store_guide(job.place, number, guide) { fail t3.vcs.NoCheckout { detail: "The review guide could not be written." } }
+}
+
+fn Pulls.guide_in(p: Pulls, job: GuideJob, number: i64, activity: std.json.Value, layers: Vec<std.json.Value>, place: t3.vcs.ReviewPlace, namer: t3.provider.Namer) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { t3.vcs.NoCheckout } {
+    let d = job.detail
+    let head = t3.vcs.ReviewHead { number, sha: job.head.clone(), branch: t3.provider.js.text(d, "headBranch") }
+    let ends: Vec<t3.vcs.ReviewHead> = []
+    for l in layers { ends.push(t3.vcs.ReviewHead { number: number_at(l), sha: t3.provider.js.text(l, "headSha"), branch: t3.provider.js.text(l, "headBranch") }) }
+    let (from, found) = p.git.review_checkout(place, job.remote, t3.provider.js.text(d, "baseBranch"), t3.provider.js.text(d, "state") == "merged", head, ends, || p.gh.is_stopped() || !p.owns_guide(job))?
+    let (names, patch) = p.git.review_change(place.path, from, || p.gh.is_stopped() || !p.owns_guide(job))?
+    let stack: Vec<t3.provider.GuideLayer> = []
+    for i in 0..layers.len() { stack.push(t3.provider.GuideLayer { number: number_at(layers[i]), title: t3.provider.js.text(layers[i], "title"), state: t3.provider.js.text(layers[i], "state"), head: found[i].clone() }) }
+    let ask = t3.provider.GuideAsk {
+        project_id: job.project.clone(), cwd: place.path.clone(), project_cwd: job.root.clone(), number, title: t3.provider.js.text(d, "title"), description: t3.provider.js.text(d, "body")
+        base: t3.provider.js.text(d, "baseBranch"), base_commit: from.clone(), settled: settled_review(activity), stack
+    }
+    let (model, made) = namer.guide_unless(ask, || p.gh.is_stopped() || !p.owns_guide(job)) catch { e => fail t3.vcs.NoCheckout { detail: e.detail } }
+    let o = t3.provider.js.Obj.new()
+    o.text("headSha", job.head)
+    o.text("generatedAt", t3.provider.iso_now())
+    o.raw("modelSelection", model)
+    o.raw("stops", guide_stops(made, change_of(names, patch)))
+    o.done()
+}

@@ -16,7 +16,7 @@ blood build t3probe.main -o probe
 . tools/dev-env.sh f1
 node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume
 clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
-node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window
+node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window; with `connect` at the end, the way through a link
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
 ```
 
@@ -144,8 +144,14 @@ The machine's first answer replaces all of it. 20,000 threads take 5.7 MB, 7.5 m
 No message text is kept. The official app does keep it (each opened thread in full, up to 4 MB, and more), so
 offline it can show a thread that ours only lists.
 
-Not done: the browser's page and the phone keep no list. `Link.recollection` and `Link.recall` are there for it. When a
-connection breaks while a question of an agent is on the screen, its buttons stay; pressing one says why it fails.
+The browser's page keeps the same list ([web.md](web.md)). `machines.blood` decides when: it asks its host to keep one
+(`KeepThreads`) and to hand it back at the start (`Recall`). Because a page is closed without a word, the time in it is
+also renewed every 10 minutes. Not done: the phone keeps no list.
+
+When a connection breaks while a thread is open, nothing in it looks as if it worked: Approve, Decline, the other
+answers, the options of a question and Stop turn grey ("Not connected"), as the original does with its send button. The
+keys for them, and Return in the composer, say "Not connected: message not sent"; the text stays where it is. Seen in the
+browser for sending; the buttons in tests and in the picture `fleet-offline`.
 
 ## The Keychain
 
@@ -217,7 +223,7 @@ through a link does not end with it.
 
 | Checked (`fleet-check.mjs … connect`, official 6627 to official 6627) | |
 | --- | --- |
-| Full access: one press, online; the far machine lists it as "… via One" | Yes |
+| Full access: one press, online; the far machine lists it as "… via One" | Yes, also in the real window and in the browser |
 | A link below Full access | Refused with the reason, nothing sent |
 | The link removed, or revoked on the far side after it was listed | "did not let One in" |
 | The app restarted after the link was removed | Its session goes on |
