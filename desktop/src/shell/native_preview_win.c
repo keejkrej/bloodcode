@@ -238,7 +238,7 @@ static void fit(Page *p) {
         double part = fmin(1.0, fmin(w / p->wide, h / p->high)), to = fmax(1.0, floor(p->wide * part));
         x = floor(x + (w - to) / 2.0);
         w = to;
-        h = fmax(1.0, floor(p->high * w / p->wide));
+        h = fmax(1.0, fmin(h, ceil(p->high * w / p->wide)));
     }
     int left = (int)lround(x * one), top = (int)lround(y * one), right = (int)lround((x + w) * one), bottom = (int)lround((y + h) * one);
     if (p->wide >= 1.0 && p->high >= 1.0) zoom *= (right - left) / one / p->wide;
@@ -266,8 +266,9 @@ static void stage(Page *p) {
 
 static void to_app(void) { if (window() && GetForegroundWindow() == window()) SetFocus(window()); }
 
+// The size of the window's content, as it was last.
+static int g_wide, g_high;
 static LRESULT CALLBACK main_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
-    static int wide, high;
     if (msg == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE) { g_left = 0; for (Page *p = g_pages; p; p = p->next) if (p->keys) g_left = p->tab; }
     if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN) for (Page *p = g_pages; p; p = p->next) if (p->keys) SetFocus(win);
     LRESULT out = CallWindowProcW(g_main_proc, win, msg, w, l);
@@ -279,13 +280,13 @@ static LRESULT CALLBACK main_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_SIZE && w != SIZE_MINIMIZED) {
         double one = density();
         // Until the app lays out anew, a page keeps to the right edge and its height follows.
-        for (Page *p = g_pages; p; p = p->next) if (p->shown && wide) {
-            p->x += (float)((LOWORD(l) - wide) / one);
-            if (p->wide < 1.0) p->h = (float)fmax(1.0, p->h + (HIWORD(l) - high) / one);
+        for (Page *p = g_pages; p; p = p->next) if (p->shown && g_wide) {
+            p->x += (float)((LOWORD(l) - g_wide) / one);
+            if (p->wide < 1.0) p->h = (float)fmax(1.0, p->h + (HIWORD(l) - g_high) / one);
             fit(p);
         }
-        wide = LOWORD(l);
-        high = HIWORD(l);
+        g_wide = LOWORD(l);
+        g_high = HIWORD(l);
     }
     if (msg == WM_DPICHANGED) for (Page *p = g_pages; p; p = p->next) if (p->shown || p->staged != 0.0) fit(p);
     if (msg == WM_MOVE || msg == WM_DPICHANGED) for (Page *p = g_pages; p; p = p->next) if (p->frame) ICoreWebView2Controller_NotifyParentWindowPositionChanged(p->frame);
@@ -594,6 +595,9 @@ static void heard_end(Ear *e, void *a, void *b) {
     ICoreWebView2NavigationCompletedEventArgs_get_NavigationId(what, &nav);
     ICoreWebView2NavigationCompletedEventArgs_get_IsSuccess(what, &ok);
     ICoreWebView2NavigationCompletedEventArgs_get_WebErrorStatus(what, &status);
+#ifdef PAGES_CHECK
+    printf("     navigation %llu ends: ok %d, status %d\n", (unsigned long long)nav, ok, status);
+#endif
     // Refused above, or a newer page is on its way.
     if (!p || nav != p->nav) return;
     p->loading = false;
@@ -927,7 +931,11 @@ static Page *add_page(uint64_t tab) {
         RegisterClassExW(&(WNDCLASSEXW){.cbSize = sizeof(WNDCLASSEXW), .lpfnWndProc = hub_proc, .hInstance = me, .lpszClassName = L"BloodcodePages"});
         g_hub = CreateWindowExW(0, L"BloodcodePages", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, me, NULL);
     }
-    if ((WNDPROC)GetWindowLongPtrW(base, GWLP_WNDPROC) != main_proc && !g_main_proc) g_main_proc = (WNDPROC)SetWindowLongPtrW(base, GWLP_WNDPROC, (LONG_PTR)main_proc);
+    if (!g_main_proc) {
+        RECT all;
+        if (GetClientRect(base, &all)) { g_wide = all.right; g_high = all.bottom; }
+        g_main_proc = (WNDPROC)SetWindowLongPtrW(base, GWLP_WNDPROC, (LONG_PTR)main_proc);
+    }
     Page *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     *p = (Page){.next = g_pages, .tab = tab, .zoom = 1.0, .scale = 1.0, .w = 800.0f, .h = 600.0f};
@@ -1651,7 +1659,7 @@ static void got_frame_id(Page *p, Ear *e, bool ok, const char *json) {
     char *id = ok ? words(json, "frameTree.frame.id") : NULL;
     Text t = {0};
     if (p && id) {
-        put(&t, "{\"worldName\":\"bloodcode\",\"frameId\":", 36);
+        put(&t, "{\"worldName\":\"bloodcode\",\"frameId\":", 35);
         put_json(&t, id);
         put(&t, "}", 1);
     }

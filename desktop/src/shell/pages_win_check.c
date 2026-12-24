@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
     said("a world apart from the page's", !strcmp(js(1, false, "return kept"), "\"yes\"") && !strcmp(js(1, true, "return typeof kept"), "\"undefined\""), g_answer);
     js(1, true, "throw new Error('no way')");
     said("a script's error", !g_ok && g_answer && !strcmp(g_answer, "Error: no way"), g_answer);
-    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof require].join()", "x");
+    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof chrome.webview?.hostObjects?.sync?.anything, typeof require].join()", "x");
     js_is("sizes", 1, "return [innerWidth, innerHeight, devicePixelRatio].join()", "\"640,520,1\"");
 
     t3_shell_preview_focus(1);
