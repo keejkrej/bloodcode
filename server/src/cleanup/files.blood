@@ -1,0 +1,93 @@
+/// Deletes browser captures and rotated logs that are older than the settings allow, as part of a
+/// whole sweep. Only files made by the server in its own folders are touched.
+namespace t3.cleanup
+
+struct Swept { files: u64 = 0, bytes: u64 = 0, trouble: str = "" }
+
+fn settings_in(file: str) -> t3.orch.J needs { std.sys.Fs } { t3.orch.J.stored((try std.sys.Fs.read_text(file)).ok() ?? "") }
+
+fn file_days(settings: t3.orch.J, key: str) -> Option<i64> { days_at(settings.copy_at("storageCleanup") ?? .Null, key, 1) }
+fn any_file_rule(settings: t3.orch.J) -> bool { file_days(settings, "browserArtifactsAfterDays") is .Some(_) || file_days(settings, "logsAfterDays") is .Some(_) }
+
+/// `server.log.3`, but never the log that is still written to.
+fn is_rotated(name: str) -> bool {
+    let end = name.len()
+    while end > 0 && name.byte(end - 1) >= '0' && name.byte(end - 1) <= '9' { end -= 1 }
+    end < name.len() && (name[0..end].ends_with(".log.") || name[0..end].ends_with(".ndjson."))
+}
+
+fn sweep_dir(paths: wire.Paths, dir: str, key: str, days: i64, now: i64, logs: bool, depth: u64, mut done: Swept) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list(dir)? {
+        let path = t3.platform.join(dir, e.name)
+        if e.kind is .Dir && logs && depth < 8 {
+            if (try std.sys.Fs.lstat(path)).ok() is .Some(st) && st.kind is .Dir && !sweep_dir(paths, path, key, days, now, logs, depth + 1, mut done)? { return false }
+            continue
+        }
+        if !(e.kind is .File) || (logs && !is_rotated(e.name)) { continue }
+        let st = (try std.sys.Fs.lstat(path)).ok() ?? continue
+        if !(st.kind is .File) || st.modified.ns / 1_000_000 >= now - days * DAY_MS { continue }
+        // The rule can be turned off or changed while this works.
+        if file_days(settings_in(paths.settings), key) != .Some(days) { return false }
+        match (try std.sys.Fs.remove(path)) {
+            .Ok(_) => { done.files += 1; done.bytes += st.len }
+            .Err(e) if e.kind is .NotFound => {}
+            .Err(e) => fail e
+        }
+    }
+    true
+}
+
+/// Clears one folder. A folder that is a link leads somewhere else, so it is left alone.
+fn sweep_folder(paths: wire.Paths, root: str, key: str, days: i64, now: i64, logs: bool) -> Swept needs { std.sys.Fs } {
+    let done = Swept {}
+    match (try std.sys.Fs.lstat(root)) {
+        .Ok(st) if st.kind is .Dir => {}
+        _ => return done
+    }
+    if (try sweep_dir(paths, root, key, days, now, logs, 0, mut done)) is .Err(e) { done.trouble = "Files could not be deleted: ${e.kind}" }
+    done
+}
+
+/// Goes over the folders that the settings name, with one entry for each.
+fn sweep_files(paths: wire.Paths, settings: t3.orch.J, now: i64) -> Vec<Entry> needs { std.sys.Fs } {
+    let out: Vec<Entry> = []
+    for (kind, root, key, one, many) in [
+        ("browser-artifacts", t3.platform.join(paths.state_dir, "browser-artifacts"), "browserArtifactsAfterDays", "browser artifact", "browser artifacts")
+        ("logs", paths.logs_dir.clone(), "logsAfterDays", "rotated log", "rotated logs")
+    ] {
+        let days = file_days(settings, key) ?? continue
+        let s = sweep_folder(paths, root, key, days, now, kind == "logs")
+        let e = Entry { kind: kind.clone(), outcome: "kept", reason: "No expired files" }
+        if s.files > 0 { e.outcome = "removed"; e.reason = "Removed ${s.files} ${if s.files == 1 { one } else { many }}"; e.files = .Some(s.files.to_i64()); e.bytes = .Some(s.bytes.to_i64()) }
+        if s.trouble != "" { e.outcome = "failed"; e.reason = s.trouble.clone() }
+        out.push(e)
+    }
+    out
+}
+
+priv fn there(files: Vec<str>) -> u64 needs { std.sys.Fs } { files.filter({ f => (try std.sys.Fs.exists(f)).ok() == .Some(true) }).len() }
+
+test "only old captures and old rotated logs go, and only while the rule stands" {
+    provide { std.sys.Host } {
+        let home = t3.config.test_home("files")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let paths = wire.Paths.under(home)
+        let shots = t3.platform.join(paths.state_dir, "browser-artifacts")
+        std.sys.Fs.make_dir_all(shots)?
+        std.sys.Fs.make_dir_all("${paths.logs_dir}/provider")?
+        let old = std.sys.FileTime.At { value: std.time.Timestamp { ns: 1_000_000_000 } }
+        let files: Vec<str> = ["$shots/old.png", "$shots/new.png", "${paths.logs_dir}/server.log", "${paths.logs_dir}/server.log.1", "${paths.logs_dir}/provider/events.ndjson.12", "${paths.logs_dir}/provider/notes.txt"]
+        for f in files { std.sys.Fs.write(f, std.bytes.of_str("12345"))? }
+        for f in files { if !f.ends_with("new.png") { std.sys.Fs.set_times(f, old, old)? } }
+        let now = t3.config.now_ms()
+        assert sweep_files(paths, settings_in(paths.settings), now).is_empty() && there(files) == 6
+        std.sys.Fs.write(paths.settings, std.bytes.of_str("{\"storageCleanup\":{\"logsAfterDays\":7,\"browserArtifactsAfterDays\":7,\"worktreeOnDelete\":true}}"))?
+        // A rule that changed since the pass began stops it.
+        assert sweep_folder(paths, paths.logs_dir, "logsAfterDays", 3, now, true).files == 0 && there(files) == 6
+        let r = Report { automatic: false, started: now, entries: sweep_files(paths, settings_in(paths.settings), now) }
+        assert there(files) == 3 && r.count("removed") == 2 && r.json().contains("\"bytesFreed\":15,")
+        assert r.json().contains("\"reason\":\"Removed 2 rotated logs\",\"path\":null") && r.json().contains("\"bytes\":10,\"files\":2}")
+        let again = sweep_files(paths, settings_in(paths.settings), now)
+        assert again.len() == 2 && again.all({ e => e.outcome == "kept" && e.reason == "No expired files" })
+    }
+}

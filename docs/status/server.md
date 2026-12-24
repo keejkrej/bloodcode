@@ -148,17 +148,30 @@ All of the program's names are in `wire/src/identity.blood`. `pair` without
 - `promptSuggestionsEnabled`: `orch/suggestions.blood`. `providerHealthRefreshInterval`: `provider/health.blood`.
 - Kept without an effect: `idleCompaction`, `usageLimitSources`, `textGenerators`, `enableAgentDeviceAccess`.
 
+## Clean-up
+
+`server/src/cleanup` does all of it, and its one report covers worktrees, browser captures and rotated logs. It runs
+a minute after the start, every hour, when a rule changes, and for "Delete now". The worktree of a deleted thread goes about
+a minute after the deletion is done. Every rule is off until somebody turns it on.
+
+A worktree goes only by a rule of its project and only when all of this holds, looked at twice: it lies in the folder for
+worktrees or an earlier one, nobody but its thread and that thread's helpers uses it, nothing runs or waits in
+it, no terminal or session is open, git knows it and it is not locked, it is on its thread's branch, and nothing in it would be
+lost that the setting "Keep worktrees with local changes" protects. Whatever cannot be told for certain keeps it. The branch
+stays, and the thread's next message makes the worktree again, also in an earlier location.
+
 ## Missing
 
 Each of these is refused with a message or an error, except where noted.
 
-- Storage clean-up deletes old browser captures and rotated logs (`server/src/care`). It never removes a worktree:
-  a thread whose worktree is gone could not go on yet. The report says so when such a rule is on.
+- The clean-up's report does not list folders in the worktree location that no thread uses. They stay, as in the original.
+  It also leaves alone some of what the original clears: the folders of threads without a project, worktrees with
+  submodules, and worktrees without a branch.
 - Diagnostics: no traces, no battery or lock state, read and write figures only on Linux, and no processes on Windows.
   Only program names are sent, as arguments can hold secrets.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
-- Going on by itself when a usage limit ends (`limitRecovery`, `usageLimitContinuationOfRunId`), and answers in a given shape (`outputSchema`).
+- `usageLimitContinuationOfRunId`, and answers in a given shape (`outputSchema`).
 - IPv6 listeners.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
