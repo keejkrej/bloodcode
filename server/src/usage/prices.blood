@@ -1,0 +1,158 @@
+/// The list prices of models, out of the table LiteLLM keeps, which the original uses too. A model
+/// that has no input or no output price stays without one. Follows its `usagePricing.ts`.
+namespace t3.usage
+
+/// Dollars for one token. A cache read that has no price of its own costs like input, but then
+/// nobody knows what the cache saved.
+@derive(Eq, Copy, Show)
+struct Price { input: f64 = 0.0, output: f64 = 0.0, read: Option<f64> = .None, write: f64 = 0.0, long: f64 = 0.0 }
+
+/// Prices for prompts longer than `over`. The first level of a rate has all others.
+@derive(Eq, Show)
+struct Level { over: i64 = 0, plain: Price, fast: Option<Price> = .None, ultra: Option<Price> = .None }
+
+@derive(Eq, Show)
+struct Rate { levels: Vec<Level> }
+
+pub struct Prices { all: Map<str, Rate> }
+fn Prices.new() -> Prices { Prices { all: Map.new() } }
+fn Prices.len(p: Prices) -> u64 { p.all.len() }
+
+priv fn dollars(e: std.json.Value, key: str) -> Option<f64> { if e.get_view(key) is .Some(x) { x.as_f64() } else { .None } }
+
+priv fn price_in(e: std.json.Value, suffix: str, plain: Option<Price>, output: Option<f64>) -> Option<Price> {
+    let input = dollars(e, "input_cost_per_token$suffix")?
+    let out = first(dollars(e, "output_cost_per_token$suffix"), output)?
+    let scale = if plain is .Some(p) && p.input > 0.0 { input / p.input } else { 0.0 }
+    let read = dollars(e, "cache_read_input_token_cost$suffix")
+    if read is .None && scale > 0.0 && plain is .Some(p) && p.read is .Some(r) { read = .Some(r * scale) }
+    let write = dollars(e, "cache_creation_input_token_cost$suffix") ?? (if scale > 0.0 && plain is .Some(p) { p.write * scale } else { input })
+    let long = dollars(e, "cache_creation_input_token_cost_above_1hr$suffix") ?? (if scale > 0.0 && plain is .Some(p) { p.long * scale } else { write })
+    .Some(Price { input, output: out, read, write, long })
+}
+
+priv fn level_in(e: std.json.Value, plain: Price, suffix: str, over: i64) -> Level {
+    let times = dollars(t3.provider.js.sub(e, "provider_specific_entry"), "fast") ?? 0.0
+    let fast = if times > 0.0 {
+        Option.Some(Price { input: plain.input * times, output: plain.output * times, read: if plain.read is .Some(r) { .Some(r * times) } else { .None }, write: plain.write * times, long: plain.long * times })
+    } else { price_in(e, "${suffix}_priority", .Some(plain), .None) }
+    Level { over, plain, fast, ultra: price_in(e, "${suffix}_ultrafast", .Some(plain), .None) }
+}
+
+const LONG_AT: [i64; 6] = [512, 400, 272, 256, 200, 128]
+
+priv fn rate_in(e: std.json.Value) -> Option<Rate> {
+    let plain = price_in(e, "", .None, .None)?
+    let levels: Vec<Level> = [level_in(e, plain, "", 0)]
+    for k in LONG_AT {
+        let suffix = "_above_${k}k_tokens"
+        let named = ["", "_priority", "_ultrafast"].any({ s => dollars(e, "input_cost_per_token$suffix$s") is .Some(_) })
+        if named { levels.push(level_in(e, price_in(e, suffix, .Some(plain), .Some(plain.output)) ?? plain, suffix, k * 1000)) }
+    }
+    .Some(Rate { levels })
+}
+
+/// The names in front of a model when its own maker sells it. Their price beats a reseller's.
+const MAKERS: [str; 10] = ["anthropic", "deepseek", "gemini", "meta", "minimax", "mistral", "moonshot", "openai", "xai", "zai"]
+
+priv fn bare(key: str) -> str {
+    let i = (try std.text.rfind(key, "/")).ok() ?? return if key.starts_with("anthropic.") { key[10..key.len()].clone() } else { key.clone() }
+    key[i + 1..key.len()].clone()
+}
+
+/// Two sellers agree when their plain prices do; what one leaves out comes from the other.
+priv fn agree(a: Rate, b: Rate) -> Option<Rate> {
+    if a.levels[0].plain != b.levels[0].plain { return .None }
+    let out = if a.levels.len() >= b.levels.len() { a.clone() } else { b.clone() }
+    out.levels[0].fast = first(a.levels[0].fast, b.levels[0].fast)
+    out.levels[0].ultra = first(a.levels[0].ultra, b.levels[0].ultra)
+    .Some(out)
+}
+
+fn read_prices(doc: std.json.Value) -> Prices {
+    let p = Prices.new()
+    let others: Vec<(str, str)> = []
+    for name in t3.provider.js.keys(doc) {
+        let key = std.text.lower(name.trim())
+        let .Some(e) = doc.get_view(name) else { continue }
+        if key == "" || !e.is_object() { continue }
+        if rate_in(e) is .Some(r) { p.all.insert(key, r) } else if t3.provider.js.opt_text(e, "alias_of") is .Some(to) { others.push((key, std.text.lower(to.trim()))) }
+    }
+    for x in others { if !p.all.contains(x.0) && p.all.get_cloned(x.1) is .Some(r) { p.all.insert(x.0.clone(), r) } }
+    // A model's bare name, as the transcripts have it.
+    let found: Map<str, (Option<Rate>, bool)> = Map.new()
+    for key in p.all.keys() {
+        let short = bare(key)
+        if short == "" || short == key || p.all.contains(short) { continue }
+        let maker = MAKERS.any({ m => key.starts_with("$m/") })
+        let rate = p.all.get_cloned(key) ?? continue
+        match found.get_cloned(short) {
+            .None => found.insert(short, (.Some(rate), maker))
+            .Some((held, was)) => {
+                if maker && !was { found.insert(short, (.Some(rate), true)) }
+                else if maker == was && held is .Some(h) { found.insert(short, (agree(h, rate), was)) }
+            }
+        }
+    }
+    for name in found.keys() { if found.get_cloned(name) is .Some((.Some(r), _)) { p.all.insert(name.clone(), r) } }
+    p
+}
+
+/// Names of families, which say nothing about which model it was.
+const VAGUE: [str; 6] = [PLACEHOLDER, "synthetic", "opus", "sonnet", "haiku", "fable"]
+
+/// The one that is there, the first before the second.
+fn first<T>(move a: Option<T>, move b: Option<T>) -> Option<T> { if a is .Some(_) { a } else { b } }
+
+fn Prices.of(p: Prices, model: str) -> Option<Rate> {
+    let key = std.text.lower(model.trim())
+    if (try key.find("[")).ok() is .Some(i) { key = key[0..i].clone() }
+    let short = bare(key)
+    if VAGUE.any({ m => m == short }) { return .None }
+    p.all.get_cloned(key)
+}
+
+/// What the user set for a model, in dollars for a million tokens.
+fn Prices.set(mut p: Prices, model: str, o: std.json.Value) {
+    let input = (dollars(o, "inputCostPerMillionTokens") ?? return) / 1_000_000.0
+    let output = (dollars(o, "outputCostPerMillionTokens") ?? return) / 1_000_000.0
+    let read = if dollars(o, "cacheReadCostPerMillionTokens") is .Some(x) { x / 1_000_000.0 } else { input }
+    let write = if dollars(o, "cacheWriteCostPerMillionTokens") is .Some(x) { x / 1_000_000.0 } else { input }
+    p.all.insert(model.trim().clone(), Rate { levels: [Level { plain: Price { input, output, read: .Some(read), write, long: write } }] })
+}
+
+fn Rate.at(r: Rate, t: Tokens, speed: Speed) -> Price {
+    let prompt = t.fresh + t.cached + t.stored
+    let level = r.levels[0].clone()
+    for i in 1..r.levels.len() { if prompt > r.levels[i].over { level = r.levels[i].clone(); break } }
+    match speed {
+        .Standard => level.plain
+        .Fast => first(level.fast, r.levels[0].fast) ?? level.plain
+        .Ultra => first(level.ultra, r.levels[0].ultra) ?? level.plain
+    }
+}
+
+/// What tokens cost, by what they were for, and how much the cache saved when that is known.
+@derive(Copy)
+struct Bill { input: f64 = 0.0, read: f64 = 0.0, write: f64 = 0.0, output: f64 = 0.0, saved: Option<f64> = .None }
+fn Bill.sum(b: Bill) -> f64 { b.input + b.read + b.write + b.output }
+
+fn Price.bill(p: Price, t: Tokens) -> Bill {
+    let long = if t.long < t.stored { t.long } else { t.stored }
+    Bill {
+        input: t.fresh.to_f64() * p.input, read: t.cached.to_f64() * (p.read ?? p.input), write: (t.stored - long).to_f64() * p.write + long.to_f64() * p.long, output: t.said.to_f64() * p.output
+        saved: if p.read is .Some(r) { .Some(t.cached.to_f64() * (p.input - r)) } else { .None }
+    }
+}
+
+test "a maker's price beats a reseller's, and resellers must agree" {
+    let doc = t3.provider.js.parse(r#"{"azure/gpt-x":{"input_cost_per_token":3e-6,"output_cost_per_token":1e-5},"openai/gpt-x":{"input_cost_per_token":2e-6,"output_cost_per_token":8e-6,"cache_read_input_token_cost":2e-7,"input_cost_per_token_priority":4e-6,"output_cost_per_token_priority":1.6e-5,"input_cost_per_token_above_200k_tokens":4e-6},"a/m":{"input_cost_per_token":1,"output_cost_per_token":1},"b/m":{"input_cost_per_token":2,"output_cost_per_token":1},"claude-z":{"input_cost_per_token":1e-6,"output_cost_per_token":5e-6,"provider_specific_entry":{"fast":2}},"free":{"mode":"chat"}}"#) ?? .Null
+    let p = read_prices(doc)
+    let .Some(r) = p.of("GPT-x") else { assert false; return }
+    let .Some(z) = p.of("claude-z[1m]") else { assert false; return }
+    let t = Tokens { fresh: 1000, cached: 1000, said: 100 }
+    assert r.at(t, .Standard).input == 0.000002 && r.at(t, .Fast).input == 0.000004 && r.at(Tokens { fresh: 200_001 }, .Standard).input == 0.000004
+    let b = r.at(t, .Standard).bill(t)
+    assert std.f64.round(b.sum() * 1.0e9).to_i64() == 3_000_000 && std.f64.round((b.saved ?? 0.0) * 1.0e9).to_i64() == 1_800_000
+    assert p.of("m") is .None && p.of("free") is .None && p.of("opus") is .None && z.at(t, .Fast).output == 0.00001
+}

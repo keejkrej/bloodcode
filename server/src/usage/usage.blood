@@ -1,0 +1,295 @@
+/// Answers what the agents on this machine used and what that would cost. One thread reads the
+/// transcripts, only of accounts the user allowed; everything else goes on meanwhile.
+namespace t3.usage
+
+pub struct Job { tag: str, v: std.json.Value, to: t3.core.Target }
+
+/// The way in, for any thread.
+pub struct Usage { home: str, around: t3.provider.Surroundings, jobs: std.sync.Sink<Job> }
+
+pub fn Usage.new(home: str, around: t3.provider.Surroundings, jobs: std.sync.Channel<Job>) -> Usage { Usage { home: home.clone(), around: around.clone(), jobs: jobs.sink() } }
+pub fn Usage.share(u: Usage) -> Usage { Usage { home: u.home.clone(), around: u.around.clone(), jobs: u.jobs.share() } }
+pub fn Usage.release(move u: Usage) { let Usage { jobs, .. } = move u; jobs.release() }
+
+pub fn Usage.handle(u: Usage, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply {
+    if tag != "server.getUsageSummary" && tag != "server.refreshUsageRates" { return .Unknown }
+    let _ = u.jobs.send(Job { tag: tag.clone(), v: t3.provider.js.parse(payload) ?? .Null, to: to.clone() })
+    .Streaming
+}
+
+/// What the reader keeps between questions.
+struct Desk {
+    files: Map<str, Read>
+    prices: Prices
+    priced_ms: i64 = 0
+    failed_ms: i64 = 0
+    status: str = "unavailable"
+    /// The saved table was looked for.
+    looked: bool = false
+    /// Models the newest table does not have.
+    strange: Map<str, bool>
+}
+
+const PRICES: str = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
+const PRICES_BYTES: u64 = 33_554_432
+const PRICES_LAST_MS: i64 = 86_400_000
+const PRICES_REST_MS: i64 = 60_000
+/// A transcript can have been written to a while before the first day begins somewhere else.
+const SLACK_MS: i64 = 129_600_000
+
+pub fn run_usage(u: Usage, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let d = Desk { files: Map.new(), prices: Prices.new(), strange: Map.new() }
+    while (try jobs.recv()) is .Ok(j) {
+        let text = if j.tag == "server.refreshUsageRates" { d.renew(u, true); wire.rpc.success(j.to.request, d.pricing()) } else {
+            match (try summary(u, mut d, j.v)) { .Ok(json) => wire.rpc.success(j.to.request, json), .Err(e) => wire.rpc.failure(j.to.request, e.json()) }
+        }
+        let _ = out.send(t3.core.Frame { to: j.to.clone(), text })
+        // Old prices are good enough for an answer; the next one gets new ones.
+        if j.tag != "server.refreshUsageRates" { d.renew(u, false) }
+    }
+}
+
+struct Refusal { reason: str, detail: str }
+fn Refusal.json(e: Refusal) -> str { "{\"_tag\":\"UsageReadError\",\"reason\":${t3.provider.js.q(e.reason)},\"detail\":${t3.provider.js.q(e.detail)}}" }
+
+// ---- prices
+
+priv fn saved_at(u: Usage) -> str { t3.platform.join(wire.Paths.under(u.home).state_dir, "usage-model-rates.json") }
+
+priv fn Desk.recall(mut d: Desk, u: Usage) needs { std.sys.Fs } {
+    if d.looked { return }
+    d.looked = true
+    let doc = t3.provider.js.parse((try std.sys.Fs.read_text(saved_at(u))).ok() ?? "") ?? return
+    let prices = read_prices(t3.provider.js.sub(doc, "document"))
+    if prices.len() == 0 { return }
+    d.prices = move prices
+    d.priced_ms = t3.provider.js.int(doc, "fetchedAtMs") ?? 0
+    d.status = "cached"
+}
+
+/// Gets the table again when it is a day old, or a minute when somebody asks for that.
+priv fn Desk.renew(mut d: Desk, u: Usage, now_please: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    d.recall(u)
+    let now = t3.config.now_ms()
+    if d.priced_ms > 0 && now - d.priced_ms < (if now_please { PRICES_REST_MS } else { PRICES_LAST_MS }) { return }
+    if d.failed_ms > 0 && now - d.failed_ms < PRICES_REST_MS { return }
+    let text = download(u) ?? ""
+    let doc = t3.provider.js.parse(text) ?? .Null
+    let prices = read_prices(doc)
+    if prices.len() == 0 { d.failed_ms = now; if d.prices.len() > 0 { d.status = "cached" }; return }
+    d.prices = move prices
+    d.priced_ms = now
+    d.failed_ms = 0
+    d.status = "fresh"
+    d.strange = Map.new()
+    let _ = try t3.config.write_atomic(saved_at(u), "{\"fetchedAtMs\":$now,\"document\":$text}")
+}
+
+priv fn download(u: Usage) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let program = t3.provider.find_binary("curl", u.around.path)?
+    let env: Vec<str> = []
+    for (k, v) in u.around.vars { if k == "SystemRoot" || std.text.lower(k).ends_with("_proxy") { env.push("$k=$v") } }
+    let cmd = t3.platform.command_of(program, ["--disable", "--silent", "--fail", "--location", "--proto", "=https", "--max-time", "10", "--max-filesize", "$PRICES_BYTES", "--user-agent", "t3", PRICES], env)
+    cmd.stderr = .Null
+    cmd.timeout_ns = 12_000_000_000
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if ran is .Some(o) && !o.stdout.is_empty() { .Some(o.stdout.clone()) } else { .None }
+}
+
+priv fn Desk.pricing(d: Desk) -> str {
+    let at = if d.priced_ms > 0 { t3.provider.js.q(t3.config.iso(d.priced_ms)) } else { "null" }
+    "{\"status\":${t3.provider.js.q(d.status)},\"source\":${t3.provider.js.q(PRICES)},\"fetchedAt\":$at,\"knownModels\":${d.prices.len()}}"
+}
+
+// ---- where to look
+
+/// One folder of transcripts, which several accounts can share.
+struct Place { writer: Writer, dir: str, roots: Vec<str> }
+
+/// The folders of the accounts that may be read, and the accounts nobody was asked about yet.
+priv fn places(u: Usage, settings: std.json.Value) -> (Vec<Place>, Vec<str>) needs { std.sys.Fs } {
+    let set = t3.provider.js.sub(settings, "providerInstances")
+    let out: Vec<Place> = []
+    let asks: Vec<str> = []
+    for i in t3.provider.load_instances(u.home, u.around.user_home) {
+        if !i.enabled || i.shadowed { continue }
+        let writer: Writer = match i.driver { "claudeAgent" => .Claude, "codex" => .Codex, _ => continue }
+        let home = t3.provider.home_of(i, u.around)
+        let roots: Vec<str> = if writer is .Claude { [t3.platform.join(home, "projects")] } else { [t3.platform.join(home, "sessions"), t3.platform.join(home, "archived_sessions")] }
+        let access = t3.provider.js.text(t3.provider.js.sub(set, i.id), "usageAccess")
+        if access == "" { asks.push("{\"instanceId\":${t3.provider.js.q(i.id)},\"driver\":${t3.provider.js.q(i.driver)},\"provider\":${t3.provider.js.q(writer.name())},\"paths\":${t3.provider.js.strings(roots)}}"); continue }
+        if access != "allowed" { continue }
+        let dir = (try std.sys.Fs.resolve(roots[0])).ok() ?? roots[0].clone()
+        if !out.any({ p => p.dir == dir && p.writer == writer }) { out.push(Place { writer, dir, roots }) }
+    }
+    (out, asks)
+}
+
+/// Tells this machine's folders from those of another with the same names.
+priv fn host_id(u: Usage) -> str needs { std.sys.Fs, std.sys.Random } {
+    let path = t3.platform.join(u.home, "usage-host-id")
+    let had = ((try std.sys.Fs.read_text(path)).ok() ?? "").trim().clone()
+    if had != "" { return had }
+    let id = t3.config.uuid()
+    let _ = try t3.config.write_atomic(path, id)
+    id
+}
+
+// ---- the answer
+
+priv fn day_fits(s: str) -> bool { s.len() == 10 && t3.config.from_iso("${s}T00:00:00Z") is .Some(_) }
+
+priv fn window_of(v: std.json.Value) -> Window fails { Refusal } {
+    let (since_day, until_day) = (t3.provider.js.text(v, "sinceDay"), t3.provider.js.text(v, "untilDay"))
+    if !day_fits(since_day) || !day_fits(until_day) { fail Refusal { reason: "invalidWindow", detail: "sinceDay '$since_day' is not a valid date" } }
+    if since_day > until_day { fail Refusal { reason: "invalidWindow", detail: "sinceDay '$since_day' is after untilDay '$until_day'" } }
+    let w = Window { since_day, until_day, zone: t3.provider.js.word(v, "timeZone") ?? "UTC" }
+    if t3.provider.js.text(v, "resolution") != "hour" { return w }
+    let since = t3.config.from_iso(t3.provider.js.text(v, "sinceTime"))
+    let until = t3.config.from_iso(t3.provider.js.text(v, "untilTime"))
+    let (Option.Some(a), Option.Some(b)) = (since, until) else { fail Refusal { reason: "invalidWindow", detail: "Hourly usage requires valid sinceTime and untilTime instants" } }
+    if b <= a || b - a > 86_400_000 { fail Refusal { reason: "invalidWindow", detail: "Hourly usage window must be greater than zero and at most 24 hours" } }
+    w.hours = true
+    w.since = a
+    w.until = b
+    w
+}
+
+priv fn names(x: std.json.Value, provider: str, model: str) -> bool { t3.provider.js.text(x, "model") == model && (t3.provider.js.text(x, "provider") == "" || t3.provider.js.text(x, "provider") == provider) }
+
+/// Whether the client wants to see a model at all.
+priv fn wanted(filter: std.json.Value, provider: str, model: str) -> bool {
+    if t3.provider.js.has(filter, "include") && !t3.provider.js.list(filter, "include").any({ x => names(x, provider, model) }) { return false }
+    !t3.provider.js.list(filter, "exclude").any({ x => names(x, provider, model) })
+}
+
+fn summary(u: Usage, mut d: Desk, v: std.json.Value) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Random } fails { Refusal } {
+    let window = window_of(v)?
+    let began = t3.config.now_ms()
+    let read = t3.config.load_settings(wire.Paths.under(u.home))
+    if read.problem is .Some(_) { fail Refusal { reason: "scanFailed", detail: "Server settings could not be read." } }
+    let (found, asks) = places(u, read.value)
+    let since = (t3.config.from_iso("${window.since_day}T00:00:00Z") ?? 0) - SLACK_MS
+    d.recall(u)
+    let host = host_id(u)
+    let own = Prices.new()
+    let overrides = t3.provider.js.sub(read.value, "usagePriceOverrides")
+    for m in t3.provider.js.keys(overrides) { own.set(m, t3.provider.js.sub(overrides, m)) }
+    let aliases = t3.provider.js.sub(read.value, "usageModelAliases")
+    let filter = t3.provider.js.sub(v, "modelFilter")
+    // First all files, so that a model without a price can be looked up before anything is added.
+    let lists: Vec<(Vec<str>, u64)> = []
+    let in_files: Map<str, u64> = Map.new()
+    for p in found {
+        let (paths, failed) = transcripts(p.roots, since)
+        let fine: Vec<str> = []
+        for path in paths {
+            let r = d.files.remove(path) ?? Read {}
+            let ok = r.refresh(path, p.writer)
+            if ok {
+                fine.push(path.clone())
+                if p.writer is .Codex && r.codex.session != "" { in_files.insert(r.codex.session.clone(), (in_files.get_cloned(r.codex.session) ?? 0) + 1) }
+            } else { failed += 1 }
+            d.files.insert(path.clone(), move r)
+        }
+        lists.push((fine, failed))
+    }
+    let sum = Sum.new(window, zone_of(window.zone, t3.orch.zone_name("")))
+    if d.unknown(lists, own, aliases, mut sum) { d.renew(u, true) }
+    let sources: Vec<str> = []
+    for i in 0..found.len() { sources.push(d.source(found[i], lists[i].0, lists[i].1, host, in_files, own, aliases, filter, mut sum)) }
+    sum.close(d.prices, own)
+    let buckets = "[${std.text.join(sum.buckets.map({ b => b.json() }), ",")}]"
+    let rest = "$buckets ${t3.provider.js.text(v, "sinceDay")} ${t3.provider.js.text(v, "untilDay")} ${window.zone} ${window.since}"
+    let revision = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(rest)))[0..32].clone()
+    let same = t3.provider.js.text(v, "ifRevision") == revision
+    let o = t3.provider.js.Obj.new()
+    o.int("contractVersion", 6)
+    o.text("readAt", t3.config.iso(t3.config.now_ms()))
+    o.text("timeZone", window.zone)
+    o.text("sinceDay", window.since_day)
+    o.text("untilDay", window.until_day)
+    o.raw("buckets", if same { "[]" } else { buckets })
+    o.raw("sources", t3.provider.js.array(sources))
+    o.raw("pricing", d.pricing())
+    o.int("scanDurationMs", top(0, t3.config.now_ms() - began))
+    if t3.provider.js.has(v, "modelFilter") { o.raw("modelFilter", t3.provider.js.raw(v, "modelFilter", "{}")) }
+    if !asks.is_empty() { o.raw("accessRequests", t3.provider.js.array(asks)) }
+    o.text("revision", revision)
+    if same { o.flag("notModified", true) }
+    o.done()
+}
+
+/// The name a model counts under.
+priv fn named(aliases: std.json.Value, model: str) -> str {
+    let name = model.clone()
+    for _ in 0..8 { let next = t3.provider.js.text(aliases, name); if next == "" || next == name { return name }; name = next }
+    model.clone()
+}
+
+/// Whether a model was used that has no price, and that the table was not renewed for already.
+priv fn Desk.unknown(mut d: Desk, lists: Vec<(Vec<str>, u64)>, own: Prices, aliases: std.json.Value, mut sum: Sum) -> bool needs { std.sys.Clock } {
+    let new = false
+    let models: Map<str, bool> = Map.new()
+    for l in lists { for path in l.0 {
+        let .Some(f) = d.files.get_view(path) else { continue }
+        for r in f.records { if !models.contains(r.model) && sum.has(r.at) { models.insert(r.model.clone(), true) } }
+    } }
+    for m in models.keys() {
+        let name = named(aliases, m)
+        if own.all.contains(name) || d.prices.of(name) is .Some(_) || d.strange.contains(name) || VAGUE.any({ m => m == name }) { continue }
+        d.strange.insert(name, true)
+        new = true
+    }
+    new
+}
+
+priv fn warning(n: u64) -> str { if n == 1 { "1 malformed usage record was skipped; usage may be incomplete." } else { "$n malformed usage records were skipped; usage may be incomplete." } }
+
+/// Adds what one folder has, and tells how that went.
+priv fn Desk.source(d: Desk, p: Place, paths: Vec<str>, failed: u64, host: str, in_files: Map<str, u64>, own: Prices, aliases: std.json.Value, filter: std.json.Value, mut sum: Sum) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let (scanned, skipped, bad) = (0u64, 0u64, 0u64)
+    let sessions: Map<str, bool> = Map.new()
+    let provider = p.writer.name()
+    for path in paths {
+        let .Some(f) = d.files.get_view(path) else { continue }
+        let wrong = 0u64
+        for at in f.codex.bad { if sum.has(at) { wrong += 1 } }
+        bad += wrong
+        let shared = (in_files.get_cloned(f.codex.session) ?? 0) > 1
+        let again: Map<str, u64> = Map.new()
+        let any = false
+        for list in [f.records.clone(), f.tail.clone()] { for x in list {
+            if x.key == "" && !sum.has(x.at) { continue }
+            any = true
+            if !wanted(filter, provider, x.model.trim()) { continue }
+            let r = x.clone()
+            if shared && r.key == "" {
+                // A session that was moved is in both places; equal requests in one file are not copies.
+                let key = "${r.session}:${r.at}:${r.model}:${r.tokens.fresh}:${r.tokens.cached}:${r.tokens.stored}:${r.tokens.said}:${r.tokens.thought}"
+                let n = (again.get_cloned(key) ?? 0) + 1
+                again.insert(key.clone(), n)
+                r.key = "$key:$n"
+            }
+            r.model = named(aliases, r.model)
+            if sum.add(r, provider, p.dir, d.prices, own) && r.session != "" { sessions.insert(r.session.clone(), true) }
+        } }
+        if any { scanned += 1 } else if wrong > 0 { skipped += 1 }
+    }
+    let st = (try std.sys.Fs.stat(p.dir)).ok()
+    let there = st is .Some(_)
+    let notes: Vec<str> = []
+    if !there && scanned == 0 { notes.push("No transcript directory on this environment.") } else if !there { notes.push("Active transcript directory is missing; usage may be incomplete.") }
+    if failed > 0 { notes.push("$failed transcript path(s) could not be read; usage may be incomplete.") }
+    if bad > 0 { notes.push(warning(bad)) }
+    let volume = if st is .Some(s) { "${s.dev}:${s.inode}" } else { "" }
+    let o = t3.provider.js.Obj.new()
+    o.raw("fingerprint", "{\"hostId\":${t3.provider.js.q(host)},\"provider\":${t3.provider.js.q(provider)},\"resolvedHomePath\":${t3.provider.js.q(p.dir)},\"volumeId\":${t3.provider.js.q(volume)}}")
+    o.text("status", if !there && scanned == 0 { "missing" } else if notes.is_empty() { "ok" } else { "partial" })
+    o.int("scannedFiles", scanned.to_i64())
+    o.int("skippedFiles", skipped.to_i64())
+    o.int("malformedRecords", bad.to_i64())
+    o.int("distinctSessions", sessions.len().to_i64())
+    o.raw("message", if notes.is_empty() { "null" } else { t3.provider.js.q(std.text.join(notes, " ")) })
+    o.done()
+}
