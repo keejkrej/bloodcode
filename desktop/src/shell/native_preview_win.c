@@ -50,7 +50,7 @@ typedef struct Page {
     uint64_t dirty;
     bool shown, loading, keys, give, clearing, catches;
     int progress;
-    char *failed;
+    char *failed, *net;
     const char *why;
     int code;
     // Seconds of `now_s`: until when an agent works on it out of the user's sight; when an agent last did
@@ -180,6 +180,9 @@ static Ear *ear(const IID *iid, uint64_t tab, Heard heard) {
 
 static void cdp_heard(Ear *e, void *a, void *b) {
     char *json = narrow(b);
+#ifdef PAGES_CHECK
+    if (FAILED_IN(a)) printf("     the inspector refused: %s\n", json ? json : "");
+#endif
     // The answer may name the page's own thoughts of itself, which are no news without a page.
     Page *p = page(e->tab);
     if (e->then) e->then(p, e, !FAILED_IN(a), json ? json : "");
@@ -542,7 +545,8 @@ static void heard_start(Ear *e, void *a, void *b) {
     } else {
         p->nav = nav;
         free(p->failed);
-        p->failed = NULL;
+        free(p->net);
+        p->failed = p->net = NULL;
         p->why = NULL;
         p->code = 0;
         p->loading = true;
@@ -585,6 +589,33 @@ static int code_of(COREWEBVIEW2_WEB_ERROR_STATUS s, const char **why) {
         default: return -1;
     }
 }
+// WebView2 calls many failures unknown, a refused connection among them. The inspector has their names, which
+// may come before or after.
+static int net_code(const char *name) {
+    static const struct { const char *name; int code; } known[] = {{"REFUSED", -1004}, {"TIMED_OUT", -1001}, {"NAME_NOT_RESOLVED", -1003}, {"INTERNET_DISCONNECTED", -1009}, {"CONNECTION_RESET", -1005}, {"CONNECTION_CLOSED", -1005}, {"EMPTY_RESPONSE", -1005}, {"_SSL_", -1200}, {"_CERT_", -1202}, {"TOO_MANY_REDIRECTS", -1007}};
+    for (size_t i = 0; name && i < sizeof known / sizeof *known; i++) if (strstr(name, known[i].name)) return known[i].code;
+    return -1;
+}
+static void heard_net(Ear *e, void *a, void *b) {
+    (void)a;
+    Page *p = page(e->tab);
+    LPWSTR said = NULL;
+    if (!p || FAILED(ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said))) return;
+    char *json = narrow(said), *type = words(json, "type");
+    CoTaskMemFree(said);
+    if (type && !strcmp(type, "Document")) {
+        free(p->net);
+        p->net = words(json, "errorText");
+        if (p->failed && p->code == -1) {
+            p->code = net_code(p->net);
+            // Given up on purpose, which is no failure.
+            if (p->net && !strcmp(p->net, "net::ERR_ABORTED")) { free(p->failed); p->failed = NULL; p->code = 0; }
+            changed(p);
+        }
+    }
+    free(type);
+    free(json);
+}
 static void heard_end(Ear *e, void *a, void *b) {
     (void)a;
     ICoreWebView2NavigationCompletedEventArgs *what = b;
@@ -603,9 +634,10 @@ static void heard_end(Ear *e, void *a, void *b) {
     p->loading = false;
     p->progress = 100;
     // Stopped by the user, or it became a download. A server's 404 is a page like any other.
-    if (ok || nav == p->skip || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED || status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN) { changed(p); return; }
+    if (ok || nav == p->skip || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED || (p->net && !strcmp(p->net, "net::ERR_ABORTED"))) { changed(p); return; }
     const char *why;
     int code = code_of(status, &why);
+    if (code == -1) code = net_code(p->net);
     LPWSTR at = NULL;
     ICoreWebView2_get_Source(p->view, &at);
     char *url = narrow(at);
@@ -734,6 +766,7 @@ static void drop(Page *p) {
     for (Page **q = &g_pages; *q; q = &(*q)->next) if (*q == p) { *q = p->next; break; }
     free(p->wanted);
     free(p->failed);
+    free(p->net);
     free(p->chosen);
     free(p);
 }
@@ -808,7 +841,14 @@ static void begin(Page *p) {
         HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_picker);
         ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
     }
+    said = NULL;
+    if (SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, L"Network.loadingFailed", &said))) {
+        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_net);
+        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
+    }
     cdp(p, L"Page.enable", (Text){0}, NULL, 0, NULL);
+    // Its bodies are of no use here.
+    cdp(p, L"Network.enable", args("{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}"), NULL, 0, NULL);
     if (p->look) put_look(p);
     rest(p);
     if (p->clearing) clear_with(p); else go(p);
