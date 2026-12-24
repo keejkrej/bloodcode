@@ -263,7 +263,7 @@ check("the host uploaded the file", uploaded);
 
 // The phone is put away.
 const dark = async () => { const r = await call("frame", { draw: false }); if (r & 2) for (const l of (await call("take")).split("\n").filter(Boolean)) void commands[JSON.parse(l).do](JSON.parse(l)); };
-const unseen = async (test, ms = 15000) => { for (const end = Date.now() + ms; Date.now() < end; await pause(40)) { await dark(); if (await test()) return true; } return false; };
+const unseen = async (test, ms = 12000) => { for (const end = Date.now() + ms; Date.now() < end; await pause(40)) { await dark(); if (await test()) return true; } return false; };
 const feed = (what) => tell(FEED, 0, JSON.stringify({ t: "thread", seq: 1, machine: [...vault.keys()][0], thread, what }));
 check("put away, it lets go of everything", await unseen(async () => (await tell(HIDDEN)) === 1) && await unseen(() => sockets.size === 0, 2000), sockets.size);
 const calls = connects;
@@ -288,14 +288,14 @@ await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: "", how: "text
 check("words from the notification are sent", await unseen(() => notices.size === 0 && sockets.size === 0));
 await elsewhere(thread, "Ask me a question");
 await feed("asks");
-check("a question comes with its choices", await unseen(() => notice()?.what === "question" && notice().options.includes("Blue")), said.slice(wrote));
-await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "text", text: "Blue" }));
+check("a question comes with its choices", await unseen(() => notice()?.what === "question" && notice().options.includes("Green")), said.slice(wrote));
+await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "text", text: "Green" }));
 check("and takes one", await unseen(() => notices.size === 0 && sockets.size === 0), said.slice(wrote));
 await feed("done");
 await unseen(() => notice()?.what === "done");
 await tell(SHOW, 0, notice()?.thread ?? "");
 await sees("a press on the notification opens the thread", /You wrote: Thanks from the lock screen/i);
-await sees("with the answer given from it", /You chose Blue/);
+await sees("with the answer given from it", /You chose Green/);
 check("and nothing stays in the status bar", await until(() => notices.size === 0), [...notices.keys()]);
 await picture("8-after");
 await tap("Back to threads");
