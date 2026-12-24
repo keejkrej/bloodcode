@@ -29,7 +29,8 @@ fs.writeFileSync(plan, (connects ? ["connect", `${one.url}/pair#token=${await on
 
 const home = f.homeOf("local"), shots = path.join(root, "shots")
 fs.mkdirSync(shots, { mode: 0o700 })
-const window = spawn(app, ["--base-dir", home, "--t3", ours, "--port", base, "--fleet-test", shots, "--project", plan, "--root", ca.pem], { cwd: root, env: f.environment(home), stdio: ["ignore", "ignore", "pipe"] })
+const env = { ...f.environment(home), T3CODE_HOME: path.join(root, "unused-official-home") }
+const window = spawn(app, ["--base-dir", home, "--t3", ours, "--port", base, "--fleet-test", shots, "--project", plan, "--root", ca.pem], { cwd: root, env, stdio: ["ignore", "ignore", "pipe"] })
 f.children.add(window)
 let failed = 0, rest = ""
 window.stderr.setEncoding("utf8").on("data", (d) => {
