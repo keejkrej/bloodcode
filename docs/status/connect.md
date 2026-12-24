@@ -5,7 +5,8 @@ relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its cl
 and cloudflared. **Nothing here has run against production.** The last section is how to do that.
 
 Blood's authors call its cryptography and TLS "early pre-alpha and unaudited" and advise against
-using them in production. The link's keys, the signatures and every connection to the relay rest on them.
+using them in production. What rests on them, what was tested and what a replacement would cost is under
+[Cryptography](#cryptography). Read that before using this build with the real relay.
 
 **Target: 0.1.18-nightly.20261223.6701.** Everything it changed for T3 Connect on the host is in. Its
 paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. No binary of
@@ -40,6 +41,94 @@ attacked in `auth/dpop_tests.blood` and `http/bound_tests.blood`.
 An unlinked server of ours opened no outside connection in 35 seconds. The macOS sandbox reported
 only the provider programs it had started.
 
+## Cryptography
+
+### What rests on Blood's TLS
+
+This server is only ever a TLS client. All of it goes through `http.Client` in `server/src/connect`.
+
+| Connection | We send | We receive |
+| --- | --- | --- |
+| Sign-in service, `t3 connect login` and renewal | Sign-in code with its PKCE verifier, or device code; refresh token | Access and refresh token. The ID token is read for a name to show and its signature is not checked |
+| Relay, linking | Access token, signed proof | **The relay's public key**, the link's credential, cloudflared's tunnel token |
+| Relay, `--for` | Signed proof, email address, machine name | The same as linking, once approved |
+| Relay, upkeep and unlinking | Link credential or access token | Tunnel settings, and sometimes a new tunnel token |
+| Relay, notifications (only with `connect publish`) | Link credential, signed proof, project and thread titles, status | Nothing secret |
+| Cloudflare's DNS service and this machine's public address, when a check fails or is due | The public name | Nothing secret |
+| GitHub, once, for cloudflared | Nothing secret | The program, whose SHA-256 is fixed in our source |
+
+**If this TLS let somebody on the network pass for the relay while linking**, they could hand us their own
+key and so sign themselves in later with the right to run commands here. They would also get the account's
+access token. Later the key is not asked for again: new keys count only when a known one signed them.
+
+### What Blood's TLS does not carry
+
+- **The traffic of phones and other clients.** cloudflared's own TLS (Go's) carries it to Cloudflare:
+  sign-ins, messages, files and terminals. Cloudflare decrypts it at its edge, with the official server too.
+  Between cloudflared and this server it is plain HTTP on 127.0.0.1.
+- **Direct connections on a private network.** They are plain HTTP, with the official server too. On a
+  tailnet, Tailscale encrypts them. On a LAN nobody does.
+
+### Signatures and hashes
+
+| What | Algorithm | Function | If it were wrong |
+| --- | --- | --- | --- |
+| We verify the relay's requests to sign a phone in or report health, and its lists of new keys | Ed25519 | `std.crypto.ed25519_verify_bytes` | Accepting a forgery lets anyone who knows the tunnel's name sign in |
+| We verify the proof a phone sends with each request that has no ticket (DPoP) | ECDSA P-256 | `tls.ecdsa_verify` | A stolen token would work without the phone's key |
+| We sign proofs to the relay and our answers to it | Ed25519 | `std.crypto.ed25519_sign_slice` | A leaked key lets others pass for this machine at the relay |
+| We make the machine's key | Ed25519 | `std.crypto.ed25519_public_slice`, random bytes from the system | As above |
+| We sign our own sessions and tickets, also without T3 Connect | HMAC-SHA-256 | `std.crypto.hmac_sha256` | Forged sessions |
+| Hashes of keys, tokens and cloudflared | SHA-256 | `std.crypto.sha256` | |
+
+### Tested
+
+Every failure refused. None fell back to a weaker way, and no redirect was followed.
+
+- **TLS, `check/tls/main.go`, 74 runs of the real `t3`.** 31 dishonest servers and 6 honest ones, each
+  once as the relay and once as the sign-in service. In 27 cases the server must not even see the request
+  with the token, and saw none:
+  - Certificate: another host's name, a name that only begins alike, unfit wildcards, the name only as
+    subject, the address instead of the name, expired, not yet valid, self-signed, an unknown authority with
+    a trusted one's name, signed by a certificate that is no authority, a missing or expired intermediate, an
+    authority for other names only, for clients only, an unknown critical extension, one changed bit, RSA with
+    1024 bits, a good certificate without its key.
+  - Downgrade: TLS 1.2 at most, TLS 1.0, no TLS, and somebody between who removes the client's offer of
+    TLS 1.3. This client speaks nothing but 1.3.
+  - Changed bytes in the handshake.
+  - In the other 4 the server is genuine, sees the request, and its answer must not count: changed bytes in
+    it, one that breaks off, and redirects to plain HTTP and to another server.
+  - `NODE_TLS_REJECT_UNAUTHORIZED=0`, which switches Node's checks off, was set all along and does nothing.
+  - So that a refusal means something, a client that checks nothing gets in wherever a certificate or
+    version is the only fault.
+- **Signatures, unit tests.** 300 keys and signatures equal OpenSSL's, and 24 of OpenSSL's P-256 signatures
+  hold. Each single changed bit of an Ed25519 signature, key and message and of a P-256 signature is refused, as is each
+  changed character of a token, the wrong key, `none`, `HS256` made with the public key, other algorithms,
+  another kind of token, small-order keys, the second form of an Ed25519 signature, and wrong times, issuers and audiences.
+- **Signatures, on a running server**: see [Attacks](#attacks).
+
+Not tested: whether signing takes the same time for every key, faults in memory safety under hostile
+input (nothing was fuzzed), and any of this on Linux, where only the build was made. Revoked certificates are not noticed.
+Tests like these find mistakes in what a client accepts. They are no audit.
+
+### What using the system's libraries would cost
+
+`http.Client` is already one small interface: a replacement is one new layer, named in 6 places, and the
+53 functions that use it stay as they are. Signatures would be 4 functions. Nothing of this is built.
+
+| Way | Covers | Work | Price |
+| --- | --- | --- | --- |
+| A. Leave it | | None | The risk above |
+| B. Run the system's `curl` for the requests | All of the TLS table | One layer of about 200 lines. `check/tls` then tests it as it is | A process for each request. macOS has `/usr/bin/curl`; on Linux it must be installed, or T3 Connect must refuse. Tokens go in on standard input, not as arguments. Fixes come with the system |
+| C. Link OpenSSL into `t3` | TLS and all 4 signature functions, alike on all systems | About 250 lines of C and 150 of Blood, and OpenSSL built for each target (musl x64 and arm64, macOS, Windows) | About 4 MB on macOS (measured; `t3` is 10.8 MB). We must follow OpenSSL's security releases and ship a new `t3` for each. C code that handles network data |
+| D. macOS's frameworks | macOS only | NSURLSession in Objective-C for TLS, and Swift for Ed25519 | The Security framework has no public Ed25519, only CryptoKit, which is Swift only, and Blood builds C and Objective-C. Linux would need B or C as well, so two ways to test |
+
+Seen here: this Mac's `curl` made a TLS 1.3 connection with the token on standard input, but its build
+refuses the option `--tlsv1.3`, so a minimum version can only be asked for as 1.2.
+
+**Recommended: B.** It takes the tokens and the relay's key off the unaudited TLS for little code. The
+signatures stay on Blood; they are small, fixed in format, and compared with OpenSSL above. C is
+right if those must go too.
+
 ## Different on purpose
 
 - The program says that it is unofficial in `--help`, at the start and when it asks for a sign-in.
@@ -57,6 +146,8 @@ only the provider programs it had started.
 
 ## Not verified
 
+- T3 Connect on Linux. The static builds for x64 and arm64 contain it and were made here, but not run with it. They look for
+  the system's certificate authorities in the usual places, `/etc/ssl/certs/ca-certificates.crt` among them.
 - Anything only production has: the real sign-in page, Cloudflare's API, edge and certificates, delivery of pushes by Apple, and the official apps. cloudflared itself was downloaded and asked for its version, but has carried no tunnel for this server.
 - Enter in the browser sign-in, which would have opened a window. The background service, which the rig refuses, so `t3 up` with T3 Connect was tested with fakes only.
 - The private addresses from a second device, and on Linux, where a virtual machine or cloud machine must stay closed.
@@ -70,6 +161,8 @@ sh server/src/connect/check/setup.sh DIR RELAYSRC
 server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run without the local addresses
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
+# Needs Go, and HOME linked and signed in through run.sh. About 20 s.
+go run server/src/connect/check/tls/main.go DIR server/src/connect/check/run.sh HOME BINARY
 ```
 
 **Without `run.sh` this build talks to production**, as the official one does. A failsafe worth adding
