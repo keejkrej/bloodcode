@@ -10,7 +10,7 @@ import java.util.Map;
  * closing it cancels its requests. A late reply cannot update a retired account or route. */
 final class Relay {
     interface Store extends Proof.Signer {
-        String get(String name);
+        String get(String name) throws IOException;
         boolean keep(String name, String value);
         void forget(String name);
     }
@@ -85,6 +85,14 @@ final class Relay {
     }
 
     boolean restored() throws IOException { return !retired && account.saved() != null; }
+    /** Restore the grant, key and drafts together before allowing any save to overwrite them. */
+    String restoreState(String state) throws IOException {
+        if (!restored()) throw new IOException("Missing saved account.");
+        try { if (store.publicKey() == null) throw new IOException(); }
+        catch (Exception e) { throw new IOException("Cannot read the phone's sign-in key."); }
+        return store.get(state);
+    }
+
     void retire() { retired = true; }
 
     private Map<String, String> headers(String method, String url, String token) throws IOException {

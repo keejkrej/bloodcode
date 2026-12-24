@@ -1,6 +1,7 @@
 package dev.bloodcode.phone;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -54,6 +55,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
     private final Handler main = new Handler(Looper.getMainLooper());
     private static final int ALERTS = 1, PICTURE = 2;
     private Phone phone;
+    private AlertDialog recovery;
     private final Map<String, EditText> fields = new HashMap<>();
     private long app;
     private Board board;
@@ -109,7 +111,18 @@ public final class MainActivity extends Activity implements Painter.Listener {
         measureScreen();
     }
 
+    void cannotRestore() {
+        if (isFinishing() || isDestroyed() || recovery != null && recovery.isShowing()) return;
+        recovery = new AlertDialog.Builder(this)
+            .setTitle("Could not open your saved account")
+            .setMessage("Android could not read your secure storage. Bloodcode left your saved data untouched. Unlock your phone and try again.")
+            .setPositiveButton("Retry", (dialog, button) -> { recovery = null; phone.retryRestore(this); })
+            .setNegativeButton("Close", (dialog, button) -> finish())
+            .setOnCancelListener(dialog -> finish()).show();
+    }
+
     @Override protected void onStop() {
+        if (recovery != null) { recovery.dismiss(); recovery = null; }
         phone.hide(this);
         if (Painter.listener == this) Painter.listener = null;
         app = 0;

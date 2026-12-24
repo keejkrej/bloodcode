@@ -197,10 +197,18 @@ final class Connections {
             case "recall" -> {
                 if (r == null) { phone.tell(Native.ANSWERED, n, "", ""); return; }
                 phone.storage.execute(() -> {
-                    String saved = phone.vault.get(r.cache);
-                    phone.main.post(() -> {
-                        if (r.current()) phone.tell(Native.ANSWERED, n, saved == null ? "" : saved, "");
-                    });
+                    try {
+                        String saved = phone.vault.get(r.cache);
+                        phone.main.post(() -> {
+                            if (r.current()) phone.tell(Native.ANSWERED, n, saved == null ? "" : saved, "");
+                        });
+                    } catch (IOException unreadable) {
+                        phone.main.post(() -> {
+                            if (!r.current()) return;
+                            phone.tell(Native.ANSWERED, n, "", "");
+                            phone.notice("Could not read the saved thread list. Reconnecting to the machine.");
+                        });
+                    }
                 });
             }
             case "threads" -> {

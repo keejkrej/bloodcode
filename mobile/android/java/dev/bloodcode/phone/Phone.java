@@ -37,7 +37,7 @@ public final class Phone extends Application {
     private MainActivity window;
     private long app;
     private Connections connections, requesting;
-    private boolean listening, waiting, preparing;
+    private boolean listening, waiting, preparing, restoreBlocked;
     private Login pending;
     private String incoming;
     private Net exchange;
@@ -70,30 +70,38 @@ public final class Phone extends Application {
     private void restore() {
         Photos.clear(this);
         try {
-            Relay relay = new Relay(origin, vault, Json::read);
             String ending = prefs.getString(Logout.MARKER, null);
             if (ending != null) {
+                Relay relay = new Relay(origin, vault, Json::read);
                 main.post(() -> {
                     openApp(null);
                     finishSignOut(relay, origin.equals(ending));
                 });
                 return;
             }
-            if (remembered() && relay.restored()) {
-                vault.publicKey();
-                String saved = vault.get(state());
+            if (remembered()) {
+                Relay relay = new Relay(origin, vault, Json::read);
+                String saved = relay.restoreState(state());
                 main.post(() -> loaded(relay, saved, null));
                 return;
             }
             Login login = Login.restore(vault.get(visit()), System.currentTimeMillis());
-            if (login != null && !remembered()) {
-                vault.publicKey();
-                main.post(() -> loaded(null, null, login));
-                return;
-            }
-        } catch (Exception ignored) { /* A missing key or incomplete session needs a new login. */ }
-        vault.forgetAll();
-        main.post(() -> loaded(null, null, null));
+            if (login != null) vault.publicKey();
+            main.post(() -> loaded(null, null, login));
+        } catch (Exception unreadable) {
+            // No empty native model, saves or new account while Android cannot read the old one.
+            main.post(() -> {
+                restoreBlocked = true;
+                stopService(new Intent(this, WatchService.class));
+                if (window != null) window.cannotRestore();
+            });
+        }
+    }
+
+    void retryRestore(MainActivity from) {
+        if (window != from || app != 0 || !restoreBlocked) return;
+        restoreBlocked = false;
+        storage.execute(this::restore);
     }
 
     private void openApp(String saved) {
@@ -108,10 +116,8 @@ public final class Phone extends Application {
         pending = login;
         if (relay != null) signedIn(relay);
         else {
-            boolean ended = remembered();
-            prefs.edit().clear().apply();
             updatesOff("");
-            account(0, ended ? "Sign in again to continue." : "");
+            account(0, "");
         }
         if (incoming != null) {
             String callback = incoming;
@@ -126,6 +132,7 @@ public final class Phone extends Application {
         if (window == activity) return;
         window = activity;
         main.removeCallbacks(rest);
+        if (restoreBlocked) { activity.cannotRestore(); return; }
         if (app == 0) return;
         activity.bind(app);
         signal(Native.SHOWN);
@@ -209,7 +216,10 @@ public final class Phone extends Application {
             case "save" -> {
                 if (owner == null) return;
                 String text = o.getString("text");
-                storage.execute(() -> { if (owner.current()) vault.keep(state(), text); });
+                storage.execute(() -> {
+                    if (owner.current() && !vault.keep(state(), text))
+                        main.post(() -> { if (owner.current()) notice("Could not save your changes on this phone."); });
+                });
             }
             case "watch" -> {
                 if (o.getBoolean("on")) enableUpdates(); else updatesOff("");
@@ -368,7 +378,7 @@ public final class Phone extends Application {
 
     // ---- opt-in background operation and notification actions
 
-    boolean wantsUpdates() { return remembered() && prefs.getBoolean("updates", false); }
+    boolean wantsUpdates() { return !restoreBlocked && remembered() && prefs.getBoolean("updates", false); }
     long cursor() { return prefs.getLong("cursor", -1); }
     void resetCursor() { prefs.edit().remove("cursor").apply(); }
     void consumed(Feed.Update update) {

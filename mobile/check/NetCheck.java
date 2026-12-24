@@ -32,19 +32,27 @@ final class NetCheck {
     private static final class Keys implements Relay.Store {
         final Map<String, String> saved = new HashMap<>();
         final KeyPair key;
+        String unreadable;
+        boolean keyUnavailable;
         Keys() throws Exception {
             KeyPairGenerator g = KeyPairGenerator.getInstance("EC");
             g.initialize(new ECGenParameterSpec("secp256r1"));
             key = g.generateKeyPair();
         }
-        public ECPublicKey publicKey() { return (ECPublicKey) key.getPublic(); }
+        public ECPublicKey publicKey() throws IOException {
+            if (keyUnavailable) throw new IOException("test key temporarily unavailable");
+            return (ECPublicKey) key.getPublic();
+        }
         public byte[] sign(byte[] text) throws Exception {
             Signature s = Signature.getInstance("SHA256withECDSA");
             s.initSign(key.getPrivate());
             s.update(text);
             return s.sign();
         }
-        public synchronized String get(String name) { return saved.get(name); }
+        public synchronized String get(String name) throws IOException {
+            if (name.equals(unreadable)) throw new IOException("test record temporarily unavailable");
+            return saved.get(name);
+        }
         public synchronized boolean keep(String name, String value) { saved.put(name, value); return true; }
         public synchronized void forget(String name) { saved.remove(name); }
     }
@@ -191,6 +199,24 @@ final class NetCheck {
         refused("the browser callback can only be used once", () -> relay.enter(n, body));
         String account = "relay " + origin;
         String old = keys.get(account);
+        String state = "state " + origin;
+        keys.keep(state, "pending draft");
+        Map<String, String> before = Map.copyOf(keys.saved);
+        for (String item : List.of(account, state)) {
+            keys.unreadable = item;
+            refused("a temporary " + (item.equals(account) ? "account" : "draft") + " read failure blocks startup",
+                () -> new Relay(origin, keys, NetCheck::read).restoreState(state));
+        }
+        keys.unreadable = null;
+        keys.keyUnavailable = true;
+        refused("a missing Keystore key blocks startup", () -> new Relay(origin, keys, NetCheck::read).restoreState(state));
+        keys.keyUnavailable = false;
+        check("retry restores the original grant and unsent draft without signing in again",
+            keys.saved.equals(before) && "pending draft".equals(new Relay(origin, keys, NetCheck::read).restoreState(state)));
+        keys.forget(account);
+        refused("a remembered account with a missing grant cannot start empty", () -> new Relay(origin, keys, NetCheck::read).restoreState(state));
+        check("a missing grant leaves the draft intact", "pending draft".equals(keys.get(state)));
+        keys.forget(state);
         keys.keep(account, "0" + old.substring(old.indexOf(' ')));
         Relay resumed = new Relay(origin, keys, NetCheck::read);
         Directory d = resumed.list(n, "");

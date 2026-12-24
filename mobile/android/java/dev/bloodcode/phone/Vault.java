@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPairGenerator;
 import java.security.KeyStore;
@@ -32,9 +33,11 @@ final class Vault implements Relay.Store {
 
     private static KeyStore keys() throws Exception { KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); return ks; }
 
-    private static synchronized SecretKey seal(boolean make) throws Exception {
+    private synchronized SecretKey seal(boolean make) throws Exception {
         SecretKey k = (SecretKey) keys().getKey(SEAL, null);
         if (k != null || !make) return k;
+        // A missing alias can be temporary. Never replace the key for existing ciphertext.
+        if (!prefs.getAll().isEmpty()) throw new IOException("The phone's key is unavailable.");
         KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
         g.init(new KeyGenParameterSpec.Builder(SEAL, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
@@ -78,20 +81,21 @@ final class Vault implements Relay.Store {
         } catch (Exception e) { return false; }
     }
 
-    /** The text called `name`, or null. A seal does not open under another name. */
-    @Override public String get(String name) {
+    /** Null means the record never existed. A failed read must leave it available for retry. */
+    @Override public synchronized String get(String name) throws IOException {
         try {
-            String s = prefs.getString(name, "");
+            String s = prefs.getString(name, null);
+            if (s == null) return null;
             int cut = s.indexOf(':');
             SecretKey k = seal(false);
-            if (cut < 0 || k == null) return null;
+            if (cut < 1 || k == null) throw new IOException();
             int n = Integer.parseInt(s.substring(0, cut));
             byte[] all = Base64.decode(s.substring(cut + 1), Base64.NO_WRAP);
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, k, new GCMParameterSpec(128, all, 0, n));
             c.updateAAD(name.getBytes(StandardCharsets.UTF_8));
             return new String(c.doFinal(all, n, all.length - n), StandardCharsets.UTF_8);
-        } catch (Exception e) { return null; }
+        } catch (Exception e) { throw new IOException("The phone could not open a saved record."); }
     }
 
     @Override public void forget(String name) { remove(name); }
