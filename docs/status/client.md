@@ -354,7 +354,7 @@ others, which appear in the list by themselves.
 ## Getting in through a link
 
 A machine that is linked to another one with Full access can get this app a code from there. Environments lists every
-machine it only knows from such links, with "Connect"; it does nothing until that is pressed, for that one machine.
+machine it only knows from such links, with "Add environment"; it does nothing until that is pressed, for that one machine.
 `Action.ConnectMachine` has the linked machine's server ask (`peerLinks.pairClient`), which gives a code for three minutes
 and the addresses it knows. The app takes the first address at which that very machine answers, and only then sends the
 code. The session is the app's own from then on. "Sign in again" uses the same way when there is one. Without Full access,

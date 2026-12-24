@@ -1,7 +1,7 @@
 // Reject unexpected files (including links) before packaging, signing or reusing a build.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -138,7 +138,8 @@ function checkApp(app, relay) {
   checkMacProgram(regular(join(c, "MacOS"), "Bloodcode"));
   checkMacProgram(regular(join(c, "Helpers"), "bloodcode"));
   const resources = join(c, "Resources");
-  entries(resources, ["icon.icns", "NOTICE.md", "docs", "vendor", "client", ...(relay ? ["relay.json"] : [])]);
+  entries(resources, ["icon.icns", "NOTICE.md", "docs", "vendor", "client", ...(relay ? ["relay.json"] : []), ...(existsSync(join(resources, "source.json")) ? ["source.json"] : [])]);
+  if (existsSync(join(resources, "source.json"))) requireOk(/^\{"version":1,"url":"https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+"\}\n$/.test(text(regular(resources, "source.json"))), "unexpected source of updates");
   regular(resources, "icon.icns");
   checkNotices(resources);
   if (relay) checkRelay(resources, relay);
