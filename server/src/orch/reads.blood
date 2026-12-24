@@ -57,7 +57,7 @@ pub fn read_answer(db: sqlite.Db, method: str, input: J, now: str) -> t3.core.Re
     match method {
         "orchestration.getThreadProjection" => {
             let .Some(id) = input.str_at("threadId") else { return .Defect("Missing key\n  at [\"threadId\"]") }
-            try { { let (_, projection) = read_snapshot(db, id, true)?; .Value(projection.text()) } } catch { e => .Fail(thread_error(id, "Failed to load orchestration V2 thread $id", e)) }
+            try { { let whole = read_snapshot(db, id, .Newest)?; .Value(whole.projection.text()) } } catch { e => .Fail(thread_error(id, "Failed to load orchestration V2 thread $id", e)) }
         }
         "orchestration.getTurnItem" => {
             let .Some(id) = input.str_at("threadId") else { return .Defect("Missing key\n  at [\"threadId\"]") }
@@ -261,9 +261,12 @@ pub fn open_thread(db: sqlite.Db, input: J) -> Opening needs { sqlite.Raw } fail
     match replay {
         .Some(events) => { for e in events { items.push(e.clone()) } }
         .None => {
-            let (at, projection) = read_snapshot(db, id, input.is_true("acceptBoundedSnapshot"))?
-            sequence = at
-            items.push(obj([("kind", .Str("snapshot")), ("snapshotSequence", J.int(at)), ("projection", projection)]))
+            let paged = input.is_true("acceptBoundedSnapshot")
+            let got = read_snapshot(db, id, if paged { .Opening { prompt: input.is_true("acceptHistoryGap") } } else { .Whole })?
+            sequence = got.sequence
+            let first = obj([("kind", .Str("snapshot")), ("snapshotSequence", J.int(sequence)), ("projection", got.projection.clone())])
+            if paged { set_rest(mut first, got.rest) }
+            items.push(first)
         }
     }
     if input.is_true("requestCompletionMarker") { items.push(marker()) }
@@ -316,34 +319,36 @@ fn http_shell(db: sqlite.Db, query: J, now: str) -> HttpAnswer needs { sqlite.Ra
     ok_json(snapshot)
 }
 
-fn latest_local(projection: J) -> J {
-    let best: Option<i64> = .None
-    if projection.get("turnItems") is .Some(items) && items is .Arr(list) {
-        for item in list {
-            let ordinal = J.stored(item.text()).int_at("ordinal") ?? 0
-            if ordinal > (best ?? 0) { best = .Some(ordinal) }
-        }
-    }
-    match best { .Some(n) => J.int(n), .None => .Null }
+/// How a client reads on from an opening.
+fn set_rest(mut j: J, rest: Rest) {
+    j.set("historyCursor", J.opt(rest.cursor.clone()))
+    j.set("hasMoreHistory", .Bool(rest.more))
+    j.set("latestLocalTurnOrdinal", match rest.latest { .Some(n) => J.int(n), .None => .Null })
+    if rest.gap is .Some(gap) { j.set("historyGapCursor", .Str(gap.clone())) }
 }
 
-fn http_thread(db: sqlite.Db, rest: str) -> HttpAnswer needs { sqlite.Raw } fails { ReadError } {
+fn http_history(db: sqlite.Db, id: str, query: J, trace: str) -> HttpAnswer needs { sqlite.Raw } fails { ReadError } {
+    let .Some(cursor) = query.str_at("cursor") else { return HttpAnswer { status: 400, body: "" } }
+    if cursor.trim_view().len() == 0 { return HttpAnswer { status: 400, body: "" } }
+    let .Some(place) = read_place(cursor) else { return http_error(400, "EnvironmentRequestInvalidError", "invalid_request", "invalid_history_cursor", trace) }
+    let through = query.str_at("throughEntryId")
+    ok_json(read_history(db, id, Wish {
+        place, through: match through { .Some(t) => .Some(percent_decoded(t)), .None => .None },
+        from_start: query.is_str("throughStart", "1"), conversation: query.is_str("view", "conversation"),
+    })?)
+}
+
+fn http_thread(db: sqlite.Db, rest: str, query: J, trace: str) -> HttpAnswer needs { sqlite.Raw } fails { ReadError } {
     let cut = try { std.text.find(rest, "/")? } catch { _ => rest.len() }
     let id = percent_decoded(rest[0..cut].clone())
     let view = if cut < rest.len() { rest[cut + 1..rest.len()].clone() } else { "" }
     if view == "transcript" { return ok_json(read_transcript(db, id)?) }
+    if view == "history" { return http_history(db, id, query, trace)? }
     if view != "" && view != "bounded" { return HttpAnswer { status: 404, body: "" } }
-    let (sequence, projection) = read_snapshot(db, id, view == "bounded")?
-    let out = obj([("snapshotSequence", J.int(sequence))])
-    if view == "" {
-        out.set("projection", projection)
-        return ok_json(out)
-    }
-    // The whole thread, as a window that has nothing before it.
-    out.set("historyCursor", .Null)
-    out.set("hasMoreHistory", .Bool(false))
-    out.set("latestLocalTurnOrdinal", latest_local(projection))
-    out.set("projection", projection)
+    let got = read_snapshot(db, id, if view == "" { .Whole } else { .Opening { prompt: query.is_str("historyGap", "1") } })?
+    let out = obj([("snapshotSequence", J.int(got.sequence)), ("projection", got.projection.clone())])
+    if view == "" { return ok_json(out) }
+    set_rest(mut out, got.rest)
     let body = out.text()
     let hash = std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(body)))
     HttpAnswer { status: 200, body, etag: .Some("W/\"tbs-${hash[0..32]}\"") }
@@ -355,7 +360,7 @@ pub fn read_http(db: sqlite.Db, path: str, query: str, trace: str, now: str) -> 
     try {
         if path == "/api/projects" { return .Some(ok_json(read_project_list(db, now)?)) }
         if path == "/api/orchestration/shell" { return .Some(http_shell(db, query_params(query), now)?) }
-        if after(path, "/api/orchestration/threads/") is .Some(rest) { return .Some(http_thread(db, rest)?) }
+        if after(path, "/api/orchestration/threads/") is .Some(rest) { return .Some(http_thread(db, rest, query_params(query), trace)?) }
         .None
     } catch {
         ReadError.NotFound { .. } => .Some(http_error(404, "EnvironmentResourceNotFoundError", "not_found", "thread_not_found", trace))

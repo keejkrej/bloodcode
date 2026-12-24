@@ -1,0 +1,310 @@
+/// Pages of a long thread. A thread opens on its newest turns, and older ones are fetched one page
+/// at a time. A page is always a stretch without holes, so following the cursors shows every row once.
+namespace t3.orch
+
+/// What ends a page: enough of the user's turns, enough rows, enough turns of any kind, or size.
+struct Policy {
+    turns: i64
+    /// The most rows when no user turn is near, and when one is.
+    items: i64
+    turn_items: i64
+    raw_turns: i64
+    bytes: i64
+    /// A page that found no user turn is cut back to this many rows, unless it is 0.
+    trims: u64 = 0
+}
+
+const OPEN_TURNS: i64 = 10
+const OPEN_ITEMS: i64 = 75
+const OPEN_TURN_ITEMS: i64 = 500
+const OPEN_RAW_TURNS: i64 = 150
+const OPEN_BYTES: i64 = 1048576
+
+fn opening_policy(bytes: i64) -> Policy {
+    Policy { turns: OPEN_TURNS, items: OPEN_ITEMS, turn_items: OPEN_TURN_ITEMS, raw_turns: OPEN_RAW_TURNS, bytes, trims: 75 }
+}
+
+fn older_policy() -> Policy { Policy { turns: 40, items: 150, turn_items: 1000, raw_turns: 300, bytes: 2 * OPEN_BYTES } }
+
+/// For a page that must reach a named entry. It is limited by size, since each page is a round trip.
+fn jump_policy(turns: i64) -> Policy { Policy { turns, items: 4000, turn_items: 4000, raw_turns: 9007199254740991, bytes: 8 * OPEN_BYTES } }
+
+/// A turn the user started, by a message of their own.
+fn begins_user_turn(row: Row) -> bool { row.begins_turn && row.by_user }
+fn is_user_message(row: Row) -> bool { row.kind == "user_message" && row.by_user }
+
+/// What lies before the first row that a page may take.
+struct Before { user_turn: bool = false, user_message: bool = false, runs: Vec<str> }
+
+fn before_row(rows: Vec<Row>, end: u64) -> Before {
+    let out = Before { runs: [] }
+    for i in 0..end {
+        let row = rows[i].clone()
+        if begins_user_turn(row) { out.user_turn = true }
+        if is_user_message(row) { out.user_message = true }
+        if (row.kind is "user_message" | "notification") && row.run_id is .Some(run) { out.runs.push(run.clone()) }
+    }
+    out
+}
+
+/// The rows from `first` on, and what is left before them.
+struct Picked { first: u64, more: bool, earlier_message: bool }
+
+/// Takes rows from the end of `rows[..end]` backwards until the policy says stop, but at least one,
+/// so that a single huge row cannot block the way. `costs` holds each row's size, or nothing.
+fn pick(rows: Vec<Row>, end: u64, policy: Policy, costs: Vec<i64>, before: Before) -> Picked {
+    if end == 0 { return Picked { first: 0, more: false, earlier_message: false } }
+    let begun: Map<str, bool> = Map.new()
+    for run in before.runs { begun.insert(run.clone(), true) }
+    // A notification begins a turn only as the first input of its run.
+    let starts: Vec<bool> = []
+    let has_turn = before.user_turn
+    for i in 0..end {
+        let row = rows[i].clone()
+        let first_input = false
+        if (row.kind is "user_message" | "notification") && row.run_id is .Some(run) {
+            first_input = !(begun.lookup(run) ?? false)
+            begun.insert(run.clone(), true)
+        }
+        starts.push(if row.kind == "notification" { first_input } else { row.begins_turn })
+        if begins_user_turn(row) { has_turn = true }
+    }
+    let most = if has_turn { policy.turn_items } else { policy.items }
+    let taken: i64 = 0
+    let bytes: i64 = 0
+    let turns: i64 = 0
+    let raw: i64 = 0
+    let at = end
+    while at > 0 {
+        let row = rows[at - 1].clone()
+        let cost = if costs.len() == 0 { 0 } else { costs[at - 1] }
+        if taken > 0 && (taken >= most || (has_turn && (turns >= policy.turns || raw >= policy.raw_turns)) || bytes + cost > policy.bytes) { break }
+        taken += 1
+        bytes += cost
+        if begins_user_turn(row) { turns += 1 }
+        if starts[at - 1] { raw += 1 }
+        at = at - 1
+    }
+    if turns == 0 && policy.trims > 0 && end - at > policy.trims { at = end - policy.trims }
+    let earlier = false
+    if at > 0 && turns == 0 {
+        let steered = false
+        for i in at..end { if is_user_message(rows[i]) { steered = true } }
+        earlier = before.user_turn || (!steered && before.user_message)
+        for i in 0..at { if (if steered { begins_user_turn(rows[i]) } else { is_user_message(rows[i]) }) { earlier = true } }
+    }
+    Picked { first: at, more: at > 0, earlier_message: earlier }
+}
+
+/// Where a page ends: at this row, or where the row was when it is gone.
+@derive(Eq, Show)
+pub struct Place {
+    thread: str
+    item: str
+    position: i64
+    /// Known for a row of the thread's own.
+    ordinal: Option<i64>
+    /// The page holds the row itself too.
+    inclusive: bool = false
+}
+
+fn place_text(sequence: i64, thread: str, item: str, position: i64, ordinal: Option<i64>) -> str {
+    let j = obj([("v", J.int(1)), ("seq", J.int(sequence)), ("st", .Str(thread.clone())), ("si", .Str(item.clone())), ("p", J.int(position))])
+    if ordinal is .Some(o) { j.set("o", J.int(o)) }
+    std.enc.base64_str(std.bytes.of_str(j.text()), .UrlNoPad)
+}
+
+fn row_place(sequence: i64, row: Row, position: u64) -> str {
+    place_text(sequence, row.source_thread, row.source_item, position.to_i64(), if row.visibility == "local" { .Some(row.ordinal) } else { .None })
+}
+
+/// The place a client sent back; none when no server wrote it.
+pub fn read_place(cursor: str) -> Option<Place> {
+    if cursor.len() == 0 || cursor.len() > 4096 { return .None }
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(cursor), .UrlNoPad)).ok()?
+    let text = (try std.text.from_utf8(bytes)).ok()?
+    let j = J.stored(text)
+    if j.int_at("v") != .Some(1) || (j.int_at("seq") ?? -1) < 0 || (j.int_at("p") ?? -1) < 0 { return .None }
+    if j.str_or("st", "") == "" || j.str_or("si", "") == "" || (j.has("o") && (j.int_at("o") ?? -1) < 0) { return .None }
+    .Some(Place {
+        thread: j.str_or("st", ""), item: j.str_or("si", ""), position: j.int_at("p") ?? 0, ordinal: j.int_at("o"), inclusive: j.is_true("inclusive"),
+    })
+}
+
+/// How many rows lie before the place. A rewind can hide its row and shift every newer one.
+fn rows_before(rows: Vec<Row>, place: Place) -> u64 {
+    if rows.find_index({ r => r.source_thread == place.thread && r.source_item == place.item }) is .Some(i) { return if place.inclusive { i + 1 } else { i } }
+    for i in 0..rows.len() {
+        let r = rows[i].clone()
+        let reached = match place.ordinal {
+            .Some(o) => r.visibility == "local" && r.source_thread == place.thread && (r.ordinal > o || (r.ordinal == o && !(std.text.cmp(r.source_item, place.item) is .Less)))
+            .None => i.to_i64() >= place.position
+        }
+        if reached { return i }
+    }
+    rows.len()
+}
+
+/// What an older page is asked for besides its place.
+pub struct Wish {
+    pub place: Place
+    /// The entry the page must reach, by message or item.
+    pub through: Option<str> = .None
+    pub from_start: bool = false
+    /// Without the agent's steps.
+    pub conversation: bool = false
+}
+
+fn wish_policy(rows: Vec<Row>, end: u64, through: Option<str>) -> Policy {
+    let .Some(target) = through else { return older_policy() }
+    let .Some(at) = rows.find_index({ r => (if r.message_id == "" { r.source_item } else { r.message_id }) == target }) else { return older_policy() }
+    if at >= end { return older_policy() }
+    let turns: i64 = if begins_user_turn(rows[at]) { 0 } else { 1 }
+    for i in at..end { if begins_user_turn(rows[i]) { turns += 1 } }
+    jump_policy(turns)
+}
+
+fn is_step(kind: str) -> bool { kind is "command_execution" | "reasoning" | "file_change" | "dynamic_tool" }
+
+/// A result of a stop reads wrongly without its request, so a page brings the requests it lacks.
+fn missing_requests(rows: Vec<Row>, page: Vec<Row>) -> Vec<Row> {
+    let wanted: Vec<str> = []
+    for r in page { if r.kind == "run_interrupt_result" && r.run_id is .Some(run) { wanted.push(run.clone()) } }
+    let known: Vec<str> = []
+    for r in page { if r.kind == "run_interrupt_request" && r.run_id is .Some(run) { known.push(run.clone()) } }
+    let out: Vec<Row> = []
+    for r in rows {
+        if r.kind == "run_interrupt_request" && r.run_id is .Some(run) && wanted.contains(run) && !known.contains(run) { out.push(r.clone()) }
+    }
+    out
+}
+
+/// The subagent records that `rows` of the thread's own show.
+fn page_subagents(db: sqlite.Db, thread_id: str, page: Vec<Row>) -> Vec<(str, str)> needs { sqlite.Raw } fails { ReadError } {
+    let ids: Vec<J> = []
+    for r in page { if r.kind == "subagent" && r.source_thread == thread_id { ids.push(.Str(J.stored(r.body.text()).str_or("subagentId", ""))) } }
+    if ids.len() == 0 { return [] }
+    rows(db, """
+        SELECT subagent_id, payload_json FROM orchestration_v2_projection_subagents
+        WHERE thread_id = ?1 AND subagent_id IN (SELECT value FROM json_each(?2)) ORDER BY COALESCE(started_at, ''), subagent_id ASC
+        """, [.Text(thread_id.clone()), .Text(J.Arr(ids).text())])?.map({ r => (r[0].text(), r[1].text()) })
+}
+
+/// The page of rows before a place, oldest first.
+pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqlite.Raw } fails { ReadError } {
+    let local = read_local(db, thread_id)?
+    if !local.thread.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
+    let sequence = thread_sequence(db, thread_id)?
+    let all = visible_rows(db, local, [])?
+    let end = rows_before(all, wish.place)
+    let through = wish.through.clone()
+    if wish.from_start {
+        for r in all {
+            if !wish.conversation || (r.kind is "user_message" | "assistant_message" | "proposed_plan") { through = .Some(r.source_item.clone()); break }
+        }
+    }
+    let policy = wish_policy(all, end, through)
+    let reach = pick(all, end, policy, [], Before { runs: [] })
+    // Steps are left out only where the user's turns show that a person reads along.
+    let before = before_row(all, reach.first)
+    let talk_only = wish.conversation && before_row(all, end).user_turn
+    let candidates: Vec<Row> = []
+    for i in reach.first..end { if !talk_only || !is_step(all[i].kind) { candidates.push(all[i].clone()) } }
+    let agents: Map<str, i64> = Map.new()
+    for (id, body) in page_subagents(db, thread_id, candidates)? { agents.insert(id.clone(), body.len().to_i64()) }
+    let backwards: Vec<i64> = []
+    for k in 0..candidates.len() {
+        let r = candidates[candidates.len() - 1 - k].clone()
+        let cost = row_json(r, k).text().len().to_i64()
+        if r.kind == "subagent" && r.source_thread == thread_id {
+            let id = J.stored(r.body.text()).str_or("subagentId", "")
+            cost += agents.lookup(id) ?? 0
+            agents.insert(id, 0)
+        }
+        backwards.push(cost)
+    }
+    let costs: Vec<i64> = []
+    for k in 0..backwards.len() { costs.push(backwards[backwards.len() - 1 - k]) }
+    let fits = pick(candidates, candidates.len(), policy, costs, before)
+    let page: Vec<Row> = []
+    for i in fits.first..candidates.len() { page.push(candidates[i].clone()) }
+    let with_requests = missing_requests(all, page)
+    for r in page { with_requests.push(r.clone()) }
+    let items: Vec<J> = []
+    let shown_page: Vec<Row> = []
+    for i in 0..with_requests.len() {
+        let r = with_requests[i].clone()
+        if wish.conversation && is_step(r.kind) { continue }
+        items.push(row_json(r, i))
+        shown_page.push(r)
+    }
+    let next: J = .Null
+    if fits.more {
+        let oldest = candidates[fits.first].clone()
+        let at = all.find_index({ r => r.source_thread == oldest.source_thread && r.source_item == oldest.source_item }) ?? 0
+        next = .Str(row_place(sequence, oldest, at))
+    } else if reach.more { next = .Str(row_place(sequence, all[reach.first], reach.first)) }
+    let out = obj([
+        ("snapshotSequence", J.int(sequence)), ("items", .Arr(items)), ("nextCursor", next), ("hasMoreHistory", .Bool(fits.more || reach.more)),
+    ])
+    if if fits.more { fits.earlier_message } else { reach.earlier_message } { out.set("hasEarlierUserMessage", .Bool(true)) }
+    let shown_agents = page_subagents(db, thread_id, shown_page)?
+    if shown_agents.len() > 0 { out.set("subagents", .Arr(shown_agents.map({ a => J.Raw(a.1.clone()) }))) }
+    out
+}
+
+/// Rows of the thread "t": `u` a user's turn, `a` an agent's, `n` a notification with a run of its
+/// own, `s` a steer by the user, `c` a command.
+fn drawn_rows(picture: str) -> Vec<Row> {
+    let out: Vec<Row> = []
+    for i in 0..picture.len() {
+        let mark = picture[i..i + 1].clone()
+        let kind = match mark { "c" => "command_execution", "n" => "notification", _ => "user_message" }
+        out.push(Row {
+            visibility: "local", source_thread: "t", source_item: "i$i", item_thread: "t", kind, body: .Null, run_id: .Some("r$i"),
+            ordinal: i.to_i64() + 100, begins_turn: mark is "u" | "a", by_user: mark is "u" | "s",
+        })
+    }
+    out
+}
+
+fn picked_from(picture: str, policy: Policy, costs: Vec<i64>) -> u64 {
+    pick(drawn_rows(picture), picture.len(), policy, costs, Before { runs: [] }).first
+}
+
+test "a page ends at the first of its limits" {
+    let small = Policy { turns: 2, items: 3, turn_items: 6, raw_turns: 4, bytes: 100 }
+    assert picked_from("ucucucuc", small, []) == 4
+    assert picked_from("ucccccccc", small, []) == 3
+    assert picked_from("cccccccc", small, []) == 5
+    assert picked_from("ucncnaan", small, []) == 4
+    assert picked_from("cccc", small, [40, 40, 40, 40]) == 2
+    // One row always comes, however large.
+    assert picked_from("ccc", small, [1, 1, 500]) == 2
+}
+
+test "an opening inside one long turn holds a screenful" {
+    let small = Policy { turns: 2, items: 3, turn_items: 6, raw_turns: 4, bytes: 100, trims: 3 }
+    assert picked_from("ucccccccc", small, []) == 6
+    assert picked_from("ucccc", small, []) == 0
+}
+
+test "a page says when a message of the user comes before it" {
+    let small = Policy { turns: 2, items: 3, turn_items: 3, raw_turns: 4, bytes: 100 }
+    let none = Before { runs: [] }
+    assert pick(drawn_rows("ucccc"), 5, small, [], none).earlier_message
+    assert pick(drawn_rows("sccsc"), 5, small, [], none).earlier_message == false
+    assert pick(drawn_rows("ccccc"), 3, small, [], Before { runs: [], user_message: true }).earlier_message == false
+}
+
+test "a place survives the way to a client and back" {
+    let rows = drawn_rows("ucuc")
+    let place = read_place(row_place(9, rows[2], 2))
+    assert place == .Some(Place { thread: "t", item: "i2", position: 2, ordinal: .Some(102) })
+    let .Some(p) = place else { return }
+    assert rows_before(rows, p) == 2
+    // The row was rewound away: the page goes on from where it was.
+    let left: Vec<Row> = [rows[0].clone(), rows[3].clone()]
+    assert rows_before(left, p) == 1
+    for wrong in ["", "abc", "e30", "eyJ2IjoyfQ"] { assert read_place(wrong).is_none() }
+}

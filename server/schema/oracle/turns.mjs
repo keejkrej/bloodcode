@@ -434,7 +434,7 @@ async function turns() {
       if (i % 5 === 0) await new Promise((resolve) => setTimeout(resolve, 2));
     }
     v.say("TurnCompleted");
-    const done = await calm(await settled("crowd", (x) => x.runs[0].status === "completed", 400));
+    await calm(await settled("crowd", (x) => x.runs[0].status === "completed", 400));
     await new Promise((resolve) => setTimeout(resolve, 500));
     const all = first.items.filter((i) => i.kind === "event").map((i) => i.sequence);
     const newest = last(all);
@@ -446,7 +446,7 @@ async function turns() {
       assert.deepEqual(rest.map((i) => i.sequence), all.filter((n) => n > snapshot.snapshotSequence));
       const shown = new Set(snapshot.projection.turnItems.map((i) => i.id));
       rest.forEach((e) => e.event.type.startsWith("turn-item.") && shown.add(e.event.payload.id));
-      assert.equal(shown.size, done.turnItems.length);
+      assert.equal(shown.size, 402); // the message, its commands and the checkpoint
       if (rest.length > 0) between++;
     }
     assert(between > 20, `only ${between} threads were opened while events came`);
