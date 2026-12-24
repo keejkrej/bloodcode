@@ -64,6 +64,9 @@ async function projects(agent, target) {
   check("a known owner cannot use an app token as an agent", (await reader.raw({}, { authorization: "Bearer " + far.server.token })).status === 401);
   check("a linked client cannot forward a request", denied(await full.call("t3_project_list", { environmentId: (await near.describe()).environmentId })));
   check("project access initially covers the second project", (await reader.call("t3_project_read", { projectId: "q" })).title === "Dining");
+  await far.must("server.updateSettings", { patch: { projectSettingsOverrides: { q: { defaultRuntimeMode: "unrecognized" } } } });
+  const careful = await full.call("t3_thread_launch", { projectId: "q", title: "Unknown project mode" });
+  check("an unknown project default requires approval on a full-access link", !!careful.threadId && (await far.read(careful.threadId)).thread.runtimeMode === "approval-required");
   const made = await narrow.call("t3_thread_launch", launch);
   const arrived = await far.settled(made.threadId, (p) => p.runs.at(-1)?.status === "running");
   check("a narrow caller on a full link keeps a limited origin", arrived.thread.linkOrigin?.access === "auto-accept-edits");

@@ -223,8 +223,8 @@ async function start(Fleet) {
     const at = program.__blood_last_trap_ptr?.() >>> 0, note = at ? new DataView(host.memory.buffer, at, 16) : null
     const [kind, place, name, len] = note ? [0, 4, 8, 12].map((i) => note.getUint32(i, true)) : []
     if (!fleet) console.error(e, kind ? `kind ${kind} at ${place} in ${name + len <= host.memory.buffer.byteLength ? host.string(name, len) : ""}` : "")
-    fleet?.dispose()
-    sockets.closeAll()
+    if (fleet) { stop(); fleet.dispose() }
+    else sockets.closeAll()
     tell("The page stopped", "Something went wrong in this page. Your threads are safe on the server.", { again: true })
   }
   // For `web/check.mjs`: what is on screen, and which icons have no drawing.

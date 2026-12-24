@@ -2,8 +2,9 @@
 // stand-in model: no account, no network. The model notes which tools it is offered.
 // usage: node tools/mcp-check.mjs BINARY PORT [claude|codex]    (uses PORT and PORT+1; both programs are on the PATH)
 import crypto from "node:crypto";
-import { answerRequests, supervised } from "./check-requests.mjs";
-import { execFile, execFileSync } from "node:child_process";
+import { supervised, watchTurn } from "./check-requests.mjs";
+import { execFileSync } from "node:child_process";
+import { observeArguments } from "./check-processes.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -28,8 +29,8 @@ const NAMES = ["good", "web", "bad", "dies", "auth", "lost", "never", "clash", "
 const offered = new Map();
 const calls = new Set();
 const headers = [];
-const lines = [];
-const processes = () => new Promise((done) => execFile("ps", ["axww", "-o", "command="], { maxBuffer: 1 << 26 }, (_, out) => done(out ?? "")));
+const threads = new Map();
+const observations = [];
 const model = http.createServer((q, r) => {
   const parts = [];
   q.on("data", (d) => parts.push(d));
@@ -56,7 +57,10 @@ const model = http.createServer((q, r) => {
     const body = JSON.parse(text);
     const word = [...text.matchAll(/\bsay ((?:claude|codex)\w+)/g)].at(-1)?.[1];
     if (word) offered.set(word, { servers: [...new Set([...text.matchAll(/mcp__(\w+?)(?:__|\b)/g)].map((m) => m[1]))].filter((n) => NAMES.includes(n)).sort(), skill: text.includes("probe-skill"), at: Date.now() });
-    lines.push(await processes());
+    if (threads.has(word)) {
+      const outcome = observeArguments(server, startsOf(threads.get(word), "good"), stub, [SECRET, HEADER]);
+      observations.push({ word, outcome });
+    }
     // A word ending in `tool` makes the model use the server's tool before it answers.
     const uses = word?.endsWith("tool") && !calls.has(word);
     if (uses) calls.add(word);
@@ -106,7 +110,7 @@ const shell = path.join(root, "shell");
 fs.writeFileSync(shell, '#!/bin/sh\nexport FROM_PROFILE=profile-value\nexec /bin/sh -c "$2"\n', { mode: 0o755 });
 const agent = (driver, name) => ({ driver, enabled: kinds.includes(name), config: { binaryPath: kinds.includes(name) ? found(name) : "/usr/bin/false", homePath: path.join(root, `${name}-home`) } });
 const server = await startServer(binary, port, {
-  root, home: path.join(root, "home"),
+  root, home: path.join(root, "home"), callTimeoutMs: 30000,
   settings: { providerInstances: { codex: agent("codex", "codex"), claudeAgent: agent("claudeAgent", "claude") } },
   extra: { HOME: dir("user"), T3CODE_THREAD_ID: "outer", BLOODCODE_THREAD_ID: "outer", CODEX_HOME: dir("codex-home"), CLAUDE_CONFIG_DIR: dir("claude-home"), T3CODE_RELAY_URL: "https://127.0.0.1:1",
     HTTP_PROXY: "http://127.0.0.1:1", ALL_PROXY: "http://127.0.0.1:1", ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", ENABLE_TOOL_SEARCH: "false", SHELL: shell, HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
@@ -144,14 +148,14 @@ const say = async (threadId, word, expected = {}) => {
   const before = initial.runs.length;
   const seen = new Set();
   const from = Date.now();
-  const sent = await order("message.dispatch", { threadId, messageId: `m${++count}`, text: `say ${word}`, attachments: [], dispatchMode: { type: "start_immediately" } });
-  if (sent._tag !== "Success") return { status: JSON.stringify(sent).slice(0, 300) };
-  const p = await until(async () => {
-    const p = await read(threadId);
-    await answerRequests(p, expected, seen, order);
-    return p.runs.length > before && p.runs.every(over) ? p : undefined;
-  }, 50000);
-  return { status: p?.runs.at(-1).status ?? "no end", requests: seen.size, ms: (offered.get(word)?.at ?? Date.now()) - from };
+  threads.set(word, threadId);
+  const dispatched = order("message.dispatch", { threadId, messageId: `m${++count}`, text: `say ${word}`, attachments: [], dispatchMode: { type: "start_immediately" } });
+  const p = await watchTurn({
+    threadId, dispatched, read, order, seen, ordinal: before + 1, timeoutMs: 50000,
+    expected: () => calls.has(word) ? expected : {},
+    ready: (p) => p.runs.length > before && p.runs.every(over) && !p.runtimeRequests.some((r) => r.status === "pending"),
+  });
+  return { status: p.runs.at(-1).status, requests: seen.size, ms: (offered.get(word)?.at ?? Date.now()) - from };
 };
 const notices = async (threadId) => ((await read(threadId)).turnItems ?? []).filter((i) => i.type === "system_notice").map((i) => (i.message ?? i.title ?? "").replace(/^The MCP server "(\w+)" (.*?)[,.].*$/, "$1: $2")).sort();
 const failures = async (kind) => {
@@ -227,20 +231,27 @@ async function refused(kind) {
   check(`${kind}: and is told of`, said.includes("odd: could not be started or reached") && (kind === "claude" || said.includes("clash: could not be started or reached")), said);
 }
 
-const slow = Promise.all(kinds.flatMap((k) => [hanging(k), refused(k), used(k)]));
-await Promise.all(kinds.map(first));
-await change({ mcpServers: { bad: stdio(node, [stub, "bad"]) } });
-await Promise.all(kinds.map(changed));
-await slow;
-check("no command server inherited the launching thread", starts().length > 0 && starts().every((s) => !s.inherited && s.thread !== "outer"));
-check("secrets arrive in the header they are for", headers.length > 0 && headers.every((h) => h === HEADER), headers.length);
-check("no process has a secret in its arguments", lines.length > 5 && !lines.some((l) => l.includes(SECRET) || l.includes(HEADER)), lines.length);
-await pause(300);
-await server.stop();
+async function changes() {
+  await Promise.all(kinds.map(first));
+  await change({ mcpServers: { bad: stdio(node, [stub, "bad"]) } });
+  await Promise.all(kinds.map(changed));
+}
+try {
+  await Promise.all([...kinds.flatMap((k) => [hanging(k), refused(k), used(k)]), changes()]);
+  check("no command server inherited the launching thread", starts().length > 0 && starts().every((s) => !s.inherited && s.thread !== "outer"));
+  check("secrets arrive in the header they are for", headers.length > 0 && headers.every((h) => h === HEADER), headers.length);
+  const missing = [...threads.keys()].filter((word) => !observations.some((o) => o.word === word));
+  const failed = observations.filter((o) => o.outcome !== "observed");
+  check("each turn's provider and MCP server were observed without secrets in the test processes' arguments",
+    threads.size > 5 && !missing.length && !failed.length, { missing, failed, samples: observations.length });
+  await pause(300);
+} finally {
+  model.close();
+  model.closeAllConnections();
+  await server.stop();
+}
 const holding = fs.readdirSync(root, { recursive: true, withFileTypes: true }).filter((f) => f.isFile()).map((f) => path.join(f.parentPath, f.name)).filter((f) => { const b = fs.readFileSync(f); return b.includes(SECRET) || b.includes(HEADER); }).map((f) => path.relative(root, f));
 check("no file but the secret store holds a secret", holding.length === 2 && holding.every((f) => /^home\/userdata\/secrets\/mcp-env-[\w-]+\.bin$/.test(f)), holding);
 const left = starts().filter((s) => { try { process.kill(s.pid, 0); return true; } catch { return false; } });
 check("no server is left running", left.length === 0, left.map((s) => s.name));
-model.close();
-model.closeAllConnections();
 finish(root);

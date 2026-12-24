@@ -98,12 +98,15 @@ final class Vault implements Relay.Store {
 
     synchronized boolean remove(String name) { return prefs.edit().remove(name).commit(); }
 
-    /** Local sign-out precedes the best-effort network call. Keep the signing key only
-     * until that final request finishes, then remove it as well. */
-    synchronized boolean clearTexts() { return prefs.edit().clear().commit(); }
-
-    synchronized void forgetAll() {
-        clearTexts();
-        try { KeyStore ks = keys(); ks.deleteEntry(SEAL); ks.deleteEntry(DEVICE); } catch (Exception e) { /* The sealed texts are gone already. */ }
+    /** Attempt both erasures even if the preference write failed. The logout
+     * marker stays in place if any part of the local cleanup remains uncertain. */
+    synchronized boolean forgetAll() {
+        boolean cleared = prefs.edit().clear().commit();
+        try {
+            KeyStore ks = keys();
+            ks.deleteEntry(SEAL);
+            ks.deleteEntry(DEVICE);
+            return cleared && !ks.containsAlias(SEAL) && !ks.containsAlias(DEVICE);
+        } catch (Exception e) { return false; }
     }
 }

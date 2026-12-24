@@ -38,7 +38,10 @@ const far = await openLab(binary, String(+port + 1), { settings, prepare });
 
 /** Passes everything on to the far server, as a tunnel does. */
 const proxy = (tls, at, host) => new Promise((done, failed) => {
-  const server = https.createServer(tls, (q, r) => {
+  // The macOS system curl using LibreSSL 3.3.6 and this Node proxy cannot negotiate TLS 1.3.
+  // Pin just the loopback stand-in to the minimum version accepted by the client on macOS.
+  const options = process.platform === "darwin" ? { ...tls, maxVersion: "TLSv1.2" } : tls;
+  const server = https.createServer(options, (q, r) => {
     const on = http.request({ host: "127.0.0.1", port: +port + 1, path: q.url, method: q.method, headers: { ...q.headers, "x-forwarded-proto": "https" } }, (a) => { r.writeHead(a.statusCode, a.rawHeaders); a.pipe(r); });
     on.on("error", () => r.destroy());
     r.on("close", () => { if (!r.writableEnded) on.destroy(); });
@@ -63,6 +66,7 @@ try {
   await near.must("peerLinks.unlink", { environmentId });
   const linked = await link(`https://localhost:${+port + 2}`);
   check("a name links", linked._tag === "Success", linked);
+  if (linked._tag !== "Success") throw new Error("The proxy could not establish a local link.");
 
   const agent = await near.agent("near");
   const listed = await agent.call("t3_thread_list", { allProjects: true, environmentId });

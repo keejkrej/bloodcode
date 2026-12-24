@@ -29,6 +29,18 @@ test("a synthetic export has no sessions, grants, arbitrary attachments or sourc
       VALUES('item',?,1,'user_message','completed','','{}')`).run(threadId);
     db.prepare(`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
       VALUES('event','thread',?,1,'thread.created','','user','{}','{}',2)`).run(threadId);
+    const provider = JSON.stringify({ providerSessionId: "s", nativeThreadRef: { nativeId: "n" }, nativeConversationHeadRef: { nativeId: "m" } });
+    db.prepare(`INSERT INTO orchestration_v2_projection_provider_threads
+      (provider_thread_id,thread_id,provider,provider_session_id,status,updated_at,payload_json,provider_instance_id)
+      VALUES('pt',?,'claudeAgent','s','idle','',?,'claudeAgent')`).run(threadId, provider);
+    db.prepare(`INSERT INTO orchestration_events(event_id,aggregate_kind,stream_id,stream_version,event_type,occurred_at,actor_kind,payload_json,metadata_json,application_event_version)
+      VALUES('provider','thread',?,2,'provider-thread.updated','','provider',?,'{}',2)`).run(threadId, provider);
+    db.prepare(`INSERT INTO orchestration_v2_projection_run_attempts
+      (attempt_id,thread_id,run_id,attempt_ordinal,root_node_id,provider,provider_thread_id,status,payload_json)
+      VALUES('attempt',?,'run',1,'node','claudeAgent','pt','completed','{"nativeThreadId":"n"}')`).run(threadId);
+    db.prepare(`INSERT INTO orchestration_v2_projection_provider_turns
+      (provider_turn_id,thread_id,provider_thread_id,node_id,ordinal,status,payload_json)
+      VALUES('turn',?,'pt','node',1,'completed','{"nativeThreadRef":{"nativeId":"n"},"nativeTurnRef":{"nativeId":"t"}}')`).run(threadId);
     db.exec(`
       INSERT INTO auth_sessions(session_id,subject,scopes,method,issued_at,expires_at) VALUES('sample','','','','','');
       INSERT INTO auth_pairing_links(id,credential,method,scopes,subject,created_at,expires_at) VALUES('sample','synthetic','','','','','');
@@ -46,10 +58,39 @@ test("a synthetic export has no sessions, grants, arbitrary attachments or sourc
       assert.equal(result.prepare("SELECT count(*) n FROM " + table).get().n, 0);
     assert.equal(result.prepare("SELECT count(*) n FROM sqlite_schema WHERE name IN ('source_only','unrelated')").get().n, 0);
     assert.equal(result.prepare("SELECT workspace_root FROM projection_projects").get().workspace_root, repo);
+    const thread = result.prepare("SELECT provider_session_id,payload_json FROM orchestration_v2_projection_provider_threads").get();
+    assert.equal(thread.provider_session_id, null);
+    const payload = (table) => JSON.parse(result.prepare("SELECT payload_json FROM orchestration_v2_projection_" + table).get().payload_json);
+    assert.deepEqual(payload("run_attempts"), {});
+    assert.deepEqual(payload("provider_turns"), { nativeTurnRef: null });
+    const replay = result.prepare("SELECT payload_json FROM orchestration_events WHERE event_id='provider'").get();
+    for (const body of [thread.payload_json, replay.payload_json]) {
+      const row = JSON.parse(body);
+      for (const field of ["providerSessionId", "nativeThreadRef", "nativeConversationHeadRef"]) assert.equal(row[field], null);
+    }
   } finally { result.close(); }
-  const changed = new DatabaseSync(src);
-  try { changed.exec("UPDATE projection_projects SET scripts_json='[{}]'"); } finally { changed.close(); }
   const refused = path.join(root, "refused.sqlite");
+  const changed = new DatabaseSync(src);
+  try {
+    changed.prepare(`INSERT INTO orchestration_v2_projection_subagents
+      (subagent_id,thread_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+      VALUES('child',?,'parent','claudeAgent','app_owned','completed','','{}')`).run(threadId);
+    for (const state of ["pending", "claimed"]) {
+      // Neither the JSON nor the indexed state can override the other's warning.
+      for (const [column, body] of [[state, "delivered"], ["delivered", state]]) {
+        changed.prepare("UPDATE orchestration_v2_projection_subagents SET completion_delivery_state=?,payload_json=?")
+          .run(column, JSON.stringify({ completionDelivery: { state: body } }));
+        assert.throws(() => exportLongDb(src, refused, opts), /unfinished delegated delivery/);
+        assert(!fs.existsSync(refused));
+      }
+    }
+    changed.exec("DELETE FROM orchestration_v2_projection_subagents");
+    changed.prepare(`INSERT INTO orchestration_v2_projection_runs(run_id,thread_id,ordinal,provider,provider_instance_id,status,requested_at,payload_json)
+      VALUES('run',?,1,'claudeAgent','claudeAgent','completed','','{"delegatedCompletion":{"delivery":{"messageId":"wake"}}}')`).run(threadId);
+    assert.throws(() => exportLongDb(src, refused, opts), /unfinished delegated delivery/);
+    assert(!fs.existsSync(refused));
+    changed.exec("DELETE FROM orchestration_v2_projection_runs; UPDATE projection_projects SET scripts_json='[{}]'");
+  } finally { changed.close(); }
   assert.throws(() => exportLongDb(src, refused, opts), assert.AssertionError);
   assert(!fs.existsSync(refused));
 });

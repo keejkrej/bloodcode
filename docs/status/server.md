@@ -35,8 +35,18 @@ the machine, exchange a pairing credential and use proof-bound tickets, thread h
 The separate origin gets no browser cookie, agent tools or relay management access. The relay
 dashboard uses its own origin checks independently of this setting.
 
-The service stages its executable and adjacent `client/` under `runtime/versions` and tests the new
-copy before stopping the old service. macOS also has a stable launcher in `runtime/launcher-blood`.
+The service stages its executable and any adjacent `client/` files under `runtime/versions` and
+tests the new copy before stopping the old service. On macOS, Linux and Windows, the service
+manager starts the [private launcher](../../server/src/cli/launcher.blood) at
+`runtime/launcher-blood/bloodcode` (`bloodcode.exe` on Windows). At startup the launcher checks
+its file identity and its separate SHA-256 receipt. Before each server start it verifies the
+[entire selected build](../../server/src/cli/builds.blood), including the executable and all web
+client files. The CLI recognizes old 12-digit hexadecimal build IDs only for migration or removal.
+
+An update from inside a running Windows task keeps the verified launcher and selects the new
+build. To replace the launcher itself, run `bloodcode service install` from a separate terminal.
+These checks assume the user account and private launcher are trusted.
+
 On Unix the state, secrets and service runtime directories are created with mode 0700. The private
 key, registration file, service state and generated `service.env` use mode 0600. A Windows install
 relies on the user profile's access controls. Service files contain no relay credential.

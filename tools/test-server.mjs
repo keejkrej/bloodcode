@@ -12,6 +12,20 @@ import zlib from "node:zlib";
 export const windows = process.platform === "win32";
 
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** Unblock a check and cancel the outstanding RPC even if the server never returns its exit. */
+export async function boundedCall(request, timeoutMs) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(request.tag + " timed out."));
+      try { request.stop(); } catch { /* The socket closed first. */ }
+      request.end({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "TimedOut" } }] });
+    }, timeoutMs);
+  });
+  try { return await Promise.race([request.ended, deadline]); }
+  finally { clearTimeout(timer); }
+}
 /** Waits long enough for a login shell: on a busy Mac one can take ten seconds to start. */
 export async function until(test, ms = 25000) {
   for (const end = Date.now() + ms; Date.now() < end; await pause(25)) {
@@ -145,7 +159,7 @@ export function send(child, signal) {
  * has none of its own. `marks` are commands only this check would run.
  * `extra` is added to the server's environment, or replaces parts of it.
  */
-export async function startServer(binary, port, { root, home, settings, marks = [], extra = {} }) {
+export async function startServer(binary, port, { root, home, settings, marks = [], extra = {}, callTimeoutMs = 0 }) {
   binary = path.resolve(binary);
   const file = path.join(home, "userdata", "settings.json");
   if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
@@ -216,7 +230,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   const stream = (tag, payload = {}) => {
     const id = String(++ids);
     const request = { tag, got: [], over: false };
-    request.ended = new Promise((done) => (request.end = (exit) => { request.over = true; done(exit); }));
+    request.ended = new Promise((done) => (request.end = (exit) => { request.over = true; open.delete(id); done(exit); }));
     request.stop = () => socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
     open.set(id, request);
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
@@ -235,6 +249,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   };
   const call = (tag, payload) => {
     const request = stream(tag, payload);
+    if (callTimeoutMs > 0) return boundedCall(request, callTimeoutMs);
     const late = setTimeout(() => void explain(tag), LONG_MS);
     late.unref();
     return request.ended.finally(() => clearTimeout(late));
@@ -284,6 +299,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   return {
     /** For requests of this check that are not on the socket. */
     token,
+    pid: child.pid,
     stream,
     ask,
     upload,
@@ -330,4 +346,15 @@ export function stageServiceBuild(runtime, release, binary, client) {
   fs.cpSync(client, path.join(dir, "client"), { recursive: true });
   fs.writeFileSync(path.join(dir, ".install-complete"), version + "\n", { flag: "wx" });
   return { version, program };
+}
+
+/** Reproduce the service manager's fixed entry independently of any selected release. */
+export function stageServiceLauncher(runtime, binary) {
+  const dir = path.join(runtime, "launcher-blood");
+  const program = path.join(dir, windows ? "bloodcode.exe" : "bloodcode");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(binary, program, fs.constants.COPYFILE_EXCL);
+  const digest = createHash("sha256").update(fs.readFileSync(program)).digest("hex");
+  fs.writeFileSync(path.join(dir, ".install-complete"), `bloodcode-launcher-v1\n${digest}\n`, { flag: "wx" });
+  return program;
 }

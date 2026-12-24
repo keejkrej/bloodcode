@@ -10,7 +10,7 @@ struct Fake {
 }
 
 fn agent_report(path: str, base: str) -> str {
-    let program = t3.platform.join(launcher_dir(base), wire.COMMAND)
+    let program = launcher_entry(base)
     "path = $path\nprogram = $program\narguments = {\n\t$program\n\t$LAUNCHER_COMMAND\n}\nenvironment = {\n\tBLOODCODE_HOME => $base\n\t$MADE_BY_ENV => $MADE_BY\n}\n"
 }
 
@@ -93,6 +93,24 @@ fn message_of(done: Result<Change, Failed>) -> str { match done { .Ok(_) => "", 
 
 fn args_of(line: str) -> Args fails { Usage } { parse_args(words(line))? }
 
+/// Neither "already installed" nor a stop may rely on an unreadable or alien state.
+fn bad_selections(h: Host, b: Build) needs { TaskHost, sqlite.Raw, std.sys.Host } fails { Failed, std.sys.IoError, std.Malformed } {
+    let path = h.runtime("service-state.json")
+    let state = std.sys.Fs.read_text(path)?
+    for changed in [
+        std.text.replace(state, "\"protocol\": $STATE_PROTOCOL", "\"protocol\": 999")
+        "{\"activeVersion\":\"${b.version}\"}"
+        state_text("0.1.18+blood.0000000000000000000000000000000000000000000000000000000000000000")
+    ] {
+        t3.config.write_atomic(path, changed)?
+        let status = h.status(.Some(b.version.clone()))
+        assert !status.current && status.version is .None
+        assert (try h.install(b, false)).is_err() && (try h.restart()).is_err() && (try h.uninstall()).is_err()
+        assert std.sys.Fs.read_text(path)? == changed && std.sys.Fs.exists(h.unit_path)?
+    }
+    t3.config.write_atomic(path, state)?
+}
+
 @tag("unix")
 test "install, repair, restart and uninstall on launchd" {
     provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
@@ -124,6 +142,8 @@ test "install, repair, restart and uninstall on launchd" {
             // A new service stays on this machine until it is opened.
             assert read_service_env(h.base)? == "BLOODCODE_LAN=false\n"
             assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+            bad_selections(h, one)?
+            assert changes(fake).is_empty()
 
             let s = h.status(.Some(one.version.clone()))
             assert s.installed && s.current && !s.foreign && s.version == .Some(one.version.clone())
@@ -256,7 +276,9 @@ test "install, restart and uninstall on systemd" {
             assert h.install(one, false)? is .Installed
             let start: Vec<str> = ["systemctl --user daemon-reload", "systemctl --user enable bloodcode.service", "systemctl --user reset-failed bloodcode.service", "systemctl --user restart bloodcode.service"]
             assert changes(fake) == start
-            assert std.sys.Fs.read_text(h.unit_path)?.contains("ExecStart=\"${h.base}/runtime/versions/${one.version}/bloodcode\" __service-launcher\n")
+            bad_selections(h, one)?
+            assert changes(fake).is_empty()
+            assert std.sys.Fs.read_text(h.unit_path)?.contains("ExecStart=\"${h.base}/runtime/launcher-blood/bloodcode\" __service-launcher\n")
             assert h.status(.Some(one.version.clone())).current
             answer(fake, "systemctl --user is-active", 3, "")
             assert h.status(.Some(one.version.clone())).problems == ["service-stopped"]
@@ -297,7 +319,7 @@ test "refuse a differently loaded unit, drop-ins and linked registration files b
                 let unit = h.render(h.plan(build.version, ""))
                 h.prepare_unit()?
                 t3.config.write_atomic(h.unit_path, unit)?
-                let entry = build_entry(h.base, build.version)
+                let entry = launcher_entry(h.base)
                 let good = if mac { agent_report(h.unit_path, h.base) } else {
                     "LoadState=loaded\nFragmentPath=${h.unit_path}\nDropInPaths=\nNeedDaemonReload=no\nExecStart={ path=$entry ; argv[]=$entry $LAUNCHER_COMMAND ; status=0/0 }\n"
                 }
@@ -328,5 +350,37 @@ test "refuse a differently loaded unit, drop-ins and linked registration files b
                 assert changes(fake).is_empty() && std.sys.Fs.read_text(external)? == unit
             } }
         }
+    }
+}
+
+@tag("unix")
+test "a queued launchd restart re-enters the guarded command and stops on a failed bootout" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("restart-handoff")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), NoTasks } {
+            let h = fake_host(root, true)
+            let one = fake_build(root, "first")?
+            let _ = h.install(one, false)?
+            let _ = asked(fake)
+            h.inside = true
+            assert h.restart()? is .Queued
+            let actions = changes(fake)
+            assert actions.len() == 1 && actions[0].starts_with("launchctl bootstrap gui/501 ${h.base}/runtime/.handoff-")
+            let plist = std.sys.Fs.read_text(std.text.split(actions[0], "gui/501 ")[1])?
+            let program = h.plan(one.version, "").entry
+            assert plist.contains("<string>$program</string>\n    <string>service</string>\n    <string>restart</string>")
+            assert !plist.contains("bootout --wait") && unit_env(plist, UNIT_ENV) == .Some("")
+            h.inside = false
+            answer(fake, "launchctl print gui/501/", 0, agent_report("/another/agent.plist", h.base))
+            assert (try service_command(h, args_of("service restart")?)).is_err()
+            assert changes(fake).is_empty()
+            answer(fake, "launchctl print gui/501/", 0, agent_report(h.unit_path, h.base))
+            answer(fake, "launchctl bootout", 1, "")
+            assert (try service_command(h, args_of("service restart")?)).is_err()
+            assert changes(fake) == ["launchctl bootout --wait ${h.job()}"]
+        } }
     }
 }

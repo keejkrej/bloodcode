@@ -3,6 +3,7 @@
 //
 //   node tools/long-thread.mjs T3_BINARY PORT FOLDER [TURNS] [PIECES_OF_WORK] [TASKS]
 //
+// BURST=1 ends the final turn with sixty 320 KiB replies to exercise message pruning.
 // FOLDER must not exist. It gets `home` (the server's), `repo`, `work` (the stand-in's) and `about.json`
 // with the ids. The checks work on copies of it. 260 turns with 10,000 pieces take a few minutes.
 // With TASKS it delegates that many instead of 12. They then also write to the thread while it works, commands in
@@ -16,7 +17,7 @@ import { exportLongDb, longImage } from "./long-database.mjs";
 import { finish, pause, startServer, until } from "./test-server.mjs";
 
 const [binary, port, folder, turns = "260", pieces = "10000", tasks = ""] = process.argv.slice(2);
-const crowd = Number(tasks);
+const crowd = Number(tasks), burst = process.env.BURST === "1";
 assert([turns, pieces, tasks].every((v) => Number.isSafeInteger(Number(v)) && Number(v) >= 0) && Number(turns) > 0 && crowd <= Number(turns),
   "use a positive number of turns and at most one task per turn");
 fs.mkdirSync(folder, { recursive: false });
@@ -29,7 +30,7 @@ try {
   try { about = await makeThread(); } finally { await server.stop(); }
   const file = path.join(setup.home, "userdata", "statev2.sqlite");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  exportLongDb(path.join(home, "userdata", "statev2.sqlite"), file, { oldRepo: repo, repo, turns: about.turns, images: true });
+  exportLongDb(path.join(home, "userdata", "statev2.sqlite"), file, { oldRepo: repo, repo, turns: about.turns, images: true, burst });
   fs.writeFileSync(path.join(root, "about.json"), JSON.stringify(about, null, 1));
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
 
@@ -80,6 +81,7 @@ async function makeThread() {
     lines.push(`WORK ${n % 7 === 0 ? each * 4 : Math.ceil(each / 2)}`);
     if (n % 20 === 0) lines.push("COMPACT", "WORK 5");
     if (n % 3 === 0) lines.push("REPORT");
+    if (burst && n === Number(turns)) lines.push("BURST");
     await say(lines.join("\n"), n % 40 === 3 ? [await server.upload("image", "shot.png", "image/png", longImage())] : []);
     if (n % 20 === 0) console.log(`     ${n} turns after ${Math.round((Date.now() - from) / 1000)} s`);
   }
@@ -92,8 +94,10 @@ async function makeThread() {
   const environmentId = JSON.parse((await server.ask("GET", "/.well-known/t3/environment")).body).environmentId;
   const agents = fs.existsSync(path.join(work, "threads")) ? fs.readFileSync(path.join(work, "threads"), "utf8").trim().split("\n") : [];
   const db = new DatabaseSync(path.join(home, "userdata", "statev2.sqlite"), { readOnly: true });
-  const completed = db.prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND status = 'completed'").get(threadId).n;
-  db.close();
+  let completed;
+  try {
+    completed = db.prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND status = 'completed'").get(threadId).n;
+  } finally { db.close(); }
   if (crowd) assert.equal(completed, crowd, "not all requested tasks completed");
   console.log(`     ${completed} tasks, ${agents.length} links, ${Math.round((Date.now() - from) / 1000)} s`);
   return { threadId, environmentId, turns: Number(turns), tasks: completed, files, agents };

@@ -64,35 +64,48 @@ export async function answerRequests(p, expected, seen, order) {
   throw new Error("Unexpected request on " + threadId + ". The test stopped the turn.");
 }
 
-/** A provider may ask for approval before its first model call, even before dispatch returns. */
-export async function waitForModel({ threadId, dispatched, called, read, order, timeoutMs = 40000 }) {
+/** Monitor from dispatch onward, including while its reply and the first model call are pending. */
+export async function watchTurn({ threadId, dispatched, read, order, ready, expected = () => ({}), seen = new Set(),
+  ordinal = 1, timeoutMs = 40000, phase = "completed turn" }) {
   let result, latest;
-  dispatched.then((reply) => { result = reply; }, () => { result = { _tag: "Failure" }; });
+  Promise.resolve(dispatched).then((reply) => { result = reply; }, () => { result = { _tag: "Failure" }; });
   const until = Date.now() + timeoutMs;
-  const expired = "No first model call on " + threadId + " before the deadline.";
-  // These are newly created race threads. If a read stalls, Stop can still target their first run.
-  const stop = () => interrupt(threadId, latest?.runs?.length ? activeRuns(latest) : [{ id: "run:thread:" + threadId + ":ordinal:1" }], order);
+  const expired = "No " + phase + " on " + threadId + " before the deadline.";
+  // If a read stalls before it shows the dispatched run, Stop can still target its ordinal.
+  const stop = () => {
+    const active = latest?.runs ? activeRuns(latest) : [];
+    if (!active.length && (latest?.runs?.length ?? 0) < ordinal) active.push({ id: "run:thread:" + threadId + ":ordinal:" + ordinal });
+    return interrupt(threadId, active, order);
+  };
   while (Date.now() < until) {
     try {
       const p = await bounded(read(threadId), until - Date.now(), expired);
-      if (p?.thread?.id !== threadId) throw new Error("Cannot verify the test thread " + threadId + ".");
+      if (p?.thread?.id !== threadId || !Array.isArray(p.runs) || !Array.isArray(p.runtimeRequests) || !Array.isArray(p.turnItems))
+        throw new Error("Cannot verify the test thread " + threadId + ".");
       latest = p;
       supervised(latest);
-    }
-    catch (error) {
+    } catch (error) {
       await stop();
       throw error;
     }
-    await answerRequests(latest, {}, new Set(), order);
-    const [run] = latest.runs;
+    await answerRequests(latest, expected(), seen, order);
     if (result && result._tag !== "Success") {
-      await interrupt(threadId, activeRuns(latest), order);
-      throw new Error("The first dispatch failed on " + threadId + ".");
+      await stop();
+      throw new Error("Dispatch failed on " + threadId + ".");
     }
-    if (result && run && called() && ["running", "waiting", "completed"].includes(run.status)) return run;
-    if (run && !activeRuns(latest).length) throw new Error("The turn ended before its first model call on " + threadId + ".");
+    if (result && ready(latest)) return latest;
     await new Promise((resolve) => setTimeout(resolve, Math.min(20, until - Date.now())));
   }
   await stop();
   throw new Error(expired);
+}
+
+export async function waitForModel({ called, short = false, ...options }) {
+  const p = await watchTurn({ ...options, phase: "first model call", ready: (p) => {
+    const [run] = p.runs;
+    if (run && (short || (called() && ["running", "waiting", "completed"].includes(run.status)))) return true;
+    if (run && !activeRuns(p).length) throw new Error("The turn ended before its first model call on " + options.threadId + ".");
+    return false;
+  } });
+  return p.runs[0];
 }

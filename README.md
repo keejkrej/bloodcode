@@ -21,11 +21,12 @@ homes. It never imports threads, projects, secrets, scripts, permissions or mach
 Choose **Add project** or **Add local project** and select a folder you trust. A new thread opens
 with supervised access by default. Local work needs no Railway account.
 
-**Login with Railway** gives one configured owner access through a [self-hosted relay](docs/SELF_HOSTING.md).
-Use only a relay you trust. The relay and its host can read chats, code and terminal traffic.
-The operator runs `bloodcode relay prepare` on each machine, registers the returned public key,
-then runs `bloodcode relay join` with the relay's HTTPS address while the server is running.
-Use the built-in connector. Skip legacy instructions for a standalone connector or setup code.
+**Login with Railway** gives one configured owner access to registered machines. Follow the
+[relay operator guide](docs/SELF_HOSTING.md) to configure the owner and register each server's
+public key with `RELAY_MACHINES`. Obtain that key with `bloodcode relay prepare --json`.
+With the server running on loopback, use `bloodcode relay join` with the dashboard's HTTPS origin.
+The built-in connector dials out. Use only a relay you trust. Its operator and host can read
+chats, code and terminal traffic.
 
 1. In a configured app, choose **Sign in with Railway**. For a build without a preset relay,
    open **Settings → Environments → Account → Sign in** and enter your relay's HTTPS address.
@@ -37,23 +38,47 @@ If a machine stays **Offline**, run `bloodcode relay status` on it with the serv
 same home selected. The connector can be disabled (`off`), connecting (`joining`), reachable
 (`online`) or retrying (`away`). See `bloodcode relay --help` for the available commands.
 
-Connecting the app gives you access to your machines. It grants no agent access between them.
-A link under **Linked environments** would let agents on one machine work on another. Each
-direction needs separate permission. The Bloodcode server does not yet support creating these links.
+### Let agents work on another machine
+
+Signing in connects your app. It grants no agent access between machines. A
+[one-way link](docs/status/tools.md#links-between-machines-what-they-need) requires a route
+from the calling server to the destination. Both servers and the relevant projects must
+allow linked work.
+
+With both machines online, choose **Settings → Environments → Linked environments → Link…**.
+Under **Link from**, select the machine whose agents will make requests. Under **Linked to**,
+choose the destination. **Read only** allows reading projects and threads. **Supervised**
+allows starting work and asks before commands and file changes.
+
+The reverse direction needs its own link. **Unlink…** removes the local key and asks the
+destination to end its session. Keep both machines reachable for that step. Signing out of
+the app is separate. [Link tests](docs/status/tools.md#links-between-machines-what-is-built)
+use loopback servers. Links between physical machines still need verification.
 
 ## Build and check the source
 
 On macOS or Linux, start in the repository root with [Blood 0.0.20](workspace.blood).
-Use the same shell throughout so [the development script](tools/dev-env.sh) keeps both
-programs in separate temporary homes. A custom home skips preference import.
+For an existing setup, keep `BLOODCODE_HOMES` pointed at your private test directory before
+sourcing [the development script](tools/dev-env.sh). By default, Git worktrees share
+`.ref/homes` in the main checkout. Each area keeps separate Bloodcode and reference homes.
+No data moves.
+
+For a fresh test, run the following in a new shell and keep using it throughout the build.
+A custom home skips preference import.
 
 ```sh
 BLOODCODE_HOMES=$(mktemp -d) || exit 1
 export BLOODCODE_HOMES
 export BLOODCODE_CACHE="$BLOODCODE_HOMES/cache"
-. tools/dev-env.sh quickstart
+. tools/dev-env.sh quickstart || exit 1
 blood --frozen pkg fetch
 ```
+
+For [reference comparisons](tools/oracle.sh), set `T3_OFFICIAL` to a trusted
+[reference executable](server/schema/release/README.md). Without an override, the oracle
+looks for the [server's pinned release](server/src/store/release.blood) in the user's T3 Code
+runtime. Set `T3_OFFICIAL` explicitly to repeat an older comparison. The oracle uses the
+supplied test directory as its own `HOME` and `T3CODE_HOME`. Keep any test profiles there.
 
 ### macOS on Apple silicon
 
@@ -97,8 +122,9 @@ terminal private because it displays a local pairing credential. The browser UI 
 
 Let active work finish. Use the same `--base-dir` throughout if you chose a custom home.
 
-1. To disconnect this app, sign out under **Settings → Environments**. To disconnect a server
-   from its relay, run `bloodcode relay leave` on that machine while the server is running.
+1. To disconnect this app, sign out under **Settings → Environments**. To disconnect a server,
+   run `bloodcode relay leave` while it is running. To retire its registration, also choose
+   **More → Remove** in the dashboard. Removing a key from `RELAY_MACHINES` alone leaves it registered.
 2. Quit the app or press Ctrl+C in the server terminal. If you installed a background service,
    run `bloodcode service uninstall`. You can remove the app and executable and keep the home.
 3. Before changing versions, back up the stopped server's home privately. Try an older build
@@ -107,8 +133,9 @@ Let active work finish. Use the same `--base-dir` throughout if you chose a cust
 
 ## Verification limits
 
-This is development source. The [desktop relay check](tools/desktop-relay.mjs) uses a local
-stand-in for Railway. Live owner sign-in and service startup at login need separate verification.
+This is development source. The [desktop relay check](tools/desktop-relay.mjs) and
+[relay test suite](docs/status/relay.md) use a local stand-in for Railway. Live owner sign-in
+and service startup at login need separate verification.
 The [Android client](mobile/android) is being staged. Device behavior remains unverified.
 [Component reports](docs/status) record individual checks and gaps, including earlier T3 comparisons.
 See the [development plan](docs/PLAN.md) for isolation rules and the [notice](NOTICE.md) for attribution.

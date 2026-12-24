@@ -9,6 +9,7 @@ import { existsSync, mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { bearer, connect } from "./client.mjs";
+import { reviewedQueue } from "./reviewed-queue.mjs";
 import { startModel } from "./stand-in.mjs";
 
 const [origin, tokenFile, homeDir, work, out, part] = process.argv.slice(2);
@@ -264,7 +265,7 @@ const parts = {
     await due("queues");
     await putOff("queues");
     await listed("held");
-    ok(await command("queue.resume", "busy", "resume"));
+    ok(await command("queue.resume", "busy", "resume", await reviewedQueue(client, "busy")));
     await quiet();
     await listed("sent");
     await save("stopped", { threadId: "busy", prompt: "SLOW task" });

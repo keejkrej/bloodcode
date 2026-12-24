@@ -96,9 +96,13 @@ final class Relay {
 
     /** A clock correction comes only from the configured relay, never a machine or an intent. */
     private Net.Answer call(Net net, String host, String path, String token, String form, boolean relay) throws IOException {
+        return transmit(net, host, path, token, form, relay, false);
+    }
+
+    private Net.Answer transmit(Net net, String host, String path, String token, String form, boolean relay, boolean ending) throws IOException {
         String method = form == null ? "GET" : "POST";
         for (int attempt = 0; ; attempt++) {
-            if (retired || net.closed()) throw new IOException("Signed out.");
+            if (retired && !ending || net.closed()) throw new IOException("Signed out.");
             Map<String, String> h = headers(method, host + path, token);
             if (form != null) h.put("Content-Type", "application/x-www-form-urlencoded");
             Net.Answer a = net.http(host, method, path, h, form == null ? null : utf8(form));
@@ -169,18 +173,17 @@ final class Relay {
     boolean revoke(Net net) {
         try {
             Token t = account.saved();
-            if (t == null) return true;
+            if (t == null) return false;
             String path = Login.APP + "/sign-out";
             for (int attempt = 0; attempt < 2; attempt++) {
-                Net.Answer answer = net.http(origin, "POST", path, headers("POST", origin + path, t.value), new byte[0]);
+                Net.Answer answer = transmit(net, origin, path, t.value, "", true, true);
                 if (answer.status == 204) return true;
                 if (answer.status != 401) return false;
                 String why = Directory.string(json.read(answer.body), "error");
                 if ("signed_out".equals(why)) return true;
                 if (!"expired".equals(why) || attempt != 0) return false;
-                Map<String, String> h = headers("POST", origin + TOKEN, null);
-                h.put("Content-Type", "application/x-www-form-urlencoded");
-                Map<?, ?> next = response(net.http(origin, "POST", TOKEN, h, utf8(renewal(t.value))), true);
+                // Renew for this final request only. Never save the token or reactivate the account.
+                Map<?, ?> next = response(transmit(net, origin, TOKEN, null, renewal(t.value), true, true), true);
                 if (!"DPoP".equals(next.get("token_type"))) return false;
                 t = new Token(Directory.string(next, "access_token"), 0);
             }

@@ -1,0 +1,99 @@
+/// A Windows task is disabled while it is updated. Keep its known-good files
+/// until the scheduler accepts the new registration and starts the launcher.
+namespace t3.cli
+
+struct PreviousTask {
+    state: str
+    version: str
+    file: Option<Vec<u8>>
+    pending: Option<Vec<u8>>
+    registered: bool
+    enabled: bool
+    stable: bool
+}
+
+fn saved_file(path: str) -> Option<Vec<u8>> needs { TaskHost, std.sys.Fs } fails { std.sys.IoError } {
+    TaskHost.check_owned_file(path)?
+    if std.sys.Fs.exists(path)? { .Some(std.sys.Fs.read(path)?) } else { .None }
+}
+
+fn restore_file(path: str, bytes: Option<Vec<u8>>) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    TaskHost.check_owned_file(path)?
+    if bytes is .Some(data) { t3.config.write_private(path, data.view_of())? }
+    else if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+}
+
+fn Host.keep_task(h: Host, t: Task) -> PreviousTask needs { TaskHost, std.sys.Fs, std.sys.Process } fails { Failed } {
+    h.confirm_service(false)?
+    let bad = Failed { message: "Cannot verify the previous Bloodcode task. Its registration was left alone." }
+    let state = build_text(h.runtime("service-state.json")) ?? fail bad
+    let version = selected_version(h.base, true)?
+    if build_text(h.runtime("service-state.json")) != .Some(state.clone()) { fail bad }
+    let xml: Option<str> = match h.registered(t) {
+        .Nothing => .None
+        .Found { xml } if h.owns(xml) => .Some(xml.clone())
+        _ => fail bad
+    }
+    let stable = verified_launcher(h.base) && (xml is .Some(text) && h.current_action(t, text))
+    if h.inside && !stable { fail Failed { message: "Run bloodcode service install from a separate terminal to replace this legacy task." } }
+    let saved: Option<PreviousTask> = try {
+        h.check_unit()?
+        let file = saved_file(h.unit_path)?
+        if file is .Some(bytes) && !h.owns(task_text(bytes.view_of())) { fail std.sys.io(.Denied, h.unit_path) }
+        PreviousTask {
+            state: state.clone(), version: version.clone(), file, pending: saved_file(h.runtime(".restart-pending"))?
+            registered: xml is .Some(_), enabled: xml is .Some(text) && !task_is_off(text), stable
+        }
+    }
+    saved ?? fail bad
+}
+
+fn Host.restore_task(h: Host, t: Task, old: PreviousTask, attempted: str) needs { TaskHost, std.sys.Host } fails { Failed } {
+    let bad = Failed { message: "The previous task files could not be verified and restored." }
+    // Never overwrite another install or adopt an unrelated task during recovery.
+    let present = h.check_owner(t, "restoring the previous scheduled task")?
+    if !build_root(h.base) { fail bad }
+    let state = build_text(h.runtime("service-state.json")) ?? fail bad
+    if state != old.state && state != state_text(attempted) { fail bad }
+    if h.unit_text() is .Some(current) && !h.owns(current) { fail bad }
+    let restored: Option<()> = try {
+        h.check_unit()?
+        restore_file(h.unit_path, old.file)?
+        restore_file(h.runtime(".restart-pending"), old.pending)?
+        t3.config.write_atomic(h.runtime("service-state.json"), old.state)?
+    }
+    if restored is .None { fail bad }
+    if !old.registered {
+        if present { h.run_step(t.step("removing the newly registered task", .Delete))? }
+        return
+    }
+    // The launcher is independent of the selected release. A valid new copy can
+    // run the old release. Never start a legacy or unverified executable here.
+    if !old.stable || selected_version(h.base)? != old.version || !verified_launcher(h.base) { fail bad }
+    if !present { h.run_step(t.step("restoring the previous task registration", .Register))? }
+    if !old.enabled { h.run_step(t.step("restoring the disabled task", .SwitchOff))?; return }
+    if h.inside { h.confirm_service(true)?; return }
+    h.run_steps(h.recover_steps())?
+    if !TaskHost.is_locked(h.runtime(LAUNCHER_LOCK)) { fail Failed { message: "The restored task did not start its launcher." } }
+}
+
+fn Host.update_task(h: Host, t: Task, b: Build) -> Change needs { TaskHost, std.sys.Host } fails { Failed } {
+    let previous = h.keep_task(t)?
+    if !h.inside { h.stop()? }
+    let done: Result<(), Failed> = try {
+        h.write_files(b.version, "") catch { e => fail Failed { message: "Could not set up the Bloodcode background service: ${describe(e)}" } }
+        h.run_step(t.step("registering the scheduled task", .Register))?
+        if h.inside { h.confirm_service(true)?; h.request("restart")? }
+        else { h.run_step(t.step("starting the service", .Run))? }
+    }
+    if done is .Err(e) {
+        h.restore_task(t, previous, b.version) catch { Failed { message, .. } => {
+            fail Failed { message: "${e.message} Recovery also failed. $message", code: e.code }
+        } }
+        fail e
+    }
+    if h.inside { return .Queued }
+    let _ = try std.sys.Fs.remove(h.runtime(".restart-pending"))
+    prune_builds(h.base, b.version, b.binary)
+    .Updated
+}
