@@ -74,7 +74,8 @@ function Assert-BloodcodeAccess([string]$Path) {
   if (-not $onWindows) { return }
   $acl = Get-Acl -LiteralPath $Path
   $sid = [Security.Principal.SecurityIdentifier]
-  if ($acl.GetOwner($sid).Value -ne $owner.Value) { throw "$Path belongs to another account." }
+  # What an elevated process makes belongs to the local Administrators.
+  if ($acl.GetOwner($sid).Value -notin $trusted) { throw "$Path belongs to another account." }
   $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
   if ($null -eq $descriptor.DiscretionaryAcl) { throw "$Path has unrestricted access." }
   $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
