@@ -160,7 +160,11 @@ It shows a code and a key. Open the page it names, enter the code, compare the k
 machine. From then on it runs in the background and returns after a restart or a lost network.
 
 - `--name NAME` sets the name in the list. The address is made from the first name and stays.
-- `--base-dir DIR` and `--t3 PROGRAM` say where T3 Code is, if it is not in its usual place.
+- `--base-dir DIR` says which T3 home to serve, if it is not the usual one. `t3-relay status` shows the
+  home, the server and the program that it found. `--t3 PROGRAM` names another `t3` for its questions.
+- **Two T3 Codes on one computer** need a connector folder each. Every command for the second one names
+  its folder, and its background service gets a name of its own:
+  `t3-relay link https://connect.example.com --home ~/.t3-relay-second --base-dir ~/.t3-second --service`
 - `--approve` has every new device wait for you at that machine.
 - Without `--service`, `t3-relay run` keeps it connected from a terminal.
 
