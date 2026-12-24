@@ -4,6 +4,9 @@
 you host. You sign in with Railway, see all your machines on one page, and open any of them in a
 browser or in the phone app. It works with the official T3 Code and with the one in this repository.
 
+**It is an experiment: no independent security review has been done, so do not deploy it yet.**
+What is open is in [status/relay.md](status/relay.md).
+
 It is unofficial. T3 and Railway neither make nor run it, and the page has its own name, Homeport.
 
 ```

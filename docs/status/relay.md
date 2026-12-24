@@ -4,6 +4,11 @@ State on 2026-12-24. `relay/` holds one program, `t3-relay`: `serve` is the rela
 the other commands are the connector on each machine. `docs/SELF_HOSTING.md` is the guide for the
 person who runs it. Nothing was deployed, and no Railway service, sign-in or relay was contacted.
 
+**An exploration, on hold since 2026-12-24.** The owner uses T3 Connect and only wanted to know whether
+hosting it is possible. Before anyone deploys this: have its security reviewed independently, run it on
+Linux, and find why `load` once lost an upload (`Error: aborted ... ECONNRESET`, 1 of 5 runs, while
+other builds kept the machine busy).
+
 "Official" is `t3` 0.1.18-nightly.20261222.6627.
 
 ## How it works
