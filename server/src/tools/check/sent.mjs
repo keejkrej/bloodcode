@@ -43,6 +43,12 @@ try {
     ran();
     const links = { edits: await farAgent(origin, lab.server.token, "auto-accept-edits"), full: await farAgent(origin, lab.server.token, "full-access") };
     const launch = (link, more = {}) => link.call("t3_thread_launch", { projectId: "p", title: `T ${kind}`, message: "SAY hi", modelSelection: lab.models[kind], workspaceStrategy: { type: "worktree", baseRef: "sent", startFromOrigin: false }, ...more });
+    const narrow = await farAgent(origin, lab.server.token, "full-access", { "t3-mode-limit": "auto-accept-edits/default" });
+    const reduced = await launch(narrow, { title: "Limited caller" });
+    check(`${kind}: a limited caller on a full link starts without folder settings`, bare(await last(reduced.threadId, 1)));
+    await over(reduced.threadId, 1);
+    const inherited = ran();
+    check(`${kind}: a limited caller on a full link runs no hook or filter`, !inherited.length, inherited.join(" "));
     const { threadId } = await launch(links.edits);
     check(`${kind}: started without the folder's settings`, bare(await last(threadId, 1)));
     let p = await over(threadId, 1);

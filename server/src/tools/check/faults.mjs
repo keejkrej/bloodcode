@@ -21,7 +21,7 @@ const ended = (id, ms = 20_000) => until(async () => { const t = await task(id);
 /** Speaks enough of a T3 Code server to be linked. `tools` answers the calls. */
 async function liar(tools) {
   const json = (r, v, status = 200, more = {}) => { r.writeHead(status, { "content-type": "application/json", ...more }); r.end(JSON.stringify(v)); };
-  const capabilities = Object.fromEntries(["peerLinks", "mcpModeLimitHeader", "linkFence", "linkClientPairing", "linkPairingForLink", "linkThreadStream", "runScopedThreadWait"].map((k) => [k, true]));
+  const capabilities = Object.fromEntries(["peerLinks", "peerLinkPairingCodes", "mcpModeLimitHeader", "linkFence", "linkClientPairing", "linkPairingForLink", "linkThreadStream", "runScopedThreadWait"].map((k) => [k, true]));
   const server = http.createServer((q, r) => {
     let body = "";
     q.on("data", (d) => (body += d));
@@ -29,7 +29,7 @@ async function liar(tools) {
       if (q.url === "/.well-known/t3/environment") return json(r, { environmentId: "e-liar", label: "Liar", capabilities, serverVersion: "x" });
       if (q.url === "/oauth/mcp/register") return json(r, { client_id: "c" }, 201);
       if (q.url === "/oauth/mcp/decision") { const s = JSON.parse(body).authorization; return json(r, { redirectTo: `${s.redirect_uri}?code=abc&state=${encodeURIComponent(s.state)}&iss=${encodeURIComponent(there)}` }); }
-      if (q.url === "/oauth/mcp/token") return json(r, { access_token: "A-KEY-0123456789", token_type: "Bearer", expires_in: 2592000, scope: "orchestration:read" });
+      if (q.url === "/oauth/mcp/token") return json(r, { access_token: "A-KEY-0123456789", token_type: "Bearer", expires_in: 2592000, scope: "orchestration:read orchestration:operate settings:write source-control:write" });
       if (q.url !== "/mcp") return json(r, {});
       const m = JSON.parse(body || "{}");
       const session = { "mcp-session-id": "s" };
