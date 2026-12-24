@@ -28,6 +28,7 @@ out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none 
 | The model's options, such as its effort, as the server lists them. Another model starts without any | Live, in the server's database; tests |
 | A task starts because its time has come, with the page closed: its thread appears in the list by itself, once | Live |
 | Changing one, also after a refusal | Live |
+| The note about a missing field goes as soon as the field is filled | Live; tests |
 | Pausing, going on, deleting after a question | Live |
 | Running at once: one press, one run, never repeated by itself | Live: counted in the database; tests |
 | A new thread for each run, in a new worktree, also in a project without a remote | Live |
