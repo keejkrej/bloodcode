@@ -122,7 +122,10 @@ async function start() {
   const app = program.t3_web_open(host.w, host.h)
   host.turn = () => program.t3_web_turn(app)
   host.onstop = (e) => {
-    console.error(e)
+    // The program notes what stopped it: a kind, a place, and the function's name.
+    const at = program.__blood_last_trap_ptr?.() >>> 0, note = at ? new DataView(host.memory.buffer, at, 16) : null
+    const [kind, place, name, len] = note ? [0, 4, 8, 12].map((i) => note.getUint32(i, true)) : []
+    console.error(e, kind ? `kind ${kind} at ${place} in ${name + len <= host.memory.buffer.byteLength ? host.string(name, len) : ""}` : "")
     socket.close()
     tell("The page stopped", "Something went wrong in this page. Your threads are safe on the server.", { again: true })
   }

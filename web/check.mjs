@@ -15,6 +15,9 @@ writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
 const env = { ...process.env, T3CODE_CLIENT_DIR: client }
 
 let server = null, away = false
+// Also when this process ends in the middle, as when nobody reads its output any more.
+process.on("exit", () => server?.kill("SIGKILL"))
+for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => process.exit(1))
 const listening = async () => { try { return (await fetch(`${origin}/.well-known/t3/environment`)).ok } catch { return false } }
 async function start() {
   const log = openSync(join(home, "server.log"), "a")

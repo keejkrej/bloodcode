@@ -11,8 +11,9 @@ export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
     "--use-mock-keychain", "--mute-audio", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     `--window-size=${width},${height}`, "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] })
-  const gone = new Promise((r) => chrome.on("exit", r))
-  const close = async () => { chrome.kill(); await gone; rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) }
+  const gone = new Promise((r) => chrome.on("exit", r)), end = () => chrome.kill()
+  process.on("exit", end)
+  const close = async () => { chrome.kill(); await gone; process.off("exit", end); rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 }) }
   try {
     const url = await new Promise((ok, no) => {
       let said = ""

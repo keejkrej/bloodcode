@@ -39,6 +39,23 @@ export default async (t) => {
   if ((await t.seen("Submit answer", "button")).length) await press("Submit answer", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
+  await press(/^Show the changes of this turn/, "button")
+  say(await reads(/Latest turn.*\+1.*(asked|made)\.txt/), "the changes of a turn open beside the chat")
+  await shot("changes")
+  await key("j", 4); await wait("Terminal"); await sleep(1200)
+  await type("echo $((6 * 7)) shell"); await sleep(200); await key("Enter")
+  say(await reads(/42 +shell/), "a terminal runs a command"); await shot("terminal")
+  await key("j", 4); await press("Close diff", "button")
+
+  await t.js(`(async () => {
+    const c = new OffscreenCanvas(400, 240), g = c.getContext("2d"), d = new DataTransfer()
+    g.fillStyle = "#2a7"; g.fillRect(0, 0, 400, 240)
+    d.items.add(new File([await c.convertToBlob()], "shape.png", { type: "image/png" }))
+    dispatchEvent(new DragEvent("drop", { dataTransfer: d, cancelable: true }))
+  })()`)
+  await wait(/shape\.png/); await sleep(400); await press("Message"); await type("Look"); await shot("picture"); await key("Enter")
+  say(await reads(/Saw 1 picture\./), "a dropped picture reaches the agent")
+
   await t.stop()
   say(await reads(/disconnected/), "a server that goes away is noticed")
   await press("Message"); await type("WRITE back.txt third"); await shot("cut")
@@ -51,6 +68,9 @@ export default async (t) => {
   await page.go(t.origin)
   await wait("Message"); await words()
   say(await reads(/Wrote back\.txt\./), "after a reload it is still signed in, with the same thread open")
+  const loose = await t.js(`Promise.all(performance.getEntriesByType("resource").map((e) => e.name).filter((n) => n.startsWith(location.origin + "/assets/"))
+    .map(async (n) => /immutable/.test((await fetch(n)).headers.get("cache-control")) ? "" : n)).then((all) => all.join(""))`)
+  say(loose === "", `the browser keeps the program and its scripts${loose && `, but not ${loose}`}`)
   await shot("reloaded")
 
   await page.size(760, 620); await sleep(500)
