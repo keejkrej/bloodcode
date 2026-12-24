@@ -12,7 +12,7 @@ const MAX_SPENT: u64 = 8192
 
 /// What is wrong with a proof, as programs are told.
 @derive(Copy, Eq, Show)
-pub enum Flaw { InvalidProof, KeyMismatch, RequestMismatch, TokenMismatch, TimeWindow, Replay }
+pub enum Flaw { InvalidProof, KeyMismatch, RequestMismatch, TokenMismatch, TimeWindow, Replay, Unavailable }
 
 pub fn Flaw.reason(f: Flaw) -> str {
     match f {
@@ -22,6 +22,7 @@ pub fn Flaw.reason(f: Flaw) -> str {
         .TokenMismatch => "token_mismatch"
         .TimeWindow => "time_window"
         .Replay => "replay"
+        .Unavailable => "unavailable"
     }
 }
 
@@ -46,6 +47,7 @@ fn decoded(part: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(std.byt
 
 fn decoded_json(part: str) -> Option<std.json.Value> {
     let raw = decoded(part) ?? return .None
+    if b64(raw.view_of()) != part { return .None }
     try std.json.decode_value_bytes(raw.view_of(), 16)
 }
 
@@ -66,7 +68,7 @@ fn push_der_integer(mut out: std.bytes.Bytes, half: [u8]) {
     out.push_bytes(half[from..half.len])
 }
 
-fn signature_holds(x: [u8], y: [u8], message: str, signature: [u8]) -> bool {
+fn signature_holds(x: [u8], y: [u8], message: [u8], signature: [u8]) -> bool {
     if x.len != 32 || y.len != 32 || signature.len != 64 { return false }
     let point = std.bytes.Bytes.new()
     point.push_byte(4)
@@ -79,7 +81,7 @@ fn signature_holds(x: [u8], y: [u8], message: str, signature: [u8]) -> bool {
     der.push_byte(0x30)
     der.push_byte(halves.len().to_u8())
     der.push_bytes(halves.view_of())
-    let digest = std.crypto.sha256(std.bytes.of_str(message))
+    let digest = std.crypto.sha256(message)
     (try tls.ecdsa_verify(.P256, point.view_of(), digest[0..32], der.view_of())) is .Ok(_)
 }
 
@@ -94,6 +96,10 @@ fn flaw_of(proof: str, method: str, url: str, jkt: str, token: str, now_ms: i64)
     let (x, y) = (json_text(jwk, "x"), json_text(jwk, "y"))
     let has_secret: Option<std.json.Value> = try jwk.get("d")
     if json_text(header, "typ") != "dpop+jwt" || json_text(header, "alg") != "ES256" || json_text(jwk, "kty") != "EC" || json_text(jwk, "crv") != "P-256" || has_secret is .Some(_) { return .Err(.InvalidProof) }
+    // This profile does not negotiate any critical JOSE extensions or unencoded content.
+    let crit: Option<std.json.Value> = try header.get("crit")
+    let raw: Option<std.json.Value> = try header.get("b64")
+    if crit is .Some(_) || raw is .Some(_) { return .Err(.InvalidProof) }
     let jti = json_text(claims, "jti")
     let iat = json_number(claims, "iat") ?? return .Err(.InvalidProof)
     if jti.is_empty() || jti.len() > 200 { return .Err(.InvalidProof) }
@@ -111,19 +117,34 @@ fn flaw_of(proof: str, method: str, url: str, jkt: str, token: str, now_ms: i64)
     .Ok(digest_of("$jkt $jti"))
 }
 
+/// A restart must not make a recently used signed request valid a second time.
+/// Persist only the digest of the key thumbprint and jti, never a proof or a token.
+fn Hub.restore_proofs(mut h: Hub, mut b: Book) needs { std.sys.Fs } fails { relay.Trouble } {
+    let bad = relay.Trouble { message: "The relay could not recover the recent list of signed requests." }
+    let _ = b.db.exec_params("DELETE FROM proofs WHERE until_ms <= ?", [bsqlite.OwnedVal.Int(h.now)]) ?? fail bad
+    let rows = b.db.query("SELECT mark, until_ms FROM proofs") ?? fail bad
+    if rows.len() > MAX_SPENT { fail bad }
+    for i in 0..rows.len() { h.spent.push(Spent { mark: cell_text(rows, i, 0), until_ms: cell_int(rows, i, 1) }) }
+}
+
 /// Checks a proof and uses it up. Callers know first that the token or code beside it is ours, so
 /// strangers neither cost a signature check nor fill the list.
-fn Hub.proves(mut h: Hub, r: relay.Request, path: str, jkt: str, token: str) -> Option<Flaw> {
+fn Hub.proves(mut h: Hub, mut b: Book, r: relay.Request, path: str, jkt: str, token: str) -> Option<Flaw> needs { std.sys.Fs, std.sys.Stdio } {
     let proof = relay.field(r.fields, "dpop") ?? return .Some(.InvalidProof)
     match flaw_of(proof, r.method, "${h.settings.origin()}$path", jkt, token, h.now) {
         .Err(f) => .Some(f)
         .Ok(mark) => {
             let now = h.now
-            h.spent = h.spent.filter { s => s.until_ms > now }
+            if h.spent.find_index(|s| s.until_ms <= now) is .Some(_) {
+                if !b.write("DELETE FROM proofs WHERE until_ms <= ?", [bsqlite.OwnedVal.Int(now)]) { return .Some(.Unavailable) }
+                h.spent = h.spent.filter { s => s.until_ms > now }
+            }
             if h.spent.find_index(|s| s.mark == mark) is .Some(_) { return .Some(.Replay) }
-            if h.spent.len() >= MAX_SPENT { let _ = h.spent.try_remove(0) }
-            // A proof from a clock ahead of ours stays good for twice the skew.
-            h.spent.push(Spent { mark, until_ms: now + 2000 * PROOF_SKEW_SECS + 1000 })
+            // No still-valid entry may be dropped to make room.
+            if h.spent.len() >= MAX_SPENT { return .Some(.Unavailable) }
+            let until_ms = now + 2000 * PROOF_SKEW_SECS + 1000
+            if !b.write("INSERT INTO proofs (mark, until_ms) VALUES (?, ?)", [text(mark), bsqlite.OwnedVal.Int(until_ms)]) { return .Some(.Unavailable) }
+            h.spent.push(Spent { mark, until_ms })
             .None
         }
     }

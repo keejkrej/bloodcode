@@ -6,7 +6,7 @@
 // must find 4773 free. OUR_APP is the desktop program with `bloodcode` beside it; its window stays unseen. Under a minute.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect, bearer } from "../../server/schema/oracle/client.mjs";
@@ -84,7 +84,7 @@ const make = async (client, id, title) => {
   const by = { createdBy: "user", creationSource: "web" };
   const order = (type, commandId, more) => client.call("orchestration.dispatchCommand", { type, commandId, threadId: id, ...more });
   ok(await client.call("projects.mutate", { commandId: `project-${id}`, projectId: "p", type: "project.create", title: "p", workspaceRoot: repo }));
-  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null }));
+  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null }));
   ok(await order("message.dispatch", `say-${id}`, { ...by, messageId: `say-${id}`, text: `TITLE=${title} hello`, attachments: [], dispatchMode: { type: "start_immediately" } }));
   return until(async () => { const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value; return t?.runs?.[0]?.status === "completed" && t; });
 };
@@ -118,7 +118,7 @@ try {
   check("Bloodcode started there listens on its own port", own && own.environmentId !== who.environmentId);
   check("and works in its own home", read("server-runtime.json").port === OURS);
   const preferences = read("settings.json"), clientPreferences = read("client-settings.json");
-  check("only known preferences arrived", preferences.defaultAppearance === "dark" && preferences.enableProviderUpdateChecks === false
+  check("only known preferences arrived", preferences.defaultAppearance === "dark" && !Object.hasOwn(preferences, "enableProviderUpdateChecks")
     && !preferences.providerInstances && !preferences.textGenerationModelSelection && clientPreferences.wordWrap === false && !("unknown" in clientPreferences));
   check("the first window gets a receipt", readFileSync(join(home, "userdata/preferences-imported"), "utf8") === "1\n");
   const issued = spawnSync(ours, ["auth", "session", "issue", "--token-only"], { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 });
@@ -162,14 +162,25 @@ try {
   check("closed, T3 Code's home has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
 
   if (app) {
+    // Use a new, empty Bloodcode home and the original synthetic T3 Code home. No draft or
+    // unsubmitted turn is needed for startup. Hide the earlier test's Codex path, too.
+    if (!readFileSync(app).includes("--startup-test")) throw new Error("rebuild the desktop with --startup-test support");
+    renameSync(home, join(work, "earlier-bloodcode"));
+    renameSync(join(user, ".zprofile"), join(work, "earlier-zprofile"));
     const shots = join(work, "shots"); mkdirSync(shots);
-    const child = spawn(realpathSync(app), ["--draft-test", shots], { cwd: repo, env: env2, stdio: ["ignore", openSync(join(work, "app.log"), "w"), openSync(join(work, "app.err"), "w")] });
+    const log = openSync(join(work, "app.log"), "w", 0o600);
+    const child = spawn(realpathSync(app), ["--startup-test", shots], { cwd: repo, env: { ...env2, CFFIXED_USER_HOME: user }, stdio: ["ignore", log, log] });
+    closeSync(log);
     mine.add(child);
     const gone = new Promise((done) => child.on("exit", (code) => (mine.delete(child), done(code))));
-    check("our app starts its server in our home, on our port", (await until(() => about(OURS)))?.environmentId === own.environmentId);
-    if ((await Promise.race([gone, sleep(25000)])) === undefined) child.kill("SIGTERM");
-    check("our app finishes its own check", await gone === 0);
-    check("and ends it", await until(() => isFree(OURS), 10000));
+    const fresh = await until(() => about(OURS));
+    if ((await Promise.race([gone, sleep(40000)])) === undefined) child.kill("SIGTERM");
+    const result = await gone, report = readFileSync(join(work, "app.log"), "utf8");
+    check("our app starts a new server in our home, on our port", fresh && fresh.environmentId !== own.environmentId && fresh.environmentId === readFileSync(join(home, "userdata/environment-id"), "utf8").trim());
+    check("our app opens the signed-out welcome screen out of sight", result === 0 && report.includes("ok   the window is out of sight") && report.includes("ok   a fresh local server opened the welcome screen") && existsSync(join(shots, "startup.png")));
+    check("our app acknowledges the selected preferences", report.includes("ok   selected preferences were imported") && read("settings.json").defaultAppearance === "dark");
+    check("and ends its own server", await until(() => isFree(OURS), 10000));
+    renameSync(join(work, "earlier-zprofile"), join(user, ".zprofile"));
     check("T3 Code's home still has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
   }
   their = await startOfficial();

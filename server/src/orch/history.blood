@@ -190,13 +190,42 @@ fn page_subagents(db: sqlite.Db, thread_id: str, page: Vec<Row>) -> Vec<(str, st
         """, [.Text(thread_id.clone()), .Text(J.Arr(ids).text())])?.map({ r => (r[0].text(), r[1].text()) })
 }
 
+/// The most a page may take, plus a row to tell whether there is more. Named
+/// jumps and inherited positions still need the index of the whole visible thread.
+struct HistoryRows { all: Vec<Row>, end: u64, before: Before, partial: bool = false }
+
+fn history_rows(db: sqlite.Db, id: str, wish: Wish) -> HistoryRows needs { sqlite.Raw } fails { ReadError } {
+    let .Some(thread) = read_thread(db, id)? else { fail .NotFound { thread_id: id.clone() } }
+    if !thread.lacks("deletedAt") { fail .NotFound { thread_id: id.clone() } }
+    let before = Before { runs: [] }
+    if fork_source(thread).is_some() || wish.place.thread != id || wish.place.ordinal.is_none() || wish.through.is_some() || wish.from_start {
+        let all = visible_rows(db, read_local(db, id)?, [])?
+        return HistoryRows { end: rows_before(all, wish.place), all, before }
+    }
+    let limit = older_policy().turn_items.to_u64() + 1
+    let all = last_items(db, id, limit, .Some(wish.place.clone()))?.map({ i => item_row(i, "local") })
+    if all.len() < limit { return HistoryRows { end: all.len(), all, before } }
+    // A user turn older than this slice can still change the row limit and
+    // hasEarlierUserMessage. Look only at inputs, not the intervening work.
+    let params: Vec<sqlite.Val> = [.Text(id.clone()), .Int(all[0].ordinal), .Text(all[0].source_item.clone())]
+    let earlier = "FROM orchestration_v2_projection_turn_items AS i WHERE i.thread_id = ?1 AND (i.ordinal, i.turn_item_id) < (?2, ?3) AND $VISIBLE_ITEM"
+    let user = "$earlier AND i.type = 'user_message' AND json_extract(i.payload_json, '$$.createdBy') = 'user'"
+    let prior = rows(db, """
+        SELECT EXISTS(SELECT 1 $user AND json_extract(i.payload_json, '$$.inputIntent') IN ('turn_start','queued_turn')),
+               EXISTS(SELECT 1 $user)
+        """, params)?
+    before.user_turn = prior[0][0].int() == 1
+    before.user_message = prior[0][1].int() == 1
+    before.runs = begun_before(db, id, all)?
+    // A local cursor has an ordinal even if its item disappears. As for an
+    // opening, p is relative to this slice; no count of older items is needed.
+    HistoryRows { end: all.len(), all, before, partial: true }
+}
+
 /// The page of rows before a place, oldest first.
 pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqlite.Raw } fails { ReadError } {
-    let local = read_local(db, thread_id)?
-    if !local.thread.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
+    let HistoryRows { all, end, before: prefix, partial } = history_rows(db, thread_id, wish)?
     let sequence = thread_sequence(db, thread_id)?
-    let all = visible_rows(db, local, [])?
-    let end = rows_before(all, wish.place)
     let through = wish.through.clone()
     if wish.from_start {
         for r in all {
@@ -204,12 +233,16 @@ pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqli
         }
     }
     let policy = wish_policy(all, end, through)
-    let reach = pick(all, end, policy, [], Before { runs: [] })
+    let reach = pick(all, end, policy, [], prefix)
     // Steps are left out only where the user's turns show that a person reads along.
     let before = before_row(all, reach.first)
-    let talk_only = wish.conversation && before_row(all, end).user_turn
+    before.user_turn = before.user_turn || prefix.user_turn
+    before.user_message = before.user_message || prefix.user_message
+    before.runs.append_cloned(prefix.runs)
+    let talk_only = wish.conversation && (prefix.user_turn || before_row(all, end).user_turn)
     let candidates: Vec<Row> = []
     for i in reach.first..end { if !talk_only || !is_step(all[i].kind) { candidates.push(all[i].clone()) } }
+    candidates = with_bodies(db, candidates)?
     let agents: Map<str, i64> = Map.new()
     for (id, body) in page_subagents(db, thread_id, candidates)? { agents.insert(id.clone(), body.len().to_i64()) }
     let backwards: Vec<i64> = []
@@ -228,7 +261,10 @@ pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqli
     let fits = pick(candidates, candidates.len(), policy, costs, before)
     let page: Vec<Row> = []
     for i in fits.first..candidates.len() { page.push(candidates[i].clone()) }
-    let with_requests = missing_requests(all, page)
+    let missing = if partial {
+        missing_requests(stop_requests(db, thread_id, page)?.map({ i => item_row(i, "local") }), page)
+    } else { missing_requests(all, page) }
+    let with_requests = with_bodies(db, missing)?
     for r in page { with_requests.push(r.clone()) }
     let items: Vec<J> = []
     let shown_page: Vec<Row> = []

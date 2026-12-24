@@ -1,0 +1,90 @@
+/// Seek by (ordinal, id) for a thread's own rows. A fork that spans several threads
+/// uses the recorded run lists instead; see [[inherited_rows]].
+namespace t3.orch
+
+/// The SQL counterpart of [[shown]] for one thread. Use the thread of the item, not
+/// the current state of any ancestor: a fork can still show a run since rolled back.
+const VISIBLE_ITEM: str = r#"
+  NOT EXISTS (
+    SELECT 1 FROM orchestration_v2_projection_runs AS r
+    WHERE r.thread_id = ?1 AND r.status IN ('rolled_back','queued','cancelled') AND r.run_id = i.run_id
+      AND (r.status = 'rolled_back' OR
+        (i.type = 'user_message' AND (r.status = 'queued' OR json_extract(r.payload_json, '$.startedAt') IS NULL)
+         AND json_extract(i.payload_json, '$.inputIntent') = 'queued_turn')))
+  AND (i.type <> 'run_interrupt_result'
+    OR NOT EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_run_attempts AS a
+      WHERE a.thread_id = ?1 AND a.run_id = i.run_id AND a.root_node_id = i.node_id AND a.status = 'superseded')
+    OR EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items AS request
+      WHERE request.thread_id = ?1 AND request.run_id = i.run_id AND request.type = 'run_interrupt_request'
+        AND request.status <> 'cancelled'))
+"#
+
+/// Only message items require reading their JSON to choose a page.
+fn item_headers(db: sqlite.Db, thread_id: str, where: str, args: Vec<sqlite.Val>, window: bool = false) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let index = if window { "INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx" } else { "" }
+    let sql = """
+        SELECT i.turn_item_id, i.run_id, i.node_id, i.type, i.status, i.ordinal,
+          CASE WHEN i.type IN ('user_message','assistant_message') THEN json_extract(i.payload_json, '$$.messageId') END,
+          CASE WHEN i.type = 'user_message' THEN json_extract(i.payload_json, '$$.inputIntent') END,
+          CASE WHEN i.type = 'user_message' THEN json_extract(i.payload_json, '$$.createdBy') IS 'user' END
+        FROM orchestration_v2_projection_turn_items AS i $index WHERE i.thread_id = ?1 AND $where
+        """
+    let params: Vec<sqlite.Val> = [.Text(thread_id.clone())]
+    params.append_cloned(args)
+    let out: Vec<Item> = []
+    for r in rows(db, sql, params)? {
+        out.push(Item {
+            id: r[0].text(), thread_id: thread_id.clone(), run_id: r[1].opt_text(), node_id: r[2].opt_text(),
+            kind: r[3].text(), status: r[4].text(), ordinal: r[5].int(), message_id: r[6].text(), intent: r[7].text(), by_user: r[8].int() == 1,
+        })
+    }
+    out
+}
+
+/// The last visible items before a local cursor, or at the end of the thread.
+/// Resolve the id again: a queued message can move, and a rewind can hide the row entirely.
+fn last_items(db: sqlite.Db, thread_id: str, most: u64, place: Option<Place>) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let clause = "1"
+    let args: Vec<sqlite.Val> = []
+    if place is .Some(p) {
+        let at = rows(db, "SELECT i.ordinal FROM orchestration_v2_projection_turn_items AS i WHERE i.thread_id = ?1 AND i.turn_item_id = ?2 AND $VISIBLE_ITEM",
+            [.Text(thread_id.clone()), .Text(p.item.clone())])?
+        let comparison = if p.inclusive && !at.is_empty() { "<=" } else { "<" }
+        clause = "(i.ordinal, i.turn_item_id) $comparison (?2, ?3)"
+        args.push(.Int(if at.is_empty() { p.ordinal ?? 0 } else { at[0][0].int() }))
+        args.push(.Text(p.item.clone()))
+    }
+    // inline_work_output is a 0/1 flag. The partial window index covers this order.
+    let out = item_headers(db, thread_id, """
+        i.inline_work_output >= 0 AND $clause AND $VISIBLE_ITEM
+        ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT $most
+        """, args, true)?
+    out.reverse()
+    out
+}
+
+/// A request can be far outside the page that shows its result.
+fn stop_requests(db: sqlite.Db, id: str, page: Vec<Row>) -> Vec<Item> needs { sqlite.Raw } fails { ReadError } {
+    let runs: Vec<J> = []
+    for row in page { if row.kind == "run_interrupt_result" && row.run_id is .Some(run) { runs.push(.Str(run.clone())) } }
+    if runs.is_empty() { return [] }
+    item_headers(db, id, """
+        i.type = 'run_interrupt_request' AND i.run_id IN (SELECT value FROM json_each(?2))
+        AND $VISIBLE_ITEM ORDER BY i.ordinal, i.turn_item_id
+        """, [.Text(J.Arr(runs).text())])?
+}
+
+/// Runs whose first notification on this page is not the first input of the run.
+fn begun_before(db: sqlite.Db, id: str, page: Vec<Row>) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let runs: Vec<J> = []
+    for row in page { if row.kind == "notification" && row.run_id is .Some(run) { runs.push(.Str(run.clone())) } }
+    if runs.is_empty() { return [] }
+    let sql = """
+        SELECT DISTINCT i.run_id FROM orchestration_v2_projection_turn_items AS i INDEXED BY orchestration_v2_projection_turn_items_thread_run_idx
+        WHERE i.thread_id = ?1 AND i.type IN ('user_message','notification')
+          AND i.run_id IN (SELECT value FROM json_each(?2)) AND (i.ordinal, i.turn_item_id) < (?3, ?4) AND $VISIBLE_ITEM
+        """
+    rows(db, sql, [.Text(id.clone()), .Text(J.Arr(runs).text()), .Int(page[0].ordinal), .Text(page[0].source_item.clone())])?.map({ r => r[0].text() })
+}

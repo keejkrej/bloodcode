@@ -10,7 +10,7 @@ import { approve, Browser, check, Device, finish, link, online, pause, press, re
 const program = path.resolve(process.argv[2]);
 const service = await signInService();
 const KEY = crypto.randomBytes(32).toString("hex");
-const env = { RELAY_SETUP_CODE: "", RELAY_OWNER: "Someone@Example.com", RELAY_KEY: KEY };
+const env = { RELAY_OWNER: service.owner };
 let r = await relay(program, service, { env });
 const code = (to) => new URL(to).searchParams;
 
@@ -20,8 +20,8 @@ const [half, lonely] = await Promise.all([refuses({ RELAY_KEY: KEY, RELAY_SIGNIN
 check("half a sign-in app is refused, and an owner without one", half && half.includes("belong together") && lonely && lonely.includes("RELAY_OWNER"), [half, lonely]);
 const stranger = new Browser("203.0.113.5");
 const front = await stranger.open(`${r.origin}/`);
-check("the first thing to see is Login with Railway, and the key is folded away", front.status === 401 && front.body.indexOf("Login with Railway") < front.body.indexOf("<details>") && front.body.indexOf("<details>") < front.body.indexOf('name="key"') && !front.body.includes("Setup code"), front.body);
-service.person = "person-2"; service.email = "else@example.com";
+check("only Login with Railway is offered", front.status === 401 && front.body.includes("Login with Railway") && !front.body.includes('name="key"') && !front.body.includes("Setup code"), front.body);
+service.person = "person-2";
 const no = await stranger.open(`${r.origin}/signin`);
 check("somebody else's account gets one plain page, even before the owner came", no.status === 403 && no.body.includes("belongs to someone else") && !stranger.jar.get(r.domain)?.get("__Host-homeport"), no.body);
 const late = new Device(r, "Their phone");
@@ -29,7 +29,7 @@ const theirs = await press(stranger, await stranger.open(late.opens()), r);
 check("nor does their app get anything", !theirs.to && theirs.page.status === 403 && theirs.page.body.includes("belongs to someone else"), theirs.page.body);
 
 // ---- the app signs in, with the first sign-in of all ----
-service.person = "person-1"; service.email = "someone@example.com";
+service.person = "person-1";
 const me = new Browser("198.51.100.7");
 const desk = new Device(r, "My <desk>");
 check("the app can tell that this is a relay", (await desk.ask("GET", "/about", { bare: true })).json?.relay === 1);
@@ -77,7 +77,7 @@ const boss = new Browser("198.51.100.8");
 await boss.open(`${r.origin}/signin`);
 const box = await link(program, r, path.join(root, "link"), { base: s.home, name: "Box", t3: s.t3 });
 const empty = await desk.ask("GET", "/machines");
-check("the list says whose it is", empty.status === 200 && empty.json.account.email === "someone@example.com" && empty.json.machines.length === 0 && empty.headers["x-relay"] === "ok", empty.body);
+check("the list says whose it is", empty.status === 200 && empty.json.account.email === "" && empty.json.account.name === "Railway" && empty.json.machines.length === 0 && empty.headers["x-relay"] === "ok", empty.body);
 const news = desk.ask("GET", `/machines?after=${empty.json.revision}`);
 check("without news the list waits", (await Promise.race([news.then(() => "came"), pause(1200)])) !== "came");
 const since = Date.now();
@@ -128,6 +128,8 @@ await stop(r.child);
 r = await relay(program, service, { port: r.port, data: r.data, env });
 check("a restart of the relay signs nobody out", (await desk.ask("GET", "/machines")).status === 200 && (await phone.renew()).status === 200);
 
+check("a restart cannot revive a spent proof", (await desk.ask("GET", "/machines", { proof: once })).json?.reason === "replay");
+
 // ---- signing out ----
 await boss.open(`${r.origin}/signin`);
 const shown = (await boss.open(`${r.origin}/devices`)).body;
@@ -147,23 +149,18 @@ check("when it returns, exactly the phone's session there ends", revoked().lengt
 const left = await desk.ask("POST", "/sign-out");
 check("the app signs itself out, here and at the machine", left.status === 204 && (await desk.ask("GET", "/machines")).json.error === "signed_out" && (await until(() => revoked().length === 2)) && / revoke s1( |$)/.test(revoked()[1]), [left.status, revoked()]);
 
-// ---- the emergency key ----
+// ---- no alternate login ----
 const spare = new Device(r, "Spare");
 const calm = new Browser("198.51.100.60");
-const typed = await press(calm, await calm.open(spare.opens()), r, { key: `${KEY}x` });
-check("a wrong key stays on the page", !typed.to && typed.page.status === 403 && typed.page.body.includes("not the key") && !typed.page.body.includes(KEY), typed.page.body);
-const byKey = await press(calm, await calm.open(spare.opens()), r, { key: KEY });
-spare.token = (await spare.enter(code(byKey.to).get("code"))).json?.access_token;
-check("the key lets the app in when Railway does not work", (await spare.ask("GET", "/machines")).status === 200);
+const againIn = await press(calm, await calm.open(spare.opens()), r);
+spare.token = (await spare.enter(code(againIn.to).get("code"))).json?.access_token;
+check("a spare app uses only the pinned account", (await spare.ask("GET", "/machines")).status === 200);
 await boss.open(`${r.origin}/signout/everywhere`, { form: {} });
 check("sign out everywhere ends apps too", (await spare.ask("GET", "/machines")).json.error === "signed_out");
-service.email = "someone@example.com"; service.person = "person-3";
+service.person = "PERSON-1";
 const taken = await new Browser("203.0.113.70").open(`${r.origin}/signin`);
-check("the address alone is not enough once the owner is known", taken.status === 403 && taken.body.includes("belongs to someone else"), taken.body);
-service.person = "person-1"; service.email = "new@example.com";
-const moved = new Browser("198.51.100.61");
-await moved.open(`${r.origin}/signin`);
-check("and the owner may change theirs", (await moved.open(`${r.origin}/`)).status === 200);
+check("the owner ID must match exactly", taken.status === 403 && taken.body.includes("belongs to someone else"), taken.body);
+service.person = "person-1";
 
 // ---- floods ----
 const began = Date.now();

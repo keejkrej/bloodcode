@@ -2,7 +2,7 @@
 /// list the machines and get into each of them without a press. docs/SELF_HOSTING.md has the addresses.
 ///
 /// A device is a line in the book with the thumbprint of its key. Its tokens are not stored: they
-/// name the device and an end, sealed with the relay's seed, so checking a stranger's costs next to
+/// name the device and an end, sealed with the session secret, so checking a stranger's costs next to
 /// nothing. Any token of a device renews it, together with a proof by its key, so a device that
 /// lost an answer just asks again.
 namespace relayd.hub
@@ -73,7 +73,11 @@ fn trouble(status: u16, error: str, text: str, more: str = "") -> Page { json_pa
 
 fn signed_out() -> Page { trouble(401, "signed_out", "This device is signed out. Sign in again.") }
 
-fn Hub.flawed(h: Hub, f: Flaw) -> Page { trouble(400, "proof", "This request is not signed as it must be.", ",\"reason\":${json_str(f.reason())},\"now\":${h.now / 1000}") }
+fn unsaved() -> Page { trouble(503, "not_saved", "The relay cannot save this sign-in. Please try again later.") }
+
+fn Hub.flawed(h: Hub, f: Flaw) -> Page {
+    if f == .Unavailable { return unsaved() }
+    trouble(400, "proof", "This request is not signed as it must be.", ",\"reason\":${json_str(f.reason())},\"now\":${h.now / 1000}") }
 
 fn token_seal(seed: [u8; 32], id: str, ends: str) -> str {
     let key = std.crypto.sha256(std.bytes.of_str("app tokens ${std.enc.hex_str(seed)}"))
@@ -92,13 +96,13 @@ fn token_of(seed: [u8; 32], token: str) -> Option<(str, i64)> {
 }
 
 /// The device that asks, with a fresh token and a proof. Otherwise the visitor has its answer.
-fn Hub.device_of(mut h: Hub, b: Book, i: u64, r: relay.Request, path: str) -> Option<u64> {
+fn Hub.device_of(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str) -> Option<u64> needs { std.sys.Fs, std.sys.Stdio } {
     let auth = relay.field(r.fields, "authorization") ?? ""
     let token = if auth.starts_with("DPoP ") { auth[5..].trim().clone() } else { "" }
-    let (id, ends) = token_of(b.seed, token) ?? { h.answer(i, signed_out()); return .None }
+    let (id, ends) = token_of(h.settings.session_secret, token) ?? { h.answer(i, signed_out()); return .None }
     let d = b.device(id) ?? { h.answer(i, signed_out()); return .None }
     if ends <= h.now { h.answer(i, trouble(401, "expired", "This token has ended. Renew it.")); return .None }
-    if h.proves(r, path, b.devices[d].jkt, token) is .Some(f) { h.answer(i, h.flawed(f)); return .None }
+    if h.proves(mut b, r, path, b.devices[d].jkt.clone(), token) is .Some(f) { h.answer(i, h.flawed(f)); return .None }
     .Some(d)
 }
 
@@ -115,7 +119,7 @@ fn Hub.app(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str) needs {
             }
             "/machines" => {
                 h.conns[i].app = true
-                let d = h.device_of(b, i, r, path) ?? return
+                let d = h.device_of(mut b, i, r, path) ?? return
                 let after = param(query_of(r.target), "after")
                 if after != "${h.revision}" { h.answer(i, h.machines_json(b)); return }
                 let id = b.devices[d].id.clone()
@@ -152,7 +156,7 @@ fn Hub.app_form(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, fo
             _ => h.answer(i, trouble(400, "unsupported_grant_type", "This relay does not know this kind of request."))
         }
         "/sign-out" => {
-            let d = h.device_of(b, i, r, path) ?? return
+            let d = h.device_of(mut b, i, r, path) ?? return
             let name = b.devices[d].name.clone()
             let saved = h.end_device(mut b, b.devices[d].id.clone())
             b.happened("$name signed out", h.now)
@@ -161,14 +165,14 @@ fn Hub.app_form(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, fo
         _ => {
             let parts = std.text.split(inner, "/")
             if parts.len() != 4 || parts[1] != "machines" || parts[3] != "connect" { h.answer(i, trouble(404, "unknown", "Nothing here.")); return }
-            let d = h.device_of(b, i, r, path) ?? return
+            let d = h.device_of(mut b, i, r, path) ?? return
             let k = b.labelled(parts[2]) ?? { h.answer(i, trouble(404, "unknown", "This machine is not on this relay any more.")); return }
             let asked = param(form, "dpop_jkt")
             let jkt = if asked.is_empty() { b.devices[d].jkt.clone() } else { asked }
             if !is_digest(jkt) { h.answer(i, trouble(400, "invalid_request", "dpop_jkt is not the thumbprint of a key.")); return }
             let id = b.devices[d].id.clone()
             // Written down first: the machine may make a code whose answer never gets here.
-            b.grant(id, b.machines[k].key)
+            if !b.grant(id, b.machines[k].key.clone()) { h.answer(i, unsaved()); return }
             h.ask(b, i, k, id, .App, .Pair { label: b.devices[d].name.clone(), ticket: relay.tidy(param(form, "ticket"), 80), device: id.clone(), jkt })
         }
     }
@@ -197,8 +201,8 @@ fn Hub.give_code(mut h: Hub, mut b: Book, i: u64, a: AppAsk, more: Vec<relay.Fie
     h.answer(i, Page { body: onward_page(h.settings.base(), a.device, back_url(a, [("code", code)])), fields: more.clone() })
 }
 
-fn Hub.token_page(h: Hub, b: Book, id: str) -> Page {
-    json_page(200, "{\"access_token\":${json_str(app_token(b.seed, id, h.now + TOKEN_MS))},\"token_type\":\"DPoP\",\"expires_in\":${TOKEN_MS / 1000}}")
+fn Hub.token_page(h: Hub, id: str) -> Page {
+    json_page(200, "{\"access_token\":${json_str(app_token(h.settings.session_secret, id, h.now + TOKEN_MS))},\"token_type\":\"DPoP\",\"expires_in\":${TOKEN_MS / 1000}}")
 }
 
 /// A program brings its code, the verifier and a proof by the key that it named before.
@@ -209,39 +213,39 @@ fn Hub.app_enters(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, 
     let a = h.codes[at].ask.clone()
     // Whoever does not know the verifier cannot use the code up for the one who does.
     if digest_of(param(form, "code_verifier")) != a.challenge || param(form, "redirect_uri") != a.back || param(form, "client_id") != CLIENT { h.answer(i, bad); return }
-    if h.proves(r, path, a.jkt, "") is .Some(f) { h.answer(i, h.flawed(f)); return }
+    if h.proves(mut b, r, path, a.jkt, "") is .Some(f) { h.answer(i, h.flawed(f)); return }
     let _ = h.codes.try_remove(at)
     // The same key again is the same device, which signed in once more.
     let same = b.devices.filter { d => d.jkt == a.jkt }
-    for old in same { let _ = h.end_device(mut b, old.id) }
+    for old in same { if !h.end_device(mut b, old.id) { h.answer(i, unsaved()); return } }
     if b.devices.len() >= MAX_DEVICES {
         let oldest: u64 = 0
         for k in 0..b.devices.len() { if b.devices[k].seen_ms < b.devices[oldest].seen_ms { oldest = k } }
-        let _ = h.end_device(mut b, b.devices[oldest].id.clone())
+        if !h.end_device(mut b, b.devices[oldest].id.clone()) { h.answer(i, unsaved()); return }
     }
     let id = relay.random_hex(16)
-    b.add_device(Device { id: id.clone(), jkt: a.jkt.clone(), name: a.device.clone(), made_ms: h.now, seen_ms: h.now })
+    if !b.add_device(Device { id: id.clone(), jkt: a.jkt.clone(), name: a.device.clone(), made_ms: h.now, seen_ms: h.now }) { h.answer(i, unsaved()); return }
     b.happened("Signed in the app on ${a.device}", h.now)
-    h.answer(i, h.token_page(b, id))
+    h.answer(i, h.token_page(id))
 }
 
 /// Any token of a device that is still signed in gives a new one, also after its end.
 fn Hub.app_renews(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form: str) needs { std.sys.Fs, std.sys.Stdio } {
     let access = "urn:ietf:params:oauth:token-type:access_token"
     if param(form, "subject_token_type") != access { h.answer(i, trouble(400, "invalid_request", "subject_token must be an access token of this relay.")); return }
-    let (id, _) = token_of(b.seed, param(form, "subject_token")) ?? { h.answer(i, signed_out()); return }
+    let (id, _) = token_of(h.settings.session_secret, param(form, "subject_token")) ?? { h.answer(i, signed_out()); return }
     let d = b.device(id) ?? { h.answer(i, signed_out()); return }
-    if h.proves(r, path, b.devices[d].jkt, "") is .Some(f) { h.answer(i, h.flawed(f)); return }
+    if h.proves(mut b, r, path, b.devices[d].jkt.clone(), "") is .Some(f) { h.answer(i, h.flawed(f)); return }
     b.device_seen(d, h.now)
-    h.answer(i, h.token_page(b, id))
+    h.answer(i, h.token_page(id))
 }
 
 /// Every machine, as programs see them.
 fn Hub.machines_json(h: Hub, b: Book) -> Page {
-    let out = "{\"revision\":\"${h.revision}\",\"account\":{\"name\":\"\",\"email\":${json_str(b.email)}},\"machines\":["
+    let out = "{\"revision\":\"${h.revision}\",\"account\":{\"name\":\"Railway\",\"email\":\"\"},\"machines\":["
     for k in 0..b.machines.len() {
         let m = b.machines[k]
-        let on = match h.online(m.key) { .Some(c) => !h.conns[c].peer.server.is_empty(), .None => false }
+        let on = match h.reachable(b, m.key) { .Some(c) => !h.conns[c].peer.server.is_empty(), .None => false }
         if k > 0 { out.push(",") }
         out.push("{\"id\":${json_str(m.label)},\"environmentId\":${json_str(m.environment)},\"name\":${json_str(m.title)},\"system\":${json_str(m.system)},\"url\":${json_str(h.settings.origin_of(m.label))},\"online\":$on,\"lastSeen\":${if on { h.now } else { m.seen_ms }}}")
     }
@@ -282,8 +286,13 @@ fn Hub.end_old_devices(mut h: Hub, mut b: Book) needs { std.sys.Fs, std.sys.Stdi
 /// it returns, and one that gave no answer a minute later.
 fn Hub.ask_to_forget(mut h: Hub, b: Book) {
     for g in b.grants {
-        if !g.ended || h.asks.find_index(|a| a.purpose == .Forget && a.machine == g.machine && a.session == g.device) is .Some(_) { continue }
+        if !g.ended { continue }
         let m = h.online(g.machine) ?? continue
+        let via = h.conns[m].id
+        if h.asks.find_index(|a| a.purpose == .Forget && a.via == via && a.session == g.device) is .Some(_) { continue }
+        // A tunnel carries all devices and cannot tell their encrypted credentials apart.
+        // Close prior traffic immediately. Other devices can reconnect once the machine confirms.
+        h.lose(m)
         h.put(b, m, .Forget { device: g.device.clone() }, Asked { conn: 0xffff_ffff, machine: g.machine.clone(), number: 0, purpose: .Forget, until_ms: h.now + ASK_MS, session: g.device.clone() })
     }
 }

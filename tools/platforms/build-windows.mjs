@@ -7,7 +7,7 @@
 // into %LOCALAPPDATA%\bloodcode (or BLOODCODE_CACHE). Nothing is installed and PATH stays as it is.
 // The machine must have Git, LLVM and Visual Studio's C++ build tools, as docs/WINDOWS.md says.
 //
-// The rest of this project is made with an older Blood, so the server is built in a copy of its three
+// The rest of this project is made with an older Blood, so the server is built in a copy of its own
 // packages, out/windows-src, with a workspace and lock file of its own. Change code in the checkout,
 // not in that copy: every build makes it again.
 //
@@ -72,17 +72,16 @@ const sqlite = path.join(unpacked(sqliteFile, SQLITE), SQLITE);
 
 const copy = path.join(root, "out/windows-src");
 fs.rmSync(copy, { recursive: true, force: true });
-for (const name of ["wire", "sqlite", "server"]) fs.cpSync(path.join(root, name), path.join(copy, name), { recursive: true });
+// All local dependencies of the server must be in both the copy and its workspace.
+const members = ["vendor/httpd", "wire", "sqlite", "server", "relay/shared"];
+for (const name of members) fs.cpSync(path.join(root, name), path.join(copy, name), { recursive: true });
 /** Changes one place in a file, and fails when the file no longer has it. */
 const change = (name, from, to) => {
   const text = fs.readFileSync(path.join(root, name), "utf8");
   if (!from.test(text)) stop(`${name} is not as this script knows it: ${from}`);
   fs.writeFileSync(path.join(copy, name), text.replace(from, to));
 };
-const text = fs.readFileSync(path.join(root, "workspace.blood"), "utf8").replace(/members: \[[^\]]*\]/, 'members: ["wire", "sqlite", "server"]').replace(/toolchain: "[^"]*"/, `toolchain: "${BLOOD}"`)
-  // The relay is not in this copy, and with it go the grants for tls that http needs.
-  .replace("grants: [", 'grants: [ Grant { via: ["http", "tls"], caps: [.Fs] }, Grant { via: ["http", "tls.io"], caps: [.Fs, .Net] }');
-fs.writeFileSync(path.join(copy, "workspace.blood"), text);
+change("workspace.blood", /members: \[[^\]]*\]\s+toolchain: "[^"]*"/, `members: ${JSON.stringify(members)}\n    toolchain: "${BLOOD}"`);
 fs.copyFileSync(path.join(here, "windows-package.lock"), path.join(copy, "package.lock"));
 // Windows has no SQLite to link with, so it is compiled in.
 fs.mkdirSync(path.join(copy, "sqlite/vendor"));
@@ -108,6 +107,14 @@ const run = (args, hint) => {
 };
 // Its own packages come from its public repository through Git, as the lock file pins them.
 run(["pkg", "fetch"], "It needs Git and a way to github.com.");
+// Blood 0.0.21 rejects two immutable borrows from 0.0.20. Use its verified stream
+// implementation in this private build only, keeping the server's request-limit patches.
+const stream = "server/reactor_stream.blood";
+const hash = fs.readFileSync(path.join(copy, "package.lock"), "utf8").match(/name: "http"\s[^}]*hash: "blake3:([0-9a-f]{64})"/)?.[1];
+const dest = path.join(copy, "vendor/httpd", stream);
+if (!hash || fs.readFileSync(dest, "utf8").includes("BLOODCODE")) stop("review vendor/httpd before updating this build");
+const source = fs.readFileSync(path.join(env.BLOOD_PKG_CACHE, hash, stream), "utf8");
+fs.writeFileSync(dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
 // What a tag calls "unix" needs a Unix shell, its signals or its services.
 if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" "), ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
 else {

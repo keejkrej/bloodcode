@@ -8,7 +8,7 @@ import { promisify } from "node:util";
 
 const t3 = process.argv[2];
 const commands = [
-  "", "serve", "start", "pair", "status", "doctor", "up", "update",
+  "", "serve", "start", "pair", "status", "doctor", "update",
   "service", "service install", "service restart", "service uninstall", "service status", "service protect", "service update",
   "auth", "auth pairing", "auth pairing create", "auth pairing list", "auth pairing revoke",
   "auth session", "auth session issue", "auth session list", "auth session revoke",
@@ -26,6 +26,10 @@ const ours = (text) =>
     .replaceAll("3773", "4773").replace(/(?<![\w/.@-])t3(?![\w.-])/g, "bloodcode");
 const texts = (await Promise.all(commands.map((c) => run([...c.split(" ").filter(Boolean), "--help"])))).map(ours);
 rmSync(home, { recursive: true, force: true });
+texts[0] = texts[0].replace(/^  up +.*$/m, "  up             Install or update the Bloodcode background service.").replace(/^  connect +.*$/m, "  relay          Manage access through your own Bloodcode relay.");
+for (const [i, command] of commands.entries()) {
+  if (command.startsWith("auth")) texts[i] = texts[i].replaceAll("through T3 Connect", "through your relay").replaceAll("T3 Connect device", "relay device");
+}
 
 const globals = /GLOBAL FLAGS\n(?:  .*\n)+/.exec(texts[0])[0];
 const quote = (s) => `r##"${s}"##`;
@@ -41,7 +45,7 @@ namespace t3.cli
 const GLOBAL_FLAGS: str = ${quote(globals.trimEnd())}
 
 /// The help of a command such as \`auth pairing\`, or \`None\` for one this build does not have.
-fn help_text(command: str) -> Option<str> {
+fn original_help(command: str) -> Option<str> {
     match command {
 ${arms.join("\n")}
         _ => .None

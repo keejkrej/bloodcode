@@ -132,7 +132,7 @@ const door = net.createServer({ allowHalfOpen: true }, (a) => a.once("data", (d)
 }).on("error", () => {})).listen(front, "127.0.0.1");
 
 const traced = process.env.TRACE ? { RELAY_TRACE: "1" } : {};
-const r = await relay(program, await signInService(), { port, env: { RELAY_DOMAIN: `${NAME}:${front}`, ...traced } });
+const r = await relay(program, await signInService(), { port, env: { RELAY_TEST_LOCAL: "yes", RELAY_DOMAIN: `${NAME}:${front}`, ...traced } });
 r.origin = `https://${NAME}:${front}`;
 const me = new Browser("198.51.100.7");
 await signIn(me, r);

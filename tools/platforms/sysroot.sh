@@ -1,8 +1,9 @@
 #!/bin/sh
 # Makes the folder a Linux build links against and prints its path. usage: sysroot.sh linux-x64|linux-arm64
-# It holds musl (C library, static), GCC's helper library, SQLite and a clang that finds them. It is made once per version in
+# It holds musl (C library, static), GCC's helper library, SQLite, OpenSSL and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
+openssl=$(cd "$(dirname "$0")" && pwd)/openssl.sh
 case "${1:-}" in
     linux-x64) deb=amd64; arch=x86_64; atomics=
         musl_sum=a3f7d47e452129bb65aae201d6c115abf4d5d3efb136b38b7c6b4fa03ec065e9
@@ -20,7 +21,7 @@ debian=https://snapshot.debian.org/archive/debian
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
-root=$cache/$1-$(shasum -a 256 "$0" | cut -c1-12)
+root=$cache/$1-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
 if [ -f "$root/ready" ]; then echo "$root"; exit 0; fi
 
 say() { echo "sysroot: $*" >&2; }
@@ -71,6 +72,11 @@ say "compiling SQLite for $1"
     -Wno-unused-command-line-argument -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_COLUMN_METADATA \
     -DSQLITE_OMIT_LOAD_EXTENSION -DHAVE_USLEEP=1 -DHAVE_FDATASYNC=1 -c "$work/sqlite/$sqlite/sqlite3.c" -o "$work/sqlite3.o"
 "$ar" rcsD "$lib/libsqlite3.a" "$work/sqlite3.o"
+# OpenSSL's secure heap includes linux/mman.h for MLOCK_ONFAULT. The musl
+# headers supply it in sys/mman.h, and this sysroot has no kernel headers.
+mkdir -p "$work/root/usr/include/$triple/linux"
+echo '#include <sys/mman.h>' >"$work/root/usr/include/$triple/linux/mman.h"
+BLOOD_CC="$clang" "$openssl" "$1" "$work/root/usr/include/$triple" "$lib"
 # Blood 0.0.20 compiles a package's C files without naming these headers, and passes no environment on.
 # So it gets this in place of clang. Everything else goes through unchanged.
 mkdir "$work/root/bin"

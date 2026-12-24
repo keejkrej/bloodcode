@@ -109,7 +109,7 @@ fn cards_of(h: Hub, b: Book, session: u64) -> Vec<Card> {
 }
 
 fn card_of(h: Hub, b: Book, session: u64, k: u64) -> Card {
-    let at = h.online(b.machines[k].key)
+    let at = h.reachable(b, b.machines[k].key)
     let m = b.machines[k].clone()
     if at is .Some(c) { m.server = h.conns[c].peer.server.clone() }
     Card { online: at is .Some(_), opened: b.sessions[session].opened.contains(m.label), origin: h.settings.origin_of(m.label), machine: m }
@@ -170,7 +170,6 @@ fn Hub.submit(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form
     let base = h.settings.base()
     let inner = h.inner(path) ?? { h.answer(i, plain(404, "Nothing here.")); return }
     if h.settings.has_key() && inner == "/signin" { h.enter_key(mut b, i, r, param(form, "key")); return }
-    if !h.settings.by_key() && inner == "/setup" { h.set_up(mut b, i, r, param(form, "code")); return }
     let session = b.session(cookie(r, SESSION_COOKIE), h.now) ?? { h.answer(i, must_sign_in(base, h.settings.ways(), r, "Please sign in first.")); return }
     let hash = b.sessions[session].hash.clone()
     match inner {
@@ -266,8 +265,8 @@ fn Hub.start_login(mut h: Hub, i: u64, ask: Option<AppAsk> = .None) needs { std.
     let from = h.conns[i].from.clone()
     if h.logins.len() >= MAX_LOGINS { h.drop_login() }
     let secret = relay.random_hex(32)
-    let l = Login { cookie: hash_of(secret), state: relay.random_hex(16), verifier: relay.random_hex(32), until_ms: h.now + LOGIN_MS, from, ask: ask.clone() }
-    let to = authorize_url(h.settings.signin, h.back(), l.state, l.verifier)
+    let l = Login { cookie: hash_of(secret), state: relay.random_hex(16), nonce: relay.random_hex(32), verifier: relay.random_hex(32), until_ms: h.now + LOGIN_MS, from, ask: ask.clone() }
+    let to = authorize_url(h.settings.signin, h.back(), l)
     // The strict policy lets no form lead to another place, but a page may.
     let page = if ask is .Some(_) { Page { body: onward_page(h.settings.base(), "Railway", to) } } else { redirect(to) }
     page.fields.push(set_cookie(LOGIN_COOKIE, secret, LOGIN_MS / 1000))
@@ -310,48 +309,33 @@ fn Hub.login_returned(mut h: Hub, i: u64, r: relay.Request) {
     let code = param(query, "code")
     let same = std.crypto.ct_eq(std.bytes.of_str(param(query, "state")), std.bytes.of_str(l.state))
     // A code can be tried once, whatever comes of it.
-    if l.who is .Some(_) || l.tries > 0 || !same || code.is_empty() || code.len() > 2048 {
+    if l.used || !same || param(query, "iss") != h.settings.signin.issuer() || param(query, "error") != "" || code.is_empty() || code.len() > 2048 {
         let _ = h.logins.try_remove(at)
         h.login_failed(i, if param(query, "error") != "" { "The sign-in was not completed." } else { "This sign-in cannot be used. Please start again." }, l.ask)
         return
     }
-    h.logins[at].tries = 1
+    h.logins[at].used = true
     h.conns[i].role = .Awaiting
     h.conns[i].until_ms = h.now + 45_000
-    h.jobs.push(SignInJob { conn: h.conns[i].id, code, verifier: l.verifier.clone(), back: h.back() })
+    h.jobs.push(SignInJob { conn: h.conns[i].id, code, verifier: l.verifier.clone(), nonce: l.nonce.clone(), back: h.back(), until_ms: h.conns[i].until_ms })
 }
 
 /// The sign-in service told who it is, or that something failed.
 pub fn Hub.signed_in(mut h: Hub, mut b: Book, done: SignedIn) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let i = h.find(done.conn) ?? return
+    if h.conns[i].gone || h.conns[i].role != .Awaiting || h.conns[i].until_ms <= h.now { return }
     let r = h.conns[i].request.clone() ?? return
     let at = h.login_of(r) ?? { h.login_failed(i, "This sign-in has ended. Please start again."); return }
-    let ask = h.logins[at].ask.clone()
-    let who = done.who.clone() ?? { let _ = h.logins.try_remove(at); h.login_failed(i, done.problem, ask); return }
-    // The first time the account's address or number says who the owner is, and from then on its
-    // number, because an address can go to someone else.
-    let named = h.settings.owner.clone()
-    let is_named = !named.is_empty() && (std.text.ascii_lower_str(who.sub) == named || std.text.ascii_lower_str(who.email) == named)
-    if b.owner is .None && is_named { b.own(who.sub); b.happened("The relay got its owner", h.now) }
-    let owner: Option<str> = if b.owner is .None && !named.is_empty() { .Some("") } else { b.owner.clone() }
-    match owner {
-        .Some(owner) => {
-            let _ = h.logins.try_remove(at)
-            if owner != who.sub {
-                // Once in a while is enough: a flood of these must not push everything else out.
-                if h.now >= h.told_ms { b.happened("Refused a sign-in by someone else", h.now); h.told_ms = h.now + TOLD_MS }
-                h.login_failed(i, "This relay belongs to someone else.", ask)
-                return
-            }
-            b.know_email(who.email)
-            h.enter(mut b, i, r, ask)
-        }
-        .None => {
-            h.logins[at].who = .Some(who.sub)
-            h.logins[at].tries = 0
-            h.answer(i, if h.settings.setup_code.is_empty() { Page { status: 403, body: message("Not set up yet", "Set RELAY_OWNER to the email address of your Railway account in the service's variables, then sign in again.", h.settings.base()) } } else { Page { body: setup_page(h.settings.base(), "") } })
-        }
+    if !h.logins[at].used || h.logins[at].nonce != done.nonce { return }
+    let l = h.logins.try_remove(at) ?? return
+    let ask = l.ask.clone()
+    let who = done.who.clone() ?? { h.login_failed(i, done.problem, ask); return }
+    if h.settings.owner.is_empty() || who != h.settings.owner {
+        if h.now >= h.told_ms { b.happened("Refused a sign-in by someone else", h.now); h.told_ms = h.now + TOLD_MS }
+        h.login_failed(i, "This relay belongs to someone else.", ask)
+        return
     }
+    h.enter(mut b, i, r, ask)
 }
 
 /// The owner proved who they are: on to the program, or to the dashboard.
@@ -362,29 +346,12 @@ fn Hub.enter(mut h: Hub, mut b: Book, i: u64, r: relay.Request, ask: Option<AppA
 
 fn Hub.let_in(mut h: Hub, mut b: Book, i: u64, r: relay.Request, more: Vec<relay.Field>) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let secret = b.sign_in(agent_name(relay.field(r.fields, "user-agent") ?? ""), h.now)
+    if secret.is_empty() { h.answer(i, plain(503, "The relay cannot save this sign-in.")); return }
     b.happened("Signed in from ${b.sessions[b.sessions.len() - 1].agent}", h.now)
     let page = redirect("${h.settings.base()}/")
     page.fields.push(set_cookie(SESSION_COOKIE, secret, SESSION_MS / 1000))
     for f in more { page.fields.push(f.clone()) }
     h.answer(i, page)
-}
-
-/// The first owner proves with the setup code that the deployment is theirs.
-fn Hub.set_up(mut h: Hub, mut b: Book, i: u64, r: relay.Request, code: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
-    let at = h.login_of(r) ?? { h.login_failed(i, "This sign-in has ended. Please start again."); return }
-    let who = h.logins[at].who.clone()
-    if who is .None || b.owner is .Some(_) || h.settings.setup_code.is_empty() { h.login_failed(i, "This relay is set up already."); return }
-    if !std.crypto.ct_eq(std.bytes.of_str(hash_of(code)), std.bytes.of_str(hash_of(h.settings.setup_code))) {
-        h.logins[at].tries += 1
-        if h.logins[at].tries >= 5 { let _ = h.logins.try_remove(at); h.login_failed(i, "Too many wrong codes. Please start again."); return }
-        h.answer(i, Page { status: 403, body: setup_page(h.settings.base(), "This is not the setup code.") })
-        return
-    }
-    let ask = h.logins[at].ask.clone()
-    let _ = h.logins.try_remove(at)
-    b.own(who ?? "")
-    b.happened("The relay got its owner", h.now)
-    h.enter(mut b, i, r, ask)
 }
 
 /// A browser's name in words: `Safari on iPhone`.

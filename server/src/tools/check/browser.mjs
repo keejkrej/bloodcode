@@ -45,7 +45,9 @@ const bad = [
   ["preview_wait_for", {}], ["preview_wait_for", { locator: "a", selector: "b" }], ["preview_evaluate", { expression: "  " }], ["preview_evaluate", {}], ["t3_preview_close", {}], ["preview_status", { tab: "x" }],
 ];
 
-const lab = await openLab(binary, port);
+// The checks below exercise browser controls with explicit consent in a disposable home.
+const consent = { settings: { enableAgentBrowserAccess: true } };
+const lab = await openLab(binary, port, consent);
 const other = openLab(official, Number(port) + 1);
 const names = async (agent) => (await agent.ask("tools/list")).result.tools.map((t) => t.name).filter((n) => /preview/.test(n));
 const sorted = (list) => JSON.stringify([...list].sort());
@@ -164,7 +166,7 @@ await lab.stop();
 // The official server owns a browser that would start for a good call, so it only gets bad ones.
 const theirs = await other;
 try {
-  const ours = await openLab(binary, port);
+  const ours = await openLab(binary, port, consent);
   const [a, b] = await Promise.all([ours.agent("me"), theirs.agent("me")]);
   const host = await app(ours, "desktop", {});
   for (const [name, input] of bad) {
