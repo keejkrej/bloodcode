@@ -18,6 +18,7 @@ createServer((req, res) => {
 <a href="/two">Second page</a><a id=file href="file:///etc/hosts">A file</a><a id=mail href="mailto:nobody@example.invalid">Mail</a><a id=moved href="/to-file">Moved to a file</a>
 <a id=tab href="/two?tab" target=_blank>New tab</a><a id=load href="/zip">Download</a>
 <div style="position:relative;width:200px"><button id=under>Under</button><div id=over style="position:absolute;inset:0;background:#0001"></div></div>
+<div style="height:1200px"></div>
 <script>
 let n = 0, frames = 0;
 const tick = () => { frames++; window.frames_ = frames; requestAnimationFrame(tick) }; tick();

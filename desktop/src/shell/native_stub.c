@@ -29,7 +29,7 @@ uint64_t t3_shell_preview_take(uint8_t *out, uint64_t cap) { (void)out; (void)ca
 void t3_shell_preview_clear(void) {}
 int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const uint8_t *code, uint64_t len) { (void)tab; (void)ask; (void)among; (void)code; (void)len; return 0; }
 int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, uint64_t len) { (void)tab; (void)ask; (void)path; (void)len; return 0; }
-int32_t t3_shell_preview_press(uint64_t tab, float x, float y) { (void)tab; (void)x; (void)y; return 0; }
+int32_t t3_shell_preview_press(uint64_t tab, float x, float y, uint32_t times) { (void)times; (void)tab; (void)x; (void)y; return 0; }
 int32_t t3_shell_voice_can(void) { return 0; }
 void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) { (void)ask; (void)language; (void)len; }
 void t3_shell_voice_finish(uint32_t keep) { (void)keep; }
