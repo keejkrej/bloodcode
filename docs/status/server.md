@@ -29,9 +29,14 @@ for direct access. Access through a relay uses the signed-in client and no code 
 
 The service stages its executable and adjacent `client/` under `runtime/versions` and tests the new
 copy before stopping the old service. macOS also has a stable launcher in `runtime/launcher-blood`.
-On Unix the state and secrets directories are created with mode 0700. The private key, registration
-file, service state and generated `service.env` use mode 0600. A Windows install relies on the
-user profile's access controls. Service files contain no relay credential.
+On Unix the state, secrets and service runtime directories are created with mode 0700. The private
+key, registration file, service state and generated `service.env` use mode 0600. A Windows install
+relies on the user profile's access controls. Service files contain no relay credential.
+
+The CLI checks both the registration on disk and the command loaded by the user's service
+manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
+drop-in alone. Restart also checks the selected build and launcher before stopping the service.
+A malformed signing key blocks startup and stays in place for recovery.
 
 `node server/src/way/check.mjs BLOODCODE RELAY --feed` starts a built server and relay with fresh
 temporary homes and a local account provider. It checks refusal of unknown machines, management

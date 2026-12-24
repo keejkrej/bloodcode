@@ -4,17 +4,31 @@ namespace t3.cli
 /// every command ends here, and the layer under it refuses to run any.
 struct Fake {
     asked: Vec<str> = []
+    agent: str = ""
     /// Answers by the start of a command line: the exit code and what it prints.
     answers: Vec<(str, u8, str)> = []
 }
 
-layer FakeManager(fake: std.sync.Shared<std.sync.Mutex<Fake>>): std.sys.Process needs { std.sys.Process } {
+fn agent_report(path: str, base: str) -> str {
+    let program = t3.platform.join(launcher_dir(base), wire.COMMAND)
+    "path = $path\nprogram = $program\narguments = {\n\t$program\n\t$LAUNCHER_COMMAND\n}\nenvironment = {\n\tBLOODCODE_HOME => $base\n\t$MADE_BY_ENV => $MADE_BY\n}\n"
+}
+
+layer FakeManager(fake: std.sync.Shared<std.sync.Mutex<Fake>>): std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let program = std.text.replace(t3.platform.file_name(cmd.program) ?? "", ".exe", "")
         let line = "$program ${std.text.join(cmd.args, " ")}"
+        let loaded = ""
+        if program == "launchctl" && cmd.args.len() == 3 && cmd.args[0] == "bootstrap" && cmd.args[2].ends_with(PLIST_FILE) {
+            let file = std.sys.Fs.read_text(cmd.args[2]) ?? ""
+            loaded = agent_report(cmd.args[2], unit_env(file, "BLOODCODE_HOME") ?? "")
+        }
         let (code, text) = std.sync.Shared.with_mutex(fake, |mut f| -> (u8, str) {
             f.asked.push(line.clone())
+            if !loaded.is_empty() { f.agent = loaded.clone() }
             for (start, code, text) in f.answers { if line.starts_with(start) { return (code, text.clone()) } }
+            if line.starts_with("launchctl print gui/") { return if f.agent.is_empty() { (113, "") } else { (0, f.agent.clone()) } }
+            if line.starts_with("systemctl --user show ") { return (0, "LoadState=not-found\n") }
             (0, if line == "bloodcode --version" { "bloodcode v0\n" } else { "" })
         })
         std.sys.Output { status: .Code { code }, stdout: text, stderr: "" }
@@ -46,7 +60,7 @@ fn answer(fake: std.sync.Shared<std.sync.Mutex<Fake>>, start: str, code: u8, tex
 fn changes(fake: std.sync.Shared<std.sync.Mutex<Fake>>) -> Vec<str> {
     let out: Vec<str> = []
     for a in asked(fake) {
-        let looks = ["launchctl print", "busctl --user --json=short get-property", "systemctl --user show-environment", "systemctl --user is-", "loginctl show-user", "bloodcode --version", "sh -c unit=", "cloudflared version"]
+        let looks = ["launchctl print", "busctl --user --json=short get-property", "systemctl --user show-environment", "systemctl --user show ", "systemctl --user is-", "loginctl show-user", "bloodcode --version", "sh -c unit=", "cloudflared version"]
         if !looks.any({ l => a.starts_with(l) }) { out.push(a.clone()) }
     }
     out
@@ -93,6 +107,10 @@ test "install, repair, restart and uninstall on launchd" {
             assert t3.platform.has_mode(h.unit_path, 0o600)?
             assert t3.platform.has_mode(wire.Paths.under(h.base).state_dir, 0o700)?
             assert t3.platform.has_mode(wire.Paths.under(h.base).secrets_dir, 0o700)?
+            assert t3.platform.has_mode(t3.platform.join(h.base, "runtime"), 0o700)?
+            assert t3.platform.has_mode(h.runtime("versions"), 0o700)?
+            assert t3.platform.has_mode(launcher_dir(h.base), 0o700)?
+            assert t3.platform.has_mode(t3.platform.parent(h.unit_path) ?? "/", 0o700)?
             assert t3.platform.has_mode(service_env_path(h.base), 0o600)?
             assert t3.platform.has_mode(h.runtime("service-state.json"), 0o600)?
             assert std.sys.Fs.read_text(h.runtime("service-state.json"))? == "{\n  \"protocol\": 4,\n  \"activeVersion\": \"0.1.18-nightly.1+blood.one\"\n}\n"
@@ -127,7 +145,7 @@ test "install, repair, restart and uninstall on launchd" {
             assert changes(fake) == ["launchctl bootout --wait $job", "launchctl enable $job", "launchctl bootstrap gui/501 ${h.unit_path}"]
             // A failed stop must not orphan a running service by deleting the files under it.
             answer(fake, "launchctl bootout", 1, "")
-            answer(fake, "launchctl print gui/501/", 0, "")
+            answer(fake, "launchctl print gui/501/", 0, agent_report(h.unit_path, h.base))
             assert (try h.uninstall()) is .Err(_)
             assert changes(fake) == ["launchctl bootout --wait $job"] && std.sys.Fs.exists(h.unit_path)?
             answer(fake, "launchctl print gui/501/", 113, "")
@@ -258,4 +276,52 @@ test "install, restart and uninstall on systemd" {
 test "the running user manager says where units belong" {
     assert unit_dir_of(r#"{"type":"as","data":["/run/x/systemd/user.control","/c/systemd/user.control","/etc/systemd/user","/c/systemd/user"]}"#) == .Some("/c/systemd/user")
     assert unit_dir_of(r#"{"type":"as","data":["/c/systemd/user.control"]}"#) is .None && unit_dir_of("") is .None
+}
+
+@tag("unix")
+test "refuse a differently loaded unit, drop-ins and linked registration files before service changes" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("registration")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for mac in [true, false] {
+            let fake = std.sync.Shared.new_mutex(Fake {})
+            defer std.sync.Shared.release_mutex(move fake)
+            provide { std.sys.Process.Test } { provide { FakeManager(fake), NoTasks } {
+                let h = fake_host(root, mac)
+                let build = fake_build(root, "first")?
+                let unit = h.render(h.plan(build.version, ""))
+                h.prepare_unit()?
+                t3.config.write_atomic(h.unit_path, unit)?
+                let entry = build_entry(h.base, build.version)
+                let good = if mac { agent_report(h.unit_path, h.base) } else {
+                    "LoadState=loaded\nFragmentPath=${h.unit_path}\nDropInPaths=\nNeedDaemonReload=no\nExecStart={ path=$entry ; argv[]=$entry $LAUNCHER_COMMAND ; status=0/0 }\n"
+                }
+                let probe = if mac { "launchctl print gui/" } else { "systemctl --user show " }
+                answer(fake, probe, 0, good)
+                assert !h.status(.None).foreign
+                let wrong: Vec<str> = ["", std.text.replace(good, h.unit_path, "/different"), std.text.replace(good, LAUNCHER_COMMAND, "another")]
+                if !mac { wrong.push(std.text.replace(good, "DropInPaths=", "DropInPaths=/elsewhere")) }
+                for loaded in wrong {
+                    answer(fake, probe, 0, loaded)
+                    assert h.status(.None).foreign && (try h.install(build, true)) is .Err(_)
+                    assert (try h.restart()) is .Err(_) && (try h.uninstall()) is .Err(_)
+                    assert changes(fake).is_empty() && std.sys.Fs.read_text(h.unit_path)? == unit
+                }
+                answer(fake, probe, 0, good)
+                let external = "$root/external-$mac"
+                std.sys.Fs.rename(h.unit_path, external)?
+                // An existing job loaded from elsewhere may not have a file here.
+                assert h.status(.None).foreign && (try h.install(build, true)) is .Err(_)
+                assert changes(fake).is_empty() && !std.sys.Fs.exists(h.unit_path)?
+                std.sys.Fs.symlink(external, h.unit_path)?
+                assert h.status(.None).foreign && (try h.install(build, true)) is .Err(_)
+                assert (try h.restart()) is .Err(_) && (try h.uninstall()) is .Err(_)
+                assert changes(fake).is_empty() && std.sys.Fs.read_text(external)? == unit
+                std.sys.Fs.remove(h.unit_path)?
+                std.sys.Fs.link_os(std.path.OsPath.from_str(external), std.path.OsPath.from_str(h.unit_path))?
+                assert h.status(.None).foreign && (try h.uninstall()) is .Err(_)
+                assert changes(fake).is_empty() && std.sys.Fs.read_text(external)? == unit
+            } }
+        }
+    }
 }

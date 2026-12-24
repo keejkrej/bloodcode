@@ -172,7 +172,12 @@ fn exit_code(o: std.sys.Output) -> i64 { match o.status { .Code { code } => code
 fn succeeded(o: Option<std.sys.Output>) -> bool { match o { .Some(out) => exit_code(out) == 0, .None => false } }
 
 fn Host.run_step(h: Host, s: Step) needs { TaskHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failed } {
+    // daemon-reload can expose a changed fragment or new drop-in. Recheck
+    // what would be started, including when a failed update is recovered.
+    if s.program == "systemctl" && s.args.len() > 1 && (s.args[1] == "enable" || s.args[1] == "restart" || s.args[1] == "reset-failed") { h.confirm_service(true)? }
+    if s.program == "launchctl" && (s.args == ["enable", h.job()] || s.args == ["bootstrap", h.domain(), h.unit_path.clone()]) { h.confirm_service(true)? }
     if s.task is .Some(step) && h.task is .Some(t) {
+        if step is .SwitchOn || step is .Run { h.confirm_service(true)? }
         h.run_task(t, step, s.what) catch { Failed { message, code } => {
             h.note(message)
             fail Failed { message, code }
@@ -260,7 +265,8 @@ fn Host.remove_steps(h: Host) -> Vec<Step> {
 }
 
 /// The unit as it is installed, or `None`. One that cannot be read counts as installed.
-fn Host.unit_text(h: Host) -> Option<str> needs { std.sys.Fs } {
+fn Host.unit_text(h: Host) -> Option<str> needs { TaskHost, std.sys.Fs } {
+    if (try h.check_unit()) is .Err(_) { return .Some("") }
     if !(std.sys.Fs.exists(h.unit_path) ?? true) { return .None }
     if h.task is .Some(_) { return .Some(task_text(std.sys.Fs.read(h.unit_path) ?? [])) }
     .Some(std.sys.Fs.read_text(h.unit_path) ?? "")
@@ -320,11 +326,17 @@ fn Host.problems(h: Host) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
 /// What is installed, compared with `version` when that is known.
 fn Host.status(h: Host, version: Option<str>) -> ServiceStatus needs { TaskHost, std.sys.Fs, std.sys.Process } {
     if h.home == "" || (h.uid == "" && h.task is .None) { return ServiceStatus { supported: false } }
+    if (try h.check_unit()) is .Err(_) { return ServiceStatus { installed: true, foreign: true } }
     if h.task is .Some(t) { return h.task_status(t, version) }
-    let unit = h.unit_text() ?? return ServiceStatus {}
+    let unit = h.unit_text() ?? {
+        if !h.manager_matches(.None) && (h.mac || succeeded(h.probe("systemctl", ["--user", "show-environment"]))) {
+            return ServiceStatus { installed: true, foreign: true }
+        }
+        return ServiceStatus {}
+    }
     let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
     let other = h.other_base(unit)
-    let foreign = !service_entry(unit, h.mac)
+    let foreign = !h.our_unit(unit) || !h.manager_matches(.Some(unit.clone()))
     // The state file lies in the home it is about.
     let active: Option<str> = if !foreign && other is .None { active_version(state) } else { .None }
     let problems = h.problems()
@@ -408,7 +420,7 @@ fn Host.half_updated(h: Host, state: str) -> bool needs { std.sys.Fs } {
 }
 
 fn Host.write_files(h: Host, version: str, unit: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(t3.platform.parent(h.unit_path) ?? h.home.clone())?
+    h.prepare_unit()?
     // The files can be the new version's when starting it fails; this keeps such an install open to repair.
     t3.config.write_atomic(h.runtime(".restart-pending"), "$version\n")?
     t3.config.write_atomic(h.runtime("service-state.json"), state_text(version))?
@@ -436,6 +448,7 @@ fn Host.hand_over(h: Host, program: Vec<str>) needs { TaskHost, std.sys.Fs, std.
 
 /// Stops the installed service. A task is switched off first, and goes back on when it would not stop.
 fn Host.stop(h: Host) needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(false)?
     h.run_steps(h.stop_steps()) catch { Failed { message, code } => {
         if h.task is .Some(t) { let _ = try h.run_step(t.step("enabling the scheduled task again", .SwitchOn)) }
         fail Failed { message, code }
@@ -461,7 +474,15 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
     let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
     if h.half_updated(state) { fail Failed { message: "A remote server update is still pending. Let the Bloodcode that started it finish it, then retry." } }
     // Creating logs recursively first would give userdata the process's default permissions.
-    let made: Option<()> = try { t3.config.prepare_home(wire.Paths.under(h.base))?; std.sys.Fs.make_dir_all(h.runtime("versions"))? }
+    let made: Option<()> = try {
+        t3.config.prepare_home(wire.Paths.under(h.base))?
+        let dirs: Vec<str> = [t3.platform.join(h.base, "runtime"), h.runtime("versions")]
+        if h.mac { dirs.push(launcher_dir(h.base)) }
+        for dir in dirs {
+            TaskHost.check_owned_dir(dir)?
+            wire.private_dir(dir)?
+        }
+    }
     if made is .None { fail Failed { message: "Cannot create ${h.logs_dir}." } }
     // A new service listens on this machine only, until `bloodcode up` opens the local network.
     if !before.installed {
@@ -477,8 +498,10 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
             return found.install(b, downgrade)?
         }
     }
+    if !before.installed && h.task is .None && !h.manager_matches(.None) { fail Failed { message: "Cannot verify the service manager registration. Nothing was installed." } }
     install_build(h.base, b)?
     h.preflight(b)?
+    if before.installed && h.inside { h.confirm_service(false)? }
     if before.installed && h.inside && h.task is .Some(t) {
         // The launcher starts what is selected, so nothing has to stop it from outside.
         h.write_files(b.version, "") catch { e => fail Failed { message: "Could not set up the Bloodcode background service: ${describe(e)}" } }
@@ -517,6 +540,7 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
 
 /// `Installed` stands for restarted here.
 fn Host.restart(h: Host) -> Change needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(true)?
     if h.inside && h.mac && h.launchd_loaded() != .Some(false) {
         h.hand_over(["/bin/sh", "-c", RELOAD_SCRIPT.clone(), "_", h.job(), h.domain(), h.unit_path.clone()])?
         return .Queued
@@ -545,12 +569,17 @@ fn Host.restart(h: Host) -> Change needs { TaskHost, std.sys.Host } fails { Fail
 
 /// Stops the service and removes its files. The Bloodcode home, its state and `service.env` stay.
 fn Host.uninstall(h: Host) needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(false)?
     // From inside, the stop comes last: it ends this command as well.
     if h.task is .Some(_) && !h.inside { h.stop()? }
     h.run_steps(h.remove_steps())?
     let gone: Option<()> = try {
+        h.check_unit()?
         if h.task is .None || std.sys.Fs.exists(h.unit_path)? { std.sys.Fs.remove(h.unit_path)? }
-        if h.mac && std.sys.Fs.exists(launcher_dir(h.base))? { std.sys.Fs.remove_tree(launcher_dir(h.base))? }
+        if h.mac && std.sys.Fs.exists(launcher_dir(h.base))? {
+            TaskHost.check_owned_dir(launcher_dir(h.base))?
+            std.sys.Fs.remove_tree(launcher_dir(h.base))?
+        }
     }
     if gone is .None { fail Failed { message: "The service was stopped, but ${h.unit_path} could not be removed." } }
     if h.task is .Some(_) && h.inside { h.request("stop")? }
