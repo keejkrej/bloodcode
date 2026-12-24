@@ -2,10 +2,10 @@
 // No real provider can start: both instances point at the stand-in, every other one is off.
 import { chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { execFileSync } from "node:child_process";
 import { mcp } from "./mcp.mjs";
-import { makeRoot, pause, startServer, until } from "../../../../tools/test-server.mjs";
+import { makeRoot, pause, startServer, until, windows } from "../../../../tools/test-server.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 export const official = "/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/t3";
@@ -15,7 +15,14 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
   const place = makeRoot();
   const work = join(place.root, "work");
   for (const name of ["", "go", "sessions", "prompts", "codex-home", "claude-home"]) mkdirSync(join(work, name), { recursive: true });
+  const program = (kind) => join(work, windows ? `${kind}.cmd` : kind);
   for (const kind of ["codex", "claude"]) {
+    if (windows) {
+      // As npm's batch files, which the server reads to start their script itself.
+      writeFileSync(join(work, `${kind}.mjs`), `process.argv.splice(2, 0, ${JSON.stringify(work)}, "${kind}");\nawait import(${JSON.stringify(pathToFileURL(join(here, "stand-in.mjs")).href)});\n`);
+      writeFileSync(program(kind), `@echo off\r\nnode "%~dp0\\${kind}.mjs" %*\r\n`);
+      continue;
+    }
     writeFileSync(join(work, kind), `#!/bin/sh\nexec ${process.execPath} ${join(here, "stand-in.mjs")} ${work} ${kind} "$@"\n`);
     chmodSync(join(work, kind), 0o755);
   }
@@ -27,14 +34,15 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
   const all = {
     providerInstances: {
       ...off,
-      codex: { driver: "codex", enabled: true, config: { binaryPath: join(work, "codex"), homePath: join(work, "codex-home") } },
-      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: join(work, "claude"), homePath: join(work, "claude-home") } },
+      codex: { driver: "codex", enabled: true, config: { binaryPath: program("codex"), homePath: join(work, "codex-home") } },
+      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: program("claude"), homePath: join(work, "claude-home") } },
     },
     textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna" },
     ...settings,
   };
   const extra = prepare(place);
-  let server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)], extra });
+  const marks = [new RegExp(work.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"))];
+  let server = await startServer(binary, port, { ...place, settings: all, marks, extra });
   let step = 0;
   const lab = {
     ...place, work, git,
@@ -76,7 +84,7 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
     log: () => (existsSync(join(work, "stand-in.log")) ? readFileSync(join(work, "stand-in.log"), "utf8") : ""),
     async restart(signal = "TERM") {
       await server.stop(signal);
-      server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)], extra });
+      server = await startServer(binary, port, { ...place, settings: all, marks, extra });
     },
     /** The scheduled tasks as a client sees them. */
     async schedules() {
