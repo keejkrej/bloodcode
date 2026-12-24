@@ -12,7 +12,7 @@ const NAMED = {
 for (let i = 1; i <= 12; i++) NAMED["F" + i] = 0xf703 + i
 // Shortcuts that stay with the browser.
 const BROWSERS = new Set(["r", "t", "w", "q", "l", "0", "-", "=", "+", "p", "tab"])
-const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform)
+export const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform)
 const TOUCH = matchMedia("(hover: none) and (pointer: coarse)").matches
 const CAPS = 1 | 2 | 512 | 8192 | 16384
 const ROLES = ["group", "grid", "group", "list", "listitem", "heading", "", "button", "textbox", "switch", "dialog", "group"]
