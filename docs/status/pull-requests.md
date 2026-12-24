@@ -79,6 +79,10 @@ Every review requires `expectedHeadSha`. A review with inline remarks also carri
 The server checks both against the host read immediately before submission. The host accepts a commit
 ID for the head only, so a change of base between that check and the write remains possible.
 
+For MCP reviews, call `pull_request_read` with `"include":["diff"]`. Pass the returned `headSha` as
+`expectedHeadSha` to `pull_request_review` for every verdict. For line comments, also pass `baseSha`
+as `expectedBaseSha`. Reading later pages and locating comments both check the same two revisions.
+
 ## Missing compared with the original
 
 - Remarks on several lines at once; the text of a conversation inside the changes (its line has a mark, and a button

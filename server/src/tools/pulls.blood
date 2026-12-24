@@ -157,6 +157,41 @@ fn remark_row(c: t3.orch.J) -> t3.orch.J {
     out
 }
 
+/// The first diff page establishes the base. Every later page and every inline review uses both
+/// revisions, since retargeting a pull request can change deleted lines without moving its head.
+struct ReviewRevisions { head: str, base: str }
+
+fn diff_revisions(detail: t3.orch.J, cursor: t3.orch.J) -> ReviewRevisions fails { Failure } {
+    let head = detail.str_or("headSha", "")
+    if head.is_empty() { fail forge_failure("Cannot read the diff until the current head is known.") }
+    let base = cursor.str_or("baseSha", "")
+    if cursor.has("diff") && (!cursor.is_str("headSha", head) || base.is_empty()) { fail no_cursor() }
+    ReviewRevisions { head, base }
+}
+
+fn ReviewRevisions.check_page(r: ReviewRevisions, page: t3.orch.J) fails { Failure } {
+    let base = page.str_or("baseSha", "")
+    if !page.is_str("headSha", r.head) || base.is_empty() || (!r.base.is_empty() && base != r.base) {
+        fail forge_failure("The revisions changed or could not be verified. Read the diff again before reviewing it.")
+    }
+}
+
+fn Desk.review_page(d: Desk, found: Located, refs: ReviewRevisions, after: Option<str>) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let ref = found.ref([("expectedHeadSha", .Str(refs.head.clone()))])
+    if after is .Some(c) { ref.set("cursor", .Str(c.clone())) }
+    let page = heard(d.areas.workspace.pulls.diff(value_of(ref)))?
+    refs.check_page(page)?
+    page
+}
+
+fn put_diff(mut out: t3.orch.J, page: t3.orch.J) {
+    let next: t3.orch.J = if page.str_at("nextCursor") is .Some(c) {
+        cursor_of(t3.orch.obj([("diff", .Str(c)), ("headSha", field(page, "headSha")), ("baseSha", field(page, "baseSha"))]))
+    } else { .Null }
+    out.set("baseSha", field(page, "baseSha"))
+    out.set("diff", t3.orch.obj([("patch", field(page, "patch")), ("truncated", field(page, "truncated")), ("nextCursor", next)]))
+}
+
 fn pull_request_read(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
     let cursor: t3.orch.J = if input.str_at("cursor") is .Some(c) { cursor_in(c)? } else { .Null }
     if !cursor.is_null() && !(cursor.str_at("diff") is .Some(_)) && !(cursor.has("threads") && cursor.has("comments")) { fail no_cursor() }
@@ -208,11 +243,8 @@ fn pull_request_read(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Pro
         out.set("conversation", talk)
     }
     if sections.contains("diff") {
-        let ref = found.ref()
-        if cursor.str_at("diff") is .Some(after) { ref.set("cursor", .Str(after)) }
-        let diff = heard(d.areas.workspace.pulls.diff(value_of(ref)))?
-        let next: t3.orch.J = if diff.str_at("nextCursor") is .Some(c) { cursor_of(t3.orch.obj([("diff", .Str(c))])) } else { .Null }
-        out.set("diff", t3.orch.obj([("patch", field(diff, "patch")), ("truncated", field(diff, "truncated")), ("nextCursor", next)]))
+        let refs = diff_revisions(detail, cursor)?
+        put_diff(mut out, d.review_page(found, refs, cursor.str_at("diff"))?)
     }
     out
 }
@@ -412,7 +444,7 @@ priv fn place_spots(patch: str, mut spots: Vec<Spot>) {
 
 /// Line comments as the host wants them: placed by the diff, which says whether each line was added,
 /// removed or kept.
-fn Desk.place_comments(d: Desk, found: Located, comments: Vec<t3.orch.J>) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+fn Desk.place_comments(d: Desk, found: Located, refs: ReviewRevisions, comments: Vec<t3.orch.J>) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
     let spots: Vec<Spot> = []
     for c in comments {
         let side = c.str_or("side", "new")
@@ -423,9 +455,7 @@ fn Desk.place_comments(d: Desk, found: Located, comments: Vec<t3.orch.J>) -> t3.
     let after: Option<str> = .None
     for _ in 0..REVIEW_PAGES {
         if !spots.any({ s => s.found is .None }) { break }
-        let ref = found.ref()
-        if after is .Some(c) { ref.set("cursor", .Str(c.clone())) }
-        let page = heard(d.areas.workspace.pulls.diff(value_of(ref)))?
+        let page = d.review_page(found, refs, after)?
         place_spots(page.str_or("patch", ""), mut spots)
         after = page.str_at("nextCursor")
         if after is .None { break }
@@ -444,12 +474,27 @@ fn Desk.place_comments(d: Desk, found: Located, comments: Vec<t3.orch.J>) -> t3.
     .Arr(out)
 }
 
+fn review_revisions(input: t3.orch.J) -> ReviewRevisions fails { Failure } {
+    let head = std.text.ascii_lower_str(input.str_or("expectedHeadSha", ""))
+    let base = std.text.ascii_lower_str(input.str_or("expectedBaseSha", ""))
+    if head.trim().is_empty() { fail forge_failure("Every verdict needs expectedHeadSha from pull_request_read.") }
+    if input.len_at("comments") > 0 && base.trim().is_empty() { fail forge_failure("Line comments need expectedBaseSha. Include diff in pull_request_read and use its baseSha.") }
+    ReviewRevisions { head, base }
+}
+
+fn ReviewRevisions.order(r: ReviewRevisions, found: Located, input: t3.orch.J, move comments: t3.orch.J) -> t3.orch.J {
+    let review = found.ref([("verdict", field(input, "verdict")), ("body", .Str(input.str_or("body", ""))), ("expectedHeadSha", .Str(r.head.clone()))])
+    review.set("comments", move comments)
+    if !r.base.is_empty() { review.set("expectedBaseSha", .Str(r.base.clone())) }
+    review
+}
+
 fn pull_request_review(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
     let _ = d.at_work()?
-    if input.is_str("verdict", "approve") && !input.has("expectedHeadSha") { fail forge_failure("Approving needs expectedHeadSha: the headSha pull_request_read reported for the commits you reviewed.") }
+    let refs = review_revisions(input)?
     let found = d.locate(input)?
-    let review = found.ref([("verdict", field(input, "verdict")), ("body", .Str(input.str_or("body", ""))), ("comments", d.place_comments(found, members(input, "comments"))?)])
-    if input.copy_at("expectedHeadSha") is .Some(head) { review.set("expectedHeadSha", head) }
+    let comments = d.place_comments(found, refs, members(input, "comments"))?
+    let review = refs.order(found, input, move comments)
     let _ = d.host("submitReview", review)?
     found.target.json()
 }
@@ -512,6 +557,52 @@ fn with_forge(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { std.sys
 }
 
 priv fn spot(path: str, side: str, line: i64) -> Spot { Spot { path: path.clone(), side: side.clone(), line } }
+
+test "every MCP review carries the head, and line comments also carry the reviewed base" {
+    let found = Located { thread: .Null, project: "p", target: Target { host: "example.test", repository: "a/b", number: 5, url: "" } }
+    for verdict in ["comment", "request-changes", "approve"] {
+        let input = t3.orch.obj([("verdict", .Str(verdict.clone())), ("body", .Str("Notes"))])
+        assert (try review_revisions(input)) is .Err(_)
+        input.set("expectedHeadSha", .Str("aa112233"))
+        let plain = review_revisions(input)?.order(found, input, .Arr([]))
+        assert plain.is_str("expectedHeadSha", "aa112233") && !plain.has("expectedBaseSha")
+        assert plain.is_str("verdict", verdict) && plain.is_str("body", "Notes")
+        input.set("comments", t3.orch.J.stored(r#"[{"path":"file","line":2,"body":"Why?"}]"#))
+        assert (try review_revisions(input)) is .Err(_)
+        input.set("expectedBaseSha", .Str("  "))
+        assert (try review_revisions(input)) is .Err(_)
+        input.set("expectedBaseSha", .Str("bb112233"))
+        let placed = t3.orch.J.stored(r#"[{"path":"file","position":{"kind":"added","newLine":2},"body":"Why?"}]"#)
+        let review = review_revisions(input)?.order(found, input, move placed)
+        assert review.is_str("expectedHeadSha", "aa112233") && review.is_str("expectedBaseSha", "bb112233")
+        assert review.is_str("repository", "a/b") && review.int_at("number") == .Some(5)
+        assert review.len_at("comments") == 1 && field(review, "comments").text().contains("newLine")
+    }
+}
+
+test "an MCP diff gives agents both revisions and rejects a different head or base on any page" {
+    let out = t3.orch.J.stored(r#"{"headSha":"aa112233"}"#)
+    let page = t3.orch.J.stored(r#"{"headSha":"aa112233","baseSha":"bb112233","patch":"first","truncated":true,"nextCursor":"2:bb112233"}"#)
+    let first = diff_revisions(out, .Null)?
+    first.check_page(page)?
+    put_diff(mut out, page)
+    assert out.is_str("baseSha", "bb112233") && out.is_str("headSha", "aa112233")
+    let diff = field(out, "diff")
+    assert diff.is_str("patch", "first") && diff.is_true("truncated")
+    let cursor = cursor_in(diff.str_or("nextCursor", ""))?
+    assert cursor.is_str("diff", "2:bb112233")
+    let again = diff_revisions(out, cursor)?
+    again.check_page(page)?
+    assert (try first.check_page(t3.orch.J.stored(r#"{"headSha":"aa112233"}"#))) is .Err(_)
+    page.set("baseSha", .Str("cc112233"))
+    assert (try again.check_page(page)) is .Err(_)
+    page.set("baseSha", .Str("bb112233"))
+    page.set("headSha", .Str("dd112233"))
+    assert (try again.check_page(page)) is .Err(_)
+    assert (try diff_revisions(page, cursor)) is .Err(_)
+    assert (try diff_revisions(out, t3.orch.J.stored(r#"{"diff":"2"}"#))) is .Err(_)
+    assert (try diff_revisions(.Null, .Null)) is .Err(_)
+}
 
 test "review comments sit on the lines that the diff shows" {
     let patch = "diff --git a/old.txt b/new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1,3 +1,3 @@ fn\n a\n-b\n+++ c\n d\ndiff --git a/z b/z\n--- a/z\n+++ \"b/z\"\n@@ -5 +7 @@\n+x\n"

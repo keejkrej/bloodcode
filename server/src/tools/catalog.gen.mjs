@@ -38,7 +38,8 @@ export const changes = {
     words: [[" Outside a thread: `projectId` or `scratch`.", ""], ["Omit it and `attachments` for idle.", "Omit it for idle."]],
   },
   // Stacks, private pull requests and reports on them are not there yet.
-  pull_request_read: { without: ["artifact"], choices: { "include.items": ["body", "checks", "threads", "comments", "diff"] }, words: [["threads: unresolved. artifacts: GitHub metadata.", "threads: unresolved."]] },
+  pull_request_read: { without: ["artifact"], choices: { "include.items": ["body", "checks", "threads", "comments", "diff"] }, words: [["threads: unresolved. artifacts: GitHub metadata.", "threads: unresolved. Include diff to get the patch and its headSha and baseSha."]] },
+  pull_request_review: { needs: ["expectedHeadSha"] },
   pull_request_create: { without: ["private", "stack"] },
   pull_request_merge: { without: ["stack"] },
   // The browser is the panel of a connected app, which cannot do everything the original's own browser can.
@@ -62,6 +63,16 @@ export function changed(tool) {
   const change = changes[tool.name];
   if (!change) return tool;
   const next = structuredClone(tool);
+  if (tool.name === "pull_request_read") {
+    next.outputSchema.properties.baseSha = { type: "string", description: "Base commit of the returned diff. Use it as expectedBaseSha for line comments." };
+  }
+  if (tool.name === "pull_request_review") {
+    next.description = "Submit a review with optional line comments. Every verdict requires expectedHeadSha from pull_request_read. For line comments, include diff in that read and also pass its baseSha as expectedBaseSha.";
+    const schema = next.inputSchema;
+    schema.properties.expectedBaseSha = { type: "string", description: "Required for line comments. Use the exact baseSha of the diff you reviewed." };
+    schema.if = { required: ["comments"], properties: { comments: { type: "array", minItems: 1 } } };
+    schema.then = { required: ["expectedBaseSha"] };
+  }
   if (tool.name === "preview_act") {
     const fields = next.inputSchema.properties;
     fields.values.maxItems = 100;

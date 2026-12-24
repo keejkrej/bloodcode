@@ -166,6 +166,7 @@ export function startGitHub(socket, state) {
     if (part !== where) {
       if (method === "GET" && part === "") return [200, { id: 10, node_id: "R_1", full_name: "acme/app", default_branch: "main", html_url: "https://github.com/acme/app", permissions: { push: true } }];
       if (method === "GET" && p && /^pulls\/\d+$/.test(part)) return [200, accept.includes("diff") ? state.patch : shown(p)];
+      if (method === "GET" && accept.includes("diff") && state.pulls.some((x) => part === `compare/${x.baseRefOid}...${x.headRefOid}`)) return [200, state.patch];
       if (method === "GET" && p && part.startsWith(`pulls/${number}/files`)) return [200, /[?&]page=([2-9])/.test(part) ? [] : [{ sha: "1", filename: "a.txt", status: "modified", additions: 1, deletions: 0, changes: 1, patch: state.patch.slice(state.patch.indexOf("@@")).trimEnd() }]];
       if (method === "GET" && /^actions\/jobs\/\d+$/.test(part)) return [200, { id: Number(part.slice(13)), run_id: 900, status: "completed", conclusion: "failure" }];
       if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(part)) return [200, "2026-01-02T00:00:00.0000000Z one\n2026-01-02T00:00:01.0000000Z two\n2026-01-02T00:00:02.0000000Z three\n"];

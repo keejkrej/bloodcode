@@ -81,7 +81,9 @@ async function ask(t3, port) {
     await call(me, "pull_request_list", { state: "all", query: "merged", limit: 5 }, "list by words");
     await call(me, "pull_request_list", { cursor: "zz" }, "list from nowhere");
     await read({ number: 5 }, "short");
-    await read({ number: 5, include: ["body", "checks", "threads", "comments", "diff"] }, "all");
+    const shown = await read({ number: 5, include: ["body", "checks", "threads", "comments", "diff"] }, "all");
+    const revisions = t3 === binary ? { expectedHeadSha: shown.headSha, expectedBaseSha: shown.baseSha } : {};
+    if (t3 === binary) check("the diff reports both revisions", shown.baseSha === lab.base && shown.headSha === lab.heads.five, shown);
     await read({ number: 5, include: ["threads"], includeResolved: true }, "resolved");
     await read({}, "of a branch without one");
     await read({ number: 5, cursor: "zz" }, "from nowhere");
@@ -130,9 +132,12 @@ async function ask(t3, port) {
     lab.hub.state.fail = "AddComment";
     await act("respond", { body: "Lost" }, "and fail");
     lab.hub.state.fail = undefined;
-    await act("review", { verdict: "approve" }, "blindly");
-    await act("review", { verdict: "comment", body: "x", comments: [{ path: "a.txt", line: 2, body: "Why?" }, { path: "a.txt", line: 1, side: "old", body: "Old" }, { path: "a.txt", startLine: 1, line: 2, body: "Both" }] }, "lines");
-    await act("review", { verdict: "comment", comments: [{ path: "a.txt", line: 9, body: "Why?" }] }, "a line that is not there");
+    const blind = await act("review", { verdict: "approve" }, "blindly");
+    // The local schema rejects this before the tool runs. Both servers must refuse without writing.
+    check("approving without a head is refused", /expectedHeadSha/.test(blind.refused ?? blind.failed) && !got["review blindly"].sent.length, blind);
+    got["review blindly"].answer = { missing: "expectedHeadSha" };
+    await act("review", { ...revisions, verdict: "comment", body: "x", comments: [{ path: "a.txt", line: 2, body: "Why?" }, { path: "a.txt", line: 1, side: "old", body: "Old" }, { path: "a.txt", startLine: 1, line: 2, body: "Both" }] }, "lines");
+    await act("review", { ...revisions, verdict: "comment", comments: [{ path: "a.txt", line: 9, body: "Why?" }] }, "a line that is not there");
     await act("review", { verdict: "approve", expectedHeadSha: lab.base }, "an older head");
     await act("review", { verdict: "approve", expectedHeadSha: lab.heads.five }, "approve");
     await call(me, "ci_rerun", { number: 5 }, "rerun");
@@ -192,6 +197,8 @@ if (binary === "--tools") {
   finish(scratch());
 }
 const known = [
+  [/^read all\.answer\.baseSha$/, "the local diff supplies the verified base for line comments"],
+  [/^review an older head\.answer\.failed$/, "wording when a review no longer matches the head"],
   [/^(snooze|unsnooze)\.answer\.sequence$/, "how many events came before"],
   [/^watch for no reason\.answer\.refused$/, "whether an optional choice may be null"],
   [/^(read a missing one|respond and fail to reopen|respond and fail|merge and fail)\.answer\.failed$/, "the words for a failure of GitHub"],
