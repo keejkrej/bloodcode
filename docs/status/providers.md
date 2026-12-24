@@ -87,10 +87,13 @@ Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_serv
   Skills that are off, and servers of the agent's own configuration that are off, are left out in the same way.
 - **Variables:** `${NAME}`, `${NAME:-default}` and `${env:NAME}` are looked up in the server's environment, then in the
   login shell, again for each session. A server that names a variable that is not set is left out.
-- **Secrets** go to the agent over its standard input. The real check looked through the arguments of every process
-  during each model call, and afterwards through every file under the test's folder: only the secret store had them.
+- **Secrets** go to the agent over its standard input. During each scripted turn the check inspects arguments only
+  for its own server and descendants. It must see the provider and that thread's command server. A listing failure
+  fails the check. It also checks that only the secret store has the values in files under the test folder.
   If a saved environment value, HTTP header or OAuth client secret cannot be read, the whole affected server stays
-  unavailable. Other configured servers remain usable. Restoring the credential takes effect on the next new session.
+  unavailable. Codex must be able to check for a server of its own by the same name and disable it. If discovery
+  fails or the exclusion cannot be applied, the turn stops before opening the provider thread. Restoring the
+  credential takes effect on the next new session.
   Provider exits use fixed error descriptions. An integration test has each scripted CLI print the entire MCP
   configuration to standard error and checks that no event includes its dummy credential.
 - **A server that does not start** does not stop the turn. The provider list names it (`mcpStartupFailures`), as the
