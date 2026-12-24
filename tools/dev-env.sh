@@ -2,7 +2,15 @@
 # Set BLOODCODE_HOMES before sourcing to keep using a private test directory.
 # Linked worktrees share the main checkout's .ref/homes by default.
 _area="${1:-dev}"
-case "$_area" in *[!a-z0-9-]*) echo "dev-env: bad area name: $_area" >&2; _area=dev ;; esac
+# A fresh shell cannot see another shell's T3CODE_HOME. Reserve its suffix even
+# on case-insensitive volumes and before the fallback for invalid area names.
+case "$_area" in
+    *-[oO][fF][fF][iI][cC][iI][aA][lL])
+        echo "dev-env: the -official suffix is reserved for reference homes" >&2
+        unset _area
+        return 1 ;;
+    *[!a-z0-9-]*) echo "dev-env: bad area name: $_area" >&2; _area=dev ;;
+esac
 _homes=${BLOODCODE_HOMES:-}
 if [ -z "$_homes" ]; then
     _common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || _common=

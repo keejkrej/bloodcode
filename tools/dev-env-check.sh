@@ -24,7 +24,7 @@ reject() {
     if (
         set +e
         BLOODCODE_HOMES=${1:-}
-        set -- probe
+        set -- "${2:-probe}"
         mkdir() { touch "$work/unexpected-mkdir"; return 1; }
         . "$script" "$@" 2>/dev/null || [ -e "$work/unexpected-mkdir" ]
     ); then
@@ -53,6 +53,25 @@ for leaf in probe probe-official; do
     )
     rmdir "$cache/$leaf"
 done
+
+# Separate shells share the directories without inheriting each other's exports.
+fresh() {
+    env -i HOME="$HOME" PATH=/usr/bin:/bin BLOODCODE_HOMES="$cache/sessions" \
+        /bin/sh -c '. "$0" "$@"' "$script" "$1"
+}
+fresh probe
+echo reference > "$cache/sessions/probe-official/sentinel"
+for area in probe-official PROBE-OFFICIAL other-OfFiCiAl; do
+    if fresh "$area" 2>/dev/null; then
+        echo "dev-env accepted a reserved reference name in a fresh shell" >&2
+        exit 1
+    fi
+    reject "$cache/sessions" "$area"
+done
+[ "$(cat "$cache/sessions/probe-official/sentinel")" = reference ]
+[ ! -e "$cache/sessions/probe-official-official" ]
+fresh probe-official-test
+[ -d "$cache/sessions/probe-official-test" ]
 
 # Preserve the logical names and the data across repeated use of the shared cache.
 set -- probe
