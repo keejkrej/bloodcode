@@ -34,7 +34,7 @@ export default async (t) => {
   await press("Blue", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
-  await press(/^Show the changes of this turn/, "button")
+  await press(/^Show changes: /, "button")
   say(await reads(/(Latest turn|Turn 2) .*\+1.*asked\.txt/), "the changes of a turn open beside the chat")
   await shot("changes")
   await key("j", 4); await wait("Terminal"); await sleep(1200)
