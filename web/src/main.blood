@@ -1,9 +1,21 @@
-/// The program inside the page. The page calls `t3_web_turn` when something happened.
+/// The program inside the page: the desktop's screens, store and connection, run one turn at a
+/// time. The page calls `t3_web_turn` when something happened; nothing here ever waits.
 namespace t3web
 
 struct State {
     a: t3desktop.shell.App
     r: ui.app.Runner<ui.app.Main, t3desktop.shell.Msg>
+    l: t3desktop.client.Link
+    focus_due: bool = false
+    /// Files that came and wait for the last of them.
+    files: Vec<str> = []
+    /// Pictures the page is making small.
+    shrinking: Vec<str> = []
+    /// The thread open before the page was loaded again, until the list is there.
+    reopen: str = ""
+    kept_open: str = ""
+    /// Whether the threads have been there once.
+    arrived: bool = false
 }
 
 priv fn declare(a: t3desktop.shell.App, mut sh: ui.app.Shell<ui.app.Main, t3desktop.shell.Msg>) {
@@ -13,33 +25,219 @@ priv fn declare(a: t3desktop.shell.App, mut sh: ui.app.Shell<ui.app.Main, t3desk
         capacity: 1024
     })
     sh.on_change { info => t3desktop.shell.Msg.Sized { w: info.w, h: info.h, focused: info.focused } }
+    sh.every("minute", std.time.seconds(60), .Minute)
+    if a.shows_chat() && t3desktop.chat.is_busy(t3desktop.chat.status_of(a.data)) { sh.every("second", std.time.seconds(1), .Chat(.Tick)) }
 }
 
 priv fn draw(_id: ui.app.Main, a: t3desktop.shell.App, mut v: ui.View<t3desktop.shell.Msg>) { t3desktop.shell.draw(a, mut v) }
 
 @export("t3_web_open")
 pub fn t3_web_open(w: f32, h: f32) -> u64 {
-    let a = t3desktop.shell.demo_state("home") ?? t3desktop.shell.App.new(t3desktop.model.Data {}, t3desktop.shell.Prefs {}, 0)
-    a.open_w = w
-    a.open_h = h
-    a.w = w
-    // The page is the one window, so text can be measured from the first frame on.
-    a.window = 1
-    a.h = h
-    provide { ui.WindowHost } {
+    provide { Page, ui.WindowHost } { provide { PageClock, PageRandom } {
+        let a = t3desktop.shell.App.new(t3desktop.model.Data {}, t3desktop.shell.parse_prefs(loaded("prefs")), t3desktop.shell.now_ms())
+        a.in_browser = true
+        a.client = loaded("client")
+        if a.client == "" { a.client = "{}" }
+        a.relist()
+        a.open_w = w
+        a.open_h = h
+        a.w = w
+        a.h = h
+        a.system_dark = Page.dark() != 0i32
+        // The page is the one window, so text can be measured from the first frame on.
+        a.window = 1
+        a.set_themes([], t3desktop.shell.read_own(loaded("themes")))
+        a.repaint()
+        a.drafts.written = loaded("drafts")
+        a.take_drafts(t3desktop.shell.parse_drafts(a.drafts.written), t3desktop.shell.now_ms())
+        let _ = a.keep_time()
         let r = ui.app.Runner.open<ui.app.Main, t3desktop.shell.Msg>()
         for f in t3desktop.chat.fonts() { r.font(f.0, f.1) }
-        std.hot.box_new<State>(State { a: move a, r: move r })
-    }
+        let open = loaded("open")
+        std.hot.box_new<State>(State { a: move a, r: move r, l: t3desktop.client.Link.new(), reopen: open.clone(), kept_open: open })
+    } }
 }
 
 @export("t3_web_turn")
 pub fn t3_web_turn(handle: u64) -> bool {
     let .Some(s) = std.hot.try_box_take<State>(handle) else { return false }
     defer { std.hot.box_put<State>(handle, move s) }
-    provide { ui.WindowHost } {
-        let on = s.r.next(mut s.a, declare, draw, |mut a, move m, mut c| t3desktop.shell.turn(mut a, move m, mut c))
-        if s.a.fit_chat() { s.r.invalidate(ui.app.MAIN) }
-        on
+    provide { Page, ui.WindowHost } { provide { PageClock, PageRandom } { turn(mut s) } }
+}
+
+fn turn(mut s: State) -> bool needs { Page, ui.WindowHost, std.sys.Clock, std.sys.Random } {
+    if came(mut s) { s.r.invalidate(ui.app.MAIN) }
+    if !s.r.next(mut s.a, declare, draw, |mut a, move m, mut c| { a.chat_ms = t3desktop.shell.now_ms(); t3desktop.shell.turn(mut a, move m, mut c) }) { return false }
+    let changed = s.a.note_focus(mut s.r)
+    let dark = Page.dark() != 0i32
+    if dark != s.a.system_dark { s.a.system_dark = dark; changed = true }
+    s.a.repaint()
+    if s.a.keep_time() { changed = true }
+    for fx in std.mem.replace(mut s.a.fx, []) { carry_out(mut s, fx); changed = true }
+    if tend_pictures(mut s) { changed = true }
+    if changed { s.r.invalidate(ui.app.MAIN); Page.wake(0) }
+    s.a.reload_due = false
+    s.a.minute_due = false
+    s.a.fit_panes(mut s.r, mut s.focus_due)
+    connect(mut s)
+    if s.a.drafts_due(t3desktop.shell.now_ms(), false) is .Some(doc) { Page.save(std.bytes.of_str("drafts"), std.bytes.of_str(doc)); s.a.drafts.written = doc }
+    let open = s.a.open_id()
+    if s.reopen == "" && open != s.kept_open { Page.save(std.bytes.of_str("open"), std.bytes.of_str(open)); s.kept_open = open }
+    true
+}
+
+/// Takes what the page has for us, in bounded bites so a flood cannot starve the user.
+fn came(mut s: State) -> bool needs { Page, ui.WindowHost, std.sys.Clock, std.sys.Random } {
+    let any = false
+    for _ in 0..64 {
+        let now = std.sys.Clock.now()
+        match Page.next() {
+            0u32 => return any
+            CAME_OPEN => s.l.opened(now)
+            CAME_FRAME => { if !s.l.received(str.from_utf8_lossy(taken()), now) { drop_socket(mut s) } }
+            CAME_CLOSED => {
+                let why = str.from_utf8_lossy(taken())
+                s.l.closed(now, match Page.number(0) { 0u64 => .Lost, 1u64 => .Failed(why), _ => .Refused(why) })
+            }
+            CAME_ANSWER => { let (id, status) = (Page.number(0), Page.number(1)); s.l.http_done(id, status.to_u16(), str.from_utf8_lossy(taken()), now) }
+            CAME_FILE => {
+                let size = Page.number(0)
+                let lines = str.from_utf8_lossy(taken()).split("\n")
+                if lines.len() == 2 { s.l.file(lines[0], lines[1], size); s.files.push(lines[0].clone()) }
+            }
+            CAME_FILES_END => {
+                let paths = std.mem.replace(mut s.files, [])
+                if s.a.shows_chat() && s.a.dialog is .Closed && !s.a.palette_open {
+                    t3desktop.shell.answer(mut s.a, mut s.r, .Attached { paths })
+                    let _ = s.r.send(mut s.a, ui.app.MAIN, .FocusChat, t3desktop.shell.turn)
+                }
+            }
+            CAME_THUMBNAIL => small_picture(mut s)
+            CAME_BACK => s.l.try_now(now)
+            _ => ()
+        }
+        any = true
+    }
+    Page.wake(0)
+    any
+}
+
+fn drop_socket(mut s: State) needs { Page, std.sys.Clock, std.sys.Random } {
+    Page.close_socket()
+    s.l.closed(std.sys.Clock.now(), .Lost)
+}
+
+/// Lets the connection do what is due, passes on what it asks for, and shows what is new.
+fn connect(mut s: State) needs { Page, ui.WindowHost, std.sys.Clock, std.sys.Random } {
+    for act in std.mem.replace(mut s.a.out, []) { s.l.act(act, std.sys.Clock.now()) }
+    let now = std.sys.Clock.now()
+    let open = s.l.tick(now)
+    for frame in s.l.take_frames() { Page.send(std.bytes.of_str(frame)) }
+    for job in s.l.take_jobs() {
+        let head = ""
+        for (name, value) in job.headers { head.push("$name\n$value\n") }
+        Page.fetch(job.id, std.bytes.of_str(job.method), std.bytes.of_str(job.path), std.bytes.of_str(head), std.bytes.of_str(if job.keep is .Some((_, name)) { name } else { job.file }), if job.keep is .Some(_) { 1u32 } else { 0u32 })
+    }
+    if !open { drop_socket(mut s) }
+    if s.l.wants_socket_at_ns is .Some(at) { if now >= at { s.l.connecting(now); Page.open_socket() } }
+    let printed = s.l.output()
+    if printed.len() > 0 { let _ = s.r.send(mut s.a, ui.app.MAIN, .Printed(move printed), t3desktop.shell.turn); s.r.invalidate(ui.app.MAIN) }
+    if s.l.data.rev != s.a.data.rev {
+        s.a.set_data(s.l.data.clone())
+        if !s.arrived && s.a.data.connection is .Online && s.a.data.threads.len() > 0 {
+            s.arrived = true
+            let id = std.mem.replace(mut s.reopen, "")
+            if s.a.thread_ix(id) is .Some(_) { s.a.run(.Do(.Open(id))) } else { s.a.side_over = true }
+        }
+        s.r.invalidate(ui.app.MAIN)
+        Page.wake(0)
+    }
+    if s.a.out.len() > 0 { Page.wake(0) }
+    let due = s.l.next_ns
+    if s.l.wants_socket_at_ns is .Some(at) { if at < due { due = at } }
+    Page.wake(due.saturating_sub(std.sys.Clock.now()) / 1_000_000 + 1)
+}
+
+const NOT_HERE: str = "That is not available in the browser"
+
+fn carry_out(mut s: State, fx: t3desktop.shell.Fx) needs { Page, ui.WindowHost, std.sys.Clock } {
+    match fx {
+        .Copy(text) => {
+            let ok = false
+            let _ = s.r.with_window(ui.app.MAIN) { mut w => ok = w.clipboard_write(text) }
+            if !ok { s.a.warn("Could not copy to the clipboard") }
+        }
+        .OpenUrl(url) => Page.open_url(std.bytes.of_str(url))
+        .OpenPicture(key) => {
+            let path = t3desktop.shell.picture_path(s.a, key) ?? ""
+            if t3desktop.chat.is_image(path) { Page.open_file(std.bytes.of_str(path)) } else { s.a.warn("Could not open the picture") }
+        }
+        .Paste { plain } => {
+            let text = t3desktop.shell.clipboard_text(s.a.window)
+            if text != "" { t3desktop.shell.answer(mut s.a, mut s.r, .Pasted { text, plain }) }
+        }
+        .PasteTerminal(id) => {
+            let text = t3desktop.shell.clipboard_text(s.a.window)
+            if text != "" { let _ = s.r.send(mut s.a, ui.app.MAIN, .Terminal { id: id.clone(), msg: .Pasted(text) }, t3desktop.shell.turn) }
+        }
+        .SaveText(text) => Page.keep_text(std.bytes.of_str(text))
+        .PickFiles => Page.pick_files()
+        .SavePrefs => {
+            let p = t3desktop.shell.Prefs { drawers: s.a.drawers.clone(), ..s.a.prefs.clone() }
+            Page.save(std.bytes.of_str("prefs"), std.bytes.of_str(t3desktop.shell.format_prefs(p, loaded("prefs"))))
+        }
+        .SetClient { key, raw } => {
+            let now = loaded("client")
+            if t3desktop.shell.json_set(if now == "" { "{}" } else { now }, key, raw) is .Some(doc) { Page.save(std.bytes.of_str("client"), std.bytes.of_str(doc)) } else { s.a.warn("Could not save the setting") }
+        }
+        .PickFolder => s.a.warn("A browser cannot look through the server's folders. Type the full path instead.")
+        .Theme(what) => match what {
+            .Save => Page.save(std.bytes.of_str("themes"), std.bytes.of_str(s.a.own_themes_doc()))
+            _ => s.a.warn(NOT_HERE)
+        }
+        .Reveal(_) | .FullScreen => s.a.warn(NOT_HERE)
+    }
+}
+
+/// Asks for the pictures the pane shows and does not have yet.
+fn tend_pictures(mut s: State) -> bool needs { Page, ui.WindowHost } {
+    if !s.a.shows_chat() { return false }
+    let changed = false
+    let due: Vec<str> = s.a.chat.wanted_pictures()
+    for key in s.a.chat.pictures.coming() { if t3desktop.shell.picture_path(s.a, key) is .Some(_) { due.push(key.clone()) } }
+    for key in due {
+        if s.shrinking.contains(key) { continue }
+        match t3desktop.shell.picture_path(s.a, key) {
+            .None => { s.a.out.push(.FetchPicture(key[6..].clone())); s.a.chat.pictures.set(key, .Coming) }
+            .Some(path) => {
+                if path == "" { s.a.chat.pictures.set(key, .Missing); changed = true; continue }
+                s.shrinking.push(key.clone())
+                s.a.chat.pictures.set(key, .Coming)
+                Page.thumbnail(std.bytes.of_str(path), t3desktop.chat.PICTURE_PX.to_u32())
+            }
+        }
+    }
+    for id in s.a.chat.drop_spare() { let _ = s.r.with_window(ui.app.MAIN) { mut w => w.release_image(id) } }
+    changed
+}
+
+/// A picture came back small, or with side 0 when it is none.
+fn small_picture(mut s: State) needs { Page, ui.WindowHost } {
+    let (side, name_len) = (Page.number(0), Page.number(1))
+    let bytes = taken()
+    if name_len > bytes.len() { return }
+    let path = str.from_utf8_lossy(bytes[0..name_len])
+    let look = t3desktop.chat.Finding.Missing
+    if side > 0 && bytes.len() == name_len + side * side * 4 {
+        let id = ui.ImageId.none()
+        let _ = s.r.with_window(ui.app.MAIN) { mut w => id = w.upload_image(bytes[name_len..], side, side) }
+        if !id.is_none() { look = .Ready(id) }
+    }
+    for i in 0..s.shrinking.len() {
+        let key = s.shrinking[i].clone()
+        if (t3desktop.shell.picture_path(s.a, key) ?? "") != path { continue }
+        let _ = s.shrinking.remove(i) ?? ""
+        s.a.chat.pictures.set(key, look)
+        return
     }
 }

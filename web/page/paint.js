@@ -128,8 +128,9 @@ export class Painter {
     return true
   }
 
-  /** `t` holds where each table is and how many instances it has. */
+  /** Draws one frame; `t` holds where each table is and how many it has. With an array in `read`, the words of the last frame are left there. */
   frame(buffer, t) {
+    if (this.read) this.read.length = 0
     if (this.buffer !== buffer) {
       this.buffer = buffer
       this.u8 = new Uint8Array(buffer)
@@ -327,6 +328,7 @@ export class Painter {
     const left = wide < w ? x + ((align & 3) === 1 ? (w - wide) / 2 : (align & 3) === 2 ? w - wide : 0) : x
     const base = align & 4 ? y + (h + cap) / 2 : y + (h + asc - desc) / 2
     const s = this.scale
+    this.read?.push(text)
     c.fillText(text, left, f[i + 14] > 0 ? base : Math.round(base * s) / s)
   }
   cut(text, face, sixteenths, w) {
@@ -352,6 +354,7 @@ export class Painter {
     for (const line of lines) {
       if (at + asc + desc > y + h + 1) return
       const wide = widthOf(line, face, sixteenths)
+      this.read?.push(line)
       this.c.fillText(line, x + (align === 1 ? (w - wide) / 2 : align === 2 ? w - wide : 0), at + asc)
       at += asc + desc
     }
