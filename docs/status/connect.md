@@ -62,12 +62,14 @@ home, the attacks and the start of a trial ran against the official program of 6
 | --- | --- |
 | In place | A home linked by the official server goes on with ours, without signing in or linking again, and back again. The same holds for a home that ours linked, and for a request to join an account that ours filed and the official server finished. Files in `userdata/secrets` have the original's names and formats. |
 | In place, with the database's upgrade | `takeover.sh`, all as wanted: 6627 (links) → ours → 6701 → ours → 6701, and ours (links) → 6701 → ours. Each time the machine kept its id, keys and public name, the phone went on with its old sign-in and could connect anew, nobody signed in, and the project was there. **6627 cannot come back after ours or 6701**: it refuses the upgraded database (migration 181, it knows 178), unless the copy from before is put back, which worked too. The same with ours as a background service (stand-in for `launchctl`), and for a machine linked by an app. How to do it on a real machine: [SWITCH.md](../SWITCH.md). |
+| Under a desktop app | `takeover.sh` with `desktop…` steps: each server started with the line and the short `PATH` that a desktop app gives it, the machine linked in the app. All as wanted: 6701 → ours two ports further on → 6701 → ours; 6627 → ours → ours → the copy from before → 6627; and with a killed server after 6701, twice after ours, and once a killed app. The phone went on each time without a sign-in, exactly one cloudflared ran, and what a crash left was ended by the next server, theirs or ours. The app was played by `desktop.mjs`: neither the official app nor ours was opened. |
+| It never holds up the app | The server answered 0.1 to 0.9 s after its start and ended within 0.6 to 1.4 s of quitting, whether the relay was well, hung or answered 503, cloudflared was missing, failed or ignored `TERM`, or a file of the link was junk. With a link made by `t3 connect` and a relay that hangs just then it took 2.5 s; both desktop apps kill a server after 5. A home that is not linked asked T3 Connect nothing and started no cloudflared. |
 | One server at a time | Both servers take the home's lock, so the second does not start (exit 78). |
 | A phone | The original's client library gets status, connects, exchanges its credential with a DPoP proof, opens the socket and makes RPC calls through the tunnel. |
 | `t3 connect` | `login`, `link`, `publish`, `status` (text and JSON), `unlink`, `logout`, `--for`, `request status`, `request cancel`. `status` gives the official text apart from the path of the binary. Each binary unlinked a home the other had linked, and the relay forgot the machine. |
 | Sign-in | By browser on port 34338 and by device code, with Ctrl+C and the change from one to the other. An expired sign-in is renewed. |
 | `--for` | Approved, rejected and cancelled.The account's limit of machines is reported in the relay's words. |
-| Tunnel | cloudflared is found, started, watched and restarted. Its token is in no argument, log or error. A stop took 1 to 2 seconds, also while the relay did not answer. |
+| Tunnel | cloudflared is found, started, watched and restarted. Its token is in no argument, log or error. A stop took up to 2.5 seconds, also while the relay did not answer. |
 | cloudflared | Downloaded for real from GitHub, last through `curl`. The checksum matched, and the official `t3` found the same copy. `cloud.getRelayClientStatus` and `cloud.installRelayClient` give the original's shapes. |
 | Notifications | With `connect publish`, a turn that asks for approval and one that asks a question gave the same pushes as with the official server. So did finished work. |
 | Private network | While linked, a server without `--host` also listens on up to four private addresses and tells clients of them (`directEndpoints`). The list was the official server's on this Mac. After an unlink the addresses closed, and sockets on them ended, within 5 seconds. |
@@ -213,6 +215,7 @@ new `t3` for each. macOS's own frameworks are no way: Ed25519 is only in CryptoK
 - Anything only production has: the real sign-in page, Cloudflare's API, edge and certificates, delivery of pushes by Apple, and the official apps. cloudflared itself was downloaded and asked for its version, but has carried no tunnel for this server.
 - Enter in the browser sign-in, which would have opened a window. The background service, which the rig refuses, so `t3 up` with T3 Connect was tested with fakes only.
 - The private addresses from a second device, and on Linux, where a virtual machine or cloud machine must stay closed.
+- The desktop apps themselves on a linked home. A `cloudflared version` that hangs (limit 10 s) while the app quits: the server is then killed after its agents have ended, and the next one goes on.
 - Links that stay up for days, sleep and wake, and a change of network.
 
 ## Running the checks
@@ -222,7 +225,7 @@ new `t3` for each. macOS's own frameworks are no way: Ed25519 is only in CryptoK
 sh server/src/connect/check/setup.sh DIR RELAYSRC
 server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run without the local addresses
 # HOME must be new. The first program links, each later one takes over, the last one unlinks.
-# Its first lines tell how to include a service, a link made by an app and a database put back.
+# Its first lines tell how to include a service, a desktop app, crashes, a link made by an app and a database put back.
 server/src/connect/check/takeover.sh DIR RELAYSRC HOME PORT NAME=BINARY NAME=BINARY …
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
