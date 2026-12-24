@@ -88,6 +88,16 @@ function Save-Screen([string]$Path) {
   finally { $g.Dispose(); $picture.Dispose() }
 }
 
+# The file the self-test lets go over the window, orange so that swapped colors are seen.
+function Save-Orange([string]$Path) {
+  $sheet = [Drawing.Bitmap]::new(300, 200)
+  $ink = [Drawing.Graphics]::FromImage($sheet)
+  $ink.Clear([Drawing.Color]::FromArgb(240, 120, 20))
+  $ink.Dispose()
+  $sheet.Save($Path, [Drawing.Imaging.ImageFormat]::Png)
+  $sheet.Dispose()
+}
+
 # How many different colors a grid over a part of a picture has: an empty or black window has one or two.
 function Measure-Colors([string]$Path, $Window = $null) {
   $picture = [Drawing.Bitmap]::new($Path)

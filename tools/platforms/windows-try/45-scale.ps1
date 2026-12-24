@@ -77,7 +77,7 @@ try {
 
   # The demo's screens, for people to look at.
   $shots = (New-Item -ItemType Directory -Force -Path "$Out\demo").FullName
-  Save-Screen "$shots\drop.png"
+  Save-Orange "$shots\drop.png"
   $env:BLOODCODE_TEST_SEEN = '1'
   $app = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$shots`"", '--base-dir', "`"$Out\home\demo`"" -PassThru -RedirectStandardOutput "$Out\demo.out" -RedirectStandardError "$Out\demo.log"
   $null = $app.Handle

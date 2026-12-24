@@ -41,13 +41,7 @@ Remove-Item "$Out\secrets-check.*", "$Out\place-check.*" -ErrorAction SilentlyCo
 
 # ---- The app's own check in a window that is seen, with the demo's data
 $shots = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'self-test')).FullName
-# The file it lets go over the window, orange so that swapped colors are seen.
-$sheet = [Drawing.Bitmap]::new(300, 200)
-$ink = [Drawing.Graphics]::FromImage($sheet)
-$ink.Clear([Drawing.Color]::FromArgb(240, 120, 20))
-$ink.Dispose()
-$sheet.Save("$shots\drop.png", [Drawing.Imaging.ImageFormat]::Png)
-$sheet.Dispose()
+Save-Orange "$shots\drop.png"
 # While the check runs, a file comes from another program by the mouse alone, through Windows' own drag and drop.
 Copy-Item "$shots\drop.png" "$shots\dragged.png"
 $drag = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList "-NoProfile -STA -File `"$PSScriptRoot\lib\drag.ps1`" -File `"$shots\dragged.png`" -Told `"$Out\drag.txt`"" -PassThru -RedirectStandardError "$Out\drag.log" -RedirectStandardOutput "$Out\drag.out"
