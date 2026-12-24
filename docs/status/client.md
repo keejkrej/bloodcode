@@ -369,6 +369,13 @@ that the session may still need to be revoked on the other machine.
 Links that start from or lead to our own server are checked with `ours-official`, `official-ours` or `ours-ours`; they
 need the server's part (B4), which is not in this branch.
 
+## Provider accounts
+
+`Data.accounts` and `Action.Account` carry what Settings → Providers shows and changes, always for the machine
+in `Data.settings_of`. `model/accounts.blood` reads the instances out of the settings; `Data.face(id, instance)` names
+an instance wherever a model or provider shows, with its two letters when its driver has several. `Data.models` has
+the models of every enabled account in the order the user gave them, `hidden` and `starred` included.
+
 ## Missing compared with the original
 
 - Importing a T3 Connect account, SSH discovery, load balancing and sharing pull requests
@@ -376,7 +383,7 @@ need the server's part (B4), which is not in this branch.
 - The messages of a machine that is away: only its list is kept.
 - Moving a thread from one machine to another.
 - Reusing the original app's sign-in. Each desktop has its own home and bootstrap secret.
-- Thread groups, `/goal` as more than a message, signing a provider in, and a file browser. A server's groups are kept
+- Thread groups, `/goal` as more than a message, and a file browser. A server's groups are kept
   as they are.
 - WebSocket and HTTP compression: opening a long thread takes about five times the bytes of the official client.
 - What is missing for pull requests and scheduled tasks is in [pull-requests.md](pull-requests.md) and

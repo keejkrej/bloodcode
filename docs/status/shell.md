@@ -124,7 +124,8 @@ be opened without signing in. The account connects other machines and lists thos
 | The Open all account view has a dashboard link and confirms sign-out. It keeps offline machines visible, with no pairing or peer management controls. | Shell input and layout tests for the account and ordinary server pages |
 | Local folder selection, Railway sign-in, cancellation, retry and sign-out | Input tests with fictitious accounts |
 | Closing an invitation cancels only its own connection request | Input tests and late job replies |
-| Settings → Providers reports installation, sign-in and readiness. Rescan targets the selected machine, even while chatting on another. | Per-machine input tests and light and dark renders |
+| Settings → Providers lists every Codex and Claude account of the selected machine and changes it: on or off, name, color, paths, arguments, variables, models, sign-in, removal. "Add provider" makes another account with a home folder of its own. The same page asks for a check, even while chatting on another machine. | Input tests in `accounts_tests.blood`, light, dark and narrow renders beside pictures of the original |
+| The accounts that T3 Code has on that machine and Bloodcode has not are read and added only after a click. | Input tests; the reading in `server/src/config/others_tests.blood` |
 | New tasks and missing or unknown thread permissions require approval | Model, draft and task tests |
 | Active and offline machines, hidden machines, opening a project on the selected machine while others join | Input and state tests, dark and light renders at 2× |
 | Connect, add a project, new draft, a thread made elsewhere appears, open, rename, pin, archive | Real window, official server |
