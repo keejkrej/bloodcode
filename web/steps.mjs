@@ -36,11 +36,10 @@ export default async (t) => {
   say(await reads(/Which color\?/), "a question appears")
   await shot("question")
   await press("Blue", "button")
-  if ((await t.seen("Submit answer", "button")).length) await press("Submit answer", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
   await press(/^Show the changes of this turn/, "button")
-  say(await reads(/Latest turn.*\+1.*(asked|made)\.txt/), "the changes of a turn open beside the chat")
+  say(await reads(/(Latest turn|Turn 2) .*\+1.*asked\.txt/), "the changes of a turn open beside the chat")
   await shot("changes")
   await key("j", 4); await wait("Terminal"); await sleep(1200)
   await type("echo $((6 * 7)) shell"); await sleep(200); await key("Enter")
