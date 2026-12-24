@@ -58,17 +58,29 @@ export default async (t) => {
   await still("and none of it went out")
 
   // A remark on a line waits for the review.
+  const marked = async () => await wait("Finish review", { role: "button", ms: 20000 }) && await wait("Show the remarks on line 1 of five.txt")
+  const submit = "Submit review of #5 with 1 remark"
   await press("Show changes", "button")
   await press("Remark on line 1 of five.txt", "button"); await shot("line")
   await type("Count to `six`"); await sleep(100)
   say(await reads(/Count +to +`six`/), "the number of a line opens a box for a remark on it, ready to write")
   await press("Add to review", "button")
-  say(await wait("Finish review", { role: "button" }) && await wait("Show the remarks on line 1 of five.txt"), "it is marked, and waits for the review"); await shot("waiting")
+  if (!say(await marked() && requests().some((r) => r.name === `GET repos/acme/app/compare/${t.baseRefOid}...${t.head}`), "the remark is marked on the exact base and head and waits for the review")) return
+  await shot("waiting")
   await still("and nothing went out yet")
   await sleep(700); await page.go(t.origin); await wait("Message"); await open()
   say(await reads(/five\.txt:1/) && await reads(/Count +to +`six`/), "it is still there after a reload")
-  await press("Review", "button"); await shot("review")
-  await press("Submit review of #5 with 1 remark", "button")
+  await press("Review", "button")
+  if (!say(await reads(/Open +the +changes +to +verify +this +commit +first\./) && !(await seen(submit, "button")).length, "the restored remark cannot be sent before checking the changes again")) return
+  // The comparison may be cached, but both revisions must be checked again.
+  const from = requests().length
+  await press("Show changes", "button")
+  if (!say(await marked() && requests().slice(from).some((r) => r.name === "GET repos/acme/app/pulls/5"), "reopening the changes checks both revisions and marks the saved line again")) return
+  await press("Finish review", "button")
+  if (!say(await wait(submit, { role: "button" }) && await reads(/Half +a +thought/) && await reads(/Count +to +`six`/), "the review has the saved text and one verified remark")) return
+  await still("checking the line and finishing the review send nothing")
+  await shot("review")
+  await press(submit, "button")
   await wrote(reviews, (v) => v.event === "COMMENT" && v.body === "Half a thought" && v.commit_id === t.head && JSON.stringify(v.comments) === JSON.stringify([{ path: "five.txt", line: 1, side: "RIGHT", body: "Count to `six`" }]), "one press sends the review with its remark, in one piece")
   say(await reads(/Review +submitted/) && !/six/.test(await t.words()), "and then both are gone from here")
 
