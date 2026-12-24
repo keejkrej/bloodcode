@@ -7,7 +7,7 @@ struct Machine { is_codex: bool, codex: Codex, claude: Claude }
 
 /// What a process was started with. A turn that needs something else needs another process.
 @derive(Eq, Show)
-struct Launch { program: str, args: Vec<str>, env: Vec<str>, cwd: str }
+struct Launch { instance: str, program: str, args: Vec<str>, env: Vec<str>, cwd: str }
 
 /// Handles shared by everything that runs provider processes.
 pub struct Host {
@@ -20,6 +20,8 @@ pub struct Host {
     repos: Option<t3.vcs.Repos>
     /// Told when a Claude session has started, as it may have found skills a composer does not know.
     scans: Option<std.sync.Sink<Scan>>
+    /// Gives each process a credential for T3 Code's own tools.
+    tools: Option<t3.tools.Toolbox>
     /// How long a provider may take to act on an interrupt before it is killed.
     pub interrupt_limit_ms: u64 = 10000
     priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
@@ -28,8 +30,8 @@ pub struct Host {
 /// Commands waiting for each thread's worker. A thread has an entry while it has a worker.
 struct Boxes { waiting: Map<str, Vec<t3.core.ProviderCommand>>, closing: bool = false }
 
-pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None) -> Host {
-    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
+pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None, move tools: Option<t3.tools.Toolbox> = .None) -> Host {
+    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, tools, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
 }
 
 /// Whether `run_sessions` is ending, so that nothing else should make the server wait.
@@ -37,9 +39,10 @@ fn Host.is_closing(h: Host) -> bool { h.boxes.with_mutex({ mut b => b.closing })
 
 /// Call after `run_sessions` has returned.
 pub fn Host.close(move h: Host) {
-    let Host { events, guard, boxes, repos, scans, .. } = move h
+    let Host { events, guard, boxes, repos, scans, tools, .. } = move h
     match move repos { .Some(r) => r.release(), .None => {} }
     match move scans { .Some(s) => s.release(), .None => {} }
+    match move tools { .Some(t) => t.release(), .None => {} }
     events.release()
     guard.release()
     boxes.release_mutex()
@@ -166,7 +169,7 @@ fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> n
         for a in i.launch_args { args.push(a.clone()) }
     }
     let env = instance_env(i, host.around, host.home)
-    .Ok((i.driver, Launch { program, args, env, cwd: t.cwd.clone() }))
+    .Ok((i.driver, Launch { instance: i.id.clone(), program, args, env, cwd: t.cwd.clone() }))
 }
 
 /// One thread's worker: a chain of processes serving one conversation.
@@ -261,6 +264,20 @@ fn image_blocks(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
+/// Gives the process about to start T3 Code's own tools, under a credential that is only its own.
+fn m_equip(host: Host, thread: str, instance: str, mut m: Machine) needs { std.sys.Clock, std.sys.Random } {
+    let .Some(box) = host.tools else { return }
+    let access = box.issue(thread, instance, std.sys.Clock.wall().ns / 1_000_000)
+    if m.is_codex { m.codex.access = access } else { m.claude.access = access }
+}
+
+/// The process is gone, and so is what its credential could do.
+fn m_unequip(host: Host, thread: str, mut m: Machine) {
+    m.codex.access = .None
+    m.claude.access = .None
+    if host.tools is .Some(box) { box.revoke(thread) }
+}
+
 /// Runs one process from its first turn until it ends, idles out or no longer fits the next turn.
 fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let cmd = std.sys.command(launch.program)
@@ -269,10 +286,19 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
         for a in m.claude.resume_args(first) { cmd.args.push(a.clone()) }
         m.claude.launched()
     }
-    cmd.env = .Some(launch.env.clone())
+    m_equip(host, thread, launch.instance, mut m)
+    // Under this name only the tools of the credential just made are meant.
+    if m.claude.access.is_some() { cmd.args.push("--allowedTools"); cmd.args.push(t3.tools.claude_allowed(first.runtime_mode)) }
+    let env = launch.env.clone()
+    // What the agent starts is told whose it is.
+    env.push("T3CODE_THREAD_ID=$thread")
+    cmd.env = .Some(env)
     cmd.cwd = launch.cwd.clone()
     match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
-        .Err(e) => refuse(host, first, "Could not start ${launch.program}: ${e.kind}")
+        .Err(e) => {
+            m_unequip(host, thread, mut m)
+            refuse(host, first, "Could not start ${launch.program}: ${e.kind}")
+        }
         .Ok(child) => {
             let pid = child.pid()
             guard_add(host.guard, pid)
@@ -282,6 +308,7 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
             let ended = (try child.wait_within(3_000_000_000)).ok() ?? .None
             child.abort()
             guard_drop(host.guard, pid)
+            m_unequip(host, thread, mut m)
             let code: i64 = match ended {
                 .Some(.Code { code }) => code.to_i64()
                 .Some(.Signal { number }) => 128 + number.to_i64()
@@ -343,6 +370,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             if queue[0].resume_at.is_some() || !fits(host, launch, queue[0]) { return run }
             if (try queue.remove(0)).ok() is .Some(t) {
                 run = t.run_id.clone()
+                if host.tools is .Some(box) { box.touch(thread, std.sys.Clock.wall().ns / 1_000_000) }
                 m_start(mut m, t, mut out)
             }
         }
@@ -424,11 +452,11 @@ fn drop_front(mut b: std.bytes.Bytes, n: u64) {
     b.truncate(rest)
 }
 
-/// Whether the running process can serve `t`: same program, arguments, environment and directory.
+/// Whether the running process can serve `t`: same instance, program, arguments, environment and directory.
 /// Codex takes the directory with each turn.
 fn fits(host: Host, launch: Launch, t: t3.core.StartTurn) -> bool needs { std.sys.Fs } {
     if plan_launch(host, t) is .Ok((driver, l)) {
-        l.program == launch.program && l.args == launch.args && l.env == launch.env && (driver == "codex" || l.cwd == launch.cwd)
+        l.instance == launch.instance && l.program == launch.program && l.args == launch.args && l.env == launch.env && (driver == "codex" || l.cwd == launch.cwd)
     } else { false }
 }
 

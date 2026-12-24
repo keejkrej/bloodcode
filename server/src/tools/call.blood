@@ -1,0 +1,171 @@
+/// Runs the tools. Every one of them reads the database itself and changes things only through the
+/// engine, which checks once more that the caller may.
+namespace t3.tools
+
+/// What the tools need to know about this server.
+pub struct Home { pub environment: str, pub db: str, pub base_dir: str }
+
+/// What one call works with.
+linear struct Desk { db: sqlite.Db, areas: t3.rpc.Areas, home: Home, caller: Caller }
+
+/// Answers one request to the endpoint.
+pub fn answer(areas: t3.rpc.Areas, home: Home, ask: Ask, now: i64) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    match read_request(areas.workspace.tools, ask, now, t3.config.uuid()) {
+        .Done(a) => a
+        .Call(c) => {
+            let said = run_call(areas, home, c)
+            areas.workspace.tools.end_call(c.caller.call)
+            write_answer(c, said)
+        }
+    }
+}
+
+fn run_call(areas: t3.rpc.Areas, home: Home, c: Call) -> Result<t3.orch.J, Failure> needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    let db = sqlite.Db.open(home.db, .ReadWrite) catch { e => return .Err(Failure { code: "orchestration_error", message: "The database cannot be opened: ${e.message}" }) }
+    let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
+    let desk = Desk { db, areas: areas.share(), home: home.clone(), caller: c.caller.clone() }
+    let said = try run_tool(desk, c.name, c.input)
+    let Desk { db: used, areas: shared, .. } = move desk
+    sqlite.Db.close(move used)
+    t3.rpc.Areas.release(move shared)
+    said
+}
+
+fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failure } {
+    if input.str_at("environmentId") is .Some(other) { d.here(other)? }
+    match name {
+        "orchestrator_capabilities" => capabilities(d, input)?
+        "delegate_task" => delegate_task(d, input)?
+        "task_status" => task_status(d, input)?
+        "task_cancel" => task_cancel(d, input)?
+        _ => fail Failure { code: "capability_denied", message: "$name is not available on this server." }
+    }
+}
+
+fn wrong(code: str, message: str) -> Failure { Failure { code: code.clone(), message: message.clone() } }
+
+/// Other environments are out of reach: this server links to none.
+fn Desk.here(d: Desk, environment: str) fails { Failure } {
+    if environment != d.home.environment { fail wrong("invalid_request", "Environment $environment is not linked to this one. Omit environmentId to work here.") }
+}
+
+fn unreadable(e: t3.orch.ReadError) -> Failure {
+    match e {
+        .NotFound { thread_id } => wrong("thread_not_found", "The thread $thread_id was not found.")
+        .Store { message } => wrong("orchestration_error", "The database could not be read: $message")
+    }
+}
+
+fn Desk.records(d: Desk, kind: str, thread: str, filter: str, params: Vec<sqlite.Val>) -> Vec<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
+    t3.orch.records(d.db, kind, thread, filter, params) catch { e => fail unreadable(e) }
+}
+fn Desk.record(d: Desk, kind: str, thread: str, filter: str, params: Vec<sqlite.Val>) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let found = t3.orch.record(d.db, kind, thread, filter, params) catch { e => fail unreadable(e) }
+    found ?? t3.orch.J.Null
+}
+fn Desk.rows(d: Desk, sql: str, params: Vec<sqlite.Val>) -> Vec<Vec<sqlite.Val>> needs { sqlite.Raw } fails { Failure } {
+    t3.orch.rows(d.db, sql, params) catch { e => fail unreadable(e) }
+}
+/// A thread that was not deleted, or `Null`.
+fn Desk.thread(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let found = t3.orch.read_thread(d.db, id) catch { e => fail unreadable(e) }
+    let thread = found ?? t3.orch.J.Null
+    if thread.lacks("deletedAt") { thread } else { .Null }
+}
+fn Desk.project(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let found = t3.orch.read_project(d.db, id) catch { e => fail unreadable(e) }
+    let project = found ?? t3.orch.J.Null
+    if project.lacks("deletedAt") { project } else { .Null }
+}
+
+/// The caller's own thread. Even an agent that only reads must still have one.
+fn Desk.me(d: Desk) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.thread(d.caller.thread)?
+    if me.is_null() { fail wrong("thread_not_found", "The calling thread was not found.") }
+    me
+}
+
+fn Desk.caller_json(d: Desk) -> t3.orch.J { t3.orch.obj([("threadId", .Str(d.caller.thread.clone())), ("instanceId", .Str(d.caller.instance.clone()))]) }
+
+/// The caller's thread, if the agent is at work in it. What changes something asks this first; the
+/// engine asks it again.
+fn Desk.at_work(d: Desk) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    t3.orch.agent_thread(d.db, d.caller_json()) catch {
+        t3.orch.Denied { code, message } => fail wrong(code, message)
+        e => fail wrong("orchestration_error", "The database could not be read.")
+    }
+}
+
+/// Sends the engine a command in the caller's name and waits until it is done.
+fn Desk.send(d: Desk, tag: str, payload: t3.orch.J) -> t3.orch.J fails { Failure } {
+    let mail = t3.orch.obj([("caller", d.caller_json()), ("tag", .Str(tag.clone())), ("payload", payload.clone())])
+    match d.areas.orchestration.ask(t3.orch.AGENT, mail.text()) {
+        .Value(text) => t3.orch.J.stored(text)
+        .Fail(text) => fail refusal_of(t3.orch.J.stored(text))
+        .Defect(text) => fail wrong("orchestration_error", text)
+        _ => fail wrong("orchestration_error", "The server did not answer in time. Check what happened before you try again.")
+    }
+}
+fn Desk.command(d: Desk, kind: str, id: str, thread: str, fields: Vec<(str, t3.orch.J)>) -> t3.orch.J fails { Failure } {
+    let c = t3.orch.obj([("type", .Str(kind.clone())), ("commandId", .Str(id.clone())), ("threadId", .Str(thread.clone()))])
+    for (key, value) in fields { c.set(key, value.clone()) }
+    d.send("orchestration.dispatchCommand", c)?
+}
+
+fn refusal_of(e: t3.orch.J) -> Failure {
+    if e.str_at("code") is .Some(code) { return wrong(code, e.str_or("message", "")) }
+    let why = e.str_at("detail") ?? e.str_at("message") ?? "The command was refused."
+    // The original wraps some refusals; the innermost sentence is the one that helps.
+    let inner = e.copy_at("cause") ?? t3.orch.J.Null
+    let depth: u64 = 0
+    while depth < 5 {
+        if inner.str_at("message") is .Some(m) { if why.starts_with("Failed to") && !m.is_empty() { why = m } }
+        inner = inner.copy_at("cause") ?? t3.orch.J.Null
+        depth += 1
+    }
+    wrong("orchestration_error", why)
+}
+
+/// An id of a command that is the same when the agent repeats its call with the same key.
+fn Desk.command_id(d: Desk, operation: str, key: Option<str>) -> str needs { std.sys.Random } {
+    // The original names its MCP session here. A thread's sessions change with its process, and a
+    // repeat must still be known as one.
+    let name = key ?? t3.config.uuid()
+    "command:mcp:${t3.orch.encode_part(d.caller.thread)}:$operation:${t3.orch.encode_part(name)}"
+}
+
+/// A Markdown link that opens a thread. Its title is shown as written.
+fn Desk.link(d: Desk, thread: str, title: str) -> str { link_text(d.home.environment, thread, title) }
+
+fn link_text(environment: str, thread: str, title: str) -> str {
+    let plain = std.text.join(std.text.split_whitespace(title), " ")
+    let shown = ""
+    for c in plain.chars() {
+        if c is '[' | ']' | '\\' | '*' | '_' | '`' | '~' | '<' | '&' | '|' | '$' { shown.push("\\") }
+        shown.push_char(c)
+    }
+    let ids = "$environment/$thread"
+    let href = if ids.contains(" ") || ids.contains("<") || ids.contains(">") || ids.contains("\\") || ids.contains("\n") { "t3-thread://v2/${t3.orch.encode_part(environment)}/${t3.orch.encode_part(thread)}" } else { "t3-thread://v2/$ids" }
+    let to = if href.contains("(") || href.contains(")") { "<$href>" } else { href.clone() }
+    if shown.is_empty() { "<$href>" } else { "[$shown]($to)" }
+}
+
+test "a link shows a title as written" {
+    assert link_text("e", "thread:a%3Ab", " Fix  the [x] *now* ") == "[Fix the \\[x\\] \\*now\\*](t3-thread://v2/e/thread:a%3Ab)"
+    assert link_text("e", "a(b)", "") == "<t3-thread://v2/e/a(b)>" && link_text("e", "a(b)", "T") == "[T](<t3-thread://v2/e/a(b)>)"
+}
+
+/// How often a waiting call looks.
+const LOOK_NS: i64 = 150_000_000
+
+/// Begins to wait and says until when. Only so many calls may wait at once; one too many is told at
+/// once that its time is up, and asks again.
+fn Desk.begin_wait(d: Desk, ms: i64) -> i64 needs { std.sys.Clock } { if d.areas.workspace.tools.start_waiting() { t3.config.now_ms() + ms } else { 0i64 } }
+
+/// Lets a moment pass and says whether to look again. Every wait ends with [[Desk.end_wait]].
+fn Desk.goes_on(d: Desk, until: i64) -> bool needs { std.sys.Clock } {
+    if t3.config.now_ms() >= until || !d.areas.workspace.tools.is_wanted(d.caller.call) { return false }
+    std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS })
+    true
+}
+fn Desk.end_wait(d: Desk, until: i64) { if until > 0 { d.areas.workspace.tools.stop_waiting() } }

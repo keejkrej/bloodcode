@@ -1,0 +1,648 @@
+/// Work an agent gives to threads of its own. A task is a child thread and three records in the
+/// parent: the subagent, its node and its row in the transcript. Everything that follows from a
+/// change, such as a result that wakes the parent, is worked out from what is stored, so a restart
+/// loses nothing and doing it twice changes nothing.
+namespace t3.orch
+
+/// Commands of an agent, which [[agent_command]] checks. No client can send them.
+pub const AGENT: str = "command of an agent"
+
+/// How deep tasks may give out tasks, how many one thread may have open, and how many all threads
+/// under one root. The original has no such limits; an agent that loops would start agents for ever.
+pub const TASK_DEPTH: i64 = 3
+pub const OPEN_TASKS: i64 = 16
+pub const ROOT_TASKS: i64 = 32
+
+const OVER: str = "status IN ('completed', 'failed', 'cancelled', 'interrupted')"
+const STOPPED_BY_AGENT: str = "Stopped by an agent"
+/// Results shown in full in one wake. Longer ones are read with `task_status`.
+const RESULT_BYTES: u64 = 16_000
+
+/// How much a mode allows. One this server does not know counts as the widest when it is asked for.
+pub fn runtime_rank(mode: str) -> i64 { match mode { "approval-required" => 0, "auto-accept-edits" => 1, "auto" => 2, "full-access" => 3, _ => 4 } }
+pub fn interaction_rank(mode: str) -> i64 { match mode { "plan" => 0, "default" => 1, _ => 2 } }
+
+/// Whether a thread may do more than another one.
+pub fn is_wider(thread: J, caller: J) -> bool {
+    runtime_rank(thread.str_or("runtimeMode", "")) > runtime_rank(caller.str_or("runtimeMode", "approval-required")) || interaction_rank(thread.str_or("interactionMode", "")) > interaction_rank(caller.str_or("interactionMode", "plan"))
+}
+
+/// Why an agent may not do something: a code for programs and a sentence.
+pub struct Denied { pub code: str, pub message: str }
+
+fn deny(code: str, message: str) fails { Denied } { fail Denied { code: code.clone(), message: message.clone() } }
+
+/// What an agent's command may be. Everything else is the user's.
+const AGENT_KINDS: [str; 24] = ["delegated_task.request", "delegated_task.cancel", "delegated_task.acknowledge", "delegated_task.wake", "thread.create", "message.dispatch",
+    "run.interrupt", "queued-run.cancel", "queued-run.reorder", "queued-run.edit", "queued-run.start", "queue.resume", "queued-message.promote-to-steer", "runtime-request.respond",
+    "thread.metadata.update", "thread.settle", "thread.unsettle", "thread.snooze", "thread.unsnooze", "thread.pin", "thread.unpin", "thread.archive", "thread.unarchive",
+    "thread.model-selection.set"]
+
+/// The thread an agent works for, if its call may still change anything: it exists, and the agent
+/// is at work in it. A process that outlived its turn may only read.
+pub fn agent_thread(db: sqlite.Db, caller: J) -> J needs { sqlite.Raw } fails { ReadError, Denied } {
+    let id = caller.str_or("threadId", "")
+    let me = read_thread(db, id)? ?? J.Null
+    if me.is_null() || !me.lacks("deletedAt") { deny("thread_not_found", "The calling thread was not found.")? }
+    let run = active_run(db, id)?
+    let owner = if run is .Some(r) { r.str_or("providerInstanceId", "") } else { me.str_or("providerInstanceId", "") }
+    let at_work = run.is_some() || background_work(db, me, id)?
+    if !me.lacks("archivedAt") || !at_work || !caller.is_str("instanceId", owner) { deny("parent_not_active", "The calling provider no longer owns an active thread run.")? }
+    me
+}
+
+/// Every open task under a thread, at any depth, with its child thread.
+fn tasks_below(db: sqlite.Db, id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<str> = [id.clone()]
+    let at: u64 = 0
+    while at < out.len() && out.len() < 1000 {
+        for r in rows(db, "SELECT child_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND child_thread_id IS NOT NULL AND $OPEN", [.Text(out[at].clone())])? {
+            if !out.contains(r[0].text()) { out.push(r[0].text()) }
+        }
+        at += 1
+    }
+    out
+}
+
+fn check_target(db: sqlite.Db, me: J, id: str) needs { sqlite.Raw } fails { ReadError, Denied } {
+    if me.is_str("id", id) { return }
+    let target = read_thread(db, id)? ?? J.Null
+    if target.is_null() || !target.lacks("deletedAt") { deny("thread_not_found", "The thread was not found.")? }
+    if is_wider(target, me) {
+        deny("runtime_mode_escalation_denied", "Thread \"$id\" runs in ${target.str_or("runtimeMode", "")}/${target.str_or("interactionMode", "")}, above this caller's ${me.str_or("runtimeMode", "")}/${me.str_or("interactionMode", "")} limit. This call does not create an approval request. Have the user act directly in the target thread.")?
+    }
+}
+
+/// Refuses modes wider than the caller's own.
+pub fn check_modes(me: J, runtime: str, interaction: str) fails { Denied } {
+    let (mine, plan) = (me.str_or("runtimeMode", "approval-required"), me.str_or("interactionMode", "plan"))
+    if runtime_rank(runtime) > runtime_rank(mine) { deny("runtime_mode_escalation_denied", "Child runtime mode $runtime is broader than parent mode $mine.")? }
+    if interaction_rank(interaction) > interaction_rank(plan) { deny("interaction_mode_escalation_denied", "Child interaction mode $interaction is broader than parent mode $plan.")? }
+}
+
+/// Decides whether an agent may send a command. It runs where commands are stored, so nothing can
+/// change between the check and the deed.
+fn check_agent(db: sqlite.Db, caller: J, tag: str, c: J) needs { sqlite.Raw } fails { ReadError, Denied } {
+    let me = agent_thread(db, caller)?
+    let mine = caller.str_or("threadId", "")
+    if tag == "projects.mutate" {
+        if !me.is_str("runtimeMode", "full-access") || !me.is_str("interactionMode", "default") {
+            deny("capability_denied", "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.")?
+        }
+        return
+    }
+    if tag == "orchestration.launchThread" { return check_modes(me, c.str_or("runtimeMode", "full-access"), c.str_or("interactionMode", "default"))? }
+    let kind = c.str_or("type", "")
+    let known = false
+    for k in AGENT_KINDS { if k == kind { known = true } }
+    if tag != "orchestration.dispatchCommand" || !known { deny("capability_denied", "An agent cannot send $kind.")? }
+    let id = c.str_or("threadId", "")
+    if kind == "thread.create" { return check_modes(me, c.str_or("runtimeMode", "full-access"), c.str_or("interactionMode", "default"))? }
+    check_target(db, me, id)?
+    if kind.starts_with("delegated_task.") && id != mine { deny("task_not_found", "Only the thread that delegated a task can check or cancel it.")? }
+    if kind == "delegated_task.request" { check_modes(me, c.str_or("runtimeMode", ""), c.str_or("interactionMode", ""))? }
+    if kind == "delegated_task.cancel" {
+        let task = record(db, "subagents", id, "subagent_id = ?2 AND origin = 'app_owned'", [.Text(c.str_or("taskId", ""))])? ?? J.Null
+        // All or none: a task that cannot be stopped to the end keeps running as it is.
+        if task.str_at("childThreadId") is .Some(child) { for below in tasks_below(db, child)? { check_target(db, me, below)? } }
+    }
+    if kind == "run.interrupt" { for below in tasks_below(db, id)? { check_target(db, me, below)? } }
+    if kind == "runtime-request.respond" {
+        if id == mine { deny("capability_denied", "An agent cannot answer the questions of its own thread.")? }
+        let request = record(db, "runtime_requests", id, "runtime_request_id = ?2", [.Text(c.str_or("requestId", ""))])? ?? J.Null
+        if !request.is_null() && !request.is_str("kind", "user_input") { deny("capability_denied", "Only the user can decide on an approval. Ask them to answer it in the thread.")? }
+    }
+}
+
+/// Runs what a tool asked for. `input` holds the `caller`, and a `tag` and a `payload` as a client
+/// would send them. What the command says about who sends it is replaced.
+fn agent_command(db: sqlite.Db, setup: Setup, board: Board, input: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    let tag = input.str_or("tag", "")
+    let c = input.copy_at("payload") ?? J.Null
+    let caller = input.copy_at("caller") ?? J.Null
+    let nothing = Tx.new("", ms)
+    let stop = try { check_agent(db, caller, tag, c)? } catch {
+        Denied { code, message } => return Outcome { reply: .Fail(obj([("code", .Str(code.clone())), ("message", .Str(message.clone()))]).text()), tx: nothing }
+        e => return Outcome { reply: .Fail(obj([("code", .Str("orchestration_error")), ("message", .Str("The database refused the command: $e"))]).text()), tx: nothing }
+    }
+    c.set("createdBy", .Str("agent"))
+    c.set("creationSource", .Str("mcp"))
+    if tag == "projects.mutate" { return mutate_project(db, setup, c, ms) }
+    if tag == "orchestration.launchThread" { return launch_thread(db, setup, c, ms) }
+    if c.is_str("type", "message.dispatch") { c.set("senderThreadId", caller.copy_at("threadId") ?? .Null) }
+    if c.str_or("type", "") is "run.interrupt" | "delegated_task.cancel" { c.set("stoppedBy", obj([("threadId", caller.copy_at("threadId") ?? .Null)])) }
+    match gate_of(db, board, c) {
+        .Open => dispatch_command(db, setup, c, ms)
+        .Shut(e) => Outcome { reply: .Fail(e.clone()), tx: nothing }
+        .Wait => Outcome { reply: .Fail(obj([("code", .Str("orchestration_error")), ("message", .Str("The thread is still preparing its worktree. Send the message once its worktree is set up."))]).text()), tx: nothing }
+    }
+}
+
+fn task_part(what: str, command: str) -> str { join_id("$what:delegated-task", [command.clone()]) }
+/// The id of a task, which is also its node's.
+pub fn delegated_id(command: str) -> str { task_part("node", command) }
+
+fn about_task(task: J) -> About { About { run: task.str_or("runId", ""), node: task.str_or("id", ""), driver: task.str_or("driver", ""), instance: task.str_or("providerInstanceId", "") } }
+
+/// The first line that says anything.
+pub fn opening_line(text: str) -> str {
+    for line in std.text.split(text, "\n") { if line.trim().len() > 0 { return line.trim().clone() } }
+    ""
+}
+
+fn count_of(db: sqlite.Db, sql: str, id: str) -> i64 needs { sqlite.Raw } fails { ReadError } { rows(db, sql, [.Text(id.clone())])?[0][0].int() }
+
+/// How many tasks lie between a thread and the one a user started.
+fn task_depth(db: sqlite.Db, thread: J) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let depth: i64 = 0
+    let at = thread.clone()
+    while depth < 100 {
+        let line = at.copy_at("lineage") ?? J.Null
+        if !line.is_str("relationshipToParent", "subagent") { break }
+        depth += 1
+        at = read_thread(db, line.str_or("parentThreadId", ""))? ?? J.Null
+    }
+    depth
+}
+
+/// Where a handed over context comes from.
+fn source_point(db: sqlite.Db, id: str, run: J, item: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out = obj([("threadId", .Str(id.clone())), ("runId", run.copy_at("id") ?? .Null)])
+    if !item.is_empty() { out.set("turnItemId", .Str(item.clone())) }
+    let owner = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+    if owner.lacks("nativeThreadRef") { return out }
+    out.set("providerThreadRef", owner.copy_at("nativeThreadRef") ?? .Null)
+    let turn = record(db, "provider_turns", id, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+    if !turn.lacks("nativeTurnRef") { out.set("providerTurnRef", turn.copy_at("nativeTurnRef") ?? .Null) }
+    out
+}
+
+fn note_transfer(db: sqlite.Db, mut tx: Tx, stream: str, kind: str, from: str, to: str, point: J, from_instance: str, to_instance: str, run: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let at: J = .Str(tx.now.clone())
+    emit(db, mut tx, stream, "context-transfer.created", About { instance: to_instance.clone() }, obj([
+        ("id", .Str(join_id("context-transfer:type", [kind.clone(), "source-thread", from.clone(), "target-thread", to.clone(), uuid4()?]))), ("type", .Str(kind.clone())),
+        ("sourceThreadId", .Str(from.clone())), ("targetThreadId", .Str(to.clone())), ("sourcePoint", point.clone()), ("basePoint", .Null),
+        ("sourceProviderInstanceId", .Str(from_instance.clone())), ("targetProviderInstanceId", .Str(to_instance.clone())), ("targetRunId", run.copy_at("id") ?? .Null),
+        ("status", .Str("consumed")), ("resolution", .Null), ("createdBy", .Str(if kind == "subagent_spawn" { "agent" } else { "system" })), ("error", .Null),
+        ("createdAt", at.clone()), ("updatedAt", at.clone()), ("consumedAt", at)]))?
+}
+
+/// `delegated_task.request`: makes the child thread and starts its first turn.
+fn request_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let parent = live_thread(db, id)?
+    let run = active_run(db, id)? ?? J.Null
+    let name = run.str_or("id", "")
+    let turn: Option<J> = if run.is_null() { .None } else { running_turn(db, id, run.str_or("activeAttemptId", ""))? }
+    if turn.is_none() || is_stopping(db, name)? { refuse("Delegated tasks require an active run owned by this MCP provider session.")? }
+    if task_depth(db, parent)? >= TASK_DEPTH { refuse("This thread is itself a delegated task $TASK_DEPTH levels deep and cannot delegate further. Do the work yourself.")? }
+    if count_of(db, "SELECT COUNT(*) FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND $OPEN", id)? >= OPEN_TASKS {
+        refuse("This thread already has $OPEN_TASKS delegated tasks running. Wait for one to finish, or cancel one.")?
+    }
+    let root = (parent.copy_at("lineage") ?? J.Null).str_or("rootThreadId", id)
+    if count_of(db, """
+        SELECT COUNT(*) FROM orchestration_v2_projection_subagents AS task JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = task.thread_id
+        WHERE task.origin = 'app_owned' AND task.status IN ('pending', 'running', 'waiting') AND json_extract(thread.payload_json, '$$.lineage.rootThreadId') = ?
+        """, root)? >= ROOT_TASKS { refuse("$ROOT_TASKS delegated tasks are already running below this conversation. Wait for some to finish, or cancel some.")? }
+    let task = delegated_id(tx.command)
+    let child = task_part("thread", tx.command)
+    let item = task_part("turn-item", tx.command)
+    let node = run.str_or("rootNodeId", "")
+    let prompt = c.str_or("task", "")
+    let model = c.copy_at("modelSelection") ?? .Null
+    let instance = model.str_or("instanceId", "")
+    let driver = driver_of(db, setup, instance)?
+    let title = c.copy_at("title") ?? J.Null
+    let strategy = c.copy_at("workspaceStrategy") ?? J.Null
+    let own_folder = strategy.is_str("type", "worktree")
+    let at: J = .Str(tx.now.clone())
+    let made = new_thread(obj([("createdBy", .Str("agent")), ("creationSource", .Str("mcp")), ("projectId", parent.copy_at("projectId") ?? .Null),
+        ("title", .Str(c.str_at("title") ?? std.text.join(std.text.split_whitespace(prompt), " "))), ("modelSelection", model.clone()), ("runtimeMode", c.copy_at("runtimeMode") ?? .Null), ("interactionMode", c.copy_at("interactionMode") ?? .Null),
+        ("branch", if own_folder { .Null } else { parent.copy_at("branch") ?? .Null }), ("worktreePath", if own_folder { .Null } else { parent.copy_at("worktreePath") ?? .Null })]), child, tx.now)
+    made.set("lineage", obj([("parentThreadId", .Str(id.clone())), ("relationshipToParent", .Str("subagent")), ("rootThreadId", .Str(root))]))
+    made.set("forkedFrom", obj([("type", .Str("node")), ("nodeId", .Str(task.clone()))]))
+    emit(db, mut tx, child, "thread.created", instance_of(made), made)?
+    let about = About { run: name.clone(), node: task.clone(), driver: driver.clone(), instance: instance.clone() }
+    emit(db, mut tx, id, "node.updated", about, obj([("id", .Str(task.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("parentNodeId", .Str(node.clone())),
+        ("rootNodeId", .Str(node.clone())), ("kind", .Str("subagent")), ("status", .Str("running")), ("countsForRun", .Bool(false)), ("providerThreadId", .Null), ("providerTurnId", .Null),
+        ("nativeItemRef", .Null), ("runtimeRequestId", .Null), ("checkpointScopeId", .Null), ("startedAt", at.clone()), ("completedAt", .Null)]))?
+    emit(db, mut tx, id, "subagent.updated", about, obj([("id", .Str(task.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("parentNodeId", .Str(node.clone())),
+        ("origin", .Str("app_owned")), ("createdBy", .Str("agent")), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())), ("providerThreadId", .Null),
+        ("childThreadId", .Str(child.clone())), ("nativeTaskRef", .Null), ("prompt", .Str(prompt.clone())), ("title", title.clone()), ("model", model.copy_at("model") ?? .Null),
+        ("modelSelection", model.clone()), ("completionWake", .Str(if c.is_str("mode", "wait") { "settled_only" } else { "always" })), ("status", .Str("running")), ("result", .Null),
+        ("startedAt", at.clone()), ("completedAt", .Null), ("updatedAt", at.clone())]))?
+    emit(db, mut tx, id, "turn-item.updated", about, obj([("id", .Str(item.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("nodeId", .Str(task.clone())),
+        ("providerThreadId", run.copy_at("providerThreadId") ?? .Null), ("providerTurnId", if turn is .Some(t) { t.copy_at("id") ?? J.Null } else { J.Null }), ("nativeItemRef", .Null), ("parentItemId", .Null),
+        ("ordinal", J.int(0)), ("status", .Str("running")), ("title", title), ("startedAt", at.clone()), ("completedAt", .Null), ("updatedAt", at), ("type", .Str("subagent")),
+        ("subagentId", .Str(task)), ("origin", .Str("app_owned")), ("driver", .Str(driver)), ("providerInstanceId", .Str(instance.clone())), ("childThreadId", .Str(child.clone())),
+        ("prompt", .Str(prompt.clone())), ("result", .Null)]))?
+    let first = obj([("type", .Str("message.dispatch")), ("commandId", .Str(tx.command.clone())), ("threadId", .Str(child.clone())), ("messageId", .Str(task_part("message", tx.command))),
+        ("text", .Str(prompt)), ("attachments", .Arr([])), ("createdBy", .Str("agent")), ("creationSource", .Str("mcp")), ("senderThreadId", .Str(id.clone()))])
+    if own_folder { first.set("dispatchMode", obj([("type", .Str("defer_start")), ("workspaceStrategy", strategy.clone())])) }
+    dispatch_message(db, setup, mut tx, first, child)?
+    let started = record(db, "runs", child, "ordinal = 1", [])? ?? J.Null
+    note_transfer(db, mut tx, child, "subagent_spawn", id, child, source_point(db, id, run, item)?, run.str_or("providerInstanceId", ""), instance, started)?
+    if own_folder { tx.preparations.push(Preparation { command: tx.command.clone(), thread: child, run: started.str_or("id", ""), strategy }) }
+}
+
+fn is_task_over(task: J) -> bool { is_over(task.str_or("status", "")) }
+fn delivery_of(task: J) -> str { (task.copy_at("completionDelivery") ?? J.Null).str_or("state", "") }
+
+fn put_task(db: sqlite.Db, mut tx: Tx, task: J, changes: Vec<(str, J)>) -> J needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let next = with(task, changes)
+    next.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, task.str_or("threadId", ""), "subagent.updated", about_task(task), next.clone())?
+    next
+}
+
+fn delivered_as(state: str, observer: str = "") -> J { obj([("state", .Str(state.clone())), ("observedByRunId", if observer.is_empty() { .Null } else { .Str(observer.clone()) })]) }
+
+fn own_task(db: sqlite.Db, c: J, id: str) -> J needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let _ = live_thread(db, id)?
+    let name = c.str_or("taskId", "")
+    record(db, "subagents", id, "subagent_id = ?2 AND origin = 'app_owned'", [.Text(name.clone())])? ?? fail Refusal.Reason { message: "No delegated task with id $name exists on thread $id." }
+}
+
+/// Stops what a thread does and every task it gave out. What the user typed there stays queued.
+fn stop_tree(db: sqlite.Db, mut tx: Tx, id: str, reason: str, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for thread in tasks_below(db, id)? {
+        for w in waiting_runs(db, thread)? { if !w.message.is_str("createdBy", "user") { drop_queued(db, mut tx, thread, w.run)? } }
+        if active_run(db, thread)? is .Some(run) { if !is_stopping(db, run.str_or("id", ""))? { stop_run(db, mut tx, thread, run, .Some(reason.clone()), by)? } }
+        for task in records(db, "subagents", thread, "origin = 'app_owned' AND $OPEN", [])? { let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])? }
+    }
+}
+
+fn drop_queued(db: sqlite.Db, mut tx: Tx, id: str, run: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let node = record(db, "nodes", id, "node_id = ?2", [.Text(run.str_or("rootNodeId", ""))])? ?? J.Null
+    let attempt = record(db, "run_attempts", id, "attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+    drop_waiting(db, mut tx, id, run, attempt, node)?
+}
+
+/// `delegated_task.cancel`. One that is over already is only not reported any more.
+fn cancel_task(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let task = own_task(db, c, id)?
+    let child = task.str_or("childThreadId", "")
+    let run = active_run(db, child)? ?? J.Null
+    if is_task_over(task) && run.is_null() { return acknowledge(db, mut tx, task, "disposed", "")? }
+    if run.is_null() && waiting_runs(db, child)?.len() == 0 { refuse("Delegated task ${task.str_or("id", "")} has no interruptible child run.")? }
+    if is_task_over(task) { acknowledge(db, mut tx, task, "disposed", "")? } else {
+        let _ = put_task(db, mut tx, task, [("cancelledRunId", run.copy_at("id") ?? .Null), ("completionDelivery", delivered_as("disposed"))])?
+    }
+    stop_tree(db, mut tx, child, c.str_at("reason") ?? STOPPED_BY_AGENT, c.copy_at("stoppedBy") ?? .Null)?
+}
+
+/// Ends the tasks of a run that is stopped, and keeps their results from starting anything.
+fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let name = run.str_or("id", "")
+    let given = records(db, "subagents", id, "run_id = ?2 AND origin = 'app_owned'", [.Text(name.clone())])?
+    if given.len() == 0 { return }
+    let now_run = record(db, "runs", id, "run_id = ?2", [.Text(name)])? ?? run.clone()
+    let cohort = now_run.copy_at("delegatedCompletion") ?? J.Null
+    if queued_wake(db, id, cohort)? is .Some(waiting) { drop_queued(db, mut tx, id, waiting)? }
+    emit(db, mut tx, id, "run.updated", about_run(run, ""), with(now_run, [("delegatedCompletion", obj([("disposition", .Str("stopped")), ("nextGeneration", J.int(cohort.int_at("nextGeneration") ?? 1)), ("delivery", .Null)]))]))?
+    for task in given {
+        if delivery_of(task) is "acknowledged" | "delivered" | "disposed" { continue }
+        let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])?
+        if !is_task_over(task) { stop_tree(db, mut tx, task.str_or("childThreadId", ""), "Stopped with the run that delegated this task", by)? }
+    }
+}
+
+/// The run that waits to tell the parent of results, if it has not begun.
+fn queued_wake(db: sqlite.Db, id: str, cohort: J) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let .Some(.Str(message)) = cohort.path("delivery", "messageId") else { return .None }
+    record(db, "runs", id, "status = 'queued' AND json_extract(payload_json, '$.userMessageId') = ?2", [.Text(message.clone())])?
+}
+
+/// Takes a task out of what its parent will be told.
+fn acknowledge(db: sqlite.Db, mut tx: Tx, task: J, state: str, observer: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let before = delivery_of(task)
+    if before == state || before == "disposed" { return }
+    let next = put_task(db, mut tx, task, [("completionDelivery", delivered_as(state, observer))])?
+    if before != "claimed" { return }
+    let id = task.str_or("threadId", "")
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(task.str_or("runId", ""))])? ?? J.Null
+    let cohort = run.copy_at("delegatedCompletion") ?? J.Null
+    let .Some(waiting) = queued_wake(db, id, cohort)? else { return }
+    let delivery = cohort.copy_at("delivery") ?? J.Null
+    let left: Vec<str> = []
+    for t in names_in(delivery) { if !next.is_str("id", t) { left.push(t.clone()) } }
+    if left.len() == 0 {
+        drop_queued(db, mut tx, id, waiting)?
+        delivery = .Null
+    } else {
+        delivery.set("taskIds", names_json(left))
+        retell(db, mut tx, id, waiting, run, delivery)?
+    }
+    cohort.set("delivery", move delivery)
+    emit(db, mut tx, id, "run.updated", about_run(run, ""), with(run, [("delegatedCompletion", cohort)]))?
+}
+
+fn names_in(delivery: J) -> Vec<str> {
+    let out: Vec<str> = []
+    if delivery.get("taskIds") is .Some(.Arr(list)) { for x in list { if x is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+fn names_json(names: Vec<str>) -> J { .Arr(names.map({ s => J.Str(s.clone()) })) }
+
+/// Writes a waiting wake anew after the tasks it tells of changed.
+fn retell(db: sqlite.Db, mut tx: Tx, id: str, waiting: J, parent_run: J, delivery: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let message = record(db, "messages", id, "message_id = ?2", [.Text(waiting.str_or("userMessageId", ""))])? ?? J.Null
+    if message.is_null() { return }
+    let tasks = tasks_named(db, id, names_in(delivery))?
+    let next = with(message, [("text", .Str(wake_text(tasks))), ("notification", wake_notice(tasks)), ("delegatedCompletion", wake_of(parent_run, delivery)), ("updatedAt", .Str(tx.now.clone()))])
+    emit(db, mut tx, id, "message.updated", about_run(waiting, waiting.str_or("rootNodeId", "")), next)?
+}
+
+fn wake_of(parent_run: J, delivery: J) -> J {
+    obj([("parentRunId", parent_run.copy_at("id") ?? .Null), ("generation", delivery.copy_at("generation") ?? .Null), ("taskIds", delivery.copy_at("taskIds") ?? .Arr([]))])
+}
+
+fn tasks_named(db: sqlite.Db, id: str, names: Vec<str>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    for name in names { if record(db, "subagents", id, "subagent_id = ?2", [.Text(name.clone())])? is .Some(t) { out.push(t.clone()) } }
+    out
+}
+
+fn one_line(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+/// What the parent's agent reads.
+fn wake_text(tasks: Vec<J>) -> str {
+    let left = RESULT_BYTES
+    let out: Vec<str> = []
+    for t in tasks {
+        let title = one_line(t.str_or("title", ""))
+        let id = t.str_or("id", "")
+        let label = "Delegated task ${if title.is_empty() { "" } else { "\"$title\" " }}[${t.str_or("status", "")}] in child thread ${t.str_or("childThreadId", "")} (…${id[id.len() - std.num.min(id.len(), 4u64)..]})"
+        let told = "$label:\n${t.str_or("result", "")}"
+        if !t.lacks("result") && told.len() <= left {
+            left -= told.len()
+            out.push(told)
+        } else { out.push("$label. Use task_status with taskId $id to read the result.") }
+    }
+    std.text.join(out, "\n\n")
+}
+
+fn task_label(t: J) -> str {
+    let line = opening_line(if t.str_or("title", "").trim().is_empty() { t.str_or("prompt", "") } else { t.str_or("title", "") })
+    if std.text.char_count(line) <= 80 { return line }
+    "${line[0..line.floor_char_boundary(76)]}…"
+}
+
+/// What the user reads of it in the transcript.
+fn wake_notice(tasks: Vec<J>) -> J {
+    let ids: Vec<str> = tasks.map({ t => t.str_or("id", "") })
+    let source = obj([("kind", .Str("delegated_task")), ("taskIds", names_json(ids))])
+    if tasks.len() == 1 { source.set("childThreadId", tasks[0].copy_at("childThreadId") ?? .Null) }
+    let failed = tasks.any({ t => t.is_str("status", "failed") })
+    let stopped = tasks.any({ t => t.is_str("status", "cancelled") || t.is_str("status", "interrupted") })
+    let outcome = if failed { "failed" } else if stopped { "cancelled" } else { "completed" }
+    let verb = if failed { "failed" } else if stopped { "stopped" } else { "finished" }
+    let labels: Vec<str> = tasks.map({ t => task_label(t) })
+    let summary = if tasks.len() == 1 { "Delegated task \"${labels[0]}\" $verb" }
+        else if !failed && !stopped { "${tasks.len()} delegated tasks finished: ${std.text.join(labels, ", ")}" }
+        else {
+            let parts: Vec<str> = []
+            for i in 0..tasks.len() { parts.push("\"${labels[i]}\" ${match tasks[i].str_or("status", "") { "completed" => "finished", "failed" => "failed", _ => "stopped" }}") }
+            "${tasks.len()} delegated tasks: ${std.text.join(parts, ", ")}"
+        }
+    obj([("source", source), ("outcome", .Str(outcome)), ("summary", .Str(summary))])
+}
+
+/// How a child thread's work ended, once nothing there runs or is about to: the run that says so.
+fn child_end(db: sqlite.Db, child: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    if active_run(db, child)?.is_some() || has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'queued' AND COALESCE(json_extract(payload_json, '$$.queueHeld'), 0) = 0
+        UNION ALL SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND origin = 'app_owned'
+          AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')
+        """, [.Text(child.clone())])? { return .None }
+    let found = parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
+        ORDER BY json_extract(payload_json, '$$.startedAt') IS NULL, completed_at DESC, ordinal DESC LIMIT 1
+        """, [.Text(child.clone())])?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+/// What a run has to say: its last words, or why it has none. And the transcript row of the words.
+pub fn run_result(db: sqlite.Db, id: str, run: J) -> (str, Option<str>) needs { sqlite.Raw } fails { ReadError } {
+    let status = run.str_or("status", "")
+    let mine: Vec<sqlite.Val> = [.Text(run.str_or("id", ""))]
+    let text = ""
+    let row: Option<str> = .None
+    if record(db, "turn_items", id, "run_id = ?2 AND type = 'assistant_message' AND TRIM(json_extract(payload_json, '$.text')) <> ''", mine)? is .Some(item) {
+        text = item.str_or("text", "")
+        row = item.str_at("id")
+    }
+    if status == "completed" { return (if text.is_empty() { "Child task completed without a final message." } else { text }, row) }
+    let why = ""
+    for item in records(db, "turn_items", id, "run_id = ?2 AND type IN ('error', 'run_interrupt_result', 'run_interrupt_request')", mine)? {
+        let said = if item.is_str("type", "error") { (item.copy_at("failure") ?? J.Null).str_or("message", "") } else { item.str_or("message", "") }
+        if !said.is_empty() && (why.is_empty() || item.is_str("type", "error")) { why = said }
+    }
+    let parts: Vec<str> = ["Child task ended with status $status."]
+    if !why.is_empty() { parts.push(why) }
+    if !text.is_empty() { parts.push("Last message before it ended:\n$text") }
+    (std.text.join(parts, "\n\n"), row)
+}
+
+/// Records in the parent that a task is over. What the parent is told follows in [[deliver]].
+fn complete_task(db: sqlite.Db, mut tx: Tx, parent: J, task: J, run: J, given: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let id = task.str_or("threadId", "")
+    let child = task.str_or("childThreadId", "")
+    let (words, row) = if given.is_empty() { run_result(db, child, run)? } else { (given.clone(), Option<str>.None) }
+    let status = if run.is_null() || run.is_str("status", "rolled_back") { "cancelled" } else { run.str_or("status", "") }
+    if status == "completed" && task.str_at("cancelledRunId") is .Some(r) && run.is_str("id", r) { status = "interrupted" }
+    let over: Vec<(str, J)> = [("status", J.Str(status)), ("completedAt", J.Str(tx.now.clone()))]
+    let fields = over.clone()
+    fields.push(("result", .Str(words.clone())))
+    fields.push(("providerThreadId", run.copy_at("providerThreadId") ?? .Null))
+    if delivery_of(task).is_empty() { fields.push(("completionDelivery", delivered_as("pending"))) }
+    let _ = put_task(db, mut tx, task, fields)?
+    let about = about_task(task)
+    for n in records(db, "nodes", id, "node_id = ?2", [.Text(task.str_or("id", ""))])? {
+        let ended = with(n, over)
+        ended.set("providerThreadId", run.copy_at("providerThreadId") ?? .Null)
+        emit(db, mut tx, id, "node.updated", about, move ended)?
+    }
+    for i in records(db, "turn_items", id, "node_id = ?2 AND type = 'subagent'", [.Text(task.str_or("id", ""))])? {
+        let ended = with(i, over)
+        ended.set("result", .Str(words.clone()))
+        ended.set("updatedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "turn-item.updated", about, move ended)?
+    }
+    if run.is_null() { return }
+    let owner = record(db, "runs", id, "run_id = ?2", [.Text(task.str_or("runId", ""))])? ?? J.Null
+    note_transfer(db, mut tx, id, "subagent_result", child, id, source_point(db, child, run, row ?? "")?, run.str_or("providerInstanceId", ""), owner.str_or("providerInstanceId", parent.str_or("providerInstanceId", "")), owner)?
+}
+
+/// Puts a finished child away and ends its process, as the user would by settling it.
+fn put_away(db: sqlite.Db, mut tx: Tx, child: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let thread = read_thread(db, child)? ?? J.Null
+    if thread.is_null() || !thread.lacks("settledOverride") || !thread.lacks("archivedAt") || !thread.lacks("autoSettleDisabledAt") || settle_blocker(db, thread, child)?.is_some() { return }
+    let settle = obj([("type", .Str("thread.settle")), ("commandId", .Str(tx.command.clone())), ("threadId", .Str(child.clone()))])
+    try { change_thread(db, mut tx, settle, "thread.settle", child)? } catch {
+        ReadError.Store { message } => fail ReadError.Store { message: message.clone() }
+        // It stays in the list, which does no harm.
+        _ => {}
+    }
+}
+
+/// Settles which wakes have reached the agent, then tells it of results it has not heard of: in one
+/// message for each run that gave out the tasks.
+fn deliver(db: sqlite.Db, setup: Setup, mut tx: Tx, parent: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    for run in records(db, "runs", id, "json_extract(payload_json, '$.delegatedCompletion.delivery.messageId') IS NOT NULL", [])? {
+        let cohort = run.copy_at("delegatedCompletion") ?? J.Null
+        if queued_wake(db, id, cohort)?.is_some() { continue }
+        let delivery = cohort.copy_at("delivery") ?? J.Null
+        let wake = record(db, "runs", id, "json_extract(payload_json, '$.userMessageId') = ?2", [.Text(delivery.str_or("messageId", ""))])? ?? J.Null
+        // One the user took out of the queue is not sent again.
+        let state = if wake.is_null() || (wake.is_str("status", "cancelled") && wake.lacks("startedAt")) { "disposed" } else { "delivered" }
+        for task in tasks_named(db, id, names_in(delivery))? { if delivery_of(task) == "claimed" { let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as(state))])? } }
+        cohort.set("delivery", .Null)
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), with(run, [("delegatedCompletion", cohort)]))?
+    }
+    let owners: Vec<str> = []
+    for task in records(db, "subagents", id, "origin = 'app_owned' AND completion_delivery_state = 'pending' AND $OVER", [])? {
+        let run = task.str_or("runId", "")
+        if !owners.contains(run) { owners.push(run) }
+    }
+    for name in owners {
+        let run = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? J.Null
+        let status = run.str_or("status", "")
+        let cohort = run.copy_at("delegatedCompletion") ?? obj([("disposition", .Str("open")), ("nextGeneration", J.int(1)), ("delivery", .Null)])
+        let unwanted = run.is_null() || !parent.lacks("archivedAt") || !cohort.is_str("disposition", "open") || status is "interrupted" | "cancelled" | "rolled_back"
+        let live = is_active_run(status)
+        let told: Vec<str> = []
+        for task in records(db, "subagents", id, "run_id = ?2 AND origin = 'app_owned' AND completion_delivery_state = 'pending' AND $OVER", [.Text(name.clone())])? {
+            // A call that waits for the task gives its result to the turn that made it.
+            if !unwanted && live && !task.is_str("completionWake", "always") { continue }
+            let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as(if unwanted { "disposed" } else { "claimed" }))])?
+            if !unwanted { told.push(task.str_or("id", "")) }
+        }
+        if told.len() == 0 { continue }
+        let waiting = queued_wake(db, id, cohort)?
+        let delivery = cohort.copy_at("delivery") ?? J.Null
+        if waiting is .Some(w) {
+            let all = names_in(delivery)
+            all.append_cloned(told)
+            delivery.set("taskIds", names_json(all))
+            retell(db, mut tx, id, w, run, delivery)?
+        } else {
+            let generation = cohort.int_at("nextGeneration") ?? 1
+            let count = count_of(db, "SELECT COUNT(*) FROM orchestration_v2_projection_messages WHERE thread_id = ?", id)?
+            delivery = obj([("generation", J.int(generation)), ("messageId", .Str(join_id("message:thread", [id.clone(), "ordinal", "${count + 1}", uuid4()?]))), ("taskIds", names_json(told))])
+            cohort.set("nextGeneration", J.int(generation + 1))
+        }
+        cohort.set("delivery", delivery.clone())
+        let kept = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? run.clone()
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), with(kept, [("delegatedCompletion", cohort)]))?
+        if waiting.is_some() { continue }
+        let tasks = tasks_named(db, id, told)?
+        wake(db, setup, mut tx, id, "server:delegated-completion:${delivery.str_or("messageId", "")}", obj([("messageId", delivery.copy_at("messageId") ?? .Null), ("text", .Str(wake_text(tasks))),
+            ("notification", wake_notice(tasks)), ("delegatedCompletion", wake_of(run, delivery))]))?
+    }
+}
+
+/// Sends a thread a message of the server's own: at once when it is idle, else after its turn.
+fn wake(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str, command: str, message: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    tx.command = command.clone()
+    dispatch_message(db, setup, mut tx, with(message, [("type", .Str("message.dispatch")), ("commandId", .Str(command.clone())), ("threadId", .Str(id.clone())), ("attachments", .Arr([])),
+        ("createdBy", .Str("agent")), ("creationSource", .Str("server")), ("dispatchMode", obj([("type", .Str("queue_after_active"))]))]), id)?
+}
+
+fn question_message(parent: str, request: str) -> str { join_id("message:delegated-task-question", [parent.clone(), request.clone()]) }
+
+/// Tells a parent that a task asks something, and takes back what was answered meanwhile.
+fn pass_questions(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let open: Vec<str> = []
+    for task in records(db, "subagents", id, "origin = 'app_owned' AND $OPEN", [])? {
+        let child = task.str_or("childThreadId", "")
+        for request in records(db, "runtime_requests", child, "status = 'pending' AND kind = 'user_input'", [])? {
+            let name = request.str_or("id", "")
+            let message = question_message(id, name)
+            open.push(message.clone())
+            if delivery_of(task) == "disposed" || has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?", [.Text(message.clone())])? { continue }
+            let run = record(db, "runs", id, "run_id = ?2", [.Text(task.str_or("runId", ""))])? ?? J.Null
+            if !task.is_str("completionWake", "always") && is_active_run(run.str_or("status", "")) { continue }
+            let blocking = !(request.path("responseCapability", "type") is .Some(.Str(how)) && how == "message")
+            let state = if blocking { "is blocked on a question and cannot continue until it is answered" } else { "asked a question and is still working" }
+            let text = "Delegated task ${task.str_or("id", "")} $state. Read it with t3_pending_request action read, threadId $child, and requestId $name. Answer it with action respond when the answer follows from the task or the user's instructions; otherwise ask the user, then answer it. If it is no longer pending, it was answered or dismissed."
+            let source = obj([("kind", .Str("delegated_task")), ("taskIds", names_json([task.str_or("id", "")])), ("childThreadId", .Str(child.clone()))])
+            wake(db, setup, mut tx, id, "server:delegated-task-question:${encode_part(id)}:${encode_part(name)}", obj([("messageId", .Str(message)), ("text", .Str(text)),
+                ("notification", obj([("source", source), ("outcome", .Str("updated")), ("summary", .Str("Delegated task \"${task_label(task)}\" has a question"))]))]))?
+        }
+    }
+    for run in records(db, "runs", id, "status = 'queued' AND json_extract(payload_json, '$.userMessageId') LIKE 'message:delegated-task-question:%'", [])? {
+        if !open.contains(run.str_or("userMessageId", "")) { drop_queued(db, mut tx, id, run)? }
+    }
+}
+
+/// Brings a parent and its tasks in step.
+fn tend(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let parent = read_thread(db, id)? ?? J.Null
+    if parent.is_null() || !parent.lacks("deletedAt") { return }
+    for task in records(db, "subagents", id, "origin = 'app_owned' AND $OPEN", [])? {
+        let child = task.str_or("childThreadId", "")
+        let thread = read_thread(db, child)? ?? J.Null
+        if thread.is_null() || !thread.lacks("deletedAt") { complete_task(db, mut tx, parent, task, .Null, "The child thread was deleted.")? } else if child_end(db, child)? is .Some(run) {
+            complete_task(db, mut tx, parent, task, run, "")?
+            put_away(db, mut tx, child)?
+        }
+    }
+    deliver(db, setup, mut tx, parent, id)?
+    if parent.lacks("archivedAt") { pass_questions(db, setup, mut tx, id)? }
+}
+
+/// The threads whose tasks a change in `streams` may concern; all of them when it is empty.
+fn parents_of(db: sqlite.Db, streams: Vec<str>) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<str> = []
+    let unfinished = "origin = 'app_owned' AND ($OPEN OR completion_delivery_state IN ('pending', 'claimed'))"
+    if streams.len() == 0 {
+        for r in rows(db, "SELECT DISTINCT thread_id FROM orchestration_v2_projection_subagents WHERE $unfinished", [])? { out.push(r[0].text()) }
+        return out
+    }
+    for s in streams {
+        for r in rows(db, "SELECT thread_id FROM orchestration_v2_projection_subagents WHERE child_thread_id = ?1 AND $unfinished UNION SELECT thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND $unfinished", [.Text(s.clone())])? {
+            if !out.contains(r[0].text()) { out.push(r[0].text()) }
+        }
+    }
+    out
+}
+
+/// What follows for delegated tasks from a change in these threads, or from a restart when there are
+/// none. The second value says what went wrong.
+fn follow_tasks(db: sqlite.Db, setup: Setup, streams: Vec<str>, ms: i64) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
+    let all = Tx.new("", ms)
+    let lost: Vec<str> = []
+    let parents = parents_of(db, streams) catch { e => return (all, ["$e"]) }
+    for id in parents {
+        let tx = Tx.new("", ms)
+        let done = try {
+            begin(db)?
+            tend(db, setup, mut tx, id)?
+            mark_projected(db, tx)?
+            commit(db)?
+        } catch {
+            Refusal.Reason { message } => { rollback(db); lost.push("$id: $message"); continue }
+            Refusal.Named { message, .. } => { rollback(db); lost.push("$id: $message"); continue }
+            e => { rollback(db); lost.push("$id: the database refused it"); continue }
+        }
+        absorb(mut all, move tx)
+    }
+    (all, lost)
+}
+
+/// The commands a thread sends about its own tasks.
+fn change_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    match kind {
+        "delegated_task.request" => request_task(db, setup, mut tx, c, id)?
+        "delegated_task.cancel" => cancel_task(db, mut tx, c, id)?
+        "delegated_task.acknowledge" => {
+            let task = own_task(db, c, id)?
+            if is_task_over(task) { acknowledge(db, mut tx, task, "acknowledged", c.str_or("runId", ""))? }
+        }
+        // The call that waited is gone, so the result comes as a message.
+        _ => {
+            let task = own_task(db, c, id)?
+            if !task.is_str("completionWake", "always") { let _ = put_task(db, mut tx, task, [("completionWake", .Str("always"))])? }
+        }
+    }
+}

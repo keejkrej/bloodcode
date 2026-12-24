@@ -1,0 +1,205 @@
+/// The Model Context Protocol over HTTP, as the official server speaks it: revision 2025-06-18 with
+/// sessions, which Codex and Claude Code use, and 2026-07-28 without. This file only reads requests
+/// and writes answers; what a tool does is decided elsewhere.
+namespace t3.tools
+
+/// A request to `/mcp`, without its socket.
+pub struct Ask {
+    pub method: str = "POST"
+    pub host: Option<str> = .None
+    pub origin: Option<str> = .None
+    pub authorization: Option<str> = .None
+    pub accept: Option<str> = .Some("application/json, text/event-stream")
+    pub session: Option<str> = .None
+    pub version: Option<str> = .None
+    pub method_header: Option<str> = .None
+    pub name_header: Option<str> = .None
+    /// Lists only the two tools that Codex must be able to call without its code mode.
+    pub direct: bool = false
+    pub body: str = ""
+}
+
+@derive(Eq, Show)
+pub struct Answer { pub status: u16, pub body: str = "", pub headers: Vec<(str, str)> = [] }
+
+/// A tool call that passed every check of the protocol.
+pub struct Call { pub caller: Caller, pub name: str, pub input: t3.orch.J, priv id: str, priv modern: bool }
+
+pub enum Step { Done(Answer), Call(Call) }
+
+const SESSION_VERSION: str = "2025-06-18"
+const MODERN_VERSION: str = "2026-07-28"
+const META: str = "io.modelcontextprotocol/"
+const NO_CREDENTIAL: str = r#"{"error":"invalid_mcp_credential","message":"A valid T3 Code MCP credential is required."}"#
+
+fn is_direct(tool: str) -> bool { tool == "t3_thread_wait" || tool == "delegate_task" }
+
+fn server_info() -> str { "{\"name\":\"T3 Code\",\"version\":\"${t3.rpc.SERVER_VERSION}\"}" }
+
+/// Whether a `Host` names this machine itself. A web page that points its own name at 127.0.0.1
+/// would send that name.
+priv fn is_local(host: str) -> bool {
+    let name = std.text.ascii_lower_str(host)
+    let colon: Option<u64> = try name.find(if name.starts_with("[") { "]:" } else { ":" })
+    if colon is .Some(i) { name = name[0..if name.starts_with("[") { i + 1 } else { i }].clone() }
+    name == "127.0.0.1" || name == "localhost" || name == "[::1]"
+}
+
+fn json_answer(status: u16, body: str) -> Answer { Answer { status, body: body.clone(), headers: [("content-type", "application/json")] } }
+
+/// The body of an error. Those the protocol layer itself finds carry the tag the original adds.
+fn error_body(id: str, code: i64, message: str, tag: str = "") -> str {
+    let extra = if tag.is_empty() { "" } else { ",\"_tag\":\"$tag\"" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${quoted(message)}$extra}}"
+}
+
+fn failed(status: u16, id: str, code: i64, message: str, tag: str = "") -> Step { .Done(json_answer(status, error_body(id, code, message, tag))) }
+
+fn sessioned(body: str) -> Answer { Answer { status: 200, body: body.clone(), headers: [("content-type", "application/json"), ("mcp-protocol-version", SESSION_VERSION)] } }
+
+fn result_of(id: str, result: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}\n" }
+
+fn unauthorized(known: bool) -> Step {
+    .Done(Answer { status: 401, body: NO_CREDENTIAL, headers: [("content-type", "application/json"), ("cache-control", "no-store"), ("www-authenticate", if known { "Bearer error=\"invalid_token\"" } else { "Bearer" })] })
+}
+
+/// Reads a request. `fresh` becomes the id of a session it opens.
+pub fn read_request(b: Toolbox, a: Ask, now: i64, fresh: str) -> Step {
+    // A browser always says where a page came from, and no agent is one.
+    if a.origin.is_some() || !is_local(a.host ?? "") { return .Done(Answer { status: 403 }) }
+    if a.method != "POST" && a.method != "DELETE" { return .Done(Answer { status: 405, headers: [("allow", "POST, DELETE")] }) }
+    let given = a.authorization ?? ""
+    let is_bearer = given.len() > 7 && std.text.ascii_lower_str(given[0..given.floor_char_boundary(7)].clone()) == "bearer "
+    if !is_bearer { return unauthorized(false) }
+    let token = given[7..].trim().clone()
+    let .Some(caller) = b.caller(token, now) else { return unauthorized(true) }
+    if a.method == "DELETE" {
+        let .Some(id) = a.session else { return failed(400, "null", -32600, "MCP-Session-Id header is required; send initialize to start a session", "InvalidRequest") }
+        if !knows_session(b, token, id) { return failed(404, "null", -32600, "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session") }
+        close_session(b, token, id)
+        return .Done(Answer { status: 204 })
+    }
+    let takes = std.text.ascii_lower_str(a.accept ?? "")
+    if !takes.contains("*/*") && !(takes.contains("application/json") && takes.contains("text/event-stream")) {
+        return failed(406, "null", -32600, "Accept header must include both application/json and text/event-stream")
+    }
+    let parsed: Option<t3.orch.J> = try t3.orch.J.parse(a.body)
+    let .Some(message) = parsed else { return failed(200, "null", -32700, "Parse error", "ParseError") }
+    if message is .Arr(_) { return failed(400, "null", -32600, "JSON-RPC batches are not supported; send each message in its own POST request", "InvalidRequest") }
+    if !(message is .Obj(_)) { return failed(400, "null", -32600, "Invalid Request", "InvalidRequest") }
+    let id = match message.get("id") { .Some(v) => v.text(), .None => "" }
+    let shown = if id.is_empty() { "null" } else { id }
+    if message.get("id") is .Some(v) && !(v is .Str(_) || v is .Num(_)) { return failed(400, "null", -32600, "Invalid Request", "InvalidRequest") }
+    let method = message.str_or("method", "")
+    let params = message.copy_at("params") ?? t3.orch.J.Obj([])
+    if method == "initialize" {
+        if a.session is .Some(s) {
+            return if knows_session(b, token, s) { failed(400, shown, -32600, "initialize must not include an MCP-Session-Id header") } else { failed(404, shown, -32600, "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session") }
+        }
+        open_session(b, token, fresh)
+        let out = sessioned(result_of(shown, "{\"protocolVersion\":\"$SESSION_VERSION\",\"capabilities\":{\"tools\":{\"listChanged\":true}},\"serverInfo\":${server_info()}}"))
+        out.headers.push(("mcp-session-id", fresh.clone()))
+        return .Done(out)
+    }
+    if a.version is .Some(v) && v != SESSION_VERSION && v != MODERN_VERSION {
+        return .Done(json_answer(400, "{\"jsonrpc\":\"2.0\",\"id\":$shown,\"error\":{\"code\":-32600,\"message\":${quoted("Unsupported protocol version '$v'; supported versions: $SESSION_VERSION, $MODERN_VERSION")},\"data\":{\"supported\":[\"$SESSION_VERSION\",\"$MODERN_VERSION\"],\"requested\":${quoted(v)}}}}"))
+    }
+    let claimed = match params.path("_meta", "${META}protocolVersion") { .Some(v) => if v is .Str(s) { s.clone() } else { "" }, .None => "" }
+    let modern = a.version == .Some(MODERN_VERSION) || claimed == MODERN_VERSION
+    if modern && !id.is_empty() {
+        if modern_problem(a, params, claimed, method) is .Some((code, why)) { return failed(400, shown, code, why) }
+    } else if !modern {
+        let .Some(s) = a.session else { return failed(400, shown, -32600, "MCP-Session-Id header is required; send initialize to start a session", "InvalidRequest") }
+        if !knows_session(b, token, s) { return failed(404, shown, -32600, "Unknown or expired MCP-Session-Id; send initialize without an MCP-Session-Id header to start a new session") }
+    }
+    if id.is_empty() || method.is_empty() {
+        // Notifications, and answers to questions nobody here asks.
+        if method == "notifications/cancelled" && params.get("requestId") is .Some(r) { cancel_call(b, token, r.text()) }
+        return .Done(if modern { Answer { status: 202 } } else { Answer { status: 202, headers: [("mcp-protocol-version", SESSION_VERSION)] } })
+    }
+    match method {
+        "tools/call" => {
+            let name = params.str_or("name", "")
+            let schema: Option<str> = if a.direct && !is_direct(name) { .None } else { listing(name) }
+            let .Some(text) = schema else { return refused(modern, id, "Tool '$name' not found") }
+            let listed = t3.orch.J.stored(text).copy_at("inputSchema") ?? t3.orch.J.Null
+            match accept(listed, params.copy_at("arguments") ?? t3.orch.J.Obj([])) {
+                .Err(why) => refused(modern, id, "Invalid parameters for tool '$name': $why")
+                .Ok(input) => {
+                    let who = caller.clone()
+                    who.call = begin_call(b, token, id)
+                    .Call(Call { caller: who, name, input, id, modern })
+                }
+            }
+        }
+        "tools/list" => .Done(listed(modern, id, "\"tools\":${tool_list(a.direct)}"))
+        "ping" => .Done(plain(modern, id, "{}"))
+        "prompts/list" => .Done(listed(modern, id, "\"prompts\":[]"))
+        "resources/list" => .Done(listed(modern, id, "\"resources\":[]"))
+        "resources/templates/list" => .Done(listed(modern, id, "\"resourceTemplates\":[]"))
+        "logging/setLevel" => .Done(plain(modern, id, "{}"))
+        "server/discover" => if modern { .Done(listed(true, id, "\"supportedVersions\":[\"$SESSION_VERSION\",\"$MODERN_VERSION\"],\"capabilities\":{\"tools\":{\"listChanged\":true}}")) } else { unknown(modern, id, method) }
+        _ => unknown(modern, id, method)
+    }
+}
+
+fn unknown(modern: bool, id: str, method: str) -> Step {
+    if modern { failed(404, id, -32601, "Method not found: $method") } else { .Done(sessioned("${error_body(id, -32601, "Method not found: $method")}\n")) }
+}
+
+fn refused(modern: bool, id: str, why: str) -> Step {
+    if modern { failed(400, id, -32602, why) } else { .Done(sessioned("${error_body(id, -32602, why)}\n")) }
+}
+
+/// What the headers and the metadata of a request without a session must say, and do not.
+fn modern_problem(a: Ask, params: t3.orch.J, claimed: str, method: str) -> Option<(i64, str)> {
+    if !params.has("_meta") || claimed.is_empty() { return .Some((-32602, "Required request metadata is missing")) }
+    let .Some(version) = a.version else { return .Some((-32020, "MCP-Protocol-Version header is required")) }
+    if version != claimed { return .Some((-32020, "MCP-Protocol-Version header does not match request metadata")) }
+    if (a.method_header ?? "") != method { return .Some((-32020, "Mcp-Method header does not match request method")) }
+    if method == "tools/call" && (a.name_header ?? "") != params.str_or("name", "") { return .Some((-32020, "Mcp-Name header does not match request parameters")) }
+    if params.path("_meta", "${META}clientCapabilities") is .None { return .Some((-32602, "${META}clientCapabilities request metadata is required")) }
+    .None
+}
+
+/// The members a modern result starts with.
+fn modern_head() -> str { "\"_meta\":{\"${META}serverInfo\":${server_info()}},\"resultType\":\"complete\"" }
+
+fn plain(modern: bool, id: str, result: str) -> Answer {
+    if modern { json_answer(200, result_of(id, "{${modern_head()}}")) } else { sessioned(result_of(id, result)) }
+}
+
+fn listed(modern: bool, id: str, members: str) -> Answer {
+    if modern { json_answer(200, result_of(id, "{${modern_head()},\"ttlMs\":0,\"cacheScope\":\"private\",$members}")) } else { sessioned(result_of(id, "{$members}")) }
+}
+
+fn tool_list(direct: bool) -> str {
+    let out: Vec<str> = []
+    for name in TOOL_NAMES { if !direct || is_direct(name) { if listing(name) is .Some(text) { out.push(text) } } }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Why a tool could not do what was asked. `code` is for programs, `message` for the agent.
+@derive(Eq, Show)
+pub struct Failure { pub code: str, pub message: str }
+
+/// Writes what a tool answered.
+pub fn write_answer(c: Call, said: Result<t3.orch.J, Failure>) -> Answer {
+    let members = match said {
+        .Ok(value) => {
+            let text = value.text()
+            "\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"structuredContent\":$text"
+        }
+        .Err(f) => {
+            let text = "{\"_tag\":\"OrchestratorMcpFailure\",\"code\":${quoted(f.code)},\"message\":${quoted(f.message)}}"
+            "\"content\":[{\"type\":\"text\",\"text\":${quoted(text)}}],\"isError\":true"
+        }
+    }
+    let mark = if said is .Err(_) { "\"website.effect/toolError\":{\"kind\":\"failure\",\"tag\":\"OrchestratorMcpFailure\"}" } else { "" }
+    if c.modern {
+        let more = if mark.is_empty() { "" } else { ",$mark" }
+        return json_answer(200, result_of(c.id, "{\"_meta\":{\"${META}serverInfo\":${server_info()}$more},\"resultType\":\"complete\",$members}"))
+    }
+    let meta = if mark.is_empty() { "" } else { "\"_meta\":{$mark}," }
+    sessioned(result_of(c.id, "{$meta$members}"))
+}
