@@ -129,21 +129,7 @@ test "a lost inherited anchor resumes at its position in the whole fork" {
         // belongs to the fork, including all the way back to its first message.
         db.script("UPDATE orchestration_v2_projection_runs SET status='rolled_back' WHERE run_id='r'")?
         let _ = db.run("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id=?", [.Text(anchor.item.clone())])?
-        let next = opened.rest.cursor.clone()
-        let left = anchor.position
-        while next is .Some(cursor) {
-            let .Some(at) = read_place(cursor) else { assert false; return }
-            let page = read_history(db, "fork", Wish { place: at })?
-            let items = members(page, "items")
-            assert !items.is_empty() && items.len().to_i64() <= left
-            left -= items.len().to_i64()
-            for i in 0..items.len() {
-                assert items[i].is_str("sourceItemId", "i${left + 1 + i.to_i64()}")
-                assert items[i].is_str("visibility", "inherited") && !items[i].lacks("item")
-            }
-            next = page.str_at("nextCursor")
-        }
-        assert left == 0
+        check_fork_prefix(db, "fork", opened.rest.cursor ?? "", anchor.position)?
     }
 }
 
@@ -205,4 +191,78 @@ test "thread replay checks both event count and byte limits before loading paylo
         assert (thread_replay(db, "t", 129, 130)? ?? []).len() == 1
         assert thread_replay(db, "t", 129, 131)?.is_none()
     }
+}
+
+priv fn check_fork_prefix(db: sqlite.Db, thread: str, cursor: str, expected: i64) needs { sqlite.Raw } fails { ReadError } {
+    let next: Option<str> = .Some(cursor.clone())
+    let left = expected
+    while next is .Some(token) {
+        let .Some(at) = read_place(token) else { assert false; return }
+        let page = read_history(db, thread, Wish { place: at })?
+        let items = members(page, "items")
+        assert !items.is_empty() && items.len().to_i64() <= left
+        left -= items.len().to_i64()
+        for i in 0..items.len() {
+            assert items[i].is_str("sourceThreadId", "t") && items[i].is_str("sourceItemId", "i${left + 1 + i.to_i64()}")
+            assert items[i].is_str("visibility", "inherited") && !items[i].lacks("item")
+        }
+        next = page.str_at("nextCursor")
+    }
+    assert left == 0
+}
+
+test "a shifted fork prefix is read once with both legacy and current inherited cursors" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("shifted-prefix")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        long_turn(db)?
+        db.script(r#"
+            INSERT INTO orchestration_v2_turn_item_positions SELECT thread_id,turn_item_id,ordinal FROM orchestration_v2_projection_turn_items;
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json,fork_run_ids_json)
+              VALUES ('fork','p','','','','','','','{"id":"fork","forkedFrom":{"type":"run","threadId":"t","runId":"r"}}','["r"]'),
+                     ('child','p','','','','','','','{"id":"child","forkedFrom":{"type":"run","threadId":"fork","runId":"s"}}','["s"]');
+            INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+              VALUES ('s','fork',1,'','completed','','{"id":"s","ordinal":1,"status":"completed"}');
+            INSERT INTO orchestration_v2_projection_turn_items (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+              VALUES ('f1','fork','s',1,'reasoning','completed','','{"id":"f1","type":"reasoning"}'),
+                     ('f2','fork','s',2,'reasoning','completed','','{"id":"f2","type":"reasoning"}');
+        "#)?
+        let opened = read_snapshot(db, "child", .Opening { prompt: false })?
+        let cursor = opened.rest.cursor ?? ""
+        let .Some(anchor) = read_place(cursor) else { assert false; return }
+        assert anchor.thread == "t" && anchor.position > 2000 && anchor.inherited == .Some(anchor.position + 1)
+        let shown = members(opened.projection, "visibleTurnItems")
+        assert shown[0].is_str("sourceItemId", anchor.item) && shown[1].is_str("sourceItemId", "i${anchor.position + 2}")
+        assert shown[shown.len() - 2].is_str("sourceItemId", "f2")
+        let old = place_text(0, "t", anchor.item, anchor.position, .None)
+        // The two missing rows shifted all later rows down by two. A positional
+        // fallback alone would now include the opening's second row a second time.
+        let _ = db.run("DELETE FROM orchestration_v2_projection_turn_items WHERE thread_id='t' AND ordinal IN (?1,?2)",
+            [.Int(anchor.position), .Int(anchor.position + 1)])?
+        check_fork_prefix(db, "child", old, anchor.position - 1)?
+        // The persisted position wins even if a cursor has stale information.
+        check_fork_prefix(db, "child", place_text(0, "t", anchor.item, anchor.position, .None, .Some(1)), anchor.position - 1)?
+        let _ = db.run("DELETE FROM orchestration_v2_turn_item_positions WHERE thread_id='t' AND turn_item_id=?", [.Text(anchor.item.clone())])?
+        check_fork_prefix(db, "child", cursor, anchor.position - 1)?
+        let all = visible_rows(db, read_local(db, "child")?, [])?
+        let unrelated = Place { thread: "other", item: "i1", position: 0, ordinal: .None, inherited: .Some(700) }
+        assert inherited_end(db, all, unrelated)?.is_none()
+        let from_fork = Place { thread: "fork", item: "gone", position: 0, ordinal: .None, inherited: .Some(1) }
+        let .Some(end) = inherited_end(db, all, from_fork)? else { assert false; return }
+        assert all[end - 1].source_item == "f1" && all[end].source_item == "f2"
+    }
+}
+
+test "an inherited cursor remains readable at the protocol length limit" {
+    let item = "x".repeat(3034)
+    let cursor = place_text(1, "t", item, 0, .None, .Some(123456))
+    assert cursor.len() == CURSOR_LIMIT
+    let .Some(at) = read_place(cursor) else { assert false; return }
+    assert at.item == item && at.inherited.is_none() && at.ordinal.is_none()
+    assert read_place("${cursor}x").is_none()
 }
