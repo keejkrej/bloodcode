@@ -52,7 +52,7 @@ keybindings, palette, model menu, light look.
 
 | Size | Bytes | Compressed |
 | --- | --- | --- |
-| `app.wasm` | 6,702,138 | 2,407,614 |
+| `app.wasm` | 6,784,356 | 2,438,288 |
 | Scripts | 75,382 | 27,641 |
 
 ## Not checked
