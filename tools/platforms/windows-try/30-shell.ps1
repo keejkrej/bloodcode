@@ -39,6 +39,7 @@ Remove-Item "$Out\secrets-check.*" -ErrorAction SilentlyContinue
 
 # ---- The app's own check in a window that is seen, with the demo's data
 $shots = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'self-test')).FullName
+Save-Screen "$shots\drop.png" # The file it lets go over the window.
 $env:BLOODCODE_TEST_SEEN = '1'
 $p = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$shots`"", '--base-dir', "`"$Out\home\self-test`"" -PassThru -RedirectStandardOutput "$Out\self-test.out" -RedirectStandardError "$Out\self-test.log"
 $null = $p.Handle
@@ -49,6 +50,17 @@ $p.WaitForExit()
 $told = @(Get-Content -LiteralPath "$Out\self-test.log")
 $told | Write-Output
 Say "the self-test: $(@($told -match '^ok ').Count) points" ($p.ExitCode -eq 0 -and @($told -match '^ok ').Count -ge 18 -and -not ($told -match '^FAIL'))
+
+# On a computer in use it must not come into view.
+$quiet = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'home\unseen')).FullName
+$p = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$quiet`"", '--base-dir', "`"$quiet`"" -PassThru -RedirectStandardOutput "$Out\unseen.out" -RedirectStandardError "$Out\unseen.log"
+$null = $p.Handle
+Start-Sleep -Seconds 4
+Save-Screen "$Out\0-unseen.png"
+if (-not $p.WaitForExit(60000)) { $p.Kill() }
+$told = @(Get-Content -LiteralPath "$Out\unseen.log")
+$told | Select-Object -First 3
+Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok the window is out of sight'))
 
 # ---- The real window with its server
 $env:BLOODCODE_HOME = "$Out\home\real"
@@ -109,7 +121,7 @@ try {
   $user32::DwmGetWindowAttribute($h, 20, [ref]$dark, 4) | Out-Null
   Say 'its frame is dark in the dark' ($dark -eq 1)
   # HTMINBUTTON 8, HTMAXBUTTON 9, HTCLOSE 20, HTCAPTION 2, HTTOP 12, HTCLIENT 1
-  $parts = @(Get-Part $h ($in.W - 115) 26), (Get-Part $h ($in.W - 69) 26), (Get-Part $h ($in.W - 23) 26), (Get-Part $h ($in.W - 220) 26), (Get-Part $h ($in.W / 2) 1), (Get-Part $h ($in.W / 2) 300)
+  $parts = @((Get-Part $h ($in.W - 115) 26), (Get-Part $h ($in.W - 69) 26), (Get-Part $h ($in.W - 23) 26), (Get-Part $h ($in.W - 220) 26), (Get-Part $h ($in.W / 2) 1), (Get-Part $h ($in.W / 2) 300))
   Say "minimize, maximize, close, bar, edge and inside are where they belong: $parts" ("$parts" -eq '8 9 20 2 12 1')
   Move-Mouse $h ($in.W - 23) 26
   Save-Screen "$Out\2-close-hover.png"
