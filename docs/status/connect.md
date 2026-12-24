@@ -196,14 +196,15 @@ new `t3` for each. macOS's own frameworks are no way: Ed25519 is only in CryptoK
 
 ## Missing
 
-- `t3 connect mcp url`. It would print an address where other programs sign in to `/mcp` themselves. Our server has no
+- `t3 mcp url`. It would print an address where other programs sign in to `/mcp` themselves. Our server has no
   such sign-in: `/mcp` takes only its own agents, by a local name. The address would be of no use, so the command is refused.
   First needed: the OAuth sign-in for `/mcp` (area B4).
 - Tasks started by webhooks, and the check of the relay's signature on a delivery. Needed together: making such a task
   and showing its address, running it with what came in, accepting each delivery once, and the relay's signature.
 - T3 Connect on Windows. The server says that cloudflared is not supported there, so nothing half works. Needed, on a
-  Windows machine: the two downloads with the original's checksums, `cloudflared.exe` and `;` in `PATH`, no file mode, and above all
-  how to recognise a cloudflared that a crashed server left (`ledger.blood` uses `ps` and `/proc`). Two on one tunnel would share its visitors.
+  Windows machine: the two downloads with the original's checksums, `cloudflared.exe` and `;` in `PATH`, and no file mode.
+  A cloudflared that a crashed server left is already recognised there, by its number and its start to 100 ns, and ended (`ledger.blood`);
+  the original leaves it running. The test for it is part of the server's tests and ran on macOS; for Windows it was only built.
 - ML-DSA-65 keys. Blood cannot verify them, so ours never says it can. A relay that signed with nothing else would lock this server out.
 - Checks of a managed policy, the history behind "always on" advice, the hint about a Tailscale exit node, and traces of requests to the relay.
 - IPv6 for direct connections.
