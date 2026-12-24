@@ -15,6 +15,16 @@ const record = path.join(base, "userdata", "server-runtime.json");
 const env = { HOME: user, BLOODCODE_HOME: base, T3CODE_HOME: other, T3CODE_PORT: "1" };
 fs.mkdirSync(other);
 fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+const linked = path.join(root, "linked");
+fs.symlinkSync(other, linked, "dir");
+for (const [name, args, home] of [
+  ["home", [], linked],
+  ["base directory", ["--base-dir", linked], base],
+]) {
+  const child = start(binary, ["__service-launcher", ...args], { ...env, BLOODCODE_HOME: home });
+  check("service refuses a linked " + name + " before writing", !!await until(() => child.exitCode === 1)
+    && child.said.includes("Choose a separate Bloodcode home") && fs.readdirSync(other).length === 0);
+}
 const sentinel = randomBytes(32).toString("hex");
 fs.writeFileSync(path.join(base, "service.env"), [
   "BLOODCODE_HOST=127.0.0.1", "BLOODCODE_PORT=0", "BLOODCODE_HOME=" + other, "CHECK_PRIVATE=" + sentinel, "",
