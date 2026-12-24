@@ -233,8 +233,7 @@ Providers:
 - Threads of delegated work report failing MCP servers like any other. In the original they do not.
 - Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
 - Installing or updating a provider's program from T3 Code. It fails with a typed error.
-- For an account: `shadowHomePath` (such an instance is refused), `autoCompactWindow` and `idleCompaction`, and
-  anything that uses `usageAccess`, which is only kept.
+- For an account: `shadowHomePath` (such an instance is refused), `autoCompactWindow` and `idleCompaction`.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
 - A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that tells it as not delivered.
