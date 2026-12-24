@@ -54,27 +54,58 @@ fn is_same_site(req: http.Request) -> bool {
     origin_allowed(req.header("origin"), req.header("sec-fetch-site"), req.header("host"), req.header("x-forwarded-host"))
 }
 
-/// The session of a request's own credential.
-fn session_of(l: t3.rpc.Live, req: http.Request, now: i64) -> t3.auth.Session needs { sqlite.Raw } fails { t3.auth.Refusal } {
+/// The address a client signed to reach this request, without its query. A proxy in front of us
+/// ends the encryption and says so.
+fn signed_url(req: http.Request) -> str {
+    let https = req.header("x-forwarded-proto") == .Some("https")
+    let host = std.text.ascii_lower_str((req.header("host") ?? "").clone())
+    let usual = if https { ":443" } else { ":80" }
+    if host.ends_with(usual) { host = host[0..host.len() - usual.len()].clone() }
+    "${if https { "https" } else { "http" }}://$host${(try std.bytes.to_str(req.path())).ok() ?? "/"}"
+}
+
+fn check_request(req: http.Request, move proof: Option<str>, move thumbprint: Option<str>, move token: Option<str>, now: i64) -> t3.auth.Proof fails { t3.auth.Refusal } {
+    let given = proof ?? fail t3.auth.Refusal.BadProof(.InvalidProof)
+    t3.auth.check_proof(given, t3.auth.Signed { method: std.Name.name(req.method()), url: signed_url(req), thumbprint, token }, now)?
+}
+
+/// The session of a request's own credential. A key-bound one also needs a proof, used up here.
+fn session_of(l: t3.rpc.Live, req: http.Request, now: i64) -> t3.auth.Session needs { sqlite.Raw, std.sys.Fs } fails { t3.auth.Refusal } {
     let (token, source) = credential(l.setup, req) ?? fail t3.auth.Refusal.Missing
     if (source is .Cookie || source is .OldCookie) && !is_same_site(req) { fail t3.auth.Refusal.Invalid }
     let session = t3.auth.verify_session(l.db, l.key, token, now)?
-    if source is .Dpop { fail t3.auth.Refusal.ProofRequired }
+    match session.thumbprint {
+        .Some(key) => {
+            if !(source is .Dpop) { fail t3.auth.Refusal.BadProof(.InvalidProof) }
+            let proof = check_request(req, .Some((req.header("dpop") ?? "").clone()), .Some(key.clone()), .Some(token.clone()), now)?
+            t3.auth.spend_proof(l.setup.paths.secrets_dir, proof, now)?
+        }
+        .None => if source is .Dpop { fail t3.auth.Refusal.BadProof(.InvalidProof) }
+    }
     session
 }
 
-/// The session of an upgrade or media request, which may carry a ticket instead.
-fn socket_session(l: t3.rpc.Live, req: http.Request, query: str, use_for: str, now: i64) -> t3.auth.Session needs { sqlite.Raw } fails { t3.auth.Refusal } {
-    if param(query, "wsTicket") is .Some(ticket) { return t3.auth.verify_ticket(l.db, l.key, ticket, use_for, now)? }
+/// The session of an upgrade or media request, which may carry a ticket instead. A browser cannot
+/// set headers there, so the proof may be in the query too.
+fn socket_session(l: t3.rpc.Live, req: http.Request, query: str, use_for: str, now: i64) -> t3.auth.Session needs { sqlite.Raw, std.sys.Fs } fails { t3.auth.Refusal } {
+    if param(query, "wsTicket") is .Some(ticket) && !ticket.trim().is_empty() {
+        let (session, key) = t3.auth.verify_ticket(l.db, l.key, ticket, use_for, now)?
+        if key is .Some(_) {
+            let given: Option<str> = match req.header("dpop") { .Some(p) => .Some(p.clone()), .None => param(query, "dpop") }
+            let proof = check_request(req, move given, key, .Some(ticket.clone()), now)?
+            t3.auth.spend_proof(l.setup.paths.secrets_dir, proof, now)?
+        }
+        return session
+    }
     session_of(l, req, now)?
 }
 
 fn has_any(text: str, words: Vec<str>) -> bool { words.any({ w => text.contains(w) }) }
 
 /// What the sign-in list shows about a client, from its request.
-fn describe_client(setup: t3.rpc.Setup, req: http.Request) -> t3.auth.Client {
+fn describe_client(l: t3.rpc.Live, req: http.Request) -> t3.auth.Client {
     let agent = (req.header("user-agent") ?? "").trim().clone()
-    let c = t3.auth.Client { ip: client_address(setup, req.header("x-forwarded-for")) }
+    let c = t3.auth.Client { ip: client_address(l.door != 0 || l.setup.policy == "remote-reachable", req.header("x-forwarded-for")) }
     if agent.is_empty() { return c }
     let ua = std.text.ascii_lower_str(agent)
     c.device =
@@ -103,8 +134,8 @@ fn describe_client(setup: t3.rpc.Setup, req: http.Request) -> t3.auth.Client {
 
 /// Behind a loopback listener the peer is this machine or its proxy, and the proxy names the
 /// client last. Elsewhere pkg/http does not say who connected, and a client could lie, so none.
-fn client_address(setup: t3.rpc.Setup, forwarded: Option<str>) -> Option<str> {
-    if setup.policy == "remote-reachable" { return .None }
+fn client_address(open: bool, forwarded: Option<str>) -> Option<str> {
+    if open { return .None }
     let hops = std.text.split(forwarded ?? "", ",")
     let last = hops[hops.len() - 1].trim()
     let ip = after(last, "::ffff:") ?? last.clone()

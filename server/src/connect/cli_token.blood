@@ -1,0 +1,99 @@
+/// The CLI's sign-in: who may link this machine and give its tunnel back.
+namespace t3.connect
+
+/// Renewed this long before it ends.
+const RENEW_EARLY_MS: i64 = 300_000
+const SIGN_IN_WAIT_MS: u64 = 10_000
+/// Reasons the sign-in service may give that are safe to repeat.
+const KNOWN_REASONS: [str; 7] = ["invalid_grant", "invalid_client", "unauthorized_client", "unsupported_grant_type", "invalid_request", "invalid_scope", "access_denied"]
+
+pub struct CliToken { pub access: str, refresh: str, expires_ms: i64, pub identity: Option<str> }
+
+fn CliToken.json(t: CliToken) -> str {
+    let who = match t.identity { .Some(name) => ",\"identity\":${quoted(name)}", .None => "" }
+    "{\"accessToken\":${quoted(t.access)},\"refreshToken\":${quoted(t.refresh)},\"expiresAtEpochMs\":${t.expires_ms}$who}"
+}
+
+fn cli_token_in(text: str) -> Option<CliToken> {
+    let v = t3.config.parse(text) ?? return .None
+    .Some(CliToken { access: t3.config.get_str(v, "accessToken")?, refresh: t3.config.get_str(v, "refreshToken")?, expires_ms: t3.config.get_i64(v, "expiresAtEpochMs")?, identity: t3.config.get_str(v, "identity") })
+}
+
+fn form(fields: Vec<(str, str)>) -> str {
+    let body = ""
+    for (name, value) in fields {
+        body.push(if body.is_empty() { "$name=" } else { "&$name=" })
+        std.url.encode_form(mut body, value)
+    }
+    body
+}
+
+/// Posts a form to the sign-in service.
+fn post_form(url: str, fields: Vec<(str, str)>) -> Result<Answer, str> needs { http.Client } {
+    let request = http.ClientRequest.new(.Post, url).with_text_body(form(fields)).with_header("content-type", "application/x-www-form-urlencoded") catch { _ => return .Err("invalid request") }
+    exchange(move request, SIGN_IN_WAIT_MS)
+}
+
+/// The sign-in a token answer holds. A service that sends no new refresh token keeps `refresh`.
+fn granted(a: Answer, refresh: str, now: i64) -> Option<CliToken> {
+    let v = t3.config.parse(a.body) ?? return .None
+    let life = t3.config.get_i64(v, "expires_in")?
+    let identity: Option<str> = .None
+    if claims_unchecked(t3.config.get_str(v, "id_token") ?? "") is .Some(claims) {
+        for name in ["email", "preferred_username", "sub"] { if identity is .None { identity = given(claims, name) } }
+    }
+    .Some(CliToken { access: t3.config.get_str(v, "access_token")?, refresh: t3.config.get_str(v, "refresh_token") ?? refresh.clone(), expires_ms: now + life * 1000, identity })
+}
+
+fn renewal_failed(status: u16, body: str) -> Problem {
+    let final_word = status >= 400 && status < 500 && status != 408 && status != 429
+    if !final_word { return .SignIn { message: "Could not refresh the T3 Connect CLI credential.", login: false } }
+    let reason = t3.config.get_str(t3.config.parse(body) ?? .Null, "error") ?? ""
+    let named = false
+    for known in KNOWN_REASONS { if known == reason { named = true } }
+    .SignIn { message: "Could not refresh the T3 Connect CLI credential${if named { " (OAuth error: $reason)" } else { "" }}. Run `t3 connect login` to authorize again.", login: true }
+}
+
+/// The sign-in as it is stored, whether or not it still holds.
+pub fn stored_token(s: Secrets) -> Option<CliToken> needs { std.sys.Fs } fails { Problem } {
+    let text = s.get(CLI_TOKEN)? ?? return .None
+    .Some(cli_token_in(text) ?? fail Problem.SignIn { message: "Could not refresh the T3 Connect CLI credential.", login: false })
+}
+
+/// A sign-in that holds for some minutes more, renewed if need be. `None` when nobody signed in.
+/// Only one at a time: the service may accept a refresh token just once.
+pub fn Connect.token(c: Connect) -> Option<CliToken> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let done: Result<Option<CliToken>, Problem> = std.sync.Shared.with_mutex(c.renewing, |_| -> Result<Option<CliToken>, Problem> { try {
+        let token = stored_token(c.secrets)? ?? return .Ok(.None)
+        if token.expires_ms - RENEW_EARLY_MS > t3.config.now_ms() { return .Ok(.Some(token)) }
+        let service = sign_in()?
+        let answer = match post_form("${service.origin}/oauth/token", [("grant_type", "refresh_token"), ("refresh_token", token.refresh.clone()), ("client_id", service.client.clone())]) {
+            .Ok(a) => a
+            .Err(_) => fail Problem.SignIn { message: "Could not refresh the T3 Connect CLI credential.", login: false }
+        }
+        if answer.status < 200 || answer.status >= 300 { fail renewal_failed(answer.status, answer.body) }
+        let fresh = granted(answer, token.refresh, t3.config.now_ms()) ?? fail renewal_failed(0, "")
+        if fresh.identity is .None { fresh.identity = token.identity.clone() }
+        c.secrets.set(CLI_TOKEN, fresh.json())?
+        .Some(fresh)
+    } })
+    done?
+}
+
+test "a sign-in keeps the original's form" {
+    let text = r#"{"accessToken":"a","refreshToken":"r","expiresAtEpochMs":1800000000000,"identity":"someone@example.com"}"#
+    let token = cli_token_in(text) ?? return
+    assert token.json() == text
+    assert cli_token_in(r#"{"accessToken":"a"}"#) is .None
+}
+
+test "a form keeps its fields apart" {
+    assert form([("grant_type", "urn:x"), ("scope", "openid email"), ("code", "a&b=c+d")]) == "grant_type=urn%3Ax&scope=openid+email&code=a%26b%3Dc%2Bd"
+}
+
+test "only known reasons are repeated, and only final ones ask for a sign-in" {
+    assert renewal_failed(400, r#"{"error":"invalid_grant"}"#).message() == "Could not refresh the T3 Connect CLI credential (OAuth error: invalid_grant). Run `t3 connect login` to authorize again."
+    assert renewal_failed(400, r#"{"error":"secret stuff"}"#).message() == "Could not refresh the T3 Connect CLI credential. Run `t3 connect login` to authorize again."
+    assert renewal_failed(503, "").may_pass() && renewal_failed(429, "").may_pass()
+    assert !renewal_failed(401, "").may_pass()
+}

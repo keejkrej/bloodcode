@@ -1,0 +1,376 @@
+/// Tells the relay what the agents do, which is what the phone apps show and alert for.
+namespace t3.connect
+
+/// A finished run may go on a moment later, and a card may come back, so neither is told at once.
+const CONFIRM_MS: i64 = 5_000
+/// The relay calls a card out of date ten minutes after the last word on it.
+const HEARTBEAT_MS: i64 = 240_000
+const EVENTS_MS: i64 = 500
+const RETRY_MS: i64 = 60_000
+const NO_STATE: str = "null"
+
+/// Where activity goes. A credential is good for one link only.
+@derive(Eq)
+struct Route { url: str, issuer: str, credential: str }
+
+/// A card that waits for the user, and the time it was first shown with. Phones tell alerts apart
+/// by phase and time, so the time must not move while the wait is the same.
+struct Shows { identity: str, updated_at: str }
+
+/// A thread below another one that waits for the user.
+struct Child { top: str, alert: Option<(str, str)> }
+
+struct Failing { count: i64, due: i64 }
+
+/// What the relay was told, and what it is still owed. All of it belongs to one link and one thread.
+struct Activity {
+    route: Option<Route> = .None
+    /// What each thread was last shown as, apart from the time.
+    told: Map<str, str> = Map.new()
+    /// Working threads, and whether they are due for another word.
+    working: Map<str, bool> = Map.new()
+    waiting: Map<str, Shows> = Map.new()
+    children: Map<str, Child> = Map.new()
+    /// Removals and results that the relay has not confirmed. A file keeps them over a restart.
+    owed: Vec<str> = []
+    confirm: Map<str, i64> = Map.new()
+    /// Threads whose result waits for its confirmation.
+    held: Vec<str> = []
+    failing: Map<str, Failing> = Map.new()
+    queue: Vec<str> = []
+    /// The relay asked for a pause, which holds up every thread.
+    paused_until: i64 = 0
+    paused: Vec<str> = []
+    /// A credential that the relay turned down for good.
+    refused: Option<str> = .None
+    cursor: i64 = 0
+    started: i64
+}
+
+fn Activity.want(mut a: Activity, thread: str) { if !a.queue.contains(thread) { a.queue.push(thread.clone()) } }
+
+/// Drops what belongs to the link. The pause belongs to the environment, so it stays.
+fn Activity.reset(mut a: Activity) {
+    a.route = .None
+    a.told.clear()
+    a.working.clear()
+    a.waiting.clear()
+    a.confirm.clear()
+    a.held = []
+    a.failing.clear()
+}
+
+fn Activity.may_hold(a: Activity, thread: str) -> bool { a.owed.contains(thread) || (if a.told.lookup(thread) is .Some(t) { t != NO_STATE } else { false }) }
+
+fn Activity.let_go(mut a: Activity, thread: str) {
+    a.confirm.remove(thread)
+    a.held.retain(|h| h != thread)
+}
+
+/// Writes down that the relay is owed a word on `thread`, or that it got it.
+fn Activity.owe(mut a: Activity, s: Secrets, thread: str, owed: bool) needs { std.sys.Fs, std.sys.Random } {
+    if a.owed.contains(thread) == owed { return }
+    if owed { a.owed.push(thread.clone()) } else { a.owed.retain(|o| o != thread) }
+    let _ = try s.set(PENDING_REMOVALS, t3.orch.J.Arr(a.owed.map({ o => t3.orch.J.Str(o.clone()) })).text())
+}
+
+fn route_of(s: Secrets) -> Option<Route> needs { std.sys.Fs } {
+    let to = way(s)?
+    .Some(Route { issuer: s.find(RELAY_ISSUER) ?? to.url, url: to.url, credential: to.credential })
+}
+
+/// How a try to tell the relay went wrong.
+enum Untold { Lost(str), Refused, Slow(i64) }
+
+fn Connect.tell_activity(c: Connect, to: Route, thread: str, state: str) needs { std.sys.Clock, std.sys.Random, http.Client } fails { Untold } {
+    let secs = t3.config.now_ms() / 1000
+    let me = c.me() catch { e => fail Untold.Lost(e.message()) }
+    let proof = me.sign(ACTIVITY_PROOF, "{${c.head(to.issuer, secs, secs + 300)},\"environmentId\":${quoted(c.environment)},\"threadId\":${quoted(thread)},\"state\":$state}")
+    let request = http.ClientRequest.new(.Post, "${issuer_name(to.url)}/v1/environments/${escaped(c.environment)}/threads/${escaped(thread)}/agent-activity")
+    request = (move request).with_bearer(to.credential) catch { _ => fail Untold.Lost("The relay credential is not one.") }
+    let answer = match exchange((move request).with_json_body("{\"state\":$state,\"proof\":${quoted(proof)}}"), RELAY_TIMEOUT_MS) { .Ok(a) => a, .Err(why) => fail Untold.Lost(why) }
+    if answer.status >= 200 && answer.status < 300 { return }
+    let v = t3.config.parse(answer.body) ?? .Null
+    match t3.config.get_str(v, "_tag") ?? "" {
+        "RelayAuthInvalidError" => if t3.config.get_str(v, "reason") == .Some("not_authorized") { fail Untold.Refused }
+        "RelayAgentActivityPublishRateLimitedError" => fail Untold.Slow(std.num.min(std.num.max(t3.config.get_i64(v, "retryAfterSeconds") ?? 60, 1), 3600))
+        _ => {}
+    }
+    fail Untold.Lost(turned_down(answer, secs * 1000).message())
+}
+
+fn shell_of(db: sqlite.Db, thread: str) -> Option<t3.orch.J> needs { sqlite.Raw } fails { Untold } {
+    let found = t3.orch.read_shells_of(db, [thread.clone()]) catch { e => fail Untold.Lost("$e") }
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+/// The thread the user sees above `child`.
+fn top_of(db: sqlite.Db, child: t3.orch.J) -> Option<str> needs { sqlite.Raw } fails { Untold } {
+    let seen: Vec<str> = [child.str_or("id", "")]
+    let at = child.clone()
+    while is_child(at) || is_side_chat(at) {
+        let parent = if at.path("lineage", "parentThreadId") is .Some(.Str(p)) { p.clone() } else { "" }
+        if parent.is_empty() || seen.contains(parent) { return .None }
+        seen.push(parent.clone())
+        at = shell_of(db, parent)? ?? return .None
+    }
+    .Some(at.str_or("id", ""))
+}
+
+/// Notes whether `thread` waits for the user below another thread, which then shows it.
+fn Activity.follow_child(mut a: Activity, db: sqlite.Db, thread: str, shell: Option<t3.orch.J>) needs { sqlite.Raw } fails { Untold } {
+    let known = a.children.lookup(thread)
+    let waits = match shell { .Some(t) => child_wait(t) is .Some(_), .None => false }
+    if !waits {
+        if known is .Some(k) { a.children.remove(thread); a.want(k.top) }
+        return
+    }
+    let t = shell.clone() ?? return
+    let top = match known { .Some(k) => k.top.clone(), .None => top_of(db, t)? ?? return }
+    if known is .None { a.children.insert(thread.clone(), Child { top: top.clone(), alert: .None }) }
+    a.want(top)
+}
+
+/// The newest wait below `top`. Each is read again, because it may have ended unseen.
+fn Activity.child_of(mut a: Activity, db: sqlite.Db, top: str) -> Option<ChildWait> needs { sqlite.Raw } fails { Untold } {
+    let newest: Option<ChildWait> = .None
+    for id in a.children.keys() {
+        let entry = a.children.lookup(id) ?? continue
+        if entry.top != top { continue }
+        let shell = shell_of(db, id)?
+        let wait: Option<Wait> = match shell { .Some(t) => child_wait(t), .None => .None }
+        let found = wait ?? { a.children.remove(id); continue }
+        let at = (shell ?? t3.orch.J.Null).str_or("updatedAt", "")
+        if match newest { .Some(n) => at > n.updated_at, .None => true } { newest = .Some(ChildWait { child: id.clone(), wait: found, updated_at: at }) }
+    }
+    newest
+}
+
+/// What tells one card from the next: a new run's result and a new request are news even when
+/// they read the same.
+fn card_of(c: Connect, thread: str, shown: Option<Shown>, request: str, run: str) -> str {
+    let s = shown ?? return NO_STATE
+    let id = if s.phase.is_result() { run } else { request }
+    "${s.json(c.environment, thread, .None)}$id"
+}
+
+fn wait_identity(c: Connect, thread: str, s: Shown, request: str) -> str {
+    let plain = s.clone()
+    // A project may get another name while the wait is the same.
+    plain.project_title = ""
+    card_of(c, thread, .Some(plain), request, "")
+}
+
+/// Looks at one thread and tells the relay what is new about it.
+fn Connect.look_at(c: Connect, mut a: Activity, db: sqlite.Db, to: Route, thread: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } fails { Untold } {
+    let shell = shell_of(db, thread)?
+    a.follow_child(db, thread, shell)?
+    let may_hold = a.may_hold(thread)
+    let held = a.held.contains(thread)
+    if shell is .Some(t) {
+        let runs = !t.lacks("activeRunId")
+        let side_result = is_side_chat(t) && t.lacks("archivedAt") && phase_of(t, .None) is .Some(_)
+        // The relay has no row for these, so there is nothing to clear.
+        if !is_shown(t) && !may_hold && (!held || runs) && !side_result { a.let_go(thread); return }
+    }
+    let live: Option<t3.orch.J> = match shell { .Some(t) => if t.lacks("archivedAt") { .Some(t.clone()) } else { .None }, .None => .None }
+    let project: Option<t3.orch.J> = match live {
+        .Some(t) => t3.orch.read_project(db, t.str_or("projectId", "")) catch { e => fail Untold.Lost("$e") }
+        .None => .None
+    }
+    let title: Option<str> = match project { .Some(p) => if p.lacks("deletedAt") { .Some(p.str_or("title", "")) } else { .None }, .None => .None }
+    let child = a.child_of(db, thread)?
+    let shown: Option<Shown> = .None
+    let by_child = false
+    let request = ""
+    if live is .Some(t) && title is .Some(name) {
+        shown = show(c.environment, name, t, child)
+        let (with, without) = (phase_of(t, child), phase_of(t, .None))
+        by_child = child is .Some(_) && with != without
+        if shown is .Some(s) && s.phase is .Completed && completed_while_snoozed(t) { shown = .None }
+        request = if by_child && child is .Some(w) { w.wait.id.clone() } else if t.path("pendingRuntimeRequest", "id") is .Some(.Str(id)) && !(t.path("pendingRuntimeRequest", "kind") is .Some(.Str(k)) && k == "auth_refresh") { id.clone() } else { "" }
+    }
+    let run = match shell { .Some(t) => t.str_or("latestRunId", ""), .None => "" }
+    let phase: Option<Phase> = match shown { .Some(s) => .Some(s.phase), .None => .None }
+    let result = phase is .Some(p) && p.is_result()
+    // Nobody wants to hear of what ended before this server began.
+    if result && !may_hold && !(live is .Some(t) && ended_since(t, a.started)) { return }
+    let identity = card_of(c, thread, shown, request, run)
+    let same = a.told.lookup(thread) == .Some(identity.clone())
+    let beat = same && a.working.lookup(thread) == .Some(true) && phase is .Some(p) && p.is_working()
+    if same && !beat && !(shown is .None && (held || a.owed.contains(thread))) {
+        a.let_go(thread)
+        a.owe(c.secrets, thread, false)
+        return
+    }
+    if (shown is .None || result) && may_hold { a.owe(c.secrets, thread, true) }
+    // A side chat that goes on shows nothing, so its old result goes at once.
+    let resumed = live is .Some(t) && is_side_chat(t) && !t.lacks("activeRunId")
+    let now = t3.config.now_ms()
+    if (shown is .None && !resumed) || phase is .Some(.Completed) {
+        if phase is .Some(.Completed) && !held { a.held.push(thread.clone()) }
+        let due = a.confirm.lookup(thread) ?? { a.confirm.insert(thread.clone(), now + CONFIRM_MS); return }
+        if now < due { return }
+        // Settled while its result waited: the user hears of the result, then the card goes.
+        if shown is .None && a.held.contains(thread) && live is .Some(t) && title is .Some(name) && t.is_str("settledOverride", "settled") {
+            let open = t.clone()
+            open.set("settledOverride", .Null)
+            if show(c.environment, name, open, .None) is .Some(done) && done.phase is .Completed && !completed_while_snoozed(open) {
+                a.owe(c.secrets, thread, true)
+                c.tell_activity(to, thread, done.json(c.environment, thread, .Some(done.updated_at.clone())))?
+                a.held.retain(|h| h != thread)
+                a.waiting.remove(thread)
+                a.confirm.insert(thread.clone(), now + CONFIRM_MS)
+                a.told.insert(thread.clone(), card_of(c, thread, .Some(done), "", run))
+                return
+            }
+        }
+    } else { a.let_go(thread) }
+
+    let s = shown ?? {
+        c.tell_activity(to, thread, NO_STATE)?
+        a.let_go(thread)
+        a.working.remove(thread)
+        a.waiting.remove(thread)
+        a.told.insert(thread.clone(), identity)
+        a.owe(c.secrets, thread, false)
+        return
+    }
+    let wait = wait_identity(c, thread, s, request)
+    let at = s.updated_at.clone()
+    let alerted = false
+    if by_child && child is .Some(w) && a.children.lookup(w.child) is .Some(k) && k.alert is .Some(x) && x.0 == w.wait.id { at = x.1.clone(); alerted = true }
+    if !alerted && a.waiting.lookup(thread) is .Some(w) && w.identity == wait { at = w.updated_at.clone() }
+    // A new time makes the relay speak to the phones again.
+    if beat { at = t3.config.iso(now) }
+    // The relay may keep a result whose answer is lost, so the next run still clears it.
+    if result { a.owe(c.secrets, thread, true) }
+    c.tell_activity(to, thread, s.json(c.environment, thread, .Some(at.clone())))?
+    if by_child && child is .Some(w) && a.children.lookup(w.child) is .Some(k) {
+        a.children.insert(w.child.clone(), Child { top: k.top.clone(), alert: .Some((w.wait.id.clone(), at.clone())) })
+    }
+    a.let_go(thread)
+    if s.phase.is_working() { a.working.insert(thread.clone(), false) } else { a.working.remove(thread) }
+    if s.phase.is_waiting() { a.waiting.insert(thread.clone(), Shows { identity: wait, updated_at: at }) } else { a.waiting.remove(thread) }
+    a.told.insert(thread.clone(), identity)
+    a.owe(c.secrets, thread, false)
+}
+
+fn ended_since(t: t3.orch.J, since: i64) -> bool { if t3.orch.time_of(t, "latestRunCompletedAt") is .Some(at) { at > since } else { false } }
+
+/// Looks at one thread, and plans the next try when the relay did not hear it.
+fn Connect.publish(c: Connect, mut a: Activity, db: sqlite.Db, thread: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    if t3.config.now_ms() < a.paused_until { if !a.paused.contains(thread) { a.paused.push(thread.clone()) }; a.failing.remove(thread); return }
+    let to = a.route.clone() ?? return
+    match (try c.look_at(mut a, db, to, thread)) {
+        .Ok(_) => { let _ = a.failing.remove(thread) }
+        .Err(why) => match why {
+            .Refused => {
+                a.refused = .Some(to.credential.clone())
+                a.failing.clear()
+                c.log("WARN", "T3 Connect rejected this environment's link; agent activity publishing stops until it is linked again", "")
+            }
+            .Slow(secs) => {
+                a.paused_until = t3.config.now_ms() + secs * 1000
+                a.paused.push(thread.clone())
+                a.failing.remove(thread)
+                c.log("WARN", "T3 Connect is rate limiting agent activity; pausing publishes", "\"retryAfterSeconds\":$secs")
+            }
+            .Lost(text) => {
+                let count = if a.failing.lookup(thread) is .Some(f) { f.count } else { 0 }
+                let wait: i64 = if count < 5 { 1000 << count } else { RETRY_MS }
+                a.failing.insert(thread.clone(), Failing { count: count + 1, due: t3.config.now_ms() + wait })
+                if count == 0 || count == 5 { c.log("WARN", if count == 0 { "agent activity publish failed" } else { "agent activity publish retry budget exhausted; retrying every minute" }, "\"threadId\":${quoted(thread)},\"cause\":${quoted(text)}") }
+            }
+        }
+    }
+}
+
+/// Events that can change what a thread shows. Unsettling is not one: it must not alert for a
+/// result that was put away.
+const TELLING: str = r#"
+    SELECT DISTINCT e.stream_id FROM orchestration_events e
+    WHERE e.sequence > ?1 AND e.sequence <= ?2 AND e.application_event_version = 2 AND e.aggregate_kind = 'thread'
+      AND ((e.event_type = 'thread.created' AND json_extract(e.payload_json, '$.historyOrigin') IS NOT 'v1_import')
+        OR e.event_type IN ('thread.archived', 'thread.unarchived', 'thread.deleted', 'thread.metadata-updated', 'thread.pull-request-link-updated',
+          'thread.pull-request-synced', 'thread.issue-synced', 'thread.settled', 'thread.model-selection-updated', 'thread.provider-switched',
+          'run.created', 'run.updated', 'runtime-request.updated', 'subagent.updated', 'provider-thread.updated')
+        OR (e.event_type = 'turn-item.updated' AND (json_extract(e.payload_json, '$.type') IN ('secret_request', 'link_request', 'user_message')
+          OR (json_extract(e.payload_json, '$.type') IN ('command_execution', 'dynamic_tool', 'subagent')
+            AND json_extract(e.payload_json, '$.status') NOT IN ('pending', 'running', 'waiting')
+            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id = json_extract(e.payload_json, '$.runId') AND r.status = 'running')))))"#
+
+fn Activity.take_events(mut a: Activity, db: sqlite.Db) needs { sqlite.Raw } {
+    let newest = t3.orch.latest_sequence(db) ?? return
+    if newest <= a.cursor { return }
+    let changed: Vec<Vec<sqlite.Val>> = t3.orch.rows(db, TELLING, [.Int(a.cursor), .Int(newest)]) ?? return
+    a.cursor = newest
+    for r in changed {
+        let id = r[0].text()
+        a.failing.remove(id)
+        a.want(id)
+    }
+}
+
+/// Queues every thread with something to show, and what an earlier server still owed the relay.
+fn Connect.look_at_all(c: Connect, mut a: Activity, db: sqlite.Db) needs { sqlite.Raw } {
+    a.cursor = std.num.max(a.cursor, t3.orch.latest_sequence(db) ?? 0)
+    for t in t3.orch.read_shells(db) ?? [] {
+        if !t.lacks("archivedAt") { continue }
+        let phase = phase_of(t, .None)
+        if child_wait(t) is .Some(_) || (phase is .Some(p) && (!p.is_result() || ended_since(t, a.started))) { a.want(t.str_or("id", "")) }
+    }
+    for id in a.owed.clone() { a.want(id) }
+}
+
+/// Publishes until the server ends. Whether it may is read from the files, since `t3 connect
+/// publish` changes them from another process.
+fn Connect.run_activity(c: Connect) needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
+    let a = Activity { started: t3.config.now_ms() }
+    if t3.orch.J.stored(c.secrets.find(PENDING_REMOVALS) ?? "[]") is .Arr(ids) { for id in ids { if id is .Str(s) { a.owed.push(s.clone()) } } }
+    if !c.wait(1000) { return }
+    let db = sqlite.Db.open(c.db, .ReadOnly) catch { e => { c.log("WARN", "agent activity cannot be published", "\"cause\":${quoted(e.message)}"); return } }
+    let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
+    let forgotten: u64 = 0
+    let on = false
+    let (check_at, beat_at, unlinked_wait): (i64, i64, i64) = (0, t3.config.now_ms() + HEARTBEAT_MS, 5_000)
+    while !c.stopping() {
+        let now = t3.config.now_ms()
+        let (asked, links) = std.sync.Shared.with_mutex(c.notes, |mut n| -> (bool, u64) { let r = n.catch_up; n.catch_up = false; (r, n.forgotten) })
+        if links != forgotten { forgotten = links; a.reset(); a.owed = []; let _ = try c.secrets.remove(PENDING_REMOVALS); a.paused = []; a.queue = [] }
+        if asked || now >= check_at {
+            let route: Option<Route> = if c.secrets.find(PUBLISH_ACTIVITY) == .Some("true") { route_of(c.secrets) } else { .None }
+            let was = on
+            c.note_publishing()
+            on = route is .Some(_)
+            if route != a.route { a.reset(); a.route = route.clone() }
+            if on { unlinked_wait = 5_000; check_at = now + 5_000 } else {
+                let linked = c.secrets.find(RELAY_URL) is .Some(_)
+                check_at = now + (if linked { 5_000 } else { unlinked_wait })
+                if !linked { unlinked_wait = std.num.min(unlinked_wait * 2, 60_000) }
+                a.queue = []
+            }
+            if on && (asked || !was) { c.look_at_all(mut a, db); if !was { c.log("INFO", "agent activity publishing enabled", "") } }
+        }
+        if on && !(a.refused is .Some(bad) && a.route is .Some(r) && r.credential == bad) {
+            a.take_events(db)
+            if now >= beat_at {
+                beat_at = now + HEARTBEAT_MS
+                for id in a.working.keys() { a.working.insert(id.clone(), true); a.want(id) }
+                // Another project title is no event.
+                for id in a.waiting.keys() { a.want(id) }
+            }
+            for id in a.confirm.keys() { if (a.confirm.lookup(id) ?? now) <= now { a.want(id) } }
+            for id in a.failing.keys() { if a.failing.lookup(id) is .Some(f) && f.due <= now { a.want(id) } }
+            if now >= a.paused_until && a.paused.len() > 0 { for id in a.paused.clone() { a.want(id) }; a.paused = [] }
+            let queue = a.queue.clone()
+            a.queue = []
+            for id in queue {
+                if c.stopping() { break }
+                c.publish(mut a, db, id)
+            }
+        }
+        std.time.sleep(std.time.Duration { ns: EVENTS_MS * 1_000_000 })
+    }
+    sqlite.Db.close(move db)
+}
