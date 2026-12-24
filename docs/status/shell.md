@@ -21,7 +21,7 @@ desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48907 out/past launch  
 desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past     # changes, rewinds, pictures, no model
 desktop/src/shell/preview_check.sh out/t3desktop 48909 out/preview               # the browser panel and a test page, 30 s
 desktop/src/shell/voice_check.sh out/t3desktop out/voice                         # dictation, reading aloud; silent, 10 s
-node desktop/src/shell/fleet_check.mjs out/t3desktop T3_PROGRAM OFFICIAL_T3 48866 out/fleet   # three machines, no model, 40 s
+node desktop/src/shell/fleet_check.mjs out/t3desktop T3_PROGRAM OFFICIAL_T3 48866 out/fleet   # three machines, no model, 40 s; `connect` at the end: through a link, 15 s
 desktop/bundle                                              # out/T3 Code (Blood).app
 ```
 
@@ -49,6 +49,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - Which threads have an open terminal drawer, and its height, is in our `userdata/bloodcode-shell.json`.
 - `snooze.blood` has the snooze times, taken from the `snoozePresets` setting, and the labels.
   `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
+- `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
+  the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `t3code://` links, which screens exist, dropped files and small pictures.
@@ -126,6 +128,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
 | Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
 | Several machines: add by code and by link, a thread on each, offline and back, remove | Real window, one server behind TLS and an official one |
+| Machines known from links, with "Connect" and why not; links that end soon; the threads of a machine that is away | Tests and PNGs; the client's side live, see [client.md](client.md) |
 | The filter by machine, settings of each, rename, icon, addresses, links, equal ids on two machines | Tests and PNGs |
 | The map: lines by state, links between machines, search, zoom, arrows and Tab, the same as a list | Tests and PNGs; seen in the real window |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |

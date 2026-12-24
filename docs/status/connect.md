@@ -1,22 +1,67 @@
 # T3 Connect, the host half (B1)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. "The rig" is the original
+State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627 or 0.1.18-nightly.20261223.6701, as named. "The rig" is the original
 relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its clients' code), with stand-ins for the sign-in service, Cloudflare's API, its edge
 and cloudflared. **Nothing here has run against production.** The last section is how to do that.
 
-Blood's authors call its cryptography and TLS "early pre-alpha and unaudited" and advise against
-using them in production. What rests on them, what was tested and what a replacement would cost is under
-[Cryptography](#cryptography). Read that before using this build with the real relay.
+## What you trust when you use this
+
+Blood's authors call its cryptography "early pre-alpha and unaudited" and advise against using it for
+real work. Nobody knows of a hole in it, and our own tests found none, but no expert has searched for one.
+This is what somebody could do if a part of it were broken.
+
+**T3 Connect**
+
+| If this were broken | Somebody could | They would need |
+| --- | --- | --- |
+| The secure connection to T3 Connect and its sign-in (TLS) | Pose as T3 Connect while you sign in, link the machine **or start the server**. They would get into your T3 account, and could let themselves in to this machine and run commands on it later | To sit between you and the internet at that moment: a hostile Wi-Fi, a hacked router, your provider |
+| The same, while the server just runs | Read the titles of your projects and threads if notifications are on, take the machine off T3 Connect, and get into your account when the sign-in is renewed. New keys of T3 Connect are only believed then if an old one signed them, so this alone does not open the machine | The same |
+| How it reads what the other side sends | Make the program run their code, with your rights | The same, or T3 Connect itself being hacked |
+| The check of T3 Connect's signature | Sign in to this machine and run commands | The machine's address at T3 Connect. No place in your network |
+| The signature that marks your sessions | The same. **This one also counts without T3 Connect**, for anyone who can reach the server | To reach the server |
+| The check that a request comes from your phone | Use a sign-in they stole, on another device | The stolen sign-in |
+
+Not affected: what your phone or the official desktop app sends and receives. cloudflared carries that with its own, widely used encryption.
+As with the official T3, Cloudflare could read it.
+
+**Your own relay** (`t3-relay`, see [relay.md](relay.md))
+
+| If this were broken | Somebody could | They would need |
+| --- | --- | --- |
+| The secure connection from your machine to the relay (TLS) | **Read and change everything**: chats, code, terminals, sign-ins. So they could use the machine as you do. The signatures at the start do not prevent it, because they could be passed on. This is more than with T3 Connect, since no cloudflared is in between | To sit between the machine and Railway, at any time |
+| The relay's and the machine's signatures | Link a machine in the place of yours, or, together with the first point, pose as your relay | To reach the relay |
+| The check of your key and of the dashboard's cookie | Open the dashboard, and from there every machine | The relay's address |
+
+Railway ends the connections of your phone and browser with its own encryption, and can read them.
+
+**Our desktop app.** When it connects to a machine by an `https` address, all of that runs over Blood's TLS too: broken, it could be read and
+changed by somebody in between. The official apps do not have this.
+
+**Downloads.** The program fetches one program by itself: cloudflared, once, from GitHub. Its checksum is in our source.
+To slip in another one, somebody would have to break the connection *and* the checksum (SHA-256), or change our source.
+Everything else comes by other programs: agents by their own installers, repositories by `git`, the official T3 for our tests by Node.
+
+**Can the risk be lowered?** Yes. How is under [What using the system's libraries would cost](#what-using-the-systems-libraries-would-cost).
+
+| | What it takes away | What it costs |
+| --- | --- | --- |
+| **T3 Connect through the system's `curl`** (recommended, not decided, not built) | The first three lines of the first table, except that our program still reads T3 Connect's answers | About 200 lines, tested with the 74 dishonest servers we have. On Linux `curl` must be installed |
+| Link OpenSSL into the program | Everything above, in all three programs | About 400 lines, 4 MB, and a new version from us whenever OpenSSL fixes a hole. The only real way for the relay and the desktop app: they need connections that stay open, this Mac's `curl` has no WebSockets, and its `openssl` cannot check whose certificate it sees |
+| Keep T3 Connect's first key (not built) | The danger at each start of the server. Linking stays as it is | About 50 lines. If T3 Connect ever changed its key without signing the new one with the old, the machine would be away until you run `t3 connect link`. The original does not do this |
+| Do nothing, but be careful | The most dangerous moments | Nothing. **Link, sign in and restart the server at home, not on a foreign network** |
+
+What was tested, and each function by name, is under [Cryptography](#cryptography).
 
 **Target: 0.1.18-nightly.20261223.6701.** Everything it changed for T3 Connect on the host is in. Its
-paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. No binary of
-6701 ran here: comparisons with "official" used 6627, and 6701 was read as source.
+paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. Taking over a
+home, the attacks and the start of a trial ran against the official program of 6701 too; the rest was compared with 6627.
 
 ## Works on the rig
 
 | Area | What was seen |
 | --- | --- |
 | In place | A home linked by the official server goes on with ours, without signing in or linking again, and back again. The same holds for a home that ours linked, and for a request to join an account that ours filed and the official server finished. Files in `userdata/secrets` have the original's names and formats. |
+| In place, with the database's upgrade | `takeover.sh`, all as wanted: 6627 (links) → ours → 6701 → ours → 6701, and ours (links) → 6701 → ours. Each time the machine kept its id, keys and public name, the phone went on with its old sign-in and could connect anew, nobody signed in, and the project was there. **6627 cannot come back after ours or 6701**: it refuses the upgraded database (migration 181, it knows 178), unless the copy from before is put back, which worked too. The same with ours as a background service (stand-in for `launchctl`), and for a machine linked by an app. How to do it on a real machine: [SWITCH.md](../SWITCH.md). |
 | One server at a time | Both servers take the home's lock, so the second does not start (exit 78). |
 | A phone | The original's client library gets status, connects, exchanges its credential with a DPoP proof, opens the socket and makes RPC calls through the tunnel. |
 | `t3 connect` | `login`, `link`, `publish`, `status` (text and JSON), `unlink`, `logout`, `--for`, `request status`, `request cancel`. `status` gives the official text apart from the path of the binary. Each binary unlinked a home the other had linked, and the relay forgot the machine. |
@@ -33,8 +78,8 @@ paths, bodies and errors are those of 6627, only moved to `environmentConnectHtt
 
 `server/src/connect/check/attack.mjs` tries 78 cases in the relay's name to both servers:
 replayed, expired, long-lived, for another machine, person, relay or purpose, signed with another
-key, altered, and twelve equal ones at once. None that should fail got in, and the answers were the
-official ones. `lies.mjs` brings 21 false links and link proofs, which both servers treat alike.
+key, altered, and twelve equal ones at once. None that should fail got in, and the answers were those of
+the official 6627 and 6701. `lies.mjs` brings 21 false links and link proofs, which both servers treat alike.
 Links that are false are refused. A redirect from the relay is not followed. DPoP proofs are
 attacked in `auth/dpop_tests.blood` and `http/bound_tests.blood`.
 
@@ -59,7 +104,9 @@ This server is only ever a TLS client. All of it goes through `http.Client` in `
 
 **If this TLS let somebody on the network pass for the relay while linking**, they could hand us their own
 key and so sign themselves in later with the right to run commands here. They would also get the account's
-access token. Later the key is not asked for again: new keys count only when a known one signed them.
+access token. A machine linked with `t3 connect` or `t3 up` gives its tunnel back at a clean stop and links again at the next
+start, and it takes the key from that answer without comparing it with the last one, as the original does.
+So this holds for every start, not only the first. While the server runs, new keys count only when a known one signed them.
 
 ### What Blood's TLS does not carry
 
@@ -131,6 +178,7 @@ right if those must go too.
 
 ## Different on purpose
 
+- `connect unlink` and `logout` say so when T3 Connect has no record of the machine. The original says nothing.
 - The program says that it is unofficial in `--help`, at the start and when it asks for a sign-in.
 - Of twelve equal proofs at once exactly one is accepted. The original may accept none.
 - When a stopped server gives up a tunnel, ours ends the old cloudflared before it starts the next, so there is a short gap where the original overlaps them.
@@ -138,8 +186,14 @@ right if those must go too.
 
 ## Missing
 
-- `t3 connect mcp url`, and the sign-in for other programs that would use `/mcp` through the tunnel.
-- Tasks started by webhooks, and the check of the relay's signature on a delivery.
+- `t3 connect mcp url`. It would print an address where other programs sign in to `/mcp` themselves. Our server has no
+  such sign-in: `/mcp` takes only its own agents, by a local name. The address would be of no use, so the command is refused.
+  First needed: the OAuth sign-in for `/mcp` (area B4).
+- Tasks started by webhooks, and the check of the relay's signature on a delivery. Needed together: making such a task
+  and showing its address, running it with what came in, accepting each delivery once, and the relay's signature.
+- T3 Connect on Windows. The server says that cloudflared is not supported there, so nothing half works. Needed, on a
+  Windows machine: the two downloads with the original's checksums, `cloudflared.exe` and `;` in `PATH`, no file mode, and above all
+  how to recognise a cloudflared that a crashed server left (`ledger.blood` uses `ps` and `/proc`). Two on one tunnel would share its visitors.
 - ML-DSA-65 keys. Blood cannot verify them, so ours never says it can. A relay that signed with nothing else would lock this server out.
 - Checks of a managed policy, the history behind "always on" advice, the hint about a Tailscale exit node, and traces of requests to the relay.
 - IPv6 for direct connections.
@@ -159,44 +213,36 @@ right if those must go too.
 # RELAYSRC: a copy of the original source with its packages installed. Ports 48810 to 48813.
 sh server/src/connect/check/setup.sh DIR RELAYSRC
 server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run without the local addresses
+# HOME must be new. The first program links, each later one takes over, the last one unlinks.
+# Its first lines tell how to include a service, a link made by an app and a database put back.
+server/src/connect/check/takeover.sh DIR RELAYSRC HOME PORT NAME=BINARY NAME=BINARY …
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
+# WORK must not exist, and the rig's account must have no machine. About three minutes.
+server/src/connect/check/try.exp DIR RELAYSRC WORK OFFICIAL_BINARY OUR_BINARY
 # Needs Go, and HOME linked and signed in through run.sh. About 20 s.
 go run server/src/connect/check/tls/main.go DIR server/src/connect/check/run.sh HOME BINARY
 ```
 
-**Without `run.sh` this build talks to production**, as the official one does. A failsafe worth adding
-to `tools/dev-env.sh`: set `T3CODE_RELAY_URL=https://localhost:1` unless it is set.
+**Without `run.sh` this build talks to production**, as the official one does. `tools/dev-env.sh` sets
+`T3CODE_RELAY_URL=https://localhost:1` as a failsafe.
 
 ## Trying it against production
 
-For the user, in person. It uses one of the free plan's three machine slots, a new home and a new
-port, and leaves the T3 that runs now alone. In a new terminal that has not sourced `tools/dev-env.sh`:
+For the user, in person: `tools/try-connect.sh` in a terminal of your own, and `tools/try-connect.sh undo`
+afterwards. It asks before it begins and explains each step.
 
-```
-cd /path/to/this/checkout
-unset T3CODE_RELAY_URL T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_HOSTED_APP_URL
-export T3CODE_HOME="$HOME/t3-blood-try" T3CODE_ENVIRONMENT_MACHINE_KIND=server
-mkdir -p "$T3CODE_HOME/userdata"
-echo '{"environmentName":"Blood try"}' > "$T3CODE_HOME/userdata/settings.json"
-~/.blood/bin/blood build server -o "$T3CODE_HOME/t3"
+- It uses its own folder `~/t3-blood-try`, port 3790 on this machine only, its own sign-in and its own machine,
+  "Blood try". It asks the T3 you use only whether it still answers (`--live PORT` if that is not on 3773).
+- **It needs a free place in the account.** A free account has 3, and a T3 that stops or restarts gives its
+  place up for that time. On a full account the script ends the trial at once, so that it cannot
+  take the place of a machine that restarts.
+- `undo` tells T3 Connect to forget the machine and asks a second time to be sure. Only when the answer is that it has no
+  record of it, or you say that you removed it in the app, is the folder deleted.
+- It refuses to run without a terminal, for an agent, for root, on a folder it did not make, on a port that is taken.
 
-"$T3CODE_HOME/t3" connect link          # say yes to cloudflared, then Enter, and approve in the browser
-"$T3CODE_HOME/t3" serve --port 3790 --host 127.0.0.1
-```
-
-Within a minute, `"$T3CODE_HOME/t3" connect status` in a second terminal (with the same `export`)
-should say that the machine is reachable. Then open "Blood try" on the phone. It has no projects yet.
-Agents started there are real and use the accounts of this Mac. For notifications, run
-`"$T3CODE_HOME/t3" connect publish`, and `connect publish --disable` to end them.
-
-To undo it, stop the server with Ctrl+C, then:
-
-```
-"$T3CODE_HOME/t3" connect logout        # must say "Revoked the relay-side environment record."
-rm -rf "$HOME/t3-blood-try"
-```
-
-If `logout` could not revoke it, remove "Blood try" on the T3 Connect page of the account before
-deleting the folder. Its slot is free after that. If the sign-in or the relay refuses this program
-as unofficial, stop there and report it.
+`server/src/connect/check/try.exp` plays the person on the rig, next to a linked official 6701 that was asked
+twice a second and never missed an answer: a sign-in that fails, Ctrl+C during the sign-in and later, a closed
+terminal, a killed script, a server left over, a relay that fails during `undo`, `undo` without the sign-in, while
+it runs, and twice, work in the folder, a full account. Not run by anybody: the build step and the browser
+sign-in inside the script, and the relay's real names (on the rig they are in no DNS).

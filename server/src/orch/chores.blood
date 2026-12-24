@@ -67,7 +67,7 @@ pub fn run_chores(door: Orchestration, git: t3.vcs.Git, home: str, around: t3.pr
 }
 
 fn take_baseline(git: t3.vcs.Git, cwd: str, name: str) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    if name.len() == 0 || git.place(cwd) is .None || git.has_checkpoint(cwd, name) { return .Done }
+    if name.len() == 0 || git.place(cwd) is .None || git.has_checkpoint(cwd, name) || git.leaves_out(cwd) { return .Done }
     if (try git.capture_checkpoint_within(cwd, name, BASELINE_SECONDS)) is .Err(e) {
         std.sys.Stdio.eprintln("orchestration: a run starts without a checkpoint before it: ${e.message}")
     }
@@ -79,6 +79,7 @@ fn take_capture(git: t3.vcs.Git, c: Capture) -> Report needs { std.sys.Process, 
     if c.never || git.place(c.cwd) is .None { return .Captured { at, start: "missing", before: "missing", after: "missing", files: [] } }
     let start = if git.has_checkpoint(c.cwd, ordinal_ref(c.scope, 0)) { "ready" } else { "missing" }
     let before = if git.has_checkpoint(c.cwd, ordinal_ref(c.scope, c.ordinal - 1)) { "ready" } else { "missing" }
+    if git.leaves_out(c.cwd) { return .Captured { at, start, before, after: "missing", files: [] } }
     let name = ordinal_ref(c.scope, c.ordinal)
     if (try git.capture_checkpoint(c.cwd, name)) is .Err(e) {
         std.sys.Stdio.eprintln("orchestration: no checkpoint after a run: ${e.message}")
@@ -97,14 +98,13 @@ fn take_capture(git: t3.vcs.Git, c: Capture) -> Report needs { std.sys.Process, 
 /// Puts the folder back as it was at `name`. When that fails halfway, it is put back as it was before,
 /// with what was staged; only if that fails too does the snapshot at `aside` stay.
 fn restore_files(git: t3.vcs.Git, cwd: str, name: str, aside: str) -> Report needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
-    let .Some(place) = git.place(cwd) else { return .Failed { why: "The folder is not in a Git repository.", locked: false } }
+    if git.place(cwd) is .None { return .Failed { why: "The folder is not in a Git repository.", locked: false } }
     if !git.has_checkpoint(cwd, name) { return .Failed { why: "Checkpoint ref is unavailable.", locked: false } }
-    let index = t3.platform.join(place.git_dir, "index")
     // One that an earlier rewind could not put back is still the only copy of how the folder was.
     let kept = git.has_checkpoint(cwd, aside)
-    let staged: Option<std.Vec<u8>> = .None
+    let staged: Option<t3.vcs.SavedIndex> = if kept { .None } else { git.save_index(cwd) }
+    defer drop_saved(staged)
     if !kept {
-        if (try std.sys.Fs.read(index)) is .Ok(bytes) { staged = .Some(bytes) }
         if (try git.capture_checkpoint(cwd, aside)) is .Err(e) { return .Failed { why: e.message.clone(), locked: is_locked(e.message) } }
     }
     let why = match (try git.restore_checkpoint(cwd, name, false)) {
@@ -122,13 +122,15 @@ fn restore_files(git: t3.vcs.Git, cwd: str, name: str, aside: str) -> Report nee
     }
     match (try git.restore_checkpoint(cwd, aside, false)) {
         .Ok(true) => {
-            if staged is .Some(bytes) { let _ = try std.sys.Fs.write_atomic(index, bytes) }
+            if staged is .Some(saved) { if !saved.put_back() { std.sys.Stdio.eprintln("orchestration: what was staged in $cwd before a failed rewind could not be put back") } }
             let _ = try git.delete_checkpoints(cwd, [aside.clone()])
         }
         _ => std.sys.Stdio.eprintln("orchestration: a failed rewind left $cwd partly restored; how it was before is kept at $aside")
     }
     .Failed { why, locked: is_locked(why) }
 }
+
+fn drop_saved(staged: Option<t3.vcs.SavedIndex>) needs { std.sys.Fs } { if staged is .Some(saved) { saved.drop_copy() } }
 
 /// Whether another git command held the folder's index.
 fn is_locked(words: str) -> bool { words.contains("index.lock") }
@@ -235,19 +237,19 @@ priv fn look(g: t3.vcs.Git, repo: str) -> str needs { std.sys.Process, std.sys.F
 test "chores in one folder keep their order, others run beside them" {
     provide { std.sys.Host } {
         let c = Crew.new()
-        for cwd in ["/nowhere/a", "/nowhere/a/b", "/nowhere/ab", "/nowhere/a"] { c.add(forget(cwd)) }
+        for cwd in ["/nowhere/a", "/nowhere/a/b", "/nowhere/ab", "/nowhere/a"] { c.add(forget(t3.platform.whole(cwd))) }
         let first = c.ready()
-        assert first.map({ j => j.folder.clone() }) == ["/nowhere/a", "/nowhere/ab"]
+        assert first.map({ j => j.folder.clone() }) == [t3.platform.whole("/nowhere/a"), t3.platform.whole("/nowhere/ab")]
         assert c.ready().len() == 0
         let done = c.finish(first[0].ticket) ?? first[1].clone()
-        c.follow(done, forget("/nowhere/a"))
+        c.follow(done, forget(t3.platform.whole("/nowhere/a")))
         let second = c.ready()
         assert second.map({ j => j.ticket }) == [5]
         let _ = c.finish(5)
         assert c.ready().map({ j => j.ticket }) == [2]
         let _ = c.finish(2)
         assert c.ready().map({ j => j.ticket }) == [4]
-        assert overlap("/", "/x") && !overlap("/x/a", "/x/ab")
+        assert overlap(t3.platform.whole("/"), t3.platform.whole("/x")) && !overlap(t3.platform.whole("/x/a"), t3.platform.whole("/x/ab"))
     }
 }
 
@@ -255,9 +257,10 @@ test "files go back, and a failed way back changes nothing" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let repo = "${std.sys.Fs.resolve(dir.path())?}/repo"
+        let home = std.sys.Fs.resolve(dir.path())?
+        let repo = t3.platform.join(home, "repo")
         std.sys.Fs.make_dir_all("$repo/keep")?
-        let g = t3.vcs.new_git("$repo-home", t3.provider.read_surroundings())
+        let g = t3.vcs.new_git("$repo-home", t3.vcs.git_around(home, []))
         let _ = sh(g, repo, ["init", "-q"])
         put("$repo/a.txt", "one\n")
         let _ = sh(g, repo, ["add", "."])

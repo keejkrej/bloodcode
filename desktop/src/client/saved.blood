@@ -92,36 +92,96 @@ pub fn save_roster(paths: wire.Paths, c: Roster) needs { std.sys.Fs } fails { st
     write_private(roster_file(paths), c.text())?
 }
 
-/// The user's Keychain. Its library binding in `ui.desktop` may not be called from a thread.
-pub shareable extern service SecretSys {
-    /// Copies the secret and returns its length, 0 when there is none.
-    fn copy(account: [u8], mut out: [u8]) -> u64 = "t3_shell_secret_read"
-    fn write(account: [u8], secret: [u8]) -> i32 = "t3_shell_secret_write"
-    fn delete(account: [u8]) -> i32 = "t3_shell_secret_delete"
+/// Only the user can read what a machine showed last.
+fn list_file(paths: wire.Paths, id: str) -> str { std.path.join(std.path.join(paths.state_dir, "native-client-lists"), id) }
+
+fn load_list(paths: wire.Paths, id: str) -> str needs { std.sys.Fs } {
+    if !id_ok(id) { return "" }
+    let file = list_file(paths, id)
+    let size = try { std.sys.Fs.lstat(file)?.len } catch { _ => return "" }
+    if size > RECALL_MAX { return "" }
+    std.sys.Fs.read_text(file) ?? ""
 }
 
-pub shareable service Secrets {
-    fn read(account: str) -> Option<str>
-    fn write(account: str, secret: str) -> bool
-    fn delete(account: str)
+fn save_list(paths: wire.Paths, id: str, raw: str) needs { std.sys.Fs } {
+    if !id_ok(id) || raw.len() == 0 { return }
+    // Without it the machine only shows nothing while it is away.
+    let _ = try { std.sys.Fs.make_dir_all(std.path.join(paths.state_dir, "native-client-lists"))?; write_private(list_file(paths, id), raw)?; true } catch { _ => false }
 }
+
+fn forget_list(paths: wire.Paths, id: str) needs { std.sys.Fs } {
+    if id_ok(id) { let _ = try { std.sys.Fs.remove(list_file(paths, id))?; true } catch { _ => false } }
+}
+
+/// The user's Keychain. Its library binding in `ui.desktop` may not be called from a thread. Each
+/// call may wait for the user to answer a question of macOS.
+pub shareable extern service SecretSys {
+    /// Copies the session with a machine and returns its length, 0 when there is none, or a
+    /// negative `OSStatus`.
+    fn copy(home: [u8], id: [u8], ask_again: i32, mut out: [u8]) -> i64 = "t3_shell_secret_read"
+    /// An empty secret forgets it. 0, or a negative `OSStatus`.
+    fn write(home: [u8], id: [u8], ask_again: i32, secret: [u8]) -> i32 = "t3_shell_secret_write"
+}
+
+/// Why sessions could not be read or kept.
+@derive(Copy, Eq, Show)
+pub enum Shut {
+    /// The user pressed Deny, or closed the question.
+    Refused
+    /// It is locked, and nobody could be asked for its password.
+    Locked
+    /// Anything else, by Apple's number for it, or 0 for a file.
+    Broken(i64)
+}
+
+fn shut_by(status: i64) -> Shut {
+    match status {
+        // errSecUserCanceled, errSecAuthFailed
+        -128 | -25293 => .Refused
+        // errSecInteractionNotAllowed, errSecInteractionRequired
+        -25308 | -25315 => .Locked
+        n => .Broken(n)
+    }
+}
+
+/// The reason as the end of a sentence.
+pub fn Shut.why(s: Shut) -> str {
+    match s {
+        .Refused => "macOS was told not to let this app use its item in the Keychain"
+        .Locked => "the Keychain is locked"
+        .Broken(0) => "the file could not be written"
+        .Broken(n) => "the Keychain answered with error $n"
+    }
+}
+
+/// Where the sessions of a T3 home are kept. `ask_again` is for something the user just did: after
+/// a refusal nothing else brings the question back.
+pub shareable service Secrets {
+    fn read(home: str, id: str, ask_again: bool) -> Option<str> fails { Shut }
+    fn write(home: str, id: str, ask_again: bool, secret: str) fails { Shut }
+}
+
+/// A session is about a kilobyte.
+const SECRET_MAX: u64 = 16_384
 
 pub layer Secrets.Keychain: Secrets needs { SecretSys } {
-    fn read(account: str) -> Option<str> {
-        let room: Vec<u8> = Vec.filled(8192, 0u8)
-        let n = SecretSys.copy(account, mut room)
+    fn read(home: str, id: str, ask_again: bool) -> Option<str> fails { Shut } {
+        let room: Vec<u8> = Vec.filled(SECRET_MAX, 0u8)
+        let n = SecretSys.copy(home, id, if ask_again { 1 } else { 0 }, mut room)
+        if n < 0 { fail shut_by(n) }
         if n == 0 { return .None }
-        .Some(std.text.from_utf8(room[..n].to_vec()) ?? return .None)
+        .Some(std.text.from_utf8(room[..n.to_u64()].to_vec()) ?? return .None)
     }
-    fn write(account: str, secret: str) -> bool { SecretSys.write(account, secret) != 0 }
-    fn delete(account: str) { let _ = SecretSys.delete(account) }
+    fn write(home: str, id: str, ask_again: bool, secret: str) fails { Shut } {
+        let st = SecretSys.write(home, id, if ask_again { 1 } else { 0 }, secret)
+        if st != 0 { fail shut_by(st.to_i64()) }
+    }
 }
 
 /// No Keychain at all, for a program that has no business with it.
 pub layer Secrets.Nowhere: Secrets {
-    fn read(_account: str) -> Option<str> { .None }
-    fn write(_account: str, _secret: str) -> bool { false }
-    fn delete(_account: str) {}
+    fn read(_home: str, _id: str, _ask_again: bool) -> Option<str> fails { Shut } { .None }
+    fn write(_home: str, _id: str, _ask_again: bool, _secret: str) fails { Shut } { fail .Broken(0) }
 }
 
 /// Where sessions are kept. Checks use `Files`, so that they never meet the user's Keychain.
@@ -130,32 +190,34 @@ pub enum Vault { Keychain, Files }
 
 fn vault_file(paths: wire.Paths, id: str) -> str { std.path.join(std.path.join(paths.state_dir, "native-client-sessions"), id) }
 
-/// Two T3 homes may each have a session with the same machine.
-fn account(paths: wire.Paths, id: str) -> str { "$id ${paths.state_dir}" }
-
-pub fn Vault.load(v: Vault, paths: wire.Paths, id: str) -> Option<Credential> needs { std.sys.Fs, Secrets } {
+/// Nothing means there is no session; a failure means there may be one that cannot be had now.
+pub fn Vault.load(v: Vault, paths: wire.Paths, id: str, ask_again: bool) -> Option<Credential> needs { std.sys.Fs, Secrets } fails { Shut } {
     if !id_ok(id) { return .None }
     match v {
         .Files => Credential.read(std.sys.Fs.read_text(vault_file(paths, id)) ?? return .None)
-        .Keychain => Credential.read(Secrets.read(account(paths, id)) ?? return .None)
+        // Two T3 homes may each have a session with the same machine.
+        .Keychain => match Secrets.read(paths.state_dir, id, ask_again)? { .Some(raw) => Credential.read(raw), .None => .None }
     }
 }
 
-/// False when it could not be kept: the machine then asks to sign in again after a restart.
-pub fn Vault.save(v: Vault, paths: wire.Paths, id: str, c: Credential) -> bool needs { std.sys.Fs, Secrets } {
-    if !id_ok(id) { return false }
+/// When it fails the session ends with the app, and the machine asks for a new code after that.
+pub fn Vault.save(v: Vault, paths: wire.Paths, id: str, c: Credential, ask_again: bool) needs { std.sys.Fs, Secrets } fails { Shut } {
+    if !id_ok(id) { fail .Broken(0) }
     let body = c.text()
     match v {
-        .Files => try { std.sys.Fs.make_dir_all(std.path.join(paths.state_dir, "native-client-sessions"))?; write_private(vault_file(paths, id), body)?; true } catch { _ => false }
-        .Keychain => Secrets.write(account(paths, id), body)
+        .Files => {
+            let ok = try { std.sys.Fs.make_dir_all(std.path.join(paths.state_dir, "native-client-sessions"))?; write_private(vault_file(paths, id), body)?; true } catch { _ => false }
+            if !ok { fail .Broken(0) }
+        }
+        .Keychain => Secrets.write(paths.state_dir, id, ask_again, body)?
     }
 }
 
-pub fn Vault.forget(v: Vault, paths: wire.Paths, id: str) needs { std.sys.Fs, Secrets } {
+pub fn Vault.forget(v: Vault, paths: wire.Paths, id: str) needs { std.sys.Fs, Secrets } fails { Shut } {
     if !id_ok(id) { return }
     match v {
         .Files => { let _ = try { std.sys.Fs.remove(vault_file(paths, id))?; true } catch { _ => false } }
-        .Keychain => Secrets.delete(account(paths, id))
+        .Keychain => Secrets.write(paths.state_dir, id, false, "")?
     }
 }
 
@@ -213,12 +275,12 @@ test "sessions in files are private, and gone when forgotten" {
         let dir = std.test.TempDir.with_prefix("vault")?
         defer dir.close_quiet()
         let paths = wire.Paths.under(dir.path())
-        assert Vault.Files.load(paths, "env-1") is .None
-        assert Vault.Files.save(paths, "env-1", .Bearer("abc"))
-        assert Vault.Files.load(paths, "env-1") is .Some(.Bearer("abc"))
+        assert Vault.Files.load(paths, "env-1", false)? is .None
+        Vault.Files.save(paths, "env-1", .Bearer("abc"), false)?
+        assert Vault.Files.load(paths, "env-1", false)? is .Some(.Bearer("abc"))
         assert std.sys.Fs.lstat(vault_file(paths, "env-1"))?.mode & 0o777 == 0o600
-        assert !Vault.Files.save(paths, "../x", .Bearer("abc"))
-        Vault.Files.forget(paths, "env-1")
-        assert Vault.Files.load(paths, "env-1") is .None
+        assert try { Vault.Files.save(paths, "../x", .Bearer("abc"), false)?; false } catch { _ => true }
+        Vault.Files.forget(paths, "env-1")?
+        assert Vault.Files.load(paths, "env-1", false)? is .None
     }
 }

@@ -47,8 +47,8 @@ const REPLACED: [str; 9] = [
 const DERIVED: [str; 3] = ["projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides"]
 
 /// Patch operations and legacy forms this server cannot carry out yet. Refused, never dropped.
-const UNSUPPORTED: [str; 8] = [
-    "removeProjectMcpServer", "rememberCodexMcpToolApproval", "revokeCodexMcpToolApprovals", "providers"
+const UNSUPPORTED: [str; 7] = [
+    "rememberCodexMcpToolApproval", "revokeCodexMcpToolApprovals", "providers"
     "projectAgentBrowserAccessOverrides", "projectAutoPullOverrides", "projectScriptOverrides", "telemetryTier"
 ]
 
@@ -66,19 +66,27 @@ fn atomic_keys() -> Vec<str> {
 pub fn default_settings() -> std.json.Value { parse(DEFAULT_SETTINGS) ?? .Null }
 
 /// Every setting with its value, and whether settings.json could be read. A file that cannot be
-/// read is served as defaults and refused for writing, so nobody's file is overwritten.
-pub struct Settings { pub value: std.json.Value, pub problem: Option<str> = .None }
+/// read is served as careful defaults and refused for writing, so nobody's file is overwritten.
+/// `skipped` names entries that stand in the file and are not served.
+pub struct Settings { pub value: std.json.Value, pub problem: Option<str> = .None, pub skipped: Vec<str> = [] }
+
+/// What holds while nobody can tell what the user chose: nothing is opened, deleted or sent.
+fn careful_settings() -> std.json.Value {
+    let choices = parse(r#"{"continueThreadsAfterServerUpdate":false,"usageHistoryRetentionDays":"unlimited","deleteOldToolCalls":false,"requireConnectDeviceApproval":true,"enablePreviewTunnel":false,"enableAgentBrowserAccess":false,"defaultRuntimeMode":"approval-required","sidebarAutoSettleAfterDays":null,"sidebarAutoSettleOnMerge":false,"promptSuggestionsEnabled":false,"telemetryTier":"off"}"#) ?? .Null
+    merge(default_settings(), choices)
+}
 
 pub fn load_settings(paths: wire.Paths) -> Settings needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(paths.settings) ?? true) { return Settings { value: default_settings() } }
     try {
         let file = parse(relax(std.sys.Fs.read_text(paths.settings)?))?
-        if !is_object(file) { return Settings { value: default_settings(), problem: .Some("expected a JSON object") } }
-        Settings { value: complete(file) }
+        if !is_object(file) { return Settings { value: careful_settings(), problem: .Some("expected a JSON object") } }
+        let sorted = sort_out(file)
+        Settings { value: complete(sorted.file), skipped: sorted.names }
     } catch {
-        std.sys.IoError { path, .. } => Settings { value: default_settings(), problem: .Some("cannot read $path") }
-        std.json.Bad { at, .. } => Settings { value: default_settings(), problem: .Some("invalid JSON at byte $at") }
-        std.Malformed { .. } => Settings { value: default_settings(), problem: .Some("not UTF-8") }
+        std.sys.IoError { path, .. } => Settings { value: careful_settings(), problem: .Some("cannot read $path") }
+        std.json.Bad { at, .. } => Settings { value: careful_settings(), problem: .Some("invalid JSON at byte $at") }
+        std.Malformed { .. } => Settings { value: careful_settings(), problem: .Some("not UTF-8") }
     }
 }
 
@@ -121,6 +129,8 @@ fn write_settings(paths: wire.Paths, value: std.json.Value) needs { std.sys.Fs, 
     for key in DERIVED { stored = without(stored, key) }
     stored = without(stored, "compactIdleThreads")
     let sparse = strip_defaults(stored, default_settings(), atomic_keys()) ?? std.json.object().finish()
+    let old: Option<std.json.Value> = try { parse(relax(std.sys.Fs.read_text(paths.settings)?))? }
+    if old is .Some(file) { sparse = put_skipped(sparse, sort_out(file).skipped) }
     let text = std.json.format_pretty(text_of(sparse)) ?? text_of(sparse)
     if (try write_atomic(paths.settings, "$text\n")) is .Err(e) {
         fail SettingsError { operation: "write-file", path: paths.settings.clone(), detail: "$e" }
@@ -208,7 +218,7 @@ pub fn patch_settings(paths: wire.Paths, current: std.json.Value, patch: std.jso
             fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "This T3 Code build cannot change $key yet." }
         }
         match key {
-            "migrateModelPreferences" => {}
+            "migrateModelPreferences" | "setProjectMcpServer" | "removeProjectMcpServer" => {}
             "setModelFavorites" => { out = with(out, "favorites", apply_favorites(get(out, "favorites") ?? .Null, value)) }
             "setModelsHidden" => {
                 let all = get(out, "providerModelPreferences") ?? .Null
@@ -262,7 +272,24 @@ pub fn patch_settings(paths: wire.Paths, current: std.json.Value, patch: std.jso
                 // Each project's entry replaces the old one; an empty entry means none.
                 let next = entry_merge(get(out, key) ?? .Null, value)
                 for project in keys_of(next) {
-                    if keys_of(get(next, project) ?? .Null).is_empty() { next = without(next, project) }
+                    let entry = get(next, project) ?? .Null
+                    if keys_of(entry).is_empty() { next = without(next, project); continue }
+                    let servers = get(get(value, project) ?? .Null, "mcpServers") ?? continue
+                    for name in keys_of(servers) {
+                        let server: Option<std.json.Value> = if is_mcp_name(name) { read_mcp_server(get(servers, name) ?? .Null, true) } else { .None }
+                        servers = with(servers, name, server ?? fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "MCP server $name of a project has a wrong name or shape." })
+                    }
+                    next = with(next, project, with(entry, "mcpServers", servers))
+                }
+                out = with(out, key, next)
+            }
+            "mcpServers" => {
+                let next = get(out, key) ?? std.json.object().finish()
+                for name in keys_of(value) {
+                    let server = get(value, name) ?? .Null
+                    if server is .Null { next = without(next, name); continue }
+                    if !is_mcp_name(name) { fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "$name cannot be the name of an MCP server." } }
+                    next = with(next, name, read_mcp_server(server, false) ?? fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "MCP server $name has the wrong shape." })
                 }
                 out = with(out, key, next)
             }
@@ -291,6 +318,7 @@ pub fn patch_settings(paths: wire.Paths, current: std.json.Value, patch: std.jso
             }
         }
     }
+    out = change_project_mcp(out, patch) ?? fail SettingsError { operation: "normalize", path: paths.settings.clone(), detail: "The change of a project's MCP server has the wrong shape." }
     keep_secrets(paths, current, derive_legacy(out))?
 }
 
@@ -353,8 +381,9 @@ fn redact_variables(v: std.json.Value) -> std.json.Value {
     }
 }
 
-/// Credentials belong in the secret store, which this server writes for provider instances only. An
-/// echoed marker keeps the saved value; any other new credential is refused, never written in plain text.
+/// Credentials belong in the secret store, which this server writes for provider instances and MCP
+/// servers only. An echoed marker keeps the saved value; any other new credential is refused, never
+/// written in plain text.
 fn keep_secrets(paths: wire.Paths, before: std.json.Value, after: std.json.Value) -> std.json.Value fails { SettingsError } {
     let out = after.clone()
     if get(out, "providerInstances") is .Some(v) {
@@ -365,10 +394,15 @@ fn keep_secrets(paths: wire.Paths, before: std.json.Value, after: std.json.Value
         if group == "providerInstances" { continue }
         if get(out, group) is .Some(v) { out = with(out, group, restore(paths, get(before, group) ?? .Null, v, group == ALL_SECRET)?) }
     }
-    for group in ["mcpServers", "projectSettingsOverrides"] {
-        if get(out, group) is .Some(v) { out = with(out, group, restore(paths, get(before, group) ?? .Null, v, false)?) }
+    let projects = get(out, "projectSettingsOverrides") ?? return out
+    for id in keys_of(projects) {
+        let entry = get(projects, id) ?? .Null
+        let old = get(get(before, "projectSettingsOverrides") ?? .Null, id) ?? .Null
+        let next = restore(paths, without(old, "mcpServers"), without(entry, "mcpServers"), false)?
+        if get(entry, "mcpServers") is .Some(servers) { next = with(next, "mcpServers", servers) }
+        projects = with(projects, id, next)
     }
-    out
+    with(out, "projectSettingsOverrides", projects)
 }
 
 fn restore(paths: wire.Paths, before: std.json.Value, after: std.json.Value, secret: bool) -> std.json.Value fails { SettingsError } {
@@ -419,7 +453,7 @@ pub fn settings_patch_scopes(patch: std.json.Value) -> Vec<str> {
     for key in keys_of(patch) {
         match key {
             "requireConnectDeviceApproval" | "enablePreviewTunnel" => { access = true }
-            "removeProjectMcpServer" | "providers" | "providerInstances" | "usageLimitSources" | "textGenerators" | "autoUpdateProviders" | "mcpServers" => { providers = true }
+            "setProjectMcpServer" | "removeProjectMcpServer" | "providers" | "providerInstances" | "usageLimitSources" | "textGenerators" | "autoUpdateProviders" | "mcpServers" => { providers = true }
             "secretProviders" => {
                 providers = true
                 let entries = get(patch, key) ?? .Null

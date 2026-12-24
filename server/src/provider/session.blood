@@ -25,14 +25,18 @@ pub struct Host {
     tools: Option<t3.tools.Toolbox>
     /// How long a provider may take to act on an interrupt before it is killed.
     pub interrupt_limit_ms: u64 = 10000
+    /// A process without a run or other work for this long is closed. The next turn resumes its conversation.
+    pub patience: Patience = Patience {}
+    /// Who has a thread open.
+    viewers: Option<Viewers>
     priv boxes: std.sync.Shared<std.sync.Mutex<Boxes>>
 }
 
 /// Commands waiting for each thread's worker. A thread has an entry while it has a worker.
 struct Boxes { waiting: Map<str, Vec<t3.core.ProviderCommand>>, closing: bool = false }
 
-pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None, move tools: Option<t3.tools.Toolbox> = .None) -> Host {
-    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, tools, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
+pub fn Host.new(home: str, around: Surroundings, move events: std.sync.Sink<t3.core.ProviderEvent>, move guard: std.sync.Sink<str>, move repos: Option<t3.vcs.Repos> = .None, move scans: Option<std.sync.Sink<Scan>> = .None, move tools: Option<t3.tools.Toolbox> = .None, move viewers: Option<Viewers> = .None) -> Host {
+    Host { home: home.clone(), around: around.clone(), events, guard, repos, scans, tools, viewers, boxes: std.sync.Shared.new_mutex(Boxes { waiting: Map.new() }) }
 }
 
 /// Whether `run_sessions` is ending, so that nothing else should make the server wait.
@@ -40,10 +44,11 @@ fn Host.is_closing(h: Host) -> bool { h.boxes.with_mutex({ mut b => b.closing })
 
 /// Call after `run_sessions` has returned.
 pub fn Host.close(move h: Host) {
-    let Host { events, guard, boxes, repos, scans, tools, .. } = move h
+    let Host { events, guard, boxes, repos, scans, tools, viewers, .. } = move h
     match move repos { .Some(r) => r.release(), .None => {} }
     match move scans { .Some(s) => s.release(), .None => {} }
     match move tools { .Some(t) => t.release(), .None => {} }
+    match move viewers { .Some(v) => v.release(), .None => {} }
     events.release()
     guard.release()
     boxes.release_mutex()
@@ -52,8 +57,6 @@ pub fn Host.close(move h: Host) {
 /// Busy sessions look for commands this often; idle ones less so.
 const BUSY_WAIT_NS: u64 = 15_000_000
 const IDLE_WAIT_NS: u64 = 60_000_000
-/// A process without a run for this long is closed. The next turn resumes its conversation.
-const IDLE_LIMIT_MS: u64 = 1800000
 /// The longest line accepted from a provider; a tool result can carry a large image.
 const LINE_LIMIT: u64 = 134217728
 
@@ -108,6 +111,10 @@ fn take(host: Host, thread: str) -> (Vec<t3.core.ProviderCommand>, bool) {
     })
 }
 
+/// Whether a command waits for the thread's worker.
+fn has_mail(host: Host, thread: str) -> bool { host.boxes.with_mutex({ mut b => b.closing || (b.waiting.lookup(thread) ?? []).len() > 0 }) }
+fn is_viewed(host: Host, thread: str) -> bool { if host.viewers is .Some(v) { v.has(thread) } else { false } }
+
 /// Gives up the thread's entry unless a command arrived meanwhile.
 fn retire(host: Host, thread: str) -> bool {
     host.boxes.with_mutex({ mut b =>
@@ -121,6 +128,7 @@ fn retire(host: Host, thread: str) -> bool {
 fn stamp(mut out: Out) needs { std.sys.Clock } {
     out.now = iso_now()
     out.ms = std.sys.Clock.now() / 1_000_000
+    out.wall_ms = std.sys.Clock.wall().ns / 1_000_000
 }
 
 /// The wall clock as JavaScript's `toISOString` writes it.
@@ -243,18 +251,42 @@ fn new_machine(driver: str, thread: str, turn: t3.core.StartTurn) -> Machine {
 fn Machine.holds(m: Machine, turn: t3.core.StartTurn) -> bool { m.conversation.is_empty() || turn.conversation.is_empty() || m.conversation == turn.conversation }
 
 fn m_busy(m: Machine) -> bool { if m.is_codex { m.codex.busy() } else { m.claude.busy() } }
+/// Whether the provider has work that ends with its process, although no run is active.
+fn m_has_work(m: Machine, ms: u64) -> bool { if m.is_codex { m.codex.has_work() } else { m.claude.has_work(ms) } }
+/// Whether another process can go on with the conversation.
+fn m_resumable(m: Machine) -> bool { if m.is_codex { m.codex.is_known() } else { m.claude.is_known() } }
 fn m_run(m: Machine) -> str { if m.is_codex { m.codex.run_id() } else { m.claude.run_id() } }
 fn m_stopping(m: Machine) -> bool { if m.is_codex { m.codex.is_stopping() } else { m.claude.is_stopping() } }
 fn m_overdue(m: Machine, ms: u64) -> Option<str> { if m.is_codex { m.codex.overdue(ms) } else { m.claude.overdue(ms) } }
 fn m_interrupt(mut m: Machine, mut out: Out) { if m.is_codex { m.codex.interrupt(mut out) } else { m.claude.interrupt(mut out) } }
 fn m_exited(mut m: Machine, why: str, mut out: Out) { if m.is_codex { m.codex.exited(why, mut out) } else { m.claude.exited(why, mut out) } }
+/// The process ends because nothing needs it any more; what still runs in it ends too.
+fn m_left(mut m: Machine, mut out: Out) { if !m.is_codex { m.claude.left("interrupted", mut out) } }
 fn m_respond(mut m: Machine, id: str, raw: str, mut out: Out) { if m.is_codex { m.codex.respond(id, raw, mut out) } else { m.claude.respond(id, raw, mut out) } }
 fn m_rename(mut m: Machine, title: str, mut out: Out) { if m.is_codex { m.codex.rename(title, mut out) } else { m.claude.rename(title, mut out) } }
 fn m_line(mut m: Machine, line: str, mut out: Out) { if m.is_codex { m.codex.line(line, mut out) } else { m.claude.line(line, mut out) } }
 
-fn m_start(mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
+fn m_start(host: Host, mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
     if !turn.conversation.is_empty() { m.conversation = turn.conversation.clone() }
+    if !m.is_codex { m.claude.skills = named_skills(host, turn) }
     if m.is_codex { m.codex.start(turn.clone(), mut out) } else { m.claude.start(turn.clone(), image_blocks(turn.images), mut out) }
+}
+
+/// The skills Claude Code has for a message that seems to name one. They are read again each time,
+/// as they can change at any moment.
+fn named_skills(host: Host, turn: t3.core.StartTurn) -> Map<str, SkillTarget> needs { std.sys.Fs } {
+    let out: Map<str, SkillTarget> = Map.new()
+    if mentions(turn.prompt).is_empty() { return out }
+    for i in load_instances(host.home, host.around.user_home) {
+        if i.id != turn.instance_id { continue }
+        let place = t3.provider.skills.Place { user_home: host.around.user_home.clone(), cwd: turn.cwd.clone(), env: instance_env(i, host.around, host.home), launch_args: i.launch_args.clone(), managed: t3.provider.skills.managed_folder() }
+        for raw in t3.provider.skills.claude_skills(place) {
+            let s = t3.provider.js.parse(raw) ?? continue
+            if !(t3.provider.js.opt_flag(s, "enabled") ?? true) || !(t3.provider.js.opt_flag(s, "userInvocable") ?? true) { continue }
+            out.insert(t3.provider.js.text(s, "name"), SkillTarget { path: t3.provider.js.text(s, "path"), user_only: t3.provider.js.flag(s, "userInvocationOnly") })
+        }
+    }
+    out
 }
 
 /// Anthropic image blocks for the files that are readable images.
@@ -331,27 +363,32 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
 }
 
 /// Talks to a running process. Returns the run its last events belong to.
-fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>, mut child: std.sys.IoChild) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
+fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>, mut child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let out = Out.new()
     out.seed = random_bits()
     stamp(mut out)
     let run = first.run_id.clone()
-    m_start(mut m, first, mut out)
+    m_start(host, mut m, first, mut out)
     let inbox = std.bytes.Bytes.new()
     let scanned: u64 = 0
     let errors = std.bytes.Bytes.new()
     let said = ""
     let outbox = std.bytes.Bytes.new()
-    let idle_since = out.ms
+    let idle = Idle { since: out.ms }
+    let login = codex_login(launch.env, host.around.user_home)
+    let login_mark = file_mark(login)
     let stop_since: u64 = 0
     let greeted = false
+    let program: Option<Program> = .None
+    let looked = false
     let root = task_root(launch.env, launch.cwd, host.around.user_id, std.os.target_os() == 1u8) ?? ""
     loop {
         // 1. What T3 Code wants.
         let (commands, closing) = take(host, thread)
+        if commands.len() > 0 { idle.stir(out.ms) }
         for c in commands {
             match c {
-                .StartTurn(t) => if m_busy(m) && m_run(m) == t.run_id { m_start(mut m, t, mut out) } else { queue.push(t.clone()) }
+                .StartTurn(t) => if m_busy(m) && m_run(m) == t.run_id { m_start(host, mut m, t, mut out) } else { queue.push(t.clone()) }
                 .Interrupt { .. } => {
                     cancel_all(host, mut queue)
                     m_interrupt(mut m, mut out)
@@ -368,6 +405,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             read_tails(mut m.claude.tails, root, true, mut out)
             cancel_all(host, mut queue)
             m_interrupt(mut m, mut out)
+            m_left(mut m, mut out)
             m_exited(mut m, "The session was stopped.", mut out)
             follow_files(host, launch.cwd, out)
             deliver(host, thread, run, mut out)
@@ -376,11 +414,15 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         if m.is_codex { if m.codex.unusable() { return run } } else if m.claude.unusable() { return run }
         if !m_busy(m) && queue.len() > 0 {
             // A running process holds the whole conversation, so going back takes a new one.
-            if queue[0].resume_at.is_some() || queue[0].fork || !m.holds(queue[0]) || !fits(host, launch, queue[0]) { return run }
+            if queue[0].resume_at.is_some() || queue[0].fork || !m.holds(queue[0]) || !fits(host, launch, queue[0]) || is_replaced(program) {
+                m_left(mut m, mut out)
+                deliver(host, thread, run, mut out)
+                return run
+            }
             if (try queue.remove(0)).ok() is .Some(t) {
                 run = t.run_id.clone()
                 if host.tools is .Some(box) { box.touch(thread, std.sys.Clock.wall().ns / 1_000_000) }
-                m_start(mut m, t, mut out)
+                m_start(host, mut m, t, mut out)
             }
         }
         // 2. What the provider needs to hear.
@@ -414,6 +456,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             if end >= inbox.len() { break }
             if (try inbox.to_str_range(at, end)).ok() is .Some(line) {
                 if m.claude.tails.len() > 0 && ends_command(line) { read_tails(mut m.claude.tails, root, true, mut out) }
+                if m.is_codex && !m.codex.outdated && line.contains("\"turn/completed\"") { m.codex.outdated = is_replaced(program) }
                 m_line(mut m, line, mut out)
             }
             at = end + 1
@@ -421,10 +464,15 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         drop_front(mut inbox, at)
         scanned = inbox.len()
         if m.is_codex { m.codex.tick(mut out) } else if m.claude.tails.len() > 0 { read_tails(mut m.claude.tails, root, false, mut out) }
+        if m.is_codex && !looked && m.codex.is_ready() {
+            looked = true
+            program = watch_program(child.pid())
+        }
         if out.opened && !greeted {
             greeted = true
             if host.scans is .Some(s) { let _ = s.send(Scan { instance: first.instance_id.clone(), cwd: launch.cwd.clone(), again: true }) }
         }
+        if out.events.len() > 0 || m_busy(m) || m_has_work(m, out.ms) { idle.stir(out.ms) }
         follow_files(host, launch.cwd, out)
         deliver(host, thread, run, mut out)
         // 4. When to give up on it.
@@ -434,7 +482,6 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             if stop_since == 0 { stop_since = out.ms }
             if out.ms > stop_since + host.interrupt_limit_ms { why = "The provider did not stop in time." }
         } else { stop_since = 0 }
-        if m_busy(m) { idle_since = out.ms }
         if !why.is_empty() {
             read_tails(mut m.claude.tails, root, true, mut out)
             m_exited(mut m, why, mut out)
@@ -442,9 +489,28 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             deliver(host, thread, run, mut out)
             return run
         }
-        if out.ms > idle_since + IDLE_LIMIT_MS { return run }
+        let resumable = m_resumable(m)
+        let due = idle.is_due(host.patience, resumable, out.ms)
+        if due || idle.glances(out.ms) {
+            // A Codex that began under another sign-in, or whose program was replaced, is no use to who looks at its thread.
+            let current = m.is_codex && file_mark(login) == login_mark && !is_replaced(program)
+            if current && !due { continue }
+            if current && resumable && is_viewed(host, thread) && idle.hold(host.patience, out.ms) { continue }
+            // Closing would end a dev server the user may be looking at.
+            if serves(child.pid()) {
+                idle.wait(host.patience, resumable, out.ms)
+                continue
+            }
+            // Finding that out takes a while. A message that came since needs no new process.
+            if has_mail(host, thread) { continue }
+            m_left(mut m, mut out)
+            deliver(host, thread, run, mut out)
+            return run
+        }
     }
 }
+
+fn is_replaced(p: Option<Program>) -> bool needs { std.sys.Fs } { if p is .Some(known) { known.replaced() } else { false } }
 
 /// Whether a line of Claude's may end a command that is being followed.
 fn ends_command(line: str) -> bool { line.contains("\"tool_result\"") || line.contains("\"type\":\"result\"") }

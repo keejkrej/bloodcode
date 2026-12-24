@@ -6,7 +6,7 @@ State on 2026-12-24. The server is developed on macOS (arm64).
 | --- | --- |
 | Linux arm64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 24.04 (kernel 7.0, 4 KB pages): all tests and `check.sh` pass. Not tried: real systemd, real providers, 64 KB pages. |
 | Linux x64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 26.04.1 (kernel 7.0.0-48, glibc 2.43), a desktop in use: see below. Not tried: real systemd, other distributions. |
-| Windows x64 | Builds from a Mac. **Never run**: no Windows machine was available. |
+| Windows x64 | Builds from a Mac and on Windows. Run on one Windows 11 machine, but not its background service. |
 
 ## What was run on Linux x64
 
@@ -151,5 +151,5 @@ no trash, port list or "open in editor" on any system yet, so there was nothing 
 first time it downloads mingw-w64's free headers and import libraries from Debian's snapshot archive,
 pinned in `sysroot-windows.sh`. The program needs only DLLs that are part of Windows 10 and 11.
 
-It has never been run. `tools/platforms/windows-bundle.sh` makes the folder for a first run there. How to build it on Windows, how to check it there, what to try first and what is
-missing is in [WINDOWS.md](WINDOWS.md).
+`tools/platforms/windows-bundle.sh` makes the folder for a run there. How to build it on Windows, how to
+check it, what was tried and what is missing is in [WINDOWS.md](WINDOWS.md).

@@ -305,8 +305,36 @@ const NEEDS_TURN: str = "json_extract(payload_json, '$.responseCapability.type')
 /// Nodes of questions that a message can answer at any time.
 const STILL_ASKED: str = "SELECT json_extract(payload_json, '$.nodeId') FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending' AND json_extract(payload_json, '$.responseCapability.type') = 'message'"
 
+/// Whether the turn was cut because its thread moved to another folder, and not because anyone
+/// stopped it. The move may have been the turn's own wish.
+fn moved_away(db: sqlite.Db, t: Turn) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let session = record(db, "provider_sessions", t.id, "provider_session_id = ?2", [.Text(t.owner.str_or("providerSessionId", ""))])? ?? J.Null
+    !session.lacks("cwd") && !session.is_str("cwd", thread_cwd(db, t.thread)?) && !is_stopping(db, t.run_id)?
+}
+
+/// The call that moved the thread, still open because the move ended the session it came from.
+fn end_handoff_call(db: sqlite.Db, mut tx: Tx, t: Turn) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let call = J.Null
+    for item in records(db, "turn_items", t.id, "run_id = ?2 AND type = 'dynamic_tool' AND $OPEN", [.Text(t.run_id.clone())])? {
+        let branch = (item.copy_at("input") ?? J.Null).copy_at("branch") ?? J.Null
+        if t3_tool(item.str_or("toolName", "")) == "t3_worktree_handoff" && (branch.is_null() || branch.same(t.thread.copy_at("branch") ?? J.Null)) { call = item.clone() }
+    }
+    if call.is_null() { return }
+    let only = "turn_item_id = '${std.text.replace(call.str_or("id", ""), "'", "''")}'"
+    end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "kind = 'tool_call' AND node_id = '${std.text.replace(call.str_or("nodeId", ""), "'", "''")}'", "completed")?
+    end_records(db, mut tx, t.id, t.run, "turn_items", "turn-item.updated", only, "completed")?
+}
+
 /// Ends a run with everything it left open, but for questions a message can answer.
-fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, message: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, given: str, message: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    if given == "interrupted" && moved_away(db, t)? {
+        end_handoff_call(db, mut tx, t)?
+        finish_as(db, mut tx, mut s, t, given, "completed", message)?
+    } else { finish_as(db, mut tx, mut s, t, given, given, message)? }
+}
+
+/// `status` is how the provider's turn ended, `result` how its run did.
+fn finish_as(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, result: str, message: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let cut = status != "completed"
     close_text(db, mut tx, mut s, t, status)?
     let about = about_run(t.run, t.node)
@@ -341,8 +369,8 @@ fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, m
         row.set("failure", obj([("class", .Str("provider_error")), ("message", .Str(if message.trim().len() == 0 { "The provider stopped without a reason." } else { message.clone() })), ("code", .Null), ("retryable", .Null)]))
         emit(db, mut tx, t.id, "turn-item.updated", about, move row)?
     }
-    end_records(db, mut tx, t.id, t.run, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", status)?
-    if status == "interrupted" {
+    end_records(db, mut tx, t.id, t.run, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", result)?
+    if result == "interrupted" {
         let asked = signal_item_id(t.run_id, "interrupt-request")
         let request = record(db, "turn_items", t.id, "turn_item_id = ?2", [.Text(asked.clone())])? ?? J.Null
         let known = !request.is_null()
@@ -350,11 +378,11 @@ fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, m
             if known { request.str_or("message", "Stopped by user") } else { "The provider stopped the turn." }, .Null, if known { J.Str(asked) } else { .Null }, tx.now))?
     }
     let run = t.run.clone()
-    run.set("status", .Str(status.clone()))
+    run.set("status", .Str(result.clone()))
     run.set("queuePosition", .Null)
     run.set("completedAt", .Str(tx.now.clone()))
     emit(db, mut tx, t.id, "run.updated", about, move run)?
-    end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "$OPEN AND kind = 'root_turn'", status)?
+    end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "$OPEN AND kind = 'root_turn'", result)?
     owe_capture(db, mut tx, t.id, t.run)?
     let owner = t.owner.clone()
     owner.set("status", .Str("idle"))
@@ -375,6 +403,7 @@ fn finish_run(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, m
 
 /// Notes that the process behind a run's session is gone.
 fn end_session(db: sqlite.Db, mut tx: Tx, t: Turn) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    settle_background(db, mut tx, t.id, t.owner.str_or("id", ""), false)?
     let id = t.owner.str_or("providerSessionId", "")
     let .Some(old) = record(db, "provider_sessions", t.id, "provider_session_id = ?2 AND status NOT IN ('stopped', 'error')", [.Text(id)])? else { return }
     let gone = old.clone()

@@ -33,12 +33,20 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 ## Works
 
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
-are in `web/steps_family.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull requests in
-`web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md). Steps may export `prepare({ root, home, agent })`,
+are in `web/steps_family.mjs` and `web/steps_agents.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull
+requests in `web/steps_pulls.mjs` and `steps_pull_writes.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks (also `web/steps_task_due.mjs`) in
+`web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). Each run has a home of its own, so all of
+them can run at once on different ports. Steps may export `prepare({ root, home, agent })`,
 which gives the server its folder, environment and settings, and
 `machines({ t3, port, home })`, which starts more machines beside it.
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
+- A link to another machine, `/pair?host=…&label=…#token=…` (`web/steps_offer.mjs`, ports as for `steps_fleet.mjs`,
+  21 s): the page asks, with the machine's address and the link's name for it. Before the press nothing goes there; Cancel
+  has the focus. The code goes only to that machine's `/oauth/token` and is in no address, history entry, storage or
+  text of the page. What "Add environment" refuses is refused with the same reason. A browser that this
+  server does not know pairs with it first. A code in the query (`?token=`) is not used: it has been sent
+  to this page's server already. When `host` is this page's own server, the link works like its own.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
 - An approval with the exact command (nothing runs before it), and a question with choices.
 - The changes of a turn, a terminal, a dropped picture that reaches the agent.
@@ -88,6 +96,13 @@ The page's own server comes first; others are added in Settings > Environments, 
 | A machine that ties sessions to a key (the official server and ours) | IndexedDB, with a WebCrypto key that cannot be exported: a copy of the database file or of the token is of no use alone | Renewed as long as the page is used once in 30 days |
 | A machine with plain sessions (a build of ours from before 24 December 2026) | `sessionStorage` | Until the tab is closed; the machine's row says so |
 
+What a machine showed last is kept too, so that its threads are there, marked as old, when it is off as the page loads: the
+names of its projects, threads and branches and their folders, and no message. It is in IndexedDB beside the session
+(`t3code-threads`), only for a machine whose session is kept there, and goes when the machine is removed. Other sites
+cannot read it. **Anyone who uses this browser profile can read these names**, also while the machine is off: they are not
+encrypted. On a shared computer use a private window, or remove the machine afterwards. Nothing is kept of the page's own
+server, because without it there is no page.
+
 - A script running in the page could still use a session while the page is open. So the page's policy allows no
   script but our own files. `connect-src` had to be widened to `https: wss: http: ws:`.
 - A page cannot set headers on a socket, so the ticket, which works once, and the proof travel in the address.
@@ -96,8 +111,10 @@ The page's own server comes first; others are added in Settings > Environments, 
 - A nearer address is not looked for while another one works.
 - The machine has to allow other origins on `/api` and `/oauth`; both servers do.
 - `web/steps_fleet.mjs` checks this with one of our servers behind a TLS proxy and an official one.
+- `web/steps_connect.mjs` links two official ones from the page, removes the second, connects to it again through the
+  link with one press, and then loads the page while it is off.
 
-Not checked: linking two machines from the browser, Safari and Firefox (keys in IndexedDB, `navigator.locks`).
+Not checked: Safari and Firefox (keys in IndexedDB, `navigator.locks`).
 
 ## Known limits
 

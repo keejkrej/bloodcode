@@ -32,6 +32,9 @@ struct RepoState {
     open_pull: u64 = 0
 }
 
+/// A server that merges stacks as a whole must be asked first whether this is one of them.
+enum StackLook { No, Due, Asked }
+
 pub struct PullDesk {
     can: bool = false
     can_link: bool = false
@@ -45,6 +48,15 @@ pub struct PullDesk {
     seen: Option<t3desktop.model.Pull> = .None
     asked: bool = false
     cursor: str = ""
+    /// The page shows the newest commit from the next answer on, because the reader asked for it.
+    fresh: bool = false
+    stack: StackLook = .No
+    /// What is being written, or how it went, and for which pull request.
+    write: t3desktop.model.PullWork = .None
+    write_n: u64 = 0
+    write_of: str = ""
+    /// The host is being asked about the page that is open.
+    reading: bool = false
     work: t3desktop.model.GitWork = .None
     work_id: str = ""
     work_thread: str = ""
@@ -181,7 +193,60 @@ fn read_page(mut p: t3desktop.model.PullPage, value: str) fails { std.json.Bad }
     // What needs a look comes first.
     p.checks.sort_by { a, b => if rank(a.verdict) < rank(b.verdict) { .Less } else if rank(a.verdict) > rank(b.verdict) { .Greater } else { .Equal } }
     p.pull.checks = sum_of(p.checks)
+    read_rights(mut p, c)?
     p.known = true
+}
+
+fn way_of(name: str) -> Option<t3desktop.model.MergeWay> { match name { "merge" => .Some(.Merge), "squash" => .Some(.Squash), "rebase" => .Some(.Rebase), "fast-forward" => .Some(.FastForward), _ => .None } }
+fn way_name(w: t3desktop.model.MergeWay) -> str { match w { .Merge => "merge", .Squash => "squash", .Rebase => "rebase", .FastForward => "fast-forward" } }
+
+fn names_of(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    for e in items_of(c, key)? { let v = std.json.Cursor.new(std.bytes.of_str(e)); if v.kind()? is .Str { out.push(v.as_str()?) } }
+    out
+}
+
+/// What can be done now, by the rules of the original's `canPerformPullRequestAction`: the host
+/// must know it, the person may do it, and the state allows it.
+fn read_rights(mut p: t3desktop.model.PullPage, c: std.json.Cursor) fails { std.json.Bad } {
+    let o = t3desktop.model.PullOffers {}
+    let state = p.pull.state
+    let open = state is .Open || state is .Draft
+    p.auto_merge = open && c.bool_or("autoMergeEnabled", false)?
+    let reports_auto = has(c, "autoMergeEnabled")?
+    p.auto_way = if p.auto_merge { way_of(word(c, "autoMergeMethod")?) } else { .None }
+    p.queued = ""
+    if open && sub(c, "mergeQueue")? is .Some(q) {
+        let how = match word(q, "state")? { "queued" => "waiting", "mergeable" => "ready to merge", "unmergeable" => "cannot merge", "locked" => "locked", _ => "awaiting checks" }
+        p.queued = "Queued (#${count(q, "position")?}, $how)"
+    }
+    p.offers = move o
+    let caps = sub(c, "capabilities")? ?? return
+    let may = sub(c, "viewerPermissions")? ?? return
+    let hosts = names_of(caps, "actions")?
+    let mine = names_of(may, "actions")?
+    let can: Vec<str> = []
+    for a in hosts { if mine.contains(a) { can.push(a.clone()) } }
+    p.offers.comment = caps.bool_or("comment", false)? && may.bool_or("comment", false)?
+    if open && sub(caps, "review")? is .Some(r) {
+        let given = names_of(r, "verdicts")?
+        let own = names_of(may, "verdicts")?
+        p.offers.review = given.contains("comment") && own.contains("comment")
+        p.offers.approve = given.contains("approve") && own.contains("approve")
+        p.offers.ask_changes = given.contains("request-changes") && own.contains("request-changes")
+        p.offers.advisory = may.bool_or("approvalAdvisory", false)?
+    }
+    if sub(c, "mergeCapabilities")? is .Some(m) { for name in names_of(caps, "mergeMethods")? { if way_of(name) is .Some(w) { if m.bool_or(name, false)? { p.offers.ways.push(w) } } } }
+    let whole = state is .Open && !p.pull.conflicts && p.offers.ways.len() > 0
+    p.offers.merge = whole && can.contains("merge")
+    p.offers.auto_merge = whole && reports_auto && !p.auto_merge && can.contains("enable-auto-merge")
+    p.offers.stop_auto = p.auto_merge && can.contains("disable-auto-merge")
+    p.offers.ready = state is .Draft && can.contains("ready")
+    p.offers.draft = state is .Open && can.contains("draft")
+    p.offers.close = open && can.contains("close")
+    p.offers.reopen = state is .Closed && can.contains("reopen")
+    // Our server's own addition; the official one lets only agents do this.
+    p.offers.rerun = open && caps.bool_or("rerunChecks", false)? && p.checks.find_index(|k| k.verdict is .Failed) is .Some(_)
 }
 
 fn rank(v: t3desktop.model.Verdict) -> u64 { match v { .Failed => 0, .Held => 1, .Pending => 2, .Passed => 3, .Quiet => 4 } }
@@ -242,11 +307,37 @@ fn PullDesk.is_open(d: PullDesk, key: str) -> bool { if d.page is .Some(p) { p.p
 
 fn PullDesk.came(mut d: PullDesk, key: str, value: str) {
     if !d.is_open(key) { return }
+    d.reading = false
     let p = std.mem.replace(mut d.page, .None) ?? return
     p.busy = false
     p.error = ""
     let whole = p.clone()
-    d.page = .Some(if (try read_page(mut p, value)).is_err() { whole.error = "The pull request could not be read."; whole } else { p })
+    if (try read_page(mut p, value)).is_err() { whole.error = "The pull request could not be read."; d.page = .Some(whole); return }
+    // Only a reader who asks for it moves on to other commits: a merge or a review is for what was read.
+    let (head, stacks) = (try told_head(value)).ok() ?? ("", false)
+    if p.head.len() == 0 || d.fresh {
+        if p.head != head { p.patch = ""; p.patch_error = ""; p.patch_more = false; d.cursor = "" }
+        p.head = head
+        p.moved = false
+    } else { p.moved = head.len() > 0 && head != p.head }
+    d.fresh = false
+    p.stale = false
+    if stacks && d.stack is .No { d.stack = .Due; p.held = "Checking whether it is part of a stack…" }
+    d.page = .Some(p)
+}
+
+/// The newest commit, and whether the server merges whole stacks.
+fn told_head(value: str) -> (str, bool) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(value))
+    let caps = sub(c, "capabilities")?
+    (word(c, "headSha")?, if caps is .Some(k) { k.bool_or("stacks", false)? && k.bool_or("stackActions", false)? } else { false })
+}
+
+fn PullDesk.stack_came(mut d: PullDesk, key: str, value: str, good: bool) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    p.held = if !good { "It could not be found out whether it is part of a stack." } else if value.trim() is "null" | "" { "" } else { "It is part of a stack, which is merged as a whole on the Git host." }
+    d.page = .Some(p)
 }
 
 fn PullDesk.talk_came(mut d: PullDesk, key: str, value: str) {
@@ -260,6 +351,7 @@ fn PullDesk.talk_came(mut d: PullDesk, key: str, value: str) {
 
 fn PullDesk.no_answer(mut d: PullDesk, key: str, why: str, talk: bool) {
     if !d.is_open(key) { return }
+    if !talk { d.reading = false }
     let p = std.mem.replace(mut d.page, .None) ?? return
     if talk { p.talk_busy = false; p.talk_error = why.clone() } else { p.busy = false; p.error = why.clone() }
     d.page = .Some(p)
@@ -403,6 +495,11 @@ fn PullDesk.work_ended(mut d: PullDesk, id: str, why: str) {
 
 fn PullDesk.disconnected(mut d: PullDesk) {
     d.repo = RepoState {}
+    d.reading = false
+    if d.write is .Doing(order) && !is_talk(order) { d.outdate() }
+    if d.write is .Doing(order) { d.write = .Failed { order, why: "The connection dropped before the host answered. It may have gone through, so look here before you try again." } }
+    d.write_n += 1
+    if d.stack is .Asked { d.stack = .Due }
     if d.page is .Some(p) {
         let kept = p.clone()
         // Asked again once there is a server, except for the changes.
@@ -436,6 +533,74 @@ fn Store.make_pull(mut s: Store, thread_id: str, step: t3desktop.model.NextStep,
     [.Rpc { topic: .GitWork(id.clone()), tag: "git.runStackedAction", payload: "{\"actionId\":${quoted(id)},\"cwd\":${quoted(cwd)},\"action\":\"$kind\",\"expectedBranch\":${quoted(branch)},\"threadId\":${quoted(thread_id)},\"projectId\":${quoted(shell.thread.project_id)}$more}" }]
 }
 
+// ---- writing to the host
+
+fn action_name(o: t3desktop.model.PullOrder) -> str {
+    match o { .Merge(_) => "merge", .AutoMerge(_) => "enable-auto-merge", .StopAutoMerge => "disable-auto-merge", .Ready => "ready", .Draft => "draft", .Close => "close", .Reopen => "reopen", _ => "" }
+}
+
+/// Sends one order, once. Everything that would make it another order than the one on the button
+/// refuses it.
+fn Store.write_pull(mut s: Store, thread_id: str, key: str, head: str, order: t3desktop.model.PullOrder, body: str) -> Vec<Out> {
+    let p = s.pulls.page.clone() ?? return []
+    let shell = s.shell(thread_id) ?? return []
+    if s.pulls.write is .Doing(_) { s.error = .Some("The Git host has not answered the last order yet."); return [] }
+    if s.pulls.of != thread_id || p.pull.key() != key || !p.known || p.head != head { s.error = .Some("Something else is on screen by now, so nothing was done. Look at it again first."); return [] }
+    if p.stale && !is_talk(order) { s.error = .Some("It is being read again after the last change. Try again in a moment."); return [] }
+    if order.tied() && p.moved { s.error = .Some("New commits came in since you opened it. Refresh and look at them first."); return [] }
+    if !p.offers.has(order) || (action_name(order).ends_with("merge") && !(order is .StopAutoMerge) && p.held.len() > 0) { s.error = .Some(if p.held.len() > 0 { p.held.clone() } else { "That cannot be done with this pull request now." }); return [] }
+    let bare = body.trim().len() == 0
+    if bare && (order is .Comment || order is .Review || order is .AskChanges) { s.error = .Some("Write something first."); return [] }
+    if body.len() > 65_536 { s.error = .Some("That is too long for the Git host. It takes 65,536 characters."); return [] }
+    s.pulls.write = .Doing(order)
+    s.pulls.write_n += 1
+    s.pulls.write_of = key.clone()
+    let who = pull_members(shell.thread.project_id, p.pull)
+    let tie = if order.tied() && head.len() > 0 { ",\"expectedHeadSha\":${quoted(head)}" } else { "" }
+    let (tag, more) = match order {
+        .Comment => ("comment", ",\"body\":${quoted(body)}")
+        .Review => ("submitReview", "$tie,\"verdict\":\"comment\",\"body\":${quoted(body)},\"comments\":[]")
+        .Approve => ("submitReview", "$tie,\"verdict\":\"approve\",\"body\":${quoted(body)},\"comments\":[]")
+        .AskChanges => ("submitReview", "$tie,\"verdict\":\"request-changes\",\"body\":${quoted(body)},\"comments\":[]")
+        .Rerun => ("rerunChecks", "")
+        .Merge(way) => ("runAction", "$tie,\"action\":\"merge\",\"mergeMethod\":\"${way_name(way)}\"")
+        .AutoMerge(way) => ("runAction", "$tie,\"action\":\"enable-auto-merge\",\"mergeMethod\":\"${way_name(way)}\"")
+        _ => ("runAction", ",\"action\":\"${action_name(order)}\"")
+    }
+    [.Rpc { topic: .PullWrite(s.pulls.write_n), tag: "pullRequests.$tag", payload: "{$who$more}" }]
+}
+
+/// Which checks did not start again, and why.
+fn not_started(value: str) -> str fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let all = std.json.Cursor.new(std.bytes.of_str(value))
+    if !(all.kind()? is .Array) { return "" }
+    while all.next_elem()? is .Some(e) { if !e.bool_or("rerun", false)? { out.push("${word(e, "name")?} did not start: ${word(e, "detail")?}") } }
+    std.text.join(out, "\n")
+}
+
+/// It changes nothing about what else can be done.
+fn is_talk(o: t3desktop.model.PullOrder) -> bool { match o { .Comment | .Review | .Approve | .AskChanges => true, _ => false } }
+
+/// What is offered was read before the last order, and would offer it a second time.
+fn PullDesk.outdate(mut d: PullDesk) {
+    if !d.is_open(d.write_of) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    p.stale = true
+    d.page = .Some(p)
+}
+
+/// The host's answer. The page is read again either way: a refusal may have come too late.
+fn PullDesk.written(mut d: PullDesk, n: u64, value: str, why: str) {
+    if d.write_n != n { return }
+    let .Doing(order) = d.write else { return }
+    d.write = if why.len() > 0 { .Failed { order, why: why.clone() } } else { .Done { order, note: if order is .Rerun { (try not_started(value)).ok() ?? "" } else { "" } } }
+    if d.is_open(d.write_of) {
+        d.asked = false
+        if !is_talk(order) { d.outdate() }
+    }
+}
+
 // ---- the view's wishes
 
 /// Where the thread works; empty when there is no such place yet.
@@ -455,7 +620,11 @@ fn Store.pull_act(mut s: Store, thread_id: str, act: t3desktop.model.PullAct, on
     if !s.pulls.can { return [] }
     match act {
         .Look(on) => { if on { s.pulls.looks = thread_id.clone() } else if s.pulls.looks == thread_id { s.pulls.looks = "" }; return if online { s.watch_pulls() } else { [] } }
-        .Seen => { if !(s.pulls.work is .Doing(_)) { s.pulls.work = .None }; return [] }
+        .Seen => {
+            if !(s.pulls.work is .Doing(_)) { s.pulls.work = .None }
+            if !(s.pulls.write is .Doing(_)) { s.pulls.write = .None }
+            return []
+        }
         .Read(key) => {
             s.pulls.page = .None
             s.pulls.cursor = ""
@@ -463,6 +632,8 @@ fn Store.pull_act(mut s: Store, thread_id: str, act: t3desktop.model.PullAct, on
             s.pulls.of = thread_id.clone()
             s.pulls.page = .Some(t3desktop.model.PullPage { busy: true, talk_busy: true, pull: p })
             s.pulls.asked = false
+            s.pulls.reading = false
+            s.pulls.stack = .No
             return if online { s.watch_pulls() } else { [] }
         }
         _ => ()
@@ -473,6 +644,7 @@ fn Store.pull_act(mut s: Store, thread_id: str, act: t3desktop.model.PullAct, on
             let p = s.pulls.page.clone() ?? return []
             let shell = s.shell(s.pulls.of) ?? return []
             p.busy = true
+            s.pulls.fresh = true
             s.pulls.page = .Some(p.clone())
             // The server may answer from what it read a moment ago, so that goes first.
             let first: Out = .Rpc { topic: .Command { key: "", what: "" }, tag: "pullRequests.invalidate", payload: "{${pull_members(shell.thread.project_id, p.pull)}}" }
@@ -492,6 +664,7 @@ fn Store.pull_act(mut s: Store, thread_id: str, act: t3desktop.model.PullAct, on
             [.PullFiles { key: p.pull.key(), ask: "{${pull_members(shell.thread.project_id, p.pull)}$next}" }]
         }
         .Make { step, branch, message } => s.make_pull(thread_id, step, branch, message)
+        .Write { key, head, order, body } => s.write_pull(thread_id, key, head, order, body)
         .Link(url) => {
             let .Some(p) = parse_pull_url(url) else { s.error = .Some("This is not the address of a pull request. It looks like https://github.com/owner/name/pull/12."); return [] }
             if !s.pulls.can_link { return [] }
@@ -526,15 +699,33 @@ fn Store.watch_pulls(mut s: Store) -> Vec<Out> {
     if s.pulls.of != open { s.pulls.page = .None; return out }
     let p = s.pulls.page.clone() ?? return out
     let now = s.linked(open, p.pull.key())
+    if s.pulls.stack is .Due {
+        s.pulls.stack = .Asked
+        out.push(.Rpc { topic: .PullStack(p.pull.key()), tag: "pullRequests.stack", payload: "{${pull_members((s.shell(open) ?? return out).thread.project_id, p.pull)}}" })
+    }
     // The server keeps the link current, so news there is a reason to read it all again.
     if s.pulls.asked && (now is .None || now == s.pulls.seen) { return out }
     let project = (s.shell(open) ?? return out).thread.project_id.clone()
     s.pulls.asked = true
     s.pulls.seen = now
     let ask = "{${pull_members(project, p.pull)}}"
+    // An answer to the question before could be older than what was written since.
+    if s.pulls.reading { out.push(.End(.Pull(p.pull.key()))); out.push(.End(.PullTalk(p.pull.key()))) }
+    s.pulls.reading = true
     out.push(.Rpc { topic: .Pull(p.pull.key()), tag: "pullRequests.detail", payload: ask.clone() })
     out.push(.Rpc { topic: .PullTalk(p.pull.key()), tag: "pullRequests.activity", payload: ask })
     out
+}
+
+/// The way the project is set to merge, its own setting before everyone's.
+fn Store.usual_way(s: Store, project_id: str) -> Option<t3desktop.model.MergeWay> {
+    let name = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(s.settings))
+        let own = ""
+        if sub(c, "projectSettingsOverrides")? is .Some(all) { if sub(all, project_id)? is .Some(o) { own = word(o, "pullRequestMergeMethod")? } }
+        if own.len() > 0 { own } else { word(c, "pullRequestMergeMethod")? }
+    } catch { std.json.Bad { .. } => "" }
+    way_of(name)
 }
 
 fn Store.show_pulls(s: Store, mut data: t3desktop.model.Data) {
@@ -557,6 +748,9 @@ fn Store.show_pulls(s: Store, mut data: t3desktop.model.Data) {
         if s.pulls.of == o.id {
             let page = p.clone()
             for l in data.pulls.list { if l.key() == page.pull.key() { page.pull.watched = l.watched; page.pull.source = l.source.clone() } }
+            page.offers.usual = s.usual_way(shell.thread.project_id)
+            if s.pulls.write_of == page.pull.key() { page.work = s.pulls.write.clone() }
+            page.sent = s.pulls.write_n
             data.pulls.page = .Some(page)
         }
     }

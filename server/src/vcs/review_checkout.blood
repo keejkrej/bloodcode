@@ -1,0 +1,110 @@
+/// A checkout of a pull request's head that somebody only reads, in a folder of its own that goes
+/// away again. The project's own folder and branches stay as they are.
+namespace t3.vcs
+
+/// The end of a pull request's branch.
+pub struct ReviewHead { pub number: i64, pub sha: str, pub branch: str }
+
+/// Where one checkout keeps its things. Always give it to [[Git.drop_review]] in the end.
+pub struct ReviewPlace { pub root: str, folder: str, pub path: str, ref: str }
+
+/// Why there is no checkout, in words for a person.
+@derive(Eq, Show)
+pub struct NoCheckout { pub detail: str }
+
+pub fn Git.review_place(g: Git, root: str, id: str) -> ReviewPlace needs { std.sys.Fs } fails { NoCheckout } {
+    let trees = worktrees_dir(g, root) catch { _ => fail NoCheckout { detail: "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees." } }
+    let folder = t3.platform.join(trees, "review-guide-$id")
+    ReviewPlace { root: root.clone(), path: t3.platform.join(folder, "checkout"), folder, ref: "refs/t3/review-guide/$id/base" }
+}
+
+/// Leaves nothing behind, however far the checkout got.
+pub fn Git.drop_review(g: Git, p: ReviewPlace) needs { std.sys.Process, std.sys.Fs } {
+    if is_dir(p.path) { let _ = try g.remove_worktree(p.root, p.path, true) }
+    let _ = try std.sys.Fs.remove_tree(p.folder)
+    let _ = g.run(Ask { op: "PullRequestReviewGuideService.dropBaseRef", cwd: p.root.clone(), args: ["update-ref", "-d", p.ref.clone()] })
+}
+
+fn Git.review_step(g: Git, cwd: str, op: str, args: Vec<str>, seconds: u64, stop: || -> bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { NoCheckout } {
+    let r = g.run_unless(Ask { op: "PullRequestReviewGuideService.$op", cwd: cwd.clone(), args: args.clone(), seconds }, || stop())
+    // Git's own words can hold credentials.
+    if !r.ok() { fail NoCheckout { detail: fetch_detail(r.err) ?? "Git command exited with a non-zero status." } }
+    r.out
+}
+
+/// Finds a commit here or at the remote, by itself, by its branch or by its pull request.
+fn Git.find_head(g: Git, p: ReviewPlace, remote: str, h: ReviewHead, stop: || -> bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { NoCheckout } {
+    let sha = std.text.ascii_lower_str(h.sha)
+    if sha.len() < 7 || sha.len() > 64 || !std.bytes.of_str(sha).all({ b => (b >= 48 && b <= 57) || (b >= 97 && b <= 102) }) {
+        fail NoCheckout { detail: "The host reported a head for #${h.number} that is not a commit hash." }
+    }
+    let why: Vec<str> = []
+    for (name, ref) in [("local objects", ""), ("the commit", if sha.len() == 40 || sha.len() == 64 { sha.clone() } else { "-" }), ("branch ${h.branch}", "refs/heads/${h.branch}"), ("refs/pull/${h.number}/head", "refs/pull/${h.number}/head")] {
+        if ref == "-" { continue }
+        let found = try {
+            if ref.starts_with("refs/heads/") { g.review_step(p.root, "checkHeadBranch", ["check-ref-format", ref.clone()], 30, || stop())? }
+            if !ref.is_empty() { g.review_step(p.root, "fetch", ["fetch", "--quiet", "--no-tags", "--", remote.clone(), ref.clone()], 300, || stop())? }
+            // A branch or tag of the same name would come first.
+            let at = own(g.review_step(p.root, "resolveCommit", ["rev-parse", "--verify", "$sha^{commit}"], 30, || stop())?.trim())
+            if !at.starts_with(sha) { fail NoCheckout { detail: "$sha names $at here, a branch or tag rather than the commit." } }
+            at
+        }
+        match found { .Ok(at) => return at, .Err(e) => why.push("$name: ${e.detail}") }
+    }
+    fail NoCheckout { detail: "Could not find head $sha of #${h.number}. ${std.text.join(why, " ")}" }
+}
+
+/// The last commit of the base branch before the head landed in it: along first parents, past
+/// every commit that contains the head. `list` is what `rev-list --parents` says about those.
+fn before_landing(list: str, tip: str) -> str {
+    let parents: Map<str, str> = Map.new()
+    for line in list.split("\n") {
+        let words = line.split(" ")
+        if words.len() > 1 { parents.insert(own(words[0]), own(words[1])) }
+    }
+    let at = tip.clone()
+    for _ in 0..parents.len() { at = parents.lookup(at) ?? break }
+    at
+}
+
+/// Checks the head out, and answers with the commit the change is measured from and where each of
+/// `layers` ends here, none for one that cannot be found.
+pub fn Git.review_checkout(g: Git, p: ReviewPlace, remote: str, base: str, merged: bool, head: ReviewHead, layers: Vec<ReviewHead>, stop: || -> bool) -> (str, Vec<Option<str>>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { NoCheckout } {
+    g.review_step(p.root, "checkBaseBranch", ["check-ref-format", "--branch", base.clone()], 30, || stop())?
+    if base.starts_with("+") || base.contains(":") || base.starts_with("-") { fail NoCheckout { detail: "The pull request's base branch name is not one git can fetch." } }
+    // Every fetch writes FETCH_HEAD, so the base gets a name that belongs to this checkout.
+    g.review_step(p.root, "fetch", ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$base:${p.ref}"], 300, || stop())?
+    let tip = own(g.review_step(p.root, "resolveCommit", ["rev-parse", "--verify", "${p.ref}^{commit}"], 30, || stop())?.trim())
+    let at = g.find_head(p, remote, head, || stop())?
+    let ends: Vec<Option<str>> = []
+    for l in layers {
+        if l.number == head.number { ends.push(.Some(at.clone())); continue }
+        ends.push(if l.sha.is_empty() { .None } else { (try g.find_head(p, remote, l, || stop())).ok() })
+    }
+    let trees = t3.platform.parent(p.folder) ?? p.folder.clone()
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(trees)?; std.sys.Fs.create_dir_mode(p.folder, 0o700)? }
+    if made is .None { fail NoCheckout { detail: "Could not use the worktree location $trees. Check that its drive is available and writable, or change it in Settings → Worktrees." } }
+    // Hooks of the repository would only install things that a reader does not need.
+    g.review_step(p.root, "addWorktree", ["-c", "core.hooksPath=/dev/null", "worktree", "add", "--detach", "--quiet", p.path.clone(), at.clone()], 300, || stop())?
+    let from = own(g.review_step(p.path, "mergeBase", ["merge-base", tip.clone(), "HEAD"], 30, || stop())?.trim())
+    if merged && from == at {
+        // It landed with a merge commit, so the base branch has all of it. A shallow clone cannot tell more.
+        let better = try {
+            if g.review_step(p.path, "isShallowRepository", ["rev-parse", "--is-shallow-repository"], 30, || stop())?.trim() != "false" { fail NoCheckout { detail: "" } }
+            let list = g.review_step(p.path, "commitsSinceHead", ["rev-list", "--parents", "--ancestry-path", "HEAD..$tip"], 60, || stop())?
+            own(g.review_step(p.path, "mergeBase", ["merge-base", before_landing(list, tip), "HEAD"], 30, || stop())?.trim())
+        }
+        if better is .Ok(b) { return (b, ends) }
+    }
+    (from, ends)
+}
+
+/// The names of the changed files, each with a NUL after it, and the change without context.
+pub fn Git.review_change(g: Git, path: str, from: str, stop: || -> bool) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { NoCheckout } {
+    // The user's settings for `git diff` must not change the form.
+    let start: Vec<str> = ["-c", "core.quotePath=false", "diff", "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/"]
+    let names = start.clone()
+    for a in ["--name-only", "-z", "$from...HEAD"] { names.push(a.clone()) }
+    for a in ["--unified=0", "--inter-hunk-context=0", "--no-color", "--no-ext-diff", "--no-textconv", "$from...HEAD"] { start.push(a.clone()) }
+    (g.review_step(path, "readChange", names, 60, || stop())?, g.review_step(path, "readChange", start, 60, || stop())?)
+}

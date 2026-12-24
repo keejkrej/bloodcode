@@ -162,9 +162,13 @@ pub fn serve(o: Options) -> u8
 /// Whether this machine's own loopback address leads to the server, as a tunnel needs.
 fn answers_locally(host: Option<str>) -> bool { is_loopback(host) || host == .Some("0.0.0.0") }
 
+fn log_skipped(read: t3.config.Settings) needs { std.sys.Stdio } {
+    if !read.skipped.is_empty() { log("warning: skipped provider instances with invalid names in settings.json: ${std.json.encode<Vec<str>>(read.skipped)}") }
+}
+
 /// Watches what can change behind the server's back: its settings files, and the desktop app that
 /// started it. Without that app nobody would stop this server and it would keep the home locked.
-fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, written: t3.config.Runtime, launcher_pid: Option<u64>, stop: http.ServerHandle, quit: std.sync.Channel<()>)
+fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, written: t3.config.Runtime, launcher_pid: Option<u64>, stop_file: Option<str>, stop: http.ServerHandle, quit: std.sync.Channel<()>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     let record = written.clone()
@@ -178,6 +182,7 @@ fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas
             let read = t3.config.load_settings(paths)
             if read.problem is .Some(why) { log("warning: ignoring settings.json: $why") }
             else {
+                log_skipped(read)
                 std.sync.Shared.with_mutex(live, |mut l| l.settings_changed(read.value))
                 areas.connect.describe(std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() }))
             }
@@ -197,12 +202,22 @@ fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas
             record.tunnel = tunnel
             let _ = try t3.config.write_runtime(paths, record)
         }
+        if stop_file is .Some(file) && (std.sys.Fs.exists(file) ?? false) {
+            log("The service stops, so the server does.")
+            stop.shutdown()
+            return
+        }
         if launcher_pid is .Some(pid) && (try std.sys.Process.kill(pid, 0)) is .Err(_) {
             log("desktop launcher is gone; shutting down the backend")
             stop.shutdown()
             return
         }
     }
+}
+
+/// The file by which the launcher of a scheduled task asks this server to stop, as Windows has no signal for it.
+fn stop_file(paths: wire.Paths) -> Option<str> needs { std.sys.Env } {
+    if (std.sys.Env.var(UNIT_ENV) ?? "").ends_with(".xml") { .Some(t3.platform.join(t3.platform.join(paths.base_dir, "runtime"), STOPPING_FILE)) } else { .None }
 }
 
 fn stamp(path: str) -> str needs { std.sys.Fs } {
@@ -269,7 +284,7 @@ fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.s
 /// The database, and the pairing token that a terminal start prints. A `quiet` one has no terminal.
 fn open_db(paths: wire.Paths, quiet: bool, now: i64) -> (sqlite.Db, Option<str>) needs { sqlite.Raw, std.sys.Random } fails { Failed } {
     let db = sqlite.Db.open(paths.db, .ReadWrite) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
-    let ready: Option<()> = try db.script("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+    let ready: Option<()> = try t3.store.tune(db)
     if quiet && ready is .Some(_) { return (move db, .None) }
     let made: Option<t3.auth.PairingLink> = try t3.auth.create_pairing_link(db, t3.auth.admin_scopes(), t3.auth.STARTUP_SUBJECT, .None, t3.auth.PAIRING_TTL_MS, now)
     if made is .Some(link) { return (move db, .Some(link.credential.clone())) }
@@ -290,6 +305,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, std.
     if (try t3.config.sync_keybindings(paths)) is .Err(e) { log("warning: cannot update keybindings.json: ${e.detail}") }
     let settings = t3.config.load_settings(paths)
     if settings.problem is .Some(why) { log("warning: using default settings, because settings.json cannot be read: $why") }
+    log_skipped(settings)
     let key = t3.config.secret(paths, "server-signing-key") catch { _ => fail Failed { message: "Cannot read the signing key in ${paths.secrets_dir}." } }
     let environment = t3.config.environment_id(paths) catch { _ => fail Failed { message: "Cannot read ${paths.environment_id}." } }
     let machine = this_machine()
@@ -395,7 +411,9 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, std.
         let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
         let http_task = fork { run_requests(pool, live, files, roots) }
-        let watch_task = fork { watch(live, areas, paths, record, parent, handle, quit) }
+        let tidy_task = fork { t3.orch.keep_tidy(paths.db, paths.state_dir, paths.settings, quit) }
+        let stop_file: Option<str> = if o.service { stop_file(paths) } else { .None }
+        let watch_task = fork { watch(live, areas, paths, record, parent, stop_file, handle, quit) }
         let doors_task = fork { provide { std.sys.Env.Snapshot } { run_doors(o, port, areas.connect, live, files, roots, turned, quit_doors) } }
         let link_task = fork { provide { std.sys.Env.Snapshot } { areas.connect.keep(roots, out) } }
         let tunnel_task = fork { provide { std.sys.Env.Snapshot, t3.connect.Roots(roots) } { provide { http.ClientFetch(t3.connect.LOCAL_NET) } { t3.connect.run_tunnel(areas.connect) } } }
@@ -415,7 +433,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, std.
         tunnel_task.join_ok()
         // A launch at work takes back what nobody can use yet, which the engine must record.
         areas.orchestration.board.close()
-        // What the agents still say is stored before the engine ends.
+        areas.orchestration.closing()
         std.sync.Channel.close(turns)
         workspace_task.join_ok()
         std.sync.Channel.close(news)
@@ -435,6 +453,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, std.
         hub_task.join_ok()
         forwarder_task.join_ok()
         watch_task.join_ok()
+        tidy_task.join_ok()
         lanes_task.join_ok()
         if fault is .Some(why) { log("The HTTP server failed: $why"); code = 1 }
     }

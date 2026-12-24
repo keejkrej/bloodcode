@@ -35,10 +35,8 @@ const gh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 1 <
 
 // Differences with a known reason. They are shown, but do not fail.
 const KNOWN = [
-  [/^detail/, /capabilities\.(artifacts|stackActions|stackAutoMerge)$/, "not built here yet"],
   [/^summary/, /\.checksState$/, "the official server answers from the detail it read before"],
   [/^changeBreakdown/, /\.(code|tests|mocks)\./, "the official build knows fewer kinds of test file than its current source"],
-  [/^issue /, /\.(capabilities|permissions|viewerPermissions)\.\w+$/, "issues are only read here"],
   [/^another host/, /\.(reason|host)$/, "another word for the same refusal"],
 ];
 

@@ -2,6 +2,7 @@
 # Drives the real window against a real T3 server on a fresh, isolated home, for about 15 s.
 # usage: server_check.sh APP T3_PROGRAM PORT OUT_DIR     (source tools/dev-env.sh first)
 # T3_PROGRAM may be "-", for the `t3` beside APP.
+[ -n "${T3_STRICT:-}" ] || exec sh "$(dirname "$0")/strict.sh" "$0" "$@"
 set -eu
 APP=$1; T3=$2; PORT=$3; mkdir -p "$4"; OUT=$(cd "$4" && pwd)
 HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-window

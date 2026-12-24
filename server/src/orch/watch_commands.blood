@@ -68,7 +68,7 @@ fn new_watch(link: J, c: J, now: str) -> J {
     let w = obj([("startedAt", .Str(now.clone())), ("headSha", .Null), ("failedChecks", .Arr([])), ("passed", .Bool(false)), ("passedChecks", .Arr([])), ("conflicting", .Bool(false))])
     let before = link.copy_at("endedWatch")
     if before is .Some(b) {
-        for key in ["headSha", "failedChecks", "passed", "passedChecks", "conflicting", "rebaseRequired", "awaitingBaseline", "owedChecks", "awaitingApproval", "checksAwaitedSince"] {
+        for key in ["headSha", "failedChecks", "passed", "passedChecks", "conflicting", "rebaseRequired", "reportedPreMergeFailures", "awaitingBaseline", "owedChecks", "awaitingApproval", "checksAwaitedSince"] {
             if b.copy_at(key) is .Some(v) { w.set(key, v) }
         }
     } else { w.set("awaitingBaseline", .Str("all")) }
@@ -175,10 +175,65 @@ fn sync_watches(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { 
     let source = notice.copy_at("source") ?? J.Null
     source.set("pullRequest", stamps[0].clone())
     if stamps.len() > 1 { source.set("otherPullRequests", .Arr(stamps[1..stamps.len()].to_vec())) }
-    notice.set("source", source)
+    notice.set("source", source.clone())
+    if source.has("approvalBatch") && add_to_queued(db, mut tx, id, source, w.str_or("text", ""))? { return }
     dispatch_message(db, setup, mut tx, obj([("type", .Str("message.dispatch")), ("commandId", c.copy_at("commandId") ?? .Null), ("threadId", .Str(id.clone())), ("messageId", w.copy_at("messageId") ?? .Null),
         ("text", w.copy_at("text") ?? .Null), ("notification", notice), ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("queue_after_active"))])),
         ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]), id)?
+}
+
+/// Most checks that a message about waiting approvals names.
+const LISTED_CHECKS: u64 = 10
+
+/// Adds news of further checks that wait for approval to the message about the same commit that
+/// still waits in the queue, so that the agent is told once.
+fn add_to_queued(db: sqlite.Db, mut tx: Tx, id: str, source: J, text: str) -> bool needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let stamp = source.copy_at("pullRequest") ?? J.Null
+    if stamp.lacks("headSha") || source.has("otherPullRequests") || active_run(db, id)?.is_none() { return false }
+    for m in parsed_rows(db, """
+        SELECT message.payload_json FROM orchestration_v2_projection_runs AS run JOIN orchestration_v2_projection_messages AS message
+          ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+        WHERE run.thread_id = ? AND run.status = 'queued' AND json_extract(message.payload_json, '$$.notification.source.approvalBatch') IS NOT NULL
+        ORDER BY run.ordinal
+        """, [.Text(id.clone())])? {
+        let notice = m.copy_at("notification") ?? J.Null
+        let old = notice.copy_at("source") ?? J.Null
+        let about = old.copy_at("pullRequest") ?? J.Null
+        if !old.is_str("kind", "monitor") || old.has("otherPullRequests") || !about.is_str("watchStartedAt", stamp.str_or("watchStartedAt", ""))
+            || !about.is_str("headSha", stamp.str_or("headSha", "")) || pull_key(about) != pull_key(stamp) { continue }
+        let batch = joined_batch(old.copy_at("approvalBatch") ?? J.Null, source.copy_at("approvalBatch") ?? J.Null)
+        let words = approval_text(text, batch, stamp.str_or("headSha", ""))
+        if std.text.char_count(words) > INPUT_LIMIT { return false }
+        old.set("approvalBatch", batch)
+        notice.set("source", old)
+        emit(db, mut tx, id, "message.updated", About { run: m.str_or("runId", ""), node: m.str_or("nodeId", "") },
+            with(m, [("text", .Str(words)), ("notification", notice), ("updatedAt", .Str(tx.now.clone()))]))?
+        return true
+    }
+    false
+}
+
+fn joined_batch(old: J, more: J) -> J {
+    let lines: Vec<J> = []
+    for b in [old.clone(), more.clone()] { if b.get("lines") is .Some(.Arr(list)) { for l in list { if lines.len() < LISTED_CHECKS { lines.push(l.clone()) } } } }
+    obj([("total", J.int((old.int_at("total") ?? 0) + (more.int_at("total") ?? 0))), ("lines", .Arr(lines))])
+}
+
+/// The first line and the closing words of a message about waiting approvals, around those of `batch`.
+fn approval_text(text: str, batch: J, sha: str) -> str {
+    let lines: Vec<str> = [text[0..text.find("\n") ?? text.len()].clone(), "- Checks are waiting for approval or action from a maintainer on ${sha[0..std.num.min(sha.len(), 7)]}:"]
+    let named: i64 = 0
+    if batch.get("lines") is .Some(.Arr(list)) { for l in list { if l is .Str(line) { lines.push(line.clone()); named += 1 } } }
+    let total = batch.int_at("total") ?? 0
+    if total > named { lines.push("  - and ${total - named} more") }
+    let end = text.find("\n\n") ?? text.len()
+    "${std.text.join(lines, "\n")}${text[end..text.len()]}"
+}
+
+test "news of further checks joins the message that waits" {
+    let batch = joined_batch(J.stored("{\"total\":9,\"lines\":[\"  - a\"]}"), J.stored("{\"total\":2,\"lines\":[\"  - b\",\"  - c\"]}"))
+    assert batch.text() == "{\"total\":11,\"lines\":[\"  - a\",\"  - b\",\"  - c\"]}"
+    assert approval_text("Update:\n- old\n  - a\n\nLook.", batch, "0123456789") == "Update:\n- Checks are waiting for approval or action from a maintainer on 0123456:\n  - a\n  - b\n  - c\n  - and 8 more\n\nLook."
 }
 
 fn refuse_overtaken<T>() -> T fails { Refusal } { fail Refusal.Reason { message: OVERTAKEN } }
