@@ -10,20 +10,32 @@ const PING_MS: i64 = 15_000
 const QUEUE: u64 = 32_768
 /// More unsent bytes than flow control ever allows.
 const MAX_QUEUE: u64 = 67_108_864
+/// The same for a side that has not shown who it is. The first words are short.
+const MAX_QUEUE_UNPROVEN: u64 = 65_536
 const PIPE_MIN: u64 = 65_536
 const PIPE_START: u64 = 262_144
 const PIPE_MAX: u64 = 8_388_608
-/// How much slower than its best an answer may be before the way counts as full.
-const SLACK_MS: i64 = 60
+/// How much longer than the shortest time bytes may be on their way before the way counts as full, and
+/// up to where more may still go. Between the two nothing changes.
+const FULL_MS: i64 = 40
+const FREE_MS: i64 = 15
+/// Routes change, so the shortest time does not count for ever.
+const BEST_MS: i64 = 30_000
 
 /// Bytes on their way into a socket.
-pub struct Out { pub bytes: std.bytes.Bytes = std.bytes.Bytes.new(), pub taken: u64 = 0 }
+pub struct Out {
+    pub bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub taken: u64 = 0
+    /// What the socket took in all.
+    passed: u64 = 0
+}
 
 pub fn Out.waiting(o: Out) -> u64 { o.bytes.len() - o.taken }
 
 /// Forgets what the socket took. A buffer that once grew large is given back.
 pub fn Out.took(mut o: Out, n: u64) {
     o.taken += n
+    o.passed += n
     if o.taken == o.bytes.len() {
         if o.bytes.cap() > 262_144 { o.bytes = std.bytes.Bytes.new() } else { o.bytes.clear() }
         o.taken = 0
@@ -33,39 +45,49 @@ pub fn Out.took(mut o: Out, n: u64) {
     }
 }
 
-/// How many bulk bytes may be on their way at once. It grows while answers come back as fast as
-/// the fastest did, and shrinks once they queue somewhere.
+/// How many bulk bytes may be on their way at once. It grows while they arrive as fast as the fastest
+/// did, and shrinks once they queue somewhere. Only the way there counts: answers may come back over a
+/// line that something else fills. The two clocks need not agree, because only differences matter.
 struct Pipe {
     sent: u64 = 0
     acked: u64 = 0
     room: u64 = PIPE_START
-    /// The total whose answer is being timed, and since when.
+    /// The total whose way is being timed, and when it left. 0 when none is.
     mark: u64 = 0
     since: i64 = 0
-    best: i64 = 1_000_000
-    best_at: i64 = 0
+    /// The shortest time, once `best_at` is set.
+    best: i64 = 0
+    best_at: Option<i64> = .None
     full: bool = false
+    /// Bytes queued once already, so about the right number is known and it changes in small steps.
+    near: bool = false
 }
 
 fn Pipe.left(p: Pipe) -> u64 { let on_way = p.sent - p.acked; if on_way >= p.room { 0 } else { p.room - on_way } }
 
 fn Pipe.add(mut p: Pipe, n: u64, now: i64) {
     p.sent += n
-    if p.mark <= p.acked { p.mark = p.sent; p.since = now }
+    if p.mark == 0 { p.mark = p.sent; p.since = now }
     if p.left() < PIECE { p.full = true }
 }
 
-fn Pipe.answered(mut p: Pipe, total: u64, now: i64) {
+fn Pipe.answered(mut p: Pipe, total: u64, at: i64, now: i64) {
     if total <= p.acked || total > p.sent { return }
     p.acked = total
-    if total < p.mark { return }
-    let took = now - p.since
-    // Routes change, so an old best does not count for ever.
-    if took < p.best || now - p.best_at > 30_000 { p.best = took; p.best_at = now }
-    if took > p.best * 2 + SLACK_MS { p.room = std.num.max(PIPE_MIN, p.room / 4 * 3) }
-    else if p.full { p.room = std.num.min(PIPE_MAX, p.room + p.room / 4) }
+    if p.mark == 0 || total < p.mark { return }
+    // Each time counts once. The next bytes that leave are timed; those on their way already would look
+    // faster than they are.
+    p.mark = 0
+    let took = at - p.since
+    match p.best_at {
+        .Some(t) if now >= t && now - t <= BEST_MS => { if took <= p.best { p.best = took; p.best_at = .Some(now) } }
+        // The way empties for a moment, so that the next bytes show how short it really is.
+        .Some(_) => { p.best_at = .None; p.room = std.num.max(PIPE_MIN, p.room / 2); p.full = false; return }
+        .None => { p.best = took; p.best_at = .Some(now) }
+    }
+    if took > p.best + FULL_MS { p.near = true; p.room = std.num.max(PIPE_MIN, p.room / 4 * 3) }
+    else if p.full && took <= p.best + FREE_MS { p.room = std.num.min(PIPE_MAX, p.room + p.room / (if p.near { 16 } else { 4 })) }
     p.full = false
-    if p.sent > p.acked { p.mark = p.sent; p.since = now }
 }
 
 pub struct Tunnel {
@@ -79,19 +101,26 @@ pub struct Tunnel {
     told: u64 = 0
     heard: i64 = 0
     pinged: i64 = 0
+    /// Where in all that goes out the last answer to a ping ends.
+    ponged: u64 = 0
+    most: u64 = MAX_QUEUE_UNPROVEN
     /// Set once nothing more may be sent and `out` is the last.
     pub closing: bool = false
     /// What the other side did wrong.
     pub broken: Option<str> = .None
 }
 
-/// The side that accepted the connection.
+/// The side that accepted the connection. It keeps little for the other one until `trust`.
 pub fn Tunnel.accepted(now: i64) -> Tunnel { Tunnel { heard: now, pinged: now } }
 
 /// The side that dialled it.
-pub fn Tunnel.dialled(seed: u64, now: i64) -> Tunnel { Tunnel { mask: .Some(std.rand.seeded(seed)), heard: now, pinged: now } }
+pub fn Tunnel.dialled(seed: u64, now: i64) -> Tunnel { Tunnel { mask: .Some(std.rand.seeded(seed)), heard: now, pinged: now, most: MAX_QUEUE } }
+
+/// The other side showed who it is.
+pub fn Tunnel.trust(mut t: Tunnel) { t.most = MAX_QUEUE }
 
 fn Tunnel.frame(mut t: Tunnel, opcode: u8, payload: [u8]) {
+    if t.broken is .Some(_) { return }
     let key: Option<[u8; 4]> = .None
     if t.mask is .Some(_) {
         let rng = t.mask ?? std.rand.seeded(0)
@@ -100,7 +129,7 @@ fn Tunnel.frame(mut t: Tunnel, opcode: u8, payload: [u8]) {
         key = .Some([(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 24) & 255).to_u8()])
     }
     http.ws_encode_frame_into(mut t.out.bytes, true, opcode, payload, key)
-    if t.out.waiting() > MAX_QUEUE { t.broken = .Some("the connection is too slow") }
+    if t.out.waiting() > t.most { t.broken = .Some("the connection is too slow") }
 }
 
 pub fn Tunnel.send(mut t: Tunnel, f: Frame, now: i64) {
@@ -143,7 +172,7 @@ pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8], now: i64) -> Vec<Frame> {
         }
     }
     t.rx.consume(std.num.min(at, t.rx.len()))
-    if t.got > t.told { t.told = t.got; t.send(.Ack { total: t.got }, now) }
+    if t.got > t.told { t.told = t.got; t.send(.Ack { total: t.got, at: now }, now) }
     out
 }
 
@@ -152,7 +181,13 @@ fn Tunnel.take(mut t: Tunnel, frame: http.WsFrame, mut out: Vec<Frame>, now: i64
     if frame.masked == (t.mask is .Some(_)) { fail Broken { why: "a wrongly masked frame" } }
     match frame.opcode {
         8 => { t.close(); return }
-        9 => { if !t.closing { t.frame(http.WS_OPCODE_PONG, frame.payload.view_of()) }; return }
+        9 => {
+            // One answer at a time, so that a side which only pings and never reads fills nothing.
+            if t.closing || t.ponged > t.out.passed { return }
+            t.frame(http.WS_OPCODE_PONG, frame.payload.view_of())
+            t.ponged = t.out.passed + t.out.waiting()
+            return
+        }
         10 => return
         0 | 2 => ()
         _ => fail Broken { why: "a frame of the wrong kind" }
@@ -164,7 +199,7 @@ fn Tunnel.take(mut t: Tunnel, frame: http.WsFrame, mut out: Vec<Frame>, now: i64
     let f = decode(t.part.view_of())?
     t.part.clear()
     match f {
-        .Ack { total } => t.pipe.answered(total, now)
+        .Ack { total, at } => t.pipe.answered(total, at, now)
         .Data { bulk, bytes, .. } => { if bulk { t.got += bytes.len() }; out.push(f) }
         _ => out.push(f)
     }
