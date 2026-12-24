@@ -10,11 +10,10 @@
 #include <elssrvc.h>
 #include <math.h>
 
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 bool t3_shell_is_quiet(void);
-uint64_t t3_shell_host(void);
+void t3_shell_wake(int32_t why);
 
-enum { EV_HOTKEY = 11, EV_WAKE_VOICE = 7014, LONGEST_MS = 600000, LAST_WORDS_MS = 6000 };
+enum { EV_WAKE_VOICE = 7014, LONGEST_MS = 600000, LAST_WORDS_MS = 6000 };
 enum { WM_HEARD = WM_APP + 1, WM_SPOKEN };
 enum { T_LONGEST = 1, T_LAST_WORDS, T_SCRIPT };
 
@@ -26,19 +25,19 @@ static void put_out(uint64_t ask, const char *what, const char *more, const char
     putf(&t, "{\"ask\":%llu,\"what\":\"%s\"", (unsigned long long)ask, what);
     if (more) { putf(&t, ",\"%s\":", more); put_json(&t, value); }
     put(&t, "}", 1);
-    if (tell(&g_news, t)) blood_ui_post_event(t3_shell_host(), EV_HOTKEY, 0, EV_WAKE_VOICE, 0);
+    if (tell(&g_news, t)) t3_shell_wake(EV_WAKE_VOICE);
 }
 static void put_level(uint64_t ask, int level) {
     Text t = {0};
     putf(&t, "{\"ask\":%llu,\"what\":\"level\",\"level\":%d}", (unsigned long long)ask, level);
-    if (tell(&g_news, t)) blood_ui_post_event(t3_shell_host(), EV_HOTKEY, 0, EV_WAKE_VOICE, 0);
+    if (tell(&g_news, t)) t3_shell_wake(EV_WAKE_VOICE);
 }
 static void put_words(uint64_t ask, const char *words, bool closed) {
     Text t = {0};
     putf(&t, "{\"ask\":%llu,\"what\":\"words\",\"closed\":%s,\"text\":", (unsigned long long)ask, closed ? "true" : "false");
     put_json(&t, words);
     put(&t, "}", 1);
-    if (tell(&g_news, t)) blood_ui_post_event(t3_shell_host(), EV_HOTKEY, 0, EV_WAKE_VOICE, 0);
+    if (tell(&g_news, t)) t3_shell_wake(EV_WAKE_VOICE);
 }
 
 // ---- what is installed

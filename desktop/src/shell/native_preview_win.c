@@ -14,9 +14,10 @@
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 bool t3_shell_is_quiet(void);
+void t3_shell_wake(int32_t why);
 void *t3_win_window(void);
 
-enum { EV_KEY = 7, EV_HOTKEY = 11, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4 };
+enum { EV_KEY = 7, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4 };
 enum { NOT_SHOWN = -9002, CRASHED = -9003, NO_BROWSER = -9004 };
 // How long after an agent's work a dialog waits for its answer, how long after its click a file
 // picker is taken for its own, when either is given up, and how long a page out of sight stays awake.
@@ -894,7 +895,7 @@ static void tick(void);
 static void drag_step(void);
 static void film_frame(Page *p);
 static LRESULT CALLBACK hub_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
-    if (msg == WM_NEWS) { g_waking = false; blood_ui_post_event(g_host, EV_HOTKEY, 0, EV_WAKE_PREVIEW, 0); return 0; }
+    if (msg == WM_NEWS) { g_waking = false; t3_shell_wake(EV_WAKE_PREVIEW); return 0; }
     if (msg == WM_CHORD) { g_played = 0; SetFocus(window()); blood_ui_post_event(g_host, EV_KEY, w, l, 0); SetTimer(win, T_LENT, 150, NULL); return 0; }
     if (msg == WM_BOX) { box_done((Box *)l); return 0; }
     if (msg == WM_TIMER) {
@@ -908,7 +909,6 @@ static LRESULT CALLBACK hub_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
 }
 
 void t3_shell_preview_start(uint64_t host) { g_host = host; }
-uint64_t t3_shell_host(void) { return g_host; }
 
 // The folder that holds what pages keep.
 void t3_shell_preview_home(const uint8_t *folder, uint64_t len) {
