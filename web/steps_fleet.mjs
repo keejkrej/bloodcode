@@ -11,7 +11,7 @@ export async function machines({ t3, port }) {
   const official = process.env.OFFICIAL_T3
   if (!official) throw new Error("OFFICIAL_T3 is not set")
   const root = realpathSync(mkdtempSync(join(tmpdir(), "t3-web-fleet-"))), f = fleet(root)
-  const box = f.machine("box", t3, port + 1, { environmentName: "Box" }), hub = f.machine("hub", official, port + 2, { environmentName: "Hub" })
+  const box = f.machine("box", t3, port + 1, { environmentName: "Box" }, { BLOODCODE_WEB_ORIGIN: "http://127.0.0.1:" + port }), hub = f.machine("hub", official, port + 2, { environmentName: "Hub" })
   await Promise.all([box.start(), hub.start()])
   const ca = f.certificate("ca"), cert = f.certificate("leaf", "DNS:localhost,IP:127.0.0.1", ca), door = await f.proxy("127.0.0.1", port + 3, box.port, cert)
   const pin = createHash("sha256").update(new X509Certificate(readFileSync(cert.pem)).publicKey.export({ type: "spki", format: "der" })).digest("base64")
