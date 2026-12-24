@@ -38,7 +38,7 @@ for (const [branch, to, ref] of [["fix-five", "acme", "refs/heads/fix-five"], ["
 git(app, "checkout", "-q", "main");
 
 const sent = () => requests().filter((r) => r.writes);
-const pull = (number, more) => aPull(number, { headRefOid: heads["acme fix-five"], ...more });
+const pull = (number, more) => aPull(number, { baseRefOid: base, headRefOid: heads["acme fix-five"], ...more });
 fs.writeFileSync(stateFile, JSON.stringify({
   fail: null,
   repositories: Object.fromEntries(["acme/app", "guest/app", "acme/readonly"].map((name) => [name, { viewerPermission: name === "acme/readonly" ? "READ" : "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false }])),
@@ -92,8 +92,24 @@ await write("an empty comment sends nothing", "comment", { body: " \n" }, [], "A
 await write("a new title and body", "update", { title: "New title", body: "" }, [["UpdatePullRequest", { pullRequestId: "PR_5", title: "New title", body: "" }]]);
 await write("an edited comment", "updateComment", { commentId: "IC_1", kind: "issue-comment", body: "Edited" }, [["UpdateIssueComment", { commentId: "IC_1", body: "Edited" }]]);
 await write("a comment of another pull request is refused", "updateComment", { commentId: "IC_9", kind: "issue-comment", body: "Edited" }, [], "did not belong");
-await write("a review with a comment on a line", "submitReview", { verdict: "request-changes", body: "No", comments: [{ path: "a.txt", position: { kind: "added", newLine: 1 }, body: "Why?" }], expectedHeadSha: head }, [["POST repos/acme/app/pulls/5/reviews", { commit_id: head, event: "REQUEST_CHANGES", body: "No", comments: [{ path: "a.txt", line: 1, side: "RIGHT", body: "Why?" }] }]]);
-await write("a review of an older head is refused", "submitReview", { verdict: "approve", body: "", comments: [], expectedHeadSha: base }, [], "Review the new commits first.");
+const reviews = "POST repos/acme/app/pulls/5/reviews";
+const wrongHead = "Review the current head commit before submitting this review.";
+const wrongBase = "Refresh the changed files and check the base revision before submitting line remarks.";
+const approval = { verdict: "approve", body: "", comments: [] };
+await write("a review without a head is refused", "submitReview", approval, [], wrongHead);
+await write("a review of an older head is refused", "submitReview", { ...approval, expectedHeadSha: base }, [], wrongHead);
+await write("a matching head prefix is refused", "submitReview", { ...approval, expectedHeadSha: head.slice(0, 7) }, [], wrongHead);
+await write("an approval uses the exact head", "submitReview", { ...approval, expectedHeadSha: head }, [[reviews, { commit_id: head, event: "APPROVE", body: "", comments: [] }]]);
+const line = { verdict: "request-changes", body: "No", comments: [{ path: "a.txt", position: { kind: "added", newLine: 1 }, body: "Why?" }], expectedHeadSha: head };
+const reviewed = { ...line, expectedBaseSha: base };
+await write("a line review without a base is refused", "submitReview", line, [], wrongBase);
+await write("a matching base prefix is refused", "submitReview", { ...line, expectedBaseSha: base.slice(0, 7) }, [], wrongBase);
+await write("the current base cannot authorize an older head", "submitReview", { ...reviewed, expectedHeadSha: base }, [], wrongHead);
+// Retarget just the base, then put it back. The same review must be refused before it can succeed.
+change((s) => { s.pulls[0].baseRefOid = heads["guest main"]; });
+await write("a line review of an older base is refused even with the current head", "submitReview", reviewed, [], wrongBase);
+change((s) => { s.pulls[0].baseRefOid = base; });
+await write("a review with a comment on a line", "submitReview", reviewed, [[reviews, { commit_id: head, event: "REQUEST_CHANGES", body: "No", comments: [{ path: "a.txt", line: 1, side: "RIGHT", body: "Why?" }] }]]);
 await write("a reply", "replyToThread", { threadId: "RT_1", body: "Because" }, [["AddReviewThreadReply", { threadId: "RT_1", body: "Because" }]]);
 await write("a resolved conversation", "setThreadResolution", { threadId: "RT_1", resolved: true }, [["ResolveReviewThread", { threadId: "RT_1" }]]);
 await write("a reopened conversation", "setThreadResolution", { threadId: "RT_1", resolved: false }, [["UnresolveReviewThread", { threadId: "RT_1" }]]);
