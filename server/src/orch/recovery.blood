@@ -3,7 +3,13 @@
 /// Only what tells a thread of its delegated tasks still goes out: nobody would know to send it.
 namespace t3.orch
 
-const CUT: str = "Cancelled because the server restarted before the provider work completed."
+/// Why the work ended, as the threads tell it.
+struct End { id: str, title: str, did: str, request: str }
+
+const RESTART: End = End { id: "startup", title: "Server restarted", did: "restarted", request: "expired" }
+const SHUTDOWN: End = End { id: "shutdown", title: "Server shut down", did: "shut down", request: "cancelled" }
+
+fn End.cut(e: End) -> str { "Cancelled because the server ${e.did} before the provider work completed." }
 
 /// Threads with a run, question, session, conversation or background item that needs a live process.
 /// Deleted ones have no history to add to; [[end_deleted_work]] is for them.
@@ -39,17 +45,17 @@ pub fn end_deleted_work(db: sqlite.Db) needs { sqlite.Raw } fails { ReadError } 
 }
 
 /// Settles every thread, each in its own transaction. The second value names the threads that failed.
-pub fn recover(db: sqlite.Db, ms: i64) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
+fn recover(db: sqlite.Db, ms: i64, end: End) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
     let all = Tx.new("", ms)
     let lost: Vec<str> = []
     let found = rows(db, UNSETTLED, []) catch { e => return (all, ["$e"]) }
     for r in found {
         if r[0] is .Null { continue }
         let id = r[0].text()
-        let tx = Tx.new("command:runtime-reconcile:startup:$id:${iso(ms)}", ms)
+        let tx = Tx.new("command:runtime-reconcile:${end.id}:$id:${iso(ms)}", ms)
         let done = try {
             begin(db)?
-            recover_thread(db, mut tx, id)?
+            recover_thread(db, mut tx, id, end)?
             mark_projected(db, tx)?
             commit(db)?
         }
@@ -80,7 +86,7 @@ pub fn threads_to_wake(db: sqlite.Db) -> Vec<str> needs { sqlite.Raw } fails { R
     out
 }
 
-fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let at: J = .Str(tx.now.clone())
     let unsent: Vec<J> = []
     let cut: Vec<J> = []
@@ -142,8 +148,9 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sy
         if unsent.len() > 0 { held.set("queuePosition", J.int(place)) }
         emit(db, mut tx, id, "run.updated", about_run(run, ""), move held)?
     }
-    let kept = recover_requests(db, mut tx, id, cut)?
-    for run in cut { cancel_run(db, mut tx, id, run, kept)? }
+    let kept = recover_requests(db, mut tx, id, cut, end)?
+    for run in cut { cancel_run(db, mut tx, id, run, kept, end)? }
+    let lost = find_lost(db, id)?
     // What outlived its run ends with the process that carried it.
     for item in records(db, "turn_items", id, "type IN ('command_execution', 'dynamic_tool', 'subagent') AND $OPEN", [])? {
         if item.is_str("origin", "app_owned") { continue }
@@ -185,6 +192,7 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sy
         gone.set("lastError", .Null)
         emit(db, mut tx, id, "provider-session.updated", About { driver: s.str_or("driver", ""), instance: s.str_or("providerInstanceId", "") }, move gone)?
     }
+    record_lost(db, mut tx, id, lost)?
     // Starts and stops owed to a process that is gone must not reach the next one.
     let _ = rows(db, """
         UPDATE orchestration_v2_effect_outbox SET status = 'cancelled', updated_at = ?2, completed_at = ?2, lease_owner = NULL, lease_expires_at = NULL
@@ -194,7 +202,7 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sy
 }
 
 /// Questions stay open, to be answered by a message; approvals expire. Returns the nodes that stay.
-fn recover_requests(db: sqlite.Db, mut tx: Tx, id: str, cut: Vec<J>) -> Vec<str> needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn recover_requests(db: sqlite.Db, mut tx: Tx, id: str, cut: Vec<J>, end: End) -> Vec<str> needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let kept: Vec<str> = []
     for r in records(db, "runtime_requests", id, "status = 'pending'", [])? {
         let node = r.str_or("nodeId", "")
@@ -216,8 +224,8 @@ fn recover_requests(db: sqlite.Db, mut tx: Tx, id: str, cut: Vec<J>) -> Vec<str>
             continue
         }
         let gone = r.clone()
-        gone.set("status", .Str("expired"))
-        gone.set("responseCapability", obj([("type", .Str("not_resumable")), ("reason", .Str("The server restarted before this runtime request was resolved."))]))
+        gone.set("status", .Str(end.request.clone()))
+        gone.set("responseCapability", obj([("type", .Str("not_resumable")), ("reason", .Str("The server ${end.did} before this runtime request was resolved."))]))
         gone.set("resolvedAt", .Str(tx.now.clone()))
         emit(db, mut tx, id, "runtime-request.updated", about, move gone)?
         // A run that is cut ends its own cards.
@@ -236,7 +244,7 @@ fn recover_requests(db: sqlite.Db, mut tx: Tx, id: str, cut: Vec<J>) -> Vec<str>
     kept
 }
 
-fn cancel_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, kept: Vec<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn cancel_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, kept: Vec<str>, end: End) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let name = run.str_or("id", "")
     let at: J = .Str(tx.now.clone())
     let about = about_run(run, run.str_or("rootNodeId", ""))
@@ -261,6 +269,11 @@ fn cancel_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, kept: Vec<str>) needs 
         next.set("completedAt", at.clone())
         emit(db, mut tx, id, "node.updated", about_run(run, node), move next)?
     }
+    // The wait for it ends with the turn, so its result has to wake the thread.
+    for task in records(db, "subagents", id, "origin = 'app_owned' AND $OPEN AND json_extract(payload_json, '$$.runId') = ?2 AND json_extract(payload_json, '$$.completionWake') = 'settled_only'", [.Text(name.clone())])? {
+        emit(db, mut tx, id, "subagent.updated", About { run: name.clone(), node: task.str_or("id", ""), driver: task.str_or("driver", ""), instance: task.str_or("providerInstanceId", "") },
+            with(task, [("completionWake", .Str("always")), ("updatedAt", at.clone())]))?
+    }
     for t in records(db, "provider_turns", id, "status IN ('pending', 'running') AND run_attempt_id IN (SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE run_id = ?2)", [.Text(name.clone())])? {
         let next = t.clone()
         next.set("status", .Str("cancelled"))
@@ -278,15 +291,15 @@ fn cancel_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, kept: Vec<str>) needs 
         let unread = item.is_str("type", "user_message") && item.is_str("status", "pending") && (item.is_str("inputIntent", "steer") || item.is_str("inputIntent", "promoted_queued_to_steer"))
         if kept.contains(node) || unread || (item.is_str("type", "subagent") && item.is_str("origin", "app_owned")) { continue }
         let next = cancelled(item, tx.now)
-        if unmade && item.is_str("type", "command_execution") { next = with(next, [("status", .Str(status.clone())), ("title", .Str("Workspace preparation interrupted")), ("output", .Str(CUT))]) }
+        if unmade && item.is_str("type", "command_execution") { next = with(next, [("status", .Str(status.clone())), ("title", .Str("Workspace preparation interrupted")), ("output", .Str(end.cut()))]) }
         emit(db, mut tx, id, "turn-item.updated", about_run(run, node), next)?
     }
     if unmade {
         // Clients offer to try again on the row that Stop writes.
         emit(db, mut tx, id, "turn-item.updated", about,
-            signal_item(run, "interrupt-result", "run_interrupt_result", status, "Interrupted", "The server restarted during worktree setup.", .Null, .Null, tx.now))?
+            signal_item(run, "interrupt-result", "run_interrupt_result", status, "Interrupted", "The server ${end.did} during worktree setup.", .Null, .Null, tx.now))?
         return
     }
     emit(db, mut tx, id, "turn-item.updated", about,
-        signal_item(run, "server-recovery", "system_notice", "completed", "Server restarted", CUT, .Null, .Null, tx.now))?
+        signal_item(run, "server-recovery", "system_notice", "completed", end.title, end.cut(), .Null, .Null, tx.now))?
 }

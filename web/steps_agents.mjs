@@ -1,0 +1,68 @@
+// Delegated work: agents with threads of their own, given out through T3's own tools by the
+// stand-in of server/src/tools/check: STEPS=…/steps_agents.mjs. Its turns do what their prompt says.
+import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+
+export function prepare({ root }) {
+  const work = join(root, "work"), standIn = join(dirname(fileURLToPath(import.meta.url)), "../server/src/tools/check/stand-in.mjs")
+  for (const name of ["go", "sessions", "prompts", "claude-home"]) mkdirSync(join(work, name), { recursive: true })
+  const claude = join(work, "claude")
+  writeFileSync(claude, `#!/bin/sh\nexec '${process.execPath}' '${standIn}' '${work}' claude "$@"\n`)
+  chmodSync(claude, 0o755)
+  return {
+    settings: { providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: claude, homePath: join(work, "claude-home") } } } },
+    more: { go: (name) => writeFileSync(join(work, "go", name), "") },
+  }
+}
+
+export default async (t) => {
+  const { page, say, wait, reads, lost, press, shot, key, type, sleep, go } = t
+  // One step a line, sent as one message.
+  const send = async (...lines) => {
+    await press("Message")
+    for (let i = 0; i < lines.length; i++) { if (i) await key("Enter", 1); await type(lines[i]); await sleep(60) }
+    await key("Enter")
+  }
+  const give = (title, task) => `CALL delegate_task ${JSON.stringify({ title, task })}`
+
+  await page.go(`${t.origin}/pair#token=${t.code}`)
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
+  await press("Add project", "button"); await wait("Project folder")
+  await type(t.repo); await sleep(100); await key("Enter")
+  await wait("Pick a thread to continue")
+  await press("New thread", "button"); await wait("Message")
+
+  await send(give("Paint", "ASK Blue or red?"), "HOLD one", "SAY The painter is busy")
+  say(await wait(/^Open question/, { ms: 20000 }), "an agent's question is told in the thread that gave it work"); await shot("asks")
+  await press(/^Open question/)
+  say(await reads(/Started +by/) && await reads(/Blue +or +red\?/), "and leads to the agent's own thread"); await shot("question")
+  await t.dump()
+  await press(/^Yes/)
+  say(await reads(/answered: +.*Yes/), "the answer reaches the agent"); await shot("answered")
+  await press(/^Open parent thread/)
+  say(await lost(/Subagent +waiting/), "back in the first thread, nothing waits any more")
+  go("one")
+  say(await reads(/The +painter +is +busy/), "whose own turn ends"); await sleep(800); await shot("result")
+  await t.dump()
+
+  await send(give("Sweep", "HOLD never"), "HOLD two", "SAY Swept")
+  say(await wait(/^Show 1 subagent running/, { ms: 20000 }), "an agent at work is counted")
+  await press(/^Show 1 subagent running/); await shot("running")
+  await press("Stop subagent Sweep")
+  say(await lost(/subagent +running/), "and can be stopped"); await shot("stopped")
+  go("two")
+  say(await reads(/Swept/), "which leaves the first thread at work")
+
+  await send(`CALL create_threads ${JSON.stringify({ threads: [{ title: "Errand", prompt: "SAY The errand is done" }] })}`, "SAY Sent")
+  say(await wait(/^Open chat: Created thread/, { ms: 20000 }), "a thread that an agent made is told"); await shot("made")
+  await press(/^Open chat: Created thread/)
+  say(await reads(/The +errand +is +done/), "and opens")
+  await press("Back", "button")
+
+  await send(`CALL t3_thread_launch ${JSON.stringify({ title: "Trip", message: "SAY Back from the trip", notifyOnCompletion: true })}`, "SAY Off")
+  say(await wait("Open: Launched thread completed", { ms: 20000 }), "so is the end of one that an agent waits for"); await shot("told")
+  await press("Open: Launched thread completed")
+  say(await reads(/Back +from +the +trip/), "which opens too"); await shot("trip")
+  await t.dump()
+}
