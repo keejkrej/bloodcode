@@ -3,7 +3,8 @@
 // usage: node tools/mcp-check.mjs BINARY PORT [claude|codex]    (uses PORT and PORT+1; both programs are on the PATH)
 import crypto from "node:crypto";
 import { supervised, watchTurn } from "./check-requests.mjs";
-import { execFile, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
+import { observeArguments } from "./check-processes.mjs";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -28,8 +29,8 @@ const NAMES = ["good", "web", "bad", "dies", "auth", "lost", "never", "clash", "
 const offered = new Map();
 const calls = new Set();
 const headers = [];
-const lines = [];
-const processes = () => new Promise((done) => execFile("ps", ["axww", "-o", "command="], { maxBuffer: 1 << 26 }, (_, out) => done(out ?? "")));
+const threads = new Map();
+const observations = [];
 const model = http.createServer((q, r) => {
   const parts = [];
   q.on("data", (d) => parts.push(d));
@@ -56,7 +57,10 @@ const model = http.createServer((q, r) => {
     const body = JSON.parse(text);
     const word = [...text.matchAll(/\bsay ((?:claude|codex)\w+)/g)].at(-1)?.[1];
     if (word) offered.set(word, { servers: [...new Set([...text.matchAll(/mcp__(\w+?)(?:__|\b)/g)].map((m) => m[1]))].filter((n) => NAMES.includes(n)).sort(), skill: text.includes("probe-skill"), at: Date.now() });
-    lines.push(await processes());
+    if (threads.has(word)) {
+      const outcome = observeArguments(server, startsOf(threads.get(word), "good"), stub, [SECRET, HEADER]);
+      observations.push({ word, outcome });
+    }
     // A word ending in `tool` makes the model use the server's tool before it answers.
     const uses = word?.endsWith("tool") && !calls.has(word);
     if (uses) calls.add(word);
@@ -144,6 +148,7 @@ const say = async (threadId, word, expected = {}) => {
   const before = initial.runs.length;
   const seen = new Set();
   const from = Date.now();
+  threads.set(word, threadId);
   const dispatched = order("message.dispatch", { threadId, messageId: `m${++count}`, text: `say ${word}`, attachments: [], dispatchMode: { type: "start_immediately" } });
   const p = await watchTurn({
     threadId, dispatched, read, order, seen, ordinal: before + 1, timeoutMs: 50000,
@@ -235,7 +240,10 @@ try {
   await Promise.all([...kinds.flatMap((k) => [hanging(k), refused(k), used(k)]), changes()]);
   check("no command server inherited the launching thread", starts().length > 0 && starts().every((s) => !s.inherited && s.thread !== "outer"));
   check("secrets arrive in the header they are for", headers.length > 0 && headers.every((h) => h === HEADER), headers.length);
-  check("no process has a secret in its arguments", lines.length > 5 && !lines.some((l) => l.includes(SECRET) || l.includes(HEADER)), lines.length);
+  const missing = [...threads.keys()].filter((word) => !observations.some((o) => o.word === word));
+  const failed = observations.filter((o) => o.outcome !== "observed");
+  check("each turn's provider and MCP server were observed without secrets in the test processes' arguments",
+    threads.size > 5 && !missing.length && !failed.length, { missing, failed, samples: observations.length });
   await pause(300);
 } finally {
   model.close();

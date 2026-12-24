@@ -298,6 +298,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   return {
     /** For requests of this check that are not on the socket. */
     token,
+    pid: child.pid,
     stream,
     ask,
     upload,
