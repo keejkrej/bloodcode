@@ -27,6 +27,11 @@ All on fresh homes in temporary folders, with the static program unless it says 
 
 Not run: an hour or more in real time, zsh and fish (not installed there), a home on NFS or btrfs, the desktop app.
 
+## User installers
+
+[Distribution](DISTRIBUTION.md) covers the Mac disk image and the Linux and Windows
+server archives, including installation in a private user folder and updating a service.
+
 ## Build for Linux
 
 ```sh
@@ -37,13 +42,13 @@ tools/platforms/build.sh linux-arm64       # out/linux-arm64/bloodcode
 ```
 
 On Linux the same command works. It looks for clang in `/usr/lib/llvm-*/bin`; for one elsewhere set `BLOOD_CC` and put its
-`ld.lld` on the PATH, with `llvm-ar` beside clang. It also needs `curl`, `unzip` and `shasum`. A program for this machine only,
+`ld.lld` on the PATH, with `llvm-ar` beside clang. It also needs `curl`, `unzip`, `shasum`, Perl and make. A program for this machine only,
 which uses its C library, is made by `blood build server`. That needs SQLite's header and library (`libsqlite3-dev`),
 and a clang whose headers are in `../lib/clang` from its own folder, because Blood refuses headers from elsewhere.
 
-A build takes a few minutes. The first one also downloads three files (musl and libgcc from Debian's snapshot
-archive, SQLite from sqlite.org) into `~/.cache/bloodcode`, or `$BLOODCODE_CACHE`. Versions
-and SHA-256 sums are in `tools/platforms/sysroot.sh`; another sum stops the build. Nothing is
+A build takes a few minutes. The first one also downloads musl and libgcc from Debian’s snapshot
+archive, SQLite from sqlite.org and the pinned OpenSSL source archive into `~/.cache/bloodcode`, or `$BLOODCODE_CACHE`. Versions
+and SHA-256 sums are in `tools/platforms/sysroot.sh` and `tools/platforms/openssl.sh`. A different sum stops the build. Nothing is
 installed. The two targets can be built side by side.
 
 The result is one static program. It needs no C library, SQLite or loader of the

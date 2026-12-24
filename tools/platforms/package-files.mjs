@@ -1,7 +1,7 @@
 // Reject unexpected files (including links) before packaging, signing or reusing a build.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -109,6 +109,25 @@ function checkApp(app, relay) {
   checkClient(join(resources, "client"));
 }
 
+function serverPackage(dir, target) {
+  const name = target === "windows-x64" ? "bloodcode.exe" : "bloodcode";
+  const expected = {
+    "linux-x64": /ELF 64-bit .*x86-64.*statically linked/,
+    "linux-arm64": /ELF 64-bit .*aarch64.*statically linked/,
+    "windows-x64": /PE32\+ executable .*x86-64/,
+  }[target];
+  entries(dir, [name, "client", "docs", "vendor", "NOTICE.md"]);
+  const binary = regular(dir, name);
+  requireOk(expected && expected.test(command("file", ["-b", binary])), "wrong executable for " + target);
+  checkNotices(dir);
+  checkClient(join(dir, "client"));
+  scan(dir);
+  const files = readdirSync(dir, { recursive: true }).filter((file) => lstatSync(join(dir, file)).isFile());
+  requireOk(files.length === 17, "review the installer inventory");
+  const sums = files.sort().map((file) => createHash("sha256").update(readFileSync(join(dir, file))).digest("hex") + "  " + file);
+  writeFileSync(join(dirname(dir), "SHA256SUMS"), sums.join("\n") + "\n", { flag: "wx" });
+}
+
 // Build inputs may embed absolute paths even when the file list is correct.
 function scan(dir) {
   const needles = [realpathSync(root), homedir(), "/.t3/worktrees/", "-----BEGIN PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"];
@@ -124,12 +143,13 @@ function scan(dir) {
 }
 
 try {
-  const [kind, path, relay] = process.argv.slice(2);
+  const [kind, path, option] = process.argv.slice(2);
   if (kind === "notices") copyNotices(path);
   else if (kind === "origin") checkOrigin(path);
-  else if (kind === "app") { checkApp(path, relay); scan(path); }
+  else if (kind === "app") { checkApp(path, option); scan(path); }
+  else if (kind === "server") serverPackage(path, option);
   else if (kind === "client") { checkClient(path); scan(path); }
-  else throw new Error("expected app, client or origin");
+  else throw new Error("expected app, client, notices, origin or server");
 } catch (error) {
   console.error("package:", error.message);
   process.exitCode = 1;

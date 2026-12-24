@@ -78,3 +78,68 @@ shasum -a 256 out/Bloodcode.dmg
 ```
 
 See [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
+
+## Linux and Windows server packages
+
+Each server archive contains an installer, a `payload` directory and a file manifest.
+The payload includes the server executable, browser client and license notices. Both
+installers work in the current user's home. They check the hashes before switching
+versions, refuse a linked home or unrelated existing `bin` directory, and leave the
+previous version in a backup directory printed at the end. They leave settings,
+runtime data, PATH and background services alone. They never enroll a machine or
+carry sign-in credentials.
+
+Use a trusted download and verify its separate SHA-256 checksum first. Quit any
+foreground Bloodcode process using this installation before an update.
+
+### Linux
+
+Pick `linux-x64` for x86-64 or `linux-arm64` for 64-bit ARM. In the directory containing
+the archive and its checksum, substitute the target in all three commands.
+
+```sh
+sha256sum -c bloodcode-linux-x64.tar.gz.sha256
+tar -xzf bloodcode-linux-x64.tar.gz
+sh bloodcode-linux-x64/install.sh
+"$HOME/.bloodcode/bin/bloodcode" serve
+```
+
+### Windows x64
+
+Use PowerShell as the installing user. Compare the first two outputs before continuing.
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\bloodcode-windows-x64.zip
+Get-Content .\bloodcode-windows-x64.zip.sha256
+Expand-Archive .\bloodcode-windows-x64.zip -DestinationPath .
+.\bloodcode-windows-x64\install.ps1
+& "$env:USERPROFILE\.bloodcode\bin\bloodcode.exe" serve
+```
+
+### Running and updating
+
+The server listens locally on port 4773 by default. Keep its terminal private. To run
+it in the background, replace `serve` with `service install` in the last command, only
+on a machine where the user wants a service. Repeat that service command after an
+upgrade to refresh its private copy. `service uninstall` removes the service and keeps
+the home. Remote enrollment is a separate operator action.
+
+### Building and testing archives
+
+Start with the prerequisites in [PLATFORMS.md](PLATFORMS.md). Cross-packaging also
+uses Node 22 or newer, Perl, make, tar, zip, file and shasum. Run the desired target
+from the repository root.
+
+```sh
+. tools/dev-env.sh p1
+tools/platforms/package.sh linux-x64
+tools/platforms/package.sh linux-arm64
+tools/platforms/package.sh windows-x64
+```
+
+Archives and their matching `.sha256` files land under `out/packages`. For an isolated
+installation rehearsal, use `node tools/platforms/package-check.mjs ARCHIVE` on macOS
+or Linux. Supply the path of a PowerShell 7 executable as a second argument for the
+Windows archive if `pwsh` is unavailable on PATH. The rehearsal checks replacement,
+backup, checksum failures and link refusal without executing a target binary.
+Run the platform-specific runtime checks on a matching machine separately.
