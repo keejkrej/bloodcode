@@ -50,7 +50,8 @@ const waiting = [];
 createInterface({ input: child.stdout }).on("line", (l) => waiting.shift()(JSON.parse(l)));
 let crashed = false;
 child.on("exit", (code) => { crashed = true; if (!done) { console.log(`FAIL the app ended by itself (${code})`); process.exit(1); } });
-const call = (f, more = {}) => new Promise((ok) => { waiting.push(ok); child.stdin.write(`${JSON.stringify({ f, now: Number(process.hrtime.bigint()), ms: Date.now(), ...more })}\n`); });
+let slept = 0n;
+const call = (f, more = {}) => new Promise((ok) => { waiting.push(ok); child.stdin.write(`${JSON.stringify({ f, now: Number(process.hrtime.bigint() + slept), ms: Date.now(), ...more })}\n`); });
 
 let failed = 0, done = false;
 const check = (what, ok, seen) => { if (!ok) failed++; console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${JSON.stringify(seen).slice(0, 600)}`}`); };
@@ -58,7 +59,7 @@ const check = (what, ok, seen) => { if (!ok) failed++; console.log(`${ok ? "ok  
 // ---- the host
 
 // Sessions by machine, as the vault keeps them: bound to a key, as the phone's Keystore does it.
-let uploaded = false, signIn = false, thread = "", saved, fields = [], connects = 0, size = { w: 365, h: 795, keys: 0 };
+let uploaded = 0, signIn = false, thread = "", saved, fields = [], connects = 0, size = { w: 365, h: 795, keys: 0 };
 const vault = new Map(), sockets = new Map(), kept = new Map(), notices = new Map(), said = [];
 const b64 = (x) => Buffer.from(x).toString("base64url");
 const proof = (key, method, url, token) => {
@@ -70,10 +71,21 @@ const signed = (s, method, url) => ({ authorization: `DPoP ${s.token}`, dpop: pr
 const tell = (what, n = 0, a = "", b = "") => call("tell", { what, n, a, b });
 const drop = (n) => { const s = sockets.get(n); sockets.delete(n); s?.close(); };
 let answerMode, held;
+let visits = 0, subscriptions = 0, loseUpload = true, retry = false;
+const uncertain = "Check the late reply", submissions = [];
+const picked = new Set(), pictureMessages = [];
+const refuse = (socket, requestId, payload) => {
+  const error = { _tag: "OrchestrationV2DispatchCommandError", commandId: payload.commandId, commandType: payload.type, message: "Refused by test server." };
+  return tell(FRAME, socket, JSON.stringify({ _tag: "Exit", requestId, exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] } }));
+};
 const commands = {
   fields: (o) => { fields = o.list; },
   save: (o) => { saved = o.text; },
-  calm() {}, copy() {}, url() {}, watch() {}, drop() {},
+  calm() {}, copy() {}, url() {}, watch() {},
+  drop(o) {
+    if (!picked.delete(o.text)) return check("only a currently owned picture is released", false);
+    fs.unlinkSync(o.text);
+  },
   signin() { signIn = true; },
   signout() { signIn = false; vault.clear(); kept.clear(); return tell(ACCOUNT, 0); },
   threads: (o) => { kept.set(o.id, o.text); },
@@ -108,14 +120,21 @@ const commands = {
     thread = /"message\.dispatch".*?"threadId":"([^"]+)"/.exec(o.text)?.[1] ?? thread;
     const s = sockets.get(o.n);
     if (s?.readyState !== 1) return;
+    const { id, tag, payload } = JSON.parse(o.text);
+    if (tag === "orchestration.subscribeThread") subscriptions++;
+    if (payload?.type === "thread.visit") visits++;
+    if (payload?.type === "message.dispatch" && payload.text === uncertain) {
+      submissions.push([payload.commandId, payload.messageId]);
+      if (!retry) return; // The connection stays up, but this request never reaches the server.
+    }
+    if (payload?.type === "message.dispatch" && payload.attachments?.length) {
+      pictureMessages.push(payload);
+      if (pictureMessages.length !== 2) return refuse(o.n, id, payload);
+    }
     if (answerMode && o.text.includes('"runtime-request.respond"')) {
       const mode = answerMode;
       answerMode = null;
-      if (mode === "reject") {
-        const error = { _tag: "OrchestrationV2DispatchCommandError", commandId: "test", commandType: "runtime-request.respond", message: "Refused by test server." };
-        return tell(FRAME, o.n, JSON.stringify({ _tag: "Exit", requestId: JSON.parse(o.text).id,
-          exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] } }));
-      }
+      if (mode === "reject") return refuse(o.n, id, payload);
       held = { socket: s, n: o.n, frames: [] };
     }
     s.send(o.text);
@@ -123,8 +142,18 @@ const commands = {
   async fetch(o) {
     const s = vault.get(o.id), url = o.url + o.path, body = o.file ? fs.readFileSync(o.file) : o.text || undefined;
     const r = await fetch(url, { method: o.method, body, headers: { ...o.headers, ...(o.signed ? signed(s, o.method, url) : {}) } }).catch(() => undefined);
-    if (o.file && r?.ok) uploaded = true;
-    await tell(FETCHED, o.n, r ? await r.text() : "It is not answering.", `${o.job} ${r?.status ?? 0}`);
+    const text = r ? await r.text() : "It is not answering.", job = `${o.job} ${r?.status ?? 0}`;
+    if (!o.file || !r?.ok) return tell(FETCHED, o.n, text, job);
+    if (loseUpload) {
+      loseUpload = false;
+      // The app knows this socket has gone, but the host has not seen its close command yet.
+      const [, accepted] = await Promise.all([tell(FRAME, o.n, "broken frame"), tell(FETCHED, o.n, text, job)]);
+      check("a lost socket cannot release the only copy of a picture", accepted === 0);
+      return;
+    }
+    const accepted = await tell(FETCHED, o.n, text, job);
+    if (accepted === 1) uploaded++;
+    check("only the current upload can be accepted, once", accepted === 1 && await tell(FETCHED, o.n, text, job) === 0);
   },
 };
 async function turn(draw = true) {
@@ -189,7 +218,7 @@ const response = await fetch(url, { method: "POST", body, headers: { dpop: proof
 const got = await response.json();
 if (!response.ok || got.token_type !== "DPoP" || !got.access_token) throw new Error("no key-bound session");
 vault.set(info.environmentId, { key, token: got.access_token });
-const roster = JSON.stringify({ machines: [{ id: info.environmentId, name: "Check", urls: [origin] }] });
+const roster = JSON.stringify({ machines: [{ id: info.environmentId, name: "Check", urls: [origin], account: true }] });
 await tell(ACCOUNT, 2, "Railway");
 await tell(ROSTER, 0, roster);
 await sees("the machine list leads to the threads", "New thread");
@@ -273,28 +302,47 @@ await picture("7-again");
 // A picture, as the gallery gives it.
 await tap(/Checked by phone|garden/);
 await sees("the thread opens again", "Send");
-const photo = path.join(HOME_DIR, "photo.png");
-fs.writeFileSync(photo, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
+const photo = path.join(HOME_DIR, "photo.png"), other = path.join(HOME_DIR, "discard.png");
+const pick = async (file) => {
+  fs.writeFileSync(file, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
+  picked.add(file);
+  check("the current thread accepts the picture", await tell(PICKED, fs.statSync(file).size, file, info.environmentId + "/" + thread + "\nPicture 1.png") === 1);
+};
 check("an old picker cannot attach to a different thread", await tell(PICKED, 1, photo, "other/thread\nPicture 1.png") === 0);
-await tell(PICKED, fs.statSync(photo).size, photo, info.environmentId + "/" + thread + "\nPicture 1.png");
+await pick(photo);
 await sees("a picture waits in the draft", "Remove Picture 1.png");
 await write("Look at this picture");
+await sees("a refused picture message offers a retry", "Retry the original message and files");
+check("the host kept its private copy through upload and message refusal", uploaded === 1 && fs.existsSync(photo) && !saved.includes(photo));
+await tap("Retry the original message and files");
 await sees("and goes with the message", /You wrote:\s+look at this picture/i);
-check("the host uploaded the file", uploaded);
+check("retry re-uploaded the same picture under a fresh attachment and command", uploaded === 2 && pictureMessages.length === 2 &&
+  pictureMessages[0].messageId === pictureMessages[1].messageId && pictureMessages[0].commandId !== pictureMessages[1].commandId &&
+  pictureMessages[0].attachments[0].id !== pictureMessages[1].attachments[0].id);
+check("accepting the message releases the picture", await until(() => !fs.existsSync(photo)));
+await pick(other);
+await write("Discard this picture");
+await sees("a refused message can also be discarded", "Discard this unsent message");
+check("the file was kept for that choice", fs.existsSync(other));
+await tap("Discard this unsent message");
+check("discard releases its picture", await until(() => !fs.existsSync(other)) && picked.size === 0);
 
 // The phone is put away.
 const dark = async () => { const r = await call("frame", { draw: false }); if (r & 2) for (const l of (await call("take")).split("\n").filter(Boolean)) void commands[JSON.parse(l).do](JSON.parse(l)); };
 const unseen = async (test, ms = 12000) => { for (const end = Date.now() + ms; Date.now() < end; await pause(40)) { await dark(); if (await test()) return true; } return false; };
 const feed = (what) => tell(FEED, 0, JSON.stringify({ t: "thread", seq: 1, machine: [...vault.keys()][0], thread, what }));
 check("put away, it lets go of everything", await unseen(async () => (await tell(HIDDEN)) === 1) && await unseen(() => sockets.size === 0, 2000), sockets.size);
-const calls = connects;
+const calls = connects, seenBefore = visits, readBefore = subscriptions;
 fs.rmSync(path.join(repo, "approved.txt"));
 await elsewhere(thread, "Please approve something while I am away");
 await unseen(() => false, 1500);
 check("and stays quiet by itself", connects === calls && (await call("next")) === "18446744073709551615", connects - calls);
+await feed("clear");
 await feed("asks");
+await tell(FEED, 0, JSON.stringify({ t: "hello", open: [{ machine: info.environmentId, thread }] }));
 const notice = () => [...notices.values()][0];
-check("the relay's word brings a notification with the whole command", await unseen(() => notice()?.what === "approval" && notice().text.includes("touch approved.txt")), said);
+check("the relay's word brings a notification with the whole command", await unseen(() => notice()?.what === "approval" && notice().complete && notice().text.includes("touch approved.txt")), said);
+check("reading a request in the background does not mark the thread visited", subscriptions > readBefore && visits === seenBefore);
 check("of the right thread", notice()?.title.includes("Checked by phone") && notice().place === "garden", notice());
 check("then it lets go again", await unseen(() => sockets.size === 0, 6000), sockets.size);
 check("nothing runs before the answer", !fs.existsSync(path.join(repo, "approved.txt")));
@@ -329,8 +377,22 @@ await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().reque
 check("and takes one", await unseen(() => notices.size === 0 && sockets.size === 0), said.slice(wrote));
 await feed("done");
 await unseen(() => notice()?.what === "done");
+await tell(REPLIED, 8000, notice().thread, JSON.stringify({ request: "", how: "text", text: uncertain }));
+check("an uncertain reply leaves the host once", await unseen(() => submissions.length === 1));
+slept += 9_000_000_000n;
+check("the remaining time includes sleep and ends in a warning", await unseen(() => notice()?.what === "unsent" && sockets.size === 0));
+check("neither approvals nor replies count as visits", visits === seenBefore);
 await tell(SHOW, 0, notice()?.thread ?? "");
-await sees("a press on the notification opens the thread", /You wrote: Thanks from the lock screen/i);
+await sees("a press on the notification opens the thread", /Delivery was not confirmed/);
+await sees("the original reply can be retried", "Retry the original message and files");
+check("opening the thread records a visit", await until(() => visits > seenBefore, 3000), [seenBefore, visits]);
+check("reconnecting did not resend the reply", submissions.length === 1);
+check("the reply is not duplicated as a draft", !fields.some((f) => f.name === "draft" && f.text?.includes(uncertain)));
+retry = true;
+await tap("Retry the original message and files");
+await sees("an explicit retry reaches the agent", /You wrote: Check the late reply/i);
+check("the retry preserved both submission IDs", submissions.length === 2 && submissions[0].every((id, i) => id && submissions[1][i] === id));
+await sees("the earlier lock screen reply is also there", /You wrote: Thanks from the lock screen/i);
 await sees("with the answer given from it", /You chose Green/);
 check("and nothing stays in the status bar", await until(() => notices.size === 0), [...notices.keys()]);
 await picture("8-after");
