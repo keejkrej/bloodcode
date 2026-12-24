@@ -31,7 +31,10 @@ no incoming port to open on any machine.
    history in memory.
 2. Mount a new persistent volume at `/data`. The start script uses
    `RAILWAY_VOLUME_MOUNT_PATH` by default and gives the relay user ownership of
-   that directory. Use a dedicated folder only. The volume holds the relay's
+   that directory alone. The root entrypoint requires an existing `/data`
+   directory and refuses links. A restored volume must already have files
+   accessible to the relay user, UID 10001. A process started as a non-root
+   user can use a separate writable `RELAY_DATA`. The volume holds the relay's
    machine identity, registrations, session records and pending revocations.
 3. Set `PORT=8080` and the [health check](https://docs.railway.com/deployments/healthchecks)
    path to `/-relay/health`. Connect **both** `connect.example.com` and

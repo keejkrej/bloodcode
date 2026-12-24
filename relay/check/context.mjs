@@ -75,6 +75,41 @@ try {
   console.log("ok   prebuilt carries the verified server, fleet client and notices, and refuses a missing or stale checksum");
 
   if (process.platform !== "win32") {
+    // Exercise the real entrypoint with only the fixed mount path relocated and
+    // a PATH containing stand-ins. Never invoke a real chown, su or relay.
+    const bin = file("bin"), volume = file("data");
+    const launch = fs.readFileSync(file("relay/start.sh"), "utf8");
+    assert.ok(launch.includes("volume=/data\n"));
+    put("launch.sh", launch.replace("volume=/data\n", 'volume="$MOCK_VOLUME"\n'));
+    for (const command of ["id", "chown", "su", "t3-relay"]) {
+      const body = command === "id" ? 'echo "$MOCK_UID"' : 'echo "' + command + ' $*"';
+      put("bin/" + command, "#!/bin/sh\n" + body + "\n");
+      fs.chmodSync(file("bin/" + command), 0o755);
+    }
+    const boot = (vars = {}) => run("/bin/sh", ["launch.sh"], {
+      PATH: bin, MOCK_UID: "0", MOCK_VOLUME: volume, RAILWAY_VOLUME_MOUNT_PATH: volume, ...vars,
+    });
+    const refused = (vars) => {
+      const denied = boot(vars);
+      assert.equal(denied.status, 2);
+      assert.equal(denied.stdout, "");
+    };
+    refused(); // missing mount
+    fs.symlinkSync(root, volume);
+    refused();
+    fs.unlinkSync(volume);
+    put("data", "regular file");
+    refused();
+    fs.unlinkSync(volume);
+    put("data/relay.db", "existing data");
+    for (const target of ["/", ".", "data", root, volume + "/../data"]) refused({ RELAY_DATA: target });
+    refused({ RAILWAY_VOLUME_MOUNT_PATH: "" });
+    const up = boot();
+    assert.equal(up.status, 0, up.stderr);
+    assert.equal(up.stdout, "chown -h relay:relay " + volume + "\nsu relay -s /bin/sh -c exec t3-relay serve\n");
+    assert.equal(boot({ MOCK_UID: "10001", RELAY_DATA: root }).stdout, "t3-relay serve\n");
+    assert.equal(fs.readFileSync(file("data/relay.db"), "utf8"), "existing data");
+    console.log("ok   the root entrypoint hands off only the dedicated mount and never follows links or recurses");
     fs.unlinkSync(file("relay/start.sh"));
     fs.symlinkSync(file(".env"), file("relay/start.sh"));
     stage("source", false);
