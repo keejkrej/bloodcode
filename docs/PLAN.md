@@ -16,7 +16,8 @@ overrides everything else in this repository that speaks of replacing it in plac
   T3 sets it for its agents and terminals, and following it would open the user's live data. `--base-dir` still names any folder.
 - **Import selected preferences once.** A first server start in the default home reads the regular files
   `settings.json`, `client-settings.json` and `keybindings.json` in T3 Code's usual `~/.t3/userdata` folder, if present.
-  It keeps selected display, chat and thread preferences, permission mode, built-in theme choice and validated shortcuts.
+  It keeps selected display preferences, built-in theme choice and validated navigation shortcuts. Permissions,
+  confirmation rules, network access and browser controls always use Bloodcode’s own settings.
   Custom executable paths, scripts, provider definitions, MCP servers, credentials, data, projects and links stay with
   the original. Existing Bloodcode settings and custom homes are left alone. See `server/src/config/copy.blood`.
 - **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
