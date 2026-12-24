@@ -1,7 +1,7 @@
 # Server, auth, config and CLI (B1)
 
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Everything below marked as
-working was run on macOS (arm64), on fresh test homes. Linux builds exist but were never run (`docs/PLATFORMS.md`), and no real `launchctl` or `systemctl` was called.
+working was run on macOS (arm64), on fresh test homes. What was run on Linux is in `docs/PLATFORMS.md`, and no real `launchctl` or `systemctl` was called.
 
 ## Works
 
@@ -60,7 +60,7 @@ Each of these is refused with a message or an error, except where noted.
 
 ## Not verified
 
-- The real desktop and mobile apps, Linux, and long runs under load.
+- The real desktop and mobile apps, and runs of hours under load.
 - The service with a real `launchctl` or `systemctl`: that launchd starts it at login and again after a crash, that a restart from inside the service survives, and that `up` replaces a running one. The systemd unit is only compared as text in tests.
 - `--lan` from a second device. The check that closes public addresses is tested on its own, not with a real public caller.
 - A provider that runs with an instance's saved secret.

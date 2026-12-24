@@ -5,8 +5,27 @@ State on 2026-12-24. The server is developed on macOS (arm64).
 | Target | State |
 | --- | --- |
 | Linux arm64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 24.04 (kernel 7.0, 4 KB pages): all tests and `check.sh` pass. Not tried: real systemd, real providers, 64 KB pages. |
-| Linux x64 | Builds from a Mac. First run in progress. |
+| Linux x64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 26.04.1 (kernel 7.0.0-48, glibc 2.43), a desktop in use: see below. Not tried: real systemd, other distributions. |
 | Windows x64 | Does not build yet. |
+
+## What was run on Linux x64
+
+All on fresh homes in temporary folders, with the static program unless it says otherwise:
+
+- `blood test` for `server`, `wire` and `sqlite`; `check.sh` with the static program and with the official web client;
+  `workspace-check.mjs` with TERM and KILL; `server/schema/driver/check.sh`.
+- The native build passes `check.sh` too, except for the line that wants a program without libraries.
+- One supervised turn each with the real Codex 0.180.0 and Claude Code 2.1.357, each with one approved command.
+- Terminals: vim and less, resizing, Ctrl+C and Ctrl+Z, 2.7 MB of output, odd bytes, programs in the background.
+- PATH set only in `.profile`, `.bash_profile`, below the guard in Ubuntu's `.bashrc` (nvm), and by a hook as mise and fnm
+  do; no `SHELL`; a profile that is slow, noisy or leaves a program running. These were made-up profiles for bash.
+- SIGTERM, SIGINT, SIGKILL and a closed terminal in the middle of a turn, with children of children: nothing was left.
+- 410,000 mixed calls in 40 seconds with terminals and clients that hang up: 15 MB before, 17.5 MB after.
+  371 turns in 8 threads in 45 seconds: from 15 to 35 MB, still rising slowly when it ended.
+- 400 connections to a server started with a limit of 256 open files.
+- Our web client (`web/check.sh`) and the official one, in headless Chrome.
+
+Not run: an hour or more in real time, zsh and fish (not installed there), a home on NFS or btrfs, the desktop app.
 
 ## Build for Linux
 
@@ -16,6 +35,11 @@ brew install llvm lld                      # once, if they are missing
 tools/platforms/build.sh linux-x64         # out/linux-x64/t3
 tools/platforms/build.sh linux-arm64       # out/linux-arm64/t3
 ```
+
+On Linux the same command works. It looks for clang in `/usr/lib/llvm-*/bin`; for one elsewhere set `BLOOD_CC` and put its
+`ld.lld` on the PATH, with `llvm-ar` beside clang. It also needs `curl`, `unzip` and `shasum`. A program for this machine only,
+which uses its C library, is made by `blood build server`. That needs SQLite's header and library (`libsqlite3-dev`),
+and a clang whose headers are in `../lib/clang` from its own folder, because Blood refuses headers from elsewhere.
 
 A build takes a few minutes. The first one also downloads three files (musl and libgcc from Debian's snapshot
 archive, SQLite from sqlite.org) into `~/.cache/bloodcode`, or `$BLOODCODE_CACHE`. Versions
@@ -56,13 +80,12 @@ fetches a pinned one into a temporary folder. It is safe beside a T3 in use:
 
 It checks: the program starts and needs no library; web client; name, system and processor of the
 machine; finding and starting a provider's program; a whole turn with a command; terminals and the
-program running in one; file names that differ in case; one server per home; a restart;
+program running in one; a server started in a terminal; file names that differ in case; one server per home; a restart;
 files, attachments, Git and leftover processes after SIGTERM and SIGKILL (`workspace-check.mjs`
 twice); the systemd unit, written to the temporary folder and read by `systemd-analyze verify`; and
 the service's launcher, started by hand.
 
-On macOS it passes. The parts about libraries, letter case and systemd run only on Linux, so they
-were never run.
+It passes on macOS and Linux. The parts about libraries, letter case and systemd run only on Linux.
 
 The comparison with the official server's records also works without Blood on the machine. It needs
 Node 22 and Python 3:
@@ -94,8 +117,9 @@ decision to uninstall that service first. In this order:
 | | |
 | --- | --- |
 | Processes | `/proc`, so `ps` and `lsof` are not needed. |
-| Agents' PATH | Asked of a login shell: `SHELL`, then the account's in `/etc/passwd`, then `/bin/bash`. If none answers, the usual tool folders are added. |
+| Agents' PATH | Asked of a login shell: `SHELL`, then the account's in `/etc/passwd`, then `/bin/bash`. It gets a session of its own, or the system would stop it when the server was started from a terminal. It has 5 seconds, then once 20 more. If none answers, the usual tool folders are added. Terminals and setup scripts get the same PATH. |
 | Terminals | `SHELL` or the account's shell, then zsh, bash and sh in `/bin`. |
+| Open files | The limit is raised to what the user may have, and programs inherit it. |
 | User | Id from the kernel; home and shell from `/etc/passwd` when the environment lacks them, as under systemd. |
 | Machine name | `PRETTY_HOSTNAME` of `/etc/machine-info`, then `hostnamectl`, then the host name. |
 | Browser | `xdg-open`, only with a display. Otherwise the address is only printed. |
@@ -118,6 +142,7 @@ no trash, port list or "open in editor" on any system yet, so there was nothing 
 
 - No lock for a home on NFS that two machines share, no copy-on-write switch for databases on btrfs.
 - Nothing special for WSL.
+- A login shell that never finishes holds up the start for 25 seconds, as in the original. A stop asked for meanwhile happens only then.
 - `t3 service protect`, and `T3CODE_TERMINAL_SHELL`.
 - Shells outside `/bin` are used only when `SHELL` or the account names them.
 

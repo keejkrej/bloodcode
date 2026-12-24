@@ -12,7 +12,8 @@ web/check.sh /ABSOLUTE/t3 48912 out/web-shots out/client # about 30 s; pictures 
 desktop/bundle                                           # puts it beside the bundled t3; then leave out/client away
 ```
 
-`web/build` needs lld and llvm 22 from Homebrew. `t3` serves the `client/` beside it, or `T3CODE_CLIENT_DIR`.
+`web/build` needs lld and llvm 22 from Homebrew; on Linux `wasm-ld`, `llc` and `llvm-nm` on the PATH (21 works), and the check
+uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it, or `T3CODE_CLIENT_DIR`.
 `STEPS=/ABSOLUTE/file.mjs web/check.sh …` runs other steps than `web/steps.mjs`.
 
 ## How it fits together
