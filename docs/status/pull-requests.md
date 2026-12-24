@@ -36,7 +36,7 @@ account can be reached even when a stand-in is missing.
 | A comment, or a review that comments, approves or asks for changes. Only the verdicts the host allows this person are there | Live, except the review without a verdict (tests) |
 | Merging and auto-merge, in the ways the repository allows. The project's own setting comes first | Live |
 | Ready for review, back to draft, closing, reopening, leaving a merge queue | Tests |
-| Running the failed checks again, with the names of those that did not start. Only shown when the server says it can (`capabilities.rerunChecks`), which it does not yet | Tests |
+| Running the failed checks again, with the names of those that did not start. Only shown when the server says it can (`capabilities.rerunChecks`) | Live |
 | New commits came in: nothing is reviewed or merged until "Show them" was pressed | Live |
 
 It shows when the server announces `threadPullRequests`.
@@ -49,6 +49,10 @@ dialog that names repository and number, with the focus on Cancel. Reviews and m
 (`expectedHeadSha`), and the server refuses them when the host has another. While one order is under way no other goes
 out. When the connection drops before the answer, the panel says that it may have gone through, and reads the pull
 request again. The text of a comment stays until the host has taken it.
+
+After an order the panel offers no other one until the host was read again, because what it knows is older than the
+order. It says "Reading it again…" meanwhile, and a menu that is open gets the new entries by itself. The live steps
+make the host slow at that point.
 
 ## Missing compared with the original
 

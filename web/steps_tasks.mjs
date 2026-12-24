@@ -42,16 +42,22 @@ export default async (t) => {
   if (!say(await wait("Scheduled tasks"), "the settings have a page for scheduled tasks")) { await t.dump(); return }
   await press("Scheduled tasks")
   say(await wait("No scheduled tasks yet"), "which has none yet"); await shot("none")
+  await press("Use template", "button"); await wait("Create task")
+  say((await seen(/^Watch flaky tests$/)).length > 0 && tasks().length === 0, "a template fills the form, and makes nothing by itself"); await shot("template")
+  await press("Cancel", "button"); await wait("No scheduled tasks yet")
   await press("New task", "button"); await wait("Prompt")
   await type("Tidy up")
   await press("Create task")
   say(await wait(/prompt/i) && tasks().length === 0, "one without a prompt is not made"); await shot("no-prompt")
   await press("Prompt"); await type("WRITE made.txt first"); await key("Enter"); await type("and no more")
+  say(await wait(/^Reasoning: /), "the model's options are there"); await choose(/^Reasoning: /, "High")
+  say((await seen("On webhook")).length === 0, "a webhook is not offered")
   await shot("filled"); await t.dump()
   await press("Create task")
   say(await wait("Actions for Tidy up"), "one is made, and the list shows it"); await shot("list")
   const made = tasks()[0]
   say(tasks().length === 1 && made.title === "Tidy up" && made.prompt === "WRITE made.txt first\nand no more" && made.enabled === 1, "just as it was typed, on two lines")
+  say(JSON.parse(made.model_selection_json).options?.some((o) => o.id === "effort" && o.value === "high"), "with the effort that was picked")
   say(threads().length === 0, "and nothing ran yet")
 
   await press("Enable Tidy up")
