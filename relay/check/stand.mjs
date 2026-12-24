@@ -268,11 +268,16 @@ export async function tokenOf(origin, code, address = "198.51.100.7") {
   return JSON.parse(res.body).access_token;
 }
 /** A client's socket with a server at any address, as the web client and the phone app hold it. */
-export async function rpc(origin, bearer) {
+export async function rpc(origin, bearer, device) {
   const url = new URL(origin);
-  const got = await request(url.port, { method: "POST", host: url.host, path: "/api/auth/websocket-ticket/rpc", headers: { authorization: `Bearer ${bearer}` }, body: "" });
+  const ticketPath = "/api/auth/websocket-ticket/rpc";
+  const headers = device ? { authorization: "DPoP " + bearer, dpop: device.proof("POST", origin + ticketPath, { token: bearer }) } : { authorization: `Bearer ${bearer}` };
+  const got = await request(url.port, { method: "POST", host: url.host, path: ticketPath, headers, body: "" });
   if (got.status !== 200) throw new Error(`no ticket: ${got.status}`);
-  const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(JSON.parse(got.body).ticket)}`);
+  const ticket = JSON.parse(got.body).ticket;
+  const query = new URLSearchParams({ orchestrationProtocol: "2", wsTicket: ticket });
+  if (device) query.set("dpop", device.proof("GET", origin + "/ws", { token: ticket }));
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?${query}`);
   await new Promise((ok, no) => { socket.onopen = ok; socket.onerror = () => no(new Error("the socket did not open")); });
   const open = new Map();
   let ids = 0;
