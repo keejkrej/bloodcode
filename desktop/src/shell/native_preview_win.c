@@ -50,7 +50,7 @@ typedef struct Page {
     uint64_t dirty;
     bool shown, loading, keys, give, clearing, catches;
     int progress;
-    char *failed;
+    char *failed, *net;
     const char *why;
     int code;
     // Seconds of `now_s`: until when an agent works on it out of the user's sight; when an agent last did
@@ -180,6 +180,9 @@ static Ear *ear(const IID *iid, uint64_t tab, Heard heard) {
 
 static void cdp_heard(Ear *e, void *a, void *b) {
     char *json = narrow(b);
+#ifdef PAGES_CHECK
+    if (FAILED_IN(a)) printf("     the inspector refused: %s\n", json ? json : "");
+#endif
     // The answer may name the page's own thoughts of itself, which are no news without a page.
     Page *p = page(e->tab);
     if (e->then) e->then(p, e, !FAILED_IN(a), json ? json : "");
@@ -542,7 +545,8 @@ static void heard_start(Ear *e, void *a, void *b) {
     } else {
         p->nav = nav;
         free(p->failed);
-        p->failed = NULL;
+        free(p->net);
+        p->failed = p->net = NULL;
         p->why = NULL;
         p->code = 0;
         p->loading = true;
@@ -585,6 +589,33 @@ static int code_of(COREWEBVIEW2_WEB_ERROR_STATUS s, const char **why) {
         default: return -1;
     }
 }
+// WebView2 calls many failures unknown, a refused connection among them. The inspector has their names, which
+// may come before or after.
+static int net_code(const char *name) {
+    static const struct { const char *name; int code; } known[] = {{"REFUSED", -1004}, {"TIMED_OUT", -1001}, {"NAME_NOT_RESOLVED", -1003}, {"INTERNET_DISCONNECTED", -1009}, {"CONNECTION_RESET", -1005}, {"CONNECTION_CLOSED", -1005}, {"EMPTY_RESPONSE", -1005}, {"_SSL_", -1200}, {"_CERT_", -1202}, {"TOO_MANY_REDIRECTS", -1007}};
+    for (size_t i = 0; name && i < sizeof known / sizeof *known; i++) if (strstr(name, known[i].name)) return known[i].code;
+    return -1;
+}
+static void heard_net(Ear *e, void *a, void *b) {
+    (void)a;
+    Page *p = page(e->tab);
+    LPWSTR said = NULL;
+    if (!p || FAILED(ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said))) return;
+    char *json = narrow(said), *type = words(json, "type");
+    CoTaskMemFree(said);
+    if (type && !strcmp(type, "Document")) {
+        free(p->net);
+        p->net = words(json, "errorText");
+        if (p->failed && p->code == -1) {
+            p->code = net_code(p->net);
+            // Given up on purpose, which is no failure.
+            if (p->net && !strcmp(p->net, "net::ERR_ABORTED")) { free(p->failed); p->failed = NULL; p->code = 0; }
+            changed(p);
+        }
+    }
+    free(type);
+    free(json);
+}
 static void heard_end(Ear *e, void *a, void *b) {
     (void)a;
     ICoreWebView2NavigationCompletedEventArgs *what = b;
@@ -603,9 +634,10 @@ static void heard_end(Ear *e, void *a, void *b) {
     p->loading = false;
     p->progress = 100;
     // Stopped by the user, or it became a download. A server's 404 is a page like any other.
-    if (ok || nav == p->skip || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED || status == COREWEBVIEW2_WEB_ERROR_STATUS_UNKNOWN) { changed(p); return; }
+    if (ok || nav == p->skip || status == COREWEBVIEW2_WEB_ERROR_STATUS_OPERATION_CANCELED || (p->net && !strcmp(p->net, "net::ERR_ABORTED"))) { changed(p); return; }
     const char *why;
     int code = code_of(status, &why);
+    if (code == -1) code = net_code(p->net);
     LPWSTR at = NULL;
     ICoreWebView2_get_Source(p->view, &at);
     char *url = narrow(at);
@@ -734,6 +766,7 @@ static void drop(Page *p) {
     for (Page **q = &g_pages; *q; q = &(*q)->next) if (*q == p) { *q = p->next; break; }
     free(p->wanted);
     free(p->failed);
+    free(p->net);
     free(p->chosen);
     free(p);
 }
@@ -762,6 +795,7 @@ static void clear_with(Page *p) {
     if (view) ICoreWebView2_13_Release(view);
 }
 
+static void heard_drag(Ear *e, void *a, void *b);
 static void begin(Page *p) {
     ICoreWebView2Settings *s = NULL;
     if (SUCCEEDED(ICoreWebView2_get_Settings(p->view, &s))) {
@@ -803,12 +837,16 @@ static void begin(Page *p) {
     NEWER(10, BasicAuthenticationRequested, BasicAuthenticationRequestedEventHandler, heard_login);
     NEWER(18, LaunchingExternalUriScheme, LaunchingExternalUriSchemeEventHandler, heard_scheme);
 #undef NEWER
-    ICoreWebView2DevToolsProtocolEventReceiver *said = NULL;
-    if (SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, L"Page.fileChooserOpened", &said))) {
-        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_picker);
-        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
+    static const struct { const wchar_t *event; Heard heard; } said[] = {{L"Page.fileChooserOpened", heard_picker}, {L"Network.loadingFailed", heard_net}, {L"Input.dragIntercepted", heard_drag}};
+    for (int i = 0; i < 3; i++) {
+        ICoreWebView2DevToolsProtocolEventReceiver *from = NULL;
+        if (FAILED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, said[i].event, &from))) continue;
+        HEAR(from, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, said[i].heard);
+        ICoreWebView2DevToolsProtocolEventReceiver_Release(from);
     }
     cdp(p, L"Page.enable", (Text){0}, NULL, 0, NULL);
+    // Its bodies are of no use here.
+    cdp(p, L"Network.enable", args("{\"maxTotalBufferSize\":0,\"maxResourceBufferSize\":0}"), NULL, 0, NULL);
     if (p->look) put_look(p);
     rest(p);
     if (p->clearing) clear_with(p); else go(p);
@@ -1068,7 +1106,7 @@ static void tick(void) {
 // pointer and keys stay where they are, and the page sees a real mouse.
 static void mouse(Page *p, const char *type, double x, double y, int clicks, bool down) {
     Text t = {0};
-    putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"button\":\"%s\",\"buttons\":%d,\"clickCount\":%d}", type, x * p->scale, y * p->scale, clicks || down ? "left" : "none", down ? 1 : 0, clicks);
+    putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"button\":\"%s\",\"buttons\":%d,\"clickCount\":%d}", type, x, y, clicks || down ? "left" : "none", down ? 1 : 0, clicks);
     p->pointer_x = x;
     p->pointer_y = y;
     p->pointed = now_s();
@@ -1089,18 +1127,42 @@ int32_t t3_shell_preview_press(uint64_t tab, float x, float y, uint32_t times) {
     return 1;
 }
 
-static struct { uint64_t tab, ask; double x, y, to_x, to_y; int step; } g_drag;
+// `data` is what the page gave the mouse to carry, once it did.
+static struct { uint64_t tab, ask; double x, y, to_x, to_y; int step; char *data; } g_drag;
 
+static void heard_drag(Ear *e, void *a, void *b) {
+    (void)a;
+    LPWSTR said = NULL;
+    if (!g_dragging || e->tab != g_drag.tab || FAILED(ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said))) return;
+    char *json = narrow(said);
+    CoTaskMemFree(said);
+    const char *end = NULL, *data = json ? at(json, "data", &end) : NULL;
+    free(g_drag.data);
+    g_drag.data = data ? copy(data, (size_t)(end - data)) : NULL;
+    free(json);
+}
+static void drag_done(void) {
+    g_dragging = false;
+    KillTimer(g_hub, T_DRAG);
+    free(g_drag.data);
+    g_drag.data = NULL;
+}
 static void drag_step(void) {
     enum { STEPS = 12 };
     Page *p = page(g_drag.tab);
     // The page may be gone by now.
-    if (!p || !p->view) { g_dragging = false; KillTimer(g_hub, T_DRAG); return; }
+    if (!p || !p->view) { drag_done(); return; }
     if (g_drag.step > STEPS) {
-        KillTimer(g_hub, T_DRAG);
+        // What the page gave the mouse is let go inside the page. Without an end it would get no mouse any more.
+        static const char *const steps[] = {"dragEnter", "dragOver", "drop"};
+        for (int i = 0; g_drag.data && i < 3; i++) {
+            Text t = {0};
+            putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"data\":%s}", steps[i], g_drag.to_x, g_drag.to_y, g_drag.data);
+            cdp(p, L"Input.dispatchDragEvent", t, NULL, 0, NULL);
+        }
         mouse(p, "mouseReleased", g_drag.to_x, g_drag.to_y, 1, false);
         cdp(p, L"Input.setInterceptDrags", args("{\"enabled\":false}"), NULL, 0, NULL);
-        g_dragging = false;
+        drag_done();
         answer(p->tab, g_drag.ask, true, "null");
         return;
     }
