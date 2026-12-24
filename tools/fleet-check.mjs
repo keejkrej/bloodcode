@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|providers|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -41,6 +41,41 @@ const listed = (home) => JSON.parse(fs.readFileSync(path.join(home, "userdata/na
 
 const local = homeOf("local");
 const parts = {
+  /** A remote machine has a missing CLI and a signed-out CLI. Only its scan changes. */
+  async providers() {
+    const box = machine("providers", ours, base + 1);
+    const script = path.join(root, "provider.mjs"), signed = path.join(root, "signed");
+    fs.writeFileSync(script, `#!/usr/bin/env node
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+if (process.argv.includes("--version")) { console.log("2.1.300"); process.exit(0); }
+for await (const line of createInterface({ input: process.stdin })) {
+  const { request_id, request } = JSON.parse(line);
+  if (request?.subtype !== "initialize") process.exit(2);
+  const account = existsSync(${JSON.stringify(signed)}) ? { tokenSource: "claude.ai" } : { tokenSource: "none", apiKeySource: "none" };
+  console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id, response: { account, commands: [], models: [] } } }));
+  break;
+}
+`, { mode: 0o700 });
+    const settings = { providerInstances: {
+      codex: { driver: "codex", enabled: true, config: { binaryPath: path.join(root, "intentionally-missing") } },
+      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: script } },
+    } };
+    fs.writeFileSync(path.join(box.home, "userdata/settings.json"), JSON.stringify(settings));
+    const wire = await tap(base + 2, base + 1);
+    try {
+      await box.start();
+      const r = await drive(local, base, ["count:1", "is:online", "provider:codex disabled", "provider:claudeAgent ready",
+        `pair:http://127.0.0.1:${base + 2} ${await box.code()}`, "job", "count:2", "on:1", "is:online",
+        "provider:codex missing", "provider:claudeAgent signed-out", "wait:289", "rescan", "provider:claudeAgent ready",
+        "provider:codex missing", "on:0", "provider:codex disabled", "provider:claudeAgent ready", "error-free"],
+      { on: { "wait:289": () => fs.writeFileSync(signed, "yes") } }).done;
+      show(r);
+      check("provider installation, login and readiness belong to each machine", r.code === 0 && fs.existsSync(signed));
+      check("the selected remote server receives one fresh provider scan",
+        wire.calls.filter((c) => c.tag === "server.refreshProviders" && c.payload.fresh).length === 1);
+    } finally { wire.close(); await box.stop(); }
+  },
   /** Adding machines, by every kind of address, and what is refused. */
   async add() {
     const box = machine("box", ours, base + 1), hub = machine("hub", official, base + 2);
