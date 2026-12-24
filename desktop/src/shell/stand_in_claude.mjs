@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Stands in for the `claude` program in past_check.sh and web/check.sh, so that turns can run
 // without a model. It speaks as much of Claude Code's stream-json as the server listens to, and
-// takes three orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
-// does so once it is allowed, and "QUESTION" asks which color. No network, no other files.
+// takes four orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
+// does so once it is allowed, "QUESTION" asks which color, and "AGENT word" has an agent look for
+// the word for two seconds. No network, no other files.
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -46,7 +47,8 @@ if (args.includes("-p")) {
     const parts = typeof m.message.content === "string" ? [{ type: "text", text: m.message.content }] : m.message.content;
     const text = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
     const pictures = parts.filter((p) => p.type === "image").length;
-    const order = text.match(/WRITE (\S+) (\S+)/);
+    // The last one: what came before may be told along with it.
+    const order = [...text.matchAll(/WRITE (\S+) (\S+)/g)].pop();
     if (order) {
       const file_path = join(process.cwd(), basename(order[1]));
       const id = `toolu_${randomUUID()}`;
@@ -64,6 +66,19 @@ if (args.includes("-p")) {
     if (/QUESTION/.test(text)) {
       const got = await permission("AskUserQuestion", { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cool" }] }] });
       answer = `You chose ${Object.values(got.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`;
+    }
+    const agent = text.match(/AGENT (\S+)/);
+    if (agent) {
+      const tool_use_id = `toolu_${randomUUID()}`;
+      const task = { type: "system", task_id: randomUUID(), tool_use_id, session_id };
+      const prompt = `Look for the word ${agent[1]}.`;
+      say(message("assistant", [{ type: "tool_use", id: tool_use_id, name: "Agent", input: { description: `Look for ${agent[1]}`, prompt } }]));
+      say({ ...task, subtype: "task_started", uuid: randomUUID(), description: `Look for ${agent[1]}`, task_type: "local_agent", prompt });
+      say({ ...task, subtype: "task_progress", uuid: randomUUID(), description: "Reading note.txt", usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 }, last_tool_name: "Read" });
+      await new Promise((done) => setTimeout(done, 2000));
+      say({ ...task, subtype: "task_notification", uuid: randomUUID(), status: "completed", output_file: "", summary: `Look for ${agent[1]}`, usage: { total_tokens: 1, tool_uses: 1, duration_ms: 2000 } });
+      say(message("user", [{ type: "tool_result", tool_use_id, content: [{ type: "text", text: `Found ${agent[1]} once.` }] }]));
+      answer = "The agent is back.";
     }
     const words = answer ? answer : order ? `Wrote ${basename(order[1])}.` : `Saw ${pictures} picture${pictures === 1 ? "" : "s"}.`;
     say(message("assistant", [{ type: "text", text: words }]));
