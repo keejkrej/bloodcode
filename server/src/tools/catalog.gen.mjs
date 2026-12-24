@@ -11,7 +11,7 @@ export const offered = [
   "t3_thread_search", "t3_thread_configure", "t3_thread_organize", "t3_pending_request", "t3_queue", "t3_thread_launch",
   "t3_project_list", "t3_project_read", "t3_project_create", "t3_project_update", "t3_project_delete",
   "schedule_task", "list_scheduled_tasks", "delete_scheduled_task", "run_scheduled_task_now",
-  "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests", "list_thread_pull_requests",
+  "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests", "list_thread_pull_requests", "watch_pull_request", "unwatch_pull_request",
   "pull_request_read", "pull_request_list", "pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "pull_request_merge", "ci_logs", "ci_rerun",
   "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
 ];

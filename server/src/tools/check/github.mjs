@@ -160,7 +160,7 @@ export function startGitHub(socket, state) {
       if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(part)) return [200, "2026-01-02T00:00:00.0000000Z one\n2026-01-02T00:00:01.0000000Z two\n2026-01-02T00:00:02.0000000Z three\n"];
       if (method === "GET" && part.startsWith("actions/runs/900/jobs")) return [200, { total_count: 3, jobs: [["unit", 11, "failure"], ["lint", 12, "failure"], ["build", 13, "success"]].map(([name, id, conclusion]) => ({ id, name, conclusion, status: "completed", run_id: 900 })) }];
       if (method === "GET" && part.startsWith("actions/runs?")) return [200, { total_count: 0, workflow_runs: [] }];
-      if (method === "GET" && part.startsWith("stacks")) return [200, []];
+      if (method === "GET" && part.startsWith("stacks")) return [404, { message: "Not Found" }]; // a host without stacks
       if (method === "POST" && part === "pulls") {
         const made = pull(Math.max(...state.pulls.map((x) => x.number)) + 1, { head: state.branches?.(body.head) ?? state.pulls[0].headRefOid, base: state.pulls[0].baseRefOid, title: body.title, body: body.body, isDraft: body.draft === true, headRefName: body.head, baseRefName: body.base });
         state.pulls.push(made);

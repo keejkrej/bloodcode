@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { official, openLab } from "./lab.mjs";
 import { openForge } from "./forge.mjs";
+import { mcp } from "./mcp.mjs";
 import { changed, offered } from "../catalog.gen.mjs";
 import { check, finish, pause } from "../../../../tools/test-server.mjs";
 
@@ -30,7 +31,7 @@ async function ask(t3, port) {
       const before = lab.hub.sent().length;
       const r = await who.ask("tools/call", { name, arguments: input });
       const answer = r.result?.isError ? { failed: r.result.content[0].text, as: r.result._meta?.["website.effect/toolError"]?.tag } : r.result?.structuredContent ?? { refused: r.error?.message };
-      got[as] = JSON.parse(JSON.stringify({ answer, sent: lab.hub.sent().slice(before).map(([what, given]) => [what, given ?? null]) }).replaceAll(lab.root, "ROOT").replaceAll(lab.heads.five, "HEAD").replaceAll(lab.base, "BASE"));
+      got[as] = JSON.parse(JSON.stringify({ answer, sent: lab.hub.sent().slice(before).map(([what, given]) => [what, given ?? null]) }).replaceAll(lab.root, "ROOT").replace(/("headSha":")[0-9a-f]{40}/g, (all, key) => (all.includes(lab.heads.five) ? all : `${key}OTHER`)).replaceAll(lab.heads.five, "HEAD").replaceAll(lab.base, "BASE"));
       return answer;
     };
     const link = (input, as) => call(me, "link_pull_request", input, `link ${as}`);
@@ -57,6 +58,20 @@ async function ask(t3, port) {
     // Links made in one call share their moment only by chance, so their order is not compared.
     got.links.answer = { rows: all.pullRequests.map((l) => JSON.stringify(l)).sort(), chains: all.chains.length, next: all.nextCursor };
     await call(me, "list_thread_pull_requests", { states: ["merged"] }, "links by state");
+    const watch = (who, input, as, name = "watch") => call(who, `${name}_pull_request`, input, `${name} ${as}`);
+    await watch(me, { number: 7 }, "a merged one");
+    await watch(me, { number: 5 }, "one");
+    await watch(me, { number: 5, until: "merged" }, "longer");
+    await watch(me, { number: 5, until: "never" }, "for no reason");
+    got["what is watched"] = (await lab.read("me")).thread.pullRequests.filter((l) => l.watch).map((l) => [l.number, l.watch.until]);
+    await call(me, "t3_thread_organize", { action: "snooze", snoozedUntil: "2099-01-02T03:04:05.000Z" }, "snooze");
+    await watch(me, { number: 5 }, "while snoozed", "unwatch");
+    await call(me, "t3_thread_organize", { action: "unsnooze" }, "unsnooze");
+    await watch(me, { number: 5 }, "again", "unwatch");
+    await watch(me, { number: 99 }, "a missing one", "unwatch");
+    await watch(me, {}, "nothing");
+    await watch(careful, { threadId: "me", number: 5 }, "for a wider thread");
+    await watch(me, { threadId: "nope", number: 5 }, "for no thread");
     await call(me, "unlink_pull_requests", { states: ["merged"] }, "unlink by state");
     await call(me, "unlink_pull_request", { number: 5 }, "unlink");
     await call(me, "unlink_pull_request", { number: 5 }, "unlink again");
@@ -106,6 +121,15 @@ async function ask(t3, port) {
     await act("merge", { expectedHeadSha: lab.heads.five, method: "squash" }, "and fail");
     lab.hub.state.fail = undefined;
     await act("merge", { expectedHeadSha: lab.heads.five, method: "squash" }, "done");
+
+    // One that works for another thread hands its pull request back, so it cannot watch.
+    const task = await me.call("delegate_task", { title: "Child", task: "HOLD child" });
+    const child = mcp((await lab.given(task.childThreadId)).servers["t3-code"]);
+    got["tools of a child"] = (await child.ask("tools/list")).result.tools.map((t) => t.name).filter((n) => offered.includes(n));
+    await call(child, "watch_pull_request", { number: 5 }, "watch as a child");
+    await call(me, "watch_pull_request", { threadId: task.childThreadId, number: 5 }, "watch for a child");
+    await call(child, "link_pull_request", { number: 5 }, "link as a child");
+    lab.go("child");
 
     // From a branch to a pull request.
     const create = (who, input, as) => call(who, "pull_request_create", input, `create ${as}`);
