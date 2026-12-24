@@ -141,7 +141,7 @@ fn steer_run(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, c: J, m
     let provider_thread = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
     let message = message_record(c, id, run.str_or("id", ""), node, tx.now)
     emit(db, mut tx, id, "message.updated", about_run(run, node), message.clone())?
-    emit(db, mut tx, id, "turn-item.updated", about_run(run, node), user_item(message, run, provider_thread, turn.copy_at("id") ?? .Null, intent, tx.now))?
+    emit(db, mut tx, id, "turn-item.updated", about_run(run, node), user_item(message, run, provider_thread, turn.copy_at("id") ?? .Null, intent, tx.now, true))?
     let last = rows(db, "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_runs WHERE thread_id = ?", [.Text(id.clone())])?[0][0].int()
     record_effect(db, tx, id, "effect:${tx.command}:provider-turn.steer:${turn.str_or("id", "")}", obj([("type", .Str("provider-turn.steer")),
         ("providerSessionId", provider_thread.copy_at("providerSessionId") ?? .Null), ("providerThreadId", provider_thread.copy_at("id") ?? .Null),
@@ -177,7 +177,7 @@ fn message_record(c: J, id: str, run: str, node: str, now: str) -> J {
     m
 }
 
-fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: str) -> J {
+fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: str, awaiting_read: bool = false) -> J {
     let at: J = .Str(now.clone())
     let item = obj([
         ("id", .Str(user_item_id(message.str_or("id", "")))), ("threadId", message.copy_at("threadId") ?? .Null), ("runId", run.copy_at("id") ?? .Null),
@@ -199,8 +199,28 @@ fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: 
     item.set("text", message.copy_at("text") ?? .Str(""))
     if message.copy_at("context") is .Some(v) { item.set("context", v) }
     item.set("attachments", message.copy_at("attachments") ?? .Arr([]))
+    // Keep an outstanding receipt in the same transaction that submits the message. An answer to
+    // a runtime request can also be called a steer, but it does not go through the prompt channel.
+    if awaiting_read && !is_wake(message) {
+        item.set("status", .Str("pending"))
+        item.set("completedAt", .Null)
+    }
     if intent is "turn_start" | "queued_turn" && run.is_true("freshContext") { item.set("freshContext", .Bool(true)) }
     item
+}
+
+/// A receipt belongs to a particular delivery. A late one from a previous run must not take a
+/// message out of its new place in the queue, or change what the user did with it.
+fn pending_input(db: sqlite.Db, run: J, message: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    record(db, "turn_items", run.str_or("threadId", ""), "turn_item_id = ?2 AND run_id = ?3 AND type = 'user_message' AND status = 'pending'",
+        [.Text(user_item_id(message)), .Text(run.str_or("id", ""))])?
+}
+
+fn read_input(db: sqlite.Db, mut tx: Tx, run: J, message: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(item) = pending_input(db, run, message)? else { return }
+    let at = J.Str(tx.now.clone())
+    emit(db, mut tx, run.str_or("threadId", ""), "turn-item.updated", about_run(run, item.str_or("nodeId", "")),
+        with(item, [("status", .Str("completed")), ("completedAt", at.clone()), ("updatedAt", at)]))?
 }
 
 /// What an agent that reads its own messages gets instead of what other agents wrote: where to
@@ -272,12 +292,15 @@ fn send_to_provider(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, 
         let notes = turn_notes(db, thread, run, provider_thread, message)?
         prompt = with_context("$context${if context.len() > 0 && notes.len() > 0 { "\n\n" } else { "" }}$notes", prompt)
     }
+    let mid = message.str_or("id", "")
     tx.provider.push(.StartTurn(t3.core.StartTurn {
         thread_id: thread.str_or("id", ""), run_id: run.str_or("id", ""), instance_id: model.str_or("instanceId", ""), model: model.str_or("model", ""),
         options: (model.copy_at("options") ?? J.Arr([])).text(), cwd: thread_cwd(db, thread)?, prompt, images,
         runtime_mode: thread.str_or("runtimeMode", "full-access"), interaction_mode: thread.str_or("interactionMode", "default"), resume: native, resume_at: mark, fork,
         conversation: provider_thread.str_or("id", ""), title: thread.str_or("title", ""),
-        project_id: thread.str_or("projectId", ""), steer: if starts { "" } else { message.str_or("id", "") }
+        project_id: thread.str_or("projectId", ""), folder: folder_origin(thread), steer: if starts { "" } else { mid.clone() }
+        queued_message: if starts && pending_input(db, run, mid)?.is_some() { mid.clone() } else { "" }
+        tool_overrides: (thread.copy_at("toolOverrides") ?? J.Obj([])).text()
     }))
 }
 
@@ -312,14 +335,18 @@ fn complete_plan(db: sqlite.Db, mut tx: Tx, thread: J, ref: J) needs { sqlite.Ra
 
 const INPUT_LIMIT: u64 = 120000
 
+/// A stored message being put back. An opening prompt was already first in line.
+struct Returned { message: J = .Null, held: bool = false, first: bool = false }
+
 /// `message.dispatch`.
-/// `again` is the stored message when it gets a run although it was sent before: it always waits its turn.
-pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, again: J = .Null)
+pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, back: Returned = Returned {})
     needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let again = back.message.clone()
     let returns = !again.is_null()
     check_message(c)?
     let thread = live_thread(db, id)?
-    if !thread.lacks("archivedAt") { refuse("Thread $id is archived.")? }
+    if !returns && !thread.lacks("archivedAt") { refuse("Thread $id is archived.")? }
+    refuse_moved(thread)?
     if thread.get("lineage") is .Some(l) {
         if l.is_str("relationshipToParent", "subagent") && !thread.has("delegatedFrom") && (thread.path("forkedFrom", "type") is .Some(_)) && provider_owned(db, id)? {
             fail Refusal.Named { name: "OrchestratorSubagentThreadReadOnlyError",
@@ -335,8 +362,8 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, 
     if !returns && has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?", [.Text(message_id.clone())])? {
         refuse("Message $message_id already exists.")?
     }
-    bring_back(db, mut tx, mut thread, id)?
-    if thread.lacks("lastVisitedAt") {
+    if !returns { bring_back(db, mut tx, mut thread, id)? }
+    if !returns && thread.lacks("lastVisitedAt") {
         // From here on the thread can be unread. A run that ends in this same millisecond counts too.
         thread.set("lastVisitedAt", .Str(iso(tx.ms - 1)))
         emit(db, mut tx, id, "thread.metadata-updated", instance_of(thread), thread.clone())?
@@ -369,22 +396,10 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, 
     let deferred = !queue && mode.is_str("type", "defer_start")
     let running = active_run(db, id)?
     let missing = queue && running.is_none() && lacks_worktree(db, thread, id)?
-    let unmade = missing || worktree_unmade(db, thread, id)?
     let queued = records(db, "runs", id, "status = 'queued'", [])?
-    let from_client = !returns && c.is_str("createdBy", "user") && (c.is_str("creationSource", "web") || c.is_str("creationSource", "mobile")) && !c.has("scheduledTaskId")
-    let held = missing
-    // The answer to a question goes on without what the user holds back.
-    let answers = from_client && c.is_true("keepsQueueHold")
-    for q in queued {
-        if !q.is_true("queueHeld") || answers { continue }
-        if !from_client || unmade {
-            held = true
-            continue
-        }
-        let freed = q.clone()
-        freed.set("queueHeld", .Bool(false))
-        emit(db, mut tx, id, "run.updated", about_run(q, ""), move freed)?
-    }
+    // Only an explicit queue command can release held work. A separate message or the answer to
+    // a question may still run by itself.
+    let held = missing || back.held || (!c.is_true("keepsQueueHold") && queued.any({ q => q.is_true("queueHeld") }))
     let last = rows(db, "SELECT COALESCE(MAX(ordinal), 0) FROM orchestration_v2_projection_runs WHERE thread_id = ?", [.Text(id.clone())])?[0][0].int()
     let ordinal = last + 1
     let name = run_id(id, ordinal)
@@ -408,7 +423,7 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, 
         let top: i64 = 0
         for q in queued { top = std.num.max(top, q.int_at("queuePosition") ?? q.int_at("ordinal") ?? 0) }
         place = J.int(top + 1)
-        if returns { place = J.int(place_again(db, mut tx, id, again, queued)?) }
+        if returns { place = J.int(place_again(db, mut tx, id, back, queued)?) }
     }
     let at: J = .Str(tx.now.clone())
     let run = obj([("id", .Str(name.clone())), ("threadId", .Str(id.clone())), ("ordinal", J.int(ordinal)), ("providerInstanceId", .Str(instance.clone())),
@@ -451,7 +466,8 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, 
     if placed { emit(db, mut tx, id, "checkpoint-scope.created", about, root_scope(db, thread, run, tx.now)?)? }
     if !carry.item.is_null() { emit(db, mut tx, id, "turn-item.updated", about, carry.item.clone())? }
     let message = if returns { with(again, [("runId", .Str(name.clone())), ("nodeId", .Str(node.clone())), ("updatedAt", at.clone())]) } else { message_record(c, id, name, node, tx.now) }
-    if (queue || c.has("scheduledTaskId")) && !c.has("modelSelection") { message.set("followsThreadSelection", .Bool(true)) }
+    if returns { message.remove("followsThreadSelection") }
+    if (queue || c.has("scheduledTaskId")) && !held && !c.has("modelSelection") { message.set("followsThreadSelection", .Bool(true)) }
     emit(db, mut tx, id, "message.updated", about, message.clone())?
     if queue {
         if how is .Restart(running) { stop_run(db, mut tx, id, running, .Some("Stopped to send a new message"), .Null)? }
@@ -471,12 +487,17 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str, 
 }
 
 /// Where a message that comes back joins the queue: behind what was sent before it. The rest moves up.
-fn place_again(db: sqlite.Db, mut tx: Tx, id: str, message: J, queued: Vec<J>) -> i64 needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
-    let since = message.str_or("createdAt", "")
+fn place_again(db: sqlite.Db, mut tx: Tx, id: str, back: Returned, queued: Vec<J>) -> i64 needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let place: i64 = 1
     for q in queued {
-        let other = record(db, "messages", id, "message_id = ?2", [.Text(q.str_or("userMessageId", ""))])? ?? J.Null
-        if other.str_or("createdAt", "") <= since { place = std.num.max(place, (q.int_at("queuePosition") ?? q.int_at("ordinal") ?? 0) + 1) }
+        if back.first { break }
+        // Updating a message leaves its row in place, also when several arrived in one millisecond.
+        if has_rows(db, """
+            SELECT 1 FROM orchestration_v2_projection_messages a, orchestration_v2_projection_messages b
+            WHERE a.message_id = ? AND b.message_id = ? AND a.thread_id = b.thread_id AND a.rowid < b.rowid
+            """, [.Text(q.str_or("userMessageId", "")), .Text(back.message.str_or("id", ""))])? {
+            place = std.num.max(place, (q.int_at("queuePosition") ?? q.int_at("ordinal") ?? 0) + 1)
+        }
     }
     for q in queued {
         let at = q.int_at("queuePosition") ?? q.int_at("ordinal") ?? 0
@@ -488,41 +509,62 @@ fn place_again(db: sqlite.Db, mut tx: Tx, id: str, message: J, queued: Vec<J>) -
     place
 }
 
-/// A message was sent into a run that ended before the agent read it. It gets a run of its own, or,
-/// when the user stopped the run, a note that it was not delivered.
-fn requeue_steer(db: sqlite.Db, setup: Setup, mut tx: Tx, run: J, message_id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+/// A refusal means the agent never took this message. A lost receipt, on the other hand, may
+/// follow a successful action. Keep that message for the user to review before sending again.
+fn return_input(db: sqlite.Db, setup: Setup, mut tx: Tx, run: J, message_id: str, lost: str = "") needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let id = run.str_or("threadId", "")
     let name = run.str_or("id", "")
+    let first = run.is_str("userMessageId", message_id)
+    if first && lost.is_empty() { return }
     let message = record(db, "messages", id, "message_id = ?2", [.Text(message_id.clone())])? ?? J.Null
-    // It has its own run already.
-    if message.is_null() || !message.is_str("runId", name) || run.is_str("userMessageId", message_id) { return }
+    if message.is_null() || !message.is_str("runId", name) { return }
+    let item = pending_input(db, run, message_id)? ?? J.Null
+    // A server wake has its own rules for delivery and does not have a pending user item.
+    let wake = is_wake(message)
+    if item.is_null() && (!wake || first) { return }
+    let uncertain = !lost.is_empty() && !wake
     let launched = if message.path("notification", "source") is .Some(s) { !s.lacks("launchedThreadId") } else { false }
-    let stopped = is_stopping(db, name)?
-    if stopped && !launched {
+    let thread = read_thread(db, id)? ?? J.Null
+    if stop_reached(db, thread, run)? && !launched {
         // The news of finished work ends with the run it was for.
-        if !message.lacks("delegatedCompletion") || !message.lacks("notification") { return }
-        let item = record(db, "turn_items", id, "turn_item_id = ?2", [.Text(user_item_id(message_id))])? ?? J.Null
-        if item.is_null() { return }
+        if wake { return }
         let about = about_run(run, item.str_or("nodeId", ""))
         let at: J = .Str(tx.now.clone())
         emit(db, mut tx, id, "turn-item.updated", about, with(item, [("status", .Str("cancelled")), ("completedAt", at.clone()), ("updatedAt", at)]))?
-        emit(db, mut tx, id, "turn-item.updated", about, signal_item(run, "unread-steer:$message_id", "system_notice", "completed", "Steer delivery not confirmed",
-            "The agent did not confirm reading your steer before Stop. It may not have been delivered. Resend it if needed: \"${message.str_or("text", "")}\"",
+        emit(db, mut tx, id, "turn-item.updated", about, signal_item(run, "unread-steer:$message_id", "system_notice", "completed",
+            if first { "Message delivery not confirmed" } else { "Steer delivery not confirmed" },
+            "The agent did not confirm reading this message before Stop. Check its work before resending “${compact_line(message.str_or("text", ""), 120)}”.",
             item.copy_at("providerTurnId") ?? .Null, .Null, tx.now))?
         return
     }
-    // The thread already has the model that the message came with.
-    let model = (read_thread(db, id)? ?? J.Null).copy_at("modelSelection") ?? J.Null
-    if !model.is_str("instanceId", run.str_or("providerInstanceId", "")) { model = run.copy_at("modelSelection") ?? .Null }
+    // Later steers may have changed the thread's selection.
+    let model = run.copy_at("modelSelection") ?? J.Null
+    if !first {
+        let sent = parsed_rows(db, """
+            SELECT payload_json FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND effect_type = 'provider-turn.steer'
+              AND json_extract(payload_json, '$$.messageId') = ? ORDER BY rowid DESC LIMIT 1
+            """, [.Text(id.clone()), .Text(message_id.clone())])?
+        if sent.get_view(0) is .Some(effect) { if effect.copy_at("modelSelection") is .Some(wanted) { model = wanted } }
+    }
     let c = with(message, [("type", .Str("message.dispatch")), ("messageId", .Str(message_id.clone())), ("modelSelection", model),
         ("dispatchMode", obj([("type", .Str("queue_after_active"))]))])
+    if first {
+        for key in ["freshContext", "explicitQueue"] { if run.is_true(key) { c.set(key, .Bool(true)) } }
+    }
     let command = tx.command.clone()
     if command.is_empty() { tx.command = "command:steer-follow-up:$message_id" }
-    // A thread that was put away or deleted meanwhile takes no more messages.
-    dispatch_message(db, setup, mut tx, c, id, message) catch {
+    dispatch_message(db, setup, mut tx, c, id, Returned { message: message.clone(), held: uncertain, first }) catch {
         ReadError.Store { message } => fail ReadError.Store { message }
         ReadError.NotFound { thread_id } => fail ReadError.NotFound { thread_id }
-        _ => {}
+        _ => fail ReadError.Store { message: "Could not return an undelivered message to the queue." }
+    }
+    if uncertain {
+        hold_queue(db, mut tx, id)?
+        let notice = signal_item(run, "unconfirmed", "system_notice", "completed", "Message delivery not confirmed",
+            "$lost before the agent confirmed reading all messages. It may already have acted. Check the paused messages in the queue before resuming or removing them.",
+            .Null, .Null, tx.now)
+        notice.set("level", .Str("warning"))
+        emit(db, mut tx, id, "turn-item.updated", about_run(run, run.str_or("rootNodeId", "")), move notice)?
     }
     tx.command = command
 }
@@ -565,7 +607,7 @@ fn provider_owned(db: sqlite.Db, id: str) -> bool needs { sqlite.Raw } fails { R
 /// Starts the thread's next waiting run, if nothing runs and none is held back.
 pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let thread = read_thread(db, id)? ?? J.Null
-    if thread.is_null() || !thread.lacks("deletedAt") || !thread.lacks("archivedAt") || active_run(db, id)?.is_some() || owes_capture(db, id)? || worktree_unmade(db, thread, id)? || setup.closing { return }
+    if thread.is_null() || !thread.lacks("deletedAt") || !thread.lacks("archivedAt") || move_state(thread) is "pending" | "departing" | "departed" || active_run(db, id)?.is_some() || owes_capture(db, id)? || worktree_unmade(db, thread, id)? || setup.closing { return }
     let next: Option<J> = .None
     let all = waiting_runs(db, id)?
     let messages = all.map({ w => w.message.clone() })
@@ -639,9 +681,7 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
         if root.lacks("checkpointScopeId") { emit(db, mut tx, id, "node.updated", about, with(root, [("checkpointScopeId", .Str(root_scope_id(id)))]))? }
     }
     if !carry.item.is_null() { emit(db, mut tx, id, "turn-item.updated", about, carry.item.clone())? }
-    let turned = message.clone()
-    turned.set("createdAt", message.copy_at("createdAt") ?? .Null)
-    emit(db, mut tx, id, "turn-item.updated", about, user_item(turned, run, provider_thread, .Null, "queued_turn", tx.now))?
+    emit(db, mut tx, id, "turn-item.updated", about, user_item(message, run, provider_thread, .Null, "queued_turn", tx.now, true))?
     store_carry(db, mut tx, id, name, instance, carry.last)?
     announce_start(db, setup, mut tx, thread, run, provider_thread, message)?
 }
@@ -678,6 +718,7 @@ fn stop_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, given: Option<str>, stop
         if waited { end_preparation(db, mut tx, id, run, "interrupted", .Some(if given is .Some(words) { words.clone() } else { "Interrupted before provider start" }))? }
         end_records(db, mut tx, id, run, "run_attempts", "run-attempt.updated", "status IN ('pending', 'running')", "interrupted")?
         end_records(db, mut tx, id, run, "nodes", "node.updated", OPEN, "interrupted")?
+        return_input(db, Setup {}, mut tx, run, run.str_or("userMessageId", ""), "The run stopped")?
         let ended = run.clone()
         ended.set("status", .Str("interrupted"))
         ended.set("queuePosition", .Null)
@@ -749,7 +790,7 @@ fn answer_mode(db: sqlite.Db, id: str, asking: str) -> J needs { sqlite.Raw } fa
 
 /// `runtime-request.respond`.
 pub fn respond(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
-    let _ = live_thread(db, id)?
+    let thread = live_thread(db, id)?
     let name = c.str_or("requestId", "")
     let request = record(db, "runtime_requests", id, "runtime_request_id = ?2", [.Text(name.clone())])? ?? J.Null
     if request.is_null() { refuse("Runtime request $name was not found.")? }
@@ -765,6 +806,7 @@ pub fn respond(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { s
     }
     // The turn that asked is gone, so the answer goes as a message of its own.
     let by_message = how.is_str("type", "message") && !turned_down
+    if by_message { refuse_moved(thread)? }
     if c.len_at("attachmentsByQuestionId") > 0 { fail Refusal.Unsupported { message: "This server cannot attach files to an answer yet." } }
     let session = record(db, "provider_sessions", id, "provider_session_id = ?2", [.Text(how.str_or("providerSessionId", ""))])? ?? J.Null
     if how.is_str("type", "live") && session.is_null() { refuse("Provider session ${how.str_or("providerSessionId", "")} was not found.")? }

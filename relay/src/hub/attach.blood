@@ -1,5 +1,5 @@
 /// Machines: how they prove who they are, join and take their place.
-namespace relay.hub
+namespace relayd.hub
 
 /// No letters or digits that look alike.
 const CODE_LETTERS: str = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
@@ -113,7 +113,7 @@ fn Hub.heard(mut h: Hub, mut b: Book, m: u64, word: relay.Word) needs { std.sys.
         .Proof { signature } if step == .Proof => {
             if !relay.is_signed(h.conns[m].peer.key, relay.BY_MACHINE, h.conns[m].peer.about, "", signature) { h.refuse(m, .Proof); return }
             if b.machine(h.conns[m].peer.key) is .Some(k) { h.ready(mut b, m, k); return }
-            if h.conns[m].peer.wants != .Link { h.refuse(m, .Unknown); return }
+            if !h.settings.test_link || h.conns[m].peer.wants != .Link { h.refuse(m, .Unknown); return }
             if !h.has_room(b) { h.refuse(m, .Crowded); return }
             // One key waits once, with its latest code.
             let key = h.conns[m].peer.key.clone()
@@ -129,10 +129,18 @@ fn Hub.heard(mut h: Hub, mut b: Book, m: u64, word: relay.Word) needs { std.sys.
             h.conns[m].tunnel.say(.Linking { code: shown_code(code), page: "${h.settings.origin()}${h.settings.base()}/link", seconds: (LINK_MS / 1000).to_u64() })
         }
         .Answer { number, value, problem, wait } if step == .Ready => h.answered(mut b, m, number, value, problem, wait)
-        .Report { server } if step == .Ready => {
-            h.conns[m].peer.server = relay.tidy(server, 40)
-            if b.machine(h.conns[m].peer.key) is .Some(k) && b.machines[k].server != h.conns[m].peer.server {
+        .Events { open, news } if step == .Ready => h.events(b, m, open, news)
+        .Report { server, environment } if step == .Ready => {
+            let now_runs = relay.tidy(server, 40)
+            if now_runs != h.conns[m].peer.server { h.changed() }
+            h.conns[m].peer.server = now_runs
+            let k = b.machine(h.conns[m].peer.key) ?? return
+            // A server that is off has no number to tell, and is still the same one.
+            let number = if environment.is_empty() { b.machines[k].environment.clone() } else { relay.tidy(environment, 80) }
+            if b.machines[k].server != h.conns[m].peer.server || b.machines[k].environment != number {
+                if b.machines[k].environment != number || h.conns[m].peer.server.is_empty() { h.conns[m].peer.open_threads.clear(); h.changed() }
                 b.machines[k].server = h.conns[m].peer.server.clone()
+                b.machines[k].environment = number
                 // The disk is slow, and a machine may say this as often as it likes.
                 b.machines[k].unsaved = true
             }
@@ -161,6 +169,14 @@ fn Hub.ready(mut h: Hub, mut b: Book, m: u64, k: u64) needs { std.sys.Fs, std.sy
     if !h.conns[m].peer.system.is_empty() { b.machines[k].system = h.conns[m].peer.system.clone() }
     b.save(k)
     h.conns[m].tunnel.say(.Welcome { origin: h.settings.origin_of(b.machines[k].label) })
+    h.changed()
+    h.ask_to_forget(b)
+    h.release_waiting(b, m, k)
+}
+
+/// The tunnel may be online before the machine has applied the queued revocations.
+fn Hub.release_waiting(mut h: Hub, b: Book, m: u64, k: u64) {
+    if b.blocked(b.machines[k].key) { return }
     // Visitors who came while it was away.
     let host = h.settings.host_of(b.machines[k].label)
     for i in 0..h.conns.len() {
@@ -184,14 +200,32 @@ fn Hub.lose(mut h: Hub, m: u64) {
 fn Hub.machine_left(mut h: Hub, mut b: Book, m: u64) needs { std.sys.Fs, std.sys.Stdio } {
     h.lose(m)
     if h.conns[m].peer.step != .Ready { return }
+    h.changed()
     if b.machine(h.conns[m].peer.key) is .Some(k) { b.machines[k].seen_ms = h.now; b.save(k) }
-    for a in h.asks { if a.machine == h.conns[m].peer.key && h.find(a.conn) is .Some(i) { h.answer(i, Page { status: 502, body: message("The machine went away", "It left before it could answer. Try again in a moment.", h.settings.base()) }) } }
-    h.asks = h.asks.filter { a => a.machine != h.conns[m].peer.key }
+    for a in h.asks { if a.via == h.conns[m].id && h.find(a.conn) is .Some(i) { h.fail(i, 502, "refused", "The machine went away", "It left before it could answer. Try again in a moment.") } }
+    h.asks = h.asks.filter { a => a.via != h.conns[m].id }
 }
 
-/// Puts a question to a machine for the dashboard. The visitor waits for the answer.
+/// Tells whoever asked that it did not work: a person on a page, a program in JSON.
+fn Hub.fail(mut h: Hub, i: u64, status: u16, error: str, title: str, text: str) {
+    h.answer(i, if h.conns[i].app { trouble(status, error, "$title. $text") } else { Page { status, body: message(title, text, h.settings.base()) } })
+}
+
+/// Sends a question to a machine, signed for this one connection, and notes who waits for it.
+fn Hub.put(mut h: Hub, b: Book, m: u64, task: relay.Task, a: Asked) {
+    h.conns[m].peer.asked += 1
+    let number = h.conns[m].peer.asked
+    let signature = relay.sign(b.seed, relay.BY_RELAY, h.conns[m].peer.about, relay.ask_text(number, task))
+    h.conns[m].tunnel.say(.Ask { number, task: task.clone(), signature })
+    let asked = a.clone()
+    asked.via = h.conns[m].id
+    asked.number = number
+    h.asks.push(asked)
+}
+
+/// Puts a question to a machine for the dashboard or for a program. The visitor waits for the answer.
 fn Hub.ask(mut h: Hub, b: Book, i: u64, k: u64, session: str, purpose: Purpose, task: relay.Task, window: str = "") {
-    let m = h.online(b.machines[k].key) ?? { h.answer(i, Page { status: 503, body: message("The machine is not connected", "It may be asleep, switched off or without a network.", h.settings.base()) }); return }
+    let m = h.reachable(b, b.machines[k].key) ?? { h.fail(i, if h.conns[i].app { 409 } else { 503 }, "offline", "The machine is not connected", "It may be asleep, switched off or without a network."); return }
     let from = h.conns[i].from.clone()
     let ticket = match task { .Pair { ticket, .. } => ticket.clone(), _ => "" }
     if task is .Pair { .. } && ticket == "" {
@@ -201,31 +235,43 @@ fn Hub.ask(mut h: Hub, b: Book, i: u64, k: u64, session: str, purpose: Purpose, 
         h.waiting = h.waiting.filter { w => w.until_ms > now }
         let key = b.machines[k].key.clone()
         let many = h.waiting.filter { w => w.machine == key && (w.session == session || (from != "" && w.from == from)) }
-        if many.len() >= MAX_WAITING_DEVICES { h.answer(i, Page { status: 429, body: message("Too many devices wait", "Allow one of them at ${b.machines[k].title} and go on in its page, or try again in 10 minutes.", h.settings.base()) }); return }
+        if many.len() >= MAX_WAITING_DEVICES { h.fail(i, 429, "busy", "Too many devices wait", "Allow one of them at ${b.machines[k].title} and go on in its page, or try again in 10 minutes."); return }
     }
-    h.conns[m].peer.asked += 1
-    let number = h.conns[m].peer.asked
-    let signature = relay.sign(b.seed, relay.BY_RELAY, h.conns[m].peer.about, relay.ask_text(number, task))
-    h.conns[m].tunnel.say(.Ask { number, task: task.clone(), signature })
     h.conns[i].role = .Awaiting
     h.conns[i].until_ms = h.now + ASK_MS + 1000
-    h.asks.push(Asked { conn: h.conns[i].id, machine: b.machines[k].key.clone(), number, purpose, until_ms: h.now + ASK_MS, session: session.clone(), window: window.clone(), ticket, from })
+    h.put(b, m, task, Asked { conn: h.conns[i].id, machine: b.machines[k].key.clone(), number: 0, purpose, until_ms: h.now + ASK_MS, session: session.clone(), window: window.clone(), ticket, from })
 }
 
 fn Hub.answered(mut h: Hub, mut b: Book, m: u64, number: u64, value: str, problem: str, wait: Option<relay.Wait> = .None) needs { std.sys.Fs, std.sys.Stdio } {
     let key = h.conns[m].peer.key.clone()
-    let at = h.asks.find_index(|a| a.machine == key && a.number == number) ?? return
+    let at = h.asks.find_index(|a| a.via == h.conns[m].id && a.machine == key && a.number == number) ?? return
     let a = h.asks.try_remove(at) ?? return
+    if a.purpose == .Forget {
+        // Only a successful empty acknowledgement can release the machine.
+        if problem.is_empty() && value.is_empty() && wait is .None {
+            b.forgotten(a.session, key)
+            if !b.blocked(key) && b.machine(key) is .Some(k) && h.online(key) == .Some(m) {
+                h.changed()
+                h.release_waiting(b, m, k)
+            }
+        }
+        return
+    }
     let i = h.find(a.conn) ?? return
     let k = b.machine(key) ?? return
     let base = h.settings.base()
     // Whoever was signed out in the meantime gets nothing any more.
-    if b.sessions.find_index(|s| s.hash == a.session) is .None { h.answer(i, Page { status: 401, body: sign_in_page(base, h.settings.by_key(), "Please sign in first.") }); return }
-    if problem != "" { h.answer(i, Page { status: 502, body: message("${b.machines[k].title} said no", relay.tidy(problem, 300), base) }); return }
+    if a.purpose == .App { if b.active_device(a.session, h.now) is .None { h.answer(i, signed_out()); return } }
+    else if b.sessions.find_index(|s| s.hash == a.session && s.made_ms + SESSION_MS > h.now) is .None { h.answer(i, Page { status: 401, body: sign_in_page(base, h.settings.ways(), "Please sign in first.") }); return }
+    if problem != "" { h.fail(i, 502, "refused", "${b.machines[k].title} said no", relay.tidy(problem, 300)); return }
     if a.ticket != "" { h.waiting = h.waiting.filter { w => w.ticket != a.ticket } }
     if wait is .Some(w) {
         h.waiting.push(Waiting { machine: key.clone(), session: a.session.clone(), from: a.from.clone(), ticket: relay.tidy(w.ticket, 80), until_ms: h.now + WAITING_MS })
-        let verb = match a.purpose { .Open => "open", .Phone => "phone", .Join => "join", .Devices => return }
+        if a.purpose == .App {
+            h.answer(i, trouble(403, "waits", "${b.machines[k].title} asks first. Someone there has to allow this device.", ",\"number\":${json_str(relay.tidy(w.number, 12))},\"ticket\":${json_str(relay.tidy(w.ticket, 80))}"))
+            return
+        }
+        let verb = match a.purpose { .Open => "open", .Phone => "phone", .Join => "join", _ => return }
         h.answer(i, Page { status: 403, body: allow_page(base, b.machines[k], verb, relay.tidy(w.number, 12), relay.tidy(w.ticket, 80)) })
         return
     }
@@ -243,6 +289,12 @@ fn Hub.answered(mut h: Hub, mut b: Book, m: u64, number: u64, value: str, proble
             if !is_credential(value) { h.answer(i, Page { status: 502, body: message("The machine sent something odd", "Its answer was no pairing code.", base) }); return }
             h.answer(i, Page { body: onward_page(base, b.machines[w].title, join_url(h.settings.origin_of(b.machines[w].label), origin, b.machines[k].title, value)) })
         }
+        .App => {
+            if !is_credential(value) { h.answer(i, trouble(502, "refused", "The machine's answer was no code.")); return }
+            let ends = std.time.format_rfc3339(std.time.Timestamp { ns: (h.now + CONNECT_CODE_MS) / 1000 * 1_000_000_000 })
+            h.answer(i, json_page(200, "{\"url\":${json_str(origin)},\"environmentId\":${json_str(b.machines[k].environment)},\"code\":${json_str(value)},\"expiresAt\":${json_str(ends)}}"))
+        }
+        .Forget => ()
         .Devices => {
             let list: Vec<relay.Device> = std.json.decode<Vec<relay.Device>>(value) ?? { h.answer(i, Page { status: 502, body: message("The machine sent something odd", "Its answer was no list of devices.", base) }); return }
             h.answer(i, Page { body: devices_page(base, b.machines[k], list) })

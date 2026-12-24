@@ -1,0 +1,121 @@
+/// Which messages an opening needs alongside its visible turn items.
+namespace t3.orch
+
+// The expression index gives the first ordinal even if that item lies outside
+// the window. Unary + removes the column's TEXT affinity, so SQLite can
+// use both keys of the expression index instead of scanning the thread per message.
+const MESSAGE_ORDER: str = """
+        ORDER BY COALESCE((
+          SELECT min(i.ordinal) FROM orchestration_v2_projection_turn_items AS i INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+          WHERE i.thread_id = ?1 AND i.type IN ('user_message', 'assistant_message') AND json_valid(i.payload_json)
+            AND json_extract(i.payload_json, '$$.messageId') = +m.message_id
+        ), 9007199254740991), m.created_at ASC, m.message_id ASC
+    """
+
+/// A message, and whether an opening holds it whatever it shows: a finished helper's report and a
+/// workflow's script are read from elsewhere in a client.
+struct Spoken { id: str, run_id: str, always: bool, body: J }
+
+/// Messages in the order of the turn items that show them; the rest follow by age.
+fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
+    let sql = """
+        SELECT message_id, payload_json, COALESCE(run_id, ''),
+          json_extract(payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(payload_json, '$$.workflowScript') IS 1
+        FROM orchestration_v2_projection_messages AS m WHERE thread_id = ?1 AND KEPT
+        $MESSAGE_ORDER
+        """
+    kept_rows(db, thread_id, window, "messages", sql)?.map({ r =>
+        Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
+    })
+}
+
+fn message_keys(set: Map<str, bool>) -> sqlite.Val {
+    .Text(id_list(set.keys()))
+}
+
+/// With pruning, load bodies only once the final window is known. A long run
+/// can have hundreds of replies that took no part in that window.
+fn window_messages(db: sqlite.Db, projection: J, items: Vec<Row>, runs: Vec<J>, cohort: Cohort, prune: bool) -> Vec<J>
+    needs { sqlite.Raw } fails { ReadError } {
+    let thread = projection.copy_at("thread") ?? J.Null
+    let id = thread.str_or("id", "")
+    let named: Map<str, bool> = Map.new()
+    let shown: Map<str, bool> = Map.new()
+    for item in items {
+        if item.message_id != "" { named.insert(item.message_id.clone(), true) }
+        if item.run_id is .Some(run) { shown.insert(run.clone(), true) }
+    }
+    let live: Map<str, bool> = Map.new()
+    let newest: Option<J> = .None
+    for run in runs {
+        if run.str_or("status", "") is "queued" | "preparing" | "starting" | "running" | "waiting" {
+            live.insert(run.str_or("id", ""), true)
+            named.insert(run.str_or("userMessageId", ""), true)
+        }
+        let later = if newest is .Some(n) { (run.int_at("ordinal") ?? 0) > (n.int_at("ordinal") ?? 0) } else { true }
+        if later { newest = .Some(run.clone()) }
+    }
+    let replies = live.clone()
+    if newest is .Some(run) {
+        replies.insert(run.str_or("id", ""), true)
+        named.insert(run.str_or("userMessageId", ""), true)
+    }
+    if !prune {
+        let kept: Vec<J> = []
+        for m in read_messages(db, id, .Some(cohort.clone()))? {
+            if m.always || (named.lookup(m.id) ?? false) || (replies.lookup(m.run_id) ?? false) { kept.push(m.body.clone()) }
+        }
+        return kept
+    }
+    for provider in members(projection, "providerThreads") {
+        for task in members(provider, "pendingBackgroundTasks") {
+            if task.str_at("runId") is .Some(run) { replies.insert(run, true) }
+        }
+    }
+    for checkpoint in members(projection, "checkpoints") {
+        if checkpoint.str_at("runId") is .Some(run) { replies.insert(run, true) }
+    }
+    for handoff in members(projection, "contextHandoffs") {
+        if handoff.str_at("summaryMessageId") is .Some(summary) { named.insert(summary, true) }
+    }
+    for run in runs {
+        if run.path("delegatedCompletion", "delivery") is .Some(delivery) && delivery.str_at("messageId") is .Some(message) {
+            named.insert(message, true)
+        }
+        if shown.lookup(run.str_or("id", "")).is_some() { named.insert(run.str_or("userMessageId", ""), true) }
+    }
+    let first = is_subagent(thread) && thread.is_str("creationSource", "provider")
+    // Deduplicate ids before fetching any bodies. The run index also handles
+    // held inputs, runs without replies and background work outside this window.
+    let sql = """
+        WITH wanted(id) AS (
+          SELECT value FROM json_each(?2)
+          UNION
+          SELECT a.message_id FROM json_each(?3) AS live
+          CROSS JOIN orchestration_v2_projection_messages AS a INDEXED BY orchestration_v2_projection_messages_run_idx ON a.run_id = live.value
+          WHERE a.thread_id = ?1 AND (a.role = 'user' OR a.streaming = 1)
+          UNION
+          SELECT json_extract(r.payload_json, '$$.userMessageId') FROM json_each(?4) AS target
+          CROSS JOIN orchestration_v2_projection_runs AS r ON r.run_id = target.value WHERE r.thread_id = ?1
+          UNION
+          SELECT (SELECT a.message_id FROM orchestration_v2_projection_messages AS a INDEXED BY orchestration_v2_projection_messages_run_idx
+            WHERE a.run_id = target.value AND a.thread_id = ?1 AND a.role = 'assistant' AND a.streaming = 0
+            ORDER BY a.created_at DESC, a.message_id DESC LIMIT 1) FROM json_each(?4) AS target
+          UNION
+          SELECT a.message_id FROM json_each(?5) AS near
+          CROSS JOIN orchestration_v2_projection_messages AS a ON a.message_id = near.value
+          WHERE a.thread_id = ?1 AND (a.streaming = 1 OR (a.role = 'user' AND a.run_id IN (SELECT value FROM json_each(?4)))
+            OR json_extract(a.payload_json, '$$.workflowScript') IS 1)
+          UNION
+          SELECT (SELECT message_id FROM orchestration_v2_projection_messages INDEXED BY orchestration_v2_projection_messages_latest_user_idx
+            WHERE thread_id = ?1 AND role = 'user' ORDER BY updated_at DESC, message_id DESC LIMIT 1)
+          UNION
+          SELECT (SELECT message_id FROM orchestration_v2_projection_messages INDEXED BY orchestration_v2_projection_messages_thread_created_idx
+            WHERE thread_id = ?1 AND role = 'user' ORDER BY created_at, message_id LIMIT 1) WHERE ?6
+        )
+        SELECT m.payload_json FROM wanted CROSS JOIN orchestration_v2_projection_messages AS m ON m.message_id = wanted.id
+        WHERE m.thread_id = ?1 $MESSAGE_ORDER
+        """
+    let params: Vec<sqlite.Val> = [.Text(id), message_keys(named), message_keys(live), message_keys(replies), .Text(cohort.messages.clone()), .Int(if first { 1 } else { 0 })]
+    rows(db, sql, params)?.map({ r => J.Raw(r[0].text()) })
+}

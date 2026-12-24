@@ -6,9 +6,10 @@ root=$(cd "$(dirname "$0")/../../.." && pwd)
 mkdir -p "$1/driver/src"
 for part in server wire sqlite; do rm -rf "${1:?}/$part"; cp -Rp "$root/$part" "$1/"; done
 mkdir -p "$1/vendor"; rm -rf "$1/vendor/httpd"; cp -Rp "$root/vendor/httpd" "$1/vendor/"
+mkdir -p "$1/relay"; rm -rf "$1/relay/shared"; cp -Rp "$root/relay/shared" "$1/relay/"
 rm -rf "$1/server/schema/driver"
 cp "$root"/server/schema/driver/*.blood "$1/driver/src/"
-sed -E 's/members: \[[^]]*\]/members: ["vendor\/httpd", "wire", "sqlite", "server", "driver"]/' "$root/workspace.blood" > "$1/workspace.blood"
+sed -E 's/members: \[[^]]*\]/members: ["vendor\/httpd", "wire", "sqlite", "relay\/shared", "server", "driver"]/' "$root/workspace.blood" > "$1/workspace.blood"
 cat > "$1/driver/package.blood" <<'P'
 Package {
     name: "orch_driver"

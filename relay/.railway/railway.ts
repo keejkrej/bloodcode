@@ -7,7 +7,7 @@ const domain = "connect.example.com";
 export default defineRailway(() => {
   const data = volume("relay-data", { sizeMB: 512 });
   const relay = service("relay", {
-    build: { builder: "DOCKERFILE", dockerfilePath: "relay/Dockerfile", watchPatterns: ["relay/**", "wire/**", "tools/platforms/sysroot.sh", "package.lock"] },
+    build: { builder: "DOCKERFILE", dockerfilePath: "relay/Dockerfile", watchPatterns: ["relay/**", "wire/**", "transport/**", "tools/platforms/sysroot.sh", "tools/platforms/openssl.sh", "tools/platforms/cache.pl", "workspace.blood", "**/package.blood", "package.lock", "NOTICE.md", "vendor/httpd/LICENSE", "docs/licenses/OpenSSL.txt"] },
     healthcheck: "/-relay/health",
     healthcheckTimeout: 60,
     // Two relays would each know only some of the machines.
@@ -18,11 +18,11 @@ export default defineRailway(() => {
       PORT: "8080",
       RELAY_DOMAIN: domain,
       // Set these by hand in Railway; the file never holds their values.
-      RELAY_KEY: preserve(),
-      // To sign in with Railway instead, replace the line above with these three.
-      // RELAY_SIGNIN_ID: preserve(),
-      // RELAY_SIGNIN_SECRET: preserve(),
-      // RELAY_SETUP_CODE: preserve(),
+      RELAY_SIGNIN_ID: preserve(),
+      RELAY_SIGNIN_SECRET: preserve(),
+      RELAY_OWNER: preserve(),
+      RELAY_SESSION_SECRET: preserve(),
+      RELAY_MACHINES: preserve(),
     },
   });
   return project("homeport", { resources: [relay, data] });

@@ -17,7 +17,7 @@ const WHEN = "2026-01-02T00:00:00Z";
 export async function openForge(binary, port) {
   const heads = {};
   let at, app, base, PATH;
-  const git = (folder, ...args) => execFileSync("/usr/bin/git", ["-C", folder, ...args], { encoding: "utf8", env: { PATH, HOME: at("user") }, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  const git = (folder, ...args) => execFileSync("/usr/bin/git", ["-C", folder, ...args], { encoding: "utf8", env: { PATH, HOME: at("user"), GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1" }, stdio: ["ignore", "pipe", "ignore"] }).trim();
   const commit = (folder, name, text, message) => { fs.writeFileSync(path.join(folder, name), text); git(folder, "add", "-A"); git(folder, "commit", "-q", "-m", message); return git(folder, "rev-parse", "HEAD"); };
 
   let hub;
@@ -30,14 +30,16 @@ export async function openForge(binary, port) {
     // A login shell would otherwise put this machine's own programs first.
     for (const name of [".profile", ".zprofile", ".bash_profile"]) fs.writeFileSync(at("user", name), `PATH='${PATH}'\nexport PATH\n`);
     fs.writeFileSync(at("user", ".gitconfig"), `[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n[url "file://${at("acme")}.git"]\n\tpushInsteadOf = https://github.com/acme/app.git\n\tpushInsteadOf = https://github.com/acme/app\n`);
-    execFileSync("/usr/bin/git", ["init", "-q", "--bare", "-b", "main", at("acme.git")]);
+    git(root, "clone", "-q", "--bare", app, at("acme.git"));
     git(app, "remote", "add", "origin", "https://github.com/acme/app.git");
-    git(app, "push", "-q", "-u", "origin", "HEAD:main");
+    git(app, "update-ref", "refs/remotes/origin/main", "HEAD");
+    git(app, "branch", "--set-upstream-to=origin/main", "main");
     git(app, "remote", "set-head", "origin", "main");
     base = git(app, "rev-parse", "HEAD");
     git(app, "checkout", "-q", "--detach", base);
     heads.five = commit(app, "a.txt", "a\nfive\n", "Work on five");
-    git(app, "push", "-q", "origin", "HEAD:refs/heads/fix-five");
+    git(at("acme.git"), "fetch", "-q", app, "HEAD:refs/heads/fix-five");
+    git(app, "update-ref", "refs/remotes/origin/fix-five", "HEAD");
     git(app, "checkout", "-q", "main");
     for (const branch of ["add-thing", "add-more"]) {
       git(app, "worktree", "add", "-q", "-b", branch, at(branch), "main");

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the `t3` server for another machine. usage: build.sh linux-x64|linux-arm64|windows-x64 [OUT_FILE [driver]]
+# Builds the `bloodcode` server for another machine. usage: build.sh linux-x64|linux-arm64|windows-x64 [OUT_FILE [driver|release]]
 # With `driver` it builds what server/schema/driver/check.sh runs instead of the server.
 # The result is one program that needs nothing else on the target: static on Linux, and on Windows
 # with only libraries that Windows itself has.
@@ -12,9 +12,9 @@ case "$target" in
     linux-x64) arch=x86_64 ;;
     linux-arm64) arch=aarch64 ;;
     windows-x64) arch=x86_64 ;;
-    *) echo "usage: build.sh linux-x64|linux-arm64|windows-x64 [OUT_FILE [driver]]" >&2; exit 2 ;;
+    *) echo "usage: build.sh linux-x64|linux-arm64|windows-x64 [OUT_FILE [driver|release]]" >&2; exit 2 ;;
 esac
-case "$target" in windows-*) name=t3.exe; linker=lld-link ;; *) name=t3; linker=ld.lld ;; esac
+case "$target" in windows-*) name=bloodcode.exe; linker=lld-link ;; *) name=bloodcode; linker=ld.lld ;; esac
 out=${2:-$root/out/$target/$name}
 case "$out" in /*) ;; *) out=$(pwd)/$out ;; esac
 if [ -z "${BLOOD_CC:-}" ]; then
@@ -39,6 +39,7 @@ cd "$root"
 if [ "${3:-}" = driver ]; then
     "$root/server/schema/driver/build.sh" "$root/out/driver-$target" "$out" --target "$triple"
 else
-    blood --db "${BLOODCODE_DB:-$root/.blood/store-$target}" build server --target "$triple" -o "$out"
+    case "${3:-}" in release) mode=--release ;; "") mode= ;; *) echo "build: expected driver or release" >&2; exit 2 ;; esac
+    blood --db "${BLOODCODE_DB:-$root/.blood/store-$target}" build server $mode --target "$triple" -o "$out"
 fi
 echo "$out"

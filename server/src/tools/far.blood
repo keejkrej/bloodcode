@@ -1,0 +1,160 @@
+/// Calls that an agent here makes on a linked machine, by naming its environment. The caller is
+/// checked here as for the same call at home; the other machine then holds the call to its link and
+/// to the modes that go with it.
+namespace t3.tools
+
+/// The tools whose `environmentId` says where to run. Others name a machine for a reason of their own.
+fn goes_far(tool: str) -> bool { !(tool is "t3_environment_link" | "t3_environment_unlink" | "t3_thread_handoff" | "delegate_task") }
+
+/// Whether a tool changes something there.
+fn changes_there(tool: str, input: t3.orch.J) -> bool {
+    is_change(tool, input) || needs_full_access(tool)
+}
+
+/// Projects and settings of a machine are for an agent that may do everything.
+fn needs_full_access(tool: str) -> bool { tool is "t3_project_create" | "t3_project_update" | "t3_project_delete" | "t3_environment_preferences_update" }
+
+const FULL_ACCESS: str = "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client."
+
+/// Why a link may not be used by work that itself came over one: the other machine would see this
+/// machine's link and not that one, and could not hold it to its limits.
+fn check_may_link(me: t3.orch.J, what: str) fails { Failure } {
+    t3.orch.check_not_linked(me, what) catch { t3.orch.Denied { code, message } => fail wrong(code, message) }
+}
+
+fn check_link_project(peers: t3.peers.Peers, me: t3.orch.J) fails { Failure } {
+    // A preference can change again. A follower must not mistake it for a revoked credential.
+    if !peers.allows(me.str_or("projectId", "")) { fail wrong("orchestration_error", "Linked environments are turned off for this project.") }
+}
+fn check_full_access(me: t3.orch.J) fails { Failure } {
+    t3.orch.check_full(me, FULL_ACCESS, "change projects or environment settings") catch { t3.orch.Denied { code, message } => fail wrong(code, message) }
+}
+
+/// How long an agent is still told of the end of a thread it launched on another machine.
+const NOTICE_MS: i64 = 86_400_000
+
+const OUR_LINKS: str = "use this environment's links"
+
+fn far_failure(e: t3.peers.Refused) -> Failure { wrong(e.code, e.message) }
+fn link_failure(e: t3.peers.LinkError) -> Failure { wrong("orchestration_error", e.message) }
+
+/// Refuses a mode wider than a link's access here already. The other machine would refuse it as wider
+/// than the parent's, which misleads when the parent may do more. It explains the rest itself.
+fn check_link_mode(peers: t3.peers.Peers, environment: str, wanted: Option<str>) needs { sqlite.Raw, std.sys.Clock } fails { Failure } {
+    let mode = wanted ?? return
+    if t3.orch.runtime_rank(mode) > 3 { return }
+    let found = peers.get(environment) catch { e => fail link_failure(e) }
+    let link = found ?? return
+    if link.expired(t3.config.now_ms()) || link.access == "read-only" || t3.orch.runtime_rank(mode) <= t3.orch.runtime_rank(link.access) { return }
+    fail wrong("runtime_mode_escalation_denied", "Linked environment \"${link.label}\" was linked with ${link.access} access, so work there cannot run in $mode. Omit runtimeMode to run it at a mode up to ${link.access}, or link it again with broader access.")
+}
+
+/// A caller's own key. All callers here reach the other machine as one link, where two that chose the
+/// same key would get each other's results.
+fn far_key(who: str, key: str) -> str { "fwd:${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("$who\n$key")))}" }
+
+/// Sends a call for a thread here. `me` is that thread, whose modes go with it.
+fn Desk.forward(d: Desk, me: t3.orch.J, tool: str, given: t3.orch.J, environment: str) -> t3.orch.J
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let (said, _) = send_there(d.areas.peers, d.voice(me), tool, given, environment)?
+    said
+}
+
+/// Runs a tool on the linked machine that the call names.
+fn far_call(d: Desk, tool: str, input: t3.orch.J, environment: str) -> t3.orch.J
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let me = if changes_there(tool, input) { d.at_work()? } else { d.me()? }
+    if needs_full_access(tool) { check_full_access(me)? }
+    match tool {
+        "t3_thread_launch" => { let _ = child_modes(me, input)? }
+        "t3_thread_wait" => return far_wait(d, me, input, environment)?
+        "t3_thread_read" => if input.lacks("afterPosition") && input.lacks("beforePosition") {
+            // An older machine reads such a call from the thread's beginning.
+            let newest = input.clone()
+            newest.set("beforePosition", t3.orch.J.int(9_007_199_254_740_991))
+            let said: Result<t3.orch.J, Failure> = try d.forward(me, tool, newest, environment)
+            match said {
+                .Ok(v) => return shown_groups(d, v.clone())
+                .Err(e) => if !(e.code == "invalid_request" && e.message.starts_with("Invalid parameters for tool 't3_thread_read': Unknown argument") && e.message.contains("\"beforePosition\"")) { fail e.clone() }
+            }
+        }
+        _ => {}
+    }
+    let said = d.forward(me, tool, input, environment)?
+    match tool {
+        "t3_thread_list" | "t3_thread_read" => shown_groups(d, said)
+        "t3_thread_send" => follow_up(d, me, environment, input, said)?
+        "t3_thread_launch" => {
+            if input.is_true("notifyOnCompletion") && !said.lacks("runId") {
+                d.areas.peers.expect(t3.peers.Awaited { environment: environment.clone(), thread: said.str_or("threadId", ""), run: said.str_or("runId", ""), link: said.str_or("link", said.str_or("threadId", "")), caller: d.caller.thread.clone(), until: t3.config.now_ms() + NOTICE_MS })
+            }
+            said
+        }
+        _ => said
+    }
+}
+
+/// Waits there. A call that waits takes one of the places for that here too.
+fn far_wait(d: Desk, me: t3.orch.J, input: t3.orch.J, environment: str) -> t3.orch.J
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let ms = wait_time(input.int_at("timeoutMs") ?? WAIT_MS)?
+    let until = d.begin_wait(ms)
+    let there = input.clone()
+    there.set("timeoutMs", t3.orch.J.int(if until > 0 { ms } else { 1i64 }))
+    let said: Result<t3.orch.J, Failure> = try d.forward(me, "t3_thread_wait", there, environment)
+    d.end_wait(until)
+    said?
+}
+
+/// Groups of threads are a setting here, wherever the threads are.
+fn shown_groups(d: Desk, said: t3.orch.J) -> t3.orch.J needs { std.sys.Fs } {
+    if d.home.settings().is_true("threadGroupsEnabled") { return said.clone() }
+    let out = said.clone()
+    if out.copy_at("thread") is .Some(thread) { thread.remove("group"); out.set("thread", thread) }
+    if out.copy_at("threads") is .Some(.Arr(all)) {
+        let rows: Vec<t3.orch.J> = []
+        for t in all { let row = t.clone(); row.remove("group"); rows.push(row) }
+        out.set("threads", .Arr(rows))
+    }
+    out
+}
+
+/// `t3_environment_links`.
+fn environment_links(d: Desk) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let me = d.me()?
+    check_may_link(me, OUR_LINKS)?
+    check_link_project(d.areas.peers, me)?
+    let listed = d.areas.peers.list() catch { e => fail link_failure(e) }
+    let links: Vec<t3.orch.J> = []
+    for (link, status) in listed {
+        let row = picked(link.json(), ["environmentId", "label"])
+        row.set("status", .Str(status.clone()))
+        for key in ["access", "expiresAt", "lastError"] { row.set(key, field(link.json(), key)) }
+        links.push(row)
+    }
+    t3.orch.obj([("environmentId", .Str(d.home.environment.clone())), ("links", .Arr(links)), ("notListed", .Str("Not listed: not linked yet. Call t3_environment_link with a hint from the user's words."))])
+}
+
+/// `t3_environment_unlink`.
+fn environment_unlink(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let me = d.at_work()?
+    check_may_link(me, "change projects or environment settings")?
+    check_full_access(me)?
+    let id = input.str_or("environmentId", "")
+    let (removed, ended) = d.areas.peers.unlink(id) catch { e => fail link_failure(e) }
+    t3.orch.obj([("environmentId", .Str(id)), ("removed", .Bool(removed)), ("endedThere", .Bool(ended))])
+}
+
+test "a key of one caller is not another's on the other machine" {
+    assert far_key("a", "k") == far_key("a", "k") && far_key("a", "k") != far_key("b", "k") && far_key("a", "k").len() == 68
+}
+
+test "what a call changes on another machine is known here" {
+    let no = t3.orch.J.stored("{}")
+    for tool in ["t3_thread_send", "t3_thread_interrupt", "t3_thread_launch", "t3_thread_update", "t3_project_delete", "delete_scheduled_task", "pull_request_merge"] { assert changes_there(tool, no) }
+    for tool in ["t3_thread_read", "t3_thread_list", "t3_thread_wait", "t3_project_list", "t3_environment_read", "list_scheduled_tasks", "orchestrator_capabilities"] { assert !changes_there(tool, no) }
+    assert !goes_far("t3_environment_unlink") && !goes_far("t3_thread_handoff") && goes_far("t3_thread_read")
+}

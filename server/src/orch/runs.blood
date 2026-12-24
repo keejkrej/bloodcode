@@ -290,6 +290,11 @@ fn write_usage(db: sqlite.Db, mut tx: Tx, t: Turn, data: str) needs { sqlite.Raw
     emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), move next)?
 }
 
+/// The provider never took the prompt of this turn, so it may be sent once more.
+fn note_dropped(db: sqlite.Db, mut tx: Tx, t: Turn) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), with(last_turn(db, t.id, t.run)?, [("promptDropped", .Bool(true))]))?
+}
+
 /// Notes where the turn ends in the provider's conversation. A rewound conversation has moved on
 /// from the place it was taken back to.
 fn write_mark(db: sqlite.Db, mut tx: Tx, t: Turn, native: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
@@ -363,7 +368,8 @@ fn finish_as(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, re
             emit(db, mut tx, t.id, "subagent.updated", t.about(a.str_or("id", "")), move ended)?
         }
         end_records(db, mut tx, t.id, t.run, "nodes", "node.updated", "$OPEN AND kind <> 'root_turn' AND node_id NOT IN ($STILL_ASKED)", status)?
-        end_records(db, mut tx, t.id, t.run, "turn_items", "turn-item.updated", "$OPEN AND COALESCE(node_id, '') NOT IN ($STILL_ASKED)", status)?
+        // A provider can report a declined steer just after it reports the end of the turn.
+        end_records(db, mut tx, t.id, t.run, "turn_items", "turn-item.updated", "$OPEN AND type <> 'user_message' AND COALESCE(node_id, '') NOT IN ($STILL_ASKED)", status)?
     }
     if status == "failed" && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND run_id = ? AND type = 'error' AND status = 'failed'",
         [.Text(t.id.clone()), .Text(t.run_id.clone())])? {
@@ -397,12 +403,7 @@ fn finish_as(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, re
     if status == "failed" {
         owe_retry(db, mut tx, t.id, t.run_id)?
         // What waits was written for a turn that worked; the user decides what happens to it.
-        for q in records(db, "runs", t.id, "status = 'queued'", [])? {
-            if q.is_true("queueHeld") { continue }
-            let held = q.clone()
-            held.set("queueHeld", .Bool(true))
-            emit(db, mut tx, t.id, "run.updated", about_run(q, ""), move held)?
-        }
+        hold_queue(db, mut tx, t.id)?
     }
 }
 
@@ -431,7 +432,13 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
     let .Some(t) = turn_of(db, e.thread_id, e.run_id)? else { return }
     if !t.thread.lacks("deletedAt") { return }
     let state = t.run.str_or("status", "")
-    if e.kind is .SteerDeclined { message_id } { return requeue_steer(db, setup, mut tx, t.run, message_id)? }
+    if state == "queued" || state == "preparing" || state == "rolled_back" { return }
+    if e.kind is .SteerDeclined { message_id } { return return_input(db, setup, mut tx, t.run, message_id)? }
+    if e.kind is .MessageUnconfirmed { message_id } { return return_input(db, setup, mut tx, t.run, message_id, "The provider stopped responding")? }
+    if e.kind is .MessageRead { message_id } {
+        if state == "starting" && pending_input(db, t.run, message_id)?.is_some() { begin_run(db, setup, mut tx, mut t, .None)? }
+        return read_input(db, mut tx, t.run, message_id)?
+    }
     if state is "interrupted" | "cancelled" | "rolled_back" {
         if e.kind is .Exited { .. } { end_session(db, mut tx, t)? }
         // Stopped before the provider took it up, or already settled: only what is still open may end.
@@ -443,17 +450,16 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
         return
     }
     let over = is_over(state)
-    if state == "queued" || state == "preparing" { return }
     if e.kind is .ForkFailed { message } {
         if state == "starting" { fork_as_text(db, setup, mut tx, t.thread, t.run, t.owner, message)? }
         return
     }
     if state == "starting" && !(e.kind is .Exited { .. }) {
         begin_run(db, setup, mut tx, mut t, if e.kind is .SessionStarted { native_id } { .Some(native_id.clone()) } else { .None })?
-        if !t.run.lacks(ORIGIN) && fails_at_once(e.kind) {
-            let turn = last_turn(db, t.id, t.run)?
-            emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), with(turn, [("promptDropped", .Bool(true))]))?
-        }
+        if !t.run.lacks(ORIGIN) && fails_at_once(e.kind) { note_dropped(db, mut tx, t)? }
+    } else if !over && t.driver == "codex" && !t.run.lacks(ORIGIN) && fails_at_once(e.kind) {
+        // Codex opened its conversation but refused the turn: it never gave the turn a name.
+        if (last_turn(db, t.id, t.run)?.copy_at("nativeTurnRef") ?? J.Null).is_str("strength", "weak") { note_dropped(db, mut tx, t)? }
     } else if e.kind is .SessionStarted { native_id } {
         let same = if t.owner.get("nativeThreadRef") is .Some(r) { r.is_str("nativeId", native_id) } else { false }
         if !same {
@@ -463,6 +469,17 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
             emit(db, mut tx, t.id, "provider-thread.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move owner)?
             finish_fork(db, mut tx, t.run, native_ref(t.driver, native_id))?
             note_told(db, mut tx, setup, t.thread, t.run, t.owner, native_id)?
+        }
+    }
+    // Older agents may only report a result. It covers the opening prompt, never a later steer.
+    if !over && e.kind is .TurnCompleted | .TurnInterrupted | .TurnFailed { .. } | .Exited { .. } {
+        let mid = t.run.str_or("userMessageId", "")
+        if e.kind is .TurnCompleted { read_input(db, mut tx, t.run, mid)? }
+        else { return_input(db, setup, mut tx, t.run, mid, "The turn ended")? }
+        if is_stopping(db, t.run_id)? || e.kind is .Exited { .. } {
+            for item in records(db, "turn_items", t.id, "run_id = ?2 AND type = 'user_message' AND status = 'pending'", [.Text(t.run_id.clone())])? {
+                return_input(db, setup, mut tx, t.run, item.str_or("messageId", ""), "The turn ended")?
+            }
         }
     }
     match e.kind {
@@ -481,7 +498,7 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
         .TurnMark { native_id } => write_mark(db, mut tx, t, native_id)?
         .TurnCompleted => if over { close_text(db, mut tx, mut s, t, "completed")? } else { finish_run(db, mut tx, mut s, t, "completed", "")? }
         .TurnInterrupted => if over { close_text(db, mut tx, mut s, t, "interrupted")? } else { finish_run(db, mut tx, mut s, t, "interrupted", if s.forced == t.run_id { FORCED } else { "" })? }
-        .ForkFailed { .. } | .SteerDeclined { .. } => {}
+        .ForkFailed { .. } | .SteerDeclined { .. } | .MessageRead { .. } | .MessageUnconfirmed { .. } => {}
         .TurnFailed { message } => if over { close_text(db, mut tx, mut s, t, "failed")? } else { finish_run(db, mut tx, mut s, t, "failed", message)? }
         .Exited { code } => {
             if !over && state != "starting" { finish_run(db, mut tx, mut s, t, "failed", "The provider process ended unexpectedly (exit code $code).")? }

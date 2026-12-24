@@ -8,7 +8,7 @@ against our own server (`out/t3`), and on 2026-12-23 against the official one, 0
 ```sh
 . tools/dev-env.sh f2
 blood build desktop -o out/t3desktop
-out/t3desktop --t3 T3_PROGRAM --port 48880                  # the app, on $T3CODE_HOME
+out/t3desktop --t3 T3_PROGRAM --port 48880                  # the app, on $BLOODCODE_HOME
 out/t3desktop --headless-render home.png --state home       # one demo screen; --states lists them
 desktop/src/shell/shots.sh                                  # all of them, dark and light, to out/shots
 out/t3desktop --self-test out/live                          # clicks through a real window, demo data, 4 s
@@ -22,7 +22,7 @@ desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past    
 desktop/src/shell/preview_check.sh out/t3desktop 48909 out/preview               # the browser panel and a test page, 30 s
 desktop/src/shell/voice_check.sh out/t3desktop out/voice                         # dictation, reading aloud; silent, 10 s
 node desktop/src/shell/fleet_check.mjs out/t3desktop T3_PROGRAM OFFICIAL_T3 48866 out/fleet   # three machines, no model, 40 s; `connect` at the end: through a link, 15 s
-desktop/bundle                                              # out/T3 Code (Blood).app
+desktop/bundle                                              # out/Bloodcode.app
 ```
 
 No check shows its window: with any `--*-test` flag `native_quiet.m` keeps the app out of the Dock and

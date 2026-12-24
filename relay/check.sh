@@ -2,7 +2,7 @@
 # Runs the relay's checks side by side. Everything stays on this machine: a stand-in for the
 # sign-in service, fresh homes, generated keys, and no real provider.
 # usage: relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]
-#   T3_RELAY     default out/t3-relay  (blood build relay.main --dev -o out/t3-relay)
+#   T3_RELAY     default out/t3-relay  (blood build relayd.main --dev -o out/t3-relay)
 #   T3           default out/t3, with its web client in out/client (web/build out/client)
 #   OFFICIAL_T3  a downloaded official `t3`; without one, and without Chrome, those checks are left out
 set -eu
@@ -16,8 +16,15 @@ run() { # NAME COMMAND...
     name=$1; shift; names="$names $name"
     ( if "$@" >"$logs/$name" 2>&1; then echo ok; else echo failed; fi >"$logs/$name.end" ) &
 }
+run context node relay/check/context.mjs
 run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
+run oidc node relay/check/oidc.mjs "$relay"
+run app node relay/check/app.mjs "$relay"
+run feed node relay/check/feed.mjs "$relay"
+run browser node relay/check/browser.mjs "$relay" "$t3"
+run integrated node relay/check/integrated.mjs "$relay" "$t3"
+run provision node relay/check/provision.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
 run programs node relay/check/programs.mjs "$relay"
 run crowd node relay/check/crowd.mjs "$relay"
@@ -31,7 +38,9 @@ if [ -n "$official" ]; then
     if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then run window node relay/check/window.mjs "$relay" "$official"; fi
 fi
 wait
-# Alone, because it measures.
+# Give the large transfers a steady load while measuring delivery times.
+run embedded node relay/check/chat.mjs "$relay" "$t3" --embedded
+wait
 run load node relay/check/load.mjs "$relay"
 wait
 run far node relay/check/far.mjs "$relay"

@@ -5,7 +5,9 @@
 // usage: KEY_FILE=FILE [RESTART='command that restarts the relay'] node relay/check/online.mjs T3_RELAY T3 https://NAME
 //   SPEED=1 measures only how fast it is, and prints what both programs counted, one line a second: how much
 //   is on the way and may be, what the way takes, and what long transfers waited for. The relay counts when
-//   it runs with RELAY_TRACE=1, and only the owner sees it. Transfers take a few minutes at 10 Mbit/s.
+//   it runs with RELAY_TRACE=1, and only the owner sees it. Transfers take a few minutes at 10 Mbit/s. Then
+//   it also sends plain bytes to the relay and back without a machine. Machine and visitor share this
+//   computer's line here, so "both at once" of these is the most that a transfer through a machine can get.
 //   KEY_FILE holds RELAY_KEY. SOAK=SECONDS keeps a socket open that long and counts the breaks.
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -21,6 +23,30 @@ const KEY = fs.readFileSync(process.env.KEY_FILE, "utf8").trim();
 const middle = (list, q = 0.5) => [...list].sort((a, b) => a - b)[Math.floor((list.length - 1) * q)];
 const said = [];
 
+// ---- whatever happens, no machine stays behind: the relay would take no other ----
+const me = new Browser();
+let label;
+const tidy = async () => {
+  await me.open(`${home}/signin`, { form: { key: KEY } });
+  const left = (await me.open(`${home}/`)).body.match(/machines\/(trial-\w+)"/)?.[1];
+  if (left) await me.open(`${home}/machines/${left}/remove`, { form: { sure: "yes" } });
+  return left;
+};
+let died = false;
+const die = async (why) => {
+  if (died) return;
+  died = true;
+  check("the check gets to its end", false, why?.stack ?? String(why));
+  console.log(`     ${await tidy().then((left) => (left ? `removed ${left}` : "no machine was left"), (e) => `could not remove the machine: ${e.message}`)}`);
+  await finish();
+};
+process.on("uncaughtException", die);
+process.on("unhandledRejection", die);
+for (const s of ["SIGINT", "SIGTERM"]) { process.removeAllListeners(s); process.once(s, () => die(s)); }
+const old = await tidy();
+if (old) console.log(`     removed ${old}, which an earlier run left behind`);
+me.jar?.clear?.();
+
 // ---- a stranger, before anything is linked ----
 const stranger = new Browser();
 const front = await stranger.open(`${origin}/`);
@@ -33,13 +59,12 @@ check("a wrong key is refused", wrong.status === 403 && !wrong.headers["set-cook
 const foreign = await stranger.open(`${home}/signin`, { form: { key: KEY }, from: "https://example.com", follow: false });
 check("another site cannot send even the right one", foreign.status === 403 && !foreign.headers["set-cookie"], foreign.status);
 
-const me = new Browser();
 const right = await me.open(`${home}/signin`, { form: { key: KEY }, follow: false });
 check("the key opens the dashboard", right.status === 303 && (await me.open(`${home}/`)).body.includes("Add your first machine"), right.status);
 
 // ---- a machine ----
 const provider = path.join(root, "codex");
-fs.writeFileSync(provider, `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dirname, "provider.mjs")}' "$@"\n`, { mode: 0o755 });
+fs.writeFileSync(provider, `#!/bin/sh\nPIECES=2000 exec '${process.execPath}' '${path.join(import.meta.dirname, "provider.mjs")}' "$@"\n`, { mode: 0o755 });
 const settings = { responseStreamingMode: "paragraph", providerInstances: { codex: { driver: "codex", enabled: true, environment: [{ name: "CODEX_HOME", value: path.join(root, "codex-home") }], config: { binaryPath: provider } }, claudeAgent: { driver: "claudeAgent", enabled: false, config: { binaryPath: "/nowhere/at-all" } } } };
 const repo = path.join(root, "repo");
 execFileSync("git", ["init", "-q", "-b", "main", repo]);
@@ -49,7 +74,7 @@ const { seen } = await approve(me, { origin: home }, box.code);
 check("the dashboard shows the code's machine and its key", seen.body.includes("trial") && seen.body.includes(box.child.said.match(/key is (\S+)\./)[1]), seen.body);
 check("the machine comes online", (await online(box)) === origin, box.child.said);
 const list = () => me.open(`${home}/`);
-const label = (await until(async () => { const l = await list(); return l.body.includes("Online</span>") && l; }))?.body.match(/machines\/(trial-\w+)"/)?.[1];
+label = (await until(async () => { const l = await list(); return l.body.includes("Online</span>") && l; }))?.body.match(/machines\/(trial-\w+)"/)?.[1];
 check("and the list shows it", label, (await list()).body);
 
 const opened = await me.open(`${home}/machines/${label}/open`, { form: {} });
@@ -82,14 +107,36 @@ const send = (method, where, body, headers = {}) => new Promise((done, no) => {
   q.on("error", no);
   q.end(body);
 });
-const upload = async () => (await client.call("attachments.createUploadUrl", { type: "file", name: "big.bin", mimeType: "video/mp4", sizeBytes: big.length })).value;
-const download = async (slot) => (await client.call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: slot.attachmentId, mimeType: "video/mp4" } })).value.relativeUrl;
+/** What a call answers. One without a value is told in full, and tried again on a new socket if this one was cut. */
+async function asked(tag, payload) {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const got = await client.call(tag, payload);
+    if (got.value !== undefined) return got.value;
+    check(`${tag} answers`, false, { got, socket: client.closed ? `cut ${Date.now() - client.closed} ms ago` : "open", connector: box.child.said.slice(-300) });
+    await pause(1000);
+    if (client.closed) { client = await until(() => rpc(origin, bearer).catch(() => undefined), 60000); watched?.(); }
+  }
+  throw new Error(`${tag} never answered`);
+}
+let watched;
+const upload = () => asked("attachments.createUploadUrl", { type: "file", name: "big.bin", mimeType: "video/mp4", sizeBytes: big.length });
+const download = async (slot) => (await asked("assets.createUrl", { resource: { _tag: "attachment", attachmentId: slot.attachmentId, mimeType: "video/mp4" } })).relativeUrl;
+/** Sends the file until it arrived, and tells about each time that it did not. */
+async function sent() {
+  for (let tries = 0; tries < 3; tries += 1) {
+    const slot = await upload(), from = Date.now();
+    const up = await send("POST", slot.relativeUrl, big).catch((e) => ({ status: 0, body: e.message }));
+    if (up.status === 204) return { slot, ms: Date.now() - from };
+    check("the upload is taken", false, { status: up.status, body: String(up.body).slice(0, 300), after: `${Date.now() - from} ms`, socket: client.closed ? "cut" : "open", connector: box.child.said.slice(-300) });
+  }
+  throw new Error("no upload was taken");
+}
 
 // ---- only how fast it is ----
 if (process.env.SPEED) {
   // What the system counts about the connector's own connection: bytes sent again tell of a lossy line.
   const lost = () => { try { const [head, ...rows] = execFileSync("nettop", ["-x", "-n", "-L", "1", "-m", "tcp", "-p", String(box.child.pid), "-J", "bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win"], { encoding: "utf8" }).trim().split("\n"); return `${head.slice(1)} ${rows.find((x) => new RegExp(`<->\\S+[.:]${new URL(origin).port || 443},`).test(x))?.replace(/^[^,]*,/, "") ?? "?"}`; } catch { return "unknown"; } };
-  const names = { sent_mbit: "sent", got_mbit: "got", window_kb: "window", on_way_kb: "on way", unsent_kb: "unsent", rate_mbit: "way takes", best_ms: "best", last_ms: "last", worst_ms: "worst", window: "wait:window", socket: "wait:socket", reader: "wait:reader", source: "wait:source", busy_ms: "busy", turns: "turns" };
+  const names = { sent_mbit: "sent", got_mbit: "got", window_kb: "window", on_way_kb: "on way", unsent_kb: "unsent", rate_mbit: "way takes", best_ms: "best", last_ms: "last", worst_ms: "worst", there_ms: "queue there", back_ms: "queue back", shared: "shared", window: "wait:window", socket: "wait:socket", reader: "wait:reader", source: "wait:source", busy_ms: "busy", turns: "turns" };
   const counted = async () => [...(await me.open(`${home}/speed`)).body.split("\n"), ...box.child.said.split("\n")].filter((l) => l.startsWith('{"side"')).map((l) => JSON.parse(l));
   console.log(`     the relay counts: ${(await me.open(`${home}/speed`)).status === 200 ? "yes" : "no, it runs without RELAY_TRACE=1"}`);
   const measure = async (what, bytes, run) => {
@@ -106,7 +153,16 @@ if (process.env.SPEED) {
   };
   await measure("calls alone", 0, () => pause(5000).then(() => ({ status: 200 })));
   const plainly = (await me.open(`${home}/speed`)).status === 200;
-  if (plainly) await measure("20 MB from the relay itself, without a machine", 20_000_000, () => send("GET", "/-relay/home/speed/plain", undefined, { cookie: me.cookies(host) }));
+  const PLAIN = 20_000_000, block = Buffer.alloc(PLAIN, 1);
+  const get = () => send("GET", "/-relay/home/speed/plain", undefined, { cookie: me.cookies(host) });
+  const put = () => send("POST", "/-relay/home/speed/plain", block, { cookie: me.cookies(host), origin });
+  const alone = async (when) => {
+    if (!plainly) return;
+    await measure(`the road ${when}, 20 MB from the relay without a machine`, PLAIN, get);
+    await measure(`the road ${when}, 20 MB to the relay`, PLAIN, put);
+    await measure(`the road ${when}, both at once, as each file through a machine is`, PLAIN, () => Promise.all([get(), put()]));
+  };
+  await alone("before");
   const slot = await upload();
   await measure("one upload", big.length, () => send("POST", slot.relativeUrl, big));
   const where = await download(slot);
@@ -114,6 +170,7 @@ if (process.env.SPEED) {
   await measure("two downloads", 2 * big.length, () => Promise.all([send("GET", where), send("GET", where)]));
   const second = await upload();
   await measure("up and down together", 2 * big.length, () => Promise.all([send("GET", where), send("POST", second.relativeUrl, big)]));
+  await alone("after");
   await leave(box.child);
   await finish();
 }
@@ -130,6 +187,7 @@ const make = (id) => dispatch({ type: "thread.create", commandId: id, threadId: 
 const say = (id, n) => dispatch({ type: "message.dispatch", commandId: `${id}-${n}`, threadId: id, messageId: `${id}-${n}-message`, text: "Talk.", attachments: [], createdBy: "user", creationSource: "web", dispatchMode: { type: "start_immediately" }, modelSelection });
 const pieces = new Map();
 const watch = (c) => c.stream("orchestration.subscribeThread", { threadId: "t" }, (values) => { const now = Date.now(); for (const [, i, at] of JSON.stringify(values).matchAll(/(\d+)@(\d{13}) /g)) if (!pieces.has(`${at}/${i}`)) pieces.set(`${at}/${i}`, now - Number(at)); });
+watched = () => watch(client);
 check("a thread is made", (await make("t"))._tag === "Success");
 watch(client);
 check("a message is sent", (await say("t", 1))._tag === "Success");
@@ -150,25 +208,29 @@ console.log(`     a key pressed in the terminal shows after ${middle(echo).toFix
 await type("i=0; while [ $i -lt 30000 ]; do echo line-$i-of-many; i=$((i+1)); done; echo all-$((1+1))-there\r");
 check("much output arrives to its end", await until(() => screen.includes("all-2-there"), 40000), screen.slice(-200));
 
-if (![...pieces].length || (await client.call("orchestration.getThreadProjection", { threadId: "t" })).value?.runs?.[0]?.status !== "running") await say("t", 2);
-const slot = await upload();
-const from = pieces.size;
-began = Date.now();
-const up = await send("POST", slot.relativeUrl, big);
-const upMs = Date.now() - began;
+let said2 = 1;
+/** How old the pieces of a streaming answer are when they are seen, while something else runs. */
+const ages = [];
+async function beside(what, run) {
+  const runs = (await client.call("orchestration.getThreadProjection", { threadId: "t" })).value?.runs ?? [];
+  if (!runs.some((r) => r.status === "running")) { await say("t", (said2 += 1)); const n = pieces.size; await until(() => pieces.size > n + 5); }
+  const from = pieces.size, got = await run();
+  const seen = [...pieces.values()].slice(from);
+  ages.push(seen.length ? `${what} ${middle(seen)} and ${Math.max(...seen)}` : `${what}: none seen`);
+  return got;
+}
+const { slot, ms: upMs } = await beside("an upload", sent);
 const asset = { relativeUrl: await download(slot) };
 began = Date.now();
-const down = await send("GET", asset.relativeUrl);
+const down = await beside("a download", () => send("GET", asset.relativeUrl));
 const downMs = Date.now() - began;
 const rate = (ms) => `${((big.length * 8) / ms / 1000).toFixed(0)} Mbit/s`;
-check(`50 MB go up (${rate(upMs)}) and down (${rate(downMs)}) unharmed`, up.status === 204 && down.status === 200 && hash(down.body) === hash(big), [up.status, down.status, down.body.length]);
+check(`50 MB go up (${rate(upMs)}) and down (${rate(downMs)}) unharmed`, down.status === 200 && hash(down.body) === hash(big), [down.status, down.body.length]);
 began = Date.now();
-const pair = await Promise.all([send("GET", asset.relativeUrl), send("GET", asset.relativeUrl)]);
+const pair = await beside("two downloads", () => Promise.all([send("GET", asset.relativeUrl), send("GET", asset.relativeUrl)]));
 console.log(`     two downloads at once: ${rate((Date.now() - began) / 2)} together`);
 check("and both are whole", pair.every((p) => hash(p.body) === hash(big)));
-await pause(1000);
-const busy = [...pieces.values()].slice(from);
-console.log(`     age of a piece of the answer when it is seen, median and worst: ${middle(calm)} and ${Math.max(...calm)} ms alone, ${middle(busy)} and ${Math.max(...busy)} ms during the transfers`);
+console.log(`     age of a piece of the answer when it is seen, median and worst ms: alone ${middle(calm)} and ${Math.max(...calm)}, beside ${ages.join(", ")}`);
 
 // ---- what a stranger gets now that a machine is there ----
 const refused = async (what, answers, fits) => { const got = await Promise.all(answers); check(what, got.every(fits), got.map((g) => [g.status, g.body.slice(0, 120)])); };

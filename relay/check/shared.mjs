@@ -8,7 +8,7 @@ const program = path.resolve(process.argv[2]);
 const app = await signInService();
 const r = await relay(program, app, { shared: true });
 const machine = r.origin;
-const unsaid = start(program, ["serve"], { PORT: "1", RELAY_DATA: root, RAILWAY_PUBLIC_DOMAIN: "x.example.com", RELAY_SIGNIN_ID: "a", RELAY_SIGNIN_SECRET: "b", RELAY_SETUP_CODE: "c".repeat(20) });
+const unsaid = start(program, ["serve"], { PORT: "1", RELAY_DATA: root, RAILWAY_PUBLIC_DOMAIN: "x.example.com", RELAY_SIGNIN_ID: "a", RELAY_SIGNIN_SECRET: "b", RELAY_OWNER: "person-1" });
 check("one name for both needs a yes", await until(() => unsaid.exitCode === 2) && unsaid.said.includes("RELAY_SHARE_NAME"), unsaid.said);
 const me = new Browser("198.51.100.7");
 const dash = { ...r, origin: `${r.origin}/-relay/home` };

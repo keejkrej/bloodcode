@@ -1,10 +1,15 @@
-# T3 Connect, the host half (B1)
+# Historical T3 Connect compatibility checks (B1)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627 or 0.1.18-nightly.20261223.6701, as named. "The rig" is the original
+Bloodcode uses its own relay. See [server.md](server.md) for enrollment and checks.
+The following notes describe earlier tests with a local stand-in. The compatibility harness
+requires an explicit test switch and loopback endpoints for the relay, application, and sign-in.
+Production hosted sign-in is disabled. The archived trial script requires the local test rig.
+
+Previous state on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627 or 0.1.18-nightly.20261223.6701, as named. "The rig" is the original
 relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its clients' code), with stand-ins for the sign-in service, Cloudflare's API, its edge
-and cloudflared. **Nothing here has run against production.** The last section is how to do that.
+and cloudflared. **Nothing here has run against production.**
 
-## What you trust when you use this
+## What the historical compatibility harness used
 
 **The connection to T3 Connect and its sign-in is made by your system's `curl`**, the program that countless others use for this. It checks
 who the other side is and keeps the connection secret. macOS brings `curl` along; on Linux it must be installed. Blood's own encryption
@@ -238,31 +243,3 @@ node server/src/connect/check/curl.mjs DIR server/src/connect/check/run.sh HOME 
 # Requests with long heads, to a server and through its tunnel. A few seconds.
 TOKEN=… PROTOCOL=2 node server/src/connect/check/heads.mjs PORT 48813 TUNNEL_HOSTNAME DIR/ca.pem
 ```
-
-**Without `run.sh` this build talks to production**, as the official one does. `tools/dev-env.sh` sets
-`T3CODE_RELAY_URL=https://localhost:1` as a failsafe.
-
-## Trying it against production
-
-For the user, in person: `tools/try-connect.sh` in a terminal of your own, and `tools/try-connect.sh undo`
-afterwards. It asks before it begins and explains each step.
-
-- It uses its own folder `~/t3-blood-try`, port 3790 on this machine only, its own sign-in and its own machine,
-  "Blood try". It asks the T3 you use only whether it still answers (`--live PORT` if that is not on 3773).
-- **It needs a free place in the account** for as long as it runs. The app shows how many there are under Settings → Environments. A free account has 3, and a T3 that stops or restarts gives its
-  place up for that time. On a full account the script ends the trial at once, so that it cannot
-  take the place of a machine that restarts.
-- `undo` tells T3 Connect to forget the machine and asks a second time to be sure. Only when the answer is that it has no
-  record of it, or you say that you removed it in the app, is the folder deleted.
-- It refuses to run without a terminal, for an agent, for root, on a folder it did not make, on a port that is taken.
-
-`server/src/connect/check/try.exp` plays the person on the rig, next to a linked official 6701 that was asked
-twice a second and never missed an answer: a sign-in that fails, Ctrl+C during the sign-in and later, a closed
-terminal, a killed script, a server left over, a relay that fails during `undo`, `undo` without the sign-in, while
-it runs, and twice, work in the folder, a full account.
-
-**What the build needs:** Blood 0.0.20 in `~/.blood`, Apple's command line tools (`xcode-select --install`), git, about 600 MB, and
-the internet for Blood's packages. From a fresh clone with no package downloaded before, on this Mac: 20 seconds for the packages, 42 for the
-build. On a busy computer it took 2 minutes. This was run with the script's own commands, but outside the script, which refuses agents.
-
-Not run by anybody: the browser sign-in inside the script, and the relay's real names (on the rig they are in no DNS).

@@ -33,7 +33,7 @@ pub enum Change {
     Deleted
     Pinned(bool)
     Settled(bool)
-    Selection { instance_id: str, model: str }
+    Selection { instance_id: str, model: str, picks: Vec<t3desktop.model.Pick> }
     RuntimeMode(str)
     InteractionMode(str)
     /// Until then, or 0 when it is over.
@@ -46,11 +46,14 @@ pub enum Change {
     Queued(t3desktop.model.Queued)
     /// Something is happening to the waiting message with this id.
     Handled(str)
+    /// The reader explicitly resumed a paused queue.
+    Resuming
 }
 
 /// A change shown before the server confirms it. `done_ns` is when it did; the change stays a
-/// little longer because the update that carries it can arrive after the reply.
-pub struct Pending { pub key: str, pub thread_id: str, pub change: Change, pub done_ns: Option<u64> = .None }
+/// little longer because the update that carries it can arrive after the reply. One that is `held`
+/// was refused for now and goes out with the next message instead.
+pub struct Pending { pub key: str, pub thread_id: str, pub change: Change, pub done_ns: Option<u64> = .None, pub held: bool = false }
 
 const SETTLE_NS: u64 = 5_000_000_000
 
@@ -66,6 +69,9 @@ struct Run {
     ordinal: i64 = 0
     /// Its place in the queue.
     position: i64 = 0
+    held: bool = false
+    provider: str = ""
+    model: str = ""
     /// It asked for a turn of its own, so it cannot join the running one.
     own_turn: bool = false
     asked_ms: i64 = 0
@@ -106,6 +112,8 @@ pub struct Store {
     first_model: str = "null"
     /// What models can be told, such as their effort.
     traits: Vec<t3desktop.model.Traits> = []
+    /// What the user told each model last.
+    habits: Vec<(str, str, Vec<t3desktop.model.Pick>)> = []
     pub settings: str = "{}"
     pub about: About = About {}
     pub thread_stop: bool = true
@@ -184,9 +192,10 @@ fn Shell.apply(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
                     s.selection = raw_text(v)?
                     s.thread.model = text(v, "model")?
                     s.thread.provider = text(v, "instanceId")?
+                    s.thread.picks = read_picks(v)?
                 }
             }
-            "runtimeMode" => s.thread.runtime_mode = word
+            "runtimeMode" => s.thread.runtime_mode = t3desktop.model.permission_mode(word)
             "interactionMode" => s.thread.interaction_mode = word
             "updatedAt" => s.thread.updated_ms = millis(word)
             "archivedAt" => s.thread.archived = word.len() > 0
@@ -194,7 +203,17 @@ fn Shell.apply(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
             "settledOverride" => s.thread.settled = word == "settled"
             "lastVisitedAt" => s.visited_ms = millis(word)
             "latestRunId" => s.latest_run = word
-            "latestRunCompletedAt" => s.completed_ms = millis(word)
+            "latestRunCompletedAt" => { s.completed_ms = millis(word); s.thread.when.ended_ms = s.completed_ms }
+            "latestRunRequestedAt" => s.thread.when.asked_ms = millis(word)
+            "latestRunStartedAt" => s.thread.when.began_ms = millis(word)
+            "createdAt" => s.thread.when.made_ms = millis(word)
+            "settledAt" => s.thread.when.settled_ms = millis(word)
+            "unsettledAt" => s.thread.when.unsettled_ms = millis(word)
+            "latestUserMessageAt" => s.thread.when.said_ms = millis(word)
+            "latestUserAuthoredMessageAt" => s.thread.when.wrote_ms = millis(word)
+            "pinOrderKey" => s.thread.when.pin_key = word
+            "activeOrderKey" => s.thread.when.order_key = word
+            "activeOrderAt" => s.thread.when.ordered_ms = millis(word)
             "latestRunQuiet" => s.quiet = v.kind()? is .Bool && v.as_bool()?
             "activeRunId" => s.active_run = word
             "status" => s.status = word
@@ -288,7 +307,8 @@ fn Store.put_project(mut s: Store, c: std.json.Cursor) fails { std.json.Bad } {
     let id = c.field("id")?.as_str()?
     s.drop_project(id)
     if text(c, "archivedAt")?.len() > 0 { return }
-    s.projects.push(t3desktop.model.Project { id: id.clone(), title: text(c, "title")?, root: text(c, "workspaceRoot")?, pinned: text(c, "pinnedAt")?.len() > 0 })
+    let repository = if c.opt_field("repositoryIdentity")? is .Some(r) { text(r, "canonicalKey")? } else { "" }
+    s.projects.push(t3desktop.model.Project { id: id.clone(), title: text(c, "title")?, root: text(c, "workspaceRoot")?, pinned: text(c, "pinnedAt")?.len() > 0, repository })
     let place = text(c, "defaultThreadEnvMode")?
     if place.len() > 0 { s.places.push((id.clone(), place)) }
     if c.opt_field("defaultModelSelection")? is .Some(m) { s.defaults.push((id, raw_text(m)?)) }
@@ -298,6 +318,12 @@ fn Store.drop_project(mut s: Store, id: str) {
     s.projects.retain(|p| p.id != id)
     s.defaults.retain(|d| d.0 != id)
     s.places.retain(|d| d.0 != id)
+}
+
+/// What a model can be told, as the server lists it.
+fn Store.traits_of(s: Store, instance_id: str, model: str) -> Vec<t3desktop.model.Trait> {
+    for t in s.traits { if t.instance_id == instance_id && t.model == model { return t.list.clone() } }
+    []
 }
 
 /// The model a new thread in `project_id` starts with: the project's own, then the one its most
@@ -457,6 +483,7 @@ fn Store.read_models(mut s: Store, providers: std.json.Cursor) fails { std.json.
         }
     }
     if s.first_model == "null" && s.models.len() > 0 { s.first_model = selection_json(s.models[0].instance_id, s.models[0].id) }
+    s.choose_late()
 }
 
 pub fn selection_json(instance_id: str, model: str) -> str {
@@ -550,9 +577,14 @@ fn Open.put_run(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
     let run = Run {
         id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0
         message_id: text(c, "userMessageId")?, ordinal, position: c.opt_i64("queuePosition")? ?? ordinal
+        held: c.bool_or("queueHeld", false)?
         own_turn: c.bool_or("freshContext", false)? || has(c, "outputSchema")?
         asked_ms: millis(text(c, "requestedAt")?), prepares: if c.opt_field("workspacePreparation")? is .Some(p) && p.kind()? is .Object { text(p, "type")? } else { "" }
         attempt: text(c, "activeAttemptId")?
+    }
+    if run.status == "queued" && c.opt_field("modelSelection")? is .Some(selection) && selection.kind()? is .Object {
+        run.provider = text(selection, "instanceId")?
+        run.model = text(selection, "model")?
     }
     if o.runs.find_index(|r| r.id == run.id) is .Some(i) { o.runs[i] = move run } else { o.runs.push(move run) }
 }
@@ -650,6 +682,8 @@ pub fn Store.asks(s: Store, request_id: str) -> Vec<Ask> {
 // ---- our own changes
 
 pub fn Store.begin(mut s: Store, key: str, thread_id: str, change: Change) {
+    // Only the last of several choices counts, however late the earlier ones are confirmed.
+    if change is .Selection { .. } { s.pending.retain(|p| p.thread_id != thread_id || !(p.change is .Selection { .. })) }
     s.pending.push(Pending { key: key.clone(), thread_id: thread_id.clone(), change: change.clone() })
 }
 
@@ -658,6 +692,17 @@ pub fn Store.confirm(mut s: Store, key: str, now: u64) {
 }
 
 pub fn Store.revert(mut s: Store, key: str) { s.pending.retain(|p| p.key != key) }
+
+/// A thread does not change its provider while a turn runs. The choice stays then, and the next
+/// message takes it along, as in the original. True when that settles a failed change.
+pub fn Store.hold(mut s: Store, key: str) -> bool {
+    let i = s.pending.find_index(|p| p.key == key) ?? return false
+    let .Selection { instance_id, .. } = s.pending[i].change.clone() else { return false }
+    let shell = s.shell(s.pending[i].thread_id) ?? return false
+    if shell.thread.provider == instance_id { return false }
+    s.pending[i].held = true
+    true
+}
 
 fn Store.has_change(s: Store, id: str, change: Change) -> bool {
     s.pending.find_index(|p| p.thread_id == id && p.change == change) is .Some(_)
@@ -669,7 +714,7 @@ pub fn Store.settle(mut s: Store, now: u64) -> bool {
     let i: u64 = 0
     while i < s.pending.len() {
         let done = s.pending[i].done_ns
-        let over = if done is .Some(at) { now >= at + SETTLE_NS || s.shows(s.pending[i]) } else { false }
+        let over = if done is .Some(at) { now >= at + SETTLE_NS || s.shows(s.pending[i]) } else { s.pending[i].held && s.shows(s.pending[i]) }
         if over { let _ = s.pending.remove(i) ?? break } else { i += 1 }
     }
     s.pending.find_index(|p| p.done_ns is .Some(_)) is .Some(_)
@@ -685,6 +730,10 @@ fn Store.shows(s: Store, p: Pending) -> bool {
         return true
     }
     if p.change is .Handled(_) { return true }
+    if p.change is .Resuming {
+        if s.open is .Some(o) && o.id == p.thread_id { return !o.paused() }
+        return true
+    }
     if p.change is .Answered(ref) {
         if s.open is .Some(o) { return o.settled.find_index(|r| ref.starts_with(r)) is .Some(_) }
         return true
@@ -707,14 +756,19 @@ pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
         .Title(title) => t.title = title.clone()
         .Archived(on) => t.archived = on
         .Pinned(on) => t.pinned = on
-        .Settled(on) => t.settled = on
-        .Selection { instance_id, model } => { t.provider = instance_id.clone(); t.model = model.clone() }
+        .Settled(on) => {
+            // First in its new section until the server says when.
+            if on && !t.settled { t.when.settled_ms = t3desktop.model.FOREVER_MS }
+            if !on && t.settled { t.when.unsettled_ms = t3desktop.model.FOREVER_MS }
+            t.settled = on
+        }
+        .Selection { instance_id, model, picks } => { t.provider = instance_id.clone(); t.model = model.clone(); t.picks = picks.clone() }
         .RuntimeMode(mode) => t.runtime_mode = mode.clone()
         .InteractionMode(mode) => t.interaction_mode = mode.clone()
         .Snoozed(until) => t.snoozed_until_ms = until
         .Unread => t.unread = true
         .Retitled => t.renaming = true
-        .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) => ()
+        .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) | .Resuming => ()
     }
 }
 
@@ -744,7 +798,11 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
             continue
         }
         if p.change is .Handled(id) {
-            for i in 0..queue.len() { if queue[i].id == id { queue[i].busy = true } }
+            if p.thread_id == open_id { for i in 0..queue.len() { if queue[i].id == id { queue[i].busy = true } } }
+            continue
+        }
+        if p.change is .Resuming {
+            if p.thread_id == open_id { for i in 0..queue.len() { if queue[i].held { queue[i].busy = true } } }
             continue
         }
         if p.change is .Answered(ref) {
@@ -756,10 +814,11 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
         }
         if threads.find_index(|t| t.id == p.thread_id) is .Some(i) { apply_change(mut threads[i], p.change) }
     }
+    let traits = if threads.find_index(|t| t.id == open_id) is .Some(i) { s.traits_of(threads[i].provider, threads[i].model) } else { [] }
     let data = t3desktop.model.Data {
         connection: s.connection.clone(), projects: s.projects.clone(), threads, elsewhere
         open_thread: if open_id.len() > 0 { .Some(open_id) } else { .None }
-        entries, queue, turn: if s.open is .Some(o) { o.turn() } else { .Off }, models: s.models.clone()
+        entries, queue, turn: if s.open is .Some(o) { o.turn() } else { .Off }, models: s.models.clone(), traits
         has_older: if s.open is .Some(o) { o.older is .Some(_) } else { false }
         terminals: s.terminals.view(), terminals_from: s.terminals.manager.clone()
         error: s.error.clone(), settings: s.settings.clone(), pictures: s.pictures.clone(), servers: s.servers.list.clone(), file: s.file.clone(), downloads: s.downloads.clone(), browse_asks: s.browser.asks.clone(), rev

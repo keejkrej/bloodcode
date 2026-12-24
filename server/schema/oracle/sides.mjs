@@ -4,7 +4,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bearer, connect } from "./client.mjs";
+import { bearer, connect, pairingForTest } from "./client.mjs";
 import { startModel } from "./stand-in.mjs";
 
 const { PATH, USER, HOME, T3CODE_HOME } = process.env;
@@ -38,7 +38,7 @@ export class Side {
     running.add(this.child);
     this.gone = new Promise((done) => this.child.on("exit", () => (running.delete(this.child), done())));
     for (let i = 0; ; i++) {
-      const pairing = /(?:token=|Token: )([A-Za-z0-9]+)/.exec(readFileSync(this.log, "utf8"))?.[1];
+      const pairing = pairingForTest(this.log, this.kind === "ours" && this.programs.ours, env);
       if (pairing) {
         this.origin = `http://127.0.0.1:${this.port}`;
         this.token = await bearer(this.origin, join(this.dir, "bearer"), pairing);

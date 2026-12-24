@@ -1,9 +1,11 @@
 #!/bin/sh
 # Makes the folder a Windows build on macOS or Linux links against and prints its path. usage: sysroot-windows.sh
 # It holds what mingw-w64 has of the Windows and C headers and import libraries (free to pass on, unlike
-# Microsoft's SDK), its start-up code, SQLite and a clang that finds them. It is made once per version in
+# Microsoft's SDK), its start-up code, SQLite, OpenSSL and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
+tools=$(cd "$(dirname "$0")" && pwd)
+openssl=$tools/openssl.sh
 common=mingw-w64-common_12.0.0-5_all.deb
 common_sum=97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990
 libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
@@ -14,8 +16,10 @@ debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/m
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
-root=$cache/windows-x64-$(shasum -a 256 "$0" | cut -c1-12)
-if [ -f "$root/ready" ]; then echo "$root"; exit 0; fi
+root=$cache/windows-x64-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
+perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip"
+ready=$(perl "$tools/cache.pl" ready "$root")
+if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
 
 say() { echo "sysroot: $*" >&2; }
 clang=${BLOOD_CC:-}
@@ -24,7 +28,6 @@ if [ -z "$clang" ]; then for c in /opt/homebrew/opt/llvm*/bin/clang /usr/lib/llv
 ar=$(dirname "$clang")/llvm-ar
 [ -x "$ar" ] || { say "no llvm-ar beside $clang; Apple's clang cannot build for Windows"; exit 1; }
 
-mkdir -p "$cache/downloads"
 work=$(mktemp -d "$cache/.new-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fetch() { # URL FILE SHA256
@@ -56,7 +59,7 @@ lib=$work/root/lib
 # One package's headers are mostly links to the other's.
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
-for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
+for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
 gnu="$clang --target=x86_64-w64-windows-gnu"
@@ -97,6 +100,8 @@ $gnu -nostdlibinc -isystem "$work/root/include" -O2 -DSQLITE_ENABLE_FTS5 -DSQLIT
     -DSQLITE_OMIT_LOAD_EXTENSION -c "$work/sqlite/$sqlite/sqlite3.c" -o "$work/sqlite3.o"
 "$ar" rcsD "$lib/sqlite3.lib" "$work/sqlite3.o"
 
+BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
+
 # Blood builds for Microsoft's names and calling rules, which mingw-w64 shares on this processor. C files
 # are compiled the GNU way, as these headers want it, and a link gets the libraries and start-up code.
 cat > "$work/root/bin/clang" <<W
@@ -117,5 +122,5 @@ exec '$clang' "\$@"
 W
 chmod +x "$work/root/bin/clang"
 touch "$work/root/ready"
-[ -d "$root" ] || mv "$work/root" "$root" 2>/dev/null || [ -f "$root/ready" ]
+perl "$tools/cache.pl" publish "$root" "$work/root"
 echo "$root"

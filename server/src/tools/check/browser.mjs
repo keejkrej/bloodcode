@@ -45,7 +45,9 @@ const bad = [
   ["preview_wait_for", {}], ["preview_wait_for", { locator: "a", selector: "b" }], ["preview_evaluate", { expression: "  " }], ["preview_evaluate", {}], ["t3_preview_close", {}], ["preview_status", { tab: "x" }],
 ];
 
-const lab = await openLab(binary, port);
+// The checks below exercise browser controls with explicit consent in a disposable home.
+const consent = { settings: { enableAgentBrowserAccess: true } };
+const lab = await openLab(binary, port, consent);
 const other = openLab(official, Number(port) + 1);
 const names = async (agent) => (await agent.ask("tools/list")).result.tools.map((t) => t.name).filter((n) => /preview/.test(n));
 const sorted = (list) => JSON.stringify([...list].sort());
@@ -76,7 +78,8 @@ try {
   const host = await app(lab, "desktop", answers);
   check("an app that connects brings the tools", sorted(await names(me)) === sorted(tools), await names(me));
   await Promise.all([lab.agent("shown"), lab.agent("told", "claude")]);
-  const taught = (id) => JSON.stringify(lab.prompts().find((p) => p.thread === id)?.context).includes("## T3 Code browser");
+  const taught = (id) => JSON.stringify(lab.prompts().find((p) => p.thread === id)?.context ?? "").includes("## T3 Code browser");
+  await until(() => ["shown", "told"].every((id) => lab.prompts().some((p) => p.thread === id)), 5000);
   check("only agents that started with an app are told how to use it", taught("shown") && taught("told") && !taught("me") && !taught("low"), ["shown", "told", "me", "low"].map(taught));
 
   const opened = await me.call("preview_open", { url: "http://localhost:3000/x" });
@@ -164,7 +167,7 @@ await lab.stop();
 // The official server owns a browser that would start for a good call, so it only gets bad ones.
 const theirs = await other;
 try {
-  const ours = await openLab(binary, port);
+  const ours = await openLab(binary, port, consent);
   const [a, b] = await Promise.all([ours.agent("me"), theirs.agent("me")]);
   const host = await app(ours, "desktop", {});
   for (const [name, input] of bad) {

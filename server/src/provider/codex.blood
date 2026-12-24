@@ -10,6 +10,14 @@ struct CodexAsk { rpc: str, method: str, permissions: str }
 pub struct Codex {
     /// T3 Code's own tools, for the process that runs now.
     pub access: Option<t3.tools.Access> = .None
+    /// The user's MCP servers for the process that runs now, by name, and what Codex must not load.
+    pub servers: Vec<(str, str)> = []
+    pub skills_off: Vec<str> = []
+    pub own_off: Vec<str> = []
+    /// The servers in Codex's own configuration, and whether each is a command.
+    priv own_servers: Vec<(str, bool)> = []
+    /// Servers that are starting, and since when.
+    priv starting: Map<str, u64>
     /// The thread's title, and the one Codex was last given.
     priv title: str = ""
     priv named: str = ""
@@ -105,7 +113,7 @@ pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
     Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
-        dirty: Set.new(), running: Set.new(), processes: Map.new(), strays: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
+        dirty: Set.new(), running: Set.new(), processes: Map.new(), strays: Map.new(), starting: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
         children: Map.new(), messaged: Map.new(), allowed: Set.new(), steers: std.OrderedMap.new(), steer_calls: Map.new(), used: CodexUsed {}
     }
 }
@@ -148,6 +156,7 @@ pub fn Codex.launched(mut c: Codex) {
     c.children.clear()
     c.messaged.clear()
     c.outdated = false
+    c.starting.clear()
     c.turn = ""
 }
 
@@ -292,6 +301,17 @@ fn codex_thread_config(c: Codex) -> str {
         // Code mode would run a wait as a nested call and poll it, so waits have a server of their own.
         o.raw("mcp_servers.t3-code-direct", codex_tool_server(a, true))
     }
+    for (name, config) in c.servers { o.raw("mcp_servers.$name", config) }
+    // Codex refuses a thread that says something of a server it does not know, and it takes a dot in
+    // a name for the end of it.
+    for (name, command) in c.own_servers {
+        if name.contains(".") || is_own_name(name) || c.servers.any({ s => s.0 == name }) { continue }
+        if c.own_off.contains(name) { o.flag("mcp_servers.$name.enabled", false) } else if command {
+            o.text("mcp_servers.$name.env.BLOODCODE_THREAD_ID", c.t3_thread)
+            o.text("mcp_servers.$name.env.$SERVER_MARK", "1")
+        }
+    }
+    if !c.skills_off.is_empty() { o.raw("skills", "{\"config\":${t3.provider.js.array(c.skills_off.map({ n => "{\"name\":${t3.provider.js.q(n)},\"enabled\":false}" }))}}") }
     o.done()
 }
 
@@ -491,6 +511,8 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
         "config/read" => {
             let set = t3.provider.js.text(t3.provider.js.sub(r, "config"), "model_reasoning_summary")
             if !set.is_empty() { c.summary = set }
+            let own = t3.provider.js.sub(t3.provider.js.sub(r, "config"), "mcp_servers")
+            c.own_servers = t3.provider.js.keys(own).map({ n => (n.clone(), t3.provider.js.has(t3.provider.js.sub(own, n), "command")) })
             codex_load_thread(mut c, mut out)
         }
         "thread/unarchive" => codex_load_thread(mut c, mut out)
@@ -570,6 +592,7 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
                 codex_call(mut c, "thread/unarchive", "{\"threadId\":${t3.provider.js.q(source)}}", mut out)
                 return
             }
+            if method.starts_with("thread/") && codex_drops_servers(mut c, message, mut out) { return codex_load_thread(mut c, mut out) }
             if codex_unforked(mut c, "Codex refused $method: $message", mut out) { return }
             // Without its rewind a turn must not run: the user believes the later part is gone.
             c.phase = if method == "turn/start" || method == "thread/compact/start" { .Ready } else { .New }
@@ -584,6 +607,46 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
         "skills/list" => codex_sure(mut c, [], mut out)
         _ => {}
     }
+}
+
+/// Codex refuses a whole thread for one server that it cannot read, such as one its own configuration
+/// has in another form. The thread goes on without those servers.
+fn codex_drops_servers(mut c: Codex, message: str, mut out: Out) -> bool {
+    if c.stopping || c.servers.is_empty() || !message.contains("mcp_servers") { return false }
+    let named = c.servers.filter({ s => message.contains("mcp_servers.${s.0}`") })
+    let gone = if named.is_empty() { c.servers.clone() } else { named }
+    for (name, _) in gone { out.servers.push((name.clone(), .Failed)) }
+    c.servers.retain(|s| !gone.any({ g => g.0 == s.0 }))
+    true
+}
+
+/// What Codex says of one of its servers. The servers of its subagents' threads are the same ones.
+fn codex_server_state(mut c: Codex, p: std.json.Value, mut out: Out) {
+    let name = t3.provider.js.text(p, "name")
+    if t3.provider.js.text(p, "threadId") != c.thread || name.is_empty() || is_own_name(name) { return }
+    let said = t3.provider.js.text(p, "error")
+    let status = t3.provider.js.text(p, "status")
+    if status == "starting" { c.starting.insert(name, out.ms); return }
+    c.starting.remove(name)
+    match status {
+        "ready" => out.servers.push((name, .Ready))
+        "failed" => {
+            let state: ServerState = if t3.provider.js.text(p, "failureReason") == "reauthenticationRequired" || said.contains("mcp login") { .SignIn } else if said.contains("timed out") { .Slow } else { .Failed }
+            out.servers.push((name, state))
+        }
+        _ => {}
+    }
+}
+
+/// Codex waits ten seconds for a server and then goes on without a word about it, so one that has
+/// still not answered after this long is given up here. It may yet turn out to work.
+const SERVER_ANSWERS_WITHIN_MS: u64 = 30000
+
+fn codex_silent_servers(mut c: Codex, mut out: Out) {
+    if c.starting.len() == 0 { return }
+    let silent: Vec<str> = []
+    c.starting.for_each { name, since => if out.ms >= since + SERVER_ANSWERS_WITHIN_MS { silent.push(name.clone()) } }
+    for name in silent { c.starting.remove(name); out.servers.push((name.clone(), .Slow)) }
 }
 
 fn is_archived(message: str) -> bool { message.contains(" is archived") || message.contains("codex unarchive") }
@@ -601,6 +664,7 @@ fn codex_unforked(mut c: Codex, message: str, mut out: Out) -> bool {
 /// Ends the run: settles what is still open, then reports the outcome and starts what waited.
 fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out) {
     if c.run.is_none() { return }
+    if !c.stopping && !c.prompted && !(how is .ForkFailed { .. }) && c.run is .Some(t) { out.uncertain(prompt_id(t)) }
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
     if how is .TurnInterrupted {
         c.halted = true
@@ -682,6 +746,12 @@ fn codex_end_strays(mut c: Codex, r: std.json.Value, mut out: Out) {
 /// The process is gone. An active run cannot finish any more.
 pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
     if c.run.is_none() || codex_unforked(mut c, detail, mut out) { return }
+    // A broken pipe says nothing about messages already written. Only those still waiting here
+    // can safely be given back as declined.
+    if !c.stopping {
+        c.steers.for_each { _, t => out.uncertain(t.steer) }
+        c.steers.clear()
+    }
     if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
         out.item("${c.run_id()}:error", "error", "failed", "", failure_data("transport_error", detail, .None, .Some(true)))
         codex_finish(mut c, .TurnFailed { message: detail.clone() }, mut out)
@@ -690,6 +760,7 @@ pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
 
 /// Sends the merged output and plan text that arrived since the last flush, and looks after stopped commands.
 pub fn Codex.tick(mut c: Codex, mut out: Out) {
+    codex_silent_servers(mut c, mut out)
     if c.strays.len() > 0 && out.ms >= c.strays_ms + CODEX_STRAY_EVERY_MS { codex_find_strays(mut c, mut out) }
     if c.unsure.len() > 0 && out.ms > c.unsure_ms + CODEX_SKILLS_MS { codex_sure(mut c, [], mut out) }
     if c.dirty.len() == 0 || out.ms < c.flushed_ms + CODEX_FLUSH_MS { return }
@@ -730,6 +801,7 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
         }
         return
     }
+    if method == "mcpServer/startupStatus/updated" { return codex_server_state(mut c, p, mut out) }
     if method == "thread/settings/updated" {
         c.said_model = t3.provider.js.text(t3.provider.js.sub(p, "threadSettings"), "model")
         return
@@ -817,7 +889,10 @@ fn codex_turn_completed(mut c: Codex, turn: std.json.Value, mut out: Out) {
         out.item("codex-program-replaced:$id", "system_notice", "completed", "Codex was updated outside T3 Code", "{\"message\":\"Send another message if a tool failed. Codex was updated.\",\"level\":\"warning\"}")
     }
     match status {
-        "completed" => if !codex_follow(mut c, mut out) { codex_finish(mut c, .TurnCompleted, mut out) }
+        "completed" => {
+            if !c.prompted && c.run is .Some(t) { out.read(prompt_id(t)); c.prompted = true }
+            if !codex_follow(mut c, mut out) { codex_finish(mut c, .TurnCompleted, mut out) }
+        }
         "interrupted" => codex_finish(mut c, .TurnInterrupted, mut out)
         _ => {
             let e = t3.provider.js.sub(turn, "error")
@@ -936,17 +1011,26 @@ fn codex_emit(mut c: Codex, id: str, kind: str, status: str, title: str, data: s
     out.item(id, kind, status, title, data)
 }
 
+/// A skill named in a steer may have started a turn of its own within the same run.
+fn prompt_id(t: t3.core.StartTurn) -> str { if t.steer.is_empty() { t.queued_message.clone() } else { t.steer.clone() } }
+
 fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
     let id = t3.provider.js.text(item, "id")
     if id.is_empty() { return }
     let status = codex_status(t3.provider.js.text(item, "status"), done)
     match t3.provider.js.text(item, "type") {
         "userMessage" => {
-            if t3.provider.js.has(item, "clientId") { c.echoes = true }
-            if c.steers.remove(t3.provider.js.text(item, "clientId")).is_some() || !done { return }
+            let key = t3.provider.js.text(item, "clientId")
+            if !key.is_empty() { c.echoes = true }
+            if c.steers.remove(key) is .Some(t) { out.read(t.steer); return }
+            if !done { return }
             // An old Codex does not repeat the id, so they are told by their order.
-            if c.prompted && !c.echoes { for id in c.steers.keys() { let _ = c.steers.remove(id); break } }
-            c.prompted = true
+            if c.prompted && !c.echoes {
+                for id in c.steers.keys() { if c.steers.remove(id) is .Some(t) { out.read(t.steer) }; break }
+            } else if !c.prompted && c.run is .Some(t) && (key == t.run_id || !c.echoes) {
+                c.prompted = true
+                out.read(prompt_id(t))
+            }
         }
         "agentMessage" => {
             if !done { return }
@@ -1254,9 +1338,8 @@ fn codex_asked(mut c: Codex, rpc: str, method: str, p: std.json.Value, mut out: 
                 out.item("elicitation-$rpc", "system_notice", "completed", "", "{\"level\":\"warning\",\"message\":${t3.provider.js.q("${t3.provider.js.text(p, "serverName")} asked for a form this server cannot show yet, so the request was declined.")}}")
                 return
             }
-            // Codex asks before T3 Code's own tools too, which check the caller themselves.
-            let own = t3.provider.js.text(p, "serverName")
-            if mode == "full-access" && c.access.is_some() && (own == "t3-code" || own == "t3-code-direct") {
+            // Codex asks before a tool of any server even then, T3 Code's own among them.
+            if mode == "full-access" {
                 codex_reply(mut out, rpc, "{\"action\":\"accept\",\"content\":{}}")
                 return
             }

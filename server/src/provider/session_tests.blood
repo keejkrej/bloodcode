@@ -26,6 +26,10 @@ while read -r line; do
       echo '{"type":"system","subtype":"task_started","task_id":"job","is_backgrounded":true,"task_type":"local_bash"}'
       (sleep 1.5; echo 'job done' >> "$FAKE_LOG"; echo '{"type":"system","subtype":"task_notification","task_id":"job","status":"completed"}') &
       echo '{"type":"result","subtype":"success","is_error":false}' ;;
+    *'its server'*)
+      BLOODCODE_MCP_SERVER=1 perl -e 'setpgrp; exec "node", "-e", "require(\"net\").createServer().listen(0, \"127.0.0.1\"); setTimeout(() => { require(\"fs\").appendFileSync(process.env.FAKE_LOG, \"job done\\n\"); process.exit() }, 2000)"' > /dev/null &
+      sleep 0.5
+      echo '{"type":"result","subtype":"success","is_error":false}' ;;
     *'dev server'*)
       perl -MIO::Socket::INET -e 'setpgrp; my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => 1) or die; sleep 2; open(my $l, ">>", $ENV{FAKE_LOG}); print $l "job done\n"' > /dev/null &
       sleep 0.3
@@ -64,7 +68,7 @@ priv fn fake_turn(run: str, prompt: str, cwd: str) -> t3.core.StartTurn {
 }
 
 /// Sends each command, then waits until the outline reaches its cue. An empty cue waits for nothing.
-priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand>, cues: Vec<str>, idle_ms: u64 = 1800000) -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
+priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand>, cues: Vec<str>, idle_ms: u64 = 1800000, forbidden: str = "") -> Vec<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.tasks.Tasks } {
     let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.new(1024)
     let asked: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.new(16)
     let watched: std.sync.Channel<str> = std.sync.Channel.new(64)
@@ -83,6 +87,7 @@ priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand
             while !cues[i].is_empty() {
                 match events.recv_timeout(20_000_000_000) {
                     .Ok(e) => {
+                        if !forbidden.is_empty() && "$e".contains(forbidden) { seen.push("private diagnostic") }
                         let step = "${e.run_id} ${outline([e.kind])[0]}"
                         let hit = step == cues[i]
                         seen.push(step)
@@ -102,7 +107,10 @@ priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand
     }
     host.close()
     events.close()
-    while (try events.recv()) is .Ok(e) { seen.push("${e.run_id} ${outline([e.kind])[0]}") }
+    while (try events.recv()) is .Ok(e) {
+        if !forbidden.is_empty() && "$e".contains(forbidden) { seen.push("private diagnostic") }
+        seen.push("${e.run_id} ${outline([e.kind])[0]}")
+    }
     asks.release()
     asked.release()
     events.release()
@@ -193,7 +201,7 @@ test "a rewind starts a new process at the mark, and one the provider refuses fa
         nowhere.resume_at = .Some("mark-1")
         let seen = converse(fake.home, 1000, [.StartTurn(fake_turn("r1", "one", fake.home)), .StartTurn(back), .StartTurn(lost), .StartTurn(nowhere)], ["r1 completed", "r2 completed", "r3 exited", "r4 failed:There is no earlier conversation to go back in."])
         assert !seen.any({ s => s.starts_with("timeout") || s == "r3 completed" })
-        assert seen.any({ s => s.starts_with("r3 failed:") && s.contains("No message found with message.uuid of: gone") })
+        assert seen.contains("r3 failed:Claude Code could not find the message to resume from.")
         let launches = std.sys.Fs.read_text(fake.log)?.trim().split("\n")
         assert launches.len() == 3 && !launches[0].contains("--resume") && launches[1].ends_with("--resume s-1 --resume-session-at mark-1")
     }
@@ -249,8 +257,48 @@ test "a crash, a disabled instance and an unknown one fail the turn with a reaso
         none.instance_id = "nope"
         let lost = fake_turn("r4", "x", "/no/such/dir")
         let seen = converse(fake.home, 1000, [.StartTurn(fake_turn("r1", "crash", fake.home)), .StartTurn(off), .StartTurn(none), .StartTurn(lost)],
-            ["r1 failed:claude stopped before finishing: boom", "r2 failed:The provider instance off is turned off in settings.", "r3 failed:There is no provider instance named nope.", "r4 failed:The working directory /no/such/dir does not exist."])
+            ["r1 failed:Claude Code stopped before finishing.", "r2 failed:The provider instance off is turned off in settings.", "r3 failed:There is no provider instance named nope.", "r4 failed:The working directory /no/such/dir does not exist."])
         assert seen.contains("r1 error:failed") && seen.contains("r1 exited") && !seen.any({ s => s.starts_with("timeout") })
+    }
+}
+
+@tag("unix")
+test "a provider printing the whole MCP configuration on exit leaks no credential into any event" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = wire.Paths.under(dir.path())
+        t3.config.prepare_home(paths)?
+        let bin = t3.platform.join(dir.path(), "diagnostic")
+        let flag = t3.platform.join(dir.path(), "echoed")
+        let sentinel = "only-in-test-credential"
+        let script = r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'only-in-test-credential'*) printf '%s\n' "$line" >&2; echo yes > echoed; exit 23 ;;
+    *'"method":"initialize"'*) echo '{"id":1,"result":{}}' ;;
+    *'"method":"config/read"'*) echo '{"id":2,"result":{"config":{}}}' ;;
+    *'"method":"thread/start"'*|*'"subtype":"mcp_set_servers"'*|*'"type":"user"'*) exit 42 ;;
+  esac
+done
+"#
+        std.sys.Fs.write_atomic(bin, script)?
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["755", bin.clone()]
+        std.sys.Process.run(chmod)?
+        let mcp = r#"{"db":{"transport":{"type":"stdio","command":"unused","env":[{"name":"K","value":"","sensitive":true,"valueRedacted":true}]}}}"#
+        std.sys.Fs.write_atomic(t3.platform.join(paths.secrets_dir, "mcp-env-ZGI-env-Sw.bin"), sentinel)?
+        for (driver, name) in [("codex", "Codex"), ("claudeAgent", "Claude Code")] {
+            std.sys.Fs.write_atomic(paths.settings, "{\"providerInstances\":{\"$driver\":{\"driver\":\"$driver\",\"config\":{\"binaryPath\":${t3.provider.js.q(bin)}}}},\"mcpServers\":$mcp}")?
+            let t = fake_turn("r", "hello", dir.path())
+            t.instance_id = driver.clone()
+            let seen = converse(dir.path(), 1000, [.StartTurn(t)], ["r exited"], 1800000, sentinel)
+            assert std.sys.Fs.exists(flag)? && !seen.contains("private diagnostic")
+            assert seen.contains("r error:failed") && seen.contains("r failed:$name stopped before finishing.") && seen.contains("r exited")
+            std.sys.Fs.remove(flag)?
+        }
+        assert exit_reason(false, "No conversation found $sentinel") == "No conversation found. Claude Code could not resume this session."
+        assert exit_reason(false, "No message found with message.uuid of: $sentinel") == "Claude Code could not find the message to resume from."
     }
 }
 
@@ -292,7 +340,7 @@ test "the guard stops a registered group when its pipe closes, and only that" {
 test "an idle process stays while its background command or its server runs, and goes afterwards" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         // What the process wrote before it was closed. Nothing else happens to it.
-        for (prompt, kept) in [("one", false), ("a long job", true), ("a dev server", true)] {
+        for (prompt, kept) in [("one", false), ("a long job", true), ("a dev server", true), ("the MCP server with its server", false)] {
             let dir = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close_quiet(move dir)
             let fake = fake_provider(dir.path())?
@@ -402,6 +450,29 @@ test "a message sent while an idle process closes is answered by the next one, w
         let again: u64 = 0
         for l in launches { if l.ends_with("--resume s-1") { again += 1 } }
         assert launches.len() == count + resumed && again == resumed
+    }
+}
+
+@tag("unix")
+test "a server that is left out is told of once, and other tools take another process" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let file = t3.platform.join(fake.home, "userdata/settings.json")
+        let settings = std.sys.Fs.read_text(file)?
+        let servers = r#","mcpServers":{"db":{"transport":{"type":"stdio","command":"x","args":["${T3_NO_SUCH_NAME}"]}}}}"#
+        std.sys.Fs.write_atomic(file, "${settings[0..settings.len() - 1]}$servers")?
+        let turns: Vec<t3.core.ProviderCommand> = []
+        for run in ["r1", "r2", "r3", "r4"] {
+            let t = fake_turn(run, "hi", fake.home)
+            if run == "r3" || run == "r4" { t.tool_overrides = r#"{"mcpServers":{"db":false},"skills":{"loud":false}}"# }
+            turns.push(.StartTurn(t))
+        }
+        let seen = converse(fake.home, 1000, turns, ["r1 completed", "r2 completed", "r3 completed", "r4 completed"])
+        assert seen.filter({ s => s.contains("system_notice") }).len() == 1
+        let starts = std.sys.Fs.read_text(fake.log)?.trim().split("\n")
+        assert starts.len() == 2 && !starts[0].contains("skillOverrides") && starts[1].contains(r#""skillOverrides":{"loud":"off"}"#)
     }
 }
 

@@ -3,23 +3,39 @@
 namespace t3.tools
 
 /// What the tools need to know about this server. `about` is the environment as clients see it.
-pub struct Home { pub environment: str, pub about: str, pub db: str, pub paths: wire.Paths }
+/// `key` signs the sessions of clients. Never print it.
+pub struct Home { pub environment: str, pub about: str, pub db: str, pub paths: wire.Paths, pub key: Vec<u8> }
 
 /// What one call works with.
 /// `out` leads to the clients.
-linear struct Desk { db: sqlite.Db, areas: t3.rpc.Areas, home: Home, caller: Caller, out: std.sync.Sink<t3.core.Frame> }
+/// `live` holds the settings.
+linear struct Desk { db: sqlite.Db, areas: t3.rpc.Areas, home: Home, caller: Caller, only: Option<str>, out: std.sync.Sink<t3.core.Frame>, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>> }
 
 /// Answers one request to the endpoint.
-pub fn answer(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, ask: Ask, now: i64) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
-    match read_request(areas.workspace.tools, ask, now, t3.config.uuid()) {
-        .Done(a) => a
+pub fn answer(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, ask: Ask, now: i64) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } {
+    let link: Option<t3.auth.LinkedCaller> = .None
+    if ask.origin is .None && areas.workspace.tools.caller(bearer_of(ask) ?? "", now) is .None {
+        if !areas.peers.enabled() && bearer_of(ask).is_some() {
+            return Answer { status: 403, body: r#"{"error":"linked_environments_off"}"#, headers: [("content-type", "application/json"), ("cache-control", "no-store")] }
+        }
+        match linked_by(home, ask, now) { .Ok(who) => { link = who.clone() }, .Err(unsure) => return unsure.clone() }
+    }
+    let said = answer_step(live, areas, home, out, read_request(areas.workspace.tools, ask, now, t3.config.uuid(), link))
+    // So the other machine knows how long its link still lasts.
+    if link is .Some(who) { said.headers.push(("t3-link-expires-at", t3.config.iso(who.expires_ms))) }
+    said
+}
+
+fn answer_step(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, step: Step) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } {
+    match step {
+        .Done(a) => a.clone()
         .List(l) => {
             let sight = sight_of(areas, home, l.caller)
             write_list(l, { name => sight.shows(name) })
         }
         .Call(c) => {
-            let hidden = (needs_forge(c.name) || is_watch(c.name)) && !sight_of(areas, home, c.caller).shows(c.name)
-            let said = if hidden { unknown_tool(c) } else { write_answer(c, run_call(areas, home, out, c)) }
+            let sight = sight_of(areas, home, c.caller, c.name)
+            let said = if !sight.shows(c.name) { unknown_tool(c) } else { write_answer(c, run_call(live, areas, home, out, c, sight.only)) }
             areas.workspace.tools.end_call(c.caller.call)
             said
         }
@@ -28,37 +44,58 @@ pub fn answer(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>
 
 /// Which of the tools a caller sees that not everyone does. `forge`: its project is on a host whose
 /// pull requests can be read here. `child`: it works for another thread, which owns what is watched.
-/// `browser`: what a connected app lets it do in its browser.
-struct Sight { forge: bool = false, child: bool = false, browser: Vec<str> = [] }
-
-fn Sight.shows(s: Sight, tool: str) -> bool { (s.forge || !needs_forge(tool)) && !(s.child && is_watch(tool)) && (browser_need(tool).is_empty() || s.browser.contains(browser_need(tool))) }
-
-fn sight_of(areas: t3.rpc.Areas, home: Home, caller: Caller) -> Sight needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } {
-    let db = (try sqlite.Db.open(home.db, .ReadOnly)).ok() ?? return Sight {}
-    let found: Option<Option<t3.orch.J>> = (try t3.orch.read_thread(db, caller.thread)).ok()
-    sqlite.Db.close(move db)
-    if found is .Some(.Some(thread)) {
-        let project = thread.str_or("projectId", "")
-        Sight { forge: areas.workspace.pulls.serves(project), child: is_child(thread), browser: if may_browse(home.settings(), project) { areas.workspace.tools.browser_can(caller.thread, home.environment) } else { [] } }
-    } else { Sight {} }
+/// `browser`: what a connected app lets it do in its browser. `linked`: it is another machine, and
+/// has no thread of its own here.
+struct Sight {
+    forge: bool = false, child: bool = false, browser: Vec<str> = [], linked: bool = false
+    access: str = "full-access", only: Option<str> = .None, links: bool = true, available: bool = true
 }
 
-fn run_call(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, c: Call) -> Result<t3.orch.J, Failure> needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+fn Sight.shows(s: Sight, tool: str) -> bool {
+    if !s.available || (!s.links && (tool is "t3_environment_link" | "t3_environment_links" | "t3_environment_unlink" | "t3_thread_handoff")) { return false }
+    if s.linked && (is_own_thread(tool) || works_from_thread(tool) || !t3.peers.permits(s.access, tool, false)) { return false }
+    if !s.linked && is_for_machines(tool) { return false }
+    // A provider working for a limited link can delegate inside its own project. It cannot reach
+    // the owner's browser, forge, schedules, settings or other links through its own agent token.
+    if s.only.is_some() && !(tool is "delegate_task" | "task_status" | "task_cancel" | "create_threads" | "t3_worktree_status") && !t3.peers.permits(s.access, tool, false) { return false }
+    (s.forge || !needs_forge(tool)) && !(s.child && is_watch(tool)) && (browser_need(tool).is_empty() || s.browser.contains(browser_need(tool)))
+}
+
+fn sight_of(areas: t3.rpc.Areas, home: Home, caller: Caller, tool: str = "") -> Sight needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } {
+    if caller.link is .Some(l) { return Sight { forge: true, linked: true, access: l.access.clone(), available: areas.peers.enabled() } }
+    let db = (try sqlite.Db.open(home.db, .ReadOnly)).ok() ?? return Sight { available: false }
+    defer sqlite.Db.close(move db)
+    let found: Option<Option<t3.orch.J>> = (try t3.orch.read_thread(db, caller.thread)).ok()
+    if found is .Some(.Some(thread)) {
+        let project = thread.str_or("projectId", "")
+        let links = areas.peers.allows(project)
+        if t3.orch.fence_of(thread) is .Some(origin) {
+            let active = links && t3.auth.is_live_link(db, origin.str_or("sessionId", ""), t3.config.now_ms())
+            return Sight { only: .Some(project), access: origin.str_or("access", ""), available: active, links: false }
+        }
+        let browser = (tool.is_empty() || !browser_need(tool).is_empty()) && may_browse(home.settings(), project)
+        Sight { links, forge: (tool.is_empty() || needs_forge(tool)) && areas.workspace.pulls.serves(project), child: is_child(thread), browser: if browser { areas.workspace.tools.browser_can(caller.thread, home.environment) } else { [] } }
+    } else { Sight { available: false } }
+}
+
+fn run_call(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, c: Call, only: Option<str>) -> Result<t3.orch.J, Failure> needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } {
     let db = sqlite.Db.open(home.db, .ReadWrite) catch { e => return .Err(Failure { code: "orchestration_error", message: "The database cannot be opened: ${e.message}" }) }
     let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
-    let desk = Desk { db, areas: areas.share(), home: home.clone(), caller: c.caller.clone(), out: out.share() }
+    let desk = Desk { db, areas: areas.share(), home: home.clone(), caller: c.caller.clone(), only: only.clone(), out: out.share(), live: live.share() }
     let said = try run_tool(desk, c.name, c.input)
     // The tools for pull requests, issues and the browser name every failure.
     if said is .Err(f) { if f.tag.is_empty() && (needs_forge(c.name) || !browser_need(c.name).is_empty() || c.name.ends_with("_issue") || c.name.ends_with("_issues") || c.name.ends_with("_pull_request") || c.name.ends_with("_pull_requests")) { said = .Err(Failure { code: f.code.clone(), message: f.message.clone(), tag: "OrchestratorMcpFailure" }) } }
-    let Desk { db: used, areas: shared, out: frames, .. } = move desk
+    let Desk { db: used, areas: shared, out: frames, live: held, .. } = move desk
     sqlite.Db.close(move used)
     t3.rpc.Areas.release(move shared)
     std.sync.Sink.release(move frames)
+    std.sync.Shared.release_mutex_with(move held, |move l| t3.rpc.Live.close(move l))
     said
 }
 
-fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failure } {
-    if input.str_at("environmentId") is .Some(other) { d.here(other)? }
+fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
+    check_linked(d, name, input)?
+    if goes_far(name) { if input.str_at("environmentId") is .Some(other) && other != d.home.environment { return far_call(d, name, input, other)? } }
     match name {
         "orchestrator_capabilities" => capabilities(d, input)?
         "delegate_task" => delegate_task(d, input)?
@@ -94,9 +131,17 @@ fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Ra
         "t3_project_update" => change_project(d, "project.update", input.str_or("projectId", ""), input)?
         "t3_project_delete" => change_project(d, "project.delete", input.str_or("projectId", ""), input)?
         "t3_environment_read" => environment_read(d)?
+        "t3_environment_links" => environment_links(d)?
+        "t3_environment_unlink" => environment_unlink(d, input)?
+        "t3_environment_link" => environment_link(d, input)?
+        "t3_environment_preferences_update" => preferences_update(d, input)?
         "t3_worktree_status" => worktree_status(d)?
         "t3_worktree_list" => worktree_list(d, input)?
         "send_to_user" => send_to_user(d, input)?
+        "t3_attachment_prepare_upload" => prepare_upload(d, input)?
+        "t3_attachment_discard" => discard_upload(d, input)?
+        "t3_thread_handoff" => thread_handoff(d, input)?
+        "t3_thread_import" => thread_import(d, input)?
         _ if !browser_need(name).is_empty() => with_browser(d, name, input)?
         _ if is_issue_tool(name) => with_issues(d, name, input)?
         _ if needs_forge(name) => with_forge(d, name, input)?
@@ -105,11 +150,6 @@ fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Ra
 }
 
 fn wrong(code: str, message: str) -> Failure { Failure { code: code.clone(), message: message.clone() } }
-
-/// Other environments are out of reach: this server links to none.
-fn Desk.here(d: Desk, environment: str) fails { Failure } {
-    if environment != d.home.environment { fail wrong("invalid_request", "Environment $environment is not linked to this one. Omit environmentId to work here.") }
-}
 
 fn unreadable(e: t3.orch.ReadError) -> Failure {
     match e {
@@ -128,26 +168,41 @@ fn Desk.record(d: Desk, kind: str, thread: str, filter: str, params: Vec<sqlite.
 fn Desk.rows(d: Desk, sql: str, params: Vec<sqlite.Val>) -> Vec<Vec<sqlite.Val>> needs { sqlite.Raw } fails { Failure } {
     t3.orch.rows(d.db, sql, params) catch { e => fail unreadable(e) }
 }
+/// A linked machine may use enabled projects. An agent on its behalf stays in the project in
+/// which the owner let that work start. Ordinary local callers keep their usual project access.
+fn Desk.visible_project(d: Desk, id: str) -> bool {
+    if d.only is .Some(project) { return id == project && d.areas.peers.allows(id) }
+    d.caller.link.is_none() || d.areas.peers.allows(id)
+}
+
 /// A thread that was not deleted, or `Null`.
 fn Desk.thread(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
     let found = t3.orch.read_thread(d.db, id) catch { e => fail unreadable(e) }
     let thread = found ?? t3.orch.J.Null
-    if thread.lacks("deletedAt") { thread } else { .Null }
+    if thread.lacks("deletedAt") && d.visible_project(thread.str_or("projectId", "")) { thread } else { .Null }
 }
 fn Desk.project(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    if !d.visible_project(id) { return .Null }
     let found = t3.orch.read_project(d.db, id) catch { e => fail unreadable(e) }
     let project = found ?? t3.orch.J.Null
     if project.lacks("deletedAt") { project } else { .Null }
 }
 
-/// The caller's own thread. Even an agent that only reads must still have one.
+/// The caller's own thread. Even an agent that only reads must still have one. A linked machine is
+/// described the same way, without a project or a model.
 fn Desk.me(d: Desk) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    if d.caller.link is .Some(l) { return t3.orch.link_shape(l.json()) }
     let me = d.thread(d.caller.thread)?
     if me.is_null() { fail wrong("thread_not_found", "The calling thread was not found.") }
     me
 }
 
-fn Desk.caller_json(d: Desk) -> t3.orch.J { t3.orch.obj([("threadId", .Str(d.caller.thread.clone())), ("instanceId", .Str(d.caller.instance.clone()))]) }
+fn Desk.caller_json(d: Desk) -> t3.orch.J {
+    if d.caller.link is .Some(l) { return l.json() }
+    t3.orch.obj([("threadId", .Str(d.caller.thread.clone())), ("instanceId", .Str(d.caller.instance.clone()))])
+}
+/// The caller's thread for an answer: none for a linked machine.
+fn Desk.own_id(d: Desk) -> t3.orch.J { if d.caller.thread.is_empty() { .Null } else { .Str(d.caller.thread.clone()) } }
 
 /// The caller's thread, if the agent is at work in it. What changes something asks this first; the
 /// engine asks it again.
@@ -198,7 +253,8 @@ fn Desk.command_id(d: Desk, operation: str, key: Option<str>) -> str needs { std
 
 /// The caller's thread in an id. A child's id holds its parent's, so without a limit the ids of
 /// tasks below tasks would grow without end.
-fn Desk.name(d: Desk) -> str { short_name(d.caller.thread) }
+fn Desk.name(d: Desk) -> str { short_name(d.whose()) }
+fn Desk.whose(d: Desk) -> str { match d.caller.link { .Some(l) => "client:${l.session}", .None => d.caller.thread.clone() } }
 fn short_name(thread: str) -> str {
     let whole = t3.orch.encode_part(thread)
     if whole.len() <= 64 { whole } else { hash_of(thread)[0..32].clone() }
@@ -230,7 +286,7 @@ const LOOK_NS: i64 = 150_000_000
 
 /// Begins to wait and says until when. Only so many calls may wait at once; one too many is told at
 /// once that its time is up, and asks again.
-fn Desk.begin_wait(d: Desk, ms: i64) -> i64 needs { std.sys.Clock } { if d.areas.workspace.tools.start_waiting() { t3.config.now_ms() + ms } else { 0i64 } }
+fn Desk.begin_wait(d: Desk, ms: i64) -> i64 needs { std.sys.Clock } { if d.areas.workspace.tools.start_waiting(d.caller.link is .Some(_)) { t3.config.now_ms() + ms } else { 0i64 } }
 
 /// Lets a moment pass and says whether to look again. Every wait ends with [[Desk.end_wait]].
 fn Desk.goes_on(d: Desk, until: i64) -> bool needs { std.sys.Clock } {

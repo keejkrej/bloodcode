@@ -13,6 +13,11 @@ pub struct Claude {
     pub access: Option<t3.tools.Access> = .None
     /// The skills a message can name, for the message about to be sent.
     pub skills: Map<str, SkillTarget>
+    /// The user's MCP servers for the process that runs now, by name, and the skills that are off.
+    pub servers: Vec<(str, str)> = []
+    pub skills_off: Vec<str> = []
+    /// The servers that did not answer this process in time.
+    priv slow: Vec<str> = []
     priv run: Option<t3.core.StartTurn> = .None
     priv last_run: str = ""
     priv stopping: bool = false
@@ -45,6 +50,8 @@ pub struct Claude {
     priv streamed: Set<str>
     /// Messages sent into the running turn that Claude has not picked up, by the id it was given.
     priv steers: std.OrderedMap<str, str>
+    /// UUID on the opening prompt, when that message was taken from the queue.
+    priv queued: str = ""
     /// How the run ends, unless Claude goes on with one of those. It ended a turn of its own, and
     /// begins the next by itself.
     priv held: Option<t3.core.ProviderEventKind> = .None
@@ -221,6 +228,46 @@ pub fn Claude.launched(mut c: Claude) {
     c.held = .None
     c.tells = false
     c.abandoned = false
+    c.slow.clear()
+}
+
+/// Tells Claude Code which MCP servers it has besides its own: T3 Code's and the user's. This goes
+/// over stdin, as other programs can read a command line.
+fn claude_give_servers(mut c: Claude, kind: str, mut out: Out) {
+    let all = t3.provider.js.Obj.new()
+    if c.access is .Some(a) { all.raw("t3-code", "{\"type\":\"http\",\"url\":${t3.provider.js.q(a.url)},\"headers\":{\"Authorization\":${t3.provider.js.q("Bearer ${a.token}")}},\"timeout\":3900000}") }
+    for (name, config) in c.servers { all.raw(name, config) }
+    if c.access.is_none() && c.servers.is_empty() { return }
+    claude_control(mut c, "{\"subtype\":\"mcp_set_servers\",\"servers\":${all.done()}}", kind, mut out)
+}
+
+/// Claude Code answered which servers it could reach. When it refuses them altogether, T3 Code's own
+/// tools must not go with them.
+fn claude_took_servers(mut c: Claude, r: std.json.Value, mut out: Out) {
+    if t3.provider.js.text(r, "subtype") == "success" {
+        let codes = t3.provider.js.sub(t3.provider.js.sub(r, "response"), "error_codes")
+        for name in t3.provider.js.keys(codes) { if t3.provider.js.text(codes, name) == "CONNECT_TIMEOUT" { c.slow.push(name.clone()) } }
+        return
+    }
+    if c.servers.is_empty() { return }
+    for (name, _) in c.servers { out.servers.push((name.clone(), .Failed)) }
+    c.servers.clear()
+    claude_give_servers(mut c, "tools", mut out)
+}
+
+/// Claude Code lists its servers when a turn begins, with those from its own configuration. It never
+/// starts a turn before it knows of ours; one of its own may still be on its way.
+fn claude_server_states(c: Claude, v: std.json.Value, mut out: Out) {
+    for s in t3.provider.js.list(v, "mcp_servers") {
+        let name = t3.provider.js.text(s, "name")
+        if is_own_name(name) { continue }
+        match t3.provider.js.text(s, "status") {
+            "connected" => out.servers.push((name, .Ready))
+            "needs-auth" => out.servers.push((name, .SignIn))
+            "failed" => { let state: ServerState = if c.slow.contains(name) { .Slow } else { .Failed }; out.servers.push((name, state)) }
+            _ => {}
+        }
+    }
 }
 
 /// Starts a run, or adds the message to the active one when it has the same run id. A different
@@ -246,16 +293,16 @@ pub fn Claude.start(mut c: Claude, move turn: t3.core.StartTurn, blocks: Vec<str
     if !c.initialized {
         c.initialized = true
         c.started_ms = out.ms
-        // Over stdin, as other programs can read a command line.
         if c.access.clone() is .Some(a) {
             claude_control(mut c, "{\"subtype\":\"initialize\",\"hooks\":$CLAUDE_HOOKS,\"appendSystemPrompt\":${t3.provider.js.q(t3.tools.claude_prompt(a.browser))}}", "initialize", mut out)
-            claude_control(mut c, "{\"subtype\":\"mcp_set_servers\",\"servers\":{\"t3-code\":{\"type\":\"http\",\"url\":${t3.provider.js.q(a.url)},\"headers\":{\"Authorization\":${t3.provider.js.q("Bearer ${a.token}")}},\"timeout\":3900000}}}", "tools", mut out)
         } else { claude_control(mut c, "{\"subtype\":\"initialize\",\"hooks\":$CLAUDE_HOOKS}", "initialize", mut out) }
+        claude_give_servers(mut c, "tools", mut out)
     }
     if !turn.title.is_empty() { c.title = turn.title.clone() }
     claude_unnamed(mut c)
     claude_name(mut c, mut out)
-    claude_prompt(mut c, turn, blocks, "", mut out)
+    let id = claude_prompt(mut c, turn, blocks, "", mut out)
+    c.queued = if turn.queued_message.is_empty() { "" } else { id.clone() }
     c.run = .Some(turn)
 }
 
@@ -276,6 +323,13 @@ fn claude_unnamed(mut c: Claude) {
     let waits = false
     c.calls.for_each { _, kind => if kind == "rename" { waits = true } }
     if waits { c.named = "" }
+}
+
+/// A skill that is off must not come in by being named.
+fn claude_skills_on(c: Claude) -> Map<str, SkillTarget> {
+    let out = c.skills.clone()
+    for off in c.skills_off { for name in c.skills.keys() { if std.text.lower(name) == std.text.lower(off) { out.remove(name) } } }
+    out
 }
 
 fn claude_text(text: str) -> str { "{\"type\":\"text\",\"text\":${t3.provider.js.q(text)}}" }
@@ -299,7 +353,7 @@ fn claude_prompt(mut c: Claude, turn: t3.core.StartTurn, blocks: Vec<str>, prior
     let think = claude_choice(turn.model, turn.options).ultrathink && !turn.prompt.trim().starts_with("Ultrathink:")
     let text = if think { "Ultrathink:\n${turn.prompt}" } else { turn.prompt.clone() }
     let parts: Vec<str> = []
-    if claude_mentions(text, c.skills) is .Some((lead, command)) {
+    if claude_mentions(text, claude_skills_on(c)) is .Some((lead, command)) {
         if is_goal(text) {
             // Claude Code takes a goal only from a prompt that is one text.
             if lead is .Some(whole) { text = whole.clone() }
@@ -395,6 +449,13 @@ fn claude_session_rules(ask: ClaudeAsk) -> str {
     t3.provider.js.array(out)
 }
 
+/// Starting a session or submitting the prompt is not a receipt for its contents.
+fn claude_read(mut c: Claude, mut out: Out) {
+    if c.queued.is_empty() { return }
+    if c.run is .Some(t) { out.read(t.queued_message) }
+    c.queued = ""
+}
+
 /// Feeds one line of Claude Code's output.
 pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
     let .Some(v) = t3.provider.js.parse(line) else { return }
@@ -404,6 +465,7 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
             let r = t3.provider.js.sub(v, "response")
             let kind = c.calls.remove(t3.provider.js.text(r, "request_id")) ?? ""
             if kind == "initialize" { c.about = t3.provider.js.raw(r, "response", "{}") }
+            if kind == "tools" { claude_took_servers(mut c, r, mut out) }
             if kind == "rename" && t3.provider.js.text(r, "subtype") != "success" { c.named = "" }
         }
         "control_cancel_request" => {
@@ -419,10 +481,12 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
             c.tells = true
             let state = t3.provider.js.text(v, "state")
             if state == "queued" { return }
-            let .Some(message) = c.steers.remove(t3.provider.js.text(v, "command_uuid")) else { return }
-            if state == "started" { c.held = .None; return }
+            let id = t3.provider.js.text(v, "command_uuid")
+            if !id.is_empty() && c.queued == id && state is "started" | "completed" { return claude_read(mut c, mut out) }
+            let .Some(message) = c.steers.remove(id) else { return }
+            if state == "started" { c.held = .None; out.read(message); return }
             // Claude will not read it any more.
-            if state != "completed" { out.decline(message) }
+            if state == "completed" { out.read(message) } else { out.decline(message) }
             if c.steers.len() == 0 { claude_release(mut c, mut out) }
         }
         "system" => claude_system(mut c, v, mut out)
@@ -442,11 +506,13 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
 fn claude_release(mut c: Claude, mut out: Out) { if std.mem.replace(mut c.held, .None) is .Some(how) { claude_finish(mut c, how.clone(), mut out) } }
 
 /// An old Claude says neither that it read a message nor that it goes on with it, so the run ends
-/// once nothing came for this long. Then the message was read during the turn.
+/// once nothing came for this long. Silence alone cannot confirm delivery.
 const CLAUDE_SILENT_MS: u64 = 5000
 pub fn Claude.tick(mut c: Claude, mut out: Out) {
     if c.held.is_none() || c.tells || out.ms < c.held_ms + CLAUDE_SILENT_MS { return }
+    c.steers.for_each { _, message => out.uncertain(message) }
     c.steers.clear()
+    c.abandoned = true
     claude_release(mut c, mut out)
 }
 
@@ -464,10 +530,11 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         "init" => {
             if c.held.is_some() && !c.tells {
                 // It takes them one by one, in the order they came.
-                for id in c.steers.keys() { let _ = c.steers.remove(id); break }
+                for id in c.steers.keys() { if c.steers.remove(id) is .Some(message) { out.read(message) }; break }
                 c.held = .None
             }
             out.opened = true
+            claude_server_states(c, v, mut out)
             c.model = t3.provider.js.text(v, "model")
             let id = t3.provider.js.text(v, "session_id")
             // It comes with every turn, and says that Claude has taken this one up.
@@ -544,6 +611,7 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
     }
 }
 
+/// A line in the thread that is not the agent's.
 fn claude_notice(mut out: Out, id: str, text: str) {
     out.item(id, "system_notice", "completed", text, "{\"message\":${t3.provider.js.q(text)}}")
 }
@@ -698,6 +766,7 @@ fn claude_assistant(mut c: Claude, v: std.json.Value, mut out: Out) {
         c.said = c.session.clone()
         out.emit(.SessionStarted { native_id: c.session.clone() })
     }
+    claude_read(mut c, mut out)
     c.mark = t3.provider.js.word(v, "uuid") ?? c.mark.clone()
     let speed = t3.provider.js.text(t3.provider.js.sub(m, "usage"), "speed")
     if speed == "fast" {
@@ -1159,7 +1228,10 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
     }
     c.ledger = told
     if c.run.is_none() { return }
-    for id in t3.provider.js.texts(v, "user_message_uuids") { let _ = c.steers.remove(id) }
+    for id in t3.provider.js.texts(v, "user_message_uuids") {
+        if id == c.queued { claude_read(mut c, mut out) }
+        if c.steers.remove(id) is .Some(message) { out.read(message) }
+    }
     let origin = t3.provider.js.text(t3.provider.js.sub(v, "origin"), "kind")
     // A finished background task wakes Claude for a turn of its own.
     if !origin.is_empty() && origin != "human" { return }
@@ -1190,6 +1262,7 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
         return
     }
     if !failed {
+        claude_read(mut c, mut out)
         claude_fast(mut c, v, mut out)
         if claude_holds(mut c, .TurnCompleted, out.ms) { return }
         claude_finish(mut c, .TurnCompleted, mut out)
@@ -1220,6 +1293,8 @@ fn claude_fail(mut c: Claude, class: str, message: str, code: Option<str>, mut o
 
 fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Out) {
     if c.run.is_none() { return }
+    if how is .TurnFailed { .. } && !c.queued.is_empty() && c.run is .Some(t) { out.uncertain(t.queued_message) }
+    c.queued = ""
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
     let open = std.mem.replace(mut c.open, std.OrderedMap.new())
     open.for_each { id, item =>
@@ -1260,7 +1335,9 @@ pub fn Claude.exited(mut c: Claude, detail: str, mut out: Out) {
     if c.stopping { claude_finish(mut c, .TurnInterrupted, mut out) } else {
         if detail.contains("No conversation found") { c.session = "" }
         if claude_unforked(mut c, detail, mut out) { return }
-        // The turn itself had ended. What it left unread gets a run of its own.
+        // The process could have taken up a message just before the connection broke.
+        c.steers.for_each { _, message => out.uncertain(message) }
+        c.steers.clear()
         if c.held.is_some() { return claude_release(mut c, mut out) }
         claude_fail(mut c, "transport_error", detail, .None, mut out)
     }

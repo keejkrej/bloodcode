@@ -10,6 +10,10 @@ pub struct Caller {
     pub instance: str
     /// The running call, for [[Toolbox.is_wanted]].
     pub call: u64 = 0
+    /// Set when a linked machine calls. It has no thread here, so `thread` is empty then.
+    pub link: Option<LinkCall> = .None
+    /// The address a linked machine reached this one by, such as `https://desk.example`.
+    pub base: str = ""
 }
 
 /// Where an agent finds the tools. Never print it: `token` is the credential itself.
@@ -24,7 +28,10 @@ struct Opened { id: str, hash: str }
 /// A call being answered. `id` is what the client called it, as raw JSON.
 struct Running { number: u64, hash: str, id: str, dropped: bool = false }
 
-struct Held { url: str = "", credentials: Vec<Credential> = [], opened: Vec<Opened> = [], running: Vec<Running> = [], calls: u64 = 0, waiting: u64 = 0, browsers: Browsers = Browsers {} }
+struct Held { url: str = "", credentials: Vec<Credential> = [], opened: Vec<Opened> = [], running: Vec<Running> = [], calls: u64 = 0, waiting: u64 = 0, browsers: Browsers = Browsers {}, uploads: Vec<Upload> = [], moving: Vec<str> = [], moves: Vec<(str, Option<Failure>)> = [] }
+
+/// A file somebody may upload here, and who asked for its address: nobody else may use it.
+struct Upload { id: str, owner: str, at: i64 }
 
 /// The registry, as every part of the server shares it.
 pub struct Toolbox { priv held: std.sync.Shared<std.sync.Mutex<Held>> }
@@ -34,7 +41,9 @@ const IDLE_MS: i64 = 86_400_000
 /// MCP sessions one credential may have open. A client that opens more loses its oldest.
 const SESSIONS: u64 = 16
 /// Calls that may wait at the same time, fewer than there are threads to answer requests.
-pub const WAITERS: u64 = 12
+pub const WAITERS: u64 = 24
+/// Of these, the places that linked machines leave to the agents here.
+const OWN_WAITERS: u64 = 8
 
 pub fn Toolbox.new() -> Toolbox { Toolbox { held: std.sync.Shared.new_mutex(Held {}) } }
 pub fn Toolbox.share(b: Toolbox) -> Toolbox { Toolbox { held: b.held.share() } }
@@ -45,6 +54,9 @@ pub fn Toolbox.release(move b: Toolbox) {
 
 /// Tells where the endpoint listens. Without it no agent is given the tools.
 pub fn Toolbox.listen(b: Toolbox, port: u16) { b.held.with_mutex({ mut h => h.url = "http://127.0.0.1:$port/mcp" }) }
+
+/// This server as an agent on this machine reaches it.
+fn Toolbox.base(b: Toolbox) -> str { b.held.with_mutex({ mut h => h.url.replace("/mcp", "") }) }
 
 fn hash_of(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token))) }
 
@@ -137,10 +149,33 @@ priv fn cancel_call(b: Toolbox, token: str, id: str) {
 /// Whether anybody still wants the answer of a call. Waiting calls ask this often.
 pub fn Toolbox.is_wanted(b: Toolbox, number: u64) -> bool { b.held.with_mutex({ mut h => h.running.any({ r => r.number == number && !r.dropped }) }) }
 
-/// Takes one of the places to wait in. Give it back with [[Toolbox.stop_waiting]].
-pub fn Toolbox.start_waiting(b: Toolbox) -> bool {
+/// An upload is kept for a day after it ended, which is at most ten minutes after its address was given.
+const UPLOAD_KEPT_MS: i64 = 87_000_000
+fn Toolbox.own_upload(b: Toolbox, id: str, owner: str, now: i64) {
     b.held.with_mutex({ mut h =>
-        if h.waiting >= WAITERS { false } else { h.waiting += 1; true }
+        h.uploads.retain({ u => now - u.at < UPLOAD_KEPT_MS })
+        h.uploads.push(Upload { id: id.clone(), owner: owner.clone(), at: now })
+    })
+}
+fn Toolbox.owns_upload(b: Toolbox, id: str, owner: str) -> bool { b.held.with_mutex({ mut h => h.uploads.any({ u => u.id == id && u.owner == owner }) }) }
+fn Toolbox.forget_upload(b: Toolbox, id: str) { b.held.with_mutex({ mut h => h.uploads.retain({ u => u.id != id }) }) }
+
+/// Work that must not happen twice at a time: a thread's move, or a thread that arrives. Gives false
+/// while somebody else is at it. End it with [[Toolbox.end_move]].
+fn Toolbox.begin_move(b: Toolbox, name: str) -> bool { b.held.with_mutex({ mut h => if h.moving.contains(name) { false } else { h.moving.push(name.clone()); true } }) }
+fn Toolbox.end_move(b: Toolbox, name: str) { b.held.with_mutex({ mut h => h.moving.retain({ m => m != name }) }) }
+
+/// Somebody waits for the first try of a move and hears how it went. An empty message says well.
+fn Toolbox.await_move(b: Toolbox, name: str) { b.held.with_mutex({ mut h => h.moves.push((name.clone(), .None)) }) }
+fn Toolbox.report_move(b: Toolbox, name: str, how: Failure) { b.held.with_mutex({ mut h => for i in 0..h.moves.len() { if h.moves[i].0 == name { h.moves[i] = (name.clone(), .Some(how.clone())) } } }) }
+fn Toolbox.move_news(b: Toolbox, name: str) -> Option<Failure> { b.held.with_mutex({ mut h => match h.moves.find_index({ m => m.0 == name }) { .Some(i) => h.moves[i].1.clone(), .None => .None } }) }
+fn Toolbox.forget_move(b: Toolbox, name: str) { b.held.with_mutex({ mut h => h.moves.retain({ m => m.0 != name }) }) }
+fn Toolbox.moves_awaited(b: Toolbox) -> bool { b.held.with_mutex({ mut h => !h.moves.is_empty() }) }
+
+/// Takes one of the places to wait in. Give it back with [[Toolbox.stop_waiting]].
+pub fn Toolbox.start_waiting(b: Toolbox, linked: bool = false) -> bool {
+    b.held.with_mutex({ mut h =>
+        if h.waiting >= (if linked { WAITERS - OWN_WAITERS } else { WAITERS }) { false } else { h.waiting += 1; true }
     })
 }
 pub fn Toolbox.stop_waiting(b: Toolbox) { b.held.with_mutex({ mut h => if h.waiting > 0 { h.waiting -= 1 } }) }
@@ -216,7 +251,9 @@ test "sessions and calls belong to their credential" {
         b.end_call(mine)
         b.revoke("c")
         assert !b.is_wanted(theirs) && !knows_session(b, c.token, "s")
-        for _ in 0..WAITERS { assert b.start_waiting() }
+        for _ in 0..WAITERS - OWN_WAITERS { assert b.start_waiting(true) }
+        assert !b.start_waiting(true)
+        for _ in 0..OWN_WAITERS { assert b.start_waiting() }
         assert !b.start_waiting()
         b.stop_waiting()
         assert b.start_waiting()

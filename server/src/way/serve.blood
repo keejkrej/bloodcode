@@ -1,0 +1,162 @@
+/// The thread that keeps the way to the relay open while the server runs.
+namespace t3.way
+
+/// How long to leave a relay alone that turned this machine away for something that may pass, such as an
+/// older version.
+const LATER_MS: u64 = 600_000
+const SOON_MS: u64 = 30_000
+const LOOKUP_NS: u64 = 10_000_000_000
+const SLICE_NS: u64 = 100_000_000
+
+/// What this server is, for the relay.
+pub struct About {
+    pub db: str
+    pub environment: str
+    pub version: str
+    pub system: str
+    /// Where it listens on this machine's own loopback address, or nothing if it does not.
+    pub port: Option<u16>
+    /// What marks the requests that came through the relay. See `Setup.relay_key`.
+    pub mark: str
+}
+
+/// The loop's view of this server. `turn` is the wish that the connection is for.
+layer Here(w: Way, turn: u64, about: About, bell: std.sync.Channel<()>, feed: std.sync.Shared<std.sync.Mutex<Feed>>): relay.Beside needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    fn server() -> Option<relay.Here> { .Some(relay.Here { port: about.port ?? return .None, version: about.version.clone(), environment: about.environment.clone() }) }
+
+    fn setting(name: str) -> Option<str> { std.sys.Env.var("BLOODCODE_RELAY_$name") }
+
+    fn events(first: bool) -> Option<(Vec<str>, Vec<relay.Notice>)> {
+        if w.is_over(turn) { return .None }
+        std.sync.Shared.with_mutex(feed, |mut f| -> Option<(Vec<str>, Vec<relay.Notice>)> { f.take(first) })
+    }
+
+    fn keep(link: relay.Link) {
+        let _ = w.keep(turn, link)
+    }
+
+    fn tell(news: relay.News) -> bool {
+        let line = ""
+        let _ = w.update(turn, |mut s| {
+            match news {
+                .Linking { .. } => { s.problem = "This machine must be registered with its public key." }
+                .Online { origin } => { if !(s.phase is .Online) { line = "Reachable at $origin through your relay." }; s.phase = .Online; s.problem = "" }
+                .Trouble { why } => {
+                    // The same trouble is told once, not at every try.
+                    if s.problem != why { line = "The relay: $why" }
+                    s.problem = why.clone()
+                    if !(s.phase is .Joining) { s.phase = .Away }
+                }
+                .Speed { line: said } => { line = said.clone() }
+                .Stopped => {}
+            }
+        })
+        if !line.is_empty() { std.sys.Stdio.eprintln(line) }
+        !w.is_over(turn)
+    }
+
+    fn ends(ms: u64) -> bool {
+        if w.is_over(turn) { return true }
+        if ms == 0 { return false }
+        let _ = bell.recv_timeout(ms * 1_000_000)
+        w.is_over(turn)
+    }
+}
+
+/// Looks names up in a process of its own. The system's way can hang for half a minute without a network,
+/// and nothing but the process's end stops it, so the server could not end either.
+layer ByChild(w: Way, program: str): relay.Names needs { std.sys.Process } {
+    fn resolve(host: str) -> Vec<str> {
+        if httpd.parse_ip(host) is .Some(_) { return [host.clone()] }
+        let cmd = std.sys.command(program)
+        cmd.args = [RESOLVE_COMMAND.clone(), host.clone()]
+        let options = std.sys.SpawnOptions.piped()
+        options.stdin = .Null
+        options.stderr = .Null
+        let child = std.sys.spawn_io(cmd, options) ?? return []
+        let said = std.bytes.Bytes.new()
+        for _ in 0..LOOKUP_NS / SLICE_NS {
+            match (try child.read_stdout_within(mut said, SLICE_NS)) {
+                .Ok(n) => if n == 0 { break }
+                .Err(e) => if !(e.kind is .TimedOut) || std.sync.Shared.with_mutex(w.state, |mut s| -> bool { s.stopping }) { break }
+            }
+        }
+        child.abort()
+        let out: Vec<str> = []
+        for line in std.text.split(said.into_str_lossy(), "\n") { if httpd.parse_ip(line.trim()) is .Some(_) { out.push(line.trim().clone()) } }
+        out
+    }
+}
+
+/// The hidden command that [[ByChild]] runs.
+pub const RESOLVE_COMMAND: str = "__resolve"
+
+pub fn run_resolve(argv: Vec<str>) -> u8 needs { std.sys.Dns, std.sys.Stdio } {
+    let found: Vec<str> = std.sys.Dns.resolve(if argv.len() > 1 { argv[1].clone() } else { "" }) ?? []
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${std.text.join(found, "\n")}\n"))) is .Err(_) { return 1 }
+    if found.is_empty() { 1 } else { 0 }
+}
+
+/// Serves until [[Way.stop]]. Nothing here is asked of anyone while no relay is joined.
+pub fn run(w: Way, about: About, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, bell: std.sync.Channel<()>, handover: std.sync.Channel<std.sys.Poller>)
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    let poller = (try handover.recv()).ok() ?? return
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let program = std.sys.Process.self_path() ?? "bloodcode"
+    while w.wish() is .Some((joined, turn)) {
+        let j = joined ?? { if (try bell.recv()) is .Err(_) { return }; continue }
+        let first = j.link.origin.is_empty()
+        let feed = std.sync.Shared.new_mutex(Feed {})
+        defer std.sync.Shared.release_mutex(move feed)
+        let quit = std.sync.Channel.unbounded<()>()
+        defer std.sync.Channel.release(move quit)
+        let end: Result<relay.End, relay.Trouble> = scope {
+            let notices = fork { watch_feed(about.db, feed, quit) }
+            let result = provide { Here(w, turn, about, bell, feed), Owner(live, w, turn), ByChild(w, program) } {
+                try relay.run(j.link, .Attach, j.name, about.system, about.mark, mut poller, w.waker)
+            }
+            std.sync.Channel.close(quit)
+            notices.join_ok()
+            result
+        }
+        if w.is_over(turn) { continue }
+        let (why, gone) = match end {
+            .Ok(.Stopped) => continue
+            .Ok(.Refused(r)) => (said_no(r), r == .Unknown || r == .Removed)
+            .Err(relay.Trouble { message }) => (message.clone(), false)
+        }
+        std.sys.Stdio.eprintln("The relay: $why")
+        let over = first || gone
+        // It has to be joined anew. Whoever came through it has no way back to this machine.
+        if gone {
+            // Serialize with leave and with the last work accepted from this connection.
+            let ended = std.sync.Shared.with_mutex(live, |mut l| -> bool {
+                if w.is_over(turn) { return false }
+                let done = try end_relayed(mut l, .None, t3.config.now_ms())
+                let removed = try std.sys.Fs.remove(w.link_file())
+                done is .Ok(_) && (removed is .Ok(_) || removed is .Err(std.sys.IoError { kind: .NotFound, .. }))
+            })
+            if !ended && !w.is_over(turn) { std.sys.Stdio.eprintln("warning: could not clear all relay sessions and registration.") }
+        }
+        let _ = w.update(turn, |mut s| {
+            s.problem = why.clone()
+            if over { s.joined = .None; s.phase = .Off } else { s.phase = .Away }
+        })
+        if !over { let _ = bell.recv_timeout((if end is .Ok(_) { LATER_MS } else { SOON_MS }) * 1_000_000) }
+    }
+}
+
+fn said_no(r: relay.Refusal) -> str {
+    match r {
+        .Version => "The relay and Bloodcode on this machine have different versions. Update both."
+        .Proof => "The relay did not accept this machine's key."
+        .Unknown => "Register this machine’s public key on the relay before joining."
+        .Removed => "This machine was removed on the relay. To reach it again, join it again."
+        .Taken | .Replaced => "Another server with this machine's key is connected."
+        .Declined => "The relay's owner declined this machine."
+        .Expired => "Nobody confirmed the code in time. Join again for a new one."
+        .Crowded => "The relay takes no more machines."
+        .Busy => "Too many machines wait for their code right now. Try again in a few minutes."
+    }
+}
