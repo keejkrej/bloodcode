@@ -1,0 +1,121 @@
+// Reject unexpected files (including links) before packaging, signing or reusing a build.
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const requireOk = (ok, why) => { if (!ok) throw new Error(why); };
+const text = (path) => readFileSync(path, "utf8");
+const command = (tool, args) => execFileSync(tool, args, { encoding: "utf8" }).trim();
+
+function entries(dir, names) {
+  requireOk(lstatSync(dir).isDirectory(), "expected a real directory");
+  const actual = readdirSync(dir);
+  requireOk(actual.length === names.length && names.every((name) => actual.includes(name)), "unexpected or missing files in " + dir);
+}
+
+function regular(dir, name) {
+  const path = join(dir, name);
+  const stat = lstatSync(path);
+  requireOk(stat.isFile() && stat.nlink === 1, "expected a regular, unlinked " + name);
+  return path;
+}
+
+function checkClient(dir) {
+  entries(dir, [".t3-web-client", "index.html", "icon.svg", ".vite", "assets"]);
+  requireOk(lstatSync(regular(dir, ".t3-web-client")).size === 0, "invalid client marker");
+  regular(dir, "index.html");
+  regular(dir, "icon.svg");
+  entries(join(dir, ".vite"), ["manifest.json"]);
+  const manifest = JSON.parse(text(regular(join(dir, ".vite"), "manifest.json")));
+  const assets = join(dir, "assets");
+  const allowed = ["app.wasm", "page.css", "icons.js", "files.js", "machines.js", "server.js", "paint.js", "host.js", "main.js"];
+  requireOk(Object.keys(manifest).length === allowed.length, "unexpected manifest entries");
+  const expected = allowed.map((key) => {
+    const file = manifest[key]?.file;
+    requireOk(typeof file === "string" && /^assets\/[a-z]+-[a-f0-9]{8}\.[a-z]+$/.test(file), "invalid asset name");
+    return file.slice("assets/".length);
+  });
+  entries(assets, expected);
+  for (const [i, name] of expected.entries()) {
+    const [base, ext] = allowed[i].split(".");
+    const hash = createHash("sha256").update(readFileSync(regular(assets, name))).digest("hex").slice(0, 8);
+    requireOk(name === base + "-" + hash + "." + ext, "wrong asset name or content");
+  }
+}
+
+function checkOrigin(value) {
+  const match = /^https:\/\/([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/.exec(value);
+  requireOk(match && match[0] === value && match[1].length <= 253 && Number(match[2] ?? 443) <= 65535
+    && match[1].split(".").every((s) => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(s)),
+    "relay must be a bare HTTPS origin with a valid hostname and port");
+  requireOk(new URL(value).hostname === match[1], "invalid relay hostname");
+}
+
+function checkMacProgram(path) {
+  requireOk(command("lipo", ["-archs", path]) === "arm64", "expected a macOS arm64 binary");
+  const build = command("xcrun", ["vtool", "-show-build", path]);
+  const min = build.match(/\bminos\s+([0-9.]+)/)?.[1];
+  requireOk(/\bplatform\s+MACOS\b/.test(build) && min && Number.parseFloat(min) <= 15, "binary requires newer than macOS 15");
+  const deps = command("otool", ["-L", path]).split("\n").slice(1);
+  requireOk(deps.length && deps.every((s) => /^\s*\/(?:usr\/lib|System\/Library)\//.test(s)), "non-system dynamic dependency");
+}
+
+function checkApp(app, relay) {
+  entries(app, ["Contents"]);
+  const c = join(app, "Contents");
+  entries(c, ["Info.plist", "MacOS", "Helpers", "Resources", "_CodeSignature"]);
+  entries(join(c, "_CodeSignature"), ["CodeResources"]);
+  regular(join(c, "_CodeSignature"), "CodeResources");
+  const plist = JSON.parse(command("plutil", ["-convert", "json", "-o", "-", regular(c, "Info.plist")]));
+  const version = text(join(root, "desktop/src/main.blood")).match(/^pub const VERSION: str = "([^"]+)"$/m)?.[1];
+  requireOk(plist.CFBundleIdentifier === "dev.bloodcode.desktop" && plist.CFBundleExecutable === "Bloodcode"
+    && plist.CFBundleVersion === version && plist.CFBundleShortVersionString === version && plist.LSMinimumSystemVersion === "15.0"
+    && plist.CFBundleURLTypes?.length === 1 && JSON.stringify(plist.CFBundleURLTypes[0].CFBundleURLSchemes) === '["bloodcode"]',
+    "unexpected app identity, version, minimum system or URL scheme");
+  entries(join(c, "MacOS"), ["Bloodcode"]);
+  entries(join(c, "Helpers"), ["bloodcode", "client"]);
+  requireOk(readlinkSync(join(c, "Helpers/client")) === "../Resources/client", "unexpected client link");
+  checkMacProgram(regular(join(c, "MacOS"), "Bloodcode"));
+  checkMacProgram(regular(join(c, "Helpers"), "bloodcode"));
+  const resources = join(c, "Resources");
+  const license = join(root, "docs/licenses/OpenSSL.txt");
+  entries(resources, ["icon.icns", "NOTICE.md", "client", ...(existsSync(license) ? ["OpenSSL.txt"] : []), ...(relay ? ["relay.json"] : [])]);
+  if (existsSync(license)) requireOk(text(regular(resources, "OpenSSL.txt")) === text(license), "incorrect OpenSSL notice");
+  regular(resources, "icon.icns");
+  requireOk(text(regular(resources, "NOTICE.md")) === text(join(root, "NOTICE.md")), "incorrect notice");
+  if (relay) {
+    checkOrigin(relay);
+    const raw = text(regular(resources, "relay.json"));
+    requireOk(raw === JSON.stringify({ version: 1, url: relay }) + "\n", "unexpected relay configuration");
+  }
+  checkClient(join(resources, "client"));
+}
+
+// Build inputs may embed absolute paths even when the file list is correct.
+function scan(dir) {
+  const needles = [realpathSync(root), homedir(), "/.t3/worktrees/", "-----BEGIN PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"];
+  for (const name of readdirSync(dir)) {
+    const path = join(dir, name);
+    const kind = lstatSync(path);
+    if (kind.isDirectory()) scan(path);
+    if (kind.isFile()) {
+      const bytes = readFileSync(path);
+      requireOk(!needles.some((s) => s.length > 1 && bytes.includes(s)), "private build path or key marker in " + name);
+    }
+  }
+}
+
+try {
+  const [kind, path, relay] = process.argv.slice(2);
+  if (kind === "origin") checkOrigin(path);
+  else if (kind === "app") { checkApp(path, relay); scan(path); }
+  else if (kind === "client") { checkClient(path); scan(path); }
+  else throw new Error("expected app, client or origin");
+} catch (error) {
+  console.error("package:", error.message);
+  process.exitCode = 1;
+}
