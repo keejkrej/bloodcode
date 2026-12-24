@@ -64,8 +64,11 @@ try {
   $secrets = Join-Path $state 'secrets'
   New-Item -ItemType Directory -Path $secrets | Out-Null
   foreach ($file in @((Join-Path $state 'statev2.sqlite'), (Join-Path $secrets 'synthetic-key.BIN'))) {
-    [IO.File]::WriteAllText($file, 'unchanged')
-    $private = Get-Acl -LiteralPath $file
+    $stream = [IO.File]::Open($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+    try {
+      $bytes = [Text.Encoding]::ASCII.GetBytes('unchanged')
+      $stream.Write($bytes, 0, $bytes.Length)
+    } finally { $stream.Dispose() }
     $legacy = Get-Acl -LiteralPath $file
     $legacy.SetAccessRuleProtection($true, $true)
     $legacy.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Read', 'Allow'))
@@ -79,7 +82,12 @@ try {
     }
     if (-not $refused -or (Get-Acl -LiteralPath $file).Sddl -ne $initial -or
         [IO.File]::ReadAllText($file) -ne 'unchanged') { throw 'Unsafe legacy file was accepted or modified.' }
-    Set-Acl -LiteralPath $file -AclObject $private
+    # Discard this fixture after checking it. Restoring a full descriptor can require audit privileges.
+    $fixture = Get-Item -LiteralPath $file -Force
+    if ($fixture -isnot [IO.FileInfo] -or $fixture.LinkType -or ($fixture.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      throw 'Expected an unlinked, disposable test file.'
+    }
+    [IO.File]::Delete($file)
   }
   if (Get-ChildItem -LiteralPath $env:T3CODE_HOME -Force) { throw 'Installer wrote into the T3 test directory.' }
   [IO.Directory]::Delete($env:T3CODE_HOME)
