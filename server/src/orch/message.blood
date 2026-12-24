@@ -15,13 +15,6 @@ fn driver_of(db: sqlite.Db, setup: Setup, instance: str) -> str needs { sqlite.R
     if known.get_view(0) is .Some(r) { r[0].text() } else { instance.clone() }
 }
 
-/// The thread's conversation with an instance, the one in use first.
-fn conversation(db: sqlite.Db, thread: J, id: str, instance: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
-    let found = records(db, "provider_threads", id, "provider_instance_id = ?2 AND owner_node_id IS NULL", [.Text(instance.clone())])?
-    for p in found { if p.is_str("id", thread.str_or("activeProviderThreadId", "")) { return .Some(p.clone()) } }
-    if found.len() == 0 { .None } else { .Some(found[found.len() - 1].clone()) }
-}
-
 fn session_is_live(db: sqlite.Db, session: str) -> bool needs { sqlite.Raw } fails { ReadError } {
     has_rows(db, "SELECT 1 FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ? AND status NOT IN ('stopped', 'error')", [.Text(session.clone())])?
 }
@@ -31,15 +24,17 @@ fn new_session_id(instance: str, id: str) -> str needs { std.sys.Random } fails 
 }
 
 /// The conversation a run will use, made ready for it. A run that only waits claims no place in it.
-fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: str, instance: str, attempt: str, ordinal: Option<i64>) -> J
+/// A `fresh` run gets one of its own.
+fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: str, instance: str, attempt: str, ordinal: Option<i64>, carry: Carry, fresh: bool) -> J
     needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
-    let found = conversation(db, thread, id, instance)?
+    let found = if fresh { reserved_for(db, id, instance, pending_provider_thread_id(driver_of(db, setup, instance)?, attempt))? } else { conversation(db, thread, id, instance)? }
     if found is .Some(p) { if ordinal.is_none() { return p.clone() } }
     let driver = driver_of(db, setup, instance)?
     let at: J = .Str(tx.now.clone())
     let place: J = if ordinal is .Some(n) { J.int(n) } else { .Null }
     let next = if found is .Some(p) { p.clone() } else {
-        obj([("id", .Str(pending_provider_thread_id(driver, attempt))), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())),
+        let taken = fresh && record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(pending_provider_thread_id(driver, attempt))])?.is_some()
+        obj([("id", .Str(pending_provider_thread_id(driver, if taken { "$attempt:fresh" } else { attempt.clone() }))), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())),
             ("providerSessionId", .Null), ("appThreadId", .Str(id.clone())), ("ownerNodeId", .Null), ("nativeThreadRef", .Null), ("nativeConversationHeadRef", .Null),
             ("status", .Str("not_loaded")), ("firstRunOrdinal", .Null), ("lastRunOrdinal", .Null), ("handoffIds", .Arr([])), ("forkedFrom", .Null),
             ("createdAt", at.clone()), ("updatedAt", at.clone())])
@@ -48,9 +43,33 @@ fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: 
     if ordinal.is_some() && (session.len() == 0 || !session_is_live(db, session)?) { next.set("providerSessionId", .Str(new_session_id(instance, id)?)) }
     if next.lacks("firstRunOrdinal") { next.set("firstRunOrdinal", place.clone()) }
     if ordinal.is_some() { next.set("lastRunOrdinal", place) }
+    if carry.ids.len() > 0 {
+        let ids: Vec<J> = if next.copy_at("handoffIds") is .Some(.Arr(list)) { list } else { [] }
+        for i in carry.ids { ids.push(i.clone()) }
+        next.set("handoffIds", .Arr(ids))
+    }
+    if !carry.forked_from.is_null() { next.set("forkedFrom", carry.forked_from.clone()) }
     next.set("updatedAt", at)
     emit(db, mut tx, id, "provider-thread.updated", About { driver, instance: instance.clone() }, next.clone())?
     next
+}
+
+/// The place a waiting run kept for its own conversation, unless another run took it meanwhile.
+fn reserved_for(db: sqlite.Db, id: str, instance: str, name: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let kept = record(db, "provider_threads", id, "provider_thread_id = ?2 AND provider_instance_id = ?3 AND first_run_ordinal IS NULL", [.Text(name.clone()), .Text(instance.clone())])?
+    if kept is .Some(p) { if p.lacks("nativeThreadRef") { return kept } }
+    .None
+}
+
+/// Plans what a run that starts now has to be told, and stores the first of it.
+fn begin_carry(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: str, node: str, attempt: str, model: J) -> Carry needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let id = thread.str_or("id", "")
+    let instance = model.str_or("instanceId", "")
+    let owner = conversation(db, thread, id, instance)? ?? J.Null
+    let to = owner.str_or("id", pending_provider_thread_id(driver_of(db, setup, instance)?, attempt))
+    let carry = plan_carry(db, setup, tx.now, thread, owner, to, run, node, model)?
+    store_carry(db, mut tx, id, run, instance, carry.first)?
+    carry
 }
 
 /// Whether a message is a command to the agent, such as `/compact`. A path is not.
@@ -79,6 +98,8 @@ fn delivery(db: sqlite.Db, c: J, id: str) -> Delivery needs { sqlite.Raw } fails
     let mode = c.copy_at("dispatchMode") ?? J.Null
     let kind = mode.str_or("type", "start_immediately")
     let active = active_run(db, id)?
+    // A fresh session never joins a turn.
+    if c.is_true("freshContext") && kind != "defer_start" && active.is_some() { return .Queue }
     let deferred = kind == "defer_start"
     if active.is_none() && !deferred && lacks_worktree(db, read_thread(db, id)? ?? J.Null, id)? { return .Queue }
     let target = active.clone()
@@ -127,12 +148,12 @@ fn steer_run(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, c: J, m
         ("providerTurnId", turn.copy_at("id") ?? .Null), ("messageId", message.copy_at("id") ?? .Null), ("modelSelection", model.clone()), ("steerFollowUpAfterRunOrdinal", J.int(last))]))?
     let steered = run.clone()
     steered.set("modelSelection", model.clone())
-    send_to_provider(db, setup, mut tx, thread, steered, provider_thread, message)?
+    send_to_provider(db, setup, mut tx, thread, steered, provider_thread, message, false)?
 }
 
 /// What the server cannot do with a message yet.
 fn check_message(c: J) fails { Refusal } {
-    for key in ["guestMessageId", "idleCompaction", "freshContext", "outputSchema", "restartContinuationOfRunId", "usageLimitContinuationOfRunId",
+    for key in ["guestMessageId", "idleCompaction", "outputSchema", "restartContinuationOfRunId", "usageLimitContinuationOfRunId",
         "manualContinuationOfRunId", "steerFollowUpOfRunId"] {
         if c.has(key) && !c.lacks(key) { fail Refusal.Unsupported { message: "This server cannot send a message with \"$key\" yet." } }
     }
@@ -179,17 +200,19 @@ fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: 
     item.set("text", message.copy_at("text") ?? .Str(""))
     if message.copy_at("context") is .Some(v) { item.set("context", v) }
     item.set("attachments", message.copy_at("attachments") ?? .Arr([]))
+    if intent is "turn_start" | "queued_turn" && run.is_true("freshContext") { item.set("freshContext", .Bool(true)) }
     item
 }
 
-/// The words the provider reads: the text, what its reference chips stand for, and where files are.
+/// The words the provider reads: who sent them if no person did, the text, what its reference
+/// chips stand for, and where files are.
 fn prompt_of(setup: Setup, message: J) -> (str, Vec<str>) {
     let text = message.str_or("text", "")
-    if message.str_at("senderThreadId") is .Some(sender) { text = "[T3 Code: the agent in T3 thread ${J.Str(sender).text()} sent this message, not the user.]\n\n$text" }
     let images: Vec<str> = []
     if message.path("context", "records") is .Some(.Arr(list)) {
         if list.len() > 0 { text = "$text\n\n<referenced_context>\n${J.Arr(list.clone()).text()}\n</referenced_context>" }
     }
+    text = with_sender(message, text)
     if message.get("attachments") is .Some(.Arr(list)) {
         for a in list {
             let path = attachment_path(setup.attachments, a)
@@ -210,15 +233,30 @@ fn resume_mark(provider_thread: J) -> Option<str> {
 }
 
 /// Tells the provider to start the run, or to add the message to it when it is already running.
-fn send_to_provider(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, provider_thread: J, message: J) needs { sqlite.Raw } fails { ReadError } {
+fn send_to_provider(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, provider_thread: J, message: J, starts: bool) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let (prompt, images) = prompt_of(setup, message)
     let model = run.copy_at("modelSelection") ?? .Null
     let native: Option<str> = if provider_thread.get("nativeThreadRef") is .Some(r) { r.str_at("nativeId") } else { .None }
+    let mark = resume_mark(provider_thread)
+    let fork = false
+    if starts {
+        if open_fork(db, run)? is .Some(transfer) {
+            let .Some(original) = original_of(db, setup, transfer, model.str_or("instanceId", ""))? else {
+                fork_as_text(db, setup, mut tx, thread, run, provider_thread, "it went on in the meantime")?
+                return
+            }
+            native = .Some(original.native.clone())
+            mark = original.mark.clone()
+            fork = true
+        }
+        let (context, _) = told_first(db, thread, run, provider_thread, message, prompt, images.len())?
+        prompt = with_context(context, prompt)
+    }
     tx.provider.push(.StartTurn(t3.core.StartTurn {
         thread_id: thread.str_or("id", ""), run_id: run.str_or("id", ""), instance_id: model.str_or("instanceId", ""), model: model.str_or("model", ""),
         options: (model.copy_at("options") ?? J.Arr([])).text(), cwd: thread_cwd(db, thread)?, prompt, images,
-        runtime_mode: thread.str_or("runtimeMode", "full-access"), interaction_mode: thread.str_or("interactionMode", "default"), resume: native, resume_at: resume_mark(provider_thread),
-        title: thread.str_or("title", "")
+        runtime_mode: thread.str_or("runtimeMode", "full-access"), interaction_mode: thread.str_or("interactionMode", "default"), resume: native, resume_at: mark, fork,
+        conversation: provider_thread.str_or("id", ""), title: thread.str_or("title", "")
     }))
 }
 
@@ -329,7 +367,16 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     let name = run_id(id, ordinal)
     let attempt = attempt_id(name, 1)
     let node = root_node_id(name)
-    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, attempt, if queue { .None } else { .Some(ordinal) })?
+    let carry = Carry {}
+    let fresh = c.is_true("freshContext")
+    if fresh && !queue {
+        check_fresh(db, thread, c.has("scheduledTaskId"))?
+        if !c.has("scheduledTaskId") { drop_fork_context(db, thread, tx.now, mut carry)? }
+    } else if !queue {
+        carry = begin_carry(db, setup, mut tx, thread, name, node, attempt, model)?
+    }
+    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, attempt, if queue { .None } else { .Some(ordinal) }, carry, fresh)?
+    store_carry(db, mut tx, id, name, instance, carry.then)?
     let place: J = .Null
     if how is .Restart(_) { place = J.int(1) } else if queue {
         let top: i64 = 0
@@ -345,9 +392,11 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     if held && queue && !(how is .Restart(_)) { run.set("queueHeld", .Bool(true)) }
     run.set("queuePosition", place)
     run.set("requestedAt", at.clone())
-    clear(mut run, ["startedAt", "completedAt", "checkpointId", "contextHandoffId"])
+    clear(mut run, ["startedAt", "completedAt", "checkpointId"])
+    run.set("contextHandoffId", if carry.handoff.len() > 0 { .Str(carry.handoff.clone()) } else { .Null })
     if c.copy_at("sourcePlanRef") is .Some(r) { run.set("sourcePlanRef", r) }
     if deferred { run.set("workspacePreparation", mode.copy_at("workspaceStrategy") ?? .Null) }
+    if fresh { run.set("freshContext", .Bool(true)) }
     // Where the run will work is not known before its folder is ready.
     let placed = !deferred && !missing && !(queue && running is .Some(r) && r.is_str("status", "preparing"))
     let about = about_run(run, node)
@@ -368,14 +417,16 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
         ("providerThreadId", provider_thread.copy_at("id") ?? .Null), ("providerTurnId", .Null), ("nativeItemRef", .Null), ("runtimeRequestId", .Null),
         ("checkpointScopeId", if placed { .Str(root_scope_id(id)) } else { .Null }), ("startedAt", .Null), ("completedAt", .Null)]))?
     if placed { emit(db, mut tx, id, "checkpoint-scope.created", about, root_scope(db, thread, run, tx.now)?)? }
+    if !carry.item.is_null() { emit(db, mut tx, id, "turn-item.updated", about, carry.item.clone())? }
     let message = message_record(c, id, name, node, tx.now)
-    if queue && !c.has("modelSelection") { message.set("followsThreadSelection", .Bool(true)) }
+    if (queue || c.has("scheduledTaskId")) && !c.has("modelSelection") { message.set("followsThreadSelection", .Bool(true)) }
     emit(db, mut tx, id, "message.updated", about, message.clone())?
     if queue {
         if how is .Restart(running) { stop_run(db, mut tx, id, running, .Some("Stopped to send a new message"), .Null)? }
         return
     }
     emit(db, mut tx, id, "turn-item.updated", about, user_item(message, run, provider_thread, .Null, "turn_start", tx.now))?
+    store_carry(db, mut tx, id, name, instance, carry.last)?
     if deferred {
         emit(db, mut tx, id, "turn-item.updated", about, preparation_item(run, provider_thread, tx.now))?
         return
@@ -391,11 +442,11 @@ fn root_scope(db: sqlite.Db, thread: J, run: J, now: str) -> J needs { sqlite.Ra
         ("advancesAppRunCount", .Bool(true)), ("cwd", .Str(thread_cwd(db, thread)?)), ("createdAt", .Str(now.clone()))])
 }
 
-fn announce_start(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, provider_thread: J, message: J) needs { sqlite.Raw } fails { ReadError } {
+fn announce_start(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, provider_thread: J, message: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let name = run.str_or("id", "")
     record_effect(db, tx, thread.str_or("id", ""), "effect:${tx.command}:provider-turn.start:$name", obj([("type", .Str("provider-turn.start")), ("runId", .Str(name.clone()))]))?
     tx.chores.push(baseline_of(db, thread, run)?)
-    send_to_provider(db, setup, mut tx, thread, run, provider_thread, message)?
+    send_to_provider(db, setup, mut tx, thread, run, provider_thread, message, true)?
 }
 
 /// Whether the thread is a view of an agent the provider runs itself.
@@ -423,7 +474,19 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
         thread.set("updatedAt", .Str(tx.now.clone()))
         emit(db, mut tx, id, kind, instance_of(thread), thread.clone())?
     }
-    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, run.str_or("activeAttemptId", ""), run.int_at("ordinal"))?
+    let fresh = run.is_true("freshContext")
+    let carry = Carry {}
+    if fresh { if message.lacks("scheduledTaskId") { drop_fork_context(db, thread, tx.now, mut carry)? } } else {
+        carry = begin_carry(db, setup, mut tx, thread, name, node, run.str_or("activeAttemptId", ""), model) catch {
+            ReadError.Store { message } => fail ReadError.Store { message }
+            ReadError.NotFound { thread_id } => fail ReadError.NotFound { thread_id }
+            // What it was to be told is gone; the message itself still counts.
+            _ => Carry {}
+        }
+    }
+    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, run.str_or("activeAttemptId", ""), run.int_at("ordinal"), carry, fresh)?
+    store_carry(db, mut tx, id, name, instance, carry.then)?
+    if carry.handoff.len() > 0 { run.set("contextHandoffId", .Str(carry.handoff.clone())) }
     let used = provider_thread.copy_at("id") ?? J.Null
     run.set("modelSelection", model.clone())
     run.set("providerInstanceId", .Str(instance.clone()))
@@ -446,9 +509,11 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
         emit(db, mut tx, id, "checkpoint-scope.created", about, root_scope(db, thread, run, tx.now)?)?
         if root.lacks("checkpointScopeId") { emit(db, mut tx, id, "node.updated", about, with(root, [("checkpointScopeId", .Str(root_scope_id(id)))]))? }
     }
+    if !carry.item.is_null() { emit(db, mut tx, id, "turn-item.updated", about, carry.item.clone())? }
     let turned = message.clone()
     turned.set("createdAt", message.copy_at("createdAt") ?? .Null)
-    emit(db, mut tx, id, "turn-item.updated", about, user_item(turned, run, provider_thread, .Null, "turn_start", tx.now))?
+    emit(db, mut tx, id, "turn-item.updated", about, user_item(turned, run, provider_thread, .Null, "queued_turn", tx.now))?
+    store_carry(db, mut tx, id, name, instance, carry.last)?
     announce_start(db, setup, mut tx, thread, run, provider_thread, message)?
 }
 

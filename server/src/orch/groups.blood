@@ -1,0 +1,102 @@
+/// Groups that threads share in the list. A group has no record of its own: each member carries
+/// its id, its name and perhaps an icon. All of it does nothing while the user has groups off.
+namespace t3.orch
+
+/// Whether the list shows the thread for itself, and not below another one.
+fn is_own_row(t: J) -> bool {
+    let line = t.copy_at("lineage") ?? J.Null
+    !line.is_str("relationshipToParent", "subagent") && !line.is_true("sideChat") && !line.is_true("workflowStep")
+}
+
+/// What is wrong with a group a client names.
+fn group_problem(g: J) -> Option<str> {
+    let id = g.str_or("id", "")
+    let name = g.str_or("name", "")
+    if id.len() == 0 || id.len() > 64 { return .Some("A thread group needs an id of at most 64 characters.") }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !std.text.is_ascii_alpha(b) && !std.text.is_ascii_digit(b) && b != 95 && b != 45 { return .Some("A thread group's id may only have letters, digits, \"_\" and \"-\".") }
+    }
+    if name.trim().len() == 0 || t3.provider.units(name) > 80 { return .Some("A thread group needs a name of at most 80 characters.") }
+    for i in 0..name.len() { if name.byte(i) < 32 || name.byte(i) == 127 { return .Some("A thread group's name must be one line.") } }
+    let icon = g.copy_at("icon") ?? J.Null
+    if icon.is_str("kind", "monogram") && std.text.grapheme_count(icon.str_or("text", "")) > 2 { return .Some("Group monograms must contain at most two characters.") }
+    .None
+}
+
+fn same_name(a: J, b: J) -> bool { a.str_or("id", "") == b.str_or("id", "") && a.str_or("name", "") == b.str_or("name", "") }
+
+/// The group a new thread starts in, if groups are on.
+fn starting_group(setup: Setup, c: J) -> Option<J> fails { Refusal } {
+    if !setup.groups || c.lacks("group") { return .None }
+    let g = c.copy_at("group") ?? J.Null
+    if group_problem(g) is .Some(why) { refuse(why)? }
+    .Some(g)
+}
+
+/// The group a fork shares with its source, and whether that is a new one the source must join.
+fn shared_group(setup: Setup, source: J, side: bool) -> Option<(J, bool)> needs { std.sys.Random } fails { ReadError } {
+    if !setup.groups || side || !source.lacks("deletedAt") || !is_own_row(source) || !source.lacks("delegatedFrom") || !source.lacks("workflowRun") { return .None }
+    if !source.lacks("group") { return .Some((source.copy_at("group") ?? J.Null, false)) }
+    let name = head(compact_line(source.str_or("title", ""), 1000), 80)
+    let title = if name.trim().len() == 0 { "Thread group" } else { name.trim().clone() }
+    .Some((obj([("id", .Str(uuid4()?)), ("name", .Str(title))]), true))
+}
+
+/// `thread.group.set`: joins a group, or leaves it. Like a tag, this is no activity.
+fn set_group(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let old = thread.copy_at("group") ?? J.Null
+    let new = c.copy_at("group") ?? J.Null
+    if !setup.groups { refuse("Thread groups is off on this machine. Turn it on in its Settings → Labs.")? }
+    // Older clients drop the icon.
+    if c.has("expectedGroup") && !same_name(c.copy_at("expectedGroup") ?? J.Null, old) { refuse("The thread group changed. Review its membership and try again.")? }
+    if !new.is_null() { if group_problem(new) is .Some(why) { refuse(why)? } }
+    if same_name(new, old) && (new.copy_at("icon") ?? J.Null).same(old.copy_at("icon") ?? J.Null) { return }
+    let next = with(thread, [("group", new.clone())])
+    if !new.is_null() && !new.is_str("id", old.str_or("id", "")) {
+        if group_wakes(db, thread, id, new.str_or("id", ""), tx.ms)? is .Some(until) {
+            next.set("snoozedUntil", .Str(iso(until)))
+            disarm(mut next, true)
+            next.set("snoozedAt", .Str(tx.now.clone()))
+            next.set("updatedAt", .Str(tx.now.clone()))
+        }
+    }
+    emit(db, mut tx, id, "thread.tags-updated", instance_of(next), move next)?
+}
+
+/// When a group wakes that sleeps as a whole, if the thread may sleep along with it.
+fn group_wakes(db: sqlite.Db, thread: J, id: str, group: str, now: i64) -> Option<i64> needs { sqlite.Raw } fails { ReadError } {
+    let awake = if time_of(thread, "snoozedUntil") is .Some(until) { until <= now } else { true }
+    if !awake || !thread.lacks("archivedAt") || !thread.lacks("pinnedAt") || thread.is_str("settledOverride", "settled") || !thread.lacks("settledAt") { return .None }
+    let ids: Vec<str> = rows(db, """
+        SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL
+          AND json_extract(payload_json, '$$.settledOverride') IS NOT 'settled' AND json_extract(payload_json, '$$.group.id') = ?1
+        """, [.Text(group.clone())])?.map({ r => r[0].text() })
+    let latest: Option<i64> = .None
+    if ids.len() == 0 { return latest }
+    for t in read_shells_of(db, ids)? {
+        if !is_own_row(t) { continue }
+        if !is_snoozed(t, now) || asks_user(t, time_of(t, "snoozedAt")) { return .None }
+        latest = latest_of([latest, time_of(t, "snoozedUntil")])
+    }
+    // Joining never hides what waits for the user.
+    for t in read_shells_of(db, [id.clone()])? {
+        if !t.lacks("pendingRuntimeRequest") || (t.int_at("pendingGuestMessageCount") ?? 0) > 0 || t.is_str("status", "failed") || asks_user(t, .None) { return .None }
+    }
+    if snooze_blocker(db, id)?.is_some() { .None } else { latest }
+}
+
+/// Whether work in the background waits for the user, since a moment if one is given.
+fn asks_user(t: J, since: Option<i64>) -> bool {
+    let .Some(.Arr(tasks)) = t.copy_at("pendingBackgroundTasks") else { return false }
+    tasks.any({ task =>
+        let asked = time_of(task, "needsUserActionAt")
+        task.is_true("needsUserAction") && (if since is .Some(from) { if asked is .Some(at) { from < at } else { true } } else { true })
+    })
+}
+
+test "what a group may be called" {
+    assert group_problem(J.stored("{\"id\":\"a-B_9\",\"name\":\"Über uns\"}")) is .None
+    for g in ["{\"name\":\"x\"}", "{\"id\":\"a b\",\"name\":\"x\"}", "{\"id\":\"a\",\"name\":\" \"}", "{\"id\":\"a\",\"name\":\"x\\ny\"}"] { assert group_problem(J.stored(g)) is .Some(_) }
+}
