@@ -1,7 +1,7 @@
 # Your own relay
 
 `t3-relay` lets you reach T3 Code on your own computers from anywhere, through a small service that
-you host. You sign in with Railway, see all your machines on one page, and open any of them in a
+you host. You sign in with a secret key, see all your machines on one page, and open any of them in a
 browser or in the phone app. It works with the official T3 Code and with the one in this repository.
 
 **It is an experiment: no independent security review has been done, so do not deploy it yet.**
@@ -22,11 +22,13 @@ Read this first. TLS ends at Railway and in the relay, so **both can read and ch
 passes**: chats, code, terminals, and the tokens your devices sign in with. Whoever controls your
 Railway account or this service can use every machine that is linked to it, just as you can.
 
-- Protect the Railway account with two-factor sign-in. The relay has no other lock.
+- **Whoever has the key has every machine.** There is no second factor and no account behind it. Keep
+  it in a password manager, and type it only on the dashboard's own page.
+- Protect the Railway account with two-factor sign-in. It can read the key and replace the relay.
 - Requests that come through the relay never count as local ones, so pairing, sessions and
   permissions stay with `t3` on the machine.
-- The relay stores your Railway user number, the names and public keys of the machines, hashes of
-  dashboard sessions, and a short activity list. It stores and logs no tokens and no traffic.
+- The relay stores a salted hash of the key, the names and public keys of the machines, hashes of
+  dashboard sessions, and a short activity list with the address of a wrong try. It stores and logs no tokens and no traffic.
 - `t3-relay approve on` on a machine makes every new device wait until someone runs `t3-relay allow`
   there. This stops a stranger who gets into your dashboard. It does not stop whoever controls the
   service itself, because they can read a token that is already in use.
@@ -72,7 +74,7 @@ railway config apply
 
 You can do the same by hand in Railway's dashboard: an empty service with a volume at `/data`, the
 health check `/-relay/health`, one replica, Serverless off, the two domains on port 8080, and the
-variables below. `RAILWAY_DOCKERFILE_PATH=relay/Dockerfile` then names the Dockerfile.
+variable from step 3. `RAILWAY_DOCKERFILE_PATH=relay/Dockerfile` then names the Dockerfile, and `RELAY_DOMAIN` your name.
 
 **2. Point the domain at it.** Railway shows the records for `connect.example.com` and
 `*.connect.example.com` when you add them:
@@ -88,26 +90,17 @@ If you bought the domain through Railway, look at its DNS records first. Some or
 already; add only what is missing. The Hobby plan allows two custom domains for a service, and this
 uses exactly two. If Railway refuses the second, see [Without a wildcard](#without-a-wildcard).
 
-**3. Make the sign-in app.** In Railway: workspace settings, Developer, New OAuth App.
+**3. Make the key** and save it in your password manager:
 
-- Type: Web
-- Redirect address: `https://connect.example.com/signin/callback`
-- It asks for the scope `openid` only, so it learns who you are and can change nothing.
+```sh
+openssl rand -hex 32
+```
 
-Copy the secret at once. Railway shows it one time.
+In Railway, add it to the service as the variable `RELAY_KEY` and seal it. The relay refuses a key of
+fewer than 32 characters. Don't invent one: guessing is slowed down, but only chance makes a key safe.
+`relay/.railway/railway.ts` sets `RELAY_DOMAIN` and `PORT`, and Railway sets the rest.
 
-**4. Set the variables** of the service. Seal the secret and the code.
-
-| Variable | Value |
-|---|---|
-| `RELAY_DOMAIN` | `connect.example.com` (the file sets it) |
-| `RELAY_SIGNIN_ID` | the app's client ID |
-| `RELAY_SIGNIN_SECRET` | the app's secret |
-| `RELAY_SETUP_CODE` | a long random text for the first sign-in: `openssl rand -hex 16` |
-
-Railway sets the rest: `PORT`, `RAILWAY_VOLUME_MOUNT_PATH` and the header with a visitor's address.
-
-**5. Deploy** from the repository's root:
+**4. Deploy** from the repository's root:
 
 ```sh
 cd ..
@@ -123,8 +116,31 @@ relay/build.sh linux-x64 relay/dist/t3-relay
 railway up relay --service relay --path-as-root --no-gitignore
 ```
 
-**6. Sign in.** Open `https://connect.example.com`, sign in with Railway and enter the setup code.
-You are the owner now, and everyone else is refused. The code does not work again.
+**5. Sign in.** Open `https://connect.example.com` and enter the key. A browser stays signed in for 30
+days. If someone floods the page with wrong keys, a new browser may have to wait some seconds; one that
+signed in before does not.
+
+### Sign in with Railway instead
+
+Then your Railway account opens the dashboard, with its two-factor sign-in, and no key exists that
+could leak. The relay allows one way in at a time and does not start with both.
+
+1. In Railway: workspace settings, Developer, New OAuth App. Type: Web. Redirect address:
+   `https://connect.example.com/signin/callback`. It asks for the scope `openid` only, so it learns who
+   you are and can change nothing. Copy the secret at once, because Railway shows it one time.
+2. Set these variables instead of `RELAY_KEY`, and change the lines in `railway.ts`:
+
+   | Variable | Value |
+   |---|---|
+   | `RELAY_SIGNIN_ID` | the app's client ID |
+   | `RELAY_SIGNIN_SECRET` | the app's secret |
+   | `RELAY_SETUP_CODE` | a long random text: `openssl rand -hex 16` |
+
+3. Sign in and enter the setup code. You are the owner now, and everyone else is refused. The code does
+   not work again.
+
+Changing from one way to the other signs everyone out of the dashboard. Machines stay linked. Going to
+the key also forgets the owner's account, so going back takes the setup code again.
 
 ## Add a machine
 
@@ -185,32 +201,68 @@ ones you made with other addresses stay as they are.
 
 ## Look after it
 
-- **Update the relay:** step 5 again. Machines, sessions and keys are on the volume.
+- **Update the relay:** step 4 again. Machines, sessions and keys are on the volume.
 - **Update a connector:** run `./t3-relay service install` with the new program.
-- **A lost device:** open the machine in the dashboard, press Show devices, and sign it out.
+- **A lost device:** press Sign out everywhere under Activity. Then open each machine in the dashboard,
+  press Show devices, and sign the device out there.
 - **A lost machine:** press Remove. Its key is worthless at once, and `t3-relay link` makes a new one.
 - **Replace a machine's key:** `t3-relay unlink`, remove it in the dashboard, then link it again.
-- **Replace the sign-in secret:** make a new one for the OAuth app and change `RELAY_SIGNIN_SECRET`.
-- **If you think someone got in:** remove every machine first, then change your Railway password. On
-  each machine look at `t3 auth session list`, and end what you don't know with
+- **Replace the key:** change `RELAY_KEY`. When the relay starts again, everyone is signed out of the
+  dashboard and the old key is worthless. Phones and browsers that opened a machine keep their own
+  sign-in there; end those under Show devices.
+- **Replace the sign-in app's secret:** make a new one and change `RELAY_SIGNIN_SECRET`.
+- **If you think someone got in:** change the key first, which signs everyone out of the dashboard. If
+  you sign in with Railway, change that password, then press Sign out everywhere under Activity. Then
+  remove machines you don't know. On each machine look at `t3 auth session list`, and end what you don't know with
   `t3 auth session revoke ID`.
-- **The volume was lost:** the relay then has a new key, and connectors refuse it by design. Sign in
-  with the setup code again, and run `t3-relay unlink` and `link` on each machine.
-- **Take it down:** `t3-relay unlink` on each machine, then delete the Railway project, the OAuth app
-  and the DNS records.
+- **The volume was lost:** the relay then has a new identity, and connectors refuse it by design.
+  Sign in again (with Railway: also the setup code), and run `t3-relay unlink` and `link` on each machine.
+- **Take it down:** `t3-relay unlink` on each machine, then delete the Railway project, the DNS
+  records and the OAuth app if you made one.
 
 ## Without a wildcard
 
-Without `RELAY_DOMAIN` the relay uses the name that Railway gives the service. There is room for
-**one machine**, which gets that name, and the dashboard is at `/-relay/home`. The redirect address
-is then `https://NAME/-relay/home/signin/callback`. Use this only to try it: the machine's pages and
-the dashboard share one origin, so a page from that machine could press the dashboard's buttons.
+Without `RELAY_DOMAIN` the relay uses the free name that Railway gives the service. There is room for
+**one machine**, which gets that name, and the dashboard is at `/-relay/home`. The first visit leads
+there. **Use this only to try it, with a key that you use nowhere else and a machine that holds nothing
+you would miss.** With a key, the relay starts like this only if you set `RELAY_SHARE_NAME=yes`.
+
+The machine's pages and the dashboard share one origin. The relay keeps them from framing the dashboard,
+from holding on to its window, and from registering a service worker that stands before it. What remains:
+a page from the machine can use the dashboard while you are signed in, it can imitate the sign-in page at
+the very same address, and a password manager may offer it the key.
+
+From the repository's root:
+
+```sh
+railway login
+railway init --name homeport-trial
+railway add --service relay                      # also links this folder to it
+railway volume add --mount-path /data
+railway variable set PORT=8080 RAILWAY_DOCKERFILE_PATH=relay/Dockerfile RELAY_SHARE_NAME=yes
+openssl rand -hex 32                             # save this in your password manager
+railway variable set RELAY_KEY --stdin           # paste it, then press return and Ctrl-D
+railway domain --port 8080                       # before the first deployment; prints the name
+railway up
+```
+
+- Don't set `RELAY_DOMAIN`, and don't use `relay/.railway/railway.ts` here: that file is for a domain of
+  your own.
+- The relay reads the free name when it starts. If you make or change the name later, deploy again.
+- Optional, in the service's settings: the health check `/-relay/health`. Leave Serverless off.
+- If the build fails, use the prebuilt program of step 4, with
+  `railway variable set RAILWAY_DOCKERFILE_PATH=Dockerfile.prebuilt` in place of the change to the file.
+- Then add the machine with `./t3-relay link https://NAME` and the name from above. Leave `--service` out,
+  so that ending the command ends the connection.
+- When you are done: `t3-relay unlink` on the machine, sign out the devices you added there
+  (`t3 auth session list`), and delete the project.
+
+With Railway's sign-in, the redirect address is `https://NAME/-relay/home/signin/callback`.
 
 ## Without Railway
 
 **Any Linux host with Docker.** It needs the same domain records, pointing at the host, a proxy that
-ends TLS and has a wildcard certificate, and still Railway's sign-in app. Railway only confirms who
-you are then.
+ends TLS and has a wildcard certificate. Nothing of Railway is needed if you sign in with the key.
 
 ```sh
 docker build -f relay/Dockerfile -t t3-relay .
@@ -218,7 +270,7 @@ docker run -d --restart unless-stopped -p 127.0.0.1:8080:8080 -v relay-data:/dat
   -e RELAY_ADDRESS_HEADER=x-forwarded-for --env-file relay.env t3-relay
 ```
 
-`relay.env` holds the four variables from step 4. The proxy must pass WebSockets, keep `Host`, and
+`relay.env` holds `RELAY_DOMAIN` and `RELAY_KEY`, and only you may read it. The proxy must pass WebSockets, keep `Host`, and
 put the visitor's address last in `X-Forwarded-For`. Leave `RELAY_ADDRESS_HEADER` out if it does not:
 visitors could otherwise choose their address.
 
