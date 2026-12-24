@@ -90,7 +90,7 @@ const environment = (home) => ({
   T3CODE_HOME: home,
 });
 
-const powershell = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "";
+export const powershell = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "";
 const quiet = { encoding: "utf8", windowsHide: true, maxBuffer: 1 << 26 };
 // The command line comes in base64, because PowerShell writes through an old code page.
 const listing = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",

@@ -1,9 +1,11 @@
-# Prints the path of a Node 22 or newer: the one in $env:NODE, on PATH or where Node installs itself,
+# Prints the path of a Node 22 or newer: the one in $env:NODE, beside these scripts (windows-bundle.sh),
+# on PATH or where Node installs itself,
 # else a pinned one that is fetched into %LOCALAPPDATA%\bloodcode. Nothing is installed.
 # Works in the PowerShell 5.1 that Windows has, and in newer ones.
 $ErrorActionPreference = 'Stop'
 $tried = @()
 if ($env:NODE) { $tried += $env:NODE }
+$tried += [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..\node\node.exe'))
 $tried += @(Get-Command node.exe -CommandType Application -All -ErrorAction SilentlyContinue | ForEach-Object { $_.Source })
 if ($env:ProgramFiles) { $tried += Join-Path $env:ProgramFiles 'nodejs\node.exe' }
 foreach ($node in $tried) {

@@ -1,5 +1,5 @@
 # Tries a built t3.exe on this machine, without touching the T3 Code that may already run here.
-#   powershell -ExecutionPolicy Bypass -File tools\platforms\check.ps1 T3_BINARY [PORT]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 T3_BINARY [PORT]
 # PORT and the two after it must be free; by default free ones are looked for. It needs Git.
 # What it does and leaves alone is at the top of check.mjs.
 $ErrorActionPreference = 'Stop'

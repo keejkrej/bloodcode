@@ -10,9 +10,8 @@
 //   - runs no real Codex or Claude Code: settings name stand-ins by their full path (stand-in.mjs);
 //   - never reaches systemd: for the part about the service, the only programs to be found are
 //     stand-ins of its commands, and the addresses of its buses lead nowhere;
-//   - on Windows: opens PowerShell in one terminal and for one setup script, as T3 Code does, so
-//     the user's own profile runs there and its history keeps the few lines typed. Nothing else
-//     reaches the user's folders, and `t3 service` is only asked to refuse;
+//   - on Windows: the PowerShell that the server finds is one made for the check (own-shell.ps1), which
+//     leaves out the user's profile and typing history. `t3 service` is only asked to refuse;
 //   - stops only processes it started;
 //   - connects to port 3773 before and after, only to see that what answered there still does.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -21,7 +20,7 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { check, finish, makeRoot, pause, startServer, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
+import { check, finish, makeRoot, pause, powershell, startServer, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const linux = process.platform === "linux";
@@ -97,13 +96,23 @@ if (windows) {
     'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*', ""].join("\r\n"));
   stand.claude = path.join(root, "stand-in & claude.cmd");
   fs.writeFileSync(stand.claude, `@echo off\r\nchcp 65001 >nul\r\n"${process.execPath}" "${path.join(here, "stand-in.mjs")}" claude %*\r\n`);
-  // The first of these is found through PATH, as for a user.
-  process.env.PATH = [path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
+  const shells = path.join(root, "own shell");
+  fs.mkdirSync(shells);
+  const own = path.join(shells, "pwsh.exe");
+  const plain = ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", path.join(here, "own-shell.ps1"), shells];
+  const made = spawnSync(powershell, plain, { encoding: "utf8", windowsHide: true, timeout: 60000 });
+  const tried = spawnSync(own, ["-NoLogo", "-NonInteractive", "-Command", "[Environment]::GetCommandLineArgs() -contains '-NoProfile'"], { encoding: "utf8", windowsHide: true, timeout: 60000 });
+  check("a PowerShell without the user's profile can be made", tried.stdout?.trim() === "True", { said: made.stderr, error: tried.error?.message, answer: tried.stdout });
+  // Without it the server would start the user's.
+  if (tried.stdout?.trim() !== "True") finish(root);
+  // That one and Node are found through PATH, as for a user.
+  process.env.PATH = [shells, path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
 } else for (const who of ["codex", "claude"]) {
   stand[who] = path.join(root, `stand-in-${who}`);
   fs.writeFileSync(stand[who], `#!/bin/sh\nexec '${process.execPath}' '${path.join(here, "stand-in.mjs")}' ${who} "$@"\n`, { mode: 0o755 });
 }
 // Typed into the user's kind of shell when a worktree is new. Its quote and its two lines must arrive whole.
+// No `exit` in it: the server runs such a script in a second PowerShell, which would be the user's.
 const setup = windows ? "$said = \"it's made\"\nSet-Content -Path made.txt -Value $said -Encoding ascii" : "said=\"it's made\"\necho \"$said\" > made.txt";
 const settings = {
   defaultProjectScripts: [{ id: "make", name: "Make", command: setup, icon: "play", runOnWorktreeCreate: true, async: false }],
@@ -194,17 +203,13 @@ const made = tree && fs.existsSync(path.join(tree, "made.txt")) ? fs.readFileSyn
 check("the project's setup script ran in it", made === "it's made", made);
 
 // Terminals: the server reads from the system which program runs in one.
-const metadata = stream("subscribeTerminalMetadata", {});
-const nap = `8${port}`;
-const program = windows ? "ping" : "sleep";
 const at = { threadId: "t", terminalId: "one" };
 await call("terminal.open", { ...at, cwd: repo, cols: 80, rows: 24 });
 const view = stream("terminal.attach", { ...at, cols: 80, rows: 24 });
 const screen = () => view.got.map((v) => v.data ?? v.snapshot?.history ?? "").join("");
-await call("terminal.write", { ...at, data: windows ? "\"made-$(6*7) piped-$([Console]::IsOutputRedirected)\"\r" : "echo made-$((6*7)); tty\r" });
-check(windows ? "a terminal runs PowerShell on a console" : "a terminal runs a shell on a tty", await until(() => /made-42/.test(screen()) && /\/dev\/(pts\/|tty)|piped-False/.test(screen())), screen());
-await call("terminal.write", { ...at, data: `${windows ? `ping -n ${nap} 127.0.0.1` : `sleep ${nap}`}\r` });
-check("the program in a terminal is noticed", await until(() => JSON.stringify(metadata.got).toLowerCase().includes(`"${program}"`)), metadata.got);
+await call("terminal.write", { ...at, data: windows ? "\"made-$(6*7) piped-$([Console]::IsOutputRedirected) bare-$([Environment]::GetCommandLineArgs() -contains '-NoProfile')\"\r" : "echo made-$((6*7)); tty\r" });
+check(windows ? "a terminal runs PowerShell on a console" : "a terminal runs a shell on a tty", await until(() => /made-42/.test(screen()) && /\/dev\/(pts\/|tty)|piped-False bare-True/.test(screen())), screen());
+if (!windows) await noticed(server, at, `sleep 8${port}`);
 
 // Most people start a server from a terminal, which stops a program behind it that reaches for it: the shell asked for PATH.
 const inner = { ...at, terminalId: "two" };
@@ -229,9 +234,15 @@ const second = spawnSync(binary, ["serve", "--host", "127.0.0.1", "--port", Stri
 check("a second server on the same home is refused", second.status === 78, { status: second.status, signal: second.signal, said: second.stderr });
 await server.stop("TERM");
 
+// On Windows whatever a shell started counts as running in it, and the check's PowerShell starts the real one.
+if (windows) process.env.T3CODE_TERMINAL_SHELL = "cmd";
 server = await startServer(binary, port, place);
 const kept = await thread(server);
 check("after a restart the conversation is still there", kept?.runs?.[0]?.status === "completed" && kept.turnItems.some((i) => i.text === said), { status: kept?.runs?.[0]?.status, items: kept?.turnItems?.map((i) => [i.type, i.text]), said });
+if (windows) {
+  await server.call("terminal.open", { ...at, terminalId: "three", cwd: repo, cols: 80, rows: 24 });
+  await noticed(server, { ...at, terminalId: "three" }, `ping -n 8${port} 127.0.0.1`);
+}
 await server.stop("TERM");
 
 // Terminals, files, attachments, Git and stopping, in both ways a server can end.
@@ -254,6 +265,13 @@ if (windows) {
 }
 check(`port ${USUAL} answers as before (${usualBefore ? "something is there" : "nothing is there"})`, (await answers(USUAL)) === usualBefore);
 finish(root);
+
+/** Whether the server learns from the system which program runs in a terminal. */
+async function noticed(from, terminal, line) {
+  const metadata = from.stream("subscribeTerminalMetadata", {});
+  await from.call("terminal.write", { ...terminal, data: `${line}\r` });
+  check("the program in a terminal is noticed", await until(() => JSON.stringify(metadata.got).toLowerCase().includes(`"${line.split(" ")[0]}"`)), metadata.got);
+}
 
 /** The systemd service without systemd: what the server would ask of it, and the unit it would write. */
 async function service() {
