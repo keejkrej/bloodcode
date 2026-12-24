@@ -17,7 +17,7 @@ home, the attacks and the start of a trial ran against the official program of 6
 | Area | What was seen |
 | --- | --- |
 | In place | A home linked by the official server goes on with ours, without signing in or linking again, and back again. The same holds for a home that ours linked, and for a request to join an account that ours filed and the official server finished. Files in `userdata/secrets` have the original's names and formats. |
-| In place, with the database's upgrade | `takeover.sh`, all as wanted: 6627 (links) → ours → 6701 → ours → 6701, and ours (links) → 6701 → ours. Each time the machine kept its id, keys and public name, the phone went on with its old sign-in and could connect anew, nobody signed in, and the project was there. **6627 cannot come back after ours or 6701**: it refuses the upgraded database (migration 181, it knows 178). |
+| In place, with the database's upgrade | `takeover.sh`, all as wanted: 6627 (links) → ours → 6701 → ours → 6701, and ours (links) → 6701 → ours. Each time the machine kept its id, keys and public name, the phone went on with its old sign-in and could connect anew, nobody signed in, and the project was there. **6627 cannot come back after ours or 6701**: it refuses the upgraded database (migration 181, it knows 178), unless the copy from before is put back, which worked too. The same with ours as a background service (stand-in for `launchctl`), and for a machine linked by an app. How to do it on a real machine: [SWITCH.md](../SWITCH.md). |
 | One server at a time | Both servers take the home's lock, so the second does not start (exit 78). |
 | A phone | The original's client library gets status, connects, exchanges its credential with a DPoP proof, opens the socket and makes RPC calls through the tunnel. |
 | `t3 connect` | `login`, `link`, `publish`, `status` (text and JSON), `unlink`, `logout`, `--for`, `request status`, `request cancel`. `status` gives the official text apart from the path of the binary. Each binary unlinked a home the other had linked, and the relay forgot the machine. |
@@ -162,6 +162,7 @@ right if those must go too.
 sh server/src/connect/check/setup.sh DIR RELAYSRC
 server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run without the local addresses
 # HOME must be new. The first program links, each later one takes over, the last one unlinks.
+# Its first lines tell how to include a service, a link made by an app and a database put back.
 server/src/connect/check/takeover.sh DIR RELAYSRC HOME PORT NAME=BINARY NAME=BINARY …
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
