@@ -19,6 +19,9 @@ const BACKOFF_MIN_MS: i64 = 500
 const BACKOFF_MAX_MS: i64 = 30_000
 /// A machine that slept notices it by its clock.
 const SLEPT_MS: i64 = 10_000
+/// How long the relay may take to answer after this machine's addresses changed. A connection that began on
+/// a network that is gone stays silent, and the usual patience would keep the machine away that long.
+const MOVED_MS: i64 = 4_000
 
 /// One request on its way to the local server.
 struct Local {
@@ -166,7 +169,7 @@ fn host_part(origin: str) -> (str, str) { if origin.starts_with("https://") { (o
 /// every request, so that the server knows whose they are. `waker` belongs to `poller` and has the token
 /// [[WAKER]]; it makes this look for the wish to end at once.
 pub fn run(link: Link, wants: Wants, name: str, system: str, mark: str, mut poller: std.sys.Poller, waker: std.sys.Waker) -> End
-    needs { Beside, Answers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { Trouble }
+    needs { Beside, Answers, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, Names, std.tasks.Tasks } fails { Trouble }
 {
     let errands = std.sync.Channel.unbounded<Errand>()
     defer std.sync.Channel.release(move errands)
@@ -187,7 +190,7 @@ pub fn run(link: Link, wants: Wants, name: str, system: str, mark: str, mut poll
 }
 
 fn stay(move link: Link, wants: Wants, name: str, system: str, mark: str, mut poller: std.sys.Poller, errands: std.sync.Channel<Errand>, done: std.sync.Channel<Fetched>) -> End
-    needs { Beside, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Trouble, std.sys.IoError }
+    needs { Beside, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.TlsRoots, Names } fails { Trouble, std.sys.IoError }
 {
     let place = place_of(link.relay)?
     let seed = key_of(link.seed) ?? fail Trouble { message: "This machine's key cannot be read. Unlink it and link it again." }
@@ -201,7 +204,7 @@ fn stay(move link: Link, wants: Wants, name: str, system: str, mark: str, mut po
             if waited(pause + pause * chance / 512) { let _ = Beside.tell(.Stopped); return .Stopped }
         }
         let early = std.bytes.Bytes.new()
-        let dialled: Result<Wire, Trouble> = try dial(mut poller, place, public_of(seed), roots, mut early)
+        let dialled: Result<Wire, Trouble> = try dial(mut poller, place, public_of(seed), roots, mut early, || -> bool { Beside.ends(0) })
         match move dialled {
             .Err(e) => {
                 let _ = Beside.tell(.Trouble { why: e.message.clone() })
@@ -213,8 +216,8 @@ fn stay(move link: Link, wants: Wants, name: str, system: str, mark: str, mut po
                 s.tunnel.say(.Hello { version: PROTOCOL, key: public_of(seed), nonce: s.nonce.clone(), wants: asks, name: name.clone(), system: system.clone() })
                 let went: Result<bool, std.sys.IoError> = try carry(mut poller, mut w, mut s, mut link, seed, mark, early, errands, done)
                 (move w).close()
-                let stopped = went?
                 for l in s.locals { if l.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.fd)) } }
+                let stopped = went?
                 if stopped || s.leave { let _ = Beside.tell(.Stopped); return .Stopped }
                 if s.phase == .Ready || s.origin != "" { pause = BACKOFF_MIN_MS; asks = .Attach } else { pause = std.num.min(BACKOFF_MAX_MS, std.num.max(BACKOFF_MIN_MS, pause * 2)) }
                 match s.refused {
@@ -248,11 +251,24 @@ fn trusted() -> Option<tls.TrustStore> needs { std.sys.Env, std.sys.Fs, std.sys.
     .Some(own)
 }
 
-/// Waits in small steps, as a machine may sleep meanwhile. `true` when this should end.
-fn waited(ms: i64) -> bool needs { Beside, std.sys.Clock } {
+/// Waits in small steps, as a machine may sleep meanwhile, and not longer than until the network changes.
+/// `true` when this should end.
+fn waited(ms: i64) -> bool needs { Beside, std.sys.Clock, std.sys.Net } {
     let until = now_ms() + ms
-    while now_ms() < until && until - now_ms() <= ms { if Beside.ends(std.num.min(until - now_ms(), 1000).to_u64()) { return true } }
+    let before = addresses()
+    while now_ms() < until && until - now_ms() <= ms {
+        if Beside.ends(std.num.min(until - now_ms(), 1000).to_u64()) { return true }
+        if addresses() != before { break }
+    }
     false
+}
+
+/// This machine's own addresses. When they change, the way out may be another one.
+fn addresses() -> Vec<u32> needs { std.sys.Net } {
+    let all: Vec<std.sys.Ipv4Addr> = std.sys.Net.local_addrs() ?? []
+    let out = all.map { a => a.bits() }
+    out.sort()
+    out
 }
 
 /// Serves one connection until it ends. `true` when all of this should.
@@ -271,6 +287,8 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, mut link: Link
     let traces = (std.sys.Env.var("T3_RELAY_TRACE") ?? "") != ""
     let trace = Trace {}
     let began = ticked
+    let here = addresses()
+    let moved: Option<i64> = .None
     while true {
         for word in words { s.hear(word, mut link, seed, errands) }
         words.clear()
@@ -328,6 +346,11 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, mut link: Link
         if woke - ticked >= 1000 {
             ticked = woke
             if !s.tunnel.tick(woke) { s.problem = "The relay stopped answering."; break }
+            let there = addresses()
+            if there != here { here = there; moved = .Some(woke); s.tunnel.ask_life() }
+            if moved is .Some(at) {
+                if s.tunnel.heard > at { moved = .None } else if woke - at > MOVED_MS { s.problem = "The network changed."; break }
+            }
             for i in 0..s.locals.len() { if s.locals[i].connecting && woke > s.locals[i].until_ms { s.locals[i].over = .Some(.Some(RESET_NO_SERVER)) } }
             if s.phase == .Ready { s.report() }
         }
