@@ -8,7 +8,8 @@ archive=openssl-$version.tar.gz
 root=$(cd "$(dirname "$0")/../.." && pwd)
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 case "$cache" in /*) ;; *) cache=$PWD/$cache ;; esac
-mkdir -p "$cache/downloads"
+publish=$root/tools/platforms/cache.pl
+perl "$publish" downloads "$cache" "$archive"
 case "${1:-}" in
     mac)
         [ "$(uname -sm)" = "Darwin arm64" ] || { echo "openssl: mac needs an Apple silicon Mac" >&2; exit 1; }
@@ -68,17 +69,15 @@ build() {
 }
 
 if [ "$1" != mac ]; then build "$1"; exit 0; fi
-if [ ! -f "$prefix/ready" ]; then
+ready=$(perl "$publish" ready "$prefix")
+if [ "$ready" != yes ]; then
     build mac
     touch "$work/prefix/ready"
-    [ -d "$prefix" ] || mv "$work/prefix" "$prefix" || [ -f "$prefix/ready" ]
+    perl "$publish" publish "$prefix" "$work/prefix"
 fi
 # Blood confines each package's library and header paths to that package.
 # The prefixed library names cannot select system dylibs if staging is missing.
 for package in transport relay/crypto; do
     [ -d "$root/$package" ] || continue
-    dest=$root/$package/.openssl
-    mkdir -p "$dest/include" "$dest/lib"
-    cp -R "$prefix/include/openssl" "$dest/include/"
-    cp "$prefix"/lib/libbc_*.a "$dest/lib/"
+    perl "$publish" stage "$root/$package/.openssl" "$prefix" >&2
 done

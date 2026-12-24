@@ -3,7 +3,8 @@
 # It holds musl (C library, static), GCC's helper library, SQLite, OpenSSL and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
-openssl=$(cd "$(dirname "$0")" && pwd)/openssl.sh
+tools=$(cd "$(dirname "$0")" && pwd)
+openssl=$tools/openssl.sh
 case "${1:-}" in
     linux-x64) deb=amd64; arch=x86_64; atomics=
         musl_sum=a3f7d47e452129bb65aae201d6c115abf4d5d3efb136b38b7c6b4fa03ec065e9
@@ -22,7 +23,9 @@ debian=https://snapshot.debian.org/archive/debian
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
 root=$cache/$1-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
-if [ -f "$root/ready" ]; then echo "$root"; exit 0; fi
+perl "$tools/cache.pl" downloads "$cache" "$musl" "$gcc" "$sqlite.zip"
+ready=$(perl "$tools/cache.pl" ready "$root")
+if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
 
 say() { echo "sysroot: $*" >&2; }
 clang=${BLOOD_CC:-}
@@ -31,7 +34,6 @@ if [ -z "$clang" ]; then for c in /opt/homebrew/opt/llvm*/bin/clang /usr/lib/llv
 ar=$(dirname "$clang")/llvm-ar
 [ -x "$ar" ] || { say "no llvm-ar beside $clang; Apple's clang cannot build for Linux"; exit 1; }
 
-mkdir -p "$cache/downloads"
 work=$(mktemp -d "$cache/.new-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fetch() { # URL FILE SHA256
@@ -90,5 +92,5 @@ exec '$clang' "\$@"
 W
 chmod +x "$work/root/bin/clang"
 touch "$work/root/ready"
-[ -d "$root" ] || mv "$work/root" "$root" 2>/dev/null || [ -f "$root/ready" ]
+perl "$tools/cache.pl" publish "$root" "$work/root"
 echo "$root"
