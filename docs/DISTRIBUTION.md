@@ -4,8 +4,13 @@
 
 The disk image contains Bloodcode.app and a link to Applications. On an Apple silicon Mac
 running macOS 15 or later, copy the app into Applications or into `~/Applications` for a
-user-local install. Eject the image before launching the copy. A user-local update only
-requires quitting Bloodcode and replacing the entire app in that directory.
+user-local install. Eject the image before launching the copy. To update the app, quit
+Bloodcode and replace the entire app in that directory.
+
+If you installed a background service, it runs a private copy of the server. After replacing
+the app, refresh that copy with `"$HOME/Applications/Bloodcode.app/Contents/Helpers/bloodcode" service install`.
+Use the actual app location and the same `--base-dir` as before. Skip this step if you only
+run the server through the app.
 
 The app carries its own local server and web client. The default home is `~/.bloodcode`
 and the local port is 4773. A custom `~/.bloodcode/userdata/settings.json` can be placed
@@ -20,6 +25,7 @@ From the repository root on Apple silicon with Xcode, Blood, Node, LLVM and lld 
 run the following commands. Use the repository toolchain versions from the build guide.
 
 ```sh
+export BLOODCODE_HOMES="$(mktemp -d)"
 . tools/dev-env.sh p1
 desktop/bundle
 desktop/check-dmg --keep
@@ -131,6 +137,7 @@ uses Node 22 or newer, Perl, make, tar, zip, file and shasum. Run the desired ta
 from the repository root.
 
 ```sh
+export BLOODCODE_HOMES="$(mktemp -d)"
 . tools/dev-env.sh p1
 tools/platforms/package.sh linux-x64
 tools/platforms/package.sh linux-arm64
