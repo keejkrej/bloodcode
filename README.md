@@ -71,7 +71,7 @@ BLOODCODE_HOMES=$(mktemp -d) || exit 1
 export BLOODCODE_HOMES
 export BLOODCODE_CACHE="$BLOODCODE_HOMES/cache"
 . tools/dev-env.sh quickstart || exit 1
-blood --frozen pkg fetch
+blood pkg fetch
 ```
 
 For [reference comparisons](tools/oracle.sh), set `T3_OFFICIAL` to a trusted
