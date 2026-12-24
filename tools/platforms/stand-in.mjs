@@ -3,6 +3,7 @@
 // turn: it runs one harmless command, whose output arrives in pieces, and answers with a sentence.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { isAbsolute } from "node:path";
 import readline from "node:readline";
 
 const [who, first] = process.argv.slice(2);
@@ -12,14 +13,28 @@ if (first === "--version") {
 }
 // Titles and branch names come from other commands. The server does without them.
 if (who !== "codex" || first !== "app-server") process.exit(1);
+const codexHome = process.env.CODEX_HOME;
+if (!codexHome || !isAbsolute(codexHome)) {
+  console.error("Supply an absolute disposable CODEX_HOME for the stand-in");
+  process.exit(1);
+}
 
 const send = (frame) => process.stdout.write(`${JSON.stringify(frame)}\n`);
 const now = () => Date.now();
 // Codex never gives an id twice, and the server tells threads and items apart by them.
 const own = randomUUID();
 let turns = 0;
+// The official server validates both the session metadata and the enclosing thread reply.
+const thread = (id, cwd) => ({
+  thread: {
+    id, sessionId: id, cwd, model: "stand-in", modelProvider: "openai", historyMode: "paginated", turns: [],
+    cliVersion: "0.157.0", createdAt: 1, updatedAt: 1, ephemeral: false, preview: "", projectId: null,
+    source: "appServer", status: { type: "idle" },
+  },
+  model: "stand-in", modelProvider: "openai", cwd, approvalPolicy: "on-request", approvalsReviewer: "user", sandbox: { type: "readOnly" },
+});
 const answers = {
-  initialize: () => ({ userAgent: "stand-in/0.157.0", platformFamily: "unix", platformOs: process.platform }),
+  initialize: () => ({ codexHome, userAgent: "stand-in/0.157.0", platformFamily: "unix", platformOs: process.platform }),
   "account/read": () => ({ account: { type: "chatgpt", email: "check@example.invalid", planType: "plus" }, requiresOpenaiAuth: true }),
   "skills/list": () => ({ data: [] }),
   "account/rateLimits/read": () => ({ rateLimits: { primary: null, secondary: null } }),
@@ -31,8 +46,8 @@ const answers = {
     nextCursor: null,
   }),
   "config/read": () => ({ config: {}, origins: {} }),
-  "thread/start": ({ cwd }) => ({ thread: { id: `stand-in-thread-${own}`, cwd, model: "stand-in", historyMode: "paginated", turns: [] }, model: "stand-in", cwd }),
-  "thread/resume": ({ threadId, cwd }) => ({ thread: { id: threadId, cwd, model: "stand-in", historyMode: "paginated", turns: [] }, model: "stand-in", cwd }),
+  "thread/start": ({ cwd }) => thread(`stand-in-thread-${own}`, cwd),
+  "thread/resume": ({ threadId, cwd }) => thread(threadId, cwd),
   "thread/backgroundTerminals/list": () => ({ data: [], nextCursor: null }),
   "turn/start": () => ({ turn: { id: `stand-in-turn-${own}-${++turns}`, items: [], status: "inProgress", error: null } }),
 };
