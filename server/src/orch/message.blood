@@ -15,13 +15,6 @@ fn driver_of(db: sqlite.Db, setup: Setup, instance: str) -> str needs { sqlite.R
     if known.get_view(0) is .Some(r) { r[0].text() } else { instance.clone() }
 }
 
-/// The thread's conversation with an instance, the one in use first.
-fn conversation(db: sqlite.Db, thread: J, id: str, instance: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
-    let found = records(db, "provider_threads", id, "provider_instance_id = ?2 AND owner_node_id IS NULL", [.Text(instance.clone())])?
-    for p in found { if p.is_str("id", thread.str_or("activeProviderThreadId", "")) { return .Some(p.clone()) } }
-    if found.len() == 0 { .None } else { .Some(found[found.len() - 1].clone()) }
-}
-
 fn session_is_live(db: sqlite.Db, session: str) -> bool needs { sqlite.Raw } fails { ReadError } {
     has_rows(db, "SELECT 1 FROM orchestration_v2_projection_provider_sessions WHERE provider_session_id = ? AND status NOT IN ('stopped', 'error')", [.Text(session.clone())])?
 }
@@ -31,15 +24,17 @@ fn new_session_id(instance: str, id: str) -> str needs { std.sys.Random } fails 
 }
 
 /// The conversation a run will use, made ready for it. A run that only waits claims no place in it.
-fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: str, instance: str, attempt: str, ordinal: Option<i64>, carry: Carry) -> J
+/// A `fresh` run gets one of its own.
+fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: str, instance: str, attempt: str, ordinal: Option<i64>, carry: Carry, fresh: bool) -> J
     needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
-    let found = conversation(db, thread, id, instance)?
+    let found = if fresh { reserved_for(db, id, instance, pending_provider_thread_id(driver_of(db, setup, instance)?, attempt))? } else { conversation(db, thread, id, instance)? }
     if found is .Some(p) { if ordinal.is_none() { return p.clone() } }
     let driver = driver_of(db, setup, instance)?
     let at: J = .Str(tx.now.clone())
     let place: J = if ordinal is .Some(n) { J.int(n) } else { .Null }
     let next = if found is .Some(p) { p.clone() } else {
-        obj([("id", .Str(pending_provider_thread_id(driver, attempt))), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())),
+        let taken = fresh && record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(pending_provider_thread_id(driver, attempt))])?.is_some()
+        obj([("id", .Str(pending_provider_thread_id(driver, if taken { "$attempt:fresh" } else { attempt.clone() }))), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())),
             ("providerSessionId", .Null), ("appThreadId", .Str(id.clone())), ("ownerNodeId", .Null), ("nativeThreadRef", .Null), ("nativeConversationHeadRef", .Null),
             ("status", .Str("not_loaded")), ("firstRunOrdinal", .Null), ("lastRunOrdinal", .Null), ("handoffIds", .Arr([])), ("forkedFrom", .Null),
             ("createdAt", at.clone()), ("updatedAt", at.clone())])
@@ -57,6 +52,13 @@ fn prepare_conversation(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, id: 
     next.set("updatedAt", at)
     emit(db, mut tx, id, "provider-thread.updated", About { driver, instance: instance.clone() }, next.clone())?
     next
+}
+
+/// The place a waiting run kept for its own conversation, unless another run took it meanwhile.
+fn reserved_for(db: sqlite.Db, id: str, instance: str, name: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let kept = record(db, "provider_threads", id, "provider_thread_id = ?2 AND provider_instance_id = ?3 AND first_run_ordinal IS NULL", [.Text(name.clone()), .Text(instance.clone())])?
+    if kept is .Some(p) { if p.lacks("nativeThreadRef") { return kept } }
+    .None
 }
 
 /// Plans what a run that starts now has to be told, and stores the first of it.
@@ -96,6 +98,8 @@ fn delivery(db: sqlite.Db, c: J, id: str) -> Delivery needs { sqlite.Raw } fails
     let mode = c.copy_at("dispatchMode") ?? J.Null
     let kind = mode.str_or("type", "start_immediately")
     let active = active_run(db, id)?
+    // A fresh session never joins a turn.
+    if c.is_true("freshContext") && kind != "defer_start" && active.is_some() { return .Queue }
     let deferred = kind == "defer_start"
     if active.is_none() && !deferred && lacks_worktree(db, read_thread(db, id)? ?? J.Null, id)? { return .Queue }
     let target = active.clone()
@@ -149,7 +153,7 @@ fn steer_run(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, c: J, m
 
 /// What the server cannot do with a message yet.
 fn check_message(c: J) fails { Refusal } {
-    for key in ["guestMessageId", "idleCompaction", "freshContext", "outputSchema", "restartContinuationOfRunId", "usageLimitContinuationOfRunId",
+    for key in ["guestMessageId", "idleCompaction", "outputSchema", "restartContinuationOfRunId", "usageLimitContinuationOfRunId",
         "manualContinuationOfRunId", "steerFollowUpOfRunId", "delegatedCompletion"] {
         if c.has(key) && !c.lacks(key) { fail Refusal.Unsupported { message: "This server cannot send a message with \"$key\" yet." } }
     }
@@ -188,6 +192,7 @@ fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: 
     item.set("text", message.copy_at("text") ?? .Str(""))
     if message.copy_at("context") is .Some(v) { item.set("context", v) }
     item.set("attachments", message.copy_at("attachments") ?? .Arr([]))
+    if intent == "turn_start" && run.is_true("freshContext") { item.set("freshContext", .Bool(true)) }
     item
 }
 
@@ -353,10 +358,14 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     let attempt = attempt_id(name, 1)
     let node = root_node_id(name)
     let carry = Carry {}
-    if !queue {
+    let fresh = c.is_true("freshContext")
+    if fresh && !queue {
+        check_fresh(db, thread, c.has("scheduledTaskId"))?
+        if !c.has("scheduledTaskId") { drop_fork_context(db, thread, tx.now, mut carry)? }
+    } else if !queue {
         carry = begin_carry(db, setup, mut tx, thread, name, node, attempt, model)?
     }
-    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, attempt, if queue { .None } else { .Some(ordinal) }, carry)?
+    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, attempt, if queue { .None } else { .Some(ordinal) }, carry, fresh)?
     store_carry(db, mut tx, id, name, instance, carry.then)?
     let place: J = .Null
     if how is .Restart(_) { place = J.int(1) } else if queue {
@@ -377,6 +386,7 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     run.set("contextHandoffId", if carry.handoff.len() > 0 { .Str(carry.handoff.clone()) } else { .Null })
     if c.copy_at("sourcePlanRef") is .Some(r) { run.set("sourcePlanRef", r) }
     if deferred { run.set("workspacePreparation", mode.copy_at("workspaceStrategy") ?? .Null) }
+    if fresh { run.set("freshContext", .Bool(true)) }
     // Where the run will work is not known before its folder is ready.
     let placed = !deferred && !missing && !(queue && running is .Some(r) && r.is_str("status", "preparing"))
     let about = about_run(run, node)
@@ -454,13 +464,17 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
         thread.set("updatedAt", .Str(tx.now.clone()))
         emit(db, mut tx, id, kind, instance_of(thread), thread.clone())?
     }
-    let carry = begin_carry(db, setup, mut tx, thread, name, node, run.str_or("activeAttemptId", ""), model) catch {
-        ReadError.Store { message } => fail ReadError.Store { message }
-        ReadError.NotFound { thread_id } => fail ReadError.NotFound { thread_id }
-        // What it was to be told is gone; the message itself still counts.
-        _ => Carry {}
+    let fresh = run.is_true("freshContext")
+    let carry = Carry {}
+    if fresh { if message.lacks("scheduledTaskId") { drop_fork_context(db, thread, tx.now, mut carry)? } } else {
+        carry = begin_carry(db, setup, mut tx, thread, name, node, run.str_or("activeAttemptId", ""), model) catch {
+            ReadError.Store { message } => fail ReadError.Store { message }
+            ReadError.NotFound { thread_id } => fail ReadError.NotFound { thread_id }
+            // What it was to be told is gone; the message itself still counts.
+            _ => Carry {}
+        }
     }
-    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, run.str_or("activeAttemptId", ""), run.int_at("ordinal"), carry)?
+    let provider_thread = prepare_conversation(db, setup, mut tx, thread, id, instance, run.str_or("activeAttemptId", ""), run.int_at("ordinal"), carry, fresh)?
     store_carry(db, mut tx, id, name, instance, carry.then)?
     if carry.handoff.len() > 0 { run.set("contextHandoffId", .Str(carry.handoff.clone())) }
     let used = provider_thread.copy_at("id") ?? J.Null
