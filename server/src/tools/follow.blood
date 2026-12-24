@@ -31,9 +31,9 @@ struct Rounds { tracks: Vec<Track> = [], count: u64 = 0 }
 /// What a follower works with. `path` is the database.
 struct Post { path: str, here: str }
 
-/// What a wait came to: the answer there and what that machine can do, or why there is none, or that
-/// this server has a reason to look again first.
-enum Outcome { Said(t3.orch.J, Vec<str>), Lost(Failure), Look }
+/// What asking there came to: the answer and what that machine can do, or a run's result and its
+/// model, or why there is none, or that this server has a reason to look again first.
+enum Outcome { Said(t3.orch.J, Vec<str>), Reply(Option<str>, str), Lost(Failure), Look }
 
 
 /// Follows everything until [[t3.peers.Peers.close]]. `path` is the database, `here` this environment.
@@ -200,7 +200,7 @@ fn look_at_task(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Sh
     if remote.str_at("runId") is .Some(run) { ask.set("runId", .Str(run)) }
     let sorted = questions.clone()
     sorted.sort()
-    let (said, can) = match wait_or_look(areas, p, rounds, d, v, ask, environment, digest_of(sorted)) { .Said(j, can) => (j.clone(), can.clone()), .Lost(e) => fail e.clone(), .Look => return }
+    let (said, can) = match wait_or_look(areas, p, rounds, d, v, ask, environment, digest_of(sorted)) { .Said(j, can) => (j.clone(), can.clone()), .Lost(e) => fail e.clone(), .Look | .Reply(_, _) => return }
     let asked = said.copy_at("pendingQuestionRequestIds")
     if asked is .Some(.Arr(ids)) { pass_questions(areas, db, d, task, parent, mut questions, ids.map({ i => match i { .Str(s) => s.clone(), _ => "" } }).filter({ i => !i.is_empty() }))? }
     if said.is_true("timedOut") || asked is .Some(_) {
@@ -212,7 +212,7 @@ fn look_at_task(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Sh
         return
     }
     if said.lacks("runId") {
-        let (text, _) = last_reply(areas.peers, v, remote, "", false, false)?
+        let text = match reply_or_look(areas, p, rounds, d, v, remote, "", false, false) { .Reply(text, _) => text.clone(), .Lost(e) => fail e.clone(), .Look | .Said(_, _) => return }
         let status = if text is .None { "failed" } else { "completed" }
         return complete_task(areas, db, d, status, text ?? "The thread in the linked environment has no run to follow.", .Some("ran-out"), .None, [])?
     }
@@ -221,7 +221,8 @@ fn look_at_task(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Sh
     let owner = (t3.orch.record(db, "subagents", d.parent, "json_extract(payload_json, '$.result') IS NOT NULL AND json_extract(payload_json, '$.remoteResultRunId') = ?2 AND json_extract(payload_json, '$.remoteChild.environmentId') = ?3 AND json_extract(payload_json, '$.remoteChild.threadId') = ?4",
         [.Text(run.clone()), .Text(environment.clone()), .Text(remote.str_or("threadId", ""))]) catch { e => fail stored(e) }) ?? t3.orch.J.Null
     // Several messages can get one answer there, which is then read once.
-    let (text, model) = if owner.is_null() { last_reply(areas.peers, v, remote, run, status == "failed", status == "completed")? } else { (owner.str_at("result"), owner.str_or("executedModel", "")) }
+    let (text, model) = (owner.str_at("result"), owner.str_or("executedModel", ""))
+    if owner.is_null() { match reply_or_look(areas, p, rounds, d, v, remote, run, status == "failed", status == "completed") { .Reply(t, m) => { text = t.clone(); model = m.clone() }, .Lost(e) => fail e.clone(), .Look | .Said(_, _) => return } }
     let more: Vec<(str, t3.orch.J)> = [("remoteResultRunId", .Str(run))]
     if !model.is_empty() { more.push(("executedModel", .Str(model))) }
     complete_task(areas, db, d, end_of(status), text ?? NO_REPLY, .Some("ran-out"), .None, more)?
@@ -246,7 +247,7 @@ fn shares_thread(db: sqlite.Db, d: Duty, task: t3.orch.J) -> bool needs { sqlite
 
 /// Waits there until something happens there or here.
 fn wait_or_look(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, v: Voice, ask: t3.orch.J, environment: str, questions: str) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
-    race { wait_far(areas.peers, v, ask, environment, questions), watch_here(areas.peers, p.path, rounds, d, environment) }
+    race { wait_far(areas.peers, v, ask, environment, questions), watch_here(areas.peers, p.path, rounds, d, environment, false) }
 }
 
 fn wait_far(peers: t3.peers.Peers, v: Voice, ask: t3.orch.J, environment: str, questions: str) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
@@ -254,14 +255,15 @@ fn wait_far(peers: t3.peers.Peers, v: Voice, ask: t3.orch.J, environment: str, q
 }
 
 /// Returns when the task ended here, when the link is gone, when others wait for a turn, or when the
-/// server stops.
-fn watch_here(peers: t3.peers.Peers, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, environment: str) -> Outcome needs { sqlite.Raw, std.sys.Clock, std.tasks.Tasks } {
+/// server stops. `reading`: a result is on its way, which is not begun again for others but has an end.
+fn watch_here(peers: t3.peers.Peers, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, environment: str, reading: bool) -> Outcome needs { sqlite.Raw, std.sys.Clock, std.tasks.Tasks } {
     let begun = t3.config.now_ms()
     let db = open_quietly(path) ?? return .Look
     defer sqlite.Db.close(move db)
     loop {
         if (try std.tasks.sleep(std.time.Duration { ns: SCAN_NS })) is .Err(_) || peers.closing() { return .Look }
-        if t3.config.now_ms() - begun > TURN_MS && rounds.with_mutex({ mut r => r.count > FOLLOWERS }) { return .Look }
+        if reading && t3.config.now_ms() - begun > READ_MS { return .Lost(wrong("orchestration_error", "The linked environment took too long to give the result.")) }
+        if !reading && t3.config.now_ms() - begun > TURN_MS && rounds.with_mutex({ mut r => r.count > FOLLOWERS }) { return .Look }
         // Nobody could follow it any further, so the parent need not wait for that machine to say so.
         if (try peers.get(environment)) is .Ok(.None) { return .Look }
         if d.task.is_empty() { continue }
@@ -322,8 +324,15 @@ fn last_row(page: t3.orch.J, kind: str, run: str) -> Option<t3.orch.J> {
     out
 }
 
-/// The last thing a run said there, whole, and the model it ran on. A run that failed left an error,
-/// which counts more than what it said before. With `at_end` the last page is tried early.
+/// How much of a thread there is looked through for one result, how much of its text is taken, and how
+/// long that may last. What another machine says of the size of its answers proves nothing.
+const MOST_PAGES: u64 = 500
+const MOST_PIECES: u64 = 100
+const READ_MS: i64 = 120_000
+const MODEL_CHARS: u64 = 200
+
+/// The last thing a run said there and the model it ran on. A run that failed left an error, which
+/// counts more than what it said before. With `at_end` the last page is tried early.
 fn last_reply(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, run: str, failed: bool, at_end: bool) -> (Option<str>, str) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
     let (reply, error): (Option<t3.orch.J>, Option<t3.orch.J>) = (.None, .None)
     let about = t3.orch.J.Null
@@ -331,14 +340,15 @@ fn last_reply(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, run: str, fail
     let after: i64 = 0
     let left: i64 = 0
     let tried = !at_end || failed
-    loop {
+    for _ in 0..MOST_PAGES {
         // Only the first and what is probably the last page come with their texts.
         let page = page_there(peers, v, remote, if failed { "activity" } else { "messages" }, after, if failed && left > PAGE { 1 } else { LONG_TEXT })?
         if about.is_null() { for r in members(page, "recentRuns") { if r.is_str("runId", run) { about = r.clone() } } }
         if last_row(page, "assistant_message", run) is .Some(i) { reply = .Some(i) }
         if failed { if last_row(page, "error", run) is .Some(i) { error = .Some(i) } }
         let next = page.int_at("nextPosition") ?? break
-        if !page.is_true("hasMore") || next <= after { break }
+        // A page that says more follows has something on it.
+        if !page.is_true("hasMore") || next <= after || members(page, "items").is_empty() { break }
         let count = field(page, "thread").int_at("itemCount") ?? 0
         if !tried {
             tried = true
@@ -351,20 +361,37 @@ fn last_reply(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, run: str, fail
         after = next
         left = count - after - 1
     }
-    let model = about.str_or("executedModel", "")
+    let (model, _) = first_characters(about.str_or("executedModel", ""), MODEL_CHARS)
     let row = (if error is .Some(_) { error } else { reply }) ?? return (.None, model)
-    let text = row.str_or("text", "")
-    let cut = row.clone()
-    while cut.is_true("textTruncated") {
-        let from = cut.int_at("nextTextOffset") ?? break
+    let (text, _) = first_characters(row.str_or("text", ""), LONG_TEXT.to_u64())
+    let more = rest_from(row, 0)
+    for _ in 1..MOST_PIECES {
+        let from = more ?? break
         let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("itemId", field(row, "itemId")), ("textOffset", t3.orch.J.int(from)), ("maxCharsPerItem", t3.orch.J.int(LONG_TEXT)), ("runLimit", t3.orch.J.int(1))])
         let (rest, _) = send_there(peers, v, "t3_thread_read", ask, remote.str_or("environmentId", ""))?
         let parts = members(rest, "items")
-        if parts.is_empty() { break }
-        cut = parts[0].clone()
-        text.push(cut.str_or("text", ""))
+        if parts.is_empty() { more = .None; break }
+        let (piece, _) = first_characters(parts[0].str_or("text", ""), LONG_TEXT.to_u64())
+        text.push(piece)
+        more = rest_from(parts[0], from)
     }
+    if more is .Some(from) { text.push("\n\n(This result is longer than what is brought here. For the rest use t3_thread_read with threadId ${remote.str_or("threadId", "")}, environmentId ${remote.str_or("environmentId", "")}, itemId ${row.str_or("itemId", "")} and textOffset $from.)") }
     (.Some(with_model_note(text, about.str_or("model", ""), model)), model)
+}
+
+/// Where the text of an item goes on, when it was cut after `from` and came further since.
+fn rest_from(row: t3.orch.J, from: i64) -> Option<i64> {
+    let next = row.int_at("nextTextOffset") ?? return .None
+    if row.is_true("textTruncated") && next > from && !row.str_or("text", "").is_empty() { .Some(next) } else { .None }
+}
+
+/// Reads a run's result there, unless something here ends that first.
+fn reply_or_look(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, v: Voice, remote: t3.orch.J, run: str, failed: bool, at_end: bool) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    race { reply_far(areas.peers, v, remote, run, failed, at_end), watch_here(areas.peers, p.path, rounds, d, remote.str_or("environmentId", ""), true) }
+}
+
+fn reply_far(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, run: str, failed: bool, at_end: bool) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    match (try last_reply(peers, v, remote, run, failed, at_end)) { .Ok((text, model)) => .Reply(text.clone(), model.clone()), .Err(e) => .Lost(e.clone()) }
 }
 
 /// A result, led by a note when another model ran than the one asked for.
@@ -383,7 +410,7 @@ fn look_at_launch(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.
     let said = match wait_or_look(areas, p, rounds, nothing, follower_voice(p.here, caller), ask, a.environment, digest_of([])) {
         .Said(j, _) => j.clone()
         .Lost(e) => { if e.code != "orchestration_error" { return areas.peers.heard(a) }; fail e.clone() }
-        .Look => return
+        .Look | .Reply(_, _) => return
     }
     if said.is_true("timedOut") || said.copy_at("pendingQuestionRequestIds") is .Some(_) { return std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
     let status = field(said, "resultRun").str_or("status", said.str_or("status", ""))
