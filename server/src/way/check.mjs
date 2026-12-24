@@ -61,6 +61,10 @@ const r = await relay(hub, app, { key: app ? undefined : key(), env: {
 if (r.origin !== "http://connect.localhost:" + r.port) throw new Error("Expected loopback relay");
 let server = await serve();
 check("a new server has no relay", json("status").state === "off");
+const pending = run("auth", "pairing", "list", "--json");
+check("unattended startup neither prints nor creates a pairing credential",
+  pending.status === 0 && JSON.parse(pending.stdout).length === 0
+  && !/token:|token=|pairing ?url:|app link:/i.test(server.child.said));
 const readOnly = run("auth", "session", "issue", "--scope", "relay:read", "--token-only");
 if (readOnly.status !== 0 || !readOnly.stdout.trim()) throw new Error("Could not issue a read-only test session");
 const headers = { authorization: "Bearer " + readOnly.stdout.trim(), "content-type": "application/json" };
