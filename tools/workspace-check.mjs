@@ -44,6 +44,9 @@ for (const name of Object.keys(process.env)) if (/^GIT_/i.test(name)) delete pro
 Object.assign(process.env, { GIT_CONFIG_GLOBAL: windows ? "NUL" : "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" });
 const place = makeRoot();
 const { root, repo } = place;
+// Exercise the usual Mac login shell on TERM. Keep KILL on sh, whose background jobs
+// can outlive a terminal hangup and need the server's cleanup guard.
+const zsh = process.platform === "darwin" && signal === "TERM";
 const user = path.join(root, "user");
 const bin = path.join(root, "bin");
 const tmp = path.join(root, "tmp");
@@ -56,13 +59,14 @@ const extra = {
   ...(windows ? {
     USERPROFILE: user, APPDATA: path.join(user, "Roaming"), LOCALAPPDATA: path.join(user, "Local"), TEMP: tmp, TMP: tmp,
     BLOODCODE_TERMINAL_SHELL: "cmd", T3CODE_TERMINAL_SHELL: "cmd",
-  } : { SHELL: "/bin/sh" }),
+  } : { SHELL: zsh ? "/bin/zsh" : "/bin/sh" }),
 };
 for (const dir of [bin, tmp, CODEX_HOME, CLAUDE_CONFIG_DIR, ...(windows ? [extra.APPDATA, extra.LOCALAPPDATA] : [])]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 const quote = (s) => windows ? `"${s.replaceAll("%", "%%")}"` : `'${s.replaceAll("'", "'\\''")}'`;
-if (!windows) fs.writeFileSync(path.join(user, ".profile"), `export PATH=${quote(extra.PATH)}\n`);
+// Restore the fixture path after the system login profile.
+if (!windows) fs.writeFileSync(path.join(user, zsh ? ".zprofile" : ".profile"), `export PATH=${quote(extra.PATH)}\n`);
 // Both the absolute setting and a lookup by the default command name lead only to our stand-ins.
 function fixture(name, script, arg) {
   const file = path.join(bin, name + (windows ? ".cmd" : ""));
@@ -80,17 +84,17 @@ const claude = fixture("claude", "./workspace-check.mjs", "--stand-in-claude");
 const settings = {
   enableProviderUpdateChecks: false, autoUpdateProviders: false,
   providerInstances: {
-    codex: { driver: "codex", enabled: true, environment: [{ name: "CODEX_HOME", value: CODEX_HOME }], config: { binaryPath: codex } },
-    claudeAgent: { driver: "claudeAgent", enabled: true, environment: [{ name: "CLAUDE_CONFIG_DIR", value: CLAUDE_CONFIG_DIR }], config: { binaryPath: claude } },
+    codex: { driver: "codex", enabled: true, usageAccess: "denied", environment: [{ name: "CODEX_HOME", value: CODEX_HOME }], config: { binaryPath: codex } },
+    claudeAgent: { driver: "claudeAgent", enabled: true, usageAccess: "denied", environment: [{ name: "CLAUDE_CONFIG_DIR", value: CLAUDE_CONFIG_DIR }], config: { binaryPath: claude } },
   },
 };
 for (const driver of ["cursor", "opencode", "antigravity", "fx", "kiro", "muse", "pi"]) {
   settings.providerInstances[driver] = { driver, enabled: false };
 }
 const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
-// Distinct for each port, so that two runs side by side do not see each other's programs.
-const nap = (n) => `9${port}${n}`;
-const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n)}$`)).length > 0;
+// Keep each command distinct by port, but bound its lifetime if the cleanup check fails.
+const nap = (n) => windows ? `120 -w 9${port}${n}` : `120.9${port}${n}`;
+const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n).replace(".", "\\.")}$`)).length > 0;
 const words = windows
   ? { answer: "for /f %i in ('set /a 6*7') do @echo made-%i", size: "mode con", folder: "echo [%cd%]", sleep: (n) => `ping -n ${nap(n)} 127.0.0.1`, behind: (n) => `start /b ping -n ${nap(n)} 127.0.0.1` }
   : { answer: "echo made-$((6*7))", size: "stty size", folder: "echo \"[$(pwd -P)]\"", sleep: (n) => `sleep ${nap(n)}`, behind: (n) => `sleep ${nap(n)} &` };
