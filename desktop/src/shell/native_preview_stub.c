@@ -1,5 +1,6 @@
 // No browser panel here.
 #include <stdint.h>
+void t3_shell_preview_home(const uint8_t *folder, uint64_t len) { (void)folder; (void)len; }
 int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *url, uint64_t len) { (void)tab; (void)url; (void)len; return 0; }
 int32_t t3_shell_preview_do(uint64_t tab, uint32_t what, uint32_t n) { (void)tab; (void)what; (void)n; return 0; }
 int32_t t3_shell_preview_find(uint64_t tab, uint64_t request, const uint8_t *query, uint64_t len, uint32_t backwards) { (void)tab; (void)request; (void)query; (void)len; (void)backwards; return 0; }

@@ -458,6 +458,7 @@ void t3_shell_install(uint64_t host) {
     if (!t3_shell_is_unseen()) { UnhookWindowsHookEx(g_hook); g_hook = NULL; }
     EnumResourceNamesW(GetModuleHandleW(NULL), RT_GROUP_ICON, take_icon, (LONG_PTR)g_win);
     t3_shell_take_drops(g_win);
+    t3_shell_preview_start(host);
     if (g_want.full) ShowWindow(g_win, SW_MAXIMIZE);
     t3_shell_wake(EV_WAKE_LINK);
 }
@@ -550,6 +551,7 @@ int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) { return g_door && 
 
 int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) {
     if (!g_win || g_host != host) return 0;
+    if (!right && t3_preview_test_press(x, y)) return 1;
     float k = scale_of(g_win);
     POINT pt = { lroundf(x * k), lroundf(y * k) }, there = pt;
     ClientToScreen(g_win, &there);
@@ -590,6 +592,7 @@ static void send_key(UINT vk, bool ctrl, bool shift, bool alt, bool win_key, uin
 // `mods` counts 1 Ctrl, which is the Mac's Command, 2 Shift, 4 Alt, 8 the Windows key, its Control.
 int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) {
     if (!g_win || g_host != host) return 0;
+    if (t3_preview_test_key(ch, mods)) return 1;
     UINT vk = ch >= 'a' && ch <= 'z' ? ch - 32 : ch == ' ' ? VK_SPACE : ch == '\r' ? VK_RETURN : ch == '\t' ? VK_TAB : ch == 0x1b ? VK_ESCAPE : ch == 0x7f ? VK_BACK
         : ch == 0xF700 ? VK_UP : ch == 0xF701 ? VK_DOWN : ch == 0xF702 ? VK_LEFT : ch == 0xF703 ? VK_RIGHT : 0;
     bool named = vk && (ch < 'a' || ch > 'z') && ch != ' ';

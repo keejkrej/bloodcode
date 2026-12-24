@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes the folder a Windows build on macOS or Linux links against and prints its path. usage: sysroot-windows.sh
 # It holds what mingw-w64 has of the Windows and C headers and import libraries (free to pass on, unlike
-# Microsoft's SDK), its start-up code, SQLite, OpenSSL and a clang that finds them. It is made once per version in
+# Microsoft's SDK), its start-up code, SQLite, OpenSSL, WebView2's header and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
 tools=$(cd "$(dirname "$0")" && pwd)
@@ -13,12 +13,14 @@ libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
 libs_sum=9d48148746cbec4986ea7923b6ea69cc8e2767c64f1641f8c334021042c4dabd
 sqlite=sqlite-amalgamation-3540100
 sqlite_sum=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
+webview=microsoft.web.webview2.1.0.4443.33.nupkg
+webview_sum=a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b
 debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/mingw-w64
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
 root=$cache/windows-x64-$(cat "$0" "$openssl" "$headers" | shasum -a 256 | cut -c1-12)
-perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip"
+perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip" "$webview"
 ready=$(perl "$tools/cache.pl" ready "$root")
 if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
 
@@ -44,7 +46,8 @@ fetch() { # URL FILE SHA256
 fetch "$debian/$common" "$common" "$common_sum" & a=$!
 fetch "$debian/$libs" "$libs" "$libs_sum" & b=$!
 fetch "https://sqlite.org/2026/$sqlite.zip" "$sqlite.zip" "$sqlite_sum" & c=$!
-wait $a; wait $b; wait $c
+fetch "https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4443.33/$webview" "$webview" "$webview_sum" & d=$!
+wait $a; wait $b; wait $c; wait $d
 
 mkdir "$work/deb" "$work/sqlite" "$work/root" "$work/root/lib" "$work/root/bin"
 unpack() { # DEB DIR
@@ -61,6 +64,9 @@ lib=$work/root/lib
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
 perl "$headers" "$work/root/include"
+# Edge's WebView2 as it is declared; its loader is not used. It asks for a header by another case of its name.
+unzip -q -j "$cache/downloads/$webview" build/native/include/WebView2.h -d "$work/root/include"
+[ -e "$work/root/include/EventToken.h" ] || cp "$work/root/include/eventtoken.h" "$work/root/include/EventToken.h"
 for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32 d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid gdi32 shell32 shlwapi uuid comdlg32 uiautomationcore windowscodecs; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
