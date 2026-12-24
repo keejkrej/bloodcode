@@ -239,6 +239,36 @@ priv fn sent(id: str, text: str, mode: str) -> J {
     J.stored("{\"type\":\"message.dispatch\",\"commandId\":\"c-$text-$id\",\"threadId\":\"$id\",\"messageId\":\"$text-$id\",\"text\":\"$text\",\"attachments\":[],\"dispatchMode\":$mode,\"createdBy\":\"user\",\"creationSource\":\"web\"}")
 }
 
+test "missing or invalid permissions at creation or in storage never give an agent full access" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("runtime-default")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for driver in ["codex", "claudeAgent"] {
+            for mode in ["missing", "null", "unknown", "approval-required", "auto-accept-edits", "auto", "full-access"] {
+                let id = "$driver-$mode"
+                let want = if mode is "missing" | "null" | "unknown" { "approval-required" } else { mode.clone() }
+                let c = J.stored("{\"type\":\"thread.create\",\"commandId\":\"new-$id\",\"threadId\":\"$id\",\"projectId\":\"p\",\"modelSelection\":{\"instanceId\":\"$driver\",\"model\":\"m\"}}")
+                if mode != "missing" { c.set("runtimeMode", if mode == "null" { .Null } else { .Str(mode.clone()) }) }
+                let _ = t.tell(db, c)?
+                let stored = read_thread(db, id)? ?? J.Null
+                assert stored.is_str("runtimeMode", want)
+                // Simulate an older thread with the field missing or malformed on disk as well.
+                if mode != want {
+                    if mode == "missing" { stored.remove("runtimeMode") } else { stored.set("runtimeMode", c.copy_at("runtimeMode") ?? .Null) }
+                    let _ = rows(db, "UPDATE orchestration_v2_projection_threads SET payload_json = ? WHERE thread_id = ?", [.Text(stored.text()), .Text(id.clone())])?
+                }
+                let tx = t.tell(db, sent(id, "go", r#"{"type":"start_immediately"}"#))?
+                assert tx.provider.len() == 1 && (if tx.provider[0] is .StartTurn(turn) { turn.runtime_mode == want && turn.instance_id == driver } else { false })
+            }
+        }
+    }
+}
+
 /// What the engine does once the snapshot is in. No background process runs in this test.
 priv fn Trial.next(mut t: Trial, db: sqlite.Db, id: str) -> Vec<t3.core.ProviderCommand> needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let tx = Tx.new("", t.ms)
@@ -247,6 +277,64 @@ priv fn Trial.next(mut t: Trial, db: sqlite.Db, id: str) -> Vec<t3.core.Provider
     }
     start_queued(db, t.setup, mut tx, id)?
     tx.provider
+}
+
+/// What a second client would have seen, without using the delivery lane ordering.
+priv fn reviewed(db: sqlite.Db, id: str, c: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    let runs = rows(db, """
+        SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'queued'
+          AND json_extract(payload_json, '$$.queueHeld') = 1
+        ORDER BY COALESCE(json_extract(payload_json, '$$.queuePosition'), ordinal), ordinal
+        """, [.Text(id.clone())])?
+    with(c, [("snapshotSequence", J.int(thread_sequence(db, id)?)), ("expectedHeldRunIds", J.Arr(runs.map({ r => J.Str(r[0].text()) })))])
+}
+
+priv fn Trial.refused(t: Trial, db: sqlite.Db, c: J, reason: str) -> bool needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let done = dispatch_command(db, t.setup, c, t.ms)
+    if done.reply is .Fail(e) { e.contains("OrchestratorDispatchError") && e.contains(reason) && done.tx.provider.is_empty() && done.tx.sent.is_empty() } else { false }
+}
+
+test "a paused queue releases only the messages and thread revision that the client reviewed" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stale-resume")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        let id = "shared"
+        let queue = r#"{"type":"queue_after_active"}"#
+        let reason = "The paused queue changed."
+        t.begin(db, id, "start", "{}", "{}")?
+        t.hear(db, id, TAKEN)?
+        let _ = t.tell(db, sent(id, "a", queue))?
+        let _ = t.tell(db, J.stored(r#"{"type":"run.interrupt","commandId":"stop","threadId":"shared","runId":"run:thread:shared:ordinal:1","holdQueue":true}"#))?
+        let bare = J.stored(r#"{"type":"queue.resume","commandId":"bare","threadId":"shared"}"#)
+        let first = reviewed(db, id, with(bare, [("commandId", .Str("first"))]))?
+        assert first.len_at("expectedHeldRunIds") == 1
+        let _ = t.tell(db, sent(id, "b", queue))?
+        t.hear(db, id, .TurnInterrupted)?
+        assert t.refused(db, bare, reason) && t.refused(db, first, reason)
+        let start = J.stored(r#"{"type":"queued-run.start","commandId":"start","threadId":"shared","runId":"run:thread:shared:ordinal:2"}"#)
+        let old = reviewed(db, id, start)?
+        assert old.len_at("expectedHeldRunIds") == 2
+        // The ids still match. Only the sequence catches an edit at the same timestamp.
+        let _ = t.tell(db, J.stored(r#"{"type":"queued-run.edit","commandId":"edit","threadId":"shared","runId":"run:thread:shared:ordinal:2","text":"changed"}"#))?
+        assert t.refused(db, old, reason)
+        let stale_order = reviewed(db, id, with(bare, [("commandId", .Str("stale-order"))]))?
+        let _ = t.tell(db, J.stored(r#"{"type":"queued-run.reorder","commandId":"move","threadId":"shared","runId":"run:thread:shared:ordinal:3","beforeRunId":"run:thread:shared:ordinal:2"}"#))?
+        stale_order.set("snapshotSequence", J.int(thread_sequence(db, id)?))
+        assert t.refused(db, stale_order, reason)
+        let fresh = reviewed(db, id, with(bare, [("commandId", .Str("fresh"))]))?
+        assert t.refused(db, with(fresh, [("commandId", .Str("empty")), ("expectedHeldRunIds", .Arr([]))]), reason)
+        assert waiting_runs(db, id)?.all({ w => w.run.is_true("queueHeld") }) && t.next(db, id)?.is_empty()
+        let _ = t.tell(db, fresh)?
+        assert t.tell(db, fresh)?.sent.is_empty()
+        assert t.refused(db, with(fresh, [("commandId", .Str("second-client"))]), reason)
+        let sent = t.next(db, id)?
+        assert sent.len() == 1 && (if sent[0] is .StartTurn(s) { s.prompt == "b" } else { false })
+    }
 }
 
 test "a restart parks a late steer once, preserving its place, attachments and model until reviewed" {
@@ -295,7 +383,7 @@ test "a restart parks a late steer once, preserving its place, attachments and m
             assert t.next(db, id)?.is_empty()
             let name = all[1].id()
             let _ = t.tell(db, J.stored("{\"type\":\"queued-run.edit\",\"commandId\":\"edit-$id\",\"threadId\":\"$id\",\"runId\":\"$name\",\"text\":\"checked\"}"))?
-            let _ = t.tell(db, J.stored("{\"type\":\"queued-run.start\",\"commandId\":\"start-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            let _ = t.tell(db, reviewed(db, id, J.stored("{\"type\":\"queued-run.start\",\"commandId\":\"start-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?)?
             let next = t.next(db, id)?
             assert next.len() == 1 && (if next[0] is .StartTurn(s) {
                 s.run_id == name && s.queued_message == "lost-$id" && s.model == "selected" && s.prompt.starts_with("checked") && s.prompt.contains("keep this") && s.images.len() == 1
@@ -303,13 +391,129 @@ test "a restart parks a late steer once, preserving its place, attachments and m
             t.hear(db, id, .MessageRead { message_id: "lost-$id" })?
             t.hear(db, id, .TurnCompleted)?
             assert t.next(db, id)?.is_empty() && waiting_runs(db, id)?.len() == 2
-            let _ = t.tell(db, J.stored("{\"type\":\"queue.resume\",\"commandId\":\"resume-$id\",\"threadId\":\"$id\"}"))?
+            let _ = t.tell(db, reviewed(db, id, J.stored("{\"type\":\"queue.resume\",\"commandId\":\"resume-$id\",\"threadId\":\"$id\"}"))?)?
             for (text, wanted) in [("before", "m"), ("after", "newer")] {
                 let ready = t.next(db, id)?
                 assert ready.len() == 1 && (if ready[0] is .StartTurn(s) { s.prompt == text && s.model == wanted } else { false })
                 t.hear(db, id, .TurnCompleted)?
             }
             assert t.next(db, id)?.is_empty() && waiting_runs(db, id)?.is_empty()
+        }
+    }
+}
+
+test "archiving cancels unread items including ones left pending on a previously cancelled run" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("archive-unread")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["queued", "ended", "legacy"] {
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let _ = t.tell(db, sent(id, "late", "{\"type\":\"steer_active\",\"targetRunId\":\"run:thread:$id:ordinal:1\"}"))?
+            if id == "ended" { t.hear(db, id, .TurnCompleted)? }
+            else {
+                let _ = t.restart(db, true, "{}")?
+                assert waiting_runs(db, id)?.len() == 1
+            }
+            let pending = "type = 'user_message' AND status = 'pending'"
+            assert records(db, "turn_items", id, pending, [])?.len() == 1
+            let _ = t.tell(db, J.stored("{\"type\":\"thread.archive\",\"commandId\":\"archive-$id\",\"threadId\":\"$id\"}"))?
+            assert records(db, "turn_items", id, pending, [])?.is_empty()
+            let _ = t.tell(db, J.stored("{\"type\":\"thread.unarchive\",\"commandId\":\"unarchive-$id\",\"threadId\":\"$id\"}"))?
+            if id == "legacy" {
+                let _ = rows(db, """
+                    UPDATE orchestration_v2_projection_turn_items SET status = 'pending',
+                      payload_json = json_set(payload_json, '$$.status', 'pending', '$$.completedAt', NULL)
+                    WHERE thread_id = ? AND type = 'user_message' AND json_extract(payload_json, '$$.messageId') = 'late-legacy'
+                    """, [.Text(id.clone())])?
+                assert records(db, "turn_items", id, pending, [])?.len() == 1
+            } else { t.hear(db, id, .MessageUnconfirmed { message_id: "late-$id" })? }
+            for _ in 0..2 {
+                assert t.restart(db, true, "{}")?.lookup(id).is_none()
+                assert records(db, "turn_items", id, pending, [])?.is_empty()
+                assert waiting_runs(db, id)?.is_empty() && t.next(db, id)?.is_empty()
+            }
+        }
+    }
+}
+
+test "Stop pins a queued message to the model it was submitted with" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stop-selection")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        let id = "selection"
+        t.begin(db, id, "start", "{}", "{}")?
+        t.hear(db, id, TAKEN)?
+        let _ = t.tell(db, sent(id, "kept", r#"{"type":"queue_after_active"}"#))?
+        assert waiting_runs(db, id)?[0].message.is_true("followsThreadSelection")
+        let _ = t.tell(db, J.stored(r#"{"type":"run.interrupt","commandId":"stop","threadId":"selection","runId":"run:thread:selection:ordinal:1","holdQueue":true}"#))?
+        t.hear(db, id, .TurnInterrupted)?
+        let q = waiting_runs(db, id)?[0].clone()
+        assert q.run.is_true("queueHeld") && !q.message.is_true("followsThreadSelection")
+        let other = sent(id, "separate", "{}")
+        other.set("modelSelection", J.stored(r#"{"instanceId":"claudeAgent","model":"different"}"#))
+        let _ = t.tell(db, other)?
+        t.hear(db, id, TAKEN)?
+        t.hear(db, id, .TurnCompleted)?
+        assert t.next(db, id)?.is_empty()
+        let _ = t.tell(db, reviewed(db, id, J.stored(r#"{"type":"queue.resume","commandId":"resume","threadId":"selection"}"#))?)?
+        let next = t.next(db, id)?
+        assert next.len() == 1 && (if next[0] is .StartTurn(s) {
+            s.instance_id == "codex" && s.model == "m" && s.queued_message == "kept-selection" && s.prompt.ends_with("kept")
+        } else { false })
+    }
+}
+
+test "a direct or queued provider switch cannot end background commands or provider agents" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("provider-switch")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        let other = J.stored(r#"{"instanceId":"claudeAgent","model":"different"}"#)
+        for id in ["command_execution", "subagent", "same"] {
+            let kind = if id == "same" { "command_execution" } else { id.clone() }
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let queued = sent(id, "later", r#"{"type":"queue_after_active"}"#)
+            if id != "same" { queued.set("modelSelection", other.clone()) }
+            let _ = t.tell(db, queued)?
+            let data = r#"{"input":"test","prompt":"test"}"#
+            t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "in_progress", title: "Work", data: data.clone() })?
+            t.hear(db, id, .TurnCompleted)?
+            let next = t.next(db, id)?
+            if id == "same" {
+                assert next.len() == 1 && (if next[0] is .StartTurn(s) { s.instance_id == "codex" } else { false })
+                continue
+            }
+            assert next.is_empty() && waiting_runs(db, id)?[0].run.is_true("queueHeld")
+            assert t.next(db, id)?.is_empty()
+            assert records(db, "turn_items", id, "type = 'system_notice' AND json_extract(payload_json, '$$.title') = 'Queue paused'", [])?.len() == 1
+            let now = sent(id, "different", "{}")
+            now.set("modelSelection", other.clone())
+            assert t.refused(db, now, BACKGROUND_CHANGE)
+            assert records(db, "messages", id, "message_id = ?2", [.Text("different-$id")])?.is_empty()
+            let release = J.stored("{\"type\":\"queue.resume\",\"commandId\":\"held-$id\",\"threadId\":\"$id\"}")
+            assert t.refused(db, reviewed(db, id, release)?, BACKGROUND_CHANGE)
+            assert (read_thread(db, id)? ?? J.Null).is_str("providerInstanceId", "codex")
+            t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "completed", title: "Work", data: data.clone() })?
+            release.set("commandId", .Str("resume-$id"))
+            let _ = t.tell(db, reviewed(db, id, release)?)?
+            let ready = t.next(db, id)?
+            assert ready.len() == 1 && (if ready[0] is .StartTurn(s) { s.instance_id == "claudeAgent" && s.model == "different" } else { false })
         }
     }
 }
