@@ -84,10 +84,16 @@ fn railway_subject(s: SignIn, token: str, keys: std.json.Value, nonce: str, now:
     if valid_owner(who) { .Some(who) } else { .None }
 }
 
-/// ClientFetch never follows redirects. Bound all three responses, including the public keys.
-fn signin_request(r: http.ClientRequest) -> http.ClientResponse needs { http.Client, transport.IO, std.sys.TlsRoots, http.HostLookup } fails { relay.Trouble } {
-    let req = r.clone().with_max_response_bytes(131_072).with_timeout(http.ClientTimeout { total_ms: 10_000 })
+/// Do not follow redirects. Discovery, token and key retrieval share one monotonic
+/// deadline. Closing the queue also cancels every request that has not started yet.
+fn signin_request(r: http.ClientRequest, jobs: std.sync.Channel<SignInJob>, until: u64) -> http.ClientResponse needs { http.Client, transport.IO, std.sys.TlsRoots, http.HostLookup } fails { relay.Trouble } {
     let unavailable = relay.Trouble { message: "The sign-in service cannot be reached." }
+    let now = std.sys.Clock.now()
+    if jobs.is_closed() || now >= until { fail unavailable }
+    // A zero timeout disables the transport's deadline.
+    let left = (until - now) / 1_000_000
+    if left == 0 { fail unavailable }
+    let req = r.clone().with_max_response_bytes(131_072).with_timeout(http.ClientTimeout { total_ms: left })
     let url = http.parse_url(req.url) ?? fail unavailable
     let got = if url.scheme is .Https {
         transport.https(req, false) ?? fail unavailable
@@ -95,14 +101,17 @@ fn signin_request(r: http.ClientRequest) -> http.ClientResponse needs { http.Cli
         // Only the existing local issuer policy may permit cleartext.
         http.Client.execute(req) ?? fail unavailable
     }
+    if jobs.is_closed() || std.sys.Clock.now() >= until { fail unavailable }
     if got.status != 200 { fail relay.Trouble { message: "The sign-in service did not accept the request." } }
     got
 }
 
-fn subject_of(s: SignIn, job: SignInJob) -> str needs { authcrypto.Native, http.Client, transport.IO, std.sys.TlsRoots, http.HostLookup } fails { relay.Trouble } {
+fn subject_of(s: SignIn, job: SignInJob, jobs: std.sync.Channel<SignInJob>) -> str needs { authcrypto.Native, http.Client, transport.IO, std.sys.TlsRoots, http.HostLookup } fails { relay.Trouble } {
     let failed = relay.Trouble { message: "The answer from Railway could not be verified. Please sign in again." }
-    if relay.now_ms() >= job.until_ms { fail failed }
-    let metadata = signin_request(http.ClientRequest.get("${s.base}/.well-known/openid-configuration"))?
+    let left = job.until_ms - relay.now_ms()
+    if left <= 0 { fail failed }
+    let until = http.read_deadline(std.sys.Clock.now(), std.num.min(left, 10_000).to_u64())
+    let metadata = signin_request(http.ClientRequest.get("${s.base}/.well-known/openid-configuration"), jobs, until)?
     let d = std.json.decode_bytes<Discovery>(metadata.body.view_of()) ?? fail failed
     if d.issuer != s.issuer() || d.authorization_endpoint != "${s.base}/auth" || d.token_endpoint != "${s.base}/token" || d.jwks_uri != "${s.base}/jwks" || !d.id_token_signing_alg_values_supported.contains("ES256") { fail failed }
     let body = "grant_type=authorization_code&code="
@@ -117,9 +126,9 @@ fn subject_of(s: SignIn, job: SignInJob) -> str needs { authcrypto.Native, http.
     let basic = std.enc.base64_str(std.bytes.of_str(user), .Standard)
     let ask = http.ClientRequest.post(d.token_endpoint).with_header("authorization", "Basic $basic") ?? fail failed
     let form = ask.with_header("content-type", "application/x-www-form-urlencoded") ?? fail failed
-    let got = signin_request(form.with_text_body(body))?
+    let got = signin_request(form.with_text_body(body), jobs, until)?
     let token = std.json.decode_bytes<Token>(got.body.view_of()) ?? fail failed
-    let keys = signin_request(http.ClientRequest.get(d.jwks_uri))?
+    let keys = signin_request(http.ClientRequest.get(d.jwks_uri), jobs, until)?
     let jwks = std.json.decode_value_bytes(keys.body.view_of(), 16) ?? fail failed
     let who = railway_subject(s, token.id_token, jwks.get("keys") ?? fail failed, job.nonce, relay.now_ms() / 1000)
     who ?? fail failed
@@ -131,7 +140,9 @@ pub fn run_signin(s: SignIn, jobs: std.sync.Channel<SignInJob>, done: std.sync.C
     let local = local_issuer(s.base)
     let policy = http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
     while (try jobs.recv()) is .Ok(job) {
-        let who: Result<str, relay.Trouble> = try { provide { http.ClientFetch(policy) } { subject_of(s, job)? } }
+        if jobs.is_closed() { break }
+        let who: Result<str, relay.Trouble> = try { provide { http.ClientFetch(policy) } { subject_of(s, job, jobs)? } }
+        if jobs.is_closed() { break }
         let _ = match who {
             .Ok(p) => done.send(SignedIn { conn: job.conn, nonce: job.nonce.clone(), who: .Some(p.clone()) })
             .Err(e) => done.send(SignedIn { conn: job.conn, nonce: job.nonce.clone(), who: .None, problem: e.message.clone() })

@@ -20,6 +20,7 @@ run context node relay/check/context.mjs
 run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
 run oidc node relay/check/oidc.mjs "$relay"
+run shutdown node relay/check/shutdown.mjs "$relay"
 run app node relay/check/app.mjs "$relay"
 run feed node relay/check/feed.mjs "$relay"
 run browser node relay/check/browser.mjs "$relay" "$t3"
