@@ -39,6 +39,13 @@ pub struct Codex {
     priv later: Vec<t3.core.StartTurn> = []
     priv unsure: Vec<t3.core.StartTurn> = []
     priv unsure_ms: u64 = 0
+    /// Messages sent into the running turn. Only when Codex records one, it has read it; one it took
+    /// but had not read when the turn ended is dropped.
+    priv steers: std.OrderedMap<str, t3.core.StartTurn>
+    priv steer_calls: Map<i64, str>
+    /// Whether the turn's own message was recorded, and whether this Codex repeats the ids it was given.
+    priv prompted: bool = false
+    priv echoes: bool = false
     /// Whether the last run was stopped, so that what its subagents still begin must not run.
     priv halted: bool = false
     /// The running turn of each native child thread.
@@ -99,7 +106,7 @@ pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
         dirty: Set.new(), running: Set.new(), processes: Map.new(), strays: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
-        children: Map.new(), messaged: Map.new(), allowed: Set.new(), used: CodexUsed {}
+        children: Map.new(), messaged: Map.new(), allowed: Set.new(), steers: std.OrderedMap.new(), steer_calls: Map.new(), used: CodexUsed {}
     }
 }
 
@@ -151,7 +158,7 @@ pub fn Codex.unusable(c: Codex) -> bool { c.run.is_none() && c.phase is .New }
 /// different run must wait until this one is over.
 pub fn Codex.start(mut c: Codex, move turn: t3.core.StartTurn, mut out: Out) {
     if c.run is .Some(active) {
-        if active.run_id != turn.run_id || c.stopping { return }
+        if active.run_id != turn.run_id || c.stopping { return out.decline(turn.steer) }
         if c.turn.is_empty() { c.early.push(move turn) } else { codex_join(mut c, turn, mut out) }
         return
     }
@@ -164,6 +171,7 @@ pub fn Codex.start(mut c: Codex, move turn: t3.core.StartTurn, mut out: Out) {
     c.used = CodexUsed {}
     c.rerouted = ""
     c.calls_since = out.ms
+    c.prompted = false
     if !turn.title.is_empty() { c.title = turn.title.clone() }
     codex_unnamed(mut c)
     c.run = .Some(turn)
@@ -211,15 +219,20 @@ fn codex_join(mut c: Codex, t: t3.core.StartTurn, mut out: Out) {
 
 /// Decides about the messages that waited for the list of skills.
 fn codex_sure(mut c: Codex, skills: Vec<str>, mut out: Out) {
-    let held = std.mem.replace(mut c.unsure, [])
+    // The end of the run says what became of them.
     if c.run.is_none() || c.stopping { return }
+    let held = std.mem.replace(mut c.unsure, [])
     for t in held { if names_skill(t.prompt, skills) { c.later.push(t.clone()) } else { codex_steer(mut c, t, mut out) } }
 }
 
 /// Goes on with the next message that waited for a turn of its own. Whether there was one.
 fn codex_follow(mut c: Codex, mut out: Out) -> bool {
     if c.run.is_none() || c.stopping { return false }
-    let waiting = std.mem.replace(mut c.later, [])
+    if c.later.is_empty() && c.unsure.is_empty() { return false }
+    let waiting: Vec<t3.core.StartTurn> = []
+    c.steers.for_each { _, t => waiting.push(t.clone()) }
+    c.steers.clear()
+    for t in c.later { waiting.push(t.clone()) }
     for t in c.unsure { waiting.push(t.clone()) }
     c.unsure.clear()
     let next = (try waiting.remove(0)).ok() ?? return false
@@ -227,6 +240,7 @@ fn codex_follow(mut c: Codex, mut out: Out) -> bool {
     codex_settle(mut c, "completed", mut out)
     c.run = .Some(next)
     c.turn = ""
+    c.prompted = false
     c.failure = .None
     c.retries = 0
     codex_send_turn(mut c, mut out)
@@ -234,8 +248,12 @@ fn codex_follow(mut c: Codex, mut out: Out) -> bool {
 }
 
 fn codex_steer(mut c: Codex, t: t3.core.StartTurn, mut out: Out) {
+    let key = if t.steer.is_empty() { "steer-${c.next_id}" } else { t.steer.clone() }
+    c.steers.insert(key.clone(), t.clone())
+    c.steer_calls.insert(c.next_id, key.clone())
     let p = t3.provider.js.Obj.new()
     p.text("threadId", c.thread)
+    p.text("clientUserMessageId", key)
     p.text("expectedTurnId", c.turn)
     p.raw("input", codex_input(t))
     codex_call(mut c, "turn/steer", p.done(), mut out)
@@ -347,6 +365,7 @@ fn codex_send_turn(mut c: Codex, mut out: Out) {
     if tier.is_none() && option(t.options, "fastMode") == .Some("true") { tier = .Some("fast") }
     let p = t3.provider.js.Obj.new()
     p.text("threadId", c.thread)
+    p.text("clientUserMessageId", t.run_id)
     p.raw("input", codex_input(t))
     p.text("cwd", t.cwd)
     if !model.is_empty() { p.text("model", model) }
@@ -449,6 +468,12 @@ pub fn Codex.line(mut c: Codex, line: str, mut out: Out) {
     }
     let .Some(id) = t3.provider.js.int(v, "id") else { return }
     let .Some(called) = c.calls.remove(id) else { return }
+    if called == "turn/steer" {
+        let key = c.steer_calls.remove(id) ?? ""
+        // Most often the turn has just ended. One that the end of the run named already is gone.
+        if t3.provider.js.has(v, "error") { if c.steers.remove(key) is .Some(t) { out.decline(t.steer) } }
+        return
+    }
     if t3.provider.js.has(v, "error") {
         codex_refused(mut c, called, t3.provider.js.text(t3.provider.js.sub(v, "error"), "message"), mut out)
     } else {
@@ -557,7 +582,6 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
         "turn/interrupt" => c.interrupt_sent = false
         // Without the list the message must not be lost.
         "skills/list" => codex_sure(mut c, [], mut out)
-        "turn/steer" => out.item("${c.turn}:steer:${c.next_id}", "error", "failed", "", failure_data("provider_error", "Codex did not take the message: $message", .None, .None))
         _ => {}
     }
 }
@@ -591,6 +615,12 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
         codex_find_strays(mut c, mut out)
     }
     codex_settle(mut c, settled, mut out)
+    let unread: Vec<str> = []
+    c.steers.for_each { _, t => unread.push(t.steer.clone()) }
+    for t in c.early { unread.push(t.steer.clone()) }
+    for t in c.later { unread.push(t.steer.clone()) }
+    for t in c.unsure { unread.push(t.steer.clone()) }
+    c.steers.clear()
     c.early.clear()
     c.later.clear()
     c.unsure.clear()
@@ -598,6 +628,7 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
     c.turn = ""
     c.stopping = false
     out.emit(move how)
+    for message in unread { out.decline(message) }
 }
 
 /// Ends what a turn left open.
@@ -714,8 +745,10 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
         "turn/started" => {
             c.turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
             out.emit(.TurnMark { native_id: c.turn.clone() })
-            let early = std.mem.replace(mut c.early, [])
-            if c.stopping { codex_try_interrupt(mut c, mut out) } else { for t in early { codex_join(mut c, t, mut out) } }
+            if c.stopping { codex_try_interrupt(mut c, mut out) } else {
+                let early = std.mem.replace(mut c.early, [])
+                for t in early { codex_join(mut c, t, mut out) }
+            }
         }
         "turn/completed" => codex_turn_completed(mut c, t3.provider.js.sub(p, "turn"), mut out)
         "item/started" => codex_item(mut c, t3.provider.js.sub(p, "item"), false, mut out)
@@ -908,6 +941,13 @@ fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
     if id.is_empty() { return }
     let status = codex_status(t3.provider.js.text(item, "status"), done)
     match t3.provider.js.text(item, "type") {
+        "userMessage" => {
+            if t3.provider.js.has(item, "clientId") { c.echoes = true }
+            if c.steers.remove(t3.provider.js.text(item, "clientId")).is_some() || !done { return }
+            // An old Codex does not repeat the id, so they are told by their order.
+            if c.prompted && !c.echoes { for id in c.steers.keys() { let _ = c.steers.remove(id); break } }
+            c.prompted = true
+        }
         "agentMessage" => {
             if !done { return }
             let asked = codex_async_questions(item)

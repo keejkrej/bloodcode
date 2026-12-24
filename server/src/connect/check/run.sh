@@ -12,7 +12,7 @@ profile="(version 1)(allow default)
 (deny network-outbound)(allow network-outbound (remote ip \"localhost:*\") (remote unix-socket (path-regex #\"^/private/(tmp|var/folders)\")))
 (deny process-exec (literal \"/bin/launchctl\"))(allow process-exec (literal \"/bin/ps\") (with no-sandbox))
 (deny file-write* (subpath \"$HOME/Library/LaunchAgents\") (subpath \"$live/userdata\") (subpath \"$live/runtime\"))
-(deny file-read* (subpath \"$live/userdata\"))"
+(deny file-read* (subpath \"$live/userdata\"))${RUN_PROFILE:-}"
 exec env -i HOME="$HOME" USER="${USER:-}" PATH="$PATH" SHELL=/bin/zsh TMPDIR="${TMPDIR:-/tmp}" TERM="${TERM:-dumb}" \
   T3CODE_HOME="$home" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 OTEL_SDK_DISABLED=true \
   T3CODE_RELAY_URL="$T3CODE_RELAY_URL" T3CODE_CLERK_PUBLISHABLE_KEY="$T3CODE_CLERK_PUBLISHABLE_KEY" \

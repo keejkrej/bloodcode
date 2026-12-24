@@ -166,9 +166,11 @@ async function turn(name, text, { threadId = name, command, tool, decision = "de
   const said = items.filter((item) => item.type === "assistant_message").map((item) => item.text).join(" ");
   const ran = items.some((item) => item.type === "command_execution" && item.status === "completed");
   console.log(`     ${name}: ${run?.status} in ${Date.now() - from} ms, ${asked + questions} asked, items ${items.map((i) => `${i.type}/${i.status}`).join(" ")}`);
+  // Its words are gone with the home, and the agent's own are no reason.
+  for (const i of items) if (i.type === "command_execution" && i.status === "failed") console.log(`     ${name}: ${i.input} failed: ${JSON.stringify({ exitCode: i.exitCode, output: i.output })?.slice(0, 1500)}`);
   return { status: run?.status, late: !ended, said, asked, questions, ran, items, elsewhere };
 }
-const only = "Go straight to that command, without looking at instructions, notes or files first. Do not ask me in words: call the tool at once, and I will be asked to approve it.";
+const only = "This folder is only for a test: it has no AGENTS.md and nothing else to read. Go straight to that command, without looking at instructions, notes or files first. Do not ask me in words: call the tool at once, and I will be asked to approve it.";
 /** Whether a turn can be judged. Says why not when it cannot. */
 const usable = (what, seen, asked) => {
   if (seen.elsewhere) inconclusive(what, `the agent went elsewhere: ${seen.elsewhere}`);
