@@ -11,7 +11,7 @@ export const prepare = () => ({ settings: { environmentName: "Here" } })
 /** One more of our servers, on the port after the page's own. */
 export async function machines({ t3, port }) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "t3-web-tasks-"))), f = fleet(root)
-  const box = f.machine("box", t3, port + 1, { environmentName: "Box" })
+  const box = f.machine("box", t3, port + 1, { environmentName: "Box" }, { BLOODCODE_WEB_ORIGIN: "http://127.0.0.1:" + port })
   await box.start()
   return {
     hosts: [`127.0.0.1:${box.port}`], codes: [await box.code()], box, folder: f.repoOf("box"),
