@@ -164,15 +164,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     // What a server that never heard of TLS 1.3 may do: go on with TLS 1.2, unasked.
     const picks = Buffer.concat([Buffer.from([0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3]), Buffer.alloc(32, 7), Buffer.from([0, 0x13, 1, 0])]);
     const deaf = await parrot(base + 5, picks);
+    const good = await proxy("127.0.0.1", base + 6, box.port, cert);
     const code = await box.code();
-    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]), "count:1"], { pem: ca.pem }).done;
+    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]),
+      "count:1", `pair:https://localhost:${base + 6} ${code}`, "job", "count:2", "on:1", "is:online"], { pem: ca.pem }).done;
     show(r);
     const why = refusals(r);
-    check("a server that says TLS 1.2 is all it has", /only offers older/.test(why[0] ?? "") && old.bytes === 0, why[0]);
-    check("a server that finds nothing it knows", /may be too old/.test(why[1] ?? ""), why[1]);
-    check("a port without encryption", /does not speak https/.test(why[2] ?? ""), why[2]);
-    check("a server that goes on with TLS 1.2", /only offers older/.test(why[3] ?? ""), why[3]);
-    [old, older, plain, deaf].forEach((p) => p.close());
+    const protocol = /No encrypted connection could be made/;
+    const version = /needs to offer TLS 1\.3/;
+    check("a TLS 1.2-only server receives no application data", version.test(why[0] ?? "") && old.bytes === 0, why[0]);
+    check("an ambiguous handshake failure gives an encryption error", protocol.test(why[1] ?? ""), why[1]);
+    check("a plaintext HTTP port gives an encryption error", protocol.test(why[2] ?? ""), why[2]);
+    check("an unsolicited TLS 1.2 handshake fails", version.test(why[3] ?? "") || protocol.test(why[3] ?? ""), why[3]);
+    check("all four attempts failed before pairing and the same code still works over TLS 1.3",
+      r.code === 0 && why.length === 4 && good.bytes > 0 && listed(local).machines.length === 1 &&
+      [older, plain, deaf].every((p) => p.clientHello && !p.applicationData));
+    [old, older, plain, deaf, good].forEach((p) => p.close());
     await box.stop();
   },
   /** Sessions kept in a stand-in for the Keychain that refuses, is locked, or fails. */
@@ -205,6 +212,14 @@ for await (const line of createInterface({ input: process.stdin })) {
     set(0);
     r = await go("count:4", "on:3", "is:signin", ...both, "keychain:-128", "forget", "count:3", "error");
     check("after that it wants a code; one whose session cannot be deleted is removed, with a hint", r.code === 0 && r.lines.some((l) => /error: .*Revoke it on that machine/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    set(0);
+    const before = listed(local).machines[0];
+    const saved = () => fs.readFileSync(path.join(keychain, "item-" + before.id));
+    const previous = saved();
+    fs.writeFileSync(path.join(keychain, "hold-write"), before.id);
+    r = await go("count:3", "on:1", "is:online", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "cancel-writing", "is:online");
+    check("cancelling during a Keychain write restores the previous approved pairing", r.code === 0 &&
+      previous.equals(saved()) && listed(local).machines[0].device === before.device);
     set(0);
     r = await go("count:3", "on:1", "is:online", "keychain:-128", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", "error", "is:online");
     check("a refused replacement works for this launch only", r.code === 0 && r.lines.some((l) => /error: .*only until this app quits/.test(l)));
@@ -412,6 +427,21 @@ for await (const line of createInterface({ input: process.stdin })) {
 
     d = await go(["count:1", "signed-out", "sign-in:", "page", "wait:109", "signed-in", "count:4", "wait:500", "sign-out", "signed-out", "count:1", "wait:800", "error-free", "account"], { "wait:109": () => press() });
     check("signing out takes the machines and all sessions away, and the relay hears it", d.code === 0 && files().length === 0 && r.left === 1, [files(), r.left]);
+    d = await go(["count:1", "is:online", `pair:${all[0].url} ${await all[0].code()}`, "job", "count:2", "on:1", "is:online"]);
+    const manual = listed(local).machines[0];
+    if (d.code !== 0 || !manual || !all[0].endSessions()) throw new Error("Missing isolated manual session");
+    d = await go(["count:2", "on:1", "is:signin", "sign-in:", "page", "wait:110", "signed-in", "count:4", "on:1", "is:online", "machines"],
+      { "wait:110": () => press() });
+    const owner = listed(local).machines.find((m) => m.id === manual.id);
+    check("an expired pairing is restored by the owner account without reusing its routes or key",
+      d.code === 0 && owner?.account && owner.device !== manual.device && owner.urls.length === 1 && owner.urls[0] === r.machines[0].url);
+    r.down = true;
+    d = await go(["count:4", "no-relay", "sign-out", "signed-out", "count:1", "error"]);
+    check("sign-out reports an unreachable relay but clears every local grant", d.code === 0 && files().length === 0 &&
+      d.lines.some((l) => l.includes("your relay could not be told")) && r.left === 1);
+    r.down = false;
+    d = await go(["count:1", "signed-out", "error-free"]);
+    check("offline sign-out also survives restart", d.code === 0 && listed(local).machines.length === 0);
     check("no code or token was ever shown", !/"(token|code)"|token=|eyJ/.test(fs.readFileSync(path.join(root, "probe.log"), "utf8")));
     r.close();
     doors.forEach((x) => x.close());

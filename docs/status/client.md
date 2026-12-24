@@ -255,9 +255,10 @@ and updates across ad-hoc builds remain untested.
 
 ## Encryption older than TLS 1.3
 
-Only TLS 1.3 is spoken. A server with less is now named as such in "Add environment" and at the address, instead of
-"No encrypted connection": when it says so, when it goes on with TLS 1.2 unasked, when it finds nothing it knows in the
-offer ("may be too old"), and when the port has no encryption at all. No code is sent to any of them. Who that concerns:
+The native client requires TLS 1.3. When the peer explicitly rejects that version, the client tells the user to check
+the server's TLS settings. Ambiguous handshake failures and plain HTTP ports get a general encryption error asking the
+user to check the address and port. The `tls` fleet check verifies that no application data reaches these endpoints and
+that the same one-use code still works at a correctly configured server.
 
 - Cloudflare, and so T3 Connect's tunnels: TLS 1.3 exists on all plans, and a zone's owner can turn it off. Whether the
   one of T3 Connect has it on was not tried, because no check contacts production.
