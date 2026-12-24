@@ -1,0 +1,512 @@
+/// Changes on GitHub. Each happens once, because a person or an agent asked for exactly it: nothing
+/// here is called again after an error, and no background work calls it.
+namespace t3.pulls
+
+fn no(why: str) -> Trouble { Trouble { why: .Refused, message: why.clone() } }
+
+const EMPTY_COMMENT: str = "A comment cannot be empty."
+const STRANGER: str = "The named subject did not belong to the named pull request."
+const NO_REVIEWERS: str = "You need write access on this repository to ask for a review."
+const NO_LABELS: str = "You need triage access on this repository to change its labels."
+
+fn refusal_of(action: str) -> str {
+    let start = "You need write access on this repository"
+    match action {
+        "merge" => "$start to merge."
+        "ready" => "$start, or to have opened this change request, to mark it ready for review."
+        "draft" => "$start, or to have opened this change request, to return it to a draft."
+        "close" => "$start, or to have opened this change request, to close it."
+        "update-branch" => "$start, or to have opened this change request, to update its branch."
+        "reopen" => "$start, or to have opened this change request, to reopen it."
+        "enable-auto-merge" => "Auto-merge needs write access on this repository, and the repository has to allow it."
+        "disable-auto-merge" => "$start to stop it being merged for you once it is ready."
+        "revert" => "$start to open a revert pull request."
+        "delete-branch" => "You need write access on the source repository to delete its branch."
+        _ => "$start to approve workflows from a fork pull request."
+    }
+}
+
+/// What the signed-in person may do, read right before a change.
+fn Gh.access(g: Gh, p: Place, number: i64) -> Access needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let data = g.query("ViewerPermissions", naming(p, number).done(), true)?
+    let pr = the_pull(data)?
+    let a = access_of(t3.provider.js.sub(data, "repository"), pr)
+    // This lighter read says nothing about the branch; a change of the branch looks for itself.
+    a.delete_branch = can_write(upper(t3.provider.js.sub(pr, "headRepository"), "viewerPermission"))
+    a
+}
+
+fn Gh.node_id(g: Gh, p: Place, number: i64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let pr = the_pull(g.query("PullRequestNodeId", naming(p, number).done(), true)?)?
+    t3.provider.js.word(pr, "id") ?? fail gone()
+}
+
+/// Fails unless a comment, review or thread belongs to the pull request it was named with.
+fn Gh.check_subject(g: Gh, p: Place, number: i64, subject: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let o = naming(p, number)
+    o.text("subjectId", subject)
+    let data = g.query("PullRequestSubject", o.done(), true)?
+    let own = t3.provider.js.text(the_pull(data)?, "id")
+    let node = t3.provider.js.sub(data, "node")
+    let of = t3.provider.js.text(node, "id")
+    for key in ["pullRequest", "reviewCommentPullRequest", "reviewPullRequest", "threadPullRequest"] { if t3.provider.js.word(t3.provider.js.sub(node, key), "id") is .Some(id) { of = id } }
+    if own.is_empty() || own != of { fail no(STRANGER) }
+}
+
+/// The head a change is tied to, or none when the caller did not name one.
+fn pinned(v: std.json.Value, head: str) -> Option<str> fails { Trouble } {
+    let wanted = std.text.ascii_lower_str(t3.provider.js.word(v, "expectedHeadSha") ?? return .None)
+    if head.is_empty() || wanted.len() < 7 || !std.text.ascii_lower_str(head).starts_with(wanted) {
+        fail no("The head is now ${if head.is_empty() { "unknown" } else { head }}, not ${t3.provider.js.text(v, "expectedHeadSha")}. Review the new commits first.")
+    }
+    .Some(head.clone())
+}
+
+/// Does what `kind` says and answers as its method does.
+fn Pulls.write(p: Pulls, kind: str, place: Place, number: i64, v: std.json.Value, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let done = try { p.gh.change(kind, place, number, v)? }
+    if kind == "setFilesViewed" { p.forget(["${scope_key(place, number)}filesViewed"]) } else {
+        // Also after an error: GitHub may have done it all the same.
+        p.changed(place, number, "mutation", out)
+        p.look_again(place, number)
+    }
+    match done { .Ok(text) => .Ok(text), .Err(t) => .Err(trouble_json(kind, t, "")) }
+}
+
+fn Gh.change(g: Gh, kind: str, p: Place, number: i64, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let body = t3.provider.js.text(v, "body")
+    match kind {
+        "runAction" => return g.act(p, number, v)?
+        "comment" => {
+            if body.trim().is_empty() { fail no(EMPTY_COMMENT) }
+            g.query("AddComment", "{\"subjectId\":${t3.provider.js.q(g.node_id(p, number)?)},\"body\":${t3.provider.js.q(body)}}", true)?
+        }
+        "update" => {
+            let any = false
+            for key in ["title", "body", "maintainerCanModify"] { if t3.provider.js.has(v, key) { any = true } }
+            if !any { fail no("Nothing was changed.") }
+            let vars = t3.provider.js.Obj.new()
+            vars.text("pullRequestId", g.node_id(p, number)?)
+            vars.opt("title", t3.provider.js.opt_text(v, "title"))
+            vars.opt("body", t3.provider.js.opt_text(v, "body"))
+            if t3.provider.js.opt_flag(v, "maintainerCanModify") is .Some(m) { vars.flag("maintainerCanModify", m) }
+            g.query("UpdatePullRequest", vars.done(), true)?
+        }
+        "updateComment" => {
+            if body.trim().is_empty() { fail no(EMPTY_COMMENT) }
+            let id = t3.provider.js.text(v, "commentId")
+            g.check_subject(p, number, id)?
+            g.query(if t3.provider.js.text(v, "kind") == "issue-comment" { "UpdateIssueComment" } else { "UpdateReviewComment" }, "{\"commentId\":${t3.provider.js.q(id)},\"body\":${t3.provider.js.q(body)}}", true)?
+        }
+        "submitReview" => {
+            let verdict = t3.provider.js.text(v, "verdict")
+            let label = match verdict { "approve" => "approve", "request-changes" => "request changes on", "comment" => "review", _ => fail no("This host cannot $verdict a change request.") }
+            if verdict != "approve" && body.trim().is_empty() && t3.provider.js.list(v, "comments").is_empty() { fail no("A review needs a summary or at least one comment.") }
+            let a = g.access(p, number)?
+            if !a.verdicts().contains(verdict) { fail no("You need write access on this repository to $label a change request.") }
+            let _ = g.rest("POST", "repos/${p.repository}/pulls/$number/reviews", .Some(review_json(v, pinned(v, a.head)?)), "application/vnd.github+json", true)?
+        }
+        "replyToThread" => {
+            if body.trim().is_empty() { fail no("A reply cannot be empty.") }
+            let id = t3.provider.js.text(v, "threadId")
+            g.check_subject(p, number, id)?
+            g.query("AddReviewThreadReply", "{\"threadId\":${t3.provider.js.q(id)},\"body\":${t3.provider.js.q(body)}}", true)?
+        }
+        "setThreadResolution" => {
+            let a = g.access(p, number)?
+            if !a.write && !a.author { fail no("You need write access on this repository, or to have opened this change request, to resolve a review conversation.") }
+            let id = t3.provider.js.text(v, "threadId")
+            g.check_subject(p, number, id)?
+            g.query(if t3.provider.js.flag(v, "resolved") { "ResolveReviewThread" } else { "UnresolveReviewThread" }, "{\"threadId\":${t3.provider.js.q(id)}}", true)?
+        }
+        "setReaction" => {
+            let content = ""
+            for (theirs, ours) in REACTIONS { if ours == t3.provider.js.text(v, "content") { content = theirs.clone() } }
+            if content.is_empty() { fail no("GitHub has no such reaction.") }
+            let subject = t3.provider.js.word(v, "subjectId") ?? ""
+            if subject.is_empty() { subject = g.node_id(p, number)? } else { g.check_subject(p, number, subject)? }
+            g.query(if t3.provider.js.flag(v, "reacted") { "AddReaction" } else { "RemoveReaction" }, "{\"subjectId\":${t3.provider.js.q(subject)},\"content\":\"$content\"}", true)?
+        }
+        "requestReviewers" => {
+            if !g.access(p, number)?.write { fail no(NO_REVIEWERS) }
+            let _ = g.rest(if t3.provider.js.flag(v, "requested") { "POST" } else { "DELETE" }, "repos/${p.repository}/pulls/$number/requested_reviewers", .Some("{\"reviewers\":${reviewers_named(v, "user")},\"team_reviewers\":${reviewers_named(v, "team")}}"), "application/vnd.github+json", true)?
+        }
+        "setLabels" => {
+            if !g.access(p, number)?.triage { fail no(NO_LABELS) }
+            let path = "repos/${p.repository}/issues/$number/labels"
+            let labels = t3.provider.js.texts(v, "labels")
+            if labels.is_empty() { fail no("Nothing was changed.") }
+            if t3.provider.js.flag(v, "applied") {
+                let _ = g.rest("POST", path, .Some("{\"labels\":${t3.provider.js.strings(labels)}}"), "application/vnd.github+json", true)?
+            } else { for l in labels { let _ = g.rest("DELETE", "$path/${encoded(l)}", .None, "application/vnd.github+json", true)? } }
+        }
+        "setFilesViewed" => {
+            let files = t3.provider.js.list(v, "files")
+            if files.is_empty() { return "null" }
+            // GitHub takes one file at a time, but many such orders in one request.
+            let vars = t3.provider.js.Obj.new()
+            vars.text("p", g.node_id(p, number)?)
+            let heads: Vec<str> = ["$$p:ID!"]
+            let orders: Vec<str> = []
+            for i in 0..files.len() {
+                heads.push("$$f$i:String!")
+                vars.text("f$i", t3.provider.js.text(files[i], "path"))
+                orders.push("a$i:${if t3.provider.js.flag(files[i], "viewed") { "markFileAsViewed" } else { "unmarkFileAsViewed" }}(input:{pullRequestId:$$p,path:$$f$i}){clientMutationId}")
+            }
+            let told = g.ask("mutation SetFilesViewed(${std.text.join(heads, " ")}){${std.text.join(orders, " ")}}", vars.done(), true)?
+            if !told.errors.is_empty() { fail refused_document(told.errors) }
+        }
+        _ => fail no("This cannot be changed.")
+    }
+    "null"
+}
+
+fn reviewers_named(v: std.json.Value, kind: str) -> str { t3.provider.js.strings(t3.provider.js.list(v, "reviewers").filter({ r => t3.provider.js.text(r, "kind") == kind }).map({ r => t3.provider.js.text(r, "id") })) }
+
+fn anchor_of(p: std.json.Value) -> (i64, str) {
+    match t3.provider.js.text(p, "kind") {
+        "added" => (t3.provider.js.int(p, "newLine") ?? 0, "RIGHT")
+        "deleted" => (t3.provider.js.int(p, "oldLine") ?? 0, "LEFT")
+        _ => if t3.provider.js.text(p, "side") == "left" { (t3.provider.js.int(p, "oldLine") ?? 0, "LEFT") } else { (t3.provider.js.int(p, "newLine") ?? 0, "RIGHT") }
+    }
+}
+
+/// The body of a new review. GitHub fails on two comments in one place, so those become one.
+fn review_json(v: std.json.Value, head: Option<str>) -> str {
+    let places: Vec<(str, str)> = []
+    for c in t3.provider.js.list(v, "comments") {
+        let (line, side) = anchor_of(t3.provider.js.sub(c, "position"))
+        let o = t3.provider.js.Obj.new()
+        o.text("path", t3.provider.js.text(c, "path"))
+        if t3.provider.js.has(c, "startPosition") {
+            let (from, from_side) = anchor_of(t3.provider.js.sub(c, "startPosition"))
+            if from != line || from_side != side { o.int("start_line", from); o.text("start_side", from_side) }
+        }
+        o.int("line", line)
+        o.text("side", side)
+        let key = o.s.clone()
+        let text = t3.provider.js.text(c, "body")
+        match places.find_index({ x => x.0 == key }) { .Some(i) => places[i].1 = "${places[i].1}\n\n$text", .None => places.push((key, text)) }
+    }
+    let o = t3.provider.js.Obj.new()
+    o.opt("commit_id", head)
+    o.text("event", match t3.provider.js.text(v, "verdict") { "approve" => "APPROVE", "request-changes" => "REQUEST_CHANGES", _ => "COMMENT" })
+    o.text("body", t3.provider.js.text(v, "body"))
+    o.raw("comments", t3.provider.js.array(places.map({ x => "${x.0},\"body\":${t3.provider.js.q(x.1)}}" })))
+    o.done()
+}
+
+/// The answer to an action: a summary when the caller wants one and GitHub gave it.
+fn acted(v: std.json.Value, p: Place, pr: std.json.Value, at: i64) -> str {
+    if !t3.provider.js.flag(v, "replyWithSummary") || pr.is_null() { return "null" }
+    let o = t3.provider.js.Obj.new()
+    o.text("provider", "github")
+    o.text("projectId", p.project)
+    o.text("repository", p.repository)
+    o.int("number", number_at(pr))
+    for key in ["title", "url"] { o.text(key, t3.provider.js.text(pr, key)) }
+    o.text("state", state_of(pr))
+    o.text("headBranch", t3.provider.js.text(pr, "headRefName"))
+    o.text("baseBranch", t3.provider.js.text(pr, "baseRefName"))
+    o.raw("closedAt", word_json(pr, "closedAt"))
+    o.raw("mergedAt", word_json(pr, "mergedAt"))
+    o.text("updatedAt", t3.provider.js.text(pr, "updatedAt"))
+    o.int("observedAt", at)
+    o.flag("isDraft", t3.provider.js.flag(pr, "isDraft"))
+    o.raw("author", or_null(actor(t3.provider.js.sub(pr, "author"))))
+    o.opt("headSha", t3.provider.js.word(pr, "headRefOid"))
+    auto_merge_fields(mut o, pr)
+    o.done()
+}
+
+fn Gh.act(g: Gh, p: Place, number: i64, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let action = t3.provider.js.text(v, "action")
+    if t3.provider.js.has(v, "stackNumber") { fail no("This stack action is not supported or has no expected head revision.") }
+    if !(action is "merge" | "ready" | "draft" | "close" | "reopen" | "delete-branch" | "update-branch" | "enable-auto-merge" | "disable-auto-merge" | "revert" | "approve-workflows") { fail no("This host cannot $action a change request.") }
+    let method = t3.provider.js.word(v, "mergeMethod")
+    if method is .Some(m) { if !(m is "merge" | "squash" | "rebase") { fail no("This host cannot merge with the $m strategy.") } }
+    let way = t3.provider.js.word(v, "updateMethod") ?? "merge"
+    if !(way is "merge" | "rebase") { fail no("This host cannot update a branch by $way.") }
+    let access = g.access(p, number)?
+    // Whether the branch can be updated only the longer read tells.
+    if action == "update-branch" { access = g.core(p, number, true)?.access }
+    if !access.actions().contains(action) { fail no(refusal_of(action)) }
+    let head = pinned(v, access.head)?
+    let at = now_ms()
+    match action {
+        "delete-branch" => { g.delete_branch(p, number)?; return "null" }
+        "approve-workflows" => { g.approve_runs(p, number)?; return "null" }
+        "revert" => { g.query("RevertPullRequest", "{\"pullRequestId\":${t3.provider.js.q(g.node_id(p, number)?)}}", true)?; return "null" }
+        "ready" | "draft" | "close" | "reopen" => {
+            let (name, field) = match action { "ready" => ("MarkPullRequestReadyForReview", "markPullRequestReadyForReview"), "draft" => ("ConvertPullRequestToDraft", "convertPullRequestToDraft"), "close" => ("ClosePullRequest", "closePullRequest"), _ => ("ReopenPullRequest", "reopenPullRequest") }
+            let data = g.query(name, "{\"pullRequestId\":${t3.provider.js.q(g.node_id(p, number)?)}}", true)?
+            return acted(v, p, js_at(data, [field, "pullRequest"]), at)
+        }
+        _ => {}
+    }
+    let o = naming(p, number)
+    o.text("headRef", "refs/pull/$number/head")
+    o.flag("branchRules", action == "merge" || action == "enable-auto-merge")
+    let data = g.query("PullRequestActionState", o.done(), true)?
+    let pr = the_pull(data)?
+    let repository = t3.provider.js.sub(data, "repository")
+    let id = t3.provider.js.text(pr, "id")
+    let now_head = t3.provider.js.text(pr, "headRefOid")
+    let queued = t3.provider.js.flag(pr, "isMergeQueueEnabled")
+    if action == "disable-auto-merge" {
+        if t3.provider.js.flag(pr, "isInMergeQueue") { return acted(v, p, js_at(g.query("DequeuePullRequest", "{\"pullRequestId\":${t3.provider.js.q(id)}}", true)?, ["dequeuePullRequest", "mergeQueueEntry", "pullRequest"]), at) }
+        return acted(v, p, js_at(g.query("DisablePullRequestAutoMerge", "{\"pullRequestId\":${t3.provider.js.q(id)}}", true)?, ["disablePullRequestAutoMerge", "pullRequest"]), at)
+    }
+    if action == "update-branch" {
+        if t3.provider.js.int(js_at(pr, ["baseRef", "compare"]), "behindBy") == .Some(0) { return "null" }
+        let vars = "{\"pullRequestId\":${t3.provider.js.q(id)},\"expectedHeadOid\":${t3.provider.js.q(head ?? now_head)},\"updateMethod\":\"${if way == "rebase" { "REBASE" } else { "MERGE" }}\"}"
+        return acted(v, p, js_at(g.query("UpdatePullRequestBranch", vars, true)?, ["updatePullRequestBranch", "pullRequest"]), at)
+    }
+    let ready = upper(pr, "mergeStateStatus") is "CLEAN" | "HAS_HOOKS" | "UNSTABLE"
+    if queued && (ready || !t3.provider.js.flag(repository, "autoMergeAllowed")) {
+        let vars = "{\"input\":{\"pullRequestId\":${t3.provider.js.q(id)},\"expectedHeadOid\":${t3.provider.js.q(head ?? now_head)}}}"
+        return acted(v, p, js_at(g.query("EnqueuePullRequest", vars, true)?, ["enqueuePullRequest", "mergeQueueEntry", "pullRequest"]), at)
+    }
+    let chosen = choose_method(g.merge_methods(p, repository, pr, true)?, if queued { .None } else { method }, t3.provider.js.opt_text(t3.provider.js.sub(pr, "stack"), "baseRefName") ?? t3.provider.js.text(pr, "baseRefName"))?
+    let input = t3.provider.js.Obj.new()
+    input.text("pullRequestId", id)
+    input.text("mergeMethod", std.text.ascii_upper_str(chosen))
+    let tied: Option<str> = head
+    if !queued && chosen != "rebase" && g.leaves_credits_out(p.project) {
+        let ask = naming(p, number)
+        ask.text("method", std.text.ascii_upper_str(chosen))
+        let message = the_pull(g.query("PullRequestMergeMessage", ask.done(), true)?)?
+        let text = t3.provider.js.text(message, "viewerMergeBodyText")
+        let cleaned = remove_agent_credits(text)
+        if !t3.provider.js.flag(message, "isMergeQueueEnabled") && cleaned != text {
+            input.text("commitBody", cleaned)
+            if tied is .None { tied = t3.provider.js.word(message, "headRefOid") }
+        }
+    }
+    input.opt("expectedHeadOid", tied)
+    let vars = "{\"input\":${input.done()}}"
+    if queued || (action == "enable-auto-merge" && !ready) { return acted(v, p, js_at(g.query("EnablePullRequestAutoMerge", vars, true)?, ["enablePullRequestAutoMerge", "pullRequest"]), at) }
+    acted(v, p, js_at(g.query("MergePullRequest", vars, true)?, ["mergePullRequest", "pullRequest"]), at)
+}
+
+fn choose_method(m: Methods, wanted: Option<str>, branch: str) -> str fails { Trouble } {
+    let allowed: Vec<str> = []
+    if m.merge { allowed.push("merge") }
+    if m.squash { allowed.push("squash") }
+    if m.rebase { allowed.push("rebase") }
+    if allowed.is_empty() { fail no("No merge method is allowed for $branch.") }
+    let w = wanted ?? return allowed[0].clone()
+    if !allowed.contains(w) { fail no("The $w merge method is unavailable for $branch. Allowed methods: ${std.text.join(allowed, ", ")}.") }
+    w.clone()
+}
+
+fn Gh.leaves_credits_out(g: Gh, project: str) -> bool needs { std.sys.Fs } {
+    let v = t3.provider.js.parse((try std.sys.Fs.read_text(std.path.join(g.git.home, "userdata/settings.json"))).ok() ?? "{}") ?? .Null
+    let own = js_at(v, ["projectSettingsOverrides", project.clone()])
+    t3.provider.js.opt_flag(own, "removeAgentCreditsOnMerge") ?? t3.provider.js.flag(v, "removeAgentCreditsOnMerge")
+}
+
+/// Deletes the source branch while it is still where the pull request left it.
+fn Gh.delete_branch(g: Gh, p: Place, number: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let pr = the_pull(g.query("PullRequestBranchToDelete", naming(p, number).done(), true)?)?
+    if upper(pr, "state") == "OPEN" { fail no("Close or merge pull request #$number before deleting its source branch.") }
+    let repository = t3.provider.js.word(t3.provider.js.sub(pr, "headRepository"), "id")
+    let (branch, head) = (t3.provider.js.text(pr, "headRefName"), t3.provider.js.text(pr, "headRefOid"))
+    let missing = no("GitHub did not report a complete source branch for pull request #$number.")
+    let unsafe = no("The source branch is a default or base branch and cannot be deleted here.")
+    if branch.is_empty() || head.is_empty() { fail missing }
+    let holder = repository ?? fail missing
+    if branch == t3.provider.js.text(pr, "baseRefName") { fail unsafe }
+    let ref = "refs/heads/$branch"
+    let node = t3.provider.js.sub(g.query("PullRequestSourceBranch", "{\"repositoryId\":${t3.provider.js.q(holder)},\"ref\":${t3.provider.js.q(ref)}}", true)?, "node")
+    if node.is_null() { fail missing }
+    let now = t3.provider.js.sub(node, "ref")
+    if now.is_null() { return }
+    let usual = t3.provider.js.sub(node, "defaultBranchRef")
+    if usual.is_null() || t3.provider.js.text(usual, "name") == branch { fail unsafe }
+    if t3.provider.js.text(t3.provider.js.sub(now, "target"), "oid") != head { fail no("The source branch has new commits and was not deleted.") }
+    let _ = g.query("DeletePullRequestBranch", "{\"input\":{\"repositoryId\":${t3.provider.js.q(holder)},\"refUpdates\":[{\"name\":${t3.provider.js.q(ref)},\"beforeOid\":${t3.provider.js.q(head)},\"afterOid\":\"0000000000000000000000000000000000000000\"}]}}", true)?
+}
+
+/// Lets the workflows of a pull request from a fork run. Looks again before each, so that commits
+/// pushed in the meantime are not approved along.
+fn Gh.approve_runs(g: Gh, p: Place, number: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let first = g.core(p, number, true)?
+    let unknown = no("GitHub did not report a complete head revision for #$number.")
+    if first.head().is_empty() || t3.provider.js.word(t3.provider.js.sub(first.pr, "headRepositoryOwner"), "login") is .None { fail unknown }
+    let runs = g.runs_to_approve(p, number, first.pr, true)? ?? fail no("The head revision did not match #$number alone, so nothing was approved.")
+    for r in runs {
+        let now = g.core(p, number, true)?
+        let same = ["headRefOid", "headRefName", "isCrossRepository"].all({ k => t3.provider.js.raw(now.pr, k, "") == t3.provider.js.raw(first.pr, k, "") })
+            && same_word(t3.provider.js.text(t3.provider.js.sub(now.pr, "headRepositoryOwner"), "login"), t3.provider.js.text(t3.provider.js.sub(first.pr, "headRepositoryOwner"), "login"))
+        if !same { fail no("The head revision of #$number changed before its workflows could be approved.") }
+        let left = g.runs_to_approve(p, number, now.pr, true)? ?? []
+        if !left.any({ x => x.id == r.id }) { continue }
+        let _ = g.rest("POST", "repos/${p.repository}/actions/runs/${r.id}/approve", .None, "application/vnd.github+json", true)?
+    }
+}
+
+// Checks.
+
+const NOT_A_JOB: str = "This check is not a GitHub Actions job, so GitHub cannot re-run it."
+const ONE_AT_A_TIME: str = "GitHub re-runs one job of a run at a time. Re-run this one after the other finishes."
+
+fn digits_at(s: str) -> str {
+    let n = 0u64
+    while n < s.len() && s.byte(n) >= 48 && s.byte(n) <= 57 { n += 1 }
+    let ends = n == s.len() || s[n..n + 1] is "/" | "?" | "#"
+    if ends { s[0..n].clone() } else { "" }
+}
+
+/// The job behind a check's link, when GitHub Actions ran it.
+fn job_of(url: Option<str>) -> Option<str> {
+    let u = url ?? return .None
+    for mark in ["/job/", "/jobs/"] { if std.text.contains(u, "/runs/") { if (try std.text.find(u, mark)).ok() is .Some(i) {
+        let id = digits_at(u[i + mark.len()..u.len()].clone())
+        if !id.is_empty() { return .Some(id) }
+    } } }
+    let parts = std.text.split(u, "/")
+    if parts.len() >= 7 && parts[0] == "https:" && parts[5] == "runs" {
+        let id = digits_at(parts[6].clone())
+        if !id.is_empty() { return .Some(id) }
+    }
+    .None
+}
+
+/// The checks a request is about: the one it names, or all that failed.
+fn Pulls.chosen_checks(p: Pulls, place: Place, number: i64, name: Option<str>) -> Vec<Check> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let checks = p.gh.core(place, number, true)?.checks
+    let wanted = std.text.ascii_lower_str((name ?? return checks.filter({ c => c.status is "failure" | "cancelled" })).trim().clone())
+    let some = checks.filter({ c => std.text.ascii_lower_str(c.name) == wanted })
+    if some.is_empty() { fail no("No check is named ${name ?? ""}. Checks: ${if checks.is_empty() { "none" } else { std.text.join(checks.map({ c => c.name.clone() }), ", ") }}.") }
+    some
+}
+
+/// The end of a log: at most `lines` lines and 32,000 bytes.
+fn tail_of(log: str, lines: u64) -> (str, bool) {
+    let body = if std.text.ends_with(log, "\n") { log[0..log.len() - 1].clone() } else { log.clone() }
+    let all = std.text.split(body, "\n")
+    let from = if all.len() > lines { all.len() - lines } else { 0 }
+    let text = std.text.join(all[from..all.len()].to_vec(), "\n")
+    if text.len() <= 32_000 { return (text, from > 0) }
+    let at = text.len() - 32_000
+    while at < text.len() && (text.byte(at) & 0xC0) == 0x80 { at += 1 }
+    (text[at..text.len()].clone(), true)
+}
+
+fn log_json(c: Check, log: Option<str>, cut: bool, detail: Option<str>) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("name", c.name)
+    o.raw("url", or_null_word(c.url))
+    o.raw("log", or_null_word(log))
+    o.flag("truncated", cut)
+    o.raw("detail", or_null_word(detail))
+    o.done()
+}
+
+/// For agents: the end of the logs of failed checks, or of the one named `check`, as a JSON list of
+/// `{name, url, log, truncated, detail}`.
+pub fn Pulls.check_logs(p: Pulls, ref: std.json.Value, check: Option<str>, lines: u64) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let place = match p.place_of(ref) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let read = try {
+        let out: Vec<str> = []
+        for c in p.chosen_checks(place, number_at(ref), check)? {
+            if check is .None && out.len() >= 5 { out.push(log_json(c, .None, false, .Some("Not read, to keep the reply short. Ask for this check by name."))); continue }
+            let job = job_of(c.url) ?? ""
+            if job.is_empty() { out.push(log_json(c, .None, false, .Some("This check is not a GitHub Actions job, so GitHub holds no log for it."))); continue }
+            let got: Result<Heard, Trouble> = try p.gh.rest("GET", "repos/${place.repository}/actions/jobs/$job/logs", .None, "", true)
+            match got {
+                .Ok(h) => { let (text, cut) = tail_of(h.body, lines); out.push(log_json(c, .Some(text), cut, .None)) }
+                .Err(Trouble { why, message, retry_at }) => {
+                    if !(why is .NotFound | .Refused | .Forbidden) { fail Trouble { why, message, retry_at } }
+                    out.push(log_json(c, .None, false, .Some(p.gh.why_no_log(place, job, message))))
+                }
+            }
+        }
+        t3.provider.js.array(out)
+    }
+    match read { .Ok(text) => .Ok(text), .Err(t) => .Err(trouble_json("checkLogs", t, "")) }
+}
+
+/// What a job without a log says about itself.
+fn Gh.why_no_log(g: Gh, p: Place, job: str, otherwise: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let run = (try g.read_json("repos/${p.repository}/check-runs/$job", true)).ok() ?? return otherwise.clone()
+    let notes = (try g.read_json("repos/${p.repository}/check-runs/$job/annotations?per_page=50", true)).ok() ?? return otherwise.clone()
+    let end = if t3.provider.js.word(run, "conclusion") is .Some(c) { "; it concluded $c" } else { "" }
+    let lines: Vec<str> = ["GitHub returned no log for this job$end."]
+    for key in ["title", "summary"] { if t3.provider.js.word(t3.provider.js.sub(run, "output"), key) is .Some(t) { lines.push(t) } }
+    for n in t3.provider.js.items(notes) { lines.push("${if t3.provider.js.word(n, "annotation_level") is .Some(l) { "$l: " } else { "" }}${t3.provider.js.text(n, "message")}") }
+    std.text.join(lines, "\n")
+}
+
+/// Runs failed checks again, or the one named `check`: a JSON list of `{name, rerun, detail}`.
+/// Call it only when somebody asked for that.
+pub fn Pulls.rerun_checks(p: Pulls, ref: std.json.Value, check: Option<str>, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let place = match p.place_of(ref) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let number = number_at(ref)
+    let read = try { p.gh.rerun(place, p.chosen_checks(place, number, check)?)? }
+    p.changed(place, number, "checks-rerun", out)
+    match read { .Ok(text) => .Ok(text), .Err(t) => .Err(trouble_json("rerunChecks", t, "")) }
+}
+
+struct Again { name: str, job: str, run: i64, detail: Option<str> }
+
+fn Gh.rerun(g: Gh, p: Place, checks: Vec<Check>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let root = "repos/${p.repository}/actions"
+    let all: Vec<Again> = []
+    for c in checks {
+        let job = job_of(c.url) ?? ""
+        if job.is_empty() { all.push(Again { name: c.name.clone(), job, run: 0, detail: .Some(NOT_A_JOB) }); continue }
+        let read: Result<std.json.Value, Trouble> = try g.read_json("$root/jobs/$job", true)
+        match read {
+            .Ok(v) => { let run = t3.provider.js.int(v, "run_id") ?? 0; all.push(Again { name: c.name.clone(), job, run, detail: if run == 0 { .Some(NOT_A_JOB) } else { .None } }) }
+            .Err(Trouble { why, message, retry_at }) => {
+                if !(why is .NotFound | .Refused | .Forbidden) { fail Trouble { why, message, retry_at } }
+                all.push(Again { name: c.name.clone(), job, run: 0, detail: .Some(message) })
+            }
+        }
+    }
+    let runs: Vec<i64> = []
+    for a in all { if a.run != 0 && !runs.contains(a.run) { runs.push(a.run) } }
+    for run in runs {
+        let mine: Vec<u64> = []
+        for i in 0..all.len() { if all[i].run == run { mine.push(i) } }
+        if mine.len() > 1 {
+            // When these are all that failed, GitHub can start them together.
+            let v = (try g.read_json("$root/runs/$run/jobs?filter=latest&per_page=100", true)).ok() ?? .Null
+            let jobs = t3.provider.js.list(v, "jobs")
+            let failed: Vec<str> = []
+            for j in jobs { if t3.provider.js.text(j, "conclusion") is "failure" | "cancelled" | "timed_out" | "startup_failure" { failed.push("${t3.provider.js.int(j, "id") ?? 0}") } }
+            let whole = (t3.provider.js.int(v, "total_count") ?? 0) <= jobs.len().to_i64()
+            if whole && failed.len() == mine.len() && mine.all({ i => failed.contains(all[i].job) }) {
+                let why = g.start_again("$root/runs/$run/rerun-failed-jobs")?
+                for i in mine { all[i].detail = why.clone() }
+                continue
+            }
+        }
+        for k in 0..mine.len() { all[mine[k]].detail = if k == 0 { g.start_again("$root/jobs/${all[mine[k]].job}/rerun")? } else { .Some(ONE_AT_A_TIME) } }
+    }
+    t3.provider.js.array(all.map({ a => "{\"name\":${t3.provider.js.q(a.name)},\"rerun\":${a.run != 0 && a.detail is .None},\"detail\":${or_null_word(a.detail)}}" }))
+}
+
+/// Why GitHub did not start it, if so.
+fn Gh.start_again(g: Gh, path: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let sent: Result<Heard, Trouble> = try g.rest("POST", path, .None, "application/vnd.github+json", true)
+    match sent {
+        .Ok(_) => .None
+        .Err(Trouble { why, message, retry_at }) => { if why is .NotFound | .Refused | .Forbidden { .Some(message) } else { fail Trouble { why, message, retry_at } } }
+    }
+}
+
+test "comments in one place become one, and a range of one line is a line" {
+    let v = t3.provider.js.parse(r#"{"verdict":"request-changes","body":"b","comments":[{"path":"a","position":{"kind":"added","newLine":3},"body":"one"},{"path":"a","position":{"kind":"context","oldLine":9,"newLine":3,"side":"right"},"startPosition":{"kind":"added","newLine":3},"body":"two"},{"path":"a","position":{"kind":"deleted","oldLine":7},"startPosition":{"kind":"deleted","oldLine":5},"body":"three"}]}"#) ?? .Null
+    assert review_json(v, .Some("abc")) == r#"{"commit_id":"abc","event":"REQUEST_CHANGES","body":"b","comments":[{"path":"a","line":3,"side":"RIGHT","body":"one\n\ntwo"},{"path":"a","start_line":5,"start_side":"LEFT","line":7,"side":"LEFT","body":"three"}]}"#
+}
+
+test "jobs are found in the links of checks" {
+    assert job_of(.Some("https://github.com/o/n/actions/runs/12/job/34?pr=1")) == .Some("34")
+    assert job_of(.Some("https://github.com/o/n/runs/56")) == .Some("56")
+    assert job_of(.Some("https://ci.example.com/build/7")) is .None && job_of(.None) is .None
+    assert tail_of("a\nb\nc\n", 2) == ("b\nc", true) && tail_of("a\n", 2) == ("a", false)
+}

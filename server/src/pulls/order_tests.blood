@@ -1,0 +1,136 @@
+/// What agents order from GitHub, against a `gh` that is a shell script here. No other `gh` is on the
+/// search path of these tests.
+namespace t3.pulls
+
+/// Every GraphQL question gets the same answer: pull request 8 with two failed jobs and one other
+/// check, and no open pull request for a branch.
+const STAND_IN: str = r#"#!/bin/sh
+cd "$(dirname "$0")"
+in=
+case "$*" in *--input*) in=$(cat) ;; esac
+say() { printf 'HTTP/2.0 %s OK\r\n\r\n%s' "$1" "$2"; exit; }
+case "$*" in *"--method POST"*|*"--method DELETE"*) a="$*"; echo "${a##*--method } $in" >> sent ;; esac
+case "$in" in *mutation*) echo "$in" | sed 's/.*mutation \([A-Za-z]*\).*/\1/' >> sent; say 200 '{"data":{"x":{}}}' ;; esac
+case "$*" in
+*graphql*) say 200 '{"data":{"viewer":{"login":"stand-in","databaseId":1},"repository":{"viewerPermission":"WRITE","pullRequests":{"nodes":[]},"pullRequest":{"id":"P8","number":8,"title":"T","url":"https://github.com/acme/app/pull/8","state":"OPEN","isDraft":false,"baseRefName":"main","headRefName":"feature","headRefOid":"abc","viewerCanUpdate":true,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE","contexts":{"pageInfo":{"hasNextPage":false},"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/app/actions/runs/900/job/11"},{"__typename":"CheckRun","name":"lint","status":"COMPLETED","conclusion":"FAILURE","detailsUrl":"https://github.com/acme/app/actions/runs/900/job/12"},{"__typename":"StatusContext","context":"other","state":"FAILURE","targetUrl":"https://ci.example.com/7"}]}}}}]}}}}}' ;;
+*"POST repos/acme/app/pulls "*) [ -f broken ] && say 502 '{"message":"Bad gateway"}'; say 201 '{"number":8,"html_url":"https://github.com/acme/app/pull/8","title":"T","draft":false,"base":{"ref":"main"},"head":{"ref":"feature"}}' ;;
+*/jobs/11/logs*) say 200 "$(printf 'one\ntwo\nthree\n')" ;;
+*/jobs/12/logs*) say 404 '{"message":"Not Found"}' ;;
+*check-runs/12/annotations*) say 200 '[{"annotation_level":"failure","message":"It never started"}]' ;;
+*check-runs/12*) say 200 '{"conclusion":"startup_failure"}' ;;
+*runs/900/jobs*) say 200 '{"total_count":2,"jobs":[{"id":11,"conclusion":"failure"},{"id":12,"conclusion":"failure"}]}' ;;
+*actions/jobs/1*) say 200 '{"run_id":900}' ;;
+*) say 200 '{"id":1,"login":"stand-in","default_branch":"main"}' ;;
+esac
+"#
+
+struct Set { home: str, repo: str, pulls: Pulls }
+
+fn write(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+fn read(path: str) -> str needs { std.sys.Fs } { if (try std.sys.Fs.read_text(path)).ok() is .Some(t) { t } else { "" } }
+
+fn Set.git(s: Set, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = s.pulls.git.run(t3.vcs.Ask { op: "test", cwd: s.repo.clone(), args: args.clone() })
+    if r.ok() { r.out.trim().clone() } else { "failed: ${r.err}" }
+}
+
+/// Git runs what follows a `!` in a shell.
+fn allow_running(g: t3.vcs.Git, path: str) needs { std.sys.Process, std.sys.Fs } { let _ = g.run(t3.vcs.Ask { op: "test", cwd: "/", args: ["-c", "alias.x=!/bin/chmod 755", "x", path.clone()] }) }
+
+fn set_up(dir: str, jobs: std.sync.Channel<Job>) -> Set needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let home = (try std.sys.Fs.resolve(dir)).ok() ?? dir.clone()
+    for d in ["bin", "repo"] { let _ = try std.sys.Fs.make_dir_all("$home/$d") }
+    write("$home/bin/gh", STAND_IN)
+    write("$home/.gitconfig", "[user]\n\tname = T\n\temail = t@example.com\n[url \"file://$home/up.git\"]\n\tinsteadOf = https://github.com/acme/app.git\n")
+        let around = t3.provider.Surroundings { vars: [("HOME", home.clone()), ("GIT_CONFIG_NOSYSTEM", "1"), ("PATH", "$home/bin:/usr/bin:/bin")], user_home: home.clone(), path: "$home/bin:/usr/bin:/bin" }
+    allow_running(t3.vcs.new_git(home, around), "$home/bin/gh")
+    let s = Set { home: home.clone(), repo: "$home/repo", pulls: Pulls.new(home, around, "", jobs, .None, .None) }
+    let _ = s.git(["init", "-q", "--bare", "-b", "main", "$home/up.git"])
+    let _ = s.git(["init", "-q", "-b", "main"])
+    write("$home/repo/a.txt", "one\n")
+    let _ = s.git(["add", "."])
+    let _ = s.git(["commit", "-qm", "First"])
+    let _ = s.git(["remote", "add", "origin", "https://github.com/acme/app.git"])
+    let _ = s.git(["push", "-q", "-u", "origin", "main"])
+    let _ = s.git(["remote", "set-head", "origin", "main"])
+    let place = Place { project: "p", title: "", root: "$home/repo", repository: "acme/app" }
+    let project = Project { id: "p", title: "", root: "$home/repo", folders: [] }
+    s.pulls.atlas.with_mutex({ mut a => a.places = [place.clone()]; a.projects = [project.clone()]; a.ready = true })
+    s
+}
+
+fn order(s: Set) -> Order { Order { cwd: s.repo.clone(), project: "p", title: "T", body: "B \"q\"" } }
+fn why(r: Result<Ordered, t3.vcs.Refused>) -> str { match r { .Ok(x) => "opened ${x.opened.number}", .Err(e) => e.json.clone() } }
+
+test "an agent's pull request is pushed and ordered once, with its labels" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let s = set_up(dir.path(), jobs)
+        let sent = "${s.home}/bin/sent"
+        assert s.pulls.gh.program == "${s.home}/bin/gh"
+        // Nothing may be pushed to, or opened from, the base branch.
+        assert why(try s.pulls.create_pull_request(order(s), out)).contains("\"reason\":\"head-is-base\"")
+        assert why(try s.pulls.create_pull_request(Order { cwd: s.repo.clone(), project: "p", title: "T", body: "", head: .Some("nope") }, out)).contains("\"reason\":\"branch-missing\"")
+        let _ = s.git(["checkout", "-q", "-b", "feature"])
+        write("${s.repo}/b.txt", "b\n")
+        let _ = s.git(["add", "."])
+        let _ = s.git(["commit", "-qm", "Second"])
+        write("${s.repo}/.git/hooks/pre-push", "#!/bin/sh\ntouch '${s.home}/hooked'\n")
+        allow_running(s.pulls.git, "${s.repo}/.git/hooks/pre-push")
+        assert why(try s.pulls.create_pull_request(Order { cwd: s.repo.clone(), project: "p", title: "T", body: "", private: true }, out)).contains("Private pull requests")
+        assert read(sent) == "" && s.git(["ls-remote", "origin", "feature"]) == ""
+        let _ = s.git(["checkout", "-q", "main"])
+        assert why(try s.pulls.create_pull_request(Order { cwd: s.repo.clone(), project: "p", title: "T", body: "", head: .Some("feature") }, out)).contains("\"reason\":\"branch-not-checked-out\"")
+        let _ = s.git(["checkout", "-q", "feature"])
+        let x = order(s)
+        x.labels = ["bug"]
+        x.draft = true
+        let r = try s.pulls.create_pull_request(x, out)
+        let made = match r { .Ok(x) => x.clone(), .Err(_) => Ordered { opened: Opened { created: false, number: 0, url: "", base: "", head: "", title: "" } } }
+        assert made.opened.created && made.opened.number == 8 && made.labeled == .Some(true) && made.not_drafted is .None && made.hooks_skipped
+        // A host that opened no draft is asked for one, once.
+        assert read(sent) == "POST repos/acme/app/pulls -H X-GitHub-Api-Version: 2022-11-28 -H Accept: application/vnd.github+json --input - {\"base\":\"main\",\"head\":\"feature\",\"title\":\"T\",\"body\":\"B \\\"q\\\"\",\"maintainer_can_modify\":true,\"draft\":true}\nConvertPullRequestToDraft\nPOST repos/acme/app/issues/8/labels -H X-GitHub-Api-Version: 2022-11-28 -H Accept: application/vnd.github+json --input - {\"labels\":[\"bug\"]}\n"
+        assert s.git(["ls-remote", "origin", "refs/heads/feature"]).starts_with(s.git(["rev-parse", "HEAD"])) && !(std.sys.Fs.exists("${s.home}/hooked") ?? true)
+        // One that GitHub fails on is not sent again.
+        write(sent, "")
+        write("${s.home}/bin/broken", "")
+        assert why(try s.pulls.create_pull_request(order(s), out)).contains("\"operation\":\"createChangeRequest\"")
+        assert read(sent).split("\n").len() == 2
+        s.pulls.release()
+    }
+}
+
+test "logs of failed checks are read, and their jobs run again together" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let s = set_up(dir.path(), jobs)
+        let ref = t3.provider.js.parse(r#"{"projectId":"p","host":"github.com","repository":"acme/app","number":8}"#) ?? .Null
+        let logs = s.pulls.check_logs(ref, .None, 2)
+        assert logs == .Ok(r#"[{"name":"unit","url":"https://github.com/acme/app/actions/runs/900/job/11","log":"two\nthree","truncated":true,"detail":null},{"name":"lint","url":"https://github.com/acme/app/actions/runs/900/job/12","log":null,"truncated":false,"detail":"GitHub returned no log for this job; it concluded startup_failure.\nfailure: It never started"},{"name":"other","url":"https://ci.example.com/7","log":null,"truncated":false,"detail":"This check is not a GitHub Actions job, so GitHub holds no log for it."}]"#)
+        let sent = "${s.home}/bin/sent"
+        assert read(sent) == ""
+        let again = match s.pulls.rerun_checks(ref, .None, out) { .Ok(x) => x, .Err(e) => e }
+        assert again.contains(r#"{"name":"unit","rerun":true,"detail":null},{"name":"lint","rerun":true,"detail":null},{"name":"other","rerun":false,"#)
+        assert read(sent).starts_with("POST repos/acme/app/actions/runs/900/rerun-failed-jobs ") && read(sent).split("\n").len() == 2
+        write(sent, "")
+        assert s.pulls.rerun_checks(ref, .Some("LINT"), out) == .Ok(r#"[{"name":"lint","rerun":true,"detail":null}]"#)
+        assert read(sent).starts_with("POST repos/acme/app/actions/jobs/12/rerun ")
+        let none = match s.pulls.rerun_checks(ref, .Some("nope"), out) { .Ok(x) => x, .Err(e) => e }
+        assert none.contains("No check is named nope. Checks: unit, lint, other") && read(sent).split("\n").len() == 2
+        s.pulls.release()
+    }
+}

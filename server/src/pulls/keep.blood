@@ -1,0 +1,592 @@
+/// Keeps projects and threads up to date with GitHub, without anybody asking. It only reads
+/// there. What it learns becomes commands to orchestration, and only when something is new.
+namespace t3.pulls
+
+/// What the keeping thread should look at soon, and which clients are here to see it.
+struct Wishes { links: Vec<str> = [], conns: Vec<u64> = [], watched: Vec<str> = [] }
+
+/// Has every link to this pull request read again.
+fn Pulls.wish(p: Pulls, name: str) { p.wishes.with_mutex({ mut w => if !w.links.contains(name) { w.links.push(name.clone()) } }) }
+
+fn Pulls.look_again(p: Pulls, place: Place, number: i64) {
+    let name = pull_name(place.repository, number)
+    p.wish(name)
+    p.wishes.with_mutex({ mut w => if !w.watched.contains(name) { w.watched.push(name.clone()) } })
+}
+
+const MINUTE: i64 = 60_000
+
+/// How reading one linked pull request went.
+@derive(Eq, Show)
+struct Track { at: i64 = 0, missing: bool = false, retry: i64 = 0, wait: i64 = 0, wanted: bool = false }
+
+/// What the thread remembers between its looks.
+struct Keeper {
+    last: i64
+    surveyed: i64 = 0
+    swept: i64 = 0
+    synced: i64 = 0
+    /// GitHub wants no reads before this.
+    paused: i64 = 0
+    tracks: Map<str, Track> = Map.new()
+    /// When a branch without a pull request was looked at, and whether it had one after all.
+    looked: Map<str, (i64, bool)> = Map.new()
+    /// Settled threads whose branch was never looked up, and how often to try yet.
+    owed: Map<str, i64> = Map.new()
+    /// Threads that ran a command that may have closed a pull request.
+    closing: Vec<str> = []
+    /// Threads whose branch to look up now, and whether to ask GitHub again.
+    queue: Vec<(str, bool)> = []
+    links_moved: bool = false
+}
+
+fn Pulls.keep(p: Pulls, door: t3.orch.Orchestration, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    while !p.gh.is_stopped() {
+        if (try sqlite.Db.open(p.db, .ReadOnly)).ok() is .Some(db) {
+            let k = Keeper { last: one_int(db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events") }
+            while !p.gh.is_stopped() {
+                k.look(p, db, door, out)
+                std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+            }
+            sqlite.Db.close(move db)
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+    }
+}
+
+fn one_int(db: sqlite.Db, sql: str) -> i64 needs { sqlite.Raw } {
+    let r = (try db.query(sql, [])).ok() ?? return 0
+    if r.get_view(0) is .Some(x) { x[0].int() } else { 0 }
+}
+
+fn Keeper.look(mut k: Keeper, p: Pulls, db: sqlite.Db, door: t3.orch.Orchestration, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    let moved = k.hear(p, db, door)
+    let now = now_ms()
+    // A remote that somebody changed with git makes no event.
+    if moved || now - k.surveyed >= 30_000 { k.surveyed = now; p.survey(db, door) }
+    if k.links_moved { k.links_moved = false; p.links_changed(out) }
+    if p.gh.program.is_empty() { return }
+    if !k.queue.is_empty() {
+        let queue = k.queue.clone()
+        k.queue = []
+        for refresh in [true, false] {
+            let ids = queue.filter({ x => x.1 == refresh }).map({ x => x.0.clone() })
+            if !ids.is_empty() { k.discover(p, db, door, ids, refresh) }
+        }
+    }
+    if k.swept == 0 || now - k.swept >= MINUTE {
+        let first = k.swept == 0
+        k.swept = now
+        if first { k.owe(db) }
+        if first || p.wishes.with_mutex({ mut w => !w.conns.is_empty() }) { k.discover(p, db, door, [], false) }
+    }
+    let wished = p.wishes.with_mutex({ mut w => let all = w.links.clone(); w.links = []; all })
+    let whole = k.synced == 0 || now - k.synced >= MINUTE
+    if whole { k.synced = now }
+    if whole || !wished.is_empty() { k.sync_links(p, db, door, wished, whole) }
+}
+
+/// Goes through what happened since the last look. True when projects changed.
+fn Keeper.hear(mut k: Keeper, p: Pulls, db: sqlite.Db, door: t3.orch.Orchestration) -> bool needs { sqlite.Raw } {
+    let top = one_int(db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events")
+    if top <= k.last { return false }
+    let moved = false
+    let events = (try db.query("""
+        SELECT event_type, stream_id, COALESCE(json_extract(payload_json, '$$.status'), ''),
+          CASE WHEN event_type = 'turn-item.updated' THEN COALESCE(json_extract(payload_json, '$$.input'), '') ELSE '' END,
+          CASE WHEN event_type = 'turn-item.updated' AND json_extract(payload_json, '$$.input') LIKE '%gh%' THEN COALESCE(json_extract(payload_json, '$$.output'), '') ELSE '' END,
+          COALESCE(json_extract(payload_json, '$$.id'), ''), aggregate_kind
+        FROM orchestration_events WHERE sequence > ?1 AND sequence <= ?2 AND (
+          aggregate_kind = 'project' OR event_type LIKE 'thread.%' OR event_type IN ('checkpoint.captured', 'run.updated')
+          OR (event_type = 'turn-item.updated' AND json_extract(payload_json, '$$.type') = 'command_execution' AND json_extract(payload_json, '$$.status') IN ('completed', 'failed', 'interrupted', 'cancelled')))
+        ORDER BY sequence
+        """, [.Int(k.last), .Int(top)])).ok() ?? return false
+    k.last = top
+    for e in events {
+        let kind = e[0].text()
+        let thread = e[1].text()
+        if e[6].text() == "project" { moved = true; continue }
+        match kind {
+            "thread.created" | "thread.unarchived" | "thread.metadata-updated" => k.enqueue(thread, false)
+            "thread.unsettled" | "checkpoint.captured" => k.enqueue(thread, true)
+            "thread.settled" => wish_open(p, db, thread, false)
+            "run.updated" => if e[2].text() is "completed" | "failed" | "cancelled" | "interrupted" {
+                k.enqueue(thread, true)
+                if k.closing.contains(thread) { k.closing.retain({ t => t != thread }); wish_open(p, db, thread, false) }
+            }
+            "turn-item.updated" => {
+                let input = e[3].text()
+                for (repository, number, url) in created_by(input, e[4].text()) {
+                    let o = t3.provider.js.Obj.new()
+                    o.text("type", "thread.pull-request.link")
+                    o.text("commandId", "server:pr-created-link:$thread:${e[5].text()}:${pull_name(repository, number)}")
+                    o.text("threadId", thread)
+                    o.text("host", "github.com")
+                    o.text("repository", repository)
+                    o.int("number", number)
+                    o.text("url", url)
+                    o.text("source", "created")
+                    let _ = door.ask("orchestration.dispatchCommand", o.done())
+                }
+                if e[2].text() == "completed" && pushes(input) && watches_any(db, thread) {
+                    let o = t3.provider.js.Obj.new()
+                    o.text("type", "thread.pull-request-watch.checks-reopen")
+                    o.text("commandId", "server:pr-push-checks:$thread:${e[5].text()}")
+                    o.text("threadId", thread)
+                    o.flag("afterPush", true)
+                    let _ = door.ask("orchestration.dispatchCommand", o.done())
+                }
+                if closes_pulls(input) {
+                    if !k.closing.contains(thread) { k.closing.push(thread.clone()) }
+                    wish_open(p, db, thread, false)
+                }
+            }
+            _ => {}
+        }
+        if kind.starts_with("thread.pull-request") || kind == "thread.created" { wish_open(p, db, thread, true) }
+        if kind.starts_with("thread.") && kind != "thread.visit-recorded" { k.links_moved = true }
+    }
+    moved
+}
+
+fn Keeper.enqueue(mut k: Keeper, thread: str, refresh: bool) {
+    match k.queue.find_index({ x => x.0 == thread }) { .Some(i) => if refresh { k.queue[i].1 = true }, .None => k.queue.push((thread.clone(), refresh)) }
+}
+
+/// Has a thread's links read: those never read, or all that may still change.
+fn wish_open(p: Pulls, db: sqlite.Db, thread: str, unread: bool) needs { sqlite.Raw } {
+    let r = (try db.query("SELECT COALESCE(json_extract(payload_json, '$$.pullRequests'), '[]') FROM orchestration_v2_projection_threads WHERE thread_id = ?1", [.Text(thread.clone())])).ok() ?? return
+    for row in r {
+        for l in t3.provider.js.items(t3.provider.js.parse(row[0].text()) ?? .Null) {
+            if !is_github_link(l) { continue }
+            let snapshot = t3.provider.js.sub(l, "snapshot")
+            if if unread { snapshot.is_null() } else { t3.provider.js.text(snapshot, "state") is "open" | "closed" } { p.wish(link_name(l)) }
+        }
+    }
+}
+
+fn watches_any(db: sqlite.Db, thread: str) -> bool needs { sqlite.Raw } {
+    let r = (try db.query("SELECT 1 FROM orchestration_v2_projection_threads t, json_each(t.payload_json, '$$.pullRequests') l WHERE t.thread_id = ?1 AND json_extract(l.value, '$$.watch') IS NOT NULL LIMIT 1", [.Text(thread.clone())])).ok() ?? return false
+    !r.is_empty()
+}
+
+fn is_github_link(l: std.json.Value) -> bool { t3.provider.js.text(l, "source") != "stack-dismissed" && same_word(t3.provider.js.text(l, "host"), "github.com") && number_at(l) > 0 }
+fn link_name(l: std.json.Value) -> str { pull_name(t3.provider.js.text(l, "repository"), number_at(l)) }
+
+// The pull request of a thread's branch.
+
+struct Seeker { id: str, project: str, branch: str, worktree: str, created: i64, updated: i64, settled: bool, archived: bool, links: i64, linked: str, pull: str }
+
+const SETTLED: str = "(json_extract(t.payload_json, '$$.settledAt') IS NOT NULL OR json_extract(t.payload_json, '$$.settledOverride') IS 'settled')"
+
+/// Settled threads from before this server knew about pull requests get a look, too: the latest 64.
+fn Keeper.owe(mut k: Keeper, db: sqlite.Db) needs { sqlite.Raw } {
+    let r = (try db.query("""
+        SELECT t.thread_id FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND $SETTLED AND json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent'
+          AND json_extract(t.payload_json, '$$.branch') IS NOT NULL AND json_extract(t.payload_json, '$$.branchPullRequest') IS NULL
+        ORDER BY t.updated_at DESC, t.thread_id ASC LIMIT 64
+        """, [])).ok() ?? return
+    for x in r { k.owed.insert(x[0].text(), 5) }
+}
+
+fn Keeper.failed(mut k: Keeper, thread: str) {
+    let left = k.owed.lookup(thread) ?? return
+    if left <= 1 { let _ = k.owed.remove(thread) } else { k.owed.insert(thread.clone(), left - 1) }
+}
+
+/// The threads named, or for no name all that a look at everything covers.
+fn seekers(db: sqlite.Db, ids: Vec<str>, owed: Vec<str>) -> Vec<Seeker> needs { sqlite.Raw } {
+    let which = if ids.is_empty() { "t.archived_at IS NULL AND json_extract(t.payload_json, '$$.lineage.relationshipToParent') IS NOT 'subagent' AND (NOT $SETTLED OR t.thread_id IN (SELECT value FROM json_each(?1)))" } else { "t.thread_id IN (SELECT value FROM json_each(?1))" }
+    let r = (try db.query("""
+        SELECT t.thread_id, t.project_id, COALESCE(json_extract(t.payload_json, '$$.branch'), ''), COALESCE(json_extract(t.payload_json, '$$.worktreePath'), ''), t.created_at, t.updated_at, $SETTLED,
+          t.archived_at IS NOT NULL, COALESCE(json_array_length(t.payload_json, '$$.pullRequests'), 0), COALESCE(json_extract(t.payload_json, '$$.linkedPullRequest'), 'null'), COALESCE(json_extract(t.payload_json, '$$.branchPullRequest'), 'null')
+        FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND $which ORDER BY t.updated_at ASC, t.thread_id ASC
+        """, [.Text(t3.provider.js.strings(if ids.is_empty() { owed } else { ids }))])).ok() ?? return []
+    let out: Vec<Seeker> = []
+    for x in r {
+        out.push(Seeker {
+            id: x[0].text(), project: x[1].text(), branch: x[2].text(), worktree: x[3].text(), created: t3.orch.parse_iso(x[4].text()) ?? 0, updated: t3.orch.parse_iso(x[5].text()) ?? 0
+            settled: x[6].int() == 1, archived: x[7].int() == 1, links: x[8].int(), linked: x[9].text(), pull: x[10].text()
+        })
+    }
+    out.filter({ s => !s.archived && (!s.branch.is_empty() || s.pull != "null") })
+}
+
+/// Threads that share a branch in a folder.
+struct Party { key: str, cwd: str, project: Project, members: Vec<Seeker>, head: Option<Head> = .None }
+
+/// The branches without a pull request that are looked at now: the few that waited longest. An idle
+/// day makes the wait two hours.
+fn Keeper.choose(mut k: Keeper, parties: Vec<Party>, now: i64) -> Vec<str> {
+    let chosen: Vec<str> = []
+    let due: Vec<(str, i64, i64)> = []
+    for g in parties {
+        if g.members[0].branch.is_empty() || g.members.any({ m => m.pull != "null" || k.owed.contains(m.id) }) { chosen.push(g.key.clone()); continue }
+        let before = k.looked.lookup(g.key)
+        let (at, found) = before ?? (0, false)
+        if found { chosen.push(g.key.clone()); continue }
+        let active = 0i64
+        for m in g.members { active = std.num.max(active, m.updated) }
+        if before is .Some(_) && now - at < std.num.clamp((now - active) / 12, 30 * MINUTE, 1440 * MINUTE) { continue }
+        due.push((g.key.clone(), at, active))
+    }
+    due.sort_by({ a, b => if a.1 != b.1 { a.1.cmp(b.1) } else { b.2.cmp(a.2) } })
+    due.truncate(4)
+    // Noted before the look, so that one that keeps failing does not keep others waiting.
+    for d in due { k.looked.insert(d.0.clone(), (now, false)); chosen.push(d.0.clone()) }
+    chosen
+}
+
+fn Keeper.discover(mut k: Keeper, p: Pulls, db: sqlite.Db, door: t3.orch.Orchestration, ids: Vec<str>, refresh: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    // Before the threads are read, so that a change after it is noticed.
+    let sequence = one_int(db, "SELECT COALESCE(MAX(sequence), 0) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread'")
+    let threads = seekers(db, ids, k.owed.keys())
+    let projects = projects_in(db)
+    let parties: Vec<Party> = []
+    let places: Map<str, u64> = Map.new()
+    for t in threads {
+        let i = projects.find_index({ x => x.id == t.project }) ?? continue
+        let cwd = if !t.worktree.is_empty() && (try std.sys.Fs.exists(std.path.join(t.worktree, ".git"))).ok() != .Some(false) { t.worktree.clone() } else { projects[i].root.clone() }
+        let key = "${t.project}\n$cwd\n${t.branch}"
+        if places.lookup(key) is .Some(n) { parties[n].members.push(t.clone()) } else {
+            places.insert(key.clone(), parties.len())
+            parties.push(Party { key, cwd, project: projects[i].clone(), members: [t.clone()] })
+        }
+    }
+    let now = now_ms()
+    if ids.is_empty() {
+        for key in k.looked.keys() { if !places.contains(key) { k.looked.remove(key) } }
+        let chosen = k.choose(parties, now)
+        parties.retain({ g => chosen.contains(g.key) })
+    }
+    // One look of git for each folder, and one request for all branches of GitHub.
+    let folders: Map<str, Vec<str>> = Map.new()
+    for g in parties {
+        if g.members[0].branch.is_empty() { continue }
+        let names = folders.lookup(g.cwd) ?? []
+        names.push(g.members[0].branch.clone())
+        folders.insert(g.cwd.clone(), names)
+    }
+    for cwd in folders.keys() {
+        let names = folders.lookup(cwd) ?? []
+        let heads = p.heads_of(cwd, names, refresh)
+        for n in 0..names.len() { for g in mut parties { if g.cwd == cwd && g.members[0].branch == names[n] { g.head = heads[n].clone() } } }
+    }
+    let asked: Vec<Head> = []
+    for g in parties { if g.head is .Some(h) { asked.push(h.clone()) } }
+    let answers = p.find(asked, refresh, false)
+    let n = 0u64
+    for g in parties {
+        if p.gh.is_stopped() { return }
+        let found: Option<Found> = .None
+        if g.head is .Some(_) {
+            let (pull, sound) = answers[n].clone()
+            n += 1
+            if !sound { for m in g.members { k.failed(m.id) }; continue }
+            found = pull
+            k.looked.insert(g.key.clone(), (now, found is .Some(_)))
+        } else if !g.members[0].branch.is_empty() { for m in g.members { k.owed.remove(m.id) }; continue }
+        k.settle_party(p, door, g, found, sequence)
+    }
+}
+
+/// The short record that threads keep of a pull request.
+fn short_ref(project: str, repository: str, f: Found) -> str {
+    "{\"projectId\":${t3.provider.js.q(project)},\"repository\":${t3.provider.js.q(repository)},\"number\":${f.number},\"url\":${t3.provider.js.q(f.url)}}"
+}
+
+fn same_ref(a: str, b: str) -> bool {
+    if a == "null" || b == "null" { return a == b }
+    let x = t3.provider.js.parse(a) ?? .Null
+    let y = t3.provider.js.parse(b) ?? .Null
+    t3.provider.js.text(x, "projectId") == t3.provider.js.text(y, "projectId") && same_word(t3.provider.js.text(x, "repository"), t3.provider.js.text(y, "repository")) && number_at(x) == number_at(y) && t3.provider.js.text(x, "url") == t3.provider.js.text(y, "url")
+}
+
+/// What GitHub says about the pull request in a short record.
+fn Pulls.summary_of(p: Pulls, short: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let v = t3.provider.js.parse(short) ?? .Null
+    let place = p.place_of(with_text(v, "host", "github.com")).ok() ?? return .Null
+    let text = (try p.about("summary", place, number_at(v), t3.provider.js.parse("{\"allowStale\":false}") ?? .Null)).ok() ?? return .Null
+    t3.provider.js.parse(text) ?? .Null
+}
+
+fn is_over(summary: std.json.Value) -> bool { t3.provider.js.text(summary, "state") is "merged" | "closed" }
+
+/// Tells orchestration what was found for the threads of one branch.
+fn Keeper.settle_party(mut k: Keeper, p: Pulls, door: t3.orch.Orchestration, g: Party, found: Option<Found>, sequence: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let base = if g.head is .Some(h) { h.base.clone() } else { "" }
+    let ref = if found is .Some(f) { short_ref(g.project.id, base, f) } else { "null" }
+    if found is .Some(f) {
+        // A renamed repository, or one that the folder does not stand for.
+        let there = if parse_pull_url(f.url) is .Some(x) { same_word(x.0, base) } else { false }
+        if !there { for m in g.members { k.owed.remove(m.id) }; return }
+    }
+    let plans: Vec<(Seeker, str, str)> = []
+    for m in g.members {
+        let next = ref.clone()
+        if found is .Some(f) {
+            // One that ended before the thread began belongs to earlier work on a branch of that name.
+            let before = !f.ended.is_empty() && (t3.orch.parse_iso(f.ended) ?? 0) < m.created
+            let saved = if g.head is .Some(h) { h.saved == f.url } else { false }
+            if before && !saved && !same_ref(m.pull, ref) { next = "null" }
+        }
+        if next == "null" && !m.branch.is_empty() && m.worktree.is_empty() && m.pull != "null" {
+            let old = p.summary_of(m.pull)
+            if old.is_null() { k.failed(m.id); continue }
+            if t3.provider.js.text(old, "headBranch") == m.branch && is_over(old) { next = m.pull.clone() }
+        }
+        let instead = ""
+        if m.links == 0 && m.linked != "null" && !same_ref(m.linked, ref) {
+            if found is .Some(f) { if f.state == "open" { if is_over(p.summary_of(m.linked)) { instead = ref.clone() } } }
+        }
+        if same_ref(m.pull, next) && instead.is_empty() { k.owed.remove(m.id) } else { plans.push((m.clone(), next, instead)) }
+    }
+    if plans.is_empty() { return }
+    if found is .Some(f) { if g.head is .Some(h) {
+        // Nothing is written down on the word of a cached answer.
+        let again = p.heads_of(g.cwd, [h_branch(g)], true)[0].clone()
+        let sure = false
+        if again is .Some(x) { let (now, sound) = p.find([x.clone()], true, false)[0].clone(); if sound { if now is .Some(y) { sure = y.number == f.number && y.url == f.url && y.state == f.state && x.base == h.base } } }
+        if !sure { for (m, _, _) in plans { k.failed(m.id) }; return }
+    } }
+    for (m, next, instead) in plans {
+        let expected = t3.provider.js.Obj.new()
+        expected.text("workspaceRoot", g.project.root)
+        expected.raw("branch", if m.branch.is_empty() { "null" } else { t3.provider.js.q(m.branch) })
+        expected.raw("worktreePath", if m.worktree.is_empty() { "null" } else { t3.provider.js.q(m.worktree) })
+        expected.raw("linkedPullRequest", m.linked)
+        expected.raw("branchPullRequest", m.pull)
+        let o = t3.provider.js.Obj.new()
+        o.text("type", "thread.pull-request.sync")
+        o.text("commandId", "server:thread-pull-request:${m.id}:${t3.config.uuid()}")
+        o.text("threadId", m.id)
+        o.text("projectId", g.project.id)
+        o.int("snapshotSequence", sequence)
+        o.raw("expected", expected.done())
+        o.raw("branchPullRequest", next)
+        if !instead.is_empty() { o.raw("linkedPullRequest", instead) }
+        if door.ask("orchestration.dispatchCommand", o.done()) is .Value(_) { k.owed.remove(m.id); p.show_folder(g.cwd) } else { k.failed(m.id) }
+    }
+}
+
+fn h_branch(g: Party) -> str { g.members[0].branch.clone() }
+
+/// Has clients that watch the folder see its pull request.
+fn Pulls.show_folder(p: Pulls, cwd: str) { if p.repos is .Some(r) { r.changed(cwd) } }
+
+// The pull requests that threads link.
+
+struct Link { thread: str, project: str, unsettled: bool, side: bool, parent: str, link: std.json.Value, known: Vec<str> }
+
+struct Bundle { key: str, name: str, links: Vec<Link> }
+
+fn links_in(db: sqlite.Db) -> Vec<Bundle> needs { sqlite.Raw } {
+    let out: Vec<Bundle> = []
+    let places: Map<str, u64> = Map.new()
+    let r = (try db.query("""
+        SELECT t.thread_id, t.project_id, NOT $SETTLED, json_extract(t.payload_json, '$$.lineage.sideChat') IS 1, COALESCE(json_extract(t.payload_json, '$$.lineage.parentThreadId'), ''), json_extract(t.payload_json, '$$.pullRequests')
+        FROM orchestration_v2_projection_threads t WHERE t.deleted_at IS NULL AND t.archived_at IS NULL
+          AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$$.pullRequests[0]') END) IS NOT NULL
+        ORDER BY t.updated_at ASC, t.thread_id ASC
+        """, [])).ok() ?? return out
+    for x in r {
+        let links = t3.provider.js.items(t3.provider.js.parse(x[5].text()) ?? .Null)
+        let known = links.map({ l => link_name(l) })
+        for l in links {
+            if !is_github_link(l) { continue }
+            let name = link_name(l)
+            let key = "${x[1].text()}|$name"
+            let one = Link { thread: x[0].text(), project: x[1].text(), unsettled: x[2].int() == 1, side: x[3].int() == 1, parent: x[4].text(), link: l.clone(), known: known.clone() }
+            if places.lookup(key) is .Some(i) { out[i].links.push(one) } else { places.insert(key.clone(), out.len()); out.push(Bundle { key, name, links: [one] }) }
+        }
+    }
+    out
+}
+
+/// A side chat has copies of its parent's links, which count as long as the parent's do.
+fn is_active(l: Link, all: Vec<Link>) -> bool {
+    if !l.unsettled { return false }
+    if !l.side || t3.provider.js.has(l.link, "watch") { return true }
+    let at = t3.provider.js.text(l.link, "linkedAt")
+    if all.find_index({ x => x.thread == l.parent && t3.provider.js.text(x.link, "linkedAt") == at }) is .Some(i) { all[i].unsettled } else { true }
+}
+
+fn time_at(v: std.json.Value, key: str) -> i64 { t3.orch.parse_iso(t3.provider.js.text(v, key)) ?? 0 }
+
+/// Whether to read a linked pull request now: open ones every minute, quiet ones every five, ended
+/// ones until nothing can change any more.
+fn is_due(t: Track, b: Bundle, now: i64) -> bool {
+    if t.retry > now { return false }
+    if t.wanted { return true }
+    let active = b.links.filter({ l => is_active(l, b.links) }).map({ l => t3.provider.js.sub(l.link, "snapshot") })
+    if active.is_empty() { return false }
+    let since = now - t.at
+    if t.missing { return since >= 15 * MINUTE }
+    if active.any({ s => s.is_null() }) { return true }
+    let open = active.filter({ s => t3.provider.js.text(s, "state") == "open" })
+    if !open.is_empty() {
+        let quiet = !open.any({ s => now - time_at(s, "updatedAt") < 30 * MINUTE })
+        return since >= if quiet { 5 * MINUTE } else { MINUTE - 5000 }
+    }
+    let over = !active.any({ s => !(if t3.provider.js.text(s, "state") == "merged" { t3.provider.js.word(s, "mergedAt") is .Some(_) } else { now - time_at(s, "closedAt") >= 1440 * MINUTE }) })
+    !over && since >= 15 * MINUTE
+}
+
+const SNAPSHOT: [str; 16] = ["state", "title", "headBranch", "baseBranch", "isDraft", "updatedAt", "closedAt", "mergedAt", "author", "additions", "deletions", "changedFiles", "reviewDecision", "checksState", "mergeability", "rebaseRequired"]
+
+/// `ThreadPullRequestSnapshot` of a summary, without the time. GitHub works out anew whether a pull
+/// request can be merged; until then the last word on it stands.
+fn snapshot_of(summary: std.json.Value, before: std.json.Value) -> t3.provider.js.Obj {
+    let o = t3.provider.js.Obj.new()
+    let keeps = t3.provider.js.text(summary, "state") == "open" && t3.provider.js.text(before, "state") == "open" && t3.provider.js.text(summary, "mergeability") == "unknown" && t3.provider.js.text(before, "updatedAt") == t3.provider.js.text(summary, "updatedAt") && t3.provider.js.has(before, "mergeability")
+    for key in SNAPSHOT {
+        let from = if key == "mergeability" && keeps { before.clone() } else { summary.clone() }
+        if t3.provider.js.has(from, key) { o.raw(key, t3.provider.js.raw(from, key, "null")) }
+    }
+    o
+}
+
+fn same_snapshot(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_null() || b.is_null() { return false }
+    for key in SNAPSHOT {
+        if key == "author" {
+            let (x, y) = (t3.provider.js.sub(a, key), t3.provider.js.sub(b, key))
+            if t3.provider.js.text(x, "login") != t3.provider.js.text(y, "login") || t3.provider.js.text(x, "avatarUrl") != t3.provider.js.text(y, "avatarUrl") { return false }
+        } else if t3.provider.js.raw(a, key, "null") != t3.provider.js.raw(b, key, "null") { return false }
+    }
+    true
+}
+
+/// `ThreadPullRequestStack` from `PullRequestStack`.
+fn stack_link(stack: std.json.Value) -> str {
+    if stack.is_null() { return "null" }
+    let o = t3.provider.js.Obj.new()
+    o.text("kind", "native")
+    for key in ["id", "number", "url", "base"] { o.raw(key, t3.provider.js.raw(stack, key, "null")) }
+    o.raw("layers", t3.provider.js.array(t3.provider.js.list(stack, "layers").map({ l => "{\"number\":${number_at(l)},\"headBranch\":${t3.provider.js.raw(l, "headBranch", "\"\"")},\"state\":${t3.provider.js.raw(l, "state", "\"open\"")}}" })))
+    o.done()
+}
+
+fn Keeper.sync_links(mut k: Keeper, p: Pulls, db: sqlite.Db, door: t3.orch.Orchestration, wished: Vec<str>, whole: bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    let now = now_ms()
+    let bundles = links_in(db)
+    if whole { for key in k.tracks.keys() { if !bundles.any({ b => b.key == key }) { k.tracks.remove(key) } } }
+    let due: Vec<(Bundle, Place, i64)> = []
+    for b in bundles {
+        let t = k.tracks.lookup(b.key) ?? Track {}
+        if wished.contains(b.name) { t.wanted = true; if t.retry > now { t.retry = now }; k.tracks.insert(b.key.clone(), t.clone()) }
+        if !(whole || t.wanted) || k.paused > now || !is_due(t, b, now) { continue }
+        let l = b.links[0].link.clone()
+        match p.place_of(with_text(l, "projectId", b.links[0].project)) {
+            .Ok(place) => due.push((b.clone(), place, number_at(l)))
+            .Err(_) => { k.tracks.insert(b.key.clone(), Track { at: now, missing: true }) }
+        }
+    }
+    let start = 0u64
+    while start < due.len() && !p.gh.is_stopped() {
+        let some = due[start..std.num.min(start + 25, due.len())].to_vec()
+        start += 25
+        let read: Result<Vec<Option<str>>, Trouble> = try p.gh.summaries(some.map({ d => (d.1.clone(), d.2) }), false)
+        match read {
+            .Err(t) => {
+                if t.why is .Limited { k.paused = std.num.max(t.retry_at, now + MINUTE); return }
+                for d in some {
+                    let old = k.tracks.lookup(d.0.key) ?? Track {}
+                    let wait = std.num.clamp(old.wait * 2, MINUTE, 15 * MINUTE)
+                    k.tracks.insert(d.0.key.clone(), Track { at: old.at, missing: old.missing, retry: now + wait, wait, wanted: old.wanted })
+                }
+            }
+            .Ok(all) => for i in 0..some.len() {
+                let (b, place, number) = some[i].clone()
+                let wanted = (k.tracks.lookup(b.key) ?? Track {}).wanted
+                if all[i] is .Some(text) {
+                    p.put("${scope_key(place, number)}${detail_key("summary", t3.provider.js.parse("{\"projectId\":${t3.provider.js.q(place.project)}}") ?? .Null)}", text)
+                    let sure = p.sync_bundle(door, b, place, number, t3.provider.js.parse(text) ?? .Null, wanted)
+                    k.tracks.insert(b.key.clone(), if sure { Track { at: now } } else { Track { at: now, retry: now + MINUTE, wait: MINUTE, wanted: true } })
+                } else { k.tracks.insert(b.key.clone(), Track { at: now, missing: true }) }
+            }
+        }
+    }
+}
+
+/// Tells every thread that links a pull request what is new about it. False when that must be tried again.
+fn Pulls.sync_bundle(p: Pulls, door: t3.orch.Orchestration, b: Bundle, place: Place, number: i64, summary: std.json.Value, wanted: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let member = t3.provider.js.sub(summary, "stack")
+    let read: Option<str> = .None
+    let sure = true
+    for l in b.links {
+        let before = t3.provider.js.sub(l.link, "snapshot")
+        let fields = snapshot_of(summary, before)
+        let moved = !same_snapshot(before, t3.provider.js.parse(fields.done()) ?? .Null)
+        let old = t3.provider.js.sub(l.link, "stack")
+        let stack = stack_link(old)
+        if member.is_null() { stack = "null" } else if wanted || moved || t3.provider.js.int(member, "number") != t3.provider.js.int(old, "number") || t3.provider.js.int(member, "size") != .Some(t3.provider.js.list(old, "layers").len().to_i64()) {
+            if read is .None {
+                let answer: Result<str, Trouble> = try p.gh.stack(place, number)
+                match answer { .Ok(text) => read = .Some(text), .Err(_) => return false }
+            }
+            let whole = t3.provider.js.parse(read ?? "null") ?? .Null
+            stack = stack_link(whole)
+            if l.unsettled {
+                for layer in t3.provider.js.list(whole, "layers") {
+                    let n = number_at(layer)
+                    if n <= 0 || l.known.contains(pull_name(place.repository, n)) { continue }
+                    let o = t3.provider.js.Obj.new()
+                    o.text("type", "thread.pull-request.link")
+                    o.text("commandId", "server:pr-stack-link:${l.thread}:${t3.config.uuid()}")
+                    o.text("threadId", l.thread)
+                    o.text("host", "github.com")
+                    o.raw("repository", t3.provider.js.raw(l.link, "repository", "\"\""))
+                    o.int("number", n)
+                    o.text("url", "https://github.com/${place.repository}/pull/$n")
+                    o.text("source", "stack")
+                    if !(door.ask("orchestration.dispatchCommand", o.done()) is .Value(_)) { sure = false }
+                }
+            }
+        }
+        // The repository may have another name since.
+        let url = t3.provider.js.text(summary, "url")
+        let renamed = url != t3.provider.js.text(l.link, "url") && parse_pull_url(url) is .Some(_)
+        if !moved && !renamed && stack == stack_link(old) { continue }
+        fields.text("syncedAt", t3.orch.iso(now_ms()))
+        let o = t3.provider.js.Obj.new()
+        o.text("type", "thread.pull-request-link.sync")
+        o.text("commandId", "server:pr-sync:${l.thread}:${t3.config.uuid()}")
+        o.text("threadId", l.thread)
+        for key in ["host", "repository", "number"] { o.raw(key, t3.provider.js.raw(l.link, key, "null")) }
+        if renamed { o.text("url", url) }
+        o.raw("snapshot", fields.done())
+        o.raw("stack", stack)
+        if !(door.ask("orchestration.dispatchCommand", o.done()) is .Value(_)) { sure = false }
+    }
+    sure
+}
+
+fn a_link(snapshot: str) -> Link {
+    Link { thread: "t", project: "p", unsettled: true, side: false, parent: "", link: t3.provider.js.parse("{\"host\":\"github.com\",\"repository\":\"o/n\",\"number\":1,\"linkedAt\":\"x\",\"snapshot\":$snapshot}") ?? .Null, known: [] }
+}
+
+fn due_after(minutes: i64, snapshot: str, wanted: bool) -> bool {
+    let now = t3.orch.parse_iso("2026-01-02T00:00:00Z") ?? 0
+    is_due(Track { at: now - minutes * MINUTE, wanted }, Bundle { key: "k", name: "n", links: [a_link(snapshot)] }, now)
+}
+
+test "a linked pull request is read as often as it can change" {
+    let busy = r#"{"state":"open","updatedAt":"2026-01-01T23:50:00Z"}"#
+    let quiet = r#"{"state":"open","updatedAt":"2026-01-01T20:00:00Z"}"#
+    assert due_after(1, "null", false) && due_after(1, busy, false) && !due_after(0, busy, false)
+    assert !due_after(4, quiet, false) && due_after(5, quiet, false)
+    assert !due_after(9999, r#"{"state":"merged","mergedAt":"2026-01-01T23:00:00Z"}"#, false) && due_after(1, r#"{"state":"merged","mergedAt":"2026-01-01T23:00:00Z"}"#, true)
+    // A closed one may be opened again for a day.
+    assert !due_after(14, r#"{"state":"closed","closedAt":"2026-01-01T23:00:00Z"}"#, false) && due_after(15, r#"{"state":"closed","closedAt":"2026-01-01T23:00:00Z"}"#, false)
+    assert !due_after(9999, r#"{"state":"closed","closedAt":"2025-12-31T00:00:00Z"}"#, false)
+}
+
+test "a snapshot changes only with what GitHub says" {
+    let before = t3.provider.js.parse(r#"{"state":"open","title":"a","updatedAt":"x","mergeability":"mergeable","author":{"login":"me","avatarUrl":"u"},"syncedAt":"1"}"#) ?? .Null
+    let after = t3.provider.js.parse(r#"{"state":"open","title":"a","updatedAt":"x","mergeability":"unknown","closedAt":null,"author":{"login":"me","name":"Me","avatarUrl":"u"},"observedAt":5}"#) ?? .Null
+    assert same_snapshot(before, t3.provider.js.parse(snapshot_of(after, before).done()) ?? .Null)
+    let later = t3.provider.js.parse(r#"{"state":"open","title":"a","updatedAt":"y","mergeability":"unknown","author":{"login":"me","avatarUrl":"u"}}"#) ?? .Null
+    assert !same_snapshot(before, t3.provider.js.parse(snapshot_of(later, before).done()) ?? .Null)
+}
