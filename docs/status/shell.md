@@ -128,6 +128,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
 | Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
 | Several machines: add by code and by link, a thread on each, offline and back, remove | Real window, one server behind TLS and an official one |
+| Machines known from links, with "Connect" and why not; links that end soon; the threads of a machine that is away | Tests and PNGs; the client's side live, see [client.md](client.md) |
 | The filter by machine, settings of each, rename, icon, addresses, links, equal ids on two machines | Tests and PNGs |
 | The map: lines by state, links between machines, search, zoom, arrows and Tab, the same as a list | Tests and PNGs; seen in the real window |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
