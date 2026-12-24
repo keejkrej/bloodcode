@@ -4,8 +4,8 @@
 # usage: voice_check.sh APP OUT_DIR     (source tools/dev-env.sh first)
 set -eu
 APP=$1; mkdir -p "$2"; OUT=$(cd "$2" && pwd)
-HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-voice
-case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-voice|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
+HOME_DIR=${BLOODCODE_HOME:?source tools/dev-env.sh first}-voice
+case "$HOME_DIR" in "$HOME/.t3"*|"$HOME/.bloodcode"*|*/.t3-voice|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 rm -rf "${HOME_DIR:?}"; mkdir -p "$HOME_DIR"
 RC=0
 "$APP" --base-dir "$HOME_DIR" --voice-test "$OUT" 2> "$OUT/voice.log" & P=$!

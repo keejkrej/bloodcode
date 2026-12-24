@@ -20,7 +20,7 @@ try {
   const me = await lab.agent("me");
   const out = join(lab.root, "window");
   mkdirSync(join(out, "project"), { recursive: true });
-  shown = spawn(app, ["--base-dir", lab.home, "--t3", binary, "--port", port, "--server-test", out, "--project", join(out, "project")], { env: { ...process.env, T3CODE_HOME: lab.home } });
+  shown = spawn(app, ["--base-dir", lab.home, "--t3", binary, "--port", port, "--server-test", out, "--project", join(out, "project")], { env: { ...process.env, T3CODE_HOME: lab.home, BLOODCODE_HOME: lab.home } });
   let said = "";
   for (const s of [shown.stdout, shown.stderr]) s.on("data", (d) => (said += d));
   shown.on("exit", (code) => (said += `\nexit ${code}`));

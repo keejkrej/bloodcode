@@ -1,7 +1,7 @@
 # Sourced by check.sh: our own `t3` on a fresh home, with agent.mjs in the place of `claude`.
 # Needs PART and PORT. Everything it starts, it stops.
-HOME_DIR="${T3CODE_HOME:?source tools/dev-env.sh first}-phone-$PART"
-case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-phone*|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
+HOME_DIR="${BLOODCODE_HOME:?source tools/dev-env.sh first}-phone-$PART"
+case "$HOME_DIR" in "$HOME/.t3"*|"$HOME/.bloodcode"*|*/.t3-phone*|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 T3="${T3:-out/t3}"
 [ -x "$T3" ] || { echo "build the server first: blood build server.main -o out/t3" >&2; exit 1; }
 [ -x mobile/check/agent.mjs ] || { echo "the stand-in agent is missing" >&2; exit 1; }
@@ -20,7 +20,7 @@ J
 SERVER=
 start_server() {
     # An agent must not inherit the address of whatever runs this check.
-    env -i PATH="$PATH" HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" T3CODE_HOME="$HOME_DIR" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 \
+    env -i PATH="$PATH" HOME="$HOME" USER="$USER" TMPDIR="${TMPDIR:-/tmp}" T3CODE_HOME="$HOME_DIR" BLOODCODE_HOME="$HOME_DIR" T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 \
         CLAUDE_CONFIG_DIR="$HOME_DIR/claude" CODEX_HOME="$HOME_DIR/codex" "$T3" serve --host 127.0.0.1 --port "$PORT" --base-dir "$HOME_DIR" --no-browser "$REPO" >/dev/null 2>&1 &
     SERVER=$!
     for _ in $(seq 100); do curl -fso /dev/null "http://127.0.0.1:$PORT/api/auth/session" && return; sleep 0.1; done

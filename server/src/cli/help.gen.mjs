@@ -20,7 +20,11 @@ const commands = [
 const home = mkdtempSync(join(tmpdir(), "t3-help-"));
 const run = async (args) =>
   (await promisify(execFile)(t3, args, { env: { ...process.env, T3CODE_HOME: home, NO_COLOR: "1" }, cwd: home })).stdout;
-const texts = await Promise.all(commands.map((c) => run([...c.split(" ").filter(Boolean), "--help"])));
+// The names of wire/src/identity.blood. "T3 Connect", "t3.json" and T3's accounts keep theirs.
+const ours = (text) =>
+  text.replaceAll("T3CODE_", "BLOODCODE_").replaceAll("T3 Code", "Bloodcode").replaceAll("~/.t3", "~/.bloodcode")
+    .replaceAll("3773", "4773").replace(/(?<![\w/.@-])t3(?![\w.-])/g, "bloodcode");
+const texts = (await Promise.all(commands.map((c) => run([...c.split(" ").filter(Boolean), "--help"])))).map(ours);
 rmSync(home, { recursive: true, force: true });
 
 const globals = /GLOBAL FLAGS\n(?:  .*\n)+/.exec(texts[0])[0];
