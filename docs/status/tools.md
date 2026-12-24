@@ -18,7 +18,7 @@ config files. It stands for one thread and ends with the process.
 | Thread tools, `create_threads`, `send_to_user`, projects, worktrees, waiting requests | `compare.mjs`: 286 answers, every difference named in the script |
 | Scheduled tasks | The same script, and `attack.mjs` for their limits |
 | Pull requests, checks, watching, issues | `pulls.mjs`: both servers against the same stand-in GitHub. Answers and what is sent to GitHub are alike, each change sent once. No real host was written to |
-| The app's browser (`preview_*`) | `browser.mjs`: a stand-in app over the real socket. `window.mjs`: an agent of our server in the real panel of our app, in a hidden window: open, wait, snapshot, click, type, keys, script, close |
+| [Browser previews](#local-browser-previews) | The server checks use a stand-in panel. An earlier `window.mjs` run in a hidden Mac window covered opening a page, waiting, snapshots, clicks, typing, keys, scripts and closing the tab. |
 | Work that a restart cuts goes on by itself, in a child here and on a linked machine, and the parent hears of it once | `work.mjs`; `errands.mjs` for linked machines; `server/schema/oracle/restart-tasks.mjs` against the official server. `docs/status/orchestration.md` describes the engine's part |
 | `t3_thread_wait` holds on while cut work is about to go on, also for the minute before a prompt that no agent took is sent again | `waits.mjs`: the same answers as the official server |
 | Links between machines | See their own section below |
@@ -39,7 +39,28 @@ config files. It stands for one thread and ends with the process.
   nor set a script that decides whether a schedule runs.
 - Changing projects, and running a schedule at once, need a thread with full access.
 - Limits: children three deep, 16 open tasks for a thread, 32 for a whole family.
-- The browser is offered only while the user's switch for it is on, and turning it off counts at once.
+- Turning off **Agent browser access** takes effect on the next call.
+
+## Local browser previews
+
+**Agent browser access** is off by default. A project can override the global setting.
+The [server](../../server/src/tools/browser.blood) offers only operations advertised by a
+connected local desktop panel for this environment. A machine link grants no browser access.
+
+| Server tool | Additional operations |
+| --- | --- |
+| `preview_act` | `hover`, `select` up to 100 values, `drag` and `upload` up to 20 files. |
+| `preview_dialog` | Answer a page dialog. HTTP sign-in stays with the user. |
+| `preview_resize`, `preview_set_appearance` | Resize the viewport or change the tab's color scheme. |
+| `preview_recording_start`, `preview_recording_stop` | Record only on request. The thread can stop its own recording on the same tab and receive a local MP4 path and metadata for a file up to 50 MiB. |
+
+Upload only regular files the user authorized. The server checks that each file stays inside
+the thread's project folder before and after resolving links.
+
+The preview run passed 10 tests. The [socket check](../../server/src/tools/check/browser.mjs)
+passed 135 assertions with stand-in agents and a stand-in panel. To repeat the socket check,
+set `BLOODCODE` to an isolated server executable and run
+`node browser.mjs "$BLOODCODE" 4501` from `server/src/tools/check`.
 
 ## Links between machines: what they need
 
@@ -229,15 +250,16 @@ app talking to our server about links.
 
 ## Missing
 
-- Tools: `create_issue`, `comment_on_issue`, `set_issue_state`; `t3_thread_group`; cloning projects,
-  worktree handoff, sending attachments, workflows; pull request guides; previews of HTML; in the browser hover, select, drag,
-  upload, dialogs, resizing, appearance and recordings. Also what the task left out: devices, home
-  widgets, T3 Connect, secrets.
+- `create_issue`, `comment_on_issue`, `set_issue_state`, `t3_thread_group`, cloning projects,
+  worktree handoff, sending attachments, workflows, pull request guides and HTML previews.
+- Devices, home widgets, T3 Connect and secrets were outside this work.
 - Stacked and private pull requests, artifacts of a run, and hosts other than github.com.
 - Schedules started by a webhook, which need T3 Connect.
 
 ## Not verified
 
+- The nine [additional preview operations](#local-browser-previews) still need an end-to-end
+  check with the native browser panel.
 - A completed tool call by real Codex. Its two allowed turns reached the endpoint but went for tools other
   than the one named (`t3_thread_wait`, then `delegate_task`, which was declined), so both were stopped.
 - A real agent that delegates, or uses a browser, pull requests or schedules.
@@ -273,12 +295,11 @@ node attack.mjs T3 [4431]           # tries to break the rules
 node work.mjs T3 [4441]             # delegated work from start to end, and a restart
 node waits.mjs T3 [4651]            # waiting for work that a restart cut
 node pulls.mjs T3 [4481]            # pull requests and issues, on a stand-in GitHub
-node browser.mjs T3 [4501]          # the browser tools, with a stand-in app
+node browser.mjs "$BLOODCODE" 4501 --compare  # compare schemas and rejected requests
 node links.mjs T3 [4491]            # what a linked machine may do here
 node peers.mjs T3; node cards.mjs T3; node errands.mjs T3; node reads.mjs T3    # pairs of servers
 node sent.mjs T3; node faults.mjs T3; node https.mjs T3    # ours only: sent files, a machine that lies or fails, https
 node moves.mjs T3 PORT whole        # moving threads; then the same with `broken`
-node window.mjs T3 APP [4521]       # the same with the real app, in a hidden window (Mac)
 node tools/agent-check.mjs T3 PORT claude tools    # from the top folder: one real turn
 ```
 
