@@ -347,6 +347,7 @@ static bool down(int vk) { return GetKeyState(vk) < 0; }
 static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     if (win != g_win) return CallWindowProcW(g_next, win, msg, wp, lp);
     static bool opened;
+    if (t3_win_key(g_host, msg, wp, lp)) return 0;
     switch (msg) {
         case WM_NCCALCSIZE: return inner_size(win, wp, lp);
         case WM_NCHITTEST: return part_at(win, lp);
