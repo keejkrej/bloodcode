@@ -1,0 +1,138 @@
+/// One request between a local socket and the tunnel, as a value. Both sides use it: on the relay
+/// the socket belongs to the visitor, on the machine to the `t3` server.
+namespace relay
+
+/// What every stream may have on its way from the start.
+const WINDOW: u64 = 65_536
+const WINDOW_MAX: u64 = 1_048_576
+
+/// How a body arrives from the socket.
+@derive(Copy, Eq)
+pub enum Shape {
+    Nothing
+    Length(u64)
+    Chunks
+    /// Until the socket ends: an upgraded connection, or an answer without a length.
+    Open
+}
+
+pub struct Line {
+    pub stream: u32 = 0
+    /// A live stream goes ahead of long transfers.
+    pub live: bool = false
+    shape: Shape = .Nothing
+    chunks: http.ChunkedDecoder = http.ChunkedDecoder.new()
+    /// Body bytes read and not yet in the tunnel.
+    ready: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The body from the socket is complete, and whether the other side knows.
+    pub read_all: bool = false
+    told_end: bool = false
+    pub out: Out = Out {}
+    chunked: bool = false
+    /// How much the promised length still allows into the socket.
+    left: u64 = UNKNOWN
+    /// The other side sent everything.
+    pub wrote_all: bool = false
+    credit: u64 = WINDOW
+    window: u64 = WINDOW
+    owed: u64 = 0
+}
+
+pub fn Shape.of(length: u64) -> Shape { if length == 0 { .Nothing } else if length == UNKNOWN { .Chunks } else { .Length(length) } }
+
+/// Settles how the body from the socket ends.
+pub fn Line.reads(mut l: Line, shape: Shape) {
+    l.read_all = shape is .Nothing
+    l.shape = shape
+}
+
+/// Settles how the body into the socket is written.
+pub fn Line.writes(mut l: Line, chunked: bool, left: u64) { l.chunked = chunked; l.left = left }
+
+/// Takes what the socket gave. Bytes past the end of the body are dropped: there is one request
+/// to a connection, so nothing may follow.
+pub fn Line.feed(mut l: Line, bytes: [u8]) fails { Broken } {
+    if l.read_all { return }
+    match l.shape {
+        .Nothing => { l.read_all = true }
+        .Open => l.ready.push_bytes(bytes)
+        .Length(n) => {
+            let take = std.num.min(n, bytes.len())
+            l.ready.push_bytes(bytes[0..take])
+            l.shape = .Length(n - take)
+            if n == take { l.read_all = true }
+        }
+        .Chunks => {
+            let _ = l.chunks.feed(bytes, mut l.ready) catch { _ => fail Broken { why: "a malformed chunk" } }
+            if l.chunks.is_done() { l.read_all = true }
+        }
+    }
+}
+
+/// The socket ended. `false` means that it did so in the middle of a body.
+pub fn Line.ended(mut l: Line) -> bool {
+    if l.read_all { return true }
+    l.read_all = l.shape is .Open
+    l.read_all
+}
+
+/// Whether to read more from the socket.
+pub fn Line.wants_more(l: Line) -> bool { !l.read_all && l.ready.len() < PIECE }
+
+/// Whether body bytes or the end still have to go into the tunnel.
+pub fn Line.has_more(l: Line) -> bool { !l.told_end && (l.read_all || !l.ready.is_empty()) }
+
+/// Moves one piece into the tunnel. `true` when it did something.
+pub fn Line.pump(mut l: Line, mut t: Tunnel, now: i64) -> bool {
+    if l.told_end { return false }
+    let n = std.num.min(std.num.min(l.ready.len(), l.credit), if l.live { PIECE } else { t.bulk_room() })
+    if n > 0 {
+        t.send(.Data { stream: l.stream, bulk: !l.live, bytes: std.slice.to_vec(l.ready.view_range(0, n)) }, now)
+        l.credit -= n
+        l.ready.consume(n)
+    }
+    if l.read_all && l.ready.is_empty() {
+        l.told_end = true
+        t.send(.End { stream: l.stream }, now)
+        return true
+    }
+    n > 0
+}
+
+/// Takes body bytes from the tunnel for the socket.
+pub fn Line.put(mut l: Line, bytes: [u8]) fails { Broken } {
+    if l.wrote_all { return }
+    l.owed += bytes.len()
+    if l.owed > l.window { fail Broken { why: "more bytes than allowed" } }
+    if l.left != UNKNOWN {
+        if bytes.len() > l.left { fail Broken { why: "a body longer than its length" } }
+        l.left -= bytes.len()
+    }
+    if l.chunked { if bytes.len() > 0 { http.encode_chunk(mut l.out.bytes, bytes) } } else { l.out.bytes.push_bytes(bytes) }
+}
+
+/// The body from the tunnel is complete. `false` means that it is shorter than its length.
+pub fn Line.finish(mut l: Line) -> bool {
+    if l.wrote_all { return true }
+    l.wrote_all = true
+    if l.chunked { http.encode_final_chunk(mut l.out.bytes) }
+    l.left == UNKNOWN || l.left == 0
+}
+
+pub fn Line.credited(mut l: Line, more: u64) { l.credit = std.num.min(WINDOW_MAX * 2, l.credit + std.num.min(more, WINDOW_MAX)) }
+
+/// Lets the other side send as much again as the socket took. A stream that uses what it has gets
+/// more, as long as `spare` lasts, which all streams share.
+pub fn Line.refund(mut l: Line, mut t: Tunnel, mut spare: u64, now: i64) {
+    let waiting = std.num.min(l.out.waiting(), l.owed)
+    let give = l.owed - waiting
+    if give < WINDOW / 4 || l.wrote_all { return }
+    let grow: u64 = if give >= l.window / 4 && l.window < WINDOW_MAX && spare >= give { give } else { 0 }
+    spare -= grow
+    l.window += grow
+    l.owed -= give
+    t.send(.Credit { stream: l.stream, more: give + grow }, now)
+}
+
+/// What the stream took from the shared `spare`.
+pub fn Line.extra(l: Line) -> u64 { l.window - WINDOW }

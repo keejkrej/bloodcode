@@ -1,0 +1,272 @@
+/// Reads and writes the heads of HTTP/1.1 messages. Anything two programs could read differently is
+/// refused, because the relay and the server behind it must agree on where a message ends.
+namespace relay
+
+/// Railway passes at most this much, so a longer head can only come from elsewhere.
+pub const MAX_HEAD: u64 = 32_768
+pub const MAX_FIELDS: u64 = 100
+const MAX_TARGET: u64 = 16_384
+/// The length of a body whose end only its framing tells.
+pub const UNKNOWN: u64 = 0xffff_ffff_ffff_ffff
+
+pub const FLAG_UPGRADE: u8 = 1
+pub const FLAG_BODY: u8 = 2
+
+@derive(Eq, Show)
+pub struct Field { pub name: str, pub value: str }
+
+/// A request without its hop-by-hop fields. Names are in lower case.
+@derive(Eq, Show)
+pub struct Request {
+    pub method: str
+    pub target: str
+    pub host: str
+    pub fields: Vec<Field> = []
+    pub upgrade: bool = false
+    pub chunked: bool = false
+    /// Bytes in the body, or `UNKNOWN` for a chunked one.
+    pub length: u64 = 0
+    pub expects_continue: bool = false
+    /// HTTP/1.0 clients cannot read chunks.
+    pub old: bool = false
+}
+
+@derive(Eq, Show)
+pub struct Reply {
+    pub status: u16
+    pub fields: Vec<Field> = []
+    pub chunked: bool = false
+    pub length: Option<u64> = .None
+    pub upgrade: bool = false
+}
+
+@derive(Eq, Show)
+pub enum Parsed<T> { More, Refused(u16), Done { head: T, used: u64 } }
+
+fn is_token(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\''
+        || c == '*' || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+pub fn is_name(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if !is_token(c) { return false } }
+    !s.is_empty() && s.len() <= 256
+}
+
+/// Text that cannot end a line or a message early.
+pub fn is_value(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if (c < 32 && c != '\t') || c == 127 { return false } }
+    s.len() <= MAX_HEAD
+}
+
+/// A path on this very host. Never `http://elsewhere/`, so nothing here is an open proxy.
+pub fn is_target(s: str) -> bool {
+    if !s.starts_with("/") || s.len() > MAX_TARGET { return false }
+    for c in std.bytes.of_str(s) { if c <= 32 || c >= 127 || c == '#' { return false } }
+    true
+}
+
+pub fn is_host(s: str) -> bool {
+    for c in std.bytes.of_str(s) {
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == ':' || c == '[' || c == ']' || c == '_'
+        if !ok { return false }
+    }
+    !s.is_empty() && s.len() <= 255
+}
+
+pub fn is_method(s: str) -> bool {
+    match s { "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" => true, _ => false }
+}
+
+/// Fields about one connection, which never travel further.
+pub fn is_hop(name: str) -> bool {
+    match name {
+        "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "proxy-authenticate" | "te" | "trailer" | "transfer-encoding" | "upgrade" => true
+        _ => false
+    }
+}
+
+/// Fields that say where a request came from. Only the relay and the connector may write them.
+pub fn is_origin_claim(name: str) -> bool {
+    match name {
+        "forwarded" | "x-real-ip" | "x-client-ip" | "true-client-ip" | "x-request-start" | "x-envoy-external-address" | "via" => true
+        _ => name.starts_with("x-forwarded-") || name.starts_with("cf-") || name.starts_with("x-railway-") || name.starts_with("x-t3-relay")
+    }
+}
+
+pub fn field(fields: Vec<Field>, name: str) -> Option<str> {
+    for f in fields { if f.name == name { return .Some(f.value.clone()) } }
+    .None
+}
+
+fn count(fields: Vec<Field>, name: str) -> u64 {
+    let n: u64 = 0
+    for f in fields { if f.name == name { n += 1 } }
+    n
+}
+
+/// Where the head ends, or `None` while it does not.
+fn head_end(rx: [u8]) -> Option<u64> {
+    let i: u64 = 0
+    while i + 3 < rx.len() {
+        if rx[i] == '\r' && rx[i + 1] == '\n' && rx[i + 2] == '\r' && rx[i + 3] == '\n' { return .Some(i + 4) }
+        i += 1
+    }
+    .None
+}
+
+/// The lines of a head, or the status that refuses it.
+fn lines_of(rx: [u8]) -> Parsed<Vec<str>> {
+    let end = match head_end(rx[0..std.num.min(rx.len(), MAX_HEAD)]) {
+        .Some(n) => n
+        .None => return if rx.len() >= MAX_HEAD { .Refused(431) } else { .More }
+    }
+    let text: str = std.bytes.to_str(rx[0..end - 4]) ?? return .Refused(400)
+    // A lone CR or LF means something to some parsers.
+    let lines = std.text.split(text, "\r\n")
+    for l in lines { if l.contains("\r") || l.contains("\n") { return .Refused(400) } }
+    if lines.len() > MAX_FIELDS + 1 { return .Refused(431) }
+    .Done { head: lines, used: end }
+}
+
+/// The fields after the first line, or `None` if any is malformed or folded.
+fn fields_of(lines: Vec<str>) -> Option<Vec<Field>> {
+    let out: Vec<Field> = []
+    for i in 1..lines.len() {
+        let colon: u64 = lines[i].find(":") ?? return .None
+        let name = std.text.ascii_lower_str(lines[i][0..colon].clone())
+        let value = lines[i][colon + 1..].trim().clone()
+        if !is_name(name) || !is_value(value) { return .None }
+        out.push(Field { name, value })
+    }
+    .Some(out)
+}
+
+fn has_word(list: str, word: str) -> bool {
+    for part in std.text.split(list, ",") { if std.text.ascii_lower_str(part.trim().clone()) == word { return true } }
+    false
+}
+
+/// A decimal length that every parser reads alike.
+fn length_of(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 15 { return .None }
+    for c in std.bytes.of_str(s) { if c < '0' || c > '9' { return .None } }
+    (try std.text.parse_u64(s)).ok()
+}
+
+/// Everything that `connection` and its kind do not claim.
+fn end_to_end(fields: Vec<Field>) -> Vec<Field> {
+    let named: Vec<str> = []
+    for f in fields { if f.name == "connection" { for part in std.text.split(f.value, ",") { named.push(std.text.ascii_lower_str(part.trim().clone())) } } }
+    let out: Vec<Field> = []
+    for f in fields { if !is_hop(f.name) && f.name != "content-length" && !named.contains(f.name) { out.push(f.clone()) } }
+    out
+}
+
+pub fn parse_request(rx: [u8]) -> Parsed<Request> {
+    let (lines, used) = match lines_of(rx) {
+        .More => return .More
+        .Refused(s) => return .Refused(s)
+        .Done { head, used } => (head.clone(), used)
+    }
+    let first = std.text.split(lines[0], " ")
+    if first.len() != 3 { return .Refused(400) }
+    if first[2] != "HTTP/1.1" && first[2] != "HTTP/1.0" { return .Refused(505) }
+    if !is_name(first[0]) { return .Refused(400) }
+    if !is_method(first[0]) { return .Refused(405) }
+    if first[1].len() > MAX_TARGET { return .Refused(414) }
+    if !is_target(first[1]) { return .Refused(400) }
+    let all = fields_of(lines) ?? return .Refused(400)
+    if count(all, "host") != 1 || count(all, "content-length") > 1 || count(all, "transfer-encoding") > 1 { return .Refused(400) }
+    let host = std.text.ascii_lower_str(field(all, "host") ?? "")
+    if !is_host(host) { return .Refused(400) }
+    let r = Request { method: first[0].clone(), target: first[1].clone(), host, old: first[2] == "HTTP/1.0" }
+    if field(all, "transfer-encoding") is .Some(te) {
+        // With a length as well, or in HTTP/1.0, two readers may disagree about the end.
+        if field(all, "content-length") is .Some(_) || r.old { return .Refused(400) }
+        if std.text.ascii_lower_str(te) != "chunked" { return .Refused(501) }
+        r.chunked = true
+        r.length = UNKNOWN
+    }
+    if field(all, "content-length") is .Some(n) { r.length = length_of(n) ?? return .Refused(400) }
+    r.expects_continue = std.text.ascii_lower_str(field(all, "expect") ?? "") == "100-continue"
+    r.upgrade = has_word(field(all, "connection") ?? "", "upgrade") && std.text.ascii_lower_str(field(all, "upgrade") ?? "") == "websocket"
+    if r.upgrade && (r.method != "GET" || r.length != 0 || r.old) { return .Refused(400) }
+    for f in end_to_end(all) { if f.name != "host" && f.name != "expect" { r.fields.push(f.clone()) } }
+    .Done { head: r, used }
+}
+
+/// Reads what the local server answers.
+pub fn parse_reply(rx: [u8]) -> Parsed<Reply> {
+    let (lines, used) = match lines_of(rx) {
+        .More => return .More
+        .Refused(s) => return .Refused(s)
+        .Done { head, used } => (head.clone(), used)
+    }
+    if lines[0].len() < 12 || !lines[0].starts_with("HTTP/1.") || lines[0].byte(8) != ' ' { return .Refused(502) }
+    let digits: str = std.bytes.to_str(std.bytes.of_str(lines[0])[9..12]) ?? return .Refused(502)
+    let status = length_of(digits) ?? return .Refused(502)
+    if status < 100 || status > 599 { return .Refused(502) }
+    let all = fields_of(lines) ?? return .Refused(502)
+    if count(all, "content-length") > 1 || count(all, "transfer-encoding") > 1 { return .Refused(502) }
+    let r = Reply { status: status.to_u16(), upgrade: status == 101 }
+    if field(all, "transfer-encoding") is .Some(te) {
+        if field(all, "content-length") is .Some(_) || std.text.ascii_lower_str(te) != "chunked" { return .Refused(502) }
+        r.chunked = true
+    }
+    if field(all, "content-length") is .Some(n) { r.length = .Some(length_of(n) ?? return .Refused(502)) }
+    r.fields = end_to_end(all)
+    .Done { head: r, used }
+}
+
+fn push_field(mut out: std.bytes.Bytes, name: str, value: str) {
+    out.push_str(name)
+    out.push_str(": ")
+    out.push_str(value)
+    out.push_str("\r\n")
+}
+
+/// Writes a request for the local server. The caller has checked every part.
+pub fn write_request(mut out: std.bytes.Bytes, r: Request) {
+    out.push_str("${r.method} ${r.target} HTTP/1.1\r\n")
+    push_field(mut out, "host", r.host)
+    for f in r.fields { push_field(mut out, f.name, f.value) }
+    if r.upgrade {
+        push_field(mut out, "connection", "Upgrade")
+        push_field(mut out, "upgrade", "websocket")
+    } else {
+        push_field(mut out, "connection", "close")
+        if r.length == UNKNOWN { push_field(mut out, "transfer-encoding", "chunked") }
+        else if r.length > 0 || (r.method != "GET" && r.method != "HEAD" && r.method != "OPTIONS") { push_field(mut out, "content-length", "${r.length}") }
+    }
+    out.push_str("\r\n")
+}
+
+/// Whether an answer has a body at all, whatever its fields say.
+pub fn has_body(method: str, status: u16) -> bool { method != "HEAD" && status >= 200 && status != 204 && status != 304 }
+
+/// Writes an answer for the outside. `chunks` says that the body follows in chunks.
+pub fn write_reply(mut out: std.bytes.Bytes, r: Reply, chunks: bool) {
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\n")
+    for f in r.fields { push_field(mut out, f.name, f.value) }
+    if r.upgrade {
+        push_field(mut out, "connection", "Upgrade")
+        push_field(mut out, "upgrade", "websocket")
+    } else {
+        push_field(mut out, "connection", "close")
+        if chunks { push_field(mut out, "transfer-encoding", "chunked") }
+        else if r.length is .Some(n) && r.status != 204 { push_field(mut out, "content-length", "$n") }
+    }
+    out.push_str("\r\n")
+}
+
+fn reason(status: u16) -> str {
+    match status {
+        101 => "Switching Protocols", 200 => "OK", 201 => "Created", 202 => "Accepted", 204 => "No Content", 206 => "Partial Content"
+        301 => "Moved Permanently", 302 => "Found", 304 => "Not Modified", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden", 404 => "Not Found"
+        405 => "Method Not Allowed", 408 => "Request Timeout", 409 => "Conflict", 413 => "Content Too Large", 414 => "URI Too Long", 421 => "Misdirected Request", 426 => "Upgrade Required"
+        429 => "Too Many Requests", 431 => "Request Header Fields Too Large", 500 => "Internal Server Error", 501 => "Not Implemented", 502 => "Bad Gateway"
+        503 => "Service Unavailable", 504 => "Gateway Timeout", 505 => "HTTP Version Not Supported"
+        _ => "Status"
+    }
+}
