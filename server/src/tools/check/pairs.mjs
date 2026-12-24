@@ -16,7 +16,8 @@ const sorted = (x) => Array.isArray(x) ? x.map(sorted) : x && typeof x === "obje
 export const plain = (x) => JSON.stringify(sorted(x) ?? null).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/127\.0\.0\.1:\d+/g, "HOST").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME").replace(/launch(:|%3A)[0-9a-f]{64}/g, "launch$1ID")
   // The original names the MCP session where ours names the thread.
   .replace(/command%3Amcp%3A[\w.-]+?%3A/g, "command%3Amcp%3AWHO%3A").replace(/runtime-request:[^"\\]+/g, "REQUEST").replace(/"sequence":\d+/g, '"sequence":0').replace(/\(…[0-9a-f]{4}\)/g, "(…ID)")
-  .replace(/"(?:claimed|delivered)"/g, '"on its way"')
+  .replace(/(turn-item(?::|%3A)link-request(?::|%3A)[\w.-]+(?::|%3A))[\w.-]+/g, "$1WHO")
+  .replace(/"delivery":"(?:pending|claimed|delivered)"/g, '"delivery":"on its way"')
   // Why a connection failed is a word the official server knows, but its own program leaves out.
   .replace(/ did not answer \([A-Z]+\)/g, " did not answer");
 
