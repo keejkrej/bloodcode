@@ -7,6 +7,7 @@ struct Fake {
     agent: str = ""
     /// When set, check the file before a fake manager would open it for append.
     boot_log: str = ""
+    restart_failures: u32 = 0
     /// Answers by the start of a command line: the exit code and what it prints.
     answers: Vec<(str, u8, str)> = []
 }
@@ -31,6 +32,10 @@ layer FakeManager(fake: std.sync.Shared<std.sync.Mutex<Fake>>): std.sys.Process 
         }
         let (code, text) = std.sync.Shared.with_mutex(fake, |mut f| -> (u8, str) {
             f.asked.push(line.clone())
+            if line.starts_with("systemctl --user restart ") && f.restart_failures > 0 {
+                f.restart_failures -= 1
+                return (5, "")
+            }
             if !loaded.is_empty() { f.agent = loaded.clone() }
             for (start, code, text) in f.answers { if line.starts_with(start) { return (code, text.clone()) } }
             if line.starts_with("launchctl print gui/") { return if f.agent.is_empty() { (113, "") } else { (0, f.agent.clone()) } }
@@ -296,6 +301,14 @@ test "install, restart and uninstall on systemd" {
             assert changes(fake).is_empty()
             assert std.sys.Fs.read_text(h.unit_path)?.contains("ExecStart=\"${h.base}/runtime/launcher-blood/bloodcode\" __service-launcher\n")
             assert h.status(.Some(one.version.clone())).current
+            let two = fake_build(root, "two")?
+            let log = std.sys.Fs.open(h.log_path(), .ReadNonBlockNoFollow)?
+            defer std.sys.Fs.close_quiet(move log)
+            std.os.fchmod(log.borrow().raw_fd(), 0o440)?
+            assert (try h.install(one, false)).is_err() && (try h.restart()).is_err()
+            assert (try h.install(two, false)).is_err()
+            assert changes(fake).is_empty() && t3.platform.has_mode(h.log_path(), 0o440)?
+            assert std.sys.Fs.stat_fd(log)?.file_id() == std.sys.Fs.lstat(h.log_path())?.file_id()
             std.sys.Fs.remove(h.log_path())?
             std.sys.Fs.symlink("$root/missing", h.log_path())?
             assert (try h.install(one, false)).is_err() && (try h.restart()).is_err()
@@ -310,7 +323,7 @@ test "install, restart and uninstall on systemd" {
             assert h.restart()? is .Queued
             assert changes(fake).contains("systemctl --user restart --no-block bloodcode.service")
             std.sys.Fs.remove(h.log_path())?
-            assert h.install(fake_build(root, "two")?, false)? is .Queued
+            assert h.install(two, false)? is .Queued
             let handoff = changes(fake)
             assert handoff.len() == 1 && handoff[0].starts_with("systemd-run --user --collect --quiet --property=UMask=0077 --property=StandardOutput=append:${h.log_path()} --property=StandardError=append:${h.log_path()} ")
             h.inside = false
@@ -411,6 +424,89 @@ test "only the exact previous systemd unit is eligible for upgrade" {
             let restart = changes(fake)
             assert restart.len() == 5 && restart[0] == "systemctl --user stop bloodcode.service" && restart[4] == "systemctl --user restart bloodcode.service"
             assert t3.platform.has_mode(h.log_path(), 0o600)?
+        } }
+    }
+}
+
+/// Reject just the final atomic replacement, after the temporary file was written.
+layer RefuseServiceRename(path: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        if to == path { fail std.sys.io(.Denied, to) }
+        std.sys.Fs.rename(from, to)?
+    }
+    ..
+}
+
+@tag("unix")
+test "a systemd migration keeps the running service until cutover and reports a failed recovery" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("migrate-systemd")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake { answers: [("loginctl show-user", 0, "yes\n"), ("systemctl --user is-enabled", 0, "enabled\n")] })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), NoTasks } {
+            let h = fake_host(root, false)
+            let one = fake_build(root, "first")?
+            let two = fake_build(root, "second")?
+            assert h.install(one, false)? is .Installed
+            let unit = std.sys.Fs.read_text(h.unit_path)?
+            let previous = std.text.replace(unit, "\nUMask=0077\n", "\n")
+            t3.config.write_atomic(h.unit_path, previous)?
+            let entry = launcher_entry(h.base)
+            answer(fake, "systemctl --user show ", 0, "LoadState=loaded\nFragmentPath=${h.unit_path}\nDropInPaths=\nNeedDaemonReload=no\nExecStart={ path=$entry ; argv[]=$entry $LAUNCHER_COMMAND ; status=0/0 }\n")
+            let _ = asked(fake)
+            provide { RefuseServiceRename(h.unit_path) } {
+                assert message_of(try h.install(two, false)).contains("service was not stopped")
+            }
+            assert changes(fake).is_empty() && std.sys.Fs.read_text(h.unit_path)? == previous
+            assert selected_version(h.base)? == one.version && h.launcher_current(one.version)
+            assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+
+            answer(fake, "systemctl --user daemon-reload", 1, "")
+            assert message_of(try h.install(two, false)).contains("service was not stopped")
+            assert changes(fake) == ["systemctl --user daemon-reload"]
+            assert std.sys.Fs.read_text(h.unit_path)? == unit && selected_version(h.base)? == one.version
+            answer(fake, "systemctl --user daemon-reload", 0, "")
+            provide { RefuseServiceRename(h.runtime("service-state.json")) } {
+                assert message_of(try h.install(two, false)).contains("Could not prepare")
+            }
+            assert changes(fake) == ["systemctl --user daemon-reload"]
+            assert selected_version(h.base)? == one.version && h.launcher_current(one.version)
+            assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+
+            // Both the launcher and the selection have changed by the time enable runs.
+            t3.config.write_atomic(h.runtime(".restart-pending"), "previous\n")?
+            answer(fake, "systemctl --user enable ", 1, "")
+            assert message_of(try h.install(two, false)).contains("enabling the service")
+            assert changes(fake) == ["systemctl --user daemon-reload", "systemctl --user enable bloodcode.service"]
+            assert selected_version(h.base)? == one.version && h.launcher_current(one.version)
+            assert std.sys.Fs.read_text(h.runtime(".restart-pending"))? == "previous\n"
+            std.sys.Fs.remove(h.runtime(".restart-pending"))?
+            answer(fake, "systemctl --user enable ", 0, "")
+
+            // Both the attempted start and recovery must use the masked unit.
+            for failures in [1u32, 2u32] {
+                t3.config.write_atomic(h.unit_path, previous)?
+                std.sync.Shared.with_mutex(fake, |mut f| { f.restart_failures = failures })
+                let message = message_of(try h.install(two, false))
+                assert message.contains("starting the service (exit code 5)")
+                assert message.contains("Recovery also failed") == (failures == 2)
+                assert message.contains("may be stopped") == (failures == 2)
+                let actions = changes(fake)
+                assert !actions.contains("systemctl --user stop bloodcode.service")
+                assert actions.filter({ s => s == "systemctl --user restart bloodcode.service" }).len() == 2
+                assert std.sys.Fs.read_text(h.unit_path)? == unit && selected_version(h.base)? == one.version
+                assert h.launcher_current(one.version) && !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+            }
+            // A legacy selection identifies an upgrade, but can never authorize a recovery start.
+            t3.config.write_atomic(h.unit_path, previous)?
+            t3.config.write_atomic(h.runtime("service-state.json"), state_text("0.1.17+blood.0123456789ab"))?
+            std.sync.Shared.with_mutex(fake, |mut f| { f.restart_failures = 1 })
+            assert message_of(try h.install(two, false)).contains("no verified previous launcher")
+            assert changes(fake).filter({ s => s == "systemctl --user restart bloodcode.service" }).len() == 1
+            assert selected_version(h.base)? == two.version && h.launcher_current(two.version)
+            assert std.sys.Fs.exists(h.runtime(".restart-pending"))?
+            assert h.install(two, false)? is .Updated && h.status(.Some(two.version.clone())).current
         } }
     }
 }

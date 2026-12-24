@@ -1,0 +1,87 @@
+/// A systemd restart is the cutover. Keep the existing process alive until then.
+namespace t3.cli
+
+struct PreviousService {
+    version: str
+    state: str
+    pending: Option<Vec<u8>>
+    running: bool
+    verified: bool
+}
+
+fn Host.same_unit(h: Host, text: str) -> bool needs { TaskHost, std.sys.Fs, std.sys.Process } {
+    h.unit_text() == .Some(text.clone()) && h.manager_matches(.Some(text.clone()))
+}
+
+/// Keep the new mask even on rollback. A different registration, selection or
+/// launcher may belong to a concurrent update and must not be overwritten.
+fn Host.restore_systemd(h: Host, old: PreviousService, unit: str, attempted: str, restart: bool)
+    needs { TaskHost, std.sys.Host } fails { Failed }
+{
+    if !old.verified { fail Failed { message: "There is no verified previous launcher and build to restore." } }
+    let bad = Failed { message: "Cannot safely restore the previous Bloodcode service files." }
+    if !h.same_unit(unit) { fail bad }
+    let previous = installed_program(h.base, old.version) ?? fail bad
+    let next = installed_program(h.base, attempted) ?? fail bad
+    check_launcher_files(h.base) catch { _ => fail bad }
+    let launcher = build_hash(launcher_entry(h.base), true) ?? fail bad
+    let receipt = build_text(t3.platform.join(launcher_dir(h.base), BUILD_DONE)) ?? fail bad
+    if launcher != previous && launcher != next { fail bad }
+    if receipt != launcher_receipt(previous) && receipt != launcher_receipt(next) { fail bad }
+    let state = build_text(h.runtime("service-state.json")) ?? fail bad
+    if state != old.state && state != state_text(attempted) { fail bad }
+    let marker = h.runtime(".restart-pending")
+    let pending = saved_file(marker) catch { _ => fail bad }
+    // The launcher removes the marker on start. Otherwise only our own marker may have replaced it.
+    if pending != old.pending && !(restart && pending is .None) && build_text(marker) != .Some("$attempted\n") { fail bad }
+    try {
+        if launcher != previous || receipt != launcher_receipt(previous) { publish_launcher_for(h.base, old.version)? }
+        if state != old.state { t3.config.write_atomic(h.runtime("service-state.json"), old.state)? }
+        if pending != old.pending { restore_file(marker, old.pending)? }
+    } catch { e => fail Failed { message: "Could not restore the previous Bloodcode service: ${describe(e)}" } }
+    if selected_version(h.base)? != old.version || !h.launcher_current(old.version) { fail bad }
+    if restart && old.running { h.run_steps(h.recover_steps())? }
+}
+
+fn Host.update_systemd(h: Host, before: ServiceStatus, version: str) needs { TaskHost, std.sys.Host } fails { Failed } {
+    let changed = Failed { message: "The service registration or selection changed. The service was not stopped." }
+    let original = h.unit_text() ?? fail changed
+    if !h.our_unit(original) || h.other_base(original) is .Some(_) { fail changed }
+    let state = build_text(h.runtime("service-state.json")) ?? fail changed
+    let selected = selected_version(h.base, true)?
+    if before.version != .Some(selected.clone()) { fail changed }
+    check_launcher_files(h.base) catch { _ => fail changed }
+    let old = PreviousService {
+        state, version: selected.clone(), verified: h.launcher_current(selected)
+        pending: saved_file(h.runtime(".restart-pending")) catch { _ => fail changed }
+        running: !before.problems.contains("service-stopped")
+    }
+    let unit = h.render(h.plan(version, original))
+    if !h.same_unit(original) { fail changed }
+    // Install and load the exact masked unit before touching the active selection.
+    // A failed atomic write leaves both the previous file and process in place.
+    if original != unit {
+        t3.config.write_atomic(h.unit_path, unit) catch { e => fail Failed { message: "Could not replace the systemd unit: ${describe(e)}. The service was not stopped." } }
+    }
+    h.run_steps(h.reload_steps()) catch { Failed { message, code } => {
+        fail Failed { message: "$message The service was not stopped. Check the user manager and reload its units before retrying.", code }
+    } }
+    if !h.same_unit(unit) || build_text(h.runtime("service-state.json")) != .Some(old.state.clone()) { fail changed }
+    let pending = saved_file(h.runtime(".restart-pending")) catch { _ => fail changed }
+    if pending != old.pending { fail changed }
+    let restarting = false
+    let done: Result<(), Failed> = try {
+        h.write_selection(version) catch { e => fail Failed { message: "Could not prepare the new service build: ${describe(e)}" } }
+        h.run_steps(h.prepare_steps(false))?
+        restarting = true
+        // This one manager command now covers shutdown as well as startup.
+        h.run_step(h.systemctl("starting the service", ["restart", wire.SYSTEMD_UNIT.clone()], false, STOP_SECONDS + STEP_SECONDS))?
+    }
+    if done is .Err(e) {
+        h.restore_systemd(old, unit, version, restarting) catch { Failed { message, .. } => {
+            let status = if restarting { "The service may be stopped." } else { "The service was not stopped." }
+            fail Failed { message: "${e.message} Recovery also failed. $message $status Check `bloodcode service status ${base_option(h.base)}` before retrying.", code: e.code }
+        } }
+        fail e
+    }
+}

@@ -54,8 +54,13 @@ relies on the user profile's access controls. Service files contain no relay cre
 
 On Linux, Bloodcode creates a missing `userdata/logs/boot-service.log` with mode 0600 before
 systemd opens it for append. The service and its temporary update job use `UMask=0077`.
-Run `bloodcode service install` to upgrade a previous unmodified unit before restarting it.
-Existing logs keep their contents and permissions.
+An existing log must be writable by its owner. Bloodcode leaves its permissions and contents
+in place when checking it.
+
+Run `bloodcode service install` to upgrade a previous unmodified Linux unit before restarting
+it. The CLI writes and reloads the updated unit while the old process keeps running. If the
+restart fails, it tries to restore the previous verified build and launcher under the new
+mask. It reports a second failure if it cannot complete recovery.
 
 With an older unit and a user manager using umask 0002, systemd could create the log with mode
 0664, causing the installer and CLI to refuse the home. For the default home, check the file
