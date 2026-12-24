@@ -65,6 +65,7 @@ fn Hub.admit(mut h: Hub, move saved: Saved, local: bool) {
 }
 
 fn Hub.drop_slot(mut h: Hub, i: u64) needs { std.sys.Net } {
+    if h.job_slots.contains(h.slots[i].n) && h.job.state is .Busy { h.end_job(.Failed("That machine is not in the list any more.")) }
     ring_raw(h.slots[i].wake)
     let _ = try h.slots.remove(i)
     let _ = try h.members.remove(i)
@@ -273,8 +274,8 @@ fn tell(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, what: str) needs { std.s
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { h[0].lost = .Some(what.clone()); h[0].news() })
 }
 
-fn Hub.begin_job(mut h: Hub) { h.admission = .None; h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy } }
-fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.admission = .None; h.job.state = state.clone(); h.news() }
+fn Hub.begin_job(mut h: Hub) { h.admission = .None; h.job_slots.clear(); h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy } }
+fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.admission = .None; h.job_slots.clear(); h.job.state = state.clone(); h.news() }
 
 /// Check queued UI orders as well as processed ones. A network reply must not race
 /// ahead of a cancellation while the keeper is waiting for the Keychain.
@@ -307,6 +308,7 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             h.begin_job()
             let i = h.by_id(machine) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             if h.slots[i].local { h.end_job(.Failed("This computer needs no address.")); return [] }
+            h.job_slots = [h.slots[i].n]
             h.chores.push(.Route { job: h.job.n, slot: h.slots[i].n, id: machine.clone(), address: address.clone(), sealed: h.slots[i].saved.sealed })
             h.news()
         }
@@ -365,12 +367,16 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             let i = h.by_id(from) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             let j = h.by_id(to) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             if i == j { h.end_job(.Failed("A machine cannot be linked to itself.")); return [] }
+            h.job_slots = [h.slots[i].n, h.slots[j].n]
             h.chores.push(.Join { job: h.job.n, from: h.slots[i].n, to: h.slots[j].n, access: access.clone() })
             h.news()
         }
         .ConnectMachine { through, id } => {
             h.begin_job()
             let i = h.by_id(through) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
+            let why = h.pair_refusal(h.job.n, .Some(h.slots[i].n), id)
+            if why != "" { h.end_job(.Failed(why)); return [] }
+            h.job_slots = [h.slots[i].n]
             h.news()
             h.slots[i].peer_request = .Some((h.job.n, .Pass(id.clone())))
             ring_raw(h.slots[i].wake)
@@ -379,6 +385,7 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             h.begin_job()
             let i = h.by_id(from) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             h.news()
+            h.job_slots = [h.slots[i].n]
             h.slots[i].peer_request = .Some((h.job.n, .Unlink(to.clone())))
             ring_raw(h.slots[i].wake)
         }
@@ -484,6 +491,11 @@ fn enlist(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, via: Option<
 fn Hub.pair_refusal(h: Hub, job: u64, via: Option<u64>, id: str) -> str {
     if !machine_id_ok(id) { return "The machine has an invalid ID." }
     if !h.job_current(job) || via is .Some(n) && h.slot(n) is .None { return "The connection request was cancelled." }
+    if via is .Some(_) {
+        if h.ledger.account.state is .Waiting { .. } || h.orders.any({ a => a is .SignIn { .. } }) ||
+            h.ledger.account.state is .SignedIn { .. } && !h.ledger.heard { return "Wait for your relay's machine list, then try again." }
+        if h.ledger.listed.any({ m => m.env == id }) { return "This machine is in your relay account. Use Reconnect." }
+    }
     let i = h.by_id(id) ?? return ""
     if h.slots[i].local { return "That is this computer. It is in the list already." }
     if h.slots[i].saved.account || h.recovering(i) { return "This machine is connected through your relay. Use Reconnect." }
@@ -517,20 +529,30 @@ fn commit_pair(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths
     let id = a.card.id.clone()
     let fenced = before.clone()
     let prior = before.machines.find_index(|s| s.id == id)
-    if prior is .Some(i) { fenced.machines[i].device = "" }
+    if prior is .Some(i) {
+        if !before.machines[i].has_session(previous) {
+            // A locked vault may still hold the old credential. Treating a failed read as
+            // absence would delete it when a user cancels the later replacement write.
+            previous = vault.load(paths, id, false, "", true) catch { e => {
+                finish(hub, .Failed("The previous session could not be read because ${e.why()}. Reconnect and try again."), a.job)
+                return
+            } }
+        }
+        fenced.machines[i].device = ""
+    }
     save_roster(paths, fenced) catch { std.sys.IoError { .. } => {
         finish(hub, .Failed("Could not save this machine. The previous connection is unchanged."), a.job)
         return
     } }
-    if prior is .Some(i) && previous is .None {
-        let kept = vault.load(paths, id, false) ?? .None
-        if before.machines[i].has_session(kept) { previous = kept }
-    }
     let current = std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].pair_refusal(a.job, a.via, id) == "")
     let why = ""
     if current { vault.save(paths, id, a.c, true) catch { e => why = e.why() } }
     let installed = std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| {
-        if !current || h[0].pair_refusal(a.job, a.via, id) != "" { return false }
+        let changed = h[0].pair_refusal(a.job, a.via, id)
+        if !current || changed != "" {
+            if h[0].job_current(a.job) { h[0].end_job(.Failed(if changed != "" { changed } else { "The connection request was cancelled." })) }
+            return false
+        }
         if !h[0].enlisted(a.card, a.url, a.c, false) { h[0].end_job(.Failed("Could not verify the new sign-in.")); return false }
         let i = h[0].by_id(id) ?? return false
         h[0].slots[i].pending = .None
@@ -636,10 +658,11 @@ fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, from: u64, to:
     let code = link_code(url, c, access)?
     let urls: Vec<str> = []
     for r in machine.routes { urls.push(r.url.clone()) }
-    if urls.len() == 0 { return }
+    if urls.len() == 0 { fail .Unreachable { why: "The machine has no usable address." } }
     let payload = link_payload(machine.id, machine.name, urls, code, access)
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
-        if !h[0].job_current(job) || h[0].slot(to) is .None { return }
+        if !h[0].job_current(job) { return }
+        if h[0].slot(to) is .None { h[0].end_job(.Failed("That machine is not in the list any more.")); return }
         let i = h[0].slot(from) ?? { h[0].end_job(.Failed("That machine is not in the list any more.")); return }
         h[0].slots[i].peer_request = .Some((job, .Link(payload.clone())))
         ring_raw(h[0].slots[i].wake)
