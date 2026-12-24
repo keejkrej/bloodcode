@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT home|add|tls|keychain|providers|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -11,7 +11,8 @@ import os from "node:os";
 import path from "node:path";
 import { fleet, startProbe } from "./fleet-machines.mjs";
 import { relay } from "./stand-in-relay.mjs";
-import { check, finish, pause, running, until } from "./test-server.mjs";
+import { check, finish, pause, running, startServer, until } from "./test-server.mjs";
+import { linkCode } from "../server/src/tools/check/far.mjs";
 
 const [probe, ours, official, first, part, pair = "official-official"] = process.argv.slice(2);
 // For `connect`: which server the link starts from, and which one it leads to.
@@ -39,8 +40,75 @@ const show = (run) => { fs.appendFileSync(path.join(root, "probe.log"), `${run.l
 const refusals = (run) => run.lines.filter((l) => l.startsWith("  refused: ")).map((l) => l.slice(11));
 const listed = (home) => JSON.parse(fs.readFileSync(path.join(home, "userdata/native-client-machines.json"), "utf8"));
 
+// An explicit URL and the owner's one-use peer grant are allowed on loopback. A
+// discovered loopback route for a machine picked from the UI must still be refused.
+function peer(name, binary, port, label, env = {}) {
+  const m = machine(name, binary, port, { environmentName: label });
+  m.start = async () => {
+    m.server = await startServer(binary, port, {
+      root: m.home, home: m.home, settings: JSON.parse(fs.readFileSync(path.join(m.home, "userdata/settings.json"))),
+      extra: { ...environment(m.home), T3CODE_NO_BROWSER: "1", BLOODCODE_NO_BROWSER: "1", ...env },
+    });
+  };
+  m.stop = () => m.server.stop();
+  m.link = async (target, url, access) => {
+    const pairingCode = await linkCode(target.url, target.server.token, access);
+    const result = await m.server.call("peerLinks.link", { url, access, pairingCode });
+    if (result._tag !== "Success") throw new Error("Explicit local link failed for " + label);
+    return true;
+  };
+  return m;
+}
+
 const local = homeOf("local");
 const parts = {
+  /** A relative app home must not be resolved twice when the backend changes directory. */
+  async home() {
+    const r = await drive(path.relative(root, local), base, ["count:1", "is:online", "error-free"]).done;
+    show(r);
+    check("desktop and backend share one absolute home", r.code === 0 &&
+      fs.existsSync(path.join(local, "userdata/statev2.sqlite")) && !fs.existsSync(path.join(local, path.basename(local))));
+    const other = path.join(root, ".t3");
+    fs.mkdirSync(other);
+    const unsafe = await drive("local/../.t3", base, ["is:online"]).done;
+    check("ambiguous app homes are rejected before the server starts", unsafe.code !== 0 &&
+      unsafe.lines.some((line) => line === "no client") && fs.readdirSync(other).length === 0);
+  },
+  /** A remote machine has a missing CLI and a signed-out CLI. Only its scan changes. */
+  async providers() {
+    const box = machine("providers", ours, base + 1);
+    const script = path.join(root, "provider.mjs"), signed = path.join(root, "signed");
+    fs.writeFileSync(script, `#!/usr/bin/env node
+import { existsSync } from "node:fs";
+import { createInterface } from "node:readline";
+if (process.argv.includes("--version")) { console.log("2.1.300"); process.exit(0); }
+for await (const line of createInterface({ input: process.stdin })) {
+  const { request_id, request } = JSON.parse(line);
+  if (request?.subtype !== "initialize") process.exit(2);
+  const account = existsSync(${JSON.stringify(signed)}) ? { tokenSource: "claude.ai" } : { tokenSource: "none", apiKeySource: "none" };
+  console.log(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id, response: { account, commands: [], models: [] } } }));
+  break;
+}
+`, { mode: 0o700 });
+    const settings = { providerInstances: {
+      codex: { driver: "codex", enabled: true, config: { binaryPath: path.join(root, "intentionally-missing") } },
+      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: script } },
+    } };
+    fs.writeFileSync(path.join(box.home, "userdata/settings.json"), JSON.stringify(settings));
+    const wire = await tap(base + 2, base + 1);
+    try {
+      await box.start();
+      const r = await drive(local, base, ["count:1", "is:online", "provider:codex disabled", "provider:claudeAgent ready",
+        `pair:http://127.0.0.1:${base + 2} ${await box.code()}`, "job", "count:2", "on:1", "is:online",
+        "provider:codex missing", "provider:claudeAgent signed-out", "wait:289", "rescan", "provider:claudeAgent ready",
+        "provider:codex missing", "on:0", "provider:codex disabled", "provider:claudeAgent ready", "error-free"],
+      { on: { "wait:289": () => fs.writeFileSync(signed, "yes") } }).done;
+      show(r);
+      check("provider installation, login and readiness belong to each machine", r.code === 0 && fs.existsSync(signed));
+      check("the selected remote server receives one fresh provider scan",
+        wire.calls.filter((c) => c.tag === "server.refreshProviders" && c.payload.fresh).length === 1);
+    } finally { wire.close(); await box.stop(); }
+  },
   /** Adding machines, by every kind of address, and what is refused. */
   async add() {
     const box = machine("box", ours, base + 1), hub = machine("hub", official, base + 2);
@@ -96,15 +164,22 @@ const parts = {
     // What a server that never heard of TLS 1.3 may do: go on with TLS 1.2, unasked.
     const picks = Buffer.concat([Buffer.from([0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3]), Buffer.alloc(32, 7), Buffer.from([0, 0x13, 1, 0])]);
     const deaf = await parrot(base + 5, picks);
+    const good = await proxy("127.0.0.1", base + 6, box.port, cert);
     const code = await box.code();
-    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]), "count:1"], { pem: ca.pem }).done;
+    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]),
+      "count:1", `pair:https://localhost:${base + 6} ${code}`, "job", "count:2", "on:1", "is:online"], { pem: ca.pem }).done;
     show(r);
     const why = refusals(r);
-    check("a server that says TLS 1.2 is all it has", /only offers older/.test(why[0] ?? "") && old.bytes === 0, why[0]);
-    check("a server that finds nothing it knows", /may be too old/.test(why[1] ?? ""), why[1]);
-    check("a port without encryption", /does not speak https/.test(why[2] ?? ""), why[2]);
-    check("a server that goes on with TLS 1.2", /only offers older/.test(why[3] ?? ""), why[3]);
-    [old, older, plain, deaf].forEach((p) => p.close());
+    const protocol = /No encrypted connection could be made/;
+    const version = /needs to offer TLS 1\.3/;
+    check("a TLS 1.2-only server receives no application data", version.test(why[0] ?? "") && old.bytes === 0, why[0]);
+    check("an ambiguous handshake failure gives an encryption error", protocol.test(why[1] ?? ""), why[1]);
+    check("a plaintext HTTP port gives an encryption error", protocol.test(why[2] ?? ""), why[2]);
+    check("an unsolicited TLS 1.2 handshake fails", version.test(why[3] ?? "") || protocol.test(why[3] ?? ""), why[3]);
+    check("all four attempts failed before pairing and the same code still works over TLS 1.3",
+      r.code === 0 && why.length === 4 && good.bytes > 0 && listed(local).machines.length === 1 &&
+      [older, plain, deaf].every((p) => p.clientHello && !p.applicationData));
+    [old, older, plain, deaf, good].forEach((p) => p.close());
     await box.stop();
   },
   /** Sessions kept in a stand-in for the Keychain that refuses, is locked, or fails. */
@@ -137,6 +212,14 @@ const parts = {
     set(0);
     r = await go("count:4", "on:3", "is:signin", ...both, "keychain:-128", "forget", "count:3", "error");
     check("after that it wants a code; one whose session cannot be deleted is removed, with a hint", r.code === 0 && r.lines.some((l) => /error: .*Revoke it on that machine/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    set(0);
+    const before = listed(local).machines[0];
+    const saved = () => fs.readFileSync(path.join(keychain, "item-" + before.id));
+    const previous = saved();
+    fs.writeFileSync(path.join(keychain, "hold-write"), before.id);
+    r = await go("count:3", "on:1", "is:online", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "cancel-writing", "is:online");
+    check("cancelling during a Keychain write restores the previous approved pairing", r.code === 0 &&
+      previous.equals(saved()) && listed(local).machines[0].device === before.device);
     set(0);
     r = await go("count:3", "on:1", "is:online", "keychain:-128", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", "error", "is:online");
     check("a refused replacement works for this launch only", r.code === 0 && r.lines.some((l) => /error: .*only until this app quits/.test(l)));
@@ -197,43 +280,39 @@ const parts = {
     check("its thread stayed in the list meanwhile", /threads=1 OLD$/.test(m[2] ?? ""), m[2]);
     await Promise.all([box.stop(), hub.stop()]);
   },
-  /** Links between machines, where the official server has them. */
+  /** An owner link can be seen and removed. An untrusted loopback route cannot recreate it. */
   async links() {
-    // A server refuses to link to a loopback address, where anything could answer. Written as an
-    // IPv6 address, loopback gets past that, and only here, where "two" is known to answer.
-    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca);
-    const trust = { NODE_EXTRA_CA_CERTS: ca.pem };
-    const one = machine("one", official, base + 1, { environmentName: "One" }, trust), two = machine("two", official, base + 2, { environmentName: "Two" }), box = machine("box", ours, base + 3);
-    await Promise.all([one.start(), two.start(), box.start()]);
-    const far = await proxy("127.0.0.1", base + 4, two.port, cert);
-    const r = await drive(local, base, [
-      "count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", `pair:https://[::ffff:7f00:1]:${base + 4} ${await two.code()}`, "job", `pair:${box.url} ${await box.code()}`, "job", "count:4",
-      "on:3", "is:online", "on:2", "is:online", "on:1", "is:online", "machines", "link:2 approval-required", "job", "linked:2", "machines", "unlink:2", "job", "wait:500", "machines", "link:3 read-only", "badjob",
-    ], { pem: ca.pem }).done;
-    show(r);
-    const m = machines(r), why = refusals(r);
-    check("the probe came to its end", r.code === 0);
-    check("the official server says it can be linked, ours says it cannot", /links=(Links\.)?Ready/.test(m[1] ?? "") && /links=(Links\.)?Unsupported/.test(m[3] ?? ""), m.slice(0, 4));
-    check("a link is made and seen", /may use Two approval-required/.test(m[5] ?? ""), m[5]);
-    check("and taken away again", m[9] && !/may use/.test(m[9]), m[9]);
-    check("our own server refuses a link with a reason", /does not support/.test(why.at(-1) ?? ""), why);
-    far.close();
-    await Promise.all([one.stop(), two.stop(), box.stop()]);
+    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1", ca);
+    const one = peer("one", ours, base + 1, "One", { NODE_EXTRA_CA_CERTS: ca.pem }), two = peer("two", ours, base + 2, "Two");
+    await Promise.all([one.start(), two.start()]);
+    const at = `https://127.0.0.1:${base + 4}`, far = await proxy("127.0.0.1", base + 4, two.port, cert);
+    try {
+      await one.link(two, at, "approval-required");
+      const r = await drive(local, base, [
+        "count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", `pair:${at} ${await two.code()}`, "job", "count:3",
+        "on:2", "is:online", "on:1", "is:online", "linked:2", "machines", "unlink:2", "job", "wait:500", "machines",
+        "link:2 approval-required", "badjob", "machines",
+      ], { pem: ca.pem }).done;
+      show(r);
+      const m = machines(r), why = refusals(r);
+      check("a link made with an explicit local URL is visible", /may use Two approval-required/.test(m[1] ?? ""), m[1]);
+      check("unlink removes it", m[4] && !/may use/.test(m[4]), m[4]);
+      check("selecting a loopback route from the machine list is refused", r.code === 0 && /is this machine/.test(why.at(-1) ?? "") && !/may use/.test(m[7] ?? ""), why);
+    } finally {
+      far.close();
+      await Promise.all([one.stop(), two.stop()]);
+    }
   },
   /** Getting into a machine through another one that is linked to it, and every way that ends. */
   async connect() {
-    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca), trust = { NODE_EXTRA_CA_CERTS: ca.pem };
-    const one = machine("one", via, base + 1, { environmentName: "One" }, trust), two = machine("two", to, base + 2, { environmentName: "Two" });
+    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1", ca);
+    const one = peer("one", via, base + 1, "One", { NODE_EXTRA_CA_CERTS: ca.pem }), two = peer("two", to, base + 2, "Two");
     await Promise.all([one.start(), two.start()]);
-    // See `links` for why the address is written like this.
-    const at = `https://[::ffff:7f00:1]:${base + 3}`, far = await proxy("127.0.0.1", base + 3, two.port, cert);
+    const at = `https://127.0.0.1:${base + 3}`, far = await proxy("127.0.0.1", base + 3, two.port, cert);
     const id = (await (await fetch(`${two.url}/.well-known/t3/environment`)).json()).environmentId;
-    // The client that makes the links is another one, so that this one has never seen the second machine.
-    const maker = homeOf("maker"), make = async (access) => { const r = await drive(maker, base + 4, ["count:3", "on:2", "is:online", "on:1", "is:online", `link:2 ${access}`, "job", "linked:2"], { pem: ca.pem }).done; show(r); return r.code === 0; };
-    const cut = async () => { const r = await drive(maker, base + 4, ["count:3", "on:1", "is:online", "linked:2", "unlink:2", "job"], { pem: ca.pem }).done; show(r); return r.code === 0; };
-    const first = await drive(maker, base + 4, ["count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", `pair:${at} ${await two.code()}`, "job", "count:3"], { pem: ca.pem }).done;
-    show(first);
-    check("the machines are ready to be linked", first.code === 0 && await make("approval-required"));
+    const make = (access) => one.link(two, at, access);
+    const cut = async () => (await one.server.call("peerLinks.unlink", { environmentId: id }))._tag === "Success";
+    check("the machines are ready to be linked", await make("approval-required"));
     let r = await drive(local, base, ["count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", "count:2", "on:1", "is:online", "wait:1500", "machines", `connect:${id}`, "badjob", "count:2"], { pem: ca.pem }).done;
     show(r);
     check("the link shows when it ends", new RegExp(`may use Two approval-required .* until ${String(Date.now() + 30 * 86400000).slice(0, 5)}`).test(machines(r)[1] ?? ""), machines(r)[1]);
@@ -243,9 +322,9 @@ const parts = {
     const wrong = async () => { far.close(); const p = await proxy("127.0.0.1", base + 3, one.port, cert); return p; };
     r = await drive(local, base, ["count:2", "on:1", "is:online", "wait:1500", `connect:${id}`, "job", "count:3", "on:2", "is:online", "machines"], { pem: ca.pem }).done;
     show(r);
-    check("with full access one step is enough", r.code === 0 && /\[::ffff:7f00:1\].*ACTIVE/.test(machines(r)[2] ?? ""), machines(r));
+    check("with full access one step is enough", r.code === 0 && machines(r)[2]?.includes(at) && /ACTIVE/.test(machines(r)[2]), machines(r));
     const sessions = JSON.parse(execFileSync(to, ["auth", "session", "list", "--base-dir", two.home, "--json"], { env: environment(two.home), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
-    check("the machine lists the session under both names", JSON.stringify(sessions).includes("via One"), JSON.stringify(sessions).slice(0, 600));
+    check("the machine lists the session under both names", JSON.stringify(sessions).includes("via One"));
     // The link ends; the session made through it does not.
     check("the link is taken away", await cut());
     r = await drive(local, base, ["count:3", "on:2", "is:online", "wait:800", "on:1", "is:online", "wait:1000", `connect:${id}`, "badjob", "on:2", "is:online", "forget", "count:2"], { pem: ca.pem }).done;
@@ -274,16 +353,16 @@ const parts = {
   },
   /** A machine's address leads nowhere any more, or its tunnel answers for it, as Cloudflare does. */
   async moved() {
-    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca), trust = { NODE_EXTRA_CA_CERTS: ca.pem };
-    const one = machine("one", via, base + 1, { environmentName: "One" }, trust), two = machine("two", to, base + 2, { environmentName: "Two" });
+    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1", ca);
+    const one = peer("one", via, base + 1, "One", { NODE_EXTRA_CA_CERTS: ca.pem }), two = peer("two", to, base + 2, "Two");
     await Promise.all([one.start(), two.start()]);
     const doors = [await proxy("127.0.0.1", base + 3, one.port, cert), await proxy("127.0.0.1", base + 4, two.port, cert)];
-    // See `links` for why they are written like this.
-    [one.at, two.at] = [3, 4].map((n) => `https://[::ffff:7f00:1]:${base + n}`);
-    let r = await drive(local, base, ["count:1", "is:online", `pair:${one.at} ${await one.code()}`, "job", `pair:${two.at} ${await two.code()}`, "job", "count:3", "on:2", "is:online", "on:1", "is:online", "link:2 full-access", "job", "linked:2"], { pem: ca.pem }).done;
+    [one.at, two.at] = [3, 4].map((n) => `https://127.0.0.1:${base + n}`);
+    await one.link(two, two.at, "full-access");
+    let r = await drive(local, base, ["count:1", "is:online", `pair:${one.at} ${await one.code()}`, "job", `pair:${two.at} ${await two.code()}`, "job", "count:3", "on:2", "is:online", "on:1", "is:online", "linked:2"], { pem: ca.pem }).done;
     show(r);
     check("two machines are there, one linked to the other", r.code === 0);
-    const list = path.join(local, "userdata/native-client-machines.json"), saved = JSON.parse(fs.readFileSync(list, "utf8")), two2 = saved.machines[1], dead = `https://[::ffff:7f00:1]:${base + 5}`;
+    const list = path.join(local, "userdata/native-client-machines.json"), saved = JSON.parse(fs.readFileSync(list, "utf8")), two2 = saved.machines[1], dead = `https://127.0.0.1:${base + 5}`;
     Object.assign(two2, { urls: [dead], last: dead });
     fs.writeFileSync(list, JSON.stringify(saved));
     const off = await proxy("127.0.0.1", base + 5, base + 6, cert), page = http.createServer((_, res) => { res.writeHead(page.status, { "content-type": page.status === 530 ? "text/plain" : "text/html" }); res.end(page.status === 530 ? "error code: 1033" : "<html>Forbidden</html>"); });
@@ -348,6 +427,21 @@ const parts = {
 
     d = await go(["count:1", "signed-out", "sign-in:", "page", "wait:109", "signed-in", "count:4", "wait:500", "sign-out", "signed-out", "count:1", "wait:800", "error-free", "account"], { "wait:109": () => press() });
     check("signing out takes the machines and all sessions away, and the relay hears it", d.code === 0 && files().length === 0 && r.left === 1, [files(), r.left]);
+    d = await go(["count:1", "is:online", `pair:${all[0].url} ${await all[0].code()}`, "job", "count:2", "on:1", "is:online"]);
+    const manual = listed(local).machines[0];
+    if (d.code !== 0 || !manual || !all[0].endSessions()) throw new Error("Missing isolated manual session");
+    d = await go(["count:2", "on:1", "is:signin", "sign-in:", "page", "wait:110", "signed-in", "count:4", "on:1", "is:online", "machines"],
+      { "wait:110": () => press() });
+    const owner = listed(local).machines.find((m) => m.id === manual.id);
+    check("an expired pairing is restored by the owner account without reusing its routes or key",
+      d.code === 0 && owner?.account && owner.device !== manual.device && owner.urls.length === 1 && owner.urls[0] === r.machines[0].url);
+    r.down = true;
+    d = await go(["count:4", "no-relay", "sign-out", "signed-out", "count:1", "error"]);
+    check("sign-out reports an unreachable relay but clears every local grant", d.code === 0 && files().length === 0 &&
+      d.lines.some((l) => l.includes("your relay could not be told")) && r.left === 1);
+    r.down = false;
+    d = await go(["count:1", "signed-out", "error-free"]);
+    check("offline sign-out also survives restart", d.code === 0 && listed(local).machines.length === 0);
     check("no code or token was ever shown", !/"(token|code)"|token=|eyJ/.test(fs.readFileSync(path.join(root, "probe.log"), "utf8")));
     r.close();
     doors.forEach((x) => x.close());

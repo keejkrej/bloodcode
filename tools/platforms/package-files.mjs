@@ -1,7 +1,7 @@
 // Reject unexpected files (including links) before packaging, signing or reusing a build.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -128,17 +128,39 @@ function serverPackage(dir, target) {
   writeFileSync(join(dirname(dir), "SHA256SUMS"), sums.join("\n") + "\n", { flag: "wx" });
 }
 
+// The installer is executable content outside the payload's SHA256SUMS. Check it
+// before and after archiving, and again before running any installation rehearsal.
+function installer(dir, target, stage) {
+  requireOk(["linux-x64", "linux-arm64", "windows-x64"].includes(target), "unknown installer target");
+  const windows = target === "windows-x64";
+  const name = windows ? "install.ps1" : "install.sh";
+  const original = regular(join(root, "tools/platforms"), name);
+  if (stage) {
+    entries(dir, ["SHA256SUMS", "payload"]);
+    copyFileSync(original, join(dir, name), constants.COPYFILE_EXCL);
+  }
+  entries(dir, ["SHA256SUMS", "payload", name]);
+  regular(dir, "SHA256SUMS");
+  requireOk(lstatSync(join(dir, "payload")).isDirectory(), "linked payload directory");
+  const file = regular(dir, name);
+  requireOk(readFileSync(file).equals(readFileSync(original)), "installer differs from the checked source");
+  if (!windows) requireOk((lstatSync(file).mode & 0o100) !== 0, "installer is not executable");
+  scanFile(file);
+}
+
+function scanFile(path) {
+  const needles = [realpathSync(root), homedir(), "/.t3/worktrees/", "-----BEGIN PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"];
+  const bytes = readFileSync(path);
+  requireOk(!needles.some((s) => s.length > 1 && bytes.includes(s)), "private build path or key marker in " + path);
+}
+
 // Build inputs may embed absolute paths even when the file list is correct.
 function scan(dir) {
-  const needles = [realpathSync(root), homedir(), "/.t3/worktrees/", "-----BEGIN PRIVATE KEY-----", "-----BEGIN OPENSSH PRIVATE KEY-----"];
   for (const name of readdirSync(dir)) {
     const path = join(dir, name);
     const kind = lstatSync(path);
     if (kind.isDirectory()) scan(path);
-    if (kind.isFile()) {
-      const bytes = readFileSync(path);
-      requireOk(!needles.some((s) => s.length > 1 && bytes.includes(s)), "private build path or key marker in " + name);
-    }
+    if (kind.isFile()) scanFile(path);
   }
 }
 
@@ -148,8 +170,9 @@ try {
   else if (kind === "origin") checkOrigin(path);
   else if (kind === "app") { checkApp(path, option); scan(path); }
   else if (kind === "server") serverPackage(path, option);
+  else if (kind === "stage-installer" || kind === "installer") installer(path, option, kind === "stage-installer");
   else if (kind === "client") { checkClient(path); scan(path); }
-  else throw new Error("expected app, client, notices, origin or server");
+  else throw new Error("expected app, client, notices, origin, installer, stage-installer or server");
 } catch (error) {
   console.error("package:", error.message);
   process.exitCode = 1;

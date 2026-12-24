@@ -297,7 +297,7 @@ async function service() {
   fs.mkdirSync(bin);
   // PATH holds only this folder, so a command without a stand-in is not found instead of being the real one.
   for (const name of ["systemctl", "loginctl", "busctl", "systemd-run"]) {
-    const say = name === "loginctl" ? "echo yes" : name === "systemctl" ? 'case "$*" in *is-enabled*) echo enabled ;; *is-active*) echo active ;; esac' : name === "busctl" ? "exit 1" : ":";
+    const say = name === "loginctl" ? "echo yes" : name === "systemctl" ? 'case "$*" in *" show "*) echo LoadState=not-found ;; *is-enabled*) echo enabled ;; *is-active*) echo active ;; esac' : name === "busctl" ? "exit 1" : ":";
     fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${asked}'\n${say}\n`, { mode: 0o755 });
   }
   const env = {

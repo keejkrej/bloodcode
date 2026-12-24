@@ -90,7 +90,7 @@ function upgrade(socket, head, replies) {
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
   socket.write(Buffer.concat([
     Buffer.from('HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n'),
-    Buffer.from('\x01\x03wel\x89\x01p\x80\x04come', 'latin1'),
+    Buffer.from('\x01\x03wel\x89\x01p\x80\x04come\x81\x05ready', 'latin1'),
   ]))
   let bytes = Buffer.alloc(0)
   socket.on('data', data => {

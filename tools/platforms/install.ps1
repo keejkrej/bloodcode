@@ -13,8 +13,67 @@ function Assert-BloodcodePath([string]$Path) {
   $item = Get-Item -LiteralPath $Path -Force
   if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a linked path.' }
 }
-if (-not (Test-Path -LiteralPath $base)) { [IO.Directory]::CreateDirectory($base) | Out-Null }
-Assert-BloodcodePath $base
+$onWindows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
+if ($onWindows) {
+  $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+  try { $owner = $identity.User } finally { $identity.Dispose() }
+  $trusted = @($owner.Value, 'S-1-5-18', 'S-1-5-32-544') # user, Local System, local Administrators
+}
+
+function Assert-BloodcodeDirectory([string]$Path) {
+  Assert-BloodcodePath $Path
+  if (-not (Test-Path -LiteralPath $Path -PathType Container)) { throw 'Expected a Bloodcode directory.' }
+  if (-not $onWindows) { return }
+  $acl = Get-Acl -LiteralPath $Path
+  $sid = [Security.Principal.SecurityIdentifier]
+  if ($acl.GetOwner($sid).Value -ne $owner.Value) { throw 'Bloodcode directory belongs to another account.' }
+  $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
+  if ($null -eq $descriptor.DiscretionaryAcl) { throw 'Bloodcode directory has unrestricted access.' }
+  $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
+  foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
+    if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $trusted) { continue }
+    # Include inheritance-only rules, which may expose a key or database created later.
+    # GenericAll and GenericWrite may still be present on an inheritable rule.
+    $rights = [int]$rule.FileSystemRights
+    if (($rights -band [int]$write) -or ($rights -band 0x50000000)) {
+      throw 'Bloodcode directory grants write access to another account.'
+    }
+    if ($Path -ne $dest -and (($rights -band [int][Security.AccessControl.FileSystemRights]::Read) -or
+        ($rights -band 0x80000000))) {
+      throw 'Bloodcode directory grants read access to another account.'
+    }
+  }
+}
+
+function New-BloodcodeDirectory([string]$Path) {
+  if (-not (Test-Path -LiteralPath $Path)) {
+    if ($onWindows) {
+      # Apply a protected ACL at creation. Never replace permissions on existing folders.
+      $acl = [Security.AccessControl.DirectorySecurity]::new()
+      $acl.SetOwner($owner)
+      $acl.SetAccessRuleProtection($true, $false)
+      foreach ($value in $trusted) {
+        $sid = [Security.Principal.SecurityIdentifier]::new($value)
+        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          $sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+      }
+      if ($PSVersionTable.PSEdition -eq 'Desktop') {
+        [IO.Directory]::CreateDirectory($Path, $acl) | Out-Null
+      } else {
+        [IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path) | Out-Null
+      }
+    } else {
+      [IO.Directory]::CreateDirectory($Path) | Out-Null
+    }
+  }
+  Assert-BloodcodeDirectory $Path
+}
+
+New-BloodcodeDirectory $base
+foreach ($relative in @('bin', 'runtime', 'userdata', 'userdata/secrets')) {
+  $existing = Join-Path $base $relative
+  if (Test-Path -LiteralPath $existing) { Assert-BloodcodeDirectory $existing }
+}
 Assert-BloodcodePath $payload
 Assert-BloodcodePath $manifest
 $lock = Join-Path $base '.install-lock'
@@ -23,6 +82,7 @@ $work = Join-Path $base ('.install.' + [Guid]::NewGuid().ToString('N'))
 $staged = Join-Path $work 'new'
 $previous = Join-Path $work 'previous'
 try {
+  New-BloodcodeDirectory $work
   [IO.Directory]::CreateDirectory($staged) | Out-Null
   $count = 0
   foreach ($line in Get-Content -LiteralPath $manifest -Encoding ASCII) {
@@ -46,7 +106,7 @@ try {
       -not (Test-Path -LiteralPath (Join-Path $staged 'client/index.html') -PathType Leaf)) { throw 'Incomplete installation.' }
   [IO.File]::WriteAllText((Join-Path $staged $marker), 'Bloodcode server')
   if (Test-Path -LiteralPath $dest) {
-    Assert-BloodcodePath $dest
+    Assert-BloodcodeDirectory $dest
     $receipt = Join-Path $dest $marker
     Assert-BloodcodePath $receipt
     if ([IO.File]::ReadAllText($receipt) -cne 'Bloodcode server') { throw 'bin is not a Bloodcode installation.' }

@@ -3,9 +3,10 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 const archive = realpathSync(process.argv[2]);
 const sha = (file) => createHash("sha256").update(readFileSync(file)).digest("hex");
@@ -33,6 +34,21 @@ const install = (shouldPass) => {
 try {
   if (windows) execFileSync("unzip", ["-q", archive, "-d", work]);
   else execFileSync("tar", ["-xzf", archive, "-C", work]);
+  const validate = () => execFileSync(process.execPath, [
+    fileURLToPath(new URL("./package-files.mjs", import.meta.url)), "installer", source, folder.slice("bloodcode-".length),
+  ], { stdio: "pipe" });
+  validate();
+  const script = join(source, windows ? "install.ps1" : "install.sh");
+  const original = join(work, "checked-installer");
+  renameSync(script, original);
+  writeFileSync(script, "changed", { mode: 0o700 });
+  assert.throws(validate, /installer differs/);
+  rmSync(script);
+  symlinkSync(original, script);
+  assert.throws(validate, /regular, unlinked/);
+  rmSync(script);
+  renameSync(original, script);
+  validate();
   mkdirSync(t3, { recursive: true });
   writeFileSync(marker, "original");
   symlinkSync(t3, base);
@@ -48,7 +64,15 @@ try {
   const expected = sha(join(payload, program));
   assert.equal(sha(join(bin, program)), expected);
   if (!windows) for (const dir of [base, bin, join(bin, program)]) assert.equal(lstatSync(dir).mode & 0o777, 0o700);
-  for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir));
+  for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir), { mode: 0o700 });
+  if (!windows) for (const dir of [base, bin, join(base, "userdata"), join(base, "runtime")]) {
+    for (const mode of [0o720, 0o775]) {
+      chmodSync(dir, mode);
+      install(false);
+      assert.equal(lstatSync(dir).mode & 0o777, mode);
+    }
+    chmodSync(dir, 0o700);
+  }
   for (const name of ["userdata/settings.json", "runtime/unchanged", "service.env"]) writeFileSync(join(base, name), "keep");
   writeFileSync(join(bin, "from-previous-version"), "old");
   install(true);

@@ -12,6 +12,7 @@ export function keep(blob, name) {
   return [path, plain]
 }
 export const file = (path) => held.get(path)
+export const clear = () => held.clear()
 
 /** The picture as a square of straight RGBA, cut to fill it; none when it is no picture. */
 export async function thumbnail(path, side) {

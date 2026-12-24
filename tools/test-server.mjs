@@ -1,6 +1,7 @@
 // Runs a server on a home of its own in a temporary folder, and talks to it as a client does.
 // Used by the checks beside it.
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
@@ -305,4 +306,28 @@ export async function startServer(binary, port, { root, home, settings, marks = 
       if (how === "still running") child.kill("SIGKILL");
     },
   };
+}
+
+/** Stage a synthetic service release. Compute the build ID independently of the launcher. */
+export function stageServiceBuild(runtime, release, binary, client) {
+  const digest = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const hash = createHash("sha256").update(`bloodcode-build-v1\0${release}\0${digest(binary)}\0`);
+  const names = fs.readdirSync(client, { recursive: true })
+    .map((name) => name.split(path.sep).join("/"))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  for (const name of names) {
+    const file = path.join(client, name);
+    const info = fs.lstatSync(file);
+    if (info.isDirectory()) continue;
+    if (!info.isFile() || info.nlink !== 1) throw new Error("Expected an unlinked client file");
+    hash.update(`${name}\0${digest(file)}\0`);
+  }
+  const version = `${release}+blood.${hash.digest("hex")}`;
+  const dir = path.join(runtime, "versions", version);
+  const program = path.join(dir, windows ? "bloodcode.exe" : "bloodcode");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(binary, program, fs.constants.COPYFILE_EXCL);
+  fs.cpSync(client, path.join(dir, "client"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".install-complete"), version + "\n", { flag: "wx" });
+  return { version, program };
 }

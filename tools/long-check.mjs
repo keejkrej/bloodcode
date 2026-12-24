@@ -9,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fleet, startProbe } from "./fleet-machines.mjs";
+import { fleet, largeFile, startProbe } from "./fleet-machines.mjs";
 import { copyLongHome, threadId } from "./long-home.mjs";
 import { check, finish, startServer, until } from "./test-server.mjs";
 
@@ -33,7 +33,9 @@ if (part === "burst") {
     assert.equal(expected.length, 60, "burst needs a synthetic 60-message run");
   } finally { db.close(); }
 }
-const far = await startServer(official, base + 1, setup);
+const far = await startServer(official, base + 1, {
+  ...setup, extra: { ...environment(setup.home), ...setup.extra, T3CODE_NO_BROWSER: "1", BLOODCODE_NO_BROWSER: "1" },
+});
 const line = await slow(base + 2, base + 1, Number(ms), Number(mbit));
 const pair = JSON.parse(execFileSync(official, ["auth", "pairing", "create", "--base-dir", setup.home, "--json"],
   { env: { ...environment(setup.home), ...setup.extra }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
@@ -97,13 +99,12 @@ if (part === "work") {
   console.log(`     says after ${took.join(" ")} ms`);
 }
 if (part === "files") {
-  // As large as what people really copy.
-  const big = path.join(setup.repo, "large.dmg"), size = 60 * 1024 * 1024, to = path.join(root, "large.dmg"), small = path.join(root, "notes.md");
-  if (!fs.existsSync(big) || fs.statSync(big).size !== size) { const f = fs.openSync(big, "w"); for (let i = 0; i < 60; i++) { const b = Buffer.alloc(1024 * 1024); for (let k = 0; k < b.length; k += 4) b.writeUInt32LE((i * 1048576 + k) * 2654435761 % 4294967296, k); fs.writeSync(f, b); } fs.closeSync(f); }
+  const big = largeFile(setup.repo), to = path.join(root, "large.dmg"), small = path.join(root, "notes.md");
   const hash = (f) => createHash("sha256").update(fs.readFileSync(f)).digest("hex");
+  const expected = hash(big);
   const r = await drive([...start, `thread:${threadId}`, "shown", `download:${big} ${to}`, "wait:1000", `download:${setup.files[0]} ${small}`, `picture:${setup.files[1]}`, "pictured", "send:SAY still here", "wait:3000", "downloaded", `download:${path.join(setup.repo, "nothing.bin")} ${path.join(root, "nothing.bin")}`, "wait:600", "downloaded"]);
   const got = said(r, "download");
-  check("a file of 60 MB comes whole", fs.existsSync(to) && hash(to) === hash(big), got);
+  check("a file of 60 MiB comes whole", fs.existsSync(to) && hash(big) === expected && hash(to) === expected, got);
   check("a small one and a picture do not wait for it", fs.existsSync(small) && hash(small) === hash(setup.files[0]) && said(r, "picture ").some((l) => fs.existsSync(l.split(" ").at(-1))), said(r, "picture "));
   const progress = r.lines.findIndex((l) => l.endsWith("> downloaded")), answered = r.lines.findIndex((l) => /last=.*still here/.test(l));
   check("the conversation goes on meanwhile", answered > 0 && answered < r.lines.findIndex((l, i) => i > progress && l.startsWith("  download")), [answered, progress]);

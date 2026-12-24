@@ -19,6 +19,7 @@ const ROLES = ["group", "grid", "group", "list", "listitem", "heading", "", "but
 const HOST = 1n
 
 const utf8 = new TextEncoder(), text8 = new TextDecoder()
+const u128 = (low, high) => (BigInt.asUintN(64, high) << 64n) | BigInt.asUintN(64, low)
 
 export class Host {
   constructor(canvas, input, mirror) {
@@ -381,6 +382,14 @@ export class Host {
       return BigInt(n)
     }
     return {
+      // LLVM lowers unsigned 128-bit division to this helper on wasm32. The ABI
+      // passes the result address first, then the low and high words of each input.
+      __udivti3: (at, a, b, c, d) => {
+        const q = u128(a, b) / u128(c, d)
+        const out = new DataView(this.memory.buffer, at >>> 0, 16)
+        out.setBigUint64(0, q, true)
+        out.setBigUint64(8, q >> 64n, true)
+      },
       blood_ui_capabilities: () => BigInt(CAPS) | (matchMedia("(prefers-reduced-motion: reduce)").matches ? 65536n : 0n),
       blood_ui_now_ns: () => BigInt(Math.round(performance.now() * 1e6)),
       blood_ui_open: () => { this.push(EV.focus); return HOST },

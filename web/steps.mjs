@@ -7,11 +7,11 @@ export default async (t) => {
   const inside = async (w, h) => (await t.js("[innerWidth, innerHeight, document.querySelector('canvas').clientWidth].join()")) === `${w},${h},${w}` && (await t.seen("Message")).some((n) => n.x >= 0 && n.x + n.w <= w && n.y + n.h <= h)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
   await words()
 
-  await press("Add project", "button"); await wait("Project folder")
+  await press("Add project…", "button"); await wait("Project folder")
   await type(t.repo); await sleep(100); await key("Enter")
   say(await wait("Pick a thread to continue"), "a project is added")
   await press("New thread", "button")
