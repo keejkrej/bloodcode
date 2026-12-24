@@ -86,6 +86,45 @@ await comparePairs("reads", "4621", async ({ name, keep, a, b, there, it, linked
   }
   keep("item: whole", await ask(`item?thread=talk&item=${encodeURIComponent(item.id)}`));
 
+  // A client of the one machine gets a code of the other, over a link with full access only.
+  const pair = (tag, more = {}) => a.rpc(`peerLinks.${tag}`, { environmentId: it, ...more });
+  const shown = (e) => { const { credential, expiresAt, ...rest } = e.value ?? {}; return e.value ? [rest, typeof credential, expiresAt && Math.round((Date.parse(expiresAt) - Date.now()) / 60_000)] : said(e); };
+  keep("a code over a link that only reads", shown(await pair("pairClient")));
+  keep("a code of a stranger", said(await a.rpc("peerLinks.pairClient", { environmentId: "elsewhere" })));
+  const full = await signIn(there, await linkCode(there, b.server.token, "full-access"), "full-access", "Trusted");
+  const ordered = async (body, headers = { authorization: `Bearer ${full}` }) => {
+    const answer = await fetch(`${there}/api/peer-link/client-pairing`, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: typeof body === "string" ? body : JSON.stringify(body) });
+    const text = await answer.text();
+    return [answer.status, answer.headers.get("cache-control"), answer.headers.get("pragma"), answer.ok ? Object.keys(JSON.parse(text)) : text];
+  };
+  const wish = { scopes: ["orchestration:read"], clientLabel: "Phone" };
+  keep("pairing: made", await ordered(wish));
+  keep("pairing: from a page", await ordered(wish, { origin: there, authorization: `Bearer ${full}` }));
+  keep("pairing: without a key", await ordered(wish, {}));
+  keep("pairing: with the owner's key", await ordered(wish, { authorization: `Bearer ${b.server.token}` }));
+  keep("pairing: over a lesser link", await ordered(wish, { authorization: `Bearer ${token}` }));
+  keep("pairing: no rights", await ordered({ ...wish, scopes: [] }));
+  keep("pairing: rights no code carries", await ordered({ ...wish, scopes: ["relay:configure"] }));
+  keep("pairing: unknown rights", (await ordered({ ...wish, scopes: ["root"] }))[0]);
+  keep("pairing: no name", (await ordered({ scopes: ["orchestration:read"] }))[0]);
+  keep("pairing: for a link", await ordered({ scopes: [], clientLabel: "Phone", link: { access: "read-only" } }));
+  keep("pairing: for a wrong link", (await ordered({ scopes: [], clientLabel: "Phone", link: { access: "root" } }))[0]);
+  await linked("full-access");
+  const code = await pair("pairClient");
+  keep("a code", shown(code));
+  const use = (credential) => fetch(`${there}/api/auth/browser-session`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ credential }) }).then(async (r) => [r.status, r.ok ? (await r.json()).permissions?.length : ""]);
+  keep("it lets one in", await use(code.value.credential));
+  keep("once", (await use(code.value.credential))[0]);
+  const third = await pair("pairLink", { access: "auto-accept-edits" });
+  keep("a code to link with", shown(third));
+  keep("it signs nobody in", (await use(third.value.credential))[0]);
+  keep("it links", typeof (await signIn(there, (await pair("pairLink", { access: "read-only" })).value.credential, "read-only", "Third")));
+  const doors = b.server.stream("subscribeAuthAccess");
+  await until(() => doors.got.length, 5000);
+  keep("who is there", doors.got[0].payload.clientSessions.map((c) => c.client?.label ?? null).sort());
+  keep("which codes are open", doors.got[0].payload.pairingLinks.map((l) => [l.label ?? null, l.subject]).sort());
+  doors.stop();
+
   // The link ends there while it is read.
   const held = read("talk");
   await first(held);
