@@ -16,6 +16,7 @@ run() { # NAME COMMAND...
     name=$1; shift; names="$names $name"
     ( if "$@" >"$logs/$name" 2>&1; then echo ok; else echo failed; fi >"$logs/$name.end" ) &
 }
+run context node relay/check/context.mjs
 run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
 run oidc node relay/check/oidc.mjs "$relay"
