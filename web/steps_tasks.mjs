@@ -1,8 +1,23 @@
 // Scheduled tasks, on a server that runs them with the stand-in agent: STEPS=…/steps_tasks.mjs.
 // It counts in the server's own database: a run may be ordered only once.
 import { execFileSync } from "node:child_process"
-import { existsSync, readFileSync } from "node:fs"
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs"
+import { tmpdir } from "node:os"
 import { join } from "node:path"
+import { fleet } from "../tools/fleet-machines.mjs"
+
+export const prepare = () => ({ settings: { environmentName: "Here" } })
+
+/** One more of our servers, on the port after the page's own. */
+export async function machines({ t3, port }) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "t3-web-tasks-"))), f = fleet(root)
+  const box = f.machine("box", t3, port + 1, { environmentName: "Box" })
+  await box.start()
+  return {
+    hosts: [`127.0.0.1:${box.port}`], codes: [await box.code()], box, folder: f.repoOf("box"),
+    close: async () => { await box.stop(); rmSync(root, { recursive: true, force: true }) },
+  }
+}
 
 export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep } = t
@@ -75,5 +90,23 @@ export default async (t) => {
   say((await seen("Actions for Tidy up")).length === 1 && tasks().length === 1, "deleting asks first")
   await act("Delete"); await wait("Delete scheduled task?"); await press("Delete", "button")
   say(await wait("No scheduled tasks yet") && await until(() => tasks().length === 0) && threads().length === 2, "then it is gone, and its threads stay")
+
+  // A second machine has tasks of its own.
+  const { box, codes, folder: there } = t.more
+  await press("Environments"); await press("Add environment", "button"); await press("Pairing link or address")
+  await type(`${box.url}/pair#token=${codes[0]}`); await key("Enter")
+  if (!say(await wait(/^Box, Online/, { ms: 15000 }), "a second machine is added")) return
+  await key("k", 4); await sleep(250); await type("New thread on Box"); await sleep(250); await key("Enter")
+  await wait("Project folder"); await type(there); await sleep(100); await key("Enter"); await sleep(1200)
+  await press("Settings", "button"); await press("Scheduled tasks")
+  await press(/^Settings of/); await wait("Box"); await press("Box")
+  await press("New task", "button"); await wait("Prompt"); await type("On the box")
+  await press("Prompt"); await type("WRITE boxed.txt there"); await choose(/^Workspace: /, "Use the project checkout")
+  await press("Create task")
+  say(await wait("Actions for On the box") && tasks().length === 0, "a task made for it is only there"); await shot("box")
+  await press("Actions for On the box"); await wait("Run now"); await press("Run now")
+  say(await until(() => existsSync(join(there, "boxed.txt"))) && !existsSync(join(t.repo, "boxed.txt")) && threads().length === 2, "and runs there")
+  await press(/^Settings of/); await wait("Here"); await press("Here")
+  say(await wait("No scheduled tasks yet"), "the first one still has none"); await shot("first")
   await t.dump()
 }

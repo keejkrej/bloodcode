@@ -12,8 +12,8 @@ client share. Checked on 2026-12-24 against our own server with a stand-in for `
 ```sh
 . tools/dev-env.sh f3
 web/build out/client
-STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 19 s
-out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none task task-new task-narrow
+STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 28 s; also uses the next port
+out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none task task-new task-narrow fleet-tasks
 ```
 
 ## What there is
@@ -30,6 +30,7 @@ out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none 
 | One thread for all runs, going on in it, and opening it from the menu | Live |
 | One thread with a fresh session each run; steering or queueing; a gate script; a folder of one's own | Tests |
 | At a time on chosen days, once, or every so many minutes | Minutes live; the others in tests |
+| With several machines the page has the tasks of one, chosen at its top as in the settings; a form goes away with its machine | Live, with two of our servers; tests |
 | A task that is saved again after a lost answer stays one task | Tests |
 
 Runs have full access, as in the original, and the form says so. The list is asked for only while the page shows.
@@ -44,6 +45,7 @@ Runs have full access, as in the original, and the form says so. The list is ask
   is: our server does not receive webhooks.
 - Options of the model, such as its effort, cannot be chosen. A task keeps what it has until its model changes.
 - The menu of threads has the 14 latest of the project, without a search. The base branch is typed, not picked.
+- "New scheduled task" in the palette makes one for the machine the settings show, not for the open thread's.
 - No task templates, and no calendar for the day of a single run.
 - A form that was not saved is gone after "Cancel", without a question.
 - The page does not exist on the phone.
