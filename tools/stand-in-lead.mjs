@@ -4,6 +4,7 @@
 // A prompt says what its turn does, one step a line:
 //   WORK n          n pieces of work: thoughts, words, commands with their output, files read and changed
 //   BULK n          a command that prints n KB
+//   BURST           sixty large replies during generation
 //   REPORT          a long answer with a table, code, and links to agents' threads and files
 //   COMPACT         the context is compacted
 //   LATER name      a command in the background that ends when the file WORK/go/name is there
@@ -108,6 +109,12 @@ if (args.includes("-p")) {
           size += line.length + 1;
         }
         await tool("Bash", { command: `cat ${words(1)}.log`, description: words(4) }, lines.join("\n"));
+      }
+      else if (step === "BURST" && process.env.LONG_THREAD_GENERATING === "1") {
+        for (let i = 1; i <= 60 && !mine.stopped; i++) {
+          last = (`Large reply ${String(i).padStart(2, "0")}.\n\n` + "Synthetic reply with some words. ".repeat(10240)).slice(0, 320 * 1024);
+          if (i < 60) { await speak([{ type: "text", text: last }]); await pause(25); }
+        }
       }
       else if (step === "REPORT") last = report();
       else if (step === "SAY") last = rest;
