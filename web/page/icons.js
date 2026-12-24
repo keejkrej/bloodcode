@@ -93,6 +93,7 @@ const ICONS = {
   "pin": s(PIN, "M8 9.2V14.4"),
   "pin.fill": [["f", PIN], ["s", "M8 9V14.4"]],
   "pin.slash": [["s", PIN], ["s", "M8 9.2V14.4"], ...SLASH],
+  "play": s("M4.8 3.2L12.6 8L4.8 12.8Z"),
   "plus": s("M8 2.6V13.4M2.6 8H13.4"),
   "plus.forwardslash.minus": s("M4.4 2.4V7M2.1 4.7H6.7M9.4 11.6H13.8M12.4 2.6L3.8 13.4"),
   "plus.magnifyingglass": s("M11.4 6.8A4.6 4.6 0 1 1 2.2 6.8A4.6 4.6 0 1 1 11.4 6.8Z", "M10.2 10.2L14 14M4.8 6.8H8.8M6.8 4.8V8.8"),

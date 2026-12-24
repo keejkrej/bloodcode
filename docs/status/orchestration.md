@@ -25,6 +25,12 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Thread groups: `thread.group.set`, new threads, forks | `settles.mjs groups`: 14 commands, the resulting threads and events are equal. |
 | Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Two servers starting at once: one upgrades, the other refuses. |
 | Following a release: `server/schema/release/follow.mjs` shows new migrations, tables, calls and fields, and records a new version | Used for 6627 to 6701. |
+| Old history is cleared at the official pace: events older than a day, effects older than a week, what deleted threads left, free pages. With `deleteOldToolCalls` on and more than 1 GiB in use, also the finished tool calls and reasoning of threads left alone for 30 days (2 for delegated ones), and output from before a compaction | `tidy.mjs` runs the original's own code beside ours on made-up homes (nine seeds) and on a copy of a large real database: 0 rows differ, 64,492 deleted. The setting is read again during the work; missing, unreadable or turned off, nothing goes. An upgrade deletes nothing by itself. |
+| Going on after a run that was cut: `continuation` with `resumeRunId` | `continues.mjs` against 6701: 0 answers differ. |
+| Work that outlives its run: Stop ends it, a restart or a closed session names it in the next prompt | `background.mjs` against 6701, with a restart in between: equal answers, and the model was told the same. |
+| News of several checks of one watched pull request joins the message that waits (`approvalBatch`) | A unit test only. |
+| Going back and forth: 6627, ours, 6701, ours on one home, each time stopped in the middle of a turn, with queued messages, an open question and a task that came due | `switches.mjs`. At each stop the other server takes over a copy and is told the same: 96 answers and all prompts compared, 0 unexplained differences. The script names the four known ones. |
+| A long life: 330 threads, 1.09 GB, ten minutes of turns without a pause (about 1,400, none failed) | `life.mjs`. Memory follows the open agent sessions, about 1 MB each, which close after 30 idle minutes: 45 to 75 MB, 92 at most. The write-ahead log stayed under 13 MB. Sending took 9 to 11 ms, opening 27, searching 28 to 43 (medians, on a busy machine; the worst single send took 3.8 s). |
 | Places in the event log (`eventLogId`): a cursor goes on only in the run of the server that gave it, or one that kept the log | Through the engine, across a restart. |
 | Official web client | Headless Chrome, with a throwaway build that has a scripted agent: sign in, open the project, send a message, watch the text arrive, approve a command, stop a turn, reload. Not repeated since the first round. |
 | Official CLI | `project add` and `project rename` against our server. |
@@ -50,6 +56,10 @@ Speed: on the copy of a large real database an opening took 7 ms (worst 211 ms) 
 - A thread opens on its newest turns (`opening.blood`) with the records those refer to
   (`window.blood`). Older rows come in pages without holes (`history.blood`).
 - Before the server listens, `recovery.blood` settles what a dead process left. It replays nothing.
+  A normal stop does the same at its end, so any server finds the threads settled: open questions
+  stay open, queued messages wait for the user.
+- `upkeep.blood` clears old history on a thread and connection of its own, in small transactions
+  with rests between them. The longest took 135 ms on 1 GB.
 
 ## Different on purpose
 
@@ -135,8 +145,7 @@ Settling:
 
 Other threads and runs:
 
-- Delegated work.
-- Resending or continuing work after a restart, and the note about background work it stopped.
+- Resending or continuing work by itself after a restart (`continueThreadsAfterServerUpdate`).
 - Threads for a provider's own subagents. They appear only as items in the parent.
 - Goals, output schemas, guest messages, idle compaction, and feedback with an approval.
 - Files attached to answers, text copies of attachments, and removing attachments with their thread.
@@ -145,10 +154,9 @@ Other threads and runs:
 
 New in 6701 and not done here:
 
-- `deleteOldToolCalls`: the setting is kept, but nothing is deleted. The capability is not claimed. Threads
-  the original already cleaned up open correctly.
-- `continuation` with `resumeRunId` on `thread.metadata.update`, and `thread.background-work.settle`.
-- `approvalBatch`, and watches on pull requests. Notes about a restart that name their run.
+- `thread.background-work.settle` as a call from a provider's session. Ours ends that work itself when
+  the session closes.
+- `forceStopThread` is not claimed. An agent that does not answer a stop is ended after 10 seconds.
 
 Reads:
 
@@ -162,13 +170,12 @@ Reads:
 
 Projects:
 
-- `repositoryIdentity` is always null. Default settings and scripts of a project are not written to `settings.json`.
+- Default settings and scripts of a project are not written to `settings.json`.
 - Clone progress, and path checks for containers and WSL.
 
 ## Not verified
 
-- Titles by a real model through this server. Mobile apps. Linux. Long runs under load.
-- The official server starting on a home where our server left work pending.
+- Titles by a real model through this server. Mobile apps. Linux. A server that runs for days.
 - Forks, schedules and fresh sessions with a real model. The checks used the real Codex program with a
   stand-in model, and Claude only through the scripted provider.
 
@@ -190,6 +197,10 @@ These need a server on a fresh home, and compare best with a second, official on
   settings of its home and starts `stand-in.mjs`, a model that costs nothing. Two of their parts need
   the server stopped and started in between; the head of each file says how.
 - `schedules.mjs`: when a schedule runs next, compared with the original's own code. It needs no server.
+- `tidy.mjs`: clearing old history, with the driver and the original's code. It needs no server.
+- `continues.mjs`, `background.mjs`: going on after a cut run, and work that outlives its run.
+- `switches.mjs`: servers of three releases take turns on one home, about a minute. It starts them itself.
+- `life.mjs`: ten minutes of turns on a home that `long.py` made, with memory, log and times.
 - `web-client.mjs`: the official web client in headless Chrome.
 - `rewind-real.mjs`: two short turns and a question with a real provider. Only when needed.
 
