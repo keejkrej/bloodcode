@@ -148,12 +148,24 @@ cd out\windows-src; blood check server
 `t3.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
 one of the two builds points at the build.
 
-Unit tests: `$env:BLOODCODE_TEST = "server/src/platform server/src/cli wire"`, then `build.ps1`.
-Start with these. 56 of their 72 passed. The tests were not ported, so what fails on Windows says little yet: they
-expect `/` in paths and Unix file modes, put paths into JSON without escaping them, look for Git only in
-`/usr/bin`, or use stand-in shell scripts (`#!/bin/sh`). With `core.autocrlf` on, "files go back" fails as well;
-the original's tests switch that off. Each failure was looked at, and what it is about was tried in a running
-server where that was in doubt. Porting them is still to be done.
+Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A shorter start is
+`"server/src/platform server/src/cli wire"`.
+
+These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
+JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
+settings, and the parts about links are left out for a user who may not make links. The helpers are in
+`server/src/platform/ground.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
+also once in a copy that follows Windows' rules for paths, with `C:\...` for every file.
+
+31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
+signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:
+
+| Left out | On Windows |
+| --- | --- |
+| A provider's session: start, a command, the answer, a restart of the server | `check.mjs` with its stand-in provider |
+| A terminal: open, input, what runs in it | `check.mjs` |
+| The service on launchd and systemd | `cli/tasks_tests.blood` with a made-up Task Scheduler, `service-check.mjs` |
+| Interrupts, a rewind, a changed option, a crash; `up` and `status`; names, skills and commands from the CLIs; pull requests through `gh`; the desktop app's bootstrap line | not covered by a check |
 
 ## Known gaps
 
@@ -187,9 +199,49 @@ $node = powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\node
 & $node tools\platforms\service-check.mjs .\t3.exe 24611 --register-a-task
 ```
 
-It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end, and compares the user's own
-task before and after. If it is interrupted, remove its task by hand: `schtasks /Query /FO LIST | findstr bloodcode-check`
-shows the name, then `schtasks /End /TN NAME` and `schtasks /Delete /TN NAME /F`.
+It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end.
+
+*See for yourself that your own service stays as it is.* This only reads. In one PowerShell window, before the check:
+
+```powershell
+function Look {
+  $name = "t3code-$env:USERDOMAIN-$env:USERNAME"
+  "== task $name"
+  schtasks /Query /TN $name /XML
+  "== its state"
+  (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue).State
+  "== launchers"
+  Get-CimInstance Win32_Process -Filter "Name='conhost.exe'" | Where-Object CommandLine -Match '__service-launcher' |
+    ForEach-Object { "$($_.ProcessId) since $($_.CreationDate.ToString('o')) $($_.CommandLine)" }
+  "== port 3773"
+  Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction SilentlyContinue |
+    ForEach-Object { $p = Get-Process -Id $_.OwningProcess; "$($_.LocalAddress) $($p.Id) $($p.ProcessName) since $($p.StartTime.ToString('o'))" }
+  "== tasks of a check"
+  (Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -Match '^bloodcode-check-').TaskName
+}
+Look | Tee-Object "$env:TEMP\service-before.txt"
+```
+
+And after it, in the same window:
+
+```powershell
+Look | Tee-Object "$env:TEMP\service-after.txt"
+Compare-Object (Get-Content "$env:TEMP\service-before.txt") (Get-Content "$env:TEMP\service-after.txt")
+```
+
+The last line prints nothing when all is the same: the same task, state, launcher (number and start time) and server on
+port 3773, and no task of a check. Without a service of your own the first line of the task is an error, both times.
+An update of your own T3 Code in these two minutes would show up here as well.
+
+*If the check breaks off half way*, this one command removes its task and nothing else. The name must match whole, so
+`t3code-...` cannot:
+
+```powershell
+Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -Match '^bloodcode-check-[0-9a-f]{12}$' | ForEach-Object { $null = $_ | Disable-ScheduledTask; $_ | Stop-ScheduledTask; $_ | Unregister-ScheduledTask -Confirm:$false }
+```
+
+Its launcher then sees that its console is gone and stops the check's server, within about 15 seconds. `Look` shows
+whether both are gone. What stays is one temporary folder.
 
 `t3` takes that name only when both the variable `T3CODE_CHECK_TASK` and the file `check-task` in the T3 home hold the
 same twelve letters. With only one of them every service command fails; it never goes on with the real name.
