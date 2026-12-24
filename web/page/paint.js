@@ -115,6 +115,7 @@ export class Painter {
     }
     const key = clip ? clip.key : null
     if (key === this.clipKey) return true
+    this.flush()
     const c = this.c
     if (this.clipKey !== null) c.restore()
     this.clipKey = key
@@ -147,6 +148,7 @@ export class Painter {
     c.fillStyle = this.backdrop
     c.fillRect(0, 0, this.canvas.width / this.scale, this.canvas.height / this.scale)
     this.clipKey = null
+    this.path = null
     this.font = ""
     // Base layer first, then what floats above; in each, the bands go up, and a band's kinds keep
     // the order below.
@@ -169,7 +171,11 @@ export class Painter {
     add(5, this.run, t.runs, t.runCount, 64, (at) => (u8[at + 43] & 128 ? 256 : 0) + ((u8[at + 43] & 72) === 72 ? u32[(at + 20) >> 2] & 255 : 0))
     for (const key of [...work.keys()].sort((a, b) => a - b)) {
       const list = work.get(key)
-      for (let i = 0; i < list.length; i += 2) list[i].call(this, list[i + 1])
+      for (let i = 0; i < list.length; i += 2) {
+        if (i === 0 || list[i] !== list[i - 2]) this.flush()
+        list[i].call(this, list[i + 1])
+      }
+      this.flush()
     }
     if (this.clipKey !== null) c.restore()
     this.clipKey = null
@@ -232,15 +238,39 @@ export class Painter {
     this.c.fillRect(x0, y0, x1 - x0, y1 - y0)
   }
 
+  // Triangles of one color, and lines of one color and width, are gathered into one path. Drawn one
+  // by one, neighbours would show their seams, and joints of a see-through line would be darker.
+  flush() {
+    const p = this.path, c = this.c
+    this.path = null
+    if (!p) return
+    if (!p.width) { c.fillStyle = p.ink; c.fill(); return }
+    c.strokeStyle = p.ink
+    c.lineWidth = p.width
+    c.lineCap = p.cap
+    c.lineJoin = "round"
+    c.stroke()
+  }
   tri(at) {
-    const f = this.f32, i = at >> 2, c = this.c
+    const f = this.f32, i = at >> 2, c = this.c, u32 = this.u32
     const p = [f[i], f[i + 1], f[i + 2], f[i + 3], f[i + 4], f[i + 5]]
     const x = Math.min(p[0], p[2], p[4]), y = Math.min(p[1], p[3], p[5])
-    if (!this.within(this.clipSlot(this.u32[i + 12]), x, y, Math.max(p[0], p[2], p[4]) - x, Math.max(p[1], p[3], p[5]) - y)) return
-    const ink = this.ink(at + 24)
+    if (!this.within(this.clipSlot(u32[i + 12]), x, y, Math.max(p[0], p[2], p[4]) - x, Math.max(p[1], p[3], p[5]) - y)) return
+    const flat = u32[i + 6] === u32[i + 8] && u32[i + 7] === u32[i + 9] && u32[i + 6] === u32[i + 10] && u32[i + 7] === u32[i + 11]
+    const ink = flat ? this.ink(at + 24) : this.blend(at + 24)
     if (!ink) return
-    c.fillStyle = ink
-    c.beginPath(); c.moveTo(p[0], p[1]); c.lineTo(p[2], p[3]); c.lineTo(p[4], p[5]); c.closePath(); c.fill()
+    if (this.path && (!flat || this.path.ink !== ink)) this.flush()
+    if (!this.path) c.beginPath()
+    c.moveTo(p[0], p[1]); c.lineTo(p[2], p[3]); c.lineTo(p[4], p[5]); c.closePath()
+    if (flat) { this.path = { ink, width: 0 }; return }
+    // One middle color for three, and a hairline over the seam to the next triangle.
+    c.fillStyle = c.strokeStyle = ink
+    c.lineWidth = 0.75 / this.scale
+    c.fill(); c.stroke()
+  }
+  blend(at) {
+    const [r, g, b, a] = [0, 2, 4, 6].map((k) => (half(this.u16[(at + k) >> 1]) + half(this.u16[(at + 8 + k) >> 1]) + half(this.u16[(at + 16 + k) >> 1])) / 3)
+    return a <= 0.001 ? "" : `rgba(${toByte(r / a)},${toByte(g / a)},${toByte(b / a)},${Math.min(1, a).toFixed(4)})`
   }
 
   picture(at) {
@@ -257,22 +287,29 @@ export class Painter {
   stroke(at) {
     const f = this.f32, i = at >> 2, u32 = this.u32, u16 = this.u16, c = this.c
     const bits = u32[i + 14], arc = u32[i + 15] === 2
-    const ink = this.ink(at + 40), width = f[i + 6]
-    if (!ink || !(width > 0)) return
+    const ink = this.ink(at + 40), width = 2 * f[i + 6]
+    // Lines without width soften the edges of triangles elsewhere; paths here have soft edges.
+    if (!ink || !(width > 0.01)) return
     const [a, b, d, e, x2, y2] = [f[i], f[i + 1], f[i + 2], f[i + 3], f[i + 4], f[i + 5]]
     const box = arc ? [a - x2 - width, b - x2 - width, 2 * (x2 + width), 2 * (x2 + width)]
       : [Math.min(a, d, x2) - width, Math.min(b, e, y2) - width, Math.max(a, d, x2) - Math.min(a, d, x2) + 2 * width, Math.max(b, e, y2) - Math.min(b, e, y2) + 2 * width]
     if (!this.within(this.clipSlot(u32[i + 12]), ...box)) return
     const s0 = half(u16[(at + 32) >> 1]), s1 = half(u16[(at + 34) >> 1]), period = half(u16[(at + 38) >> 1])
-    c.strokeStyle = ink
-    c.lineWidth = width
-    c.lineCap = bits & 1 ? "round" : "butt"
-    c.setLineDash(bits & 16 && period > 0.01 ? [period * u32[i + 13] / 255, period * (1 - u32[i + 13] / 255)] : [])
-    c.beginPath()
-    if (arc) { const sweep = e - d; c.arc(a, b, x2, d + sweep * s0, d + sweep * s1, sweep < 0) }
-    else if (u32[i + 15] === 0) { c.moveTo(a + (x2 - a) * s0, b + (y2 - b) * s0); c.lineTo(a + (x2 - a) * s1, b + (y2 - b) * s1) }
-    else { c.moveTo(a, b); c.quadraticCurveTo(d, e, x2, y2) }
-    c.stroke()
+    const dashed = (bits & 16) && period > 0.01, sweep = e - d, circle = arc && Math.abs(sweep) > 6.283
+    // Where this piece starts and ends, to go on with the path when the one before ended there.
+    const [sx, sy, ex, ey] = arc ? [a + x2 * Math.cos(d), b + x2 * Math.sin(d), a + x2 * Math.cos(e), b + x2 * Math.sin(e)] : [a, b, x2, y2]
+    const whole = !dashed && s0 === 0 && s1 === 1, old = this.path, cap = bits & 1 ? "round" : "butt"
+    const same = old && whole && old.ink === ink && old.width === width, on = same && !circle && Math.hypot(sx - old.x, sy - old.y) < 0.06
+    if (!on && !(same && (circle || old.cap === cap))) this.flush()
+    if (!this.path) { c.beginPath(); this.path = { ink, width, cap } }
+    this.path.x = ex
+    this.path.y = ey
+    if (arc) { if (!on) c.moveTo(a + x2 * Math.cos(d + sweep * s0), b + x2 * Math.sin(d + sweep * s0)); c.arc(a, b, x2, d + sweep * s0, d + sweep * s1, sweep < 0) }
+    else if (u32[i + 15] === 0) { if (!on) c.moveTo(a + (x2 - a) * s0, b + (y2 - b) * s0); c.lineTo(a + (x2 - a) * s1 + (a === x2 && b === y2 ? 0.001 : 0), b + (y2 - b) * s1) }
+    else { if (!on) c.moveTo(a, b); c.quadraticCurveTo(d, e, x2, y2) }
+    if (whole) return
+    if (dashed) c.setLineDash([period * u32[i + 13] / 255, period * (1 - u32[i + 13] / 255)])
+    this.flush()
     c.setLineDash([])
   }
 
@@ -299,7 +336,7 @@ export class Painter {
     if (!ink || !(w > 0.5) || !(h > 0.5)) return
     if (!this.within(kind & 64 ? this.clipSlot(this.u32[i + 4]) : this.clipRect(at + 16), x, y, w, h)) return
     const size = this.u16[(at + 40) >> 1] / 16 || h, name = this.bytes(at)
-    if ((kind & 3) === 0) { drawIcon(this.c, name, x, y, w, h, size, ink, this.u8[at + 43] & 7); this.font = ""; return }
+    if ((kind & 3) === 0) { drawIcon(this.c, name, x, y, w, h, ink); this.font = ""; return }
     this.c.font = `${size}px ${SANS}`
     this.font = ""
     this.c.fillStyle = "#000"

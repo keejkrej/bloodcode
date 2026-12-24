@@ -52,7 +52,6 @@ public final class Phone extends Application {
         prefs = getSharedPreferences("account", MODE_PRIVATE);
         vault = new Vault(this);
         alerts = new Alerts(this);
-        Painter.load(getAssets());
         getSystemService(ConnectivityManager.class).registerDefaultNetworkCallback(new ConnectivityManager.NetworkCallback() {
             @Override public void onAvailable(Network network) {
                 main.post(() -> { if (connections != null) connections.restart(); });

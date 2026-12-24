@@ -59,7 +59,7 @@ sed "s/dev\\.bloodcode\\.phone\\.photos/$ID.photos/g" "$SRC/AndroidManifest.xml"
 printf '<resources><string name="relay" translatable="false">%s</string><string name="app" translatable="false">Bloodcode%s</string></resources>\n' "$RELAY" "$([ -n "$RELEASE" ] || echo ' test')" > "$OUT/more/values/build.xml"
 "$TOOLS/aapt2" compile --dir $SRC/res -o "$OUT/res.zip"
 "$TOOLS/aapt2" compile --dir "$OUT/more" -o "$OUT/more.zip"
-"$TOOLS/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" --custom-package dev.bloodcode.phone -A $SRC/assets \
+"$TOOLS/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" --custom-package dev.bloodcode.phone \
     --min-sdk-version 28 --target-sdk-version 36 --version-code "$CODE" --version-name "$VERSION" --rename-manifest-package $ID $([ -n "$RELEASE" ] || echo --debug-mode) "$OUT/res.zip" "$OUT/more.zip"
 rm -rf "$OUT/classes" && mkdir "$OUT/classes"
 "$JAVA_HOME/bin/javac" -nowarn -Xlint:-options --release 17 -cp "$JAR" -d "$OUT/classes" $SRC/java/dev/bloodcode/phone/*.java "$OUT/gen/dev/bloodcode/phone/R.java"
