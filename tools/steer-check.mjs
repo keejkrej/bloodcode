@@ -5,7 +5,7 @@
 // No account and no network: homes, keys and the models' address are made up.
 // usage: node tools/steer-check.mjs BINARY PORT [claude|codex|old-claude|old-codex …]    (uses PORT and PORT+1)
 import crypto from "node:crypto";
-import { answerRequests, supervised } from "./check-requests.mjs";
+import { answerRequests, supervised, waitForModel } from "./check-requests.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -20,7 +20,7 @@ const dir = (...name) => { const p = path.join(root, ...name); fs.mkdirSync(p, {
 
 // The model answers after a while with every word it was told to say, and knows a thread by the first.
 const THINKS_MS = 250;
-const asked = new Map();
+const asked = new Set();
 const calls = [];
 const model = http.createServer((q, r) => {
   const parts = [];
@@ -34,7 +34,7 @@ const model = http.createServer((q, r) => {
     const words = [...new Set(texts.flatMap((t) => [...t.matchAll(/\bsay (\w+)/g)].map((m) => m[1])))];
     const said = `heard ${words.join(",")}.`;
     calls.push(said);
-    if (words.length === 1) asked.get(words[0])?.();
+    for (const word of words) asked.add(word);
     await pause(THINKS_MS);
     if (claude && !body.stream) return json({ id: "m", type: "message", role: "assistant", model: body.model, content: [{ type: "text", text: said }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } });
     r.setHeader("content-type", "text/event-stream");
@@ -123,17 +123,23 @@ async function race(kind, i, ms, then = "") {
   const made = await order("thread.create", { threadId: id, projectId: `p${i % FOLDERS}`, title: id, modelSelection: about[kind], runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null });
   if (made._tag !== "Success") return { id, wrong: "no thread" };
   supervised(await read(id));
-  const thinks = new Promise((done) => asked.set(word, done));
   const begun = say(id, `first-${word}`, real ? `say ${word}` : short ? "SAY first" : `HOLD ${word}\nSAY first`, { type: "start_immediately" });
-  if (then !== "early") await begun;
-  const run = then === "early" ? { id: `run:thread:${id}:ordinal:1` } : await until(async () => { const r = (await read(id)).runs[0]; return r && (short || r.status === "running") ? r : pause(30); });
-  if (!run) return { id, wrong: "no turn" };
-  if (!short) {
-    if (real) await thinks; else fs.writeFileSync(path.join(work, "go", word), "");
+  const firstCall = () => waitForModel({ threadId: id, dispatched: begun, called: () => !real || asked.has(word), read, order });
+  let run;
+  if (then === "early") run = { id: `run:thread:${id}:ordinal:1` };
+  else if (short) {
+    await begun;
+    run = await until(async () => (await read(id)).runs[0]);
+  } else {
+    run = await firstCall();
+    if (!real) fs.writeFileSync(path.join(work, "go", word), "");
   }
-  await pause(ms);
+  if (!run) return { id, wrong: "no turn" };
+  if (then !== "early") await pause(ms);
   const [text, answer] = real ? [`say late${word}`, new RegExp(`^heard ${word},late${word}\\.$`)] : late[i % late.length](word);
-  const sent = await say(id, `late-${word}`, text, { type: "steer_active", targetRunId: run.id });
+  const steer = say(id, `late-${word}`, text, { type: "steer_active", targetRunId: run.id });
+  // For the early race put both messages on the wire before the first read.
+  const [sent] = await Promise.all([steer, then === "early" && real ? firstCall() : undefined]);
   if (stop) await order("run.interrupt", { threadId: id, runId: run.id });
   if (sent._tag !== "Success") return { id, wrong: sent };
   const expected = { kind, script: text, cwd: path.join(root, `repo${i % FOLDERS}`) };
@@ -158,7 +164,7 @@ async function race(kind, i, ms, then = "") {
   return { ...seen, wrong: fine ? undefined : `not right: ${JSON.stringify(p.turnItems.filter((t) => t.type === "assistant_message").map((t) => t.text)).slice(0, 200)}` };
 }
 
-for (const kind of kinds) {
+async function checkAgent(kind) {
   const real = !kind.startsWith("old-");
   // A scripted agent looks every 30 ms whether it may go on; the model takes its time and the rest a little more.
   const from = real ? THINKS_MS - 60 : 0;
@@ -176,6 +182,10 @@ for (const kind of kinds) {
   check(`${kind}: some of them had waited for the turn to begin`, sent.some((s) => s.waited));
   console.log(`     ${sent.filter((s) => s.own === false).length} joined the turn, ${sent.filter((s) => s.own).length} got a run of their own; of 6 stopped ones ${stops.filter((s) => s.notes).length} were told as not delivered`);
 }
-await server.stop();
-model.close();
+try {
+  for (const kind of kinds) await checkAgent(kind);
+} finally {
+  model.close();
+  await server.stop();
+}
 finish(root);
