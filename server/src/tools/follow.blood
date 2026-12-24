@@ -210,12 +210,26 @@ fn look_at_task(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Sh
     let pending = task.is_str("status", "pending")
     let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("timeoutMs", t3.orch.J.int(if pending { QUEUED_WAIT_MS } else { LONG_WAIT_MS })), ("untilDelegatedWorkSettled", .Bool(true))])
     if remote.str_at("runId") is .Some(run) { ask.set("runId", .Str(run)) }
-    let sorted = questions.clone()
-    sorted.sort()
-    let (said, can) = match wait_or_look(areas, p, rounds, d, v, ask, environment, digest_of(sorted)) { .Said(j, can) => (j.clone(), can.clone()), .Lost(e) => fail e.clone(), .Look | .Reply(_, _) => return }
-    let asked = said.copy_at("pendingQuestionRequestIds")
-    if asked is .Some(.Arr(ids)) { pass_questions(areas, db, d, task, parent, mut questions, ids.map({ i => match i { .Str(s) => s.clone(), _ => "" } }).filter({ i => !i.is_empty() }))? }
-    if said.is_true("timedOut") || asked is .Some(_) {
+    // The durable state and the notice queue may differ after a restart between those writes.
+    if !remote.lacks("pendingQuestionRequestIds") {
+        pass_questions(areas, db, d, task, parent, mut questions, strings_at(remote, "pendingQuestionRequestIds"))?
+    }
+    let cursor = request_cursor(questions, field(remote, "pendingApproval"))
+    let (said, can) = match wait_or_look(areas, p, rounds, d, v, ask, environment, cursor) { .Said(j, can) => (j.clone(), can.clone()), .Lost(e) => fail e.clone(), .Look | .Reply(_, _) => return }
+    let asked = !said.lacks("pendingQuestionRequestIds") || !said.lacks("pendingApproval")
+    if asked {
+        let ids = strings_at(said, "pendingQuestionRequestIds").filter({ id => !id.is_empty() })
+        let approval = pending_approval(said)
+        if request_cursor(ids, approval) != cursor {
+            let c = t3.orch.obj([("type", .Str("delegated_task.remote.requests")), ("commandId", .Str("command:remote-task-requests:${d.task}:${t3.config.uuid()}")),
+                ("threadId", .Str(d.parent.clone())), ("taskId", .Str(d.task.clone())), ("childRunId", field(remote, "runId")),
+                ("pendingQuestionRequestIds", .Arr(ids.map({ q => t3.orch.J.Str(q.clone()) }))), ("pendingApproval", approval)])
+            if areas.orchestration.order(c) is .Some(why) { fail wrong("orchestration_error", why) }
+        }
+        if !task_followed(db, d)?.lacks("result") { return }
+        pass_questions(areas, db, d, task, parent, mut questions, ids)?
+    }
+    if said.is_true("timedOut") || asked {
         if pending && !said.is_str("status", "queued") {
             let c = t3.orch.obj([("type", .Str("delegated_task.remote.start")), ("commandId", .Str("command:remote-task-start:${d.task}")), ("threadId", .Str(d.parent.clone())), ("taskId", .Str(d.task.clone()))])
             // A result or a cancel recorded meanwhile ended it here first.
@@ -282,6 +296,28 @@ fn watch_here(peers: t3.peers.Peers, path: str, rounds: std.sync.Shared<std.sync
         let row = (try t3.orch.rows(db, "SELECT json_type(payload_json, '$.result') FROM orchestration_v2_projection_subagents WHERE subagent_id = ? AND thread_id = ?", [.Text(d.task.clone()), .Text(d.parent.clone())])).ok() ?? continue
         if row.get_view(0) is .Some(r) { if !(r[0].text() is "null" | "") { return .Look } } else { return .Look }
     }
+}
+
+/// A linked wait can carry the oldest approval of its run. Keep only the public status fields.
+fn pending_approval(said: t3.orch.J) -> t3.orch.J {
+    let approval = field(said, "pendingApproval")
+    if approval.str_or("requestId", "").is_empty() || said.str_or("runId", "").is_empty() || !approval.is_str("runId", said.str_or("runId", "")) { return .Null }
+    if !(approval.str_or("kind", "") is "command" | "file-read" | "file-change" | "mcp-elicitation" | "permission") { return .Null }
+    picked(approval, ["requestId", "kind", "runId"])
+}
+
+test "a delegated wait sees a question or an approval only for the run that asked" {
+    let said = t3.orch.J.stored(r#"{"runId":"one","pendingApproval":{"requestId":"x","runId":"one","kind":"command","command":"private"}}"#)
+    let approval = pending_approval(said)
+    assert approval.is_str("requestId", "x") && approval.lacks("command")
+    assert remote_blocked(said) && request_cursor([], approval) != request_cursor([], .Null)
+    assert request_cursor(["q"], .Null) == digest_of(["q"])
+    said.set("runId", .Str("two"))
+    assert pending_approval(said).is_null()
+    said.remove("pendingApproval")
+    assert !remote_blocked(said)
+    said.set("pendingQuestionRequestIds", .Arr([.Str("q")]))
+    assert remote_blocked(said)
 }
 
 /// Tells the parent of questions of its task, and takes back what was answered meanwhile.

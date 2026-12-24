@@ -8,6 +8,10 @@ const LONGEST_WAIT_MS: i64 = 45_000
 
 fn task_wait_ms(given: Option<i64>) -> i64 { std.num.min(std.num.max(given ?? WAIT_MS, 1i64), LONGEST_WAIT_MS) }
 
+/// Only a separate task_status call may ask a peer for fresher state.
+@derive(Copy)
+enum TaskRead { Saved, TimedOut, Refresh }
+
 /// A child's own mode, never wider than its parent's.
 fn child_modes(me: t3.orch.J, input: t3.orch.J) -> (str, str) fails { Failure } {
     let runtime = input.str_or("runtimeMode", "inherit")
@@ -52,7 +56,7 @@ fn delegate_task(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std
         let waits = input.is_str("mode", "wait")
         let deadline = t3.config.now_ms() + (if waits { task_wait_ms(input.int_at("timeoutMs")) } else { WAIT_MS })
         let there = delegate_there(d, me, input, other, deadline)?
-        return if waits { await_task(d, there, .Some(deadline - t3.config.now_ms()))? } else { read_task(d, there, false)? }
+        return if waits { await_task(d, there, .Some(deadline - t3.config.now_ms()))? } else { read_task(d, there, .Saved)? }
     }
     if target.str_at("projectId") is .Some(p) { if !me.is_str("projectId", p) {
         fail wrong("invalid_request", "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.")
@@ -74,7 +78,7 @@ fn delegate_task(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std
         let done: Result<t3.orch.J, Failure> = try d.command("delegated_task.request", id, d.caller.thread, fields)
         if done is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "Unable to create delegated task: ${f.message}" } else { f.message }) }
     }
-    if waits { await_task(d, task, input.int_at("timeoutMs"))? } else { read_task(d, task, false)? }
+    if waits { await_task(d, task, input.int_at("timeoutMs"))? } else { read_task(d, task, .Saved)? }
 }
 
 /// Waits for a task that this call started.
@@ -92,15 +96,16 @@ fn await_task(d: Desk, task: str, given: Option<i64>) -> t3.orch.J needs { sqlit
         // Nobody waits any more, so the result comes as a message. It may have come meanwhile.
         let _ = d.command("delegated_task.wake", d.command_id("delegate-task-wake-policy", .None), d.caller.thread, [("taskId", .Str(task.clone()))])?
     }
-    read_task(d, task, !done)?
+    read_task(d, task, if done { .Saved } else { .TimedOut })?
 }
 
 /// Whether a wait for a task may end: it is over, or needs an answer first.
 fn task_answers(d: Desk, id: str) -> bool needs { sqlite.Raw } {
     let state = try {
         let task = d.record("subagents", d.caller.thread, "subagent_id = ?2", [.Text(id.clone())])?
-        let child = task.str_or("childThreadId", "")
-        !is_open(task) || d.records("runtime_requests", child, "status = 'pending'", [])?.len() > 0
+        if !is_open(task) { true }
+        else if t3.orch.is_remote(task) { remote_blocked(remote_of(task)) }
+        else { d.records("runtime_requests", task.str_or("childThreadId", ""), "status = 'pending'", [])?.len() > 0 }
     }
     state.ok() ?? true
 }
@@ -126,9 +131,9 @@ fn own_task(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure 
 fn state_of_run(status: str) -> str { match status { "preparing" | "" => "running", "rolled_back" => "cancelled", s => s.clone() } }
 
 /// What a thread knows of a task it gave out. Reading the end of one counts as being told of it.
-fn read_task(d: Desk, id: str, timed_out: bool, refresh: bool = false) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
+fn read_task(d: Desk, id: str, how: TaskRead) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
     let task = own_task(d, id)?
-    if t3.orch.is_remote(task) { return read_remote(d, task, timed_out, refresh)? }
+    if t3.orch.is_remote(task) { return read_remote(d, task, how)? }
     let child = task.str_or("childThreadId", "")
     let thread = d.thread(child)?
     let first = d.record("runs", child, "ordinal = 1", [])?
@@ -163,7 +168,7 @@ fn read_task(d: Desk, id: str, timed_out: bool, refresh: bool = false) -> t3.orc
         ("status", .Str(status)), ("workState", .Str(work)), ("hasPendingChildRuns", .Bool(later)), ("providerInstanceId", model.copy_at("instanceId") ?? .Null), ("model", model.copy_at("model") ?? .Null),
         ("executedModel", turn.copy_at("model") ?? .Null), ("options", model.copy_at("options") ?? .Arr([])), ("summary", task.copy_at("result") ?? .Null),
         ("resultContextTransferId", if sent.get_view(0) is .Some(r) { .Str(r[0].text()) } else { .Null }), ("latestTerminalRunId", ended.copy_at("id") ?? .Null), ("latestTerminalStatus", ended.copy_at("status") ?? .Null),
-        ("latestTerminalSummary", last), ("latestTerminalResultContextTransferId", .Null), ("hasPendingQuestion", .Bool(question)), ("pendingApproval", approval.clone()), ("waitTimedOut", .Bool(timed_out))])
+        ("latestTerminalSummary", last), ("latestTerminalResultContextTransferId", .Null), ("hasPendingQuestion", .Bool(question)), ("pendingApproval", approval.clone()), ("waitTimedOut", .Bool(how is .TimedOut))])
     let state = (task.copy_at("completionDelivery") ?? t3.orch.J.Null).str_or("state", "")
     if over && state != "acknowledged" && state != "disposed" {
         let run = d.record("runs", d.caller.thread, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
@@ -176,7 +181,7 @@ fn read_task(d: Desk, id: str, timed_out: bool, refresh: bool = false) -> t3.orc
 /// `task_status`.
 fn task_status(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } fails { Failure } {
     let _ = d.at_work()?
-    read_task(d, input.str_or("taskId", ""), false, true)?
+    read_task(d, input.str_or("taskId", ""), .Refresh)?
 }
 
 /// `task_cancel`.
