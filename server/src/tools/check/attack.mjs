@@ -94,7 +94,22 @@ try {
   denied("a launch in any folder", await full.call("t3_thread_launch", { title: "x", workspaceStrategy: { type: "existing_worktree", worktreePath: lab.work } }), "invalid_request");
   denied("a project changed without full access", await careful.call("t3_project_update", { projectId: "p", title: "x" }), "capability_denied");
   denied("a project changed in plan mode", await planner.call("t3_project_delete", { projectId: "p", force: true }), "capability_denied");
-  check("a tool that is not offered is not there", /not found/.test((await full.call("schedule_task", {})).refused ?? ""));
+  check("a tool that is not offered is not there", /not found/.test((await full.call("request_secret", {})).refused ?? ""));
+
+  // Work that runs later, when nobody watches.
+  const soon = { type: "once", runAt: "2099-01-01T00:00:00.000Z" };
+  const mine = await full.call("schedule_task", { prompt: "SAY x", schedule: soon, bindToCurrentThread: false });
+  denied("a wider task changed", await careful.call("schedule_task", { scheduledTaskId: mine.scheduledTaskId, prompt: "SAY y" }), up);
+  denied("a wider task deleted", await careful.call("delete_scheduled_task", { scheduledTaskId: mine.scheduledTaskId }), up);
+  denied("a task run without full access", await careful.call("run_scheduled_task_now", { taskId: mine.scheduledTaskId }), "capability_denied");
+  const small = await careful.call("schedule_task", { prompt: "SAY x", schedule: soon });
+  const tasks = () => lab.schedules();
+  check("a task gets the modes of its maker", (await tasks()).find((t) => t.id === small.scheduledTaskId)?.runtimeMode === "approval-required", JSON.stringify(small));
+  await lab.command("careful", "thread.runtime-mode.set", { runtimeMode: "full-access" });
+  denied("a task in a thread that the user widened", await (await lab.agent("later", "codex", { runtimeMode: "approval-required" })).call("schedule_task", { scheduledTaskId: small.scheduledTaskId, prompt: "SAY y" }), up);
+  await lab.command("careful", "thread.runtime-mode.set", { runtimeMode: "approval-required" });
+  denied("a sign-out scheduled", await full.call("schedule_task", { prompt: "/logout", schedule: soon }), "capability_denied");
+  check("a client's words do not make an agent's command before a run", (await full.call("schedule_task", { prompt: "SAY x", schedule: soon, gateScript: "touch /tmp/x" }), (await tasks()).every((t) => !t.gateScript)));
 
   // What only the server and its agents may say.
   const forged = [

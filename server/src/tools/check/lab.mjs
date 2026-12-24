@@ -76,6 +76,13 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
       await server.stop(signal);
       server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)] });
     },
+    /** The scheduled tasks as a client sees them. */
+    async schedules() {
+      const lists = server.stream("scheduledTasks.subscribe");
+      if (!(await until(() => lists.got.length, 5000))) throw new Error("no list of scheduled tasks came");
+      lists.stop();
+      return lists.got.at(-1).tasks;
+    },
     stop: (signal) => server.stop(signal),
   };
   await lab.must("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Kitchen", workspaceRoot: place.repo });

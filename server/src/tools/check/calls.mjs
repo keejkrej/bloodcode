@@ -30,6 +30,7 @@ export async function callEverything(lab, keep) {
   await lab.create("old", "codex", { title: "Old" });
   await lab.command("old", "thread.archive");
   const me = await lab.agent("me", "codex", { title: "Caller" });
+  await pause(400);
   const careful = await lab.agent("careful", "codex", { runtimeMode: "approval-required", title: "Careful caller" });
 
   // Reading.
@@ -121,6 +122,7 @@ export async function callEverything(lab, keep) {
 
   // New threads.
   const made = await call(me, "create_threads", { threads: [{ title: "Child A", prompt: "SAY a" }, { prompt: "SAY a much longer prompt line which goes on and on until it is well past the eighty characters" }, {}], clientRequestId: "c1" }, "create");
+  await lab.settled(made.threads[0].threadId, (p) => p.runs[0]?.status === "completed");
   await call(me, "create_threads", { threads: [{ title: "Child A", prompt: "SAY a" }], clientRequestId: "c1" }, "create again");
   await call(careful, "create_threads", { threads: [{ prompt: "SAY a", runtimeMode: "full-access" }] }, "create wider");
   await call(me, "create_threads", { threads: [{ prompt: "SAY a", target: { model: "nope" } }] }, "create with no such model");
@@ -139,6 +141,34 @@ export async function callEverything(lab, keep) {
   if (launched.threadId) await lab.settled(launched.threadId, done);
   await pause(500);
   await call(me, "t3_worktree_list", { refKind: "local" }, "worktree list local");
+
+  // Work that runs later.
+  const daily = { type: "fixed_time", timeOfDay: "09:30", weekdays: [1] };
+  await call(me, "schedule_task", { prompt: "SAY x" }, "schedule without a time");
+  await call(me, "schedule_task", { prompt: "SAY x", schedule: { type: "once", runAt: "2001-01-01T00:00:00.000Z" } }, "schedule in the past");
+  const bound = await call(me, "schedule_task", { prompt: "SAY by itself\nmore", schedule: { type: "interval", everyMs: 86400000 }, sendMode: "auto" }, "schedule here");
+  const apart = await call(me, "schedule_task", { prompt: "SAY apart", title: "Daily\nx", schedule: daily, bindToCurrentThread: false, enabled: false, clientRequestId: "s1" }, "schedule apart");
+  await call(me, "schedule_task", { prompt: "SAY apart", title: "Daily", schedule: daily, bindToCurrentThread: false, enabled: false, clientRequestId: "s1" }, "schedule again");
+  const id = apart.scheduledTaskId ?? "x";
+  await call(me, "list_scheduled_tasks", {}, "schedules");
+  await call(me, "list_scheduled_tasks", { scheduledTaskId: id }, "schedules one");
+  await call(me, "list_scheduled_tasks", { projectId: "none" }, "schedules of no project");
+  await call(me, "schedule_task", { scheduledTaskId: id, freshSession: true, enabled: true }, "schedule fresh");
+  await call(me, "schedule_task", { scheduledTaskId: id, bindToCurrentThread: true, title: " " }, "schedule bound");
+  await call(me, "schedule_task", { scheduledTaskId: id, bindToCurrentThread: false, freshSession: true }, "schedule both ways");
+  await call(me, "schedule_task", { scheduledTaskId: id, bindToCurrentThread: false, prompt: "SAY elsewhere" }, "schedule unbound");
+  await call(me, "schedule_task", { scheduledTaskId: "none", enabled: false }, "schedule nothing");
+  await call(careful, "schedule_task", { scheduledTaskId: id, enabled: false }, "schedule from below");
+  const stored = (await lab.schedules()).map(({ id, ...t }) => t).sort((a, b) => (a.title < b.title ? -1 : 1));
+  keep("schedules stored", stored);
+  await call(me, "run_scheduled_task_now", { taskId: "none" }, "schedule run nothing");
+  const ran = await call(me, "run_scheduled_task_now", { taskId: id }, "schedule run");
+  if (ran.threadId) await lab.settled(ran.threadId, done);
+  await call(me, "delete_scheduled_task", { scheduledTaskId: id }, "schedule delete");
+  await call(me, "delete_scheduled_task", { scheduledTaskId: id }, "schedule delete again");
+  await call(me, "delete_scheduled_task", { scheduledTaskId: bound.scheduledTaskId ?? "x" }, "schedule delete bound");
+  await call(me, "t3_thread_send", { threadId: "low", message: "SAY afresh", freshContext: true }, "send afresh");
+  await lab.settled("low", done);
 
   // Projects, which only a full-access caller may change.
   await call(careful, "t3_project_create", { title: "x", workspaceRoot: lab.work }, "project from below");

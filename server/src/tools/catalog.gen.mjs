@@ -10,12 +10,19 @@ export const offered = [
   "t3_thread_list", "t3_thread_read", "t3_thread_update", "t3_thread_send", "t3_thread_wait", "t3_thread_interrupt",
   "t3_thread_search", "t3_thread_configure", "t3_thread_organize", "t3_pending_request", "t3_queue", "t3_thread_launch",
   "t3_project_list", "t3_project_read", "t3_project_create", "t3_project_update", "t3_project_delete",
+  "schedule_task", "list_scheduled_tasks", "delete_scheduled_task", "run_scheduled_task_now",
   "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
 ];
 
 /** What this server cannot do for a tool: arguments it leaves out, and words that promise them. */
 export const changes = {
-  t3_thread_send: { without: ["freshContext", "outputSchema"] },
+  t3_thread_send: { without: ["outputSchema"] },
+  // A webhook needs an address on the internet, which only T3 Connect gives.
+  schedule_task: {
+    without: ["schedule.signature", "schedule.maxDeliveryAgeMinutes", "schedule.dedupe", "schedule.filters"],
+    choices: { "schedule.type": ["interval", "fixed_time", "once"] },
+    words: [[/ or `webhookUrl` \(creation only.*$/, "."], [", {type:'once',runAt}, or {type:'webhook'}.", ", or {type:'once',runAt}."]],
+  },
   t3_thread_wait: { without: ["untilOutput"] },
   t3_thread_launch: {
     without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "delegatedFrom", "workflowRun", "workspaceStrategy.repositories"],
@@ -37,6 +44,7 @@ export function changed(tool) {
     if (!schema.properties[name] || schema.required?.includes(name)) throw new Error(`${tool.name} cannot go without ${path}`);
     delete schema.properties[name];
   }
+  for (const [path, left] of Object.entries(change.choices ?? {})) path.split(".").reduce((at, part) => at.properties[part], next.inputSchema).enum = left;
   if (change.needs) next.inputSchema.required = [...(next.inputSchema.required ?? []), ...change.needs];
   for (const [from, to] of change.words ?? []) {
     let done = false;

@@ -1,0 +1,161 @@
+/// Tools for work that runs by itself later.
+namespace t3.tools
+
+/// Every task as the engine lists it.
+fn all_tasks(d: Desk) -> Vec<t3.orch.J> fails { Failure } {
+    match d.areas.orchestration.ask("scheduledTasks.list", "{}") {
+        .Value(text) => members(t3.orch.J.stored(text), "tasks")
+        .Fail(text) => fail wrong("orchestration_error", "Could not list scheduled tasks: ${refusal_of(t3.orch.J.stored(text)).message}")
+        _ => fail wrong("orchestration_error", "Could not list scheduled tasks: the server did not answer in time.")
+    }
+}
+
+fn task_of(d: Desk, id: str) -> t3.orch.J fails { Failure } {
+    for t in all_tasks(d)? { if t.is_str("id", id) { return t.clone() } }
+    fail wrong("task_not_found", "Scheduled task $id was not found.")
+}
+
+fn mode_of(task: t3.orch.J) -> str { task.str_or("threadMode", if task.lacks("threadId") { "new_thread" } else { "continue" }) }
+
+/// How the last run went. One that began and is not over counts as running.
+fn last_status(task: t3.orch.J) -> str {
+    let status = task.str_or("lastRunStatus", "never")
+    if status == "succeeded" && (task.is_true("lastRunQueued") || task.is_true("lastRunInProgress")) { "running" } else { status }
+}
+
+fn task_summary(task: t3.orch.J, whole: bool) -> t3.orch.J {
+    let mode = mode_of(task)
+    let out = t3.orch.obj([("scheduledTaskId", task.copy_at("id") ?? .Null), ("title", task.copy_at("title") ?? .Null)])
+    if whole { out.set("prompt", task.copy_at("prompt") ?? .Null) }
+    out.set("enabled", .Bool(task.is_true("enabled")))
+    out.set("projectId", task.copy_at("projectId") ?? .Null)
+    out.set("boundThreadId", task.copy_at("threadId") ?? .Null)
+    out.set("freshSession", .Bool(mode == "fresh_session"))
+    // Only a task that goes on in one conversation can join a turn at work.
+    out.set("sendMode", .Str(if mode == "continue" { task.str_or("sendMode", "queue") } else { "queue" }))
+    out.set("schedule", task.copy_at("schedule") ?? .Null)
+    out.set("nextRunAt", task.copy_at("nextRunAt") ?? .Null)
+    out.set("lastRunStatus", .Str(last_status(task)))
+    if task.is_true("lastRunQueued") { out.set("lastRunQueued", .Bool(true)) }
+    if task.copy_at("webhook") is .Some(hook) && !hook.is_null() { out.set("webhookSignature", .Str(if hook.is_true("hasSecret") { "set" } else { "none" })) }
+    if task.copy_at("blockedByPolicy") is .Some(why) { out.set("blockedByPolicy", why) }
+    out
+}
+
+/// `list_scheduled_tasks`.
+fn schedule_list(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.me()?
+    let project = input.str_at("projectId") ?? me.str_or("projectId", "")
+    let one = input.str_at("scheduledTaskId")
+    let out: Vec<t3.orch.J> = []
+    for t in all_tasks(d)? { if t.is_str("projectId", project) && (one.is_none() || t.str_at("id") == one) { out.push(task_summary(t, one.is_some())) } }
+    t3.orch.obj([("tasks", .Arr(out))])
+}
+
+/// Where the worktrees of a task start: at the default branch as the remote has it.
+fn schedule_base(git: t3.vcs.Git, root: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let remotes = t3.vcs.remote_names(git, root)
+    if t3.vcs.primary_remote(remotes) is .Some(remote) {
+        let names: Vec<str> = [t3.vcs.default_branch(git, root, remotes) ?? "main", "main", "master"]
+        for name in names { if has_commit(git, root, "refs/remotes/$remote/$name") { return "$remote/$name" } }
+    }
+    if !has_commit(git, root, "refs/heads/main") && has_commit(git, root, "refs/heads/master") { "master" } else { "main" }
+}
+fn has_commit(git: t3.vcs.Git, root: str, name: str) -> bool needs { std.sys.Process, std.sys.Fs } { git.word(root, ["rev-parse", "--verify", "--quiet", "$name^{commit}"]).is_some() }
+
+/// Where the runs work: in the thread's own folder, else in a new worktree each time.
+fn schedule_place(d: Desk, bound: bool, project: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs } {
+    if bound { return t3.orch.obj([("type", .Str("root"))]) }
+    let base = schedule_base(d.areas.workspace.repos.git, project.str_or("workspaceRoot", ""))
+    t3.orch.obj([("type", .Str("worktree")), ("baseRef", .Str(base)), ("startFromOrigin", .Bool(true))])
+}
+
+const OTHER_PROJECT: str = "bindToCurrentThread binds to this thread, which belongs to a different project."
+
+/// `schedule_task`: makes a task, or changes one when it is named.
+fn schedule_task(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Failure } {
+    let me = d.at_work()?
+    if (input.copy_at("schedule") ?? .Null).is_str("type", "webhook") { fail wrong("invalid_request", "This server cannot receive webhooks yet. Use an interval, fixed_time or once schedule.") }
+    let (c, verb) = if input.str_at("scheduledTaskId") is .Some(id) { (changed_task(d, me, task_of(d, id)?, input)?, "update scheduled task") } else { (new_task(d, me, input)?, "schedule task") }
+    let done = d.send("scheduledTasks.upsert", c) catch { e => fail if e.code == "orchestration_error" { wrong(e.code, "Could not $verb: ${e.message}") } else { e } }
+    task_summary(done.copy_at("task") ?? .Null, true)
+}
+
+fn new_task(d: Desk, me: t3.orch.J, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random } fails { Failure } {
+    if input.lacks("prompt") || input.lacks("schedule") { fail wrong("invalid_request", "A new scheduled task needs `prompt` and `schedule`.") }
+    let own = me.str_or("projectId", "")
+    let id = input.str_at("projectId") ?? own
+    let project = d.project(id)?
+    if project.is_null() { fail wrong("invalid_request", NO_PROJECT) }
+    let bound = if input.has("bindToCurrentThread") { input.is_true("bindToCurrentThread") } else { id == own }
+    if bound && id != own { fail wrong("invalid_request", OTHER_PROJECT) }
+    let (line, _) = first_characters(t3.orch.opening_line(input.str_or("prompt", "")), 80)
+    let title = t3.orch.opening_line(input.str_or("title", ""))
+    if title.is_empty() { title = if line.is_empty() { "Scheduled task" } else { line } }
+    let c = t3.orch.obj([("title", .Str(title)), ("prompt", input.copy_at("prompt") ?? .Null), ("enabled", .Bool(!input.has("enabled") || input.is_true("enabled"))), ("schedule", input.copy_at("schedule") ?? .Null), ("projectId", .Str(id))
+        ("threadId", if bound { .Str(d.caller.thread.clone()) } else { .Null }), ("threadMode", .Str(if input.is_true("freshSession") { "fresh_session" } else if bound { "continue" } else { "new_thread" }))
+        ("workspaceStrategy", schedule_place(d, bound, project)), ("modelSelection", me.copy_at("modelSelection") ?? .Null), ("runtimeMode", me.copy_at("runtimeMode") ?? .Null), ("interactionMode", me.copy_at("interactionMode") ?? .Null)])
+    // The same key names the same task.
+    if input.str_at("clientRequestId") is .Some(key) { c.set("commandId", .Str(d.command_id("schedule-task", .Some(key)))) }
+    if input.copy_at("sendMode") is .Some(how) { c.set("sendMode", how) }
+    c
+}
+
+fn changed_task(d: Desk, me: t3.orch.J, old: t3.orch.J, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Process, std.sys.Fs } fails { Failure } {
+    let bind: Option<bool> = if input.has("bindToCurrentThread") { .Some(input.is_true("bindToCurrentThread")) } else { .None }
+    let fresh: Option<bool> = if input.has("freshSession") { .Some(input.is_true("freshSession")) } else { .None }
+    if bind == .Some(true) && !me.is_str("projectId", old.str_or("projectId", "")) { fail wrong("invalid_request", OTHER_PROJECT) }
+    let had = old.str_or("threadId", "")
+    // Saving keeps a thread unless the task goes back to new ones, so this pair would go on in the old.
+    if bind == .Some(false) && fresh == .Some(true) && !had.is_empty() {
+        fail wrong("invalid_request", "To move this task to a new thread with fresh sessions, first unbind it with bindToCurrentThread: false, then set freshSession: true in a second call.")
+    }
+    let thread = match bind { .None => had.clone(), .Some(true) => d.caller.thread.clone(), .Some(false) => "" }
+    let c = t3.orch.obj([("requireExisting", .Bool(true)), ("threadId", if thread.is_empty() { .Null } else { .Str(thread.clone()) }), ("threadMode", .Str(next_mode(mode_of(old), bind, fresh, thread.is_empty())))])
+    for key in ["id", "projectId", "modelSelection", "runtimeMode", "interactionMode"] { c.set(key, old.copy_at(key) ?? .Null) }
+    for key in ["title", "prompt", "enabled", "schedule"] { c.set(key, input.copy_at(key) ?? old.copy_at(key) ?? .Null) }
+    let title = t3.orch.opening_line(input.str_or("title", ""))
+    if title.is_empty() { c.set("title", old.copy_at("title") ?? .Null) } else { c.set("title", .Str(title)) }
+    // The place stays unless the task gains or loses its thread: a task without one must not go on in
+    // the project's own folder.
+    c.set("workspaceStrategy", if thread.is_empty() == had.is_empty() { old.copy_at("workspaceStrategy") ?? .Null } else { schedule_place(d, !thread.is_empty(), d.project(old.str_or("projectId", ""))?) })
+    if input.copy_at("sendMode") is .Some(how) { c.set("sendMode", how) }
+    c
+}
+
+/// How the runs of a changed task reach their thread. `loose` is a task without one.
+fn next_mode(before: str, bind: Option<bool>, fresh: Option<bool>, loose: bool) -> str {
+    if bind.is_none() && fresh.is_none() { return before.clone() }
+    if fresh ?? (bind != .Some(false) && before == "fresh_session") { "fresh_session" } else if loose && (bind == .Some(false) || before == "new_thread") { "new_thread" } else { "continue" }
+}
+
+/// `delete_scheduled_task`.
+fn schedule_delete(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    let id = input.str_or("scheduledTaskId", "")
+    let _ = task_of(d, id)?
+    let _ = d.send("scheduledTasks.delete", t3.orch.obj([("id", .Str(id.clone()))])) catch { e => fail if e.code == "orchestration_error" { wrong(e.code, "Could not delete scheduled task: ${e.message}") } else { e } }
+    t3.orch.obj([("scheduledTaskId", .Str(id)), ("deleted", .Bool(true))])
+}
+
+/// `run_scheduled_task_now`.
+fn schedule_run(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    let id = input.str_or("taskId", "")
+    if !all_tasks(d)?.any({ t => t.is_str("id", id) }) { fail wrong("invalid_request", "The scheduled task was not found.") }
+    let done = d.send("scheduledTasks.runNow", t3.orch.obj([("id", .Str(id.clone()))]))?
+    let task = done.copy_at("task") ?? .Null
+    let out = t3.orch.obj([("taskId", .Str(id)), ("threadId", done.copy_at("threadId") ?? .Null)])
+    if done.str_at("threadId") is .Some(thread) { out.set("link", .Str(d.link(thread, ""))) }
+    out.set("lastRunStatus", .Str(last_status(task)))
+    if task.is_true("lastRunQueued") { out.set("lastRunQueued", .Bool(true)) }
+    for key in ["lastRunError", "runCount", "nextRunAt"] { out.set(key, task.copy_at(key) ?? .Null) }
+    out
+}
+
+test "a changed task reaches its thread as before, unless the change says otherwise" {
+    assert next_mode("fresh_session", .None, .None, true) == "fresh_session"
+    assert next_mode("continue", .None, .Some(true), false) == "fresh_session" && next_mode("fresh_session", .None, .Some(false), false) == "continue"
+    assert next_mode("new_thread", .Some(true), .None, false) == "continue" && next_mode("continue", .Some(false), .None, true) == "new_thread"
+    assert next_mode("fresh_session", .Some(true), .None, false) == "fresh_session" && next_mode("fresh_session", .Some(false), .None, true) == "new_thread"
+}
