@@ -44,10 +44,7 @@ export default async (t) => {
   const writes = () => requests().filter((r) => r.writes)
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
-  await press("Add project…", "button"); await wait("Project folder")
-  await type(t.repo); await sleep(100); await key("Enter")
-  await wait("Pick a thread to continue")
-  await press("New thread", "button"); await wait("Message")
+  if (!say(await t.addProject(), "a project is added")) return
   say((await seen("Open pull requests", "button")).length === 0, "a thread that is not there yet has no pull requests")
   await press("Message"); await type("WRITE one.txt first"); await key("Enter")
   say(await reads(/Wrote +one\.txt\./), "a turn changes a file")

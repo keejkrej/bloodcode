@@ -13,9 +13,7 @@ export default async (t) => {
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
-  await press("Add project…", "button"); await wait("Project folder")
-  await type(t.repo); await sleep(100); await key("Enter")
-  await wait("Pick a thread to continue")
+  if (!say(await t.addProject(), "a project is added")) return
   await page.size(1200, 1500)
   await press("Settings", "button"); await press("Scheduled tasks"); await wait("No scheduled tasks yet")
   await press("New task", "button"); await wait("Prompt")
@@ -32,7 +30,8 @@ export default async (t) => {
   await shot("form")
   await press("Create task")
   say(await wait("Actions for Water the plants") && Date.parse(task()?.next_run_at) === at.getTime(), "it is planned for that minute"); await shot("planned")
-  await press("Close settings", "button"); await wait("Pick a thread to continue")
+  await press("Close settings", "button")
+  if (!say(await t.waitForDraft(), "closing settings returns to the project draft")) return
   say(threads() === 0 && Date.now() < at.getTime(), "and nothing runs before it")
 
   let early = false

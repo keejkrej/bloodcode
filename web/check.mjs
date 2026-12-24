@@ -1,7 +1,7 @@
 // The steps of `check.sh`, which sets up the home and the repository.
 import { execFileSync, spawn } from "node:child_process"
 import { existsSync, readFileSync, writeFileSync, openSync } from "node:fs"
-import { dirname, join } from "node:path"
+import { basename, dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { open, sleep } from "./chrome.mjs"
 
@@ -58,7 +58,7 @@ try {
   const { js, mouse, key, type } = page
 
   // What the page tells screen readers is also how this check reads the screen.
-  const nodes = () => js(`[...document.querySelectorAll("#mirror div")].map((e) => { const b = e.getBoundingClientRect(); return { role: e.getAttribute("role") ?? "", label: e.getAttribute("aria-label") ?? e.firstChild?.data ?? "", value: e.firstChild?.data ?? "", x: b.x, y: b.y, w: b.width, h: b.height, off: e.getAttribute("aria-disabled") === "true" } })`)
+  const nodes = () => js(`[...document.querySelectorAll("#mirror div")].map((e) => { const b = e.getBoundingClientRect(); return { role: e.getAttribute("role") ?? "", label: e.getAttribute("aria-label") ?? e.firstChild?.data ?? "", value: e.firstChild?.data ?? "", x: b.x, y: b.y, w: b.width, h: b.height, off: e.getAttribute("aria-disabled") === "true", selected: e.getAttribute("aria-selected") === "true" } })`)
   const seen = async (want, role) => (await nodes()).filter((n) => (!role || n.role === role) && (typeof want === "string" ? n.label === want : want.test(n.label) || want.test(n.value)))
   const wait = async (want, { role, ms = 8000 } = {}) => {
     for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) { const all = await seen(want, role); if (all.length) return all[all.length - 1] }
@@ -81,12 +81,27 @@ try {
     await sleep(150)
     return true
   }
+  const waitForDraft = async () => {
+    const prefix = `New thread, ${basename(repo)},`
+    for (const end = Date.now() + 8000; Date.now() < end; await sleep(80)) {
+      const all = await nodes()
+      if (all.some((n) => n.role === "button" && n.selected && n.label.startsWith(prefix)) && all.some((n) => n.label === "Message")) return true
+    }
+    return false
+  }
+  // Adding a project already opens its draft. A second New thread press reuses it
+  // and moves focus off the composer before the first keystroke.
+  const addProject = async () => {
+    if (!await press("Add project…", "button") || !await wait("Project folder")) return false
+    await type(repo); await sleep(100); await key("Enter")
+    return waitForDraft()
+  }
   let shots = 0
   const shot = async (name) => { await sleep(120); await page.shot(join(out, `${++shots}-${name}.png`)) }
   const dump = async () => writeFileSync(join(out, "screen.json"), JSON.stringify(await nodes(), null, 1))
   const file = (name) => { const p = join(repo, name); return existsSync(p) ? readFileSync(p, "utf8").trim() : "" }
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
-  const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
+  const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, addProject, waitForDraft, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
   await plan.default({ ...tools, ...own.more })
 

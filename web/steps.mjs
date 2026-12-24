@@ -11,12 +11,8 @@ export default async (t) => {
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
   await words()
 
-  await press("Add project…", "button"); await wait("Project folder")
-  await type(t.repo); await sleep(100); await key("Enter")
-  say(await wait("Pick a thread to continue"), "a project is added")
-  await press("New thread", "button")
+  if (!say(await t.addProject(), "a project is added")) return
   say(await wait("Message") && await reads(/Ask anything/), "a new thread opens")
-  await sleep(200)
   await type("typed at once")
   say(await reads(/typed at once/), "typing goes into it without a click")
   await key("a", 4); await key("Backspace")
@@ -77,4 +73,16 @@ export default async (t) => {
   await page.size(390, 844, 3, true); await sleep(500)
   say(await inside(390, 844), "and a phone"); await shot("phone")
   await press("Toggle sidebar"); say(await wait("Close sidebar"), "where the threads slide in"); await shot("phone-threads"); await t.dump()
+
+  // Once the first draft has been sent, New thread must open and focus a different draft.
+  await press("Close sidebar")
+  await page.size(1200, 800)
+  const openThread = () => t.js('sessionStorage.getItem("t3code:open")')
+  const previous = await openThread()
+  await press("New thread", "button")
+  const ready = await t.waitForDraft() && await reads(/Ask anything/)
+  const current = await openThread()
+  if (!say(ready && previous && current && previous !== current, "New thread opens a different draft")) return
+  await type("typed in the next draft")
+  say(await reads(/typed in the next draft/), "typing goes into the next draft without a click")
 }
