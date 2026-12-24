@@ -20,7 +20,9 @@ export async function until(test, ms = 15000) {
 let failures = 0;
 export function check(what, ok, seen) {
   if (!ok) failures += 1;
-  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${String(typeof seen === "string" ? seen : JSON.stringify(seen)).slice(0, 2500)}`}`);
+  // Of a page only what a person would read.
+  const text = (s) => s.replace(/^[\s\S]*<main>/, "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${String(typeof seen === "string" ? text(seen) : JSON.stringify(seen)).slice(0, 2500)}`}`);
   return ok;
 }
 
@@ -173,6 +175,17 @@ export async function approve(browser, r, code, answer = "yes") {
   const seen = await browser.open(`${r.origin}/link`, { form: { code } });
   const done = await browser.open(`${r.origin}/link/answer`, { form: { code, answer } });
   return { seen, done };
+}
+/** Where a button that makes a one-time code leads. The code is in the answer's body only. */
+export function onward(page) {
+  const to = page.body.match(/id="onward" class="[^"]*" href="([^"]+)"/)?.[1]?.replaceAll("&amp;", "&");
+  if (JSON.stringify(page.headers).includes("token")) throw new Error("a one-time code is in a header");
+  return to ?? "";
+}
+/** Runs one of the connector's commands to its end. */
+export function command(program, home, args, env = {}) {
+  const child = start(program, [...args, "--home", home], env);
+  return new Promise((done) => child.once("close", (code) => { children.delete(child); done({ code, said: child.said }); }));
 }
 export const online = (connector) => until(() => connector.child.said.match(/Online at (\S+)/)?.[1]);
 

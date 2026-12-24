@@ -1,16 +1,16 @@
 // The working path once, from the first sign-in to a chat's socket, through a real `t3` server.
-// usage: node relay/check/path.mjs T3_RELAY T3
+// usage: node relay/check/path.mjs T3_RELAY T3 [WEB_CLIENT_FOLDER]
 import fs from "node:fs";
 import path from "node:path";
-import { approve, Browser, check, finish, freePort, link, online, relay, request, root, signIn, signInService, start, until } from "./stand.mjs";
+import { approve, Browser, check, command, finish, freePort, link, online, onward, relay, request, root, signIn, signInService, start, until } from "./stand.mjs";
 
-const [program, t3] = process.argv.slice(2).map((p) => path.resolve(p));
+const [program, t3, client] = process.argv.slice(2).map((p) => path.resolve(p));
 const app = await signInService();
 const r = await relay(program, app);
 const port = await freePort();
 const base = path.join(root, "home");
 fs.mkdirSync(base);
-start(t3, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", base, "--no-browser"], { T3CODE_HOME: base });
+start(t3, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", base, "--no-browser"], { T3CODE_HOME: base, ...(client && { T3CODE_CLIENT_DIR: client }) });
 if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(() => true, () => false), 30000))) throw new Error("the t3 server did not start");
 
 const me = new Browser("198.51.100.7");
@@ -29,9 +29,10 @@ const listed = await until(async () => { const l = await me.open(`${r.origin}/`)
 check("the list shows it online with its version", listed && /T3 Code \d/.test(listed.body), done.body);
 
 const label = new URL(origin).hostname.split(".")[0];
-const opened = await me.open(`${r.origin}/machines/${label}/open`, { form: {}, follow: false });
-const to = opened.headers.location ?? "";
-check("Open leads to the machine with a one-time code", opened.status === 303 && to.startsWith(`${origin}/pair#token=`), opened);
+const opened = await me.open(`${r.origin}/machines/${label}/open`, { form: {} });
+const to = onward(opened);
+check("Open leads to the machine with a one-time code, in no header", opened.status === 200 && to.startsWith(`${origin}/pair#token=`), opened);
+check("nothing keeps that page", opened.headers["cache-control"] === "no-store");
 const page = await me.open(to);
 check("the machine's own web client answers there", page.status === 200, page.status);
 
@@ -55,4 +56,29 @@ socket.close();
 
 const phone = await me.open(`${r.origin}/machines/${label}/phone`, { form: {} });
 check("the phone page has an app link and a QR code", /href="t3code:\/\/pair\?pairingUrl=http%3A%2F%2F/.test(phone.body) && phone.body.includes("class=\"qr\""), phone.body);
+
+const at = `${r.origin}/machines/${label}`;
+const devices = await me.open(`${at}/devices`, { form: {} });
+const row = devices.body.split("<li").find((x) => x.includes("<h2>Homeport, Chrome on Mac</h2>")) ?? "";
+check("the dashboard lists who is signed in to the machine", row !== "", devices.body);
+const id = row.match(/name="id" value="([^"]+)"/)?.[1];
+const after = await me.open(`${at}/signout`, { form: { id } });
+check("a device can be signed out", !after.body.includes("<h2>Homeport, Chrome on Mac</h2>") && after.body.includes("Signed in to"), after.body);
+const still = await request(r.port, { method: "POST", host: new URL(origin).host, path: "/api/auth/websocket-ticket/rpc", headers: { authorization: `Bearer ${bearer}` }, body: "" });
+check("its token is worthless then", still.status === 401, still.status);
+check("made-up devices are refused", (await me.open(`${at}/signout`, { form: { id: "--help" } })).body.includes("not signed in any more"));
+
+const renamed = await me.open(`${at}/rename`, { form: { title: "Attic & co" }, headers: { "hx-request": "true" } });
+check("a machine can be renamed and keeps its address", renamed.body.includes("Attic &amp; co") && renamed.body.includes(origin), renamed.body);
+
+await command(program, box.home, ["approve", "on"]);
+const waits = await me.open(`${at}/open`, { form: {} });
+check("with approval on, a new device waits", waits.status === 502 && waits.body.includes("t3-relay allow"), waits.body);
+const allowed = await command(program, box.home, ["allow"]);
+check("the machine says who waits", allowed.code === 0 && /Homeport, Chrome on Mac/.test(allowed.said), allowed.said);
+check("then it comes in once", onward(await me.open(`${at}/open`, { form: {} })) !== "" && (await me.open(`${at}/open`, { form: {} })).status === 502);
+
+const gone = await me.open(`${at}/remove`, { form: { sure: "yes" } });
+check("a removed machine is gone at once", gone.body.includes("Add your first machine") && (await until(() => box.child.exitCode === 1)) && (await request(r.port, { host: new URL(origin).host })).status === 421, box.child.said);
+check("its connector says so and stops", box.child.said.includes("removed in the dashboard"), box.child.said);
 await finish();

@@ -3,7 +3,7 @@ namespace relay.connector
 
 fn say(text: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("$text\n")) }
 
-struct Asked { words: Vec<str> = [], home: str = "", base_dir: str = "", t3: str = "", name: str = "", service: bool = false }
+struct Asked { words: Vec<str> = [], home: str = "", base_dir: str = "", t3: str = "", name: str = "", service: bool = false, approve: bool = false }
 
 fn read_args(args: Vec<str>) -> Asked fails { relay.Trouble } {
     let a = Asked {}
@@ -12,6 +12,7 @@ fn read_args(args: Vec<str>) -> Asked fails { relay.Trouble } {
         let w = args[i].clone()
         i += 1
         if w == "--service" { a.service = true; continue }
+        if w == "--approve" { a.approve = true; continue }
         if !w.starts_with("--") { a.words.push(w); continue }
         let value = if i < args.len() { args[i].clone() } else { fail relay.Trouble { message: "$w needs a value." } }
         i += 1
@@ -42,8 +43,8 @@ fn machine_name() -> str needs { std.sys.Env, std.sys.Process } {
 }
 
 fn machine_system() -> str needs { std.sys.Process } {
-    let arch = output_of("uname", ["-m"])
-    if std.os.target() is .MacOs { "macOS ${output_of("sw_vers", ["-productVersion"])}, $arch" } else { "${output_of("uname", ["-s"])}, $arch" }
+    let arch = match std.os.host_cpu() { .Aarch64 => "arm64", .X86_64 => "x64" }
+    match std.os.target() { .MacOs => "macOS ${output_of("sw_vers", ["-productVersion"])}, $arch", .Windows => "Windows, $arch", _ => "Linux, $arch" }
 }
 
 fn why(r: relay.Refusal) -> str {
@@ -67,9 +68,12 @@ pub fn run_command(args: Vec<str>) -> u8 needs { std.sys.Host, http.HostLookup, 
         let home = open_home(a.home)
         match args[0] {
             "link" => link_command(home, a)?
+            "allow" => allow_command(home)
+            "approve" => approve_command(home, a)?
+            "service" => service_command(home, a)?
             "run" => run_link(home, home.link() ?? fail relay.Trouble { message: "This machine is not linked to a relay. Run `t3-relay link` first." }, .Attach, a)?
             "status" => status_command(home)
-            "unlink" => unlink_command(home)
+            "unlink" => unlink_command(home)?
             _ => { std.sys.Stdio.eprintln("There is no command ${args[0]}."); 2 }
         }
     } catch {
@@ -82,20 +86,24 @@ fn link_command(home: Home, a: Asked) -> u8 needs { std.sys.Host, http.HostLooku
     if a.words.len() != 1 { fail relay.Trouble { message: "Name the relay: t3-relay link https://connect.example.com" } }
     if home.link() is .Some(l) && l.origin != "" { fail relay.Trouble { message: "This machine is linked to ${l.relay} already. To change that, run `t3-relay unlink` first." } }
     let to = place_of(a.words[0])?
-    let l = Link { relay: to.origin(), relay_key: "", seed: relay.random_hex(32), base_dir: a.base_dir.clone(), t3: a.t3.clone() }
+    let l = Link { relay: to.origin(), relay_key: "", seed: relay.random_hex(32), base_dir: a.base_dir.clone(), t3: a.t3.clone(), approve: a.approve }
     if find_server(l.t3_home()) is .None { std.sys.Stdio.eprintln("T3 Code does not run on this machine yet. It can be linked now and reached once T3 Code runs.") }
-    run_link(home, l, .Link, a)?
+    if a.service { check_service()? }
+    let code = run_link(home, l, .Link, a)?
+    if !a.service || code != 0 || home.link() is .None { return code }
+    install_service(home)?
 }
 
 fn run_link(home: Home, l: Link, wants: relay.Wants, a: Asked) -> u8 needs { std.sys.Host, http.HostLookup, std.tasks.Tasks } fails { relay.Trouble, std.sys.IoError } {
-    if home.state() is .Some(s) && s.state != "stopped" { fail relay.Trouble { message: "A connector runs already (pid ${s.pid})." } }
+    if home.state() is .Some(s) { fail relay.Trouble { message: "A connector runs already (pid ${s.pid})." } }
     let signals = std.sys.Signals.open([.Int, .Term])?
     defer { let _ = try std.sys.Signals.close(move signals) }
     let told = ""
     let end = run(home, l.clone(), wants, if a.name.is_empty() { machine_name() } else { a.name.clone() }, machine_system(), "", signals) { news =>
         match news {
             .Linking { code, page } => say("To add this machine, open\n\n  $page\n\nand enter the code\n\n  $code\n\nIts key is ${relay.fingerprint(relay.public_of(relay.key_of(l.seed) ?? [0; 32]))}. The dashboard shows the same one.\nWaiting ...")
-            .Online { origin } => { told = ""; say("Online at $origin") }
+            // With a service, the service takes over from here.
+            .Online { origin } => { told = ""; say("Online at $origin"); if wants == .Link && a.service { return false } }
             // The same trouble is told once, not every half minute.
             .Trouble { why: w } => if told != w { told = w.clone(); std.sys.Stdio.eprintln(w) }
         }
@@ -103,7 +111,8 @@ fn run_link(home: Home, l: Link, wants: relay.Wants, a: Asked) -> u8 needs { std
     }?
     match end {
         .Stopped => 0
-        .Refused(r) => { home.tell(why(r), l.origin, relay.now_ms()); std.sys.Stdio.eprintln(why(r)); 1 }
+        // A service manager must not start again what the relay turned away for good.
+        .Refused(r) => { home.tell("stopped", l.origin, relay.now_ms()); std.sys.Stdio.eprintln(why(r)); if a.service { 0 } else { 1 } }
     }
 }
 
@@ -117,8 +126,41 @@ fn status_command(home: Home) -> u8 needs { std.sys.Host } {
     }
 }
 
-fn unlink_command(home: Home) -> u8 needs { std.sys.Host } {
+/// Lets in the device that waits, when this machine asks first.
+fn allow_command(home: Home) -> u8 needs { std.sys.Host } {
+    match home.allow_waiting(relay.now_ms()) {
+        .Some(label) => { say("Allowed once, for 10 minutes: $label\nNow open this machine there again. If you did not start this, run `t3-relay unlink`."); 0 }
+        .None => { say("No device waits."); 1 }
+    }
+}
+
+fn approve_command(home: Home, a: Asked) -> u8 needs { std.sys.Host } fails { relay.Trouble, std.sys.IoError } {
+    let l = home.link() ?? fail relay.Trouble { message: "This machine is not linked to a relay." }
+    match if a.words.is_empty() { "" } else { a.words[0].clone() } {
+        "on" => { l.approve = true }
+        "off" => { l.approve = false }
+        _ => fail relay.Trouble { message: "Say `t3-relay approve on` or `t3-relay approve off`." }
+    }
+    home.save(l)?
+    say(if l.approve { "Every new device now waits until you run `t3-relay allow` here." } else { "New devices come in with one click in the dashboard." })
+    0
+}
+
+fn service_command(home: Home, a: Asked) -> u8 needs { std.sys.Host } fails { relay.Trouble, std.sys.IoError } {
+    match if a.words.is_empty() { "show" } else { a.words[0].clone() } {
+        "show" => { say(describe_service(home)); 0 }
+        "install" => {
+            if home.link() is .None { fail relay.Trouble { message: "Link this machine first: t3-relay link https://connect.example.com --service" } }
+            install_service(home)?
+        }
+        "remove" => { remove_service(home); say("The service is gone. This machine is still linked: `t3-relay run` connects it."); 0 }
+        _ => fail relay.Trouble { message: "Say `t3-relay service`, `t3-relay service install` or `t3-relay service remove`." }
+    }
+}
+
+fn unlink_command(home: Home) -> u8 needs { std.sys.Host } fails { relay.Trouble } {
     if home.link() is .None { say("This machine is not linked to a relay."); return 0 }
+    remove_service(home)
     if home.state() is .Some(s) { let _ = try std.sys.Process.kill(s.pid, 15) }
     home.forget()
     say("This machine left the relay and forgot its key. Also remove it in the dashboard.")
