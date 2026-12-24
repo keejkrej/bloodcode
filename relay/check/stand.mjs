@@ -64,7 +64,7 @@ export function start(program, args, env = {}) {
 /** Stands in for Railway's sign-in service, and is as strict as its documentation says. */
 export async function signInService() {
   const port = await freePort();
-  const app = { id: "rlwy_app", secret: "s3cret:/+ value", person: "person-1", codes: new Map(), tokens: new Map(), asked: [] };
+  const app = { id: "rlwy_app", secret: "s3cret:/+ value", person: "person-1", email: "someone@example.com", codes: new Map(), tokens: new Map(), asked: [] };
   app.url = `http://127.0.0.1:${port}/oauth`;
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, app.url);
@@ -76,7 +76,7 @@ export async function signInService() {
       app.asked.push(q);
       if (q.get("client_id") !== app.id || q.get("response_type") !== "code" || q.get("code_challenge_method") !== "S256") return json(400, { error: "invalid_request" });
       const code = crypto.randomBytes(12).toString("hex");
-      app.codes.set(code, { challenge: q.get("code_challenge"), back: q.get("redirect_uri"), person: app.person });
+      app.codes.set(code, { challenge: q.get("code_challenge"), back: q.get("redirect_uri"), person: { sub: app.person, email: app.email } });
       res.writeHead(302, { location: `${q.get("redirect_uri")}?code=${code}&state=${q.get("state")}&iss=${encodeURIComponent(app.url)}` });
       return res.end();
     }
@@ -90,11 +90,11 @@ export async function signInService() {
       if (!known || known.back !== q.get("redirect_uri") || known.challenge !== challenge || q.get("grant_type") !== "authorization_code") return json(400, { error: "invalid_grant" });
       const token = crypto.randomBytes(12).toString("hex");
       app.tokens.set(token, known.person);
-      return json(200, { access_token: token, token_type: "Bearer", expires_in: 3600, id_token: "x.y.z", scope: "openid" });
+      return json(200, { access_token: token, token_type: "Bearer", expires_in: 3600, id_token: "x.y.z", scope: "openid email" });
     }
     if (url.pathname === "/oauth/me") {
       const person = app.tokens.get((req.headers.authorization ?? "").replace("Bearer ", ""));
-      return person ? json(200, { sub: person, email: "someone@example.com", name: null }) : json(401, { error: "invalid_token" });
+      return person ? json(200, { ...person, name: null }) : json(401, { error: "invalid_token" });
     }
     json(404, {});
   }).listen(port, "127.0.0.1");
@@ -163,6 +163,46 @@ export async function signIn(browser, r) {
   let page = await browser.open(`${r.origin}/signin`);
   if (page.body.includes("Setup code")) page = await browser.open(`${r.origin}/setup`, { form: { code: SETUP } });
   return page;
+}
+
+/** Stands in for our app on a device: one key that signs every request, and what it knows of the relay. */
+export class Device {
+  constructor(r, name, address = "198.51.100.50") {
+    Object.assign(this, { r, name, address, base: `${r.origin}/-relay/app`, token: "", late: 0 });
+    this.pair = crypto.generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const { kty, crv, x, y } = this.pair.publicKey.export({ format: "jwk" });
+    this.jwk = { kty, crv, x, y };
+    this.jkt = crypto.createHash("sha256").update(JSON.stringify({ crv, kty, x, y })).digest("base64url");
+  }
+  proof(method, url, { token, ...more } = {}) {
+    const part = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+    const text = `${part({ typ: "dpop+jwt", alg: "ES256", jwk: this.jwk })}.${part({ jti: crypto.randomUUID(), htm: method, htu: url.split("?")[0], iat: Math.floor(Date.now() / 1000) + this.late, ...(token && { ath: crypto.createHash("sha256").update(token).digest("base64url") }), ...more })}`;
+    return `${text}.${crypto.sign("sha256", Buffer.from(text), { key: this.pair.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
+  }
+  /** What the browser opens. */
+  address_(back = "http://127.0.0.1:41999/back", more = {}) {
+    this.verifier = crypto.randomBytes(32).toString("base64url");
+    this.state = crypto.randomBytes(8).toString("hex");
+    this.back = back;
+    return `${this.base}/authorize?${new URLSearchParams({ response_type: "code", client_id: "bloodcode", redirect_uri: back, state: this.state, code_challenge: crypto.createHash("sha256").update(this.verifier).digest("base64url"), code_challenge_method: "S256", device: this.name, dpop_jkt: this.jkt, ...more })}`;
+  }
+  async ask(method, where, { form, proof, token = this.token, bare } = {}) {
+    const url = new URL(`${this.base}${where}`);
+    const body = form && new URLSearchParams(form).toString();
+    const res = await request(url.port, { method, host: url.host, path: url.pathname + url.search, body: method === "POST" ? body ?? "" : undefined, headers: { "x-forwarded-for": this.address, ...(form && { "content-type": "application/x-www-form-urlencoded" }), ...(token && !bare && { authorization: `DPoP ${token}` }), dpop: proof ?? this.proof(method, url.href, { token: bare ? undefined : token }) } });
+    try { res.json = JSON.parse(res.body); } catch { res.json = undefined; }
+    return res;
+  }
+  enter(code, more = {}) { return this.ask("POST", "/token", { bare: true, form: { grant_type: "authorization_code", client_id: "bloodcode", code, code_verifier: this.verifier, redirect_uri: this.back, ...more } }); }
+  renew(token = this.token) { return this.ask("POST", "/token", { bare: true, form: { grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", subject_token: token, subject_token_type: "urn:ietf:params:oauth:token-type:access_token" } }); }
+}
+/** Presses a button on the page for an app, and returns where the browser goes in the end. */
+export async function press(browser, page, r, more = {}) {
+  const form = Object.fromEntries([...page.body.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1], m[2].replaceAll("&#39;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&")]));
+  const next = await browser.open(`${r.origin}/-relay/app/authorize`, { form: { ...form, ...more } });
+  const to = onward(next);
+  // The page moves on by itself: to the account service first when nobody is signed in.
+  return to.includes("/oauth/auth") ? { page: await browser.open(to), to: onward(await browser.open(to)) } : { page: next, to };
 }
 
 /** Starts a connector and returns it with the code it shows. */
@@ -297,7 +337,7 @@ export function identity() {
   const sign = (role, about, more = "") => crypto.sign(null, Buffer.from(`${role}\n${about}\n${more}\n`), privateKey).toString("hex");
   return { key: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), sign };
 }
-export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 2", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
+export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 3", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
 export const word = (w) => Buffer.concat([Buffer.from([9, 0, 0, 0, 0]), Buffer.from(JSON.stringify(w))]);
 export const wordOf = (m) => (m[0] === 9 ? JSON.parse(Buffer.from(m).subarray(5).toString()) : undefined);
 export const nonce = () => crypto.randomBytes(32).toString("hex");
