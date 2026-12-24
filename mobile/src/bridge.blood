@@ -1,37 +1,65 @@
 /// What the two systems call. Each host has one `Live` app, draws the frames it presents, and
 /// carries out the commands it leaves, one JSON object per line. Everything runs on one thread.
 ///
-/// The credential never comes in here: the host trades the code for it, keeps it in the
-/// Keychain or the Keystore, and adds it to the requests that say `session`.
+/// The credentials never come in here: the host trades codes for them, keeps them in the Keychain
+/// or the Keystore, by the machine's id, and adds them to what it sends there.
 namespace t3mobile
 
 struct Live {
     a: Phone
     s: ui.ios.Surface<Msg>
-    link: t3desktop.client.Link = t3desktop.client.Link.new()
-    /// The revision of `link.data` on screen.
+    m: t3desktop.client.Machines
+    /// The revision of the machines' data on screen.
     rev: u64 = 0
-    /// A socket is open or being opened.
-    socket: bool = false
+    /// The sockets that are open or being opened.
+    sockets: Vec<u64> = []
+    watch: Watch = Watch {}
     out: str = ""
     /// The fields as last told.
     fields: str = ""
     dirty: bool = true
 }
 
-/// What `t3m_tell` can say. The numbers are the hosts' too: `ios/App/host.m` and `Native.java`.
+/// What `t3m_tell` can say. The numbers are the hosts' too: `Native.java`. `n` is the socket or the
+/// question that it is about.
 const TYPED: u32 = 1
 const DRAFT_HEIGHT: u32 = 2
 const BACK: u32 = 3
-const PAIRED: u32 = 4
+/// The answer to `recall`: `a` is the text, or with `b` = "no" why not.
+const ANSWERED: u32 = 4
 const OPENED: u32 = 5
+/// `b` is "lost", "failed" or "refused", and `a` says why.
 const CLOSED: u32 = 6
 const FRAME: u32 = 7
-const ANSWERED: u32 = 8
+/// The answer to `fetch`: `a` is the text, `b` "JOB STATUS".
+const FETCHED: u32 = 8
 const TRY_NOW: u32 = 9
+/// The sign-in: `n` is 0 for none, 1 while it is under way and 2 for there; `a` the name or the
+/// trouble. With `b` it also says which relay this copy was built for.
+const ACCOUNT: u32 = 10
+/// Nobody looks at the app: 0 comes back when it still has something to send, and then the host asks
+/// again a little later. `n` = 1 ends the wait.
+const HIDDEN: u32 = 11
+const SHOWN: u32 = 12
+/// Open the thread `a`, from its notification.
+const SHOW: u32 = 13
+/// The person answered the notification of thread `a`: `b` is a `Reply` in JSON.
+const REPLIED: u32 = 14
+/// The relay says what happened: see `Watch.hear`.
+const FEED: u32 = 15
+/// A picture for the draft: `a` is its path, `b` its name, `n` its size.
+const PICKED: u32 = 16
+/// A host-validated list of routes from the signed-in relay, in Roster.text format.
+const ROSTER: u32 = 17
+/// The system has granted (1) or denied (0) notifications. Optional explanation in a.
+const WATCHING: u32 = 18
+/// An operation such as choosing a photo did not work.
+const NOTICE: u32 = 19
 
 const WANTS_FRAME: u32 = 1
 const HAS_COMMANDS: u32 = 2
+
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
 
 fn quoted(text: str) -> str { std.json.encode<str>(text) }
 
@@ -39,21 +67,20 @@ fn quoted(text: str) -> str { std.json.encode<str>(text) }
 fn Phone.saved(a: Phone) -> str {
     let drafts = ""
     for d in a.drafts { if drafts != "" { drafts.push(",") }; drafts.push("{\"thread\":${quoted(d.thread)},\"text\":${quoted(d.text)}}") }
-    "{\"origin\":${quoted(a.origin)},\"look\":\"${match a.mode { .System => "system", .Light => "light", .Dark => "dark" }}\",\"drafts\":[${drafts}]}"
+    "{\"machines\":${quoted(a.kept)},\"notify\":${a.notify},\"look\":\"${match a.mode { .System => "system", .Light => "light", .Dark => "dark" }}\",\"drafts\":[${drafts}]}"
 }
 
 fn Phone.restore(mut a: Phone, saved: str) {
-    let origin = t3desktop.shell.json_str(saved, "origin", "")
     let look = t3desktop.shell.json_str(saved, "look", "system")
     a.mode = if look == "light" { .Light } else if look == "dark" { .Dark } else { .System }
-    // A saved address is held to the same rule as a typed one.
-    a.origin = try { target_of(origin)?.origin } catch { Unusable { .. } => "" }
+    a.kept = t3desktop.shell.json_str(saved, "machines", "")
+    a.notify = t3desktop.shell.json_bool(saved, "notify", false)
     let _ = try {
         let list = std.json.Cursor.new(std.bytes.of_str(t3desktop.shell.json_raw(saved, "drafts") ?? "[]"))
         while list.next_elem()? is .Some(e) { a.drafts.push(Draft { thread: e.opt_str("thread")? ?? "", text: e.opt_str("text")? ?? "" }) }
         true
     } catch { std.json.Bad { .. } => false }
-    if a.origin == "" { a.page = .Pair }
+    a.page = .Welcome
 }
 
 fn on(mut a: Phone, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost } {
@@ -62,50 +89,107 @@ fn on(mut a: Phone, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> need
     c
 }
 
+fn Live.new(move a: Phone) -> Live needs { ui.WindowHost } {
+    let s = ui.ios.Surface.new<Msg>(1024, a.palette().theme())
+    // Do not dial a cached address. The host gives the list after opening the account.
+    let m = t3desktop.client.Machines.new("", t3desktop.client.Host {})
+    a.set_data(m.data())
+    let rev = m.rev
+    Live { a: move a, s: move s, m: move m, rev }
+}
+
 fn Live.say(mut l: Live, line: str) { l.out.push(line); l.out.push("\n") }
 
-/// Turns what the app wants into commands, and lets the link do what is due.
+/// Drop every pending call from this account. Keep the monotonically increasing socket
+/// numbers, so even a late callback cannot match the next sign-in.
+fn Live.leave(mut l: Live, now: u64) {
+    l.m.sync_roster("", now)
+    l.sockets = []
+    l.watch = Watch { hidden: l.watch.hidden }
+    l.rev = 0
+    l.fields = ""
+    l.say("{\"do\":\"quiet\",\"thread\":\"\"}")
+}
+
+/// Turns what the app wants into commands, and lets the machines do what is due.
 fn Live.work(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
     for ask in std.mem.replace(mut l.a.asks, []) {
         match ask {
-            .Do(act) => l.link.act(act, now)
+            .Do(act) => l.m.act(act, now)
             .Copy(text) => l.say("{\"do\":\"copy\",\"text\":${quoted(text)}}")
             .OpenUrl(url) => l.say("{\"do\":\"url\",\"text\":${quoted(url)}}")
             .Calm => l.say("{\"do\":\"calm\"}")
-            .Pair { origin, code } => { l.hang_up(now); l.say("{\"do\":\"pair\",\"origin\":${quoted(origin)},\"form\":${quoted(pair_form(code, "T3 Code on a phone"))}}") }
-            .Forget => { l.hang_up(now); l.link = t3desktop.client.Link.new(); l.rev = 0; l.say("{\"do\":\"forget\"}") }
+            .SignIn => l.say("{\"do\":\"signin\"}")
+            .SignOut => {
+                l.leave(now)
+                l.say("{\"do\":\"signout\"}")
+            }
+            .Notify(on) => l.say("{\"do\":\"watch\",\"on\":${on}}")
+            .Gallery => l.say("{\"do\":\"gallery\"}")
+            .Camera => l.say("{\"do\":\"camera\"}")
+            .Drop(path) => l.say("{\"do\":\"drop\",\"text\":${quoted(path)}}")
             .Save => l.say("{\"do\":\"save\",\"text\":${quoted(l.a.saved())}}")
         }
         l.dirty = true
     }
-    if l.a.origin == "" { return }
-    if !l.link.tick(now) { l.hang_up(now) }
-    if !l.socket && l.link.wants_socket_at_ns is .Some(at) && at <= now {
-        l.socket = true
-        l.link.connecting(now)
-        l.say("{\"do\":\"connect\",\"origin\":${quoted(l.a.origin)}}")
+    // A notification can end without waking anything.
+    for id in std.mem.replace(mut l.watch.gone, []) { l.say("{\"do\":\"quiet\",\"thread\":${quoted(id)}}") }
+    if l.watch.asleep(now) { l.hang_up(now) } else {
+        l.m.tick(now)
+        if l.watch.hidden {
+            l.look_out(now)
+            // There may never be another frame once host_next reports NEVER.
+            if l.watch.asleep(now) { l.hang_up(now) }
+        }
     }
-    for f in l.link.take_frames() { l.say("{\"do\":\"send\",\"text\":${quoted(f)}}") }
-    for j in l.link.take_jobs() {
-        // Only older messages are fetched over HTTP; pictures and files are left to the computer.
-        if !j.session || j.method != "GET" || j.keep is .Some(_) { l.link.http_done(j.id, 0, "The phone app does not load files.", now); continue }
-        let heads = ""
-        for h in j.headers { heads.push(",${quoted(h.0)}:${quoted(h.1)}") }
-        l.say("{\"do\":\"http\",\"id\":${j.id},\"path\":${quoted(j.path)},\"headers\":{${if heads == "" { "" } else { heads[1..heads.len()].clone() }}}}")
-    }
-    let _ = l.link.output()
-    if l.link.data.rev != l.rev {
-        l.rev = l.link.data.rev
-        l.a.set_data(l.link.data.clone())
+    l.pass_on(now)
+    let _ = l.m.output()
+    // Hidden, the open thread is closed, and the screen keeps it for the way back.
+    if !l.watch.hidden && l.m.rev != l.rev {
+        l.rev = l.m.rev
+        let d = l.m.data()
+        // Back from the background the thread is read again; until then its last state stays.
+        if d.entries.len() == 0 && d.open_thread is .Some(_) && d.open_thread == l.a.data.open_thread && !d.reaches(l.a.open_id()) { d.entries = l.a.data.entries.clone() }
+        l.a.set_data(move d)
         l.dirty = true
     }
 }
 
+/// Hands on what the machines wish for.
+fn Live.pass_on(mut l: Live, now: u64) {
+    for w in l.m.take_wishes() {
+        match w {
+            .Open { socket, id, url } => { l.sockets.push(socket); l.say("{\"do\":\"open\",\"n\":${socket},\"id\":${quoted(id)},\"url\":${quoted(url)}}") }
+            .Close(socket) => { l.sockets.retain { s => s != socket }; l.say("{\"do\":\"close\",\"n\":${socket}}") }
+            .Send { socket, frame } => l.say("{\"do\":\"send\",\"n\":${socket},\"text\":${quoted(frame)}}")
+            .Fetch { socket, id, url, job } => {
+                if job.keep is .Some(_) { l.m.http_done(socket, job.id, 0, "The phone app does not load files.", now); continue }
+                let heads = ""
+                for h in job.headers { heads.push("${if heads == "" { "" } else { "," }}${quoted(h.0)}:${quoted(h.1)}") }
+                l.say("{\"do\":\"fetch\",\"n\":${socket},\"job\":${job.id},\"id\":${quoted(id)},\"url\":${quoted(url)},\"signed\":${job.session},\"method\":${quoted(job.method)},\"path\":${quoted(job.path)},\"file\":${quoted(job.file)},\"text\":${quoted(job.text)},\"headers\":{${heads}}}")
+            }
+            // The phone has no invitation, link or code entry points.
+            .Greet { .. } | .Pair { .. } | .LinkCode { .. } => ()
+            .Forget(id) => l.say("{\"do\":\"forget\",\"id\":${quoted(id)}}")
+            .Keep(text) => { l.a.kept = text.clone(); l.say("{\"do\":\"save\",\"text\":${quoted(l.a.saved())}}") }
+            .KeepThreads { id, text } => l.say("{\"do\":\"threads\",\"id\":${quoted(id)},\"text\":${quoted(text)}}")
+            .Recall { ask, id } => l.say("{\"do\":\"recall\",\"n\":${ask},\"id\":${quoted(id)}}")
+        }
+    }
+}
+
+/// Closes every socket. The machines open them again when they are next asked to do what is due.
 fn Live.hang_up(mut l: Live, now: u64) needs { std.sys.Random } {
-    if !l.socket { return }
-    l.socket = false
-    l.say("{\"do\":\"close\"}")
-    l.link.closed(now, .Lost)
+    for s in std.mem.replace(mut l.sockets, []) {
+        l.say("{\"do\":\"close\",\"n\":${s}}")
+        l.m.closed(s, now, .Lost)
+    }
+}
+
+/// The two halves of "7 200".
+fn two(text: str) -> (u64, u64) {
+    let i = text.find(" ") ?? return (0, 0)
+    ((std.num.parse_u64(text[..i]) catch { std.Malformed => 0, std.Overflow => 0 }), (std.num.parse_u64(text[i + 1..]) catch { std.Malformed => 0, std.Overflow => 0 }))
 }
 
 fn Live.told(mut l: Live, what: u32, n: u64, a: str, b: str, now: u64) -> u32 needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
@@ -113,16 +197,36 @@ fn Live.told(mut l: Live, what: u32, n: u64, a: str, b: str, now: u64) -> u32 ne
     if what == TYPED { for f in FIELDS { if f.name() == a { l.a.typed(f, b) } } }
     else if what == DRAFT_HEIGHT { l.a.draft_h = n.to_f32() / 16.0 }
     else if what == BACK { return if l.a.back() { 1 } else { 0 } }
-    else if what == PAIRED {
-        l.a.paired(a, b)
-        if b == "" { l.link = t3desktop.client.Link.new(); l.rev = 0; l.socket = false }
-    }
+    else if what == ANSWERED { l.m.answered(n, if b == "no" { .Bad(a.clone()) } else { .Good(a.clone()) }, now) }
     // News of a socket that was given up already is old.
-    else if what == OPENED { if l.socket { l.link.opened(now) } }
-    else if what == CLOSED { if l.socket { l.socket = false; l.link.closed(now, if n == 0 { .Lost } else if n == 1 { .Failed(a.clone()) } else { .Refused(a.clone()) }) } }
-    else if what == FRAME { if l.socket && !l.link.received(a, now) { l.hang_up(now) } }
-    else if what == ANSWERED { l.link.http_done(n >> 16, (n & 0xffff).to_u16(), a, now) }
-    else if what == TRY_NOW { l.link.try_now(now) }
+    else if what == OPENED { if l.sockets.contains(n) { l.m.opened(n, false, now) } }
+    else if what == CLOSED { if l.sockets.contains(n) { l.sockets.retain { s => s != n }; l.m.closed(n, now, if b == "lost" { .Lost } else if b == "failed" { .Failed(a.clone()) } else { .Refused(a.clone()) }) } }
+    else if what == FRAME { if l.sockets.contains(n) { l.m.received(n, a, now) } }
+    else if what == FETCHED { let (job, status) = two(b); l.m.http_done(n, job, status.to_u16(), a, now) }
+    else if what == TRY_NOW { l.m.try_now(now) }
+    else if what == ACCOUNT {
+        if b != "" { l.a.account.relay = b.clone() }
+        if n == 0 && l.a.account.on {
+            l.a.asks = []
+            l.a.forget()
+            l.leave(now)
+            l.a.asks.push(.Save)
+        }
+        l.a.signed(if n == 2 { .On } else if n == 1 { .Waiting } else { .Off }, a)
+    }
+    else if what == ROSTER && l.a.account.on { l.m.sync_roster(a, now) }
+    else if what == WATCHING {
+        l.a.notify = n == 1 && l.a.account.on
+        l.a.asks.push(.Save)
+        if a != "" { l.a.say(a) }
+    }
+    else if what == NOTICE { l.a.say(a) }
+    else if what == HIDDEN { return if l.hide(n == 1, now) { 1 } else { 0 } }
+    else if what == SHOWN { l.fields = ""; l.show(now) }
+    else if what == SHOW { l.show(now); if l.a.known() { turn(mut l.a, .Open(a.clone()), mut ui.Cmds.new()) } }
+    else if what == REPLIED && l.a.account.on && l.a.notify { l.watch.reply(a, b, now) }
+    else if what == FEED && l.a.account.on && l.a.notify { l.watch.hear(a, now) }
+    else if what == PICKED && l.a.account.on && l.a.shows_thread() && l.a.attached().len() < 8 { l.m.file(a, b, n); l.a.picked_file(a, b) }
     1
 }
 
@@ -183,10 +287,9 @@ fn host_open(saved: [u8], view: u64, tz_min: i64, now_ms: i64) -> u64 needs { ui
     a.tz_min = tz_min
     a.now_ms = now_ms
     a.restore(text_of(saved))
-    a.relist()
-    let s = ui.ios.Surface.new<Msg>(1024, a.palette().theme())
-    for f in t3desktop.chat.fonts() { let _ = s.shell.font(f.0, f.1, 0u8) }
-    std.hot.box_new<Live>(Live { a: move a, s: move s })
+    let l = Live.new(move a)
+    for f in t3desktop.chat.fonts() { let _ = l.s.shell.font(f.0, f.1, 0u8) }
+    std.hot.box_new<Live>(move l)
 }
 
 /// The size in the app's points, the safe edges, and how much the keyboard covers.
@@ -223,17 +326,20 @@ fn host_frame(handle: u64, view: u64, now_ns: u64, now_ms: i64) -> u32 needs { s
         ui.ios.route_with(mut l.s.window, mut l.a, ui.engine.HostEvent { kind: ui.engine.EV_TICK, mods: 0u32, a: 0, b: 0, t_ns: now_ns }, draw, on)
         l.present(view)
     }
-    (if l.s.window.wants_frame() || l.dirty { WANTS_FRAME } else { 0u32 }) | (if l.out != "" { HAS_COMMANDS } else { 0u32 })
+    let more = l.s.window.wants_frame() || l.dirty || l.a.asks.len() > 0
+    (if view != 0 && more { WANTS_FRAME } else { 0u32 }) | (if l.out != "" { HAS_COMMANDS } else { 0u32 })
 }
 
 /// The time on the hosts' clock when `t3m_frame` has something to do again.
 fn host_next(handle: u64) -> u64 {
-    let .Some(l) = std.hot.try_box_take<Live>(handle) else { return 0xffff_ffff_ffff_ffff }
+    let .Some(l) = std.hot.try_box_take<Live>(handle) else { return NEVER }
     defer { std.hot.box_put<Live>(handle, move l) }
-    if l.a.origin == "" { return 0xffff_ffff_ffff_ffff }
-    let at = l.link.next_ns
-    if !l.socket && l.link.wants_socket_at_ns is .Some(w) && w < at { at = w }
-    at
+    if l.watch.hidden {
+        if l.watch.awake_until == 0 { return NEVER }
+        let at = if l.m.next_ns < l.watch.awake_until { l.m.next_ns } else { l.watch.awake_until }
+        return if l.watch.check_at < at { l.watch.check_at } else { at }
+    }
+    l.m.next_ns
 }
 
 /// Moves the waiting commands into `out` and returns their length. When `out` is too small it

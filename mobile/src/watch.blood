@@ -1,0 +1,275 @@
+/// What happens while nobody looks at the app.
+///
+/// Then every socket to a machine is closed and nothing runs. The host keeps one quiet connection,
+/// to the relay, which says only "this thread of that machine asks" or "has finished". For that the
+/// machines are connected for a moment, the words are fetched from the machine itself, and the
+/// person gets a notification. An answer given in the notification goes the same way back.
+///
+/// The open thread is closed first: a thread that is open counts as read on every device.
+namespace t3mobile
+
+@derive(Copy, Eq, Show)
+pub enum News { Asks, Done, Failed }
+
+/// Something about one thread that the person should know.
+@derive(Eq, Show)
+struct Note { thread: str, what: News }
+
+/// News that is not told yet; at `until` it is told with what is known by then.
+@derive(Eq, Show)
+struct Due { thread: str, what: News, until: u64 }
+
+/// What the person did with a notification. `how` is "accept", "decline" or "text".
+@derive(Eq, Show)
+struct Reply { thread: str, request: str, how: str, text: str, until: u64 }
+
+struct Watch {
+    hidden: bool = false
+    /// Hidden, the machines are connected until then; 0 while they are not.
+    awake_until: u64 = 0
+    /// What the person saw before the app was left.
+    seen: Vec<Note> = []
+    shown: Vec<Note> = []
+    due: Vec<Due> = []
+    replies: Vec<Reply> = []
+    /// Threads whose notification is over.
+    gone: Vec<str> = []
+    /// The thread opened to read what it asks, and until when.
+    reading: str = ""
+    reading_until: u64 = 0
+    /// The thread that was open.
+    was_open: str = ""
+    /// An answer is on its way until then.
+    linger: u64 = 0
+    /// What `look_out` saw last.
+    rev: u64 = 0
+    check_at: u64 = 0
+}
+
+const S: u64 = 1_000_000_000
+/// How long a machine may take before the person hears of its news without the details.
+const TELL_NS: u64 = 20 * S
+const REPLY_NS: u64 = 40 * S
+const WORDS: u64 = 500
+
+/// What each thread wants from the person now.
+fn wanted(d: t3desktop.model.Data) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for t in d.threads {
+        if t.is_aside() || t.archived || t.unsent { continue }
+        let what = match t.status {
+            .NeedsApproval | .NeedsInput => News.Asks
+            .Failed => if t.unread { News.Failed } else { continue }
+            .Idle => if t.unread { News.Done } else { continue }
+            _ => continue
+        }
+        out.push(Note { thread: t.id.clone(), what })
+    }
+    out
+}
+
+/// The thread's machine answers and has sent its list.
+fn fresh(d: t3desktop.model.Data, id: str) -> bool {
+    let i = d.machine(t3desktop.model.machine_of(id)) ?? return false
+    d.machines[i].state is .Online && d.machines[i].as_of_ms == 0
+}
+
+fn Watch.asleep(w: Watch, now: u64) -> bool { w.hidden && now >= w.awake_until }
+
+fn Watch.wake(mut w: Watch, now: u64, ns: u64) { if w.awake_until < now + ns { w.awake_until = now + ns }; w.check_at = now }
+
+fn Watch.forget(mut w: Watch, thread: str) {
+    w.seen.retain { n => n.thread != thread }
+    w.shown.retain { n => n.thread != thread }
+    w.due.retain { n => n.thread != thread }
+}
+
+fn Watch.add(mut w: Watch, thread: str, what: News, now: u64) {
+    w.due.retain { n => n.thread != thread }
+    w.due.push(Due { thread: thread.clone(), what, until: now + TELL_NS })
+    w.wake(now, TELL_NS + 10 * S)
+}
+
+/// One message of the relay's feed:
+///     {"t":"hello","open":[{"machine":…,"thread":…}]}      all that waits for an answer now
+///     {"t":"thread","machine":…,"thread":…,"what":"asks|done|failed|clear"}
+/// Anything else says nothing about threads.
+fn Watch.hear(mut w: Watch, line: str, now: u64) {
+    if !w.hidden { return }
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(line))
+        let t = c.opt_str("t")? ?? ""
+        if t == "thread" {
+            let id = "${c.opt_str("machine")? ?? ""}/${c.opt_str("thread")? ?? ""}"
+            let what = c.opt_str("what")? ?? ""
+            if what != "asks" && what != "clear" && what != "done" && what != "failed" { return }
+            w.forget(id)
+            if what == "asks" { w.add(id, .Asks, now) } else if what == "done" { w.add(id, .Done, now) } else if what == "failed" { w.add(id, .Failed, now) }
+            else { w.replies.retain { r => r.thread != id }; w.gone.push(id) }
+        } else if t == "hello" {
+            let open: Vec<str> = []
+            if c.opt_field("open")? is .Some(list) { while list.next_elem()? is .Some(e) { open.push("${e.opt_str("machine")? ?? ""}/${e.opt_str("thread")? ?? ""}") } }
+            w.due.retain { n => !(n.what is .Asks) || open.contains(n.thread) }
+            w.seen.retain { n => !(n.what is .Asks) || open.contains(n.thread) }
+            for id in open { if w.shown.find_index(|n| n.thread == id && n.what is .Asks) is .None && w.seen.find_index(|n| n.thread == id && n.what is .Asks) is .None { w.add(id, .Asks, now) } }
+            for n in w.shown { if n.what is .Asks && !open.contains(n.thread) { w.gone.push(n.thread.clone()) } }
+            for id in w.gone { w.forget(id) }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn Watch.reply(mut w: Watch, thread: str, line: str, now: u64) {
+    if !w.hidden { return }
+    let request = t3desktop.shell.json_str(line, "request", "")
+    let how = t3desktop.shell.json_str(line, "how", "")
+    let text = t3desktop.shell.json_str(line, "text", "").trim()
+    if how == "text" { if text == "" { return } } else if request == "" || (how != "accept" && how != "decline") { return }
+    w.replies.retain { r => r.thread != thread }
+    w.replies.push(Reply { thread: thread.clone(), request, how, text: text.clone(), until: now + REPLY_NS })
+    w.wake(now, REPLY_NS + 5 * S)
+}
+
+/// Leaves the screen. False while something is still being sent, unless `force`.
+fn Live.hide(mut l: Live, force: bool, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if l.watch.hidden { return true }
+    if !force && (l.a.asks.len() > 0 || l.m.sending()) { return false }
+    let d = l.m.data()
+    let open = d.open_thread.clone() ?? ""
+    l.watch = Watch { hidden: true, seen: wanted(d), was_open: open.clone() }
+    if open != "" { l.m.act(.OpenThread(""), now); l.m.tick(now); l.pass_on(now) }
+    l.hang_up(now)
+    l.pass_on(now)
+    true
+}
+
+/// Somebody looks again.
+fn Live.show(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random, ui.WindowHost } {
+    if !l.watch.hidden { return }
+    let w = std.mem.replace(mut l.watch, Watch {})
+    l.say("{\"do\":\"quiet\",\"thread\":\"\"}")
+    l.m.try_now(now)
+    if w.was_open != "" { l.m.act(.OpenThread(w.was_open), now) } else if w.reading != "" { l.m.act(.OpenThread(""), now) }
+    // An answer that has not left yet: the person finds the thread, and their words in it.
+    if w.replies.len() > 0 {
+        let r = w.replies[w.replies.len() - 1]
+        turn(mut l.a, .Open(r.thread.clone()), mut ui.Cmds.new())
+        if r.text != "" { l.a.set_draft(r.text) }
+    }
+    l.rev = 0
+}
+
+fn cut(text: str, max: u64) -> str {
+    let t = text.trim()
+    let n: u64 = 0
+    for (at, _c) in t.char_indices() { if n == max { return "${t[..at]}…" }; n += 1 }
+    t.clone()
+}
+
+/// Tells the person. `how` names the kind for the host: "approval", "question", "done", "failed",
+/// "asks" for a request without its words, and "unsent" for an answer that did not arrive.
+fn Live.notify(mut l: Live, d: t3desktop.model.Data, thread: str, what: News, how: str, text: str, request: str, options: [str]) {
+    let title = "A thread"
+    let place = d.machine_name(thread)
+    for t in d.threads {
+        if t.id != thread { continue }
+        title = title_of(t)
+        for p in d.projects { if p.id == t.project_id { place = if place == "" { p.title.clone() } else { "${p.title} · ${place}" } } }
+    }
+    let list = ""
+    for o in options { list.push("${if list == "" { "" } else { "," }}${quoted(o)}") }
+    l.say("{\"do\":\"notify\",\"thread\":${quoted(thread)},\"what\":\"${how}\",\"title\":${quoted(cut(title, 120))},\"place\":${quoted(place)},\"text\":${quoted(cut(text, WORDS))},\"request\":${quoted(request)},\"options\":[${list}]}")
+    l.watch.forget(thread)
+    l.watch.shown.push(Note { thread: thread.clone(), what })
+}
+
+/// Without the thread's own words.
+fn Live.notify_bare(mut l: Live, d: t3desktop.model.Data, thread: str, what: News) {
+    let none: [str; 0] = []
+    let (how, text) = match what { .Asks => ("asks", "It waits for your answer."), .Done => ("done", "Finished."), .Failed => ("failed", "It ended with an error.") }
+    l.notify(d, thread, what, how, text, "", none)
+}
+
+fn Live.stop_reading(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    if l.watch.reading == "" { return }
+    l.watch.reading = ""
+    l.m.act(.OpenThread(""), now)
+}
+
+fn Live.read(mut l: Live, thread: str, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    l.watch.reading = thread.clone()
+    l.watch.reading_until = now + 8 * S
+    l.m.act(.OpenThread(thread.clone()), now)
+}
+
+/// What the open thread asks: the kind, the words, the request and the choices.
+fn question_in(d: t3desktop.model.Data) -> Option<(str, str, str, Vec<str>)> {
+    if t3desktop.chat.waiting(d, true) is .Some(i) {
+        if d.entries[i].body is .Approval { title, detail, request_id, .. } { return .Some(("approval", if detail.trim() == "" { title.clone() } else { "${title}\n${detail}" }, request_id.clone(), [])) }
+    }
+    if t3desktop.chat.waiting(d, false) is .Some(i) {
+        if d.entries[i].body is .Question { text, options, multi, request_id, .. } { return .Some(("question", text.clone(), request_id.clone(), if multi { [] } else { options.clone() })) }
+    }
+    .None
+}
+
+/// Hidden and connected: finds out what there is to tell and tells it, and sends the answers.
+fn Live.look_out(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    if l.m.rev == l.watch.rev && now < l.watch.check_at { return }
+    l.watch.rev = l.m.rev
+    l.watch.check_at = now + S / 2
+    let d = l.m.data()
+    let want = wanted(d)
+    // The feed decides which requests to show or clear. A machine may still report
+    // the old request just after the user answered it, or mark a thread read as we
+    // fetch its question. Neither should create a new notification.
+    for r in l.watch.replies.clone() { if l.send_reply(d, r, now) { l.watch.replies.retain { x => x.thread != r.thread } } }
+    for x in l.watch.due.clone() {
+        if !(x.what is .Asks) { l.notify_bare(d, x.thread, x.what); continue }
+        let at = want.find_index(|n| n.thread == x.thread && n.what is .Asks)
+        if l.watch.reading == x.thread {
+            let there = (d.open_thread ?? "") == x.thread
+            if there && question_in(d) is .Some((how, text, request, options)) { l.notify(d, x.thread, .Asks, how, text, request, options) }
+            else if now >= l.watch.reading_until { l.notify_bare(d, x.thread, .Asks) }
+            else { continue }
+            l.stop_reading(now)
+            continue
+        }
+        if fresh(d, x.thread) && at is .Some(_) && l.watch.reading == "" { l.read(x.thread, now); continue }
+        if now < x.until { continue }
+        // It answers and wants nothing: read or answered elsewhere.
+        if fresh(d, x.thread) && at is .None { l.watch.due.retain { y => y.thread != x.thread } } else { l.notify_bare(d, x.thread, x.what) }
+    }
+    if l.watch.due.len() == 0 && l.watch.replies.len() == 0 && now >= l.watch.linger && !l.m.sending() { l.stop_reading(now); l.watch.awake_until = 0 }
+}
+
+/// Sends an answer from a notification. True when nothing is left to do for it.
+fn Live.send_reply(mut l: Live, d: t3desktop.model.Data, r: Reply, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
+    if fresh(d, r.thread) {
+        if r.request == "" {
+            if r.text != "" { l.m.act(.Send { thread_id: r.thread.clone(), text: r.text.clone(), attachments: [], mode: .Auto }, now) }
+            return l.replied(r.thread, now)
+        }
+        if (d.open_thread ?? "") != r.thread { if l.watch.reading != r.thread { l.stop_reading(now); l.read(r.thread, now) } }
+        else if question_in(d) is .Some((how, _, request, _)) {
+            // Another question than the one the person saw is not answered with their words.
+            if request != r.request || (how == "approval") == (r.how == "text") { l.stop_reading(now); l.watch.forget(r.thread); l.watch.add(r.thread, .Asks, now); return true }
+            if how == "approval" { l.m.act(.Approve { thread_id: r.thread.clone(), request_id: request, decision: if r.how == "accept" { "accept" } else { "decline" } }, now) }
+            else { l.m.act(.Answer { thread_id: r.thread.clone(), request_id: request, text: r.text.clone() }, now) }
+            l.stop_reading(now)
+            return l.replied(r.thread, now)
+        } else if d.entries.len() > 0 && wanted(d).find_index(|n| n.thread == r.thread && n.what is .Asks) is .None { l.stop_reading(now); return l.replied(r.thread, now) }
+    }
+    if now < r.until { return false }
+    let none: [str; 0] = []
+    l.stop_reading(now)
+    l.notify(d, r.thread, .Asks, "unsent", if r.text == "" { "Your answer did not get through. Open the thread to answer." } else { "Not sent: “${r.text}”. Open the thread to try again." }, "", none)
+    true
+}
+
+fn Live.replied(mut l: Live, thread: str, now: u64) -> bool {
+    l.watch.forget(thread)
+    l.watch.linger = now + 3 * S
+    l.say("{\"do\":\"quiet\",\"thread\":${quoted(thread)}}")
+    true
+}

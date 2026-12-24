@@ -2,10 +2,10 @@
 # Checks the phone apps against our own server on a fresh home, with a stand-in agent.
 # None of the parts needs a phone, and none shows that the apps run on one.
 # usage: check.sh net              the Android app's network code, on this computer
-#        check.sh bridge [PICTURES] the shared app through the functions the phones call: pairs,
+#        check.sh bridge [PICTURES] the shared app through the functions the phones call: signs in,
 #                                   writes, approves, answers, stops, loses the server, rotates,
-#                                   starts again and disconnects. Draws into PICTURES.
-# Build first: blood build server.main -o out/t3
+#                                   starts again and signs out. Draws into PICTURES.
+# Build first: blood build server -o out/t3
 #              blood build t3mobile_shots.main -o out/t3mobile-shots
 set -euo pipefail
 cd "$(dirname "$0")/.."
