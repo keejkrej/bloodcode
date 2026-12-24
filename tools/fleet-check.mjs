@@ -4,12 +4,12 @@
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
 // usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fleet } from "./fleet-machines.mjs";
+import { fleet, startProbe } from "./fleet-machines.mjs";
 import { relay } from "./stand-in-relay.mjs";
 import { check, finish, pause, running, until } from "./test-server.mjs";
 
@@ -22,7 +22,7 @@ const { children, environment, homeOf, repoOf, machine, certificate, proxy, parr
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
 function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
-  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) }, stdio: ["ignore", "ignore", "pipe"] });
+  const child = startProbe(probe, ours, home, port, steps, root, { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) });
   children.add(child);
   const run = { lines: [], child };
   let rest = "";
