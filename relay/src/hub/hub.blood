@@ -1,5 +1,5 @@
 /// Everything the relay holds while it runs. One thread owns it; `loop.blood` moves the bytes.
-namespace relay.hub
+namespace relayd.hub
 
 /// What a connection is doing.
 @derive(Copy, Eq)
@@ -68,6 +68,11 @@ pub struct Conn {
     pub gone: bool = false
     /// A program that it gets, and how much of that was read.
     pub sends: Option<(u64, u64)> = .None
+    /// So much of what it sends is only counted, with `Settings.trace`.
+    pub drops: u64 = 0
+    /// It is a program, which reads JSON. And the device that waits for news of the machines.
+    pub app: bool = false
+    pub polls: str = ""
     pub tunnel: relay.Tunnel = relay.Tunnel.accepted(0)
     pub trace: relay.Trace = relay.Trace {}
     pub peer: Peer = Peer {}
@@ -86,6 +91,10 @@ pub enum Purpose {
     /// Into the window that another machine's web client shows.
     Join
     Devices
+    /// For a program on a device.
+    App
+    /// Nobody waits for this one: a device was signed out.
+    Forget
 }
 
 pub struct Asked {
@@ -115,6 +124,12 @@ pub struct Hub {
     pub asks: Vec<Asked> = []
     pub waiting: Vec<Waiting> = []
     pub logins: Vec<Login> = []
+    /// Sign-ins that a browser takes to a program right now, and proofs that were used.
+    pub codes: Vec<AppCode> = []
+    pub spent: Vec<Spent> = []
+    /// Rises with every change that a list of machines would show. `told` is what programs know.
+    pub revision: i64
+    pub told: i64
     /// Questions for the sign-in service, taken by the loop.
     pub jobs: Vec<SignInJob> = []
     pub programs: Vec<Program> = []
@@ -161,7 +176,7 @@ const MAX_HELD: u64 = 64
 const ASK_MS: i64 = 20_000
 const LEAVE_MS: i64 = 2_000
 
-pub fn Hub.new(settings: Settings, seed: [u8; 32], now: i64) -> Hub { Hub { settings: settings.clone(), key: relay.public_of(seed), now } }
+pub fn Hub.new(settings: Settings, seed: [u8; 32], now: i64) -> Hub { Hub { settings: settings.clone(), key: relay.public_of(seed), now, revision: now, told: now } }
 
 pub fn Hub.find(h: Hub, id: u32) -> Option<u64> {
     let i = (id & 0xffff).to_u64()
@@ -235,6 +250,8 @@ fn Hub.answer_with(mut h: Hub, i: u64, page: Page, length: u64) {
     let r = relay.Reply { status: page.status, length: .Some(length), fields: security_fields() }
     r.fields.push(relay.Field { name: "content-type", value: page.kind.clone() })
     if h.settings.secure { r.fields.push(relay.Field { name: "strict-transport-security", value: "max-age=31536000" }) }
+    // Tells programs whose answer this is: a machine never gets this field through.
+    r.fields.push(relay.Field { name: "x-relay", value: if page.status < 400 { "ok" } else { "error" } })
     for f in page.fields {
         // The page's own rule replaces the usual one.
         r.fields = r.fields.filter { x => x.name != f.name || f.name == "set-cookie" }
@@ -279,6 +296,7 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
     let path = path_of(r.target)
     if path == "$INSIDE/health" { h.answer(i, plain(200, "ok")); return }
     if h.crowded(i) || !h.may_try(i, r.method, path) { h.answer(i, too_many()); return }
+    if path.starts_with("$APP/") && r.host == h.settings.domain { h.app(mut b, i, r, path); return }
     if path == INSIDE || path.starts_with("$INSIDE/") {
         if path == "$INSIDE/attach" && r.upgrade && r.host == h.settings.domain { h.greet(b, i, r); return }
         if r.host == h.settings.domain { h.dashboard(mut b, i, r, path); return }
@@ -286,7 +304,7 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
         return
     }
     if h.settings.shared {
-        if r.host != h.settings.domain { h.answer(i, plain(421, "This name is not served here.")); return }
+        if r.host != h.settings.domain { h.answer(i, no_such_name()); return }
         // A worker that a machine's page registers here would also stand between its owner and the
         // dashboard, and could read the key.
         if relay.field(r.fields, "service-worker") is .Some(_) { h.answer(i, plain(403, "A shared name takes no service workers.")); return }
@@ -297,7 +315,7 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
     if r.host == h.settings.domain { h.dashboard(mut b, i, r, path); return }
     let tail = ".${h.settings.domain}"
     let label = if r.host.ends_with(tail) { r.host[0..r.host.len() - tail.len()].clone() } else { "" }
-    if b.labelled(label) is .Some(m) { h.toward(mut b, i, m) } else { h.answer(i, plain(421, "This name is not served here.")) }
+    if b.labelled(label) is .Some(m) { h.toward(mut b, i, m) } else { h.answer(i, no_such_name()) }
 }
 
 /// Sends a visitor to a machine, or waits a moment when it has just left.
@@ -317,8 +335,17 @@ fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
     h.offline(b, i, m, false)
 }
 
+/// Says in a field what happened, for programs that asked for something else than a page.
+fn told(page: Page, what: str) -> Page {
+    let out = page.clone()
+    out.fields.push(relay.Field { name: "x-relay", value: what.clone() })
+    out
+}
+
+fn no_such_name() -> Page { told(plain(421, "This name is not served here."), "unknown") }
+
 fn full() -> Page {
-    let page = plain(503, "Too many visitors at once. Try again in a moment.")
+    let page = told(plain(503, "Too many visitors at once. Try again in a moment."), "limit")
     page.fields.push(relay.Field { name: "retry-after", value: "5" })
     page
 }
@@ -361,7 +388,7 @@ fn Hub.most_of(h: Hub, here: Vec<u64>, kind: u64, from: str) -> Option<u64> {
 
 fn Hub.offline(mut h: Hub, b: Book, i: u64, m: u64, running: bool) {
     let page = wants_page(h.conns[i].request)
-    let answer = if page { Page { status: 503, body: offline_page(b.machines[m].title, "${h.settings.origin()}${h.settings.base()}", running) } } else { plain(503, "The computer behind this address cannot be reached right now.") }
+    let answer = told(if page { Page { status: 503, body: offline_page(b.machines[m].title, "${h.settings.origin()}${h.settings.base()}", running) } } else { plain(503, "The computer behind this address cannot be reached right now.") }, if running { "no-server" } else { "offline" })
     // Its page is under the machine's name, so the style comes from there too.
     answer.fields.push(relay.Field { name: "retry-after", value: "5" })
     if page { answer.fields.push(relay.Field { name: "refresh", value: "5" }) }
@@ -416,7 +443,7 @@ fn safe_fields(fields: Vec<relay.Field>) -> Vec<relay.Field> {
     let out: Vec<relay.Field> = []
     for f in fields {
         // This one empties the browser for the whole domain: the dashboard and every other machine.
-        if f.name == "clear-site-data" { continue }
+        if f.name == "clear-site-data" || f.name == "x-relay" { continue }
         if f.name != "set-cookie" { out.push(f.clone()); continue }
         if f.value.trim().starts_with(COOKIE_PREFIX) { continue }
         let parts = std.text.split(f.value, ";")
@@ -484,7 +511,7 @@ fn Hub.stream_frame(mut h: Hub, mut b: Book, m: u64, f: relay.Frame) {
             h.leave(i, code)
             if !before { h.conns[i].gone = true; return }
             let at = b.machine(h.conns[m].peer.key)
-            if code == relay.RESET_NO_SERVER && at is .Some(k) { h.offline(b, i, k, true) } else { h.answer(i, plain(502, "The computer behind this address did not answer.")) }
+            if code == relay.RESET_NO_SERVER && at is .Some(k) { h.offline(b, i, k, true) } else { h.answer(i, told(plain(502, "The computer behind this address did not answer."), "gone")) }
         }
         .Credit { stream, more } => { if h.visitor(m, stream) is .Some(i) { h.conns[i].line.credited(more) } }
         _ => { h.conns[m].gone = true }

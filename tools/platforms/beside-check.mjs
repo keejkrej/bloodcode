@@ -6,7 +6,7 @@
 // must find 4773 free. OUR_APP is the desktop program with `bloodcode` beside it; its window stays unseen. Under a minute.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect, bearer } from "../../server/schema/oracle/client.mjs";
@@ -15,10 +15,12 @@ import { startModel } from "../../server/schema/oracle/stand-in.mjs";
 const [oursAt, official, port, workDir, app] = process.argv.slice(2);
 if (!workDir) throw new Error("usage: beside-check.mjs OUR_SERVER OFFICIAL_T3 PORT WORK_DIR [OUR_APP]");
 const OURS = 4773;
+if (!Number.isInteger(Number(port)) || Number(port) < 1024 || Number(port) > 65535 || [3773, OURS].includes(Number(port))) throw new Error("name an unused test port, distinct from either server's default");
 mkdirSync(workDir, { recursive: true });
 if (readdirSync(workDir).length) throw new Error(`${workDir} is not empty`);
-const work = realpathSync(resolve(workDir)), ours = realpathSync(oursAt);
+const work = mkdtempSync(join(realpathSync(resolve(workDir)), "beside-")), ours = realpathSync(oursAt);
 const codex = process.env.CODEX ?? execFileSync("/bin/sh", ["-c", "command -v codex"], { encoding: "utf8" }).trim();
+if ([work, ours, codex, process.execPath].some((s) => /['\r\n]/.test(s))) throw new Error("use paths without quotes or newlines for the test terminal");
 let bad = 0;
 const check = (what, ok, seen) => { if (!ok) bad++; console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${JSON.stringify(seen).slice(0, 600)}`}`); };
 const until = async (test, ms = 30000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) { const got = await test(); if (got) return got; } };
@@ -28,7 +30,7 @@ process.on("exit", () => mine.forEach((c) => c.kill("SIGKILL")));
 const user = join(work, "user"), theirs = join(user, ".t3"), home = join(user, ".bloodcode"), repo = join(work, "repo");
 for (const d of [user, theirs, repo]) mkdirSync(d, { recursive: true });
 writeFileSync(join(user, ".zprofile"), `export PATH='${dirname(codex)}:${dirname(process.execPath)}':"$PATH"\n`);
-const base = { HOME: user, USER: process.env.USER, SHELL: "/bin/zsh", TMPDIR: process.env.TMPDIR ?? "/tmp", PATH: "/usr/bin:/bin:/usr/sbin:/sbin", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
+const base = { HOME: user, USER: process.env.USER, SHELL: "/bin/zsh", TMPDIR: process.env.TMPDIR ?? "/tmp", PATH: "/usr/bin:/bin:/usr/sbin:/sbin", T3CODE_RELAY_URL: "https://localhost:1", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
 execFileSync("/usr/bin/git", ["init", "-q", "-b", "main", repo], { env: base });
 const isFree = async (p) => !(await fetch(`http://127.0.0.1:${p}/`).then(() => true, (e) => e.cause?.code !== "ECONNREFUSED"));
 if (!(await isFree(OURS)) || !(await isFree(port))) throw new Error(`ports ${OURS} and ${port} must be free`);
@@ -88,7 +90,15 @@ const make = async (client, id, title) => {
 };
 const words = async (client, id) => { const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value; return JSON.stringify([t.thread, t.runs, t.messages]); };
 
-const model = await startModel(work, theirs);
+// Only the stand-in model knows the provider paths. Each server gets them independently.
+const stand = join(work, "model");
+const model = await startModel(work, stand);
+const fake = JSON.parse(readFileSync(join(stand, "userdata/settings.json"), "utf8"));
+const read = (file) => JSON.parse(readFileSync(join(home, "userdata", file), "utf8"));
+const env2 = { ...base, T3CODE_HOME: theirs, T3CODE_PORT: port, T3CODE_THREAD_ID: "theirs" };
+mkdirSync(join(theirs, "userdata"), { mode: 0o700 });
+writeFileSync(join(theirs, "userdata/settings.json"), JSON.stringify({ ...fake, defaultAppearance: "dark", enableProviderUpdateChecks: false }), { mode: 0o600 });
+writeFileSync(join(theirs, "userdata/client-settings.json"), '{"wordWrap":false,"unknown":"omit me"}', { mode: 0o600 });
 try {
   let their = await startOfficial();
   check("T3 Code answers in its own home", await make(their.client, "theirs", "Theirs"));
@@ -102,14 +112,20 @@ try {
   await type(`export T3CODE_HOME='${theirs}'; echo end-$((1+0))`, /end-1/);
   const inside = await type("echo \"[$T3CODE_HOME]\" \"[$T3CODE_THREAD_ID]\" end-$((1+1))", /end-2/);
   check("a terminal of T3 Code names its home and thread", inside.includes(`[${theirs}] [theirs]`), inside);
-  mkdirSync(join(home, "userdata"), { recursive: true });
-  writeFileSync(join(home, "userdata/settings.json"), readFileSync(join(theirs, "userdata/settings.json")), { mode: 0o600 });
-  await type(`'${ours}' serve > '${work}/ours.log' 2>&1 &`, /\[1\]/);
+  // Keep the process in the foreground so Ctrl+C can stop only the server in this test's terminal.
+  await type(`echo begin-$((1+2)); '${ours}' serve > '${work}/ours.log' 2>&1`, /begin-3/);
   const own = await until(() => about(OURS));
-  check("Bloodcode started there listens on its own port", own && own.environmentId !== who.environmentId, own);
-  check("and works in its own home", JSON.parse(readFileSync(join(home, "userdata/server-runtime.json"), "utf8")).port === OURS);
-  const token = (await type(`'${ours}' auth session issue --token-only > '${work}/token'; echo end-$((2+1))`, /end-3/)) && readFileSync(join(work, "token"), "utf8").trim();
-  const we = await connect(`http://127.0.0.1:${OURS}`, token);
+  check("Bloodcode started there listens on its own port", own && own.environmentId !== who.environmentId);
+  check("and works in its own home", read("server-runtime.json").port === OURS);
+  const preferences = read("settings.json"), clientPreferences = read("client-settings.json");
+  check("only known preferences arrived", preferences.defaultAppearance === "dark" && preferences.enableProviderUpdateChecks === false
+    && !preferences.providerInstances && !preferences.textGenerationModelSelection && clientPreferences.wordWrap === false && !("unknown" in clientPreferences));
+  check("the first window gets a receipt", readFileSync(join(home, "userdata/preferences-imported"), "utf8") === "1\n");
+  const issued = spawnSync(ours, ["auth", "session", "issue", "--token-only"], { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 });
+  if (issued.status !== 0 || !issued.stdout.trim()) throw new Error("could not authenticate to our test server");
+  const we = await connect(`http://127.0.0.1:${OURS}`, issued.stdout.trim());
+  check("Bloodcode did not import T3 Code's thread", !(await we.call("orchestration.getThreadProjection", { threadId: "theirs" })).value);
+  ok(await we.call("server.updateSettings", { patch: { ...fake, defaultAppearance: "light" } }));
   check("an agent answers in Bloodcode", await make(we, "ours", "Ours"));
   const shell = await terminal(we, "ours");
   const env = await shell("echo \"[$BLOODCODE_HOME]\" \"[$BLOODCODE_THREAD_ID]\" \"[$T3CODE_HOME]\" end-$((2+2))", /end-4/);
@@ -121,22 +137,28 @@ try {
   const title = /<title>([^<]*)/.exec(await (await fetch(`http://127.0.0.1:${OURS}/`)).text())?.[1];
   if (title !== undefined) check("the web page has its own title", title === "Bloodcode", title);
   const later = await words(their.client, "theirs");
-  if (later !== said) console.log(`${said}\n${later}`);
   check("meanwhile T3 Code said and lost nothing", later === said && (await about(port)).environmentId === who.environmentId);
   check("and its files are as they were", differ(live, contents(theirs, true)).length === 0, differ(live, contents(theirs, true)));
 
   // With T3 Code closed not one byte may move, whichever of our commands runs.
+  we.close();
+  ok(await their.client.call("terminal.write", { threadId: "theirs", terminalId: "one", data: "\x03" }));
+  check("Bloodcode ends on Ctrl+C", await until(() => isFree(OURS)));
   await their.stop();
-  const still = contents(theirs), env2 = { ...base, T3CODE_HOME: theirs, T3CODE_PORT: port, T3CODE_THREAD_ID: "theirs" };
+  const still = contents(theirs);
+  const log = openSync(join(work, "ours.log"), "a", 0o600);
+  const again = spawn(ours, ["serve"], { cwd: repo, env: env2, stdio: ["ignore", log, log] });
+  mine.add(again);
+  closeSync(log);
+  const stopped = new Promise((done) => again.on("exit", (code) => (mine.delete(again), done(code))));
+  check("Bloodcode reopens without T3 Code", (await until(() => about(OURS)))?.environmentId === own.environmentId);
+  check("later edits survive a restart", read("settings.json").defaultAppearance === "light");
   const run = (...words) => { const r = spawnSync(ours, words, { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 }); return `${r.stdout}${r.stderr}`; };
   const spoken = run("status") + run("doctor");
   check("`status` and `doctor` do not speak of T3 Code's home", !spoken.includes(theirs) && spoken.includes("Nothing to repair"), spoken);
   run("pair", "--json"); run("auth", "session", "list"); run("project", "add", join(work, "nothing"));
-  we.close();
-  const pid = JSON.parse(readFileSync(join(home, "userdata/server-runtime.json"), "utf8")).pid;
-  // Read from our own server's note a moment ago, and it still answers under that number.
-  if ((await about(OURS))?.environmentId === own.environmentId) process.kill(pid, "SIGTERM");
-  check("Bloodcode ends when asked", await until(() => isFree(OURS)));
+  again.kill("SIGTERM");
+  check("Bloodcode ends when asked", (await Promise.race([stopped, sleep(25000)])) === 0 && await isFree(OURS));
   check("closed, T3 Code's home has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
 
   if (app) {
@@ -146,7 +168,7 @@ try {
     const gone = new Promise((done) => child.on("exit", (code) => (mine.delete(child), done(code))));
     check("our app starts its server in our home, on our port", (await until(() => about(OURS)))?.environmentId === own.environmentId);
     if ((await Promise.race([gone, sleep(25000)])) === undefined) child.kill("SIGTERM");
-    await gone;
+    check("our app finishes its own check", await gone === 0);
     check("and ends it", await until(() => isFree(OURS), 10000));
     check("T3 Code's home still has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
   }

@@ -14,9 +14,11 @@ overrides everything else in this repository that speaks of replacing it in plac
   `BLOODCODE_HOME`, port 4773, own names for the background service, the link scheme and the app. Installing, running, updating
   and removing it never touches T3 Code: not its home, service, port, command or links. **`T3CODE_HOME` is not our home**: the official
   T3 sets it for its agents and terminals, and following it would open the user's live data. `--base-dir` still names any folder.
-- **Settings are copied once, data never.** At the first start the settings of T3 Code are read, if there are any: preferences, keys,
-  themes, provider instances with what they need to run, MCP servers. No threads, projects, database, sessions, machine identity,
-  links or anything of T3 Connect. The official home is only read.
+- **Import selected preferences once.** A first server start in the default home reads the regular files
+  `settings.json`, `client-settings.json` and `keybindings.json` in T3 Code's usual `~/.t3/userdata` folder, if present.
+  It keeps selected display, chat and thread preferences, permission mode, built-in theme choice and validated shortcuts.
+  Custom executable paths, scripts, provider definitions, MCP servers, credentials, data, projects and links stay with
+  the original. Existing Bloodcode settings and custom homes are left alone. See `server/src/config/copy.blood`.
 - **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
 - **Machines are reached through our relay** with "Login with Railway" in the app: sign in once, see all machines, connected. No codes
   for a person to carry. T3 Connect code stays in the tree but is off and not offered.

@@ -1,9 +1,9 @@
-// Tries a built `t3` on the machine it is meant for. Start it with check.sh, or check.ps1 on Windows,
+// Tries a built `bloodcode` on the machine it is meant for. Start it with check.sh, or check.ps1 on Windows,
 // which find Node.
 //
 //   check.sh T3_BINARY [PORT] [--without-service]
 //
-// `--without-service` runs no `t3 service` command and no launcher, for a machine whose user has not agreed to these.
+// `--without-service` runs no `bloodcode service` command and no launcher, for a machine whose user has not agreed to these.
 //
 // It can run beside a T3 Code that is in use. It:
 //   - keeps everything in one new temporary folder, the home folder and the T3 home included, and
@@ -13,7 +13,7 @@
 //   - never reaches systemd: for the part about the service, the only programs to be found are
 //     stand-ins of its commands, and the addresses of its buses lead nowhere;
 //   - on Windows: the PowerShell that the server finds is one made for the check (own-shell.ps1), which
-//     leaves out the user's profile and typing history. no scheduled task is registered: `t3 service` is only
+//     leaves out the user's profile and typing history. no scheduled task is registered: `bloodcode service` is only
 //     asked to refuse, and service-check.mjs starts the launcher by hand;
 //   - stops only processes it started;
 //   - connects to port 3773 before and after, only to see that what answered there still does.
@@ -69,7 +69,7 @@ const realHome = os.userInfo().homedir;
 const usualBefore = await answers(USUAL);
 const place = makeRoot();
 const { root, repo, home } = place;
-for (const own of [".t3", ".codex", ".claude"].map((name) => path.join(realHome, name))) {
+for (const own of [".t3", ".bloodcode", ".codex", ".claude"].map((name) => path.join(realHome, name))) {
   if (!path.relative(own, root).startsWith("..") && !path.isAbsolute(path.relative(own, root))) refuse(`the temporary folder ${root} is inside ${own}`);
 }
 console.log(`${binary}\nports ${port} to ${port + 2}, everything else in ${root}`);
@@ -144,7 +144,7 @@ process.env.BLOODCODE_CLIENT_DIR = process.env.T3CODE_CLIENT_DIR = client;
 // The program itself
 const hidden = { encoding: "utf8", windowsHide: true };
 const version = spawnSync(binary, ["--version"], { ...hidden, timeout: 20000 });
-check(`it starts: ${version.stdout?.trim()}`, version.status === 0 && version.stdout.startsWith("t3 v"), { status: version.status, signal: version.signal, error: version.error?.message, said: version.stderr });
+check(`it starts: ${version.stdout?.trim()}`, version.status === 0 && version.stdout.startsWith("bloodcode v"), { status: version.status, signal: version.signal, error: version.error?.message, said: version.stderr });
 if (version.status !== 0) finish(root);
 if (linux) {
   const elf = fs.readFileSync(binary);

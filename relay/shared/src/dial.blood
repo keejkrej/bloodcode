@@ -1,6 +1,16 @@
 /// The way out to the relay: one WebSocket over TLS. This part may wait, because nothing else
-/// happens while there is no connection.
-namespace relay.connector
+/// happens while there is no connection. `halt` says that nobody wants it any more.
+namespace relay
+
+/// Finds the addresses of a host. The system's own way can take many seconds without a network, and nothing
+/// can stop it, so a program that must end quickly brings another.
+pub shareable service Names {
+    fn resolve(host: str) -> Vec<str>;
+}
+
+pub layer Names.System: Names needs { std.sys.Dns } {
+    fn resolve(host: str) -> Vec<str> { std.sys.Dns.resolve(host) ?? [] }
+}
 
 pub enum Wire { Shut, Plain(i32), Secure(tls.io.Stream) }
 
@@ -9,21 +19,22 @@ pub enum Wire { Shut, Plain(i32), Secure(tls.io.Stream) }
 pub struct Place { pub secure: bool, pub host: str, pub port: u16 }
 
 const DIAL_MS: i64 = 15_000
+const DIALLED: u64 = 1
 
 /// Reads the address a person gave. Only this machine itself may be reached without encryption.
-pub fn place_of(address: str) -> Place fails { relay.Trouble } {
-    let bad = relay.Trouble { message: "The relay's address looks like https://connect.example.com." }
+pub fn place_of(address: str) -> Place fails { Trouble } {
+    let bad = Trouble { message: "The relay's address looks like https://connect.example.com." }
     let secure = address.starts_with("https://")
     if !secure && !address.starts_with("http://") { fail bad }
     let rest = address[(if secure { 8 } else { 7 })..].clone()
     let slash = std.text.split(rest, "/")
-    if slash.len() > 2 || (slash.len() == 2 && !slash[1].is_empty()) || !relay.is_host(slash[0]) || slash[0].contains("[") { fail bad }
+    if slash.len() > 2 || (slash.len() == 2 && !slash[1].is_empty()) || !is_host(slash[0]) || slash[0].contains("[") { fail bad }
     let parts = std.text.split(slash[0], ":")
     if parts.len() > 2 || parts[0].is_empty() { fail bad }
     let port: u64 = if parts.len() == 2 { std.text.parse_u64(parts[1]) ?? 0 } else if secure { 443 } else { 80 }
     if port == 0 || port > 65_535 { fail bad }
     let host = std.text.ascii_lower_str(parts[0])
-    if !secure && host != "localhost" && !host.ends_with(".localhost") && host != "127.0.0.1" { fail relay.Trouble { message: "The relay's address must start with https://. Without encryption anyone on the way could take over this machine." } }
+    if !secure && host != "localhost" && !host.ends_with(".localhost") && host != "127.0.0.1" { fail Trouble { message: "The relay's address must start with https://. Without encryption anyone on the way could take over this machine." } }
     Place { secure, host, port: port.to_u16() }
 }
 
@@ -33,30 +44,31 @@ pub fn Place.origin(p: Place) -> str {
     "${if p.secure { "https" } else { "http" }}://${p.host}${if p.port == usual { "" } else { ":${p.port}" }}"
 }
 
-fn wait_for(mut poller: std.sys.Poller, fd: i32, want: std.sys.Interest, until: i64) needs { std.sys.Poll, std.sys.Clock } fails { relay.Trouble } {
-    let late = relay.Trouble { message: "The relay does not answer." }
+/// Waits until `fd` is ready. What else wakes the poller only lets it ask `halt` again.
+pub fn wait_for(mut poller: std.sys.Poller, fd: i32, want: std.sys.Interest, until: i64, halt: || -> bool) needs { std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let late = Trouble { message: "The relay does not answer." }
     let events: Vec<std.sys.PollEvent> = []
-    let asked: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: 1 }, want)
+    let asked: Result<(), std.sys.IoError> = try std.sys.Poll.register(mut poller, fd, std.sys.Token { raw: DIALLED }, want)
     if asked is .Err(_) { fail late }
     let ready = false
     while !ready {
-        let left = until - relay.now_ms()
-        if left <= 0 { break }
+        let left = until - now_ms()
+        if left <= 0 || halt() { break }
         let n: Option<u64> = try std.sys.Poll.wait(mut poller, mut events, .Some(std.num.min(left, 1000).to_u64() * 1_000_000))
-        ready = (n ?? 0) > 0
+        ready = (n ?? 0) > 0 && events.any({ e => e.token.raw == DIALLED })
     }
     let _ = try std.sys.Poll.deregister(mut poller, fd)
     if !ready { fail late }
 }
 
-fn connect_one(mut poller: std.sys.Poller, to: std.sys.SocketAddr, until: i64) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { relay.Trouble } {
-    let refused = relay.Trouble { message: "The relay cannot be reached." }
+pub fn connect_one(mut poller: std.sys.Poller, to: std.sys.SocketAddr, until: i64, halt: || -> bool) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Trouble } {
+    let refused = Trouble { message: "The relay cannot be reached." }
     let start = std.sys.Net.connect_start(to) catch { _ => fail refused }
     match move start {
         .Connected { fd } => std.os.into_raw(move fd)
         .InProgress { fd } => {
             let raw = std.os.into_raw(move fd)
-            let ok: Result<(), relay.Trouble> = try wait_for(mut poller, raw, std.sys.Interest.of(.Writable), until)
+            let ok: Result<(), Trouble> = try wait_for(mut poller, raw, std.sys.Interest.of(.Writable), until, halt)
             let back = std.os.from_raw(raw)
             let done: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(back)
             if ok is .Err(_) || done is .Err(_) { std.sys.Net.close_quiet(move back); fail refused }
@@ -65,31 +77,34 @@ fn connect_one(mut poller: std.sys.Poller, to: std.sys.SocketAddr, until: i64) -
     }
 }
 
-fn connect(mut poller: std.sys.Poller, p: Place, until: i64) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { relay.Trouble } {
-    let name = if p.host.ends_with("localhost") { "127.0.0.1" } else { p.host.clone() }
-    let found: Vec<str> = http.HostLookup.resolve(name) catch { _ => fail relay.Trouble { message: "The name ${p.host} cannot be found." } }
-    let why = relay.Trouble { message: "The relay cannot be reached." }
+fn connect(mut poller: std.sys.Poller, p: Place, until: i64, halt: || -> bool) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, Names } fails { Trouble } {
+    if halt() { fail Trouble { message: "The connection was cancelled." } }
+    let name = if p.host == "localhost" || p.host.ends_with(".localhost") { "127.0.0.1" } else { p.host.clone() }
+    let found = Names.resolve(name)
+    if found.is_empty() { fail Trouble { message: "The name ${p.host} cannot be found." } }
+    let why = Trouble { message: "The relay cannot be reached." }
     for text in found {
+        if halt() || now_ms() >= until { break }
         let v4: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(text)
         let v6: Option<std.sys.Ipv6Addr> = try std.sys.Ipv6Addr.parse(text)
         let to: std.sys.SocketAddr = if v4 is .Some(ip) { .V4 { ip, port: p.port } } else if v6 is .Some(ip) { .V6 { ip, port: p.port } } else { continue }
         // One dead address, such as IPv6 without a route, must not use up all the time.
-        let fd: Result<i32, relay.Trouble> = try connect_one(mut poller, to, std.num.min(until, relay.now_ms() + 5000))
+        let fd: Result<i32, Trouble> = try connect_one(mut poller, to, std.num.min(until, now_ms() + 5000), halt)
         match fd { .Ok(raw) => return raw, .Err(e) => { why = e } }
     }
     fail why
 }
 
-fn secure(mut poller: std.sys.Poller, raw: i32, p: Place, roots: tls.TrustStore, until: i64) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { relay.Trouble } {
-    let name: tls.ServerName = tls.ServerName.parse(p.host) catch { _ => { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail relay.Trouble { message: "${p.host} is no name for a certificate." } } }
-    let seed = relay.key_of(relay.random_hex(32)) ?? [0; 32]
+fn secure(mut poller: std.sys.Poller, raw: i32, p: Place, roots: tls.TrustStore, until: i64, halt: || -> bool) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let name: tls.ServerName = tls.ServerName.parse(p.host) catch { _ => { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail Trouble { message: "${p.host} is no name for a certificate." } } }
+    let seed = key_of(random_hex(32)) ?? [0; 32]
     let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }, std.os.from_raw(raw), seed, std.sys.Clock.wall())
     loop (now: tls.io.Handshake = hs) {
-        match now.advance() catch { e => fail relay.Trouble { message: "The relay's certificate or encryption was not accepted: $e" } } {
+        match now.advance() catch { e => fail Trouble { message: "The relay's certificate or encryption was not accepted: $e" } } {
             .Open(stream) => break stream
             .Waiting(next) => {
                 let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                let ok: Result<(), relay.Trouble> = try wait_for(mut poller, raw, want, until)
+                let ok: Result<(), Trouble> = try wait_for(mut poller, raw, want, until, halt)
                 if ok is .Err(e) { next.close(); fail e }
                 continue(next)
             }
@@ -111,12 +126,12 @@ pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
 pub fn Wire.is_blocked(w: Wire) -> bool { match w { .Secure(s) => s.wants_write(), _ => false } }
 
 /// Writes what the way takes now. `false` once it is broken.
-pub fn Wire.flush(mut w: Wire, mut out: relay.Out) -> bool needs { std.sys.Net } {
+pub fn Wire.flush(mut w: Wire, mut out: Out) -> bool needs { std.sys.Net } {
     match move w {
         .Shut => { w = .Shut; false }
         .Plain(raw) => {
             let fd = std.os.from_raw(raw)
-            let sent = relay.send_out(fd, mut out)
+            let sent = send_out(fd, mut out)
             w = .Plain(std.os.into_raw(move fd))
             sent != .Gone
         }
@@ -165,37 +180,37 @@ pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys
 }
 
 /// Opens the WebSocket for the machine with this `key`. `early` gets what the relay sent right behind its answer.
-pub fn dial(mut poller: std.sys.Poller, p: Place, key: str, roots: Option<tls.TrustStore>, mut early: std.bytes.Bytes) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { relay.Trouble } {
-    let until = relay.now_ms() + DIAL_MS
-    let raw = connect(mut poller, p, until)?
+pub fn dial(mut poller: std.sys.Poller, p: Place, key: str, roots: Option<tls.TrustStore>, mut early: std.bytes.Bytes, halt: || -> bool) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Names } fails { Trouble } {
+    let until = now_ms() + DIAL_MS
+    let raw = connect(mut poller, p, until, halt)?
     let w: Wire = if p.secure {
-        let store = roots.clone() ?? { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail relay.Trouble { message: "This system has no list of trusted certificates." } }
-        .Secure(secure(mut poller, raw, p, store, until)?)
+        let store = roots.clone() ?? { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail Trouble { message: "This system has no list of trusted certificates." } }
+        .Secure(secure(mut poller, raw, p, store, until, halt)?)
     } else { .Plain(raw) }
-    let ok: Result<(), relay.Trouble> = try upgrade(mut poller, mut w, p, key, mut early, until)
+    let ok: Result<(), Trouble> = try upgrade(mut poller, mut w, p, key, mut early, until, halt)
     if ok is .Err(e) { (move w).close(); fail e }
     move w
 }
 
-fn upgrade(mut poller: std.sys.Poller, mut w: Wire, p: Place, machine: str, mut early: std.bytes.Bytes, until: i64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { relay.Trouble } {
+fn upgrade(mut poller: std.sys.Poller, mut w: Wire, p: Place, machine: str, mut early: std.bytes.Bytes, until: i64, halt: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let bytes: Vec<u8> = std.sys.Random.bytes(16) ?? []
     let key = std.enc.base64_str(bytes.view_of(), .Standard)
     let origin = p.origin()
     let host = origin[(if p.secure { 8 } else { 7 })..].clone()
-    let out = relay.Out {}
-    relay.write_request(mut out.bytes, relay.Request { method: "GET", target: "/-relay/attach", host, upgrade: true, fields: [relay.Field { name: "sec-websocket-version", value: "13" }, relay.Field { name: "sec-websocket-key", value: key.clone() }, relay.Field { name: relay.KEY_FIELD, value: machine.clone() }] })
+    let out = Out {}
+    write_request(mut out.bytes, Request { method: "GET", target: "/-relay/attach", host, upgrade: true, fields: [Field { name: "sec-websocket-version", value: "13" }, Field { name: "sec-websocket-key", value: key.clone() }, Field { name: KEY_FIELD, value: machine.clone() }] })
     while true {
-        if !w.flush(mut out) { fail relay.Trouble { message: "The relay closed the connection." } }
+        if !w.flush(mut out) { fail Trouble { message: "The relay closed the connection." } }
         if out.waiting() == 0 && !w.is_blocked() { break }
-        wait_for(mut poller, w.fd(), std.sys.Interest.of(.Writable), until)?
+        wait_for(mut poller, w.fd(), std.sys.Interest.of(.Writable), until, halt)?
     }
     while true {
-        if !w.read(mut early) { fail relay.Trouble { message: "The relay closed the connection." } }
-        match relay.parse_reply(early.view_of()) {
-            .More => wait_for(mut poller, w.fd(), std.sys.Interest.of(.Readable), until)?
-            .Refused(_) => fail relay.Trouble { message: "There is no relay at $origin." }
+        if !w.read(mut early) { fail Trouble { message: "The relay closed the connection." } }
+        match parse_reply(early.view_of()) {
+            .More => wait_for(mut poller, w.fd(), std.sys.Interest.of(.Readable), until, halt)?
+            .Refused(_) => fail Trouble { message: "There is no relay at $origin." }
             .Done { head, used } => {
-                if !head.upgrade || relay.field(head.fields, "sec-websocket-accept") != .Some(http.websocket_accept_key(key)) { fail relay.Trouble { message: "There is no relay at $origin (status ${head.status})." } }
+                if !head.upgrade || field(head.fields, "sec-websocket-accept") != .Some(http.websocket_accept_key(key)) { fail Trouble { message: "There is no relay at $origin (status ${head.status})." } }
                 early.consume(used)
                 return
             }
@@ -208,7 +223,7 @@ test "only an encrypted relay is dialled, except on this machine" {
     assert place_of("https://Connect.example.com/")?.origin() == "https://connect.example.com"
     assert place_of("http://connect.localhost:4870")?.origin() == "http://connect.localhost:4870"
     for bad in ["http://connect.example.com", "connect.example.com", "https://", "https://a@b", "https://a/b", "https://a:0", "ftp://a", "http://localhost.example.com"] {
-        let p: Result<Place, relay.Trouble> = try place_of(bad)
+        let p: Result<Place, Trouble> = try place_of(bad)
         assert p is .Err(_)
     }
 }

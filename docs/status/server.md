@@ -25,8 +25,9 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 | Web client's files | Sent with `nosniff`, a page also with `frame-ancestors 'none'`. A folder marked `.t3-web-client` is ours: the policy in its page's `<meta>` tag is sent as a header too, so change it there only. The official client's page keeps the short policy. `web/check.sh` passes. |
 | CLI | `t3 [path]`, `start`, `serve`, `pair`, `auth …`, `status`, `doctor` (inspect), `project add/remove/rename` (needs a running server), `--help`, `--version`. Output was compared line by line with the official CLI on one home. |
 
-`--base-dir` wins over `T3CODE_HOME`, then the desktop app's home, then `~/.t3`. `pair` without
-`--base-dir` inside a linked git worktree looks in that worktree's `.t3`, as the original does.
+`--base-dir` wins over `BLOODCODE_HOME`, then the desktop app's home, then `~/.bloodcode`. `T3CODE_HOME` is never read.
+All of the program's names are in `wire/src/identity.blood`. `pair` without
+`--base-dir` inside a linked git worktree looks in that worktree's `.bloodcode`.
 
 ## Different on purpose
 
