@@ -85,15 +85,18 @@ const table = () =>
 
 export const running = (pattern) => table().filter((p) => pattern.test(p.command));
 
-/** `settings` is written before the first start. `marks` are commands only this check would run. */
-export async function startServer(binary, port, { root, home, settings, marks = [] }) {
+/**
+ * `settings` is written before the first start. `marks` are commands only this check would run.
+ * `extra` is added to the server's environment, or replaces parts of it.
+ */
+export async function startServer(binary, port, { root, home, settings, marks = [], extra = {} }) {
   const file = path.join(home, "userdata", "settings.json");
   if (settings && !fs.existsSync(file)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(settings));
   }
   const origin = `http://127.0.0.1:${port}`;
-  const env = environment(home);
+  const env = { ...environment(home), ...extra };
   const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore" });
   // A check that breaks off must not leave its server behind.
   process.once("exit", () => child.kill("SIGTERM"));

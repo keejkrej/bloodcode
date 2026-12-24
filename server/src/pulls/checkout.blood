@@ -1,0 +1,274 @@
+/// Puts a pull request's branch into a folder: into the project's own checkout, or into a worktree
+/// for a thread. Commits that exist only here are never thrown away.
+namespace t3.pulls
+
+/// A pull request that is about to be checked out.
+struct Guest {
+    found: Found
+    /// The repository it was opened against.
+    repository: str
+    sha: str
+    /// From a fork. `from` is that repository, empty when it is gone.
+    cross: bool
+    from: str
+    owner: str
+}
+
+fn Guest.json(w: Guest) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.int("number", w.found.number)
+    o.text("title", w.found.title)
+    o.text("url", w.found.url)
+    o.text("baseBranch", w.found.base)
+    o.text("headBranch", w.found.head)
+    o.text("state", w.found.state)
+    o.done()
+}
+
+/// `#12`, `12` or an address, as `(repository, number)`. No repository means the folder's own.
+fn reference_of(text: str) -> Option<(str, i64)> {
+    let t = text.trim().clone()
+    if parse_pull_url(t) is .Some(x) { return .Some(x) }
+    let digits = if t.starts_with("#") { t[1..t.len()].clone() } else { t }
+    let n = (try std.text.parse_i64(digits)).ok() ?? return .None
+    if n > 0 { .Some(("", n)) } else { .None }
+}
+
+fn Pulls.wanted(p: Pulls, op: str, cwd: str, reference: str) -> Guest needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    let (named, number) = reference_of(reference) ?? fail host_error("github", op, cwd, reference, "Use a pull request's number or its address on github.com.")
+    let own = if p.tree(cwd, true) is .Some(t) { t.base.clone() } else { "" }
+    let repository = if named.is_empty() { own } else { named }
+    if repository.is_empty() { fail not_github(op, cwd) }
+    let pair = std.text.splitn(repository, "/", 2)
+    let v = match (try p.gh.query("PullRequestByNumber", "{\"owner\":${t3.provider.js.q(pair[0])},\"name\":${t3.provider.js.q(pair[1])},\"number\":$number}", true)) {
+        .Ok(v) => js_at(v, ["repository", "pullRequest"])
+        .Err(t) => fail host_error("github", op, cwd, reference, t.message)
+    }
+    if v.is_null() { fail host_error("github", op, cwd, reference, "GitHub could not find the requested resource, or the credential cannot see it.") }
+    Guest {
+        found: found_of(v), repository, sha: t3.provider.js.text(v, "headRefOid"), cross: t3.provider.js.flag(v, "isCrossRepository")
+        from: t3.provider.js.text(t3.provider.js.sub(v, "headRepository"), "nameWithOwner"), owner: t3.provider.js.text(t3.provider.js.sub(v, "headRepositoryOwner"), "login")
+    }
+}
+
+/// `git.resolvePullRequest`.
+pub fn Pulls.resolve(p: Pulls, cwd: str, reference: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    "{\"pullRequest\":${p.wanted("getChangeRequest", cwd, reference)?.json()}}"
+}
+
+const PREPARE: str = "preparePullRequestThread"
+
+fn git_step(cwd: str, args: Vec<str>, seconds: u64) -> t3.vcs.Ask { t3.vcs.Ask { op: "GitManager.preparePullRequestThread", cwd: cwd.clone(), args: args.clone(), seconds } }
+
+/// The remote that holds a repository of github.com, made if there is none.
+fn Pulls.remote_for(p: Pulls, cwd: str, repository: str, owner: str, make: bool) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let g = p.git
+    let names = t3.vcs.remote_names(g, cwd)
+    let first = ""
+    for n in names {
+        let url = t3.vcs.config(g, cwd, "remote.$n.url") ?? ""
+        if n == "origin" || first.is_empty() { first = url.clone() }
+        if t3.vcs.parse_remote(url) is .Some(h) { if h.host == "github.com" && same_word(h.path, repository) { return .Some(n.clone()) } }
+    }
+    if !make { return .None }
+    let base = ""
+    for ch in owner.chars() { if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' { base.push_scalar(ch) } }
+    if base.is_empty() || base.starts_with("-") { base = "fork" }
+    let name = base.clone()
+    let i = 1u64
+    while names.contains(name) { name = "$base-$i"; i += 1 }
+    // As the user reaches the original: whoever has only an ssh key cannot use the other address.
+    let ssh = first.starts_with("ssh://") || (first.contains("@") && !first.contains("://"))
+    let made = g.run(git_step(cwd, ["remote", "add", "--", name.clone(), if ssh { "git@github.com:$repository.git" } else { "https://github.com/$repository" }], 30))
+    if made.ok() { .Some(name) } else { .None }
+}
+
+fn Pulls.commit_at(p: Pulls, cwd: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } { p.git.word(cwd, ["rev-parse", "--verify", "--quiet", "$name^{commit}"]) }
+
+/// Fetches the source branch as its remote has it now. Gives the remote.
+fn Pulls.fetch_source(p: Pulls, cwd: str, w: Guest) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if w.cross && w.from.is_empty() { return .None }
+    let repository = if w.cross { w.from.clone() } else { w.repository.clone() }
+    let remote = p.remote_for(cwd, repository, w.owner, w.cross) ?? return .None
+    let head = w.found.head
+    if p.git.run(git_step(cwd, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$head:refs/remotes/$remote/$head"], 0)).ok() { .Some(remote) } else { .None }
+}
+
+/// The commit that GitHub keeps for the pull request, whatever became of its branch.
+fn Pulls.fetch_kept(p: Pulls, cwd: str, w: Guest) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    let remote = p.remote_for(cwd, w.repository, "", false) ?? return .None
+    // A name of its own, because another fetch may replace FETCH_HEAD before it is read.
+    let spot = "refs/t3/fetch-ref/${t3.config.uuid()}"
+    let got = p.git.run(git_step(cwd, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--", remote, "+refs/pull/${w.found.number}/head:$spot"], 0)).ok()
+    let sha: Option<str> = if got { p.commit_at(cwd, spot) } else { .None }
+    let _ = p.git.run(git_step(cwd, ["update-ref", "-d", spot], 10))
+    sha
+}
+
+fn Pulls.follow(p: Pulls, cwd: str, branch: str, remote: str, head: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = p.git.run(git_step(cwd, ["config", "branch.$branch.remote", remote.clone()], 10))
+    let _ = p.git.run(git_step(cwd, ["config", "branch.$branch.merge", "refs/heads/$head"], 10))
+}
+
+/// Moves a checkout to `target` if that loses nothing: it is clean, and either behind the target or
+/// still on `known`, a commit that the remote has or had. Answers whether it moved and is there.
+fn Pulls.advance(p: Pulls, cwd: str, branch: str, target: str, known: Option<str>) -> (bool, bool) needs { std.sys.Process, std.sys.Fs } {
+    let g = p.git
+    let on = g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+    if on != .Some(branch.clone()) { return (false, false) }
+    let head = p.commit_at(cwd, "HEAD") ?? return (false, false)
+    if head == target { return (false, true) }
+    let state = g.run(git_step(cwd, ["status", "--porcelain", "--ignore-submodules=none"], 60))
+    if !state.ok() || !state.out.is_empty() { return (false, false) }
+    let behind = g.run(git_step(cwd, ["merge-base", "--is-ancestor", head.clone(), target.clone()], 30)).ok()
+    let moved = if behind { g.run(git_step(cwd, ["merge", "--ff-only", "--quiet", target.clone()], 0)).ok() } else if known == .Some(head) { g.run(git_step(cwd, ["reset", "--keep", "--quiet", target.clone()], 0)).ok() } else { false }
+    (moved, moved && p.commit_at(cwd, "HEAD") == .Some(target.clone()))
+}
+
+fn prepared(w: Guest, branch: str, folder: Option<str>, there: bool) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.raw("pullRequest", w.json())
+    o.text("branch", branch)
+    o.raw("worktreePath", if folder is .Some(f) { t3.provider.js.q(f) } else { "null" })
+    o.flag("isOnPullRequestHead", there)
+    o.done()
+}
+
+/// `git.preparePullRequestThread`.
+pub fn Pulls.check_out(p: Pulls, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { t3.vcs.Refused } {
+    let cwd = t3.provider.js.text(v, "cwd")
+    let w = p.wanted("getChangeRequest", cwd, t3.provider.js.text(v, "reference"))?
+    defer p.branch_changed(cwd)
+    let (branch, folder, there) = if t3.provider.js.text(v, "mode") == "local" { p.check_out_here(cwd, w)? } else { p.check_out_apart(cwd, w)? }
+    let _ = p.git.run(git_step(cwd, ["config", "branch.$branch.t3-pull-request", w.found.url.clone()], 10))
+    prepared(w, branch, folder, there)
+}
+
+/// Switches the project's own checkout.
+fn Pulls.check_out_here(p: Pulls, cwd: str, w: Guest) -> (str, Option<str>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { t3.vcs.Refused } {
+    let g = p.git
+    let changes = g.must(git_step(cwd, ["status", "--porcelain", "--untracked-files=no"], 60), "git status failed")?
+    if !changes.trim().is_empty() { fail git_error(PREPARE, cwd, "", "This repository has uncommitted changes. Commit or stash them before checking out pull request #${w.found.number} here, or check it out in its own folder.") }
+    let head = w.found.head.clone()
+    let branch = head.clone()
+    if w.cross {
+        // A fork's `main` must not take the place of this repository's.
+        let repo = match (try p.gh.read_json("repos/${w.repository}", true)) { .Ok(r) => r, .Err(t) => fail host_error("github", "checkoutChangeRequest", cwd, "${w.found.number}", t.message) }
+        let usual = t3.provider.js.word(repo, "default_branch") ?? fail host_error("github", "checkoutChangeRequest", cwd, "${w.found.number}", "GitHub did not name the repository's default branch.")
+        if usual == head && !w.owner.is_empty() { branch = "${w.owner}/$head" }
+    }
+    t3.vcs.refuse_option(PREPARE, cwd, branch)?
+    let source = p.fetch_source(cwd, w)
+    let target = if source is .Some(remote) { p.commit_at(cwd, "refs/remotes/$remote/$head") } else { p.fetch_kept(cwd, w) }
+    let to = target ?? fail host_error("github", "checkoutChangeRequest", cwd, "${w.found.number}", "The pull request's branch could not be fetched.")
+    let known = t3.vcs.ref_exists(g, cwd, "refs/heads/$branch")
+    if !known { let _ = g.must(git_step(cwd, ["branch", "--no-track", "--", branch.clone(), to.clone()], 30), "git branch create failed")? }
+    let _ = g.switch_ref(cwd, branch)?
+    if known { let _ = g.must(git_step(cwd, ["merge", "--ff-only", "--quiet", to.clone()], 0), "The branch $branch here has commits that the pull request does not have.")? }
+    if source is .Some(remote) { p.follow(cwd, branch, remote, head) }
+    let there = if w.sha.is_empty() || p.commit_at(cwd, w.sha) is .None { false } else { p.advance(cwd, branch, w.sha, .None).1 }
+    (branch, .None, there)
+}
+
+/// Git keeps branches as files, so one cannot be the folder of another.
+fn fits_beside(name: str, taken: Vec<str>) -> bool { !taken.any({ b => b.starts_with("$name/") || name.starts_with("$b/") }) }
+
+/// What a worktree's branch is called. A fork's branch gets a name that nothing here can have.
+fn apart_name(w: Guest, taken: Vec<str>) -> str {
+    if !w.cross { return w.found.head.clone() }
+    let part = t3.provider.branch_part(w.found.head)
+    let wanted = "t3code/pr-${w.found.number}/$part"
+    if fits_beside(wanted, taken) { return wanted }
+    let flat = "t3code-pr-${w.found.number}-${std.text.replace(part, "/", "-")}"
+    let name = flat.clone()
+    let i = 2u64
+    while !fits_beside(name, taken) { name = "$flat-$i"; i += 1 }
+    name
+}
+
+/// Where a branch is checked out. `None` without the branch, an empty text when it is nowhere.
+fn Pulls.home_of(p: Pulls, cwd: str, branch: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let full = "refs/heads/$branch"
+    let r = p.git.run(git_step(cwd, ["for-each-ref", "--format=%(refname)%00%(worktreepath)", full.clone()], 5))
+    for line in r.out.split("\n") {
+        let pair = std.text.splitn(line, "\0", 2)
+        if pair.len() == 2 && pair[0] == full { return .Some(pair[1].clone()) }
+    }
+    .None
+}
+
+/// Gives the pull request a worktree of its own, or the one that its branch has already.
+fn Pulls.check_out_apart(p: Pulls, cwd: str, w: Guest) -> (str, Option<str>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { t3.vcs.Refused } {
+    let g = p.git
+    let place = g.place(cwd) ?? fail git_error(PREPARE, cwd, "", "The folder is not in a Git repository.")
+    let taken = g.run(git_step(cwd, ["for-each-ref", "--format=%(refname:lstrip=2)", "refs/heads"], 5)).out.split("\n").filter({ b => !b.is_empty() }).map({ b => t3.vcs.own(b) })
+    let branch = apart_name(w, taken)
+    t3.vcs.refuse_option(PREPARE, cwd, branch)?
+    let at = p.home_of(cwd, branch)
+    if at is .Some(path) {
+        if !path.is_empty() && !((try std.sys.Fs.exists(path)).ok() ?? true) {
+            // The folder was deleted by hand, but git still keeps the branch for it.
+            let _ = g.run(git_step(cwd, ["worktree", "remove", "--", path.clone()], 15))
+            at = p.home_of(cwd, branch)
+        }
+    }
+    if at is .Some(path) {
+        if !path.is_empty() && t3.vcs.real(path) == t3.vcs.real(place.root) {
+            fail git_error(PREPARE, cwd, "", "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.")
+        }
+        let folder = path.clone()
+        if folder.is_empty() { folder = worktree_at(g.create_worktree(cwd, branch, .None, .None, .None)?) }
+        // Read before the fetch, which forgets where a rewritten branch was.
+        let before = p.commit_at(folder, "@{upstream}")
+        let source = p.fetch_source(folder, w)
+        if source is .Some(remote) { p.follow(folder, branch, remote, w.found.head) }
+        let kept = p.fetch_kept(folder, w)
+        let target: Option<str> = if kept is .Some(_) { kept } else if w.found.state == "open" && source is .Some(remote) { p.commit_at(folder, "refs/remotes/$remote/${w.found.head}") } else if w.sha.is_empty() { .None } else { p.commit_at(folder, w.sha) }
+        let there = if target is .Some(t) { p.advance(folder, branch, t, before).1 } else { false }
+        return (branch, .Some(folder), there)
+    }
+    let start: Option<str> = .None
+    let source: Option<str> = .None
+    if w.found.state == "open" {
+        source = p.fetch_source(cwd, w)
+        start = if source is .Some(remote) { p.commit_at(cwd, "refs/remotes/$remote/${w.found.head}") } else { p.fetch_kept(cwd, w) }
+        if start is .None { fail unfetched(cwd, w, branch) }
+    } else {
+        // Its branch may have moved on since, so only the commit it ended on will do.
+        if !w.sha.is_empty() { start = p.commit_at(cwd, w.sha) }
+        if start is .None { let _ = p.fetch_kept(cwd, w); if !w.sha.is_empty() { start = p.commit_at(cwd, w.sha) } }
+        if start is .None { source = p.fetch_source(cwd, w); if !w.sha.is_empty() { start = p.commit_at(cwd, w.sha) } }
+        if start is .None { fail git_error(PREPARE, cwd, "", "Pull request #${w.found.number} is no longer open, and the commit it ended on is gone from its host, so it can't be checked out.") }
+    }
+    let _ = g.must(git_step(cwd, ["branch", "--no-track", "--", branch.clone(), start.clone() ?? ""], 30), "git branch create failed")?
+    let folder = match (try g.create_worktree(cwd, branch, .None, .None, .None)) {
+        .Ok(made) => worktree_at(made)
+        .Err(e) => { let _ = g.run(git_step(cwd, ["branch", "-D", "--", branch.clone()], 30)); fail e }
+    }
+    if source is .Some(remote) { p.follow(cwd, branch, remote, w.found.head) }
+    let there = p.commit_at(folder, "HEAD") == start
+    (branch, .Some(folder), there)
+}
+
+fn worktree_at(made: str) -> str { t3.provider.js.text(t3.provider.js.sub(t3.provider.js.parse(made) ?? .Null, "worktree"), "path") }
+
+fn unfetched(cwd: str, w: Guest, branch: str) -> t3.vcs.Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitPullRequestMaterializationError")
+    o.text("cwd", cwd)
+    o.int("pullRequestNumber", w.found.number)
+    o.raw("headRepository", if w.from.is_empty() { "null" } else { t3.provider.js.q(w.from) })
+    o.text("headBranch", w.found.head)
+    o.text("localBranch", branch)
+    o.text("cause", "Neither the source branch nor the pull request's own ref could be fetched.")
+    t3.vcs.Refused { json: o.done(), message: "Failed to materialize pull request #${w.found.number} branch ${w.found.head} as $branch." }
+}
+
+test "references and the names of a fork's branch" {
+    assert reference_of(" #12 ") == .Some(("", 12)) && reference_of("7") == .Some(("", 7)) && reference_of("fix/x") == .None && reference_of("0") == .None
+    assert reference_of("https://github.com/a/b/pull/3/files") == .Some(("a/b", 3))
+    let f = Found { number: 5, title: "", url: "", base: "main", head: "Fix/It now", state: "open", draft: false, updated: "", ended: "" }
+    let w = Guest { found: f, repository: "a/b", sha: "", cross: true, from: "c/b", owner: "c" }
+    assert apart_name(w, ["main"]) == "t3code/pr-5/fix/it-now" && apart_name(w, ["t3code"]) == "t3code-pr-5-fix-it-now"
+    assert apart_name(Guest { found: w.found.clone(), repository: "a/b", sha: "", cross: false, from: "", owner: "" }, []) == "Fix/It now"
+}
