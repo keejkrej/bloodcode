@@ -33,6 +33,9 @@ else
     lib=${3:?missing sysroot library directory}
     clang=${BLOOD_CC:?set BLOOD_CC to LLVM clang}
     export CC="$clang" AR="$(dirname "$clang")/llvm-ar" RANLIB="$(dirname "$clang")/llvm-ranlib"
+    # OpenSSL's mingw64 assembly generator queries CC without CFLAGS for
+    # __USER_LABEL_PREFIX__. On macOS that would add '_' to Windows symbols.
+    if [ "$1" = windows-x64 ]; then CC="$clang $flags"; flags=; fi
     flags="$flags -nostdlibinc -isystem $include"
 fi
 
