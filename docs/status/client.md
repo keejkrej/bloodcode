@@ -36,8 +36,9 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 The desktop accepts an HTTPS relay origin from the bundle or the sign-in dialog. It opens
 `/-relay/app/authorize` in the system browser and listens for one callback at
 `http://127.0.0.1:PORT/back`. The state, PKCE verifier and device proof belong to this
-attempt. The browser handles Railway sign-in. The desktop receives a short code and
-exchanges it for a DPoP session at `/-relay/app/token`.
+attempt. The desktop ignores callbacks with repeated parameters or both a code and an
+error, leaving the original sign-in pending. The browser handles Railway sign-in.
+The desktop exchanges the resulting code for a DPoP session at `/-relay/app/token`.
 
 The desktop follows `/-relay/app/machines` and asks `/-relay/app/machines/ID/connect` for
 each new online machine. The machine must answer on its own subdomain of this relay,
@@ -48,7 +49,9 @@ machine hides it here until the user asks for it again.
 On each account connection the first subscription asks only for server configuration.
 The authenticated snapshot must name the expected environment before the client can
 subscribe to threads and terminals or send pending work. A conflicting or missing ID
-closes the connection. A dashboard rename updates the machine even while it is online.
+closes the connection. Queued HTTP work belongs to that connection and cannot start
+after a reconnect, even when the new connection uses the same credentials.
+A dashboard rename updates the machine even while it is online.
 
 The keeper processes sign-outs before it saves credentials. It rejects replies from
 cancelled attempts, older sign-ins and outdated machine lists. The public thumbprint in
