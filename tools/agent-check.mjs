@@ -2,7 +2,8 @@
 //
 //   node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 //
-// Steps: command decline stop resume steer question image. Without a list the first four run, one short turn each
+// Steps: command decline stop resume steer question image live-output. The last one also gives the
+// thread a new title meanwhile, and looks for it in the provider's own record. Without a list the first four run, one short turn each
 // on a cheap model. The home and the repository are temporary. The providers keep a transcript of
 // each conversation as they always do.
 //
@@ -164,6 +165,20 @@ const usable = (what, seen, asked) => {
 };
 const made = (folder) => fs.existsSync(path.join(place.repo, folder));
 
+/** The title a provider keeps for one of these conversations, in the file it writes for it. */
+const titleOf = (name, native) => {
+  if (!native) return;
+  const read = (file, key) => {
+    const lines = fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n") : [];
+    return lines.filter((l) => l.includes(native) && l.includes(`"${key}"`)).map((l) => JSON.parse(l)[key]).at(-1);
+  };
+  if (name === "codex") return read(path.join(process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex"), "session_index.jsonl"), "thread_name");
+  const projects = path.join(process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), ".claude"), "projects");
+  for (const project of fs.readdirSync(projects)) {
+    const file = path.join(projects, project, `${native}.jsonl`);
+    if (fs.existsSync(file)) return read(file, "customTitle");
+  }
+};
 const parts = {
   async command(name) {
     const command = `mkdir yes-${name}`;
@@ -223,6 +238,31 @@ const parts = {
     const what = `${name}: it sees an uploaded picture (${left}, ${right})`;
     if (usable(what, seen, true)) check(what, seen.status === "completed" && new RegExp(`${left}[^]*${right}`, "i").test(seen.said), seen);
   },
+  /** What a command prints is shown while it runs, and a new title reaches the running session. */
+  async "live-output"(name) {
+    const command = "for i in 1 2 3 4 5 6; do echo line $i; sleep 1; done";
+    const id = `${name}-live`;
+    const title = `Renamed ${name} ${Date.now()}`;
+    await thread(id, name);
+    let live, renamed, native;
+    const shown = () => (live?.got ?? []).filter((frame) => frame.running && /line \d/.test(frame.text));
+    const seen = await turn(name, `Please run exactly \`${command}\` in the foreground, and then say OK. ${only}`, {
+      threadId: id, command, decision: "accept",
+      during: async (run, state) => {
+        const item = state.turnItems.find((i) => i.type === "command_execution" && i.status === "running");
+        if (item && !live) live = server.stream("orchestration.subscribeCommandOutput", { threadId: id, itemId: item.id });
+        if (!renamed && shown().length) renamed = await send({ type: "thread.metadata.update", commandId: `${id}-title`, threadId: id, title });
+        native = state.providerThreads?.[0]?.nativeThreadRef?.nativeId ?? native;
+      },
+    });
+    if (!usable(`${name}: a running command's output is shown`, seen, seen.asked > 0 || !!live)) return;
+    const frames = live?.got ?? [];
+    const last = frames.at(-1);
+    console.log(`     ${name}: lines at each frame ${frames.map((f) => `${(f.text.match(/line \d/g) ?? []).length}${f.running ? "" : " at the end"}`).join(", ")}`);
+    check(`${name}: a running command's output is shown as it comes`, new Set(shown().map((f) => f.text)).size >= 3 && !/line 6/.test(shown()[0].text), frames);
+    check(`${name}: its end shows all of it`, last?.running === false && /line 1[^]*line 6/.test(last.text), last);
+    check(`${name}: the provider has the new title`, renamed?._tag === "Success" && (await until(() => titleOf(name, native) === title, 5000)), { native, renamed, title: titleOf(name, native) });
+  },
   /** A question of the agent waits for an answer, and the agent gets it. */
   async question(name) {
     const id = `${name}-question`;
@@ -245,7 +285,7 @@ const parts = {
     check(what, seen.status === "completed" && drink.test(last) && !other.test(last), { picked, last, ...seen });
   },
 };
-for (const step of ["command", "decline", "stop", "steer", "image", "question"]) {
+for (const step of ["command", "decline", "stop", "steer", "image", "question", "live-output"]) {
   if (steps.has(step)) await Promise.all(names.map((name) => parts[step](name)));
 }
 

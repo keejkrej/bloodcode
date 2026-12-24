@@ -61,9 +61,8 @@ Speed: on the copy of a large real database an opening took 7 ms (worst 211 ms) 
 - Steering is a `StartTurn` that names the run already active. If that turn ends first, the message
   stays recorded under the ended run. It counts as taken at once.
 - Text is stored every 400 ms. The original waits for the end of a paragraph.
-- The live output of a Claude command needs the adapter to follow the task's output file
-  (`ClaudeAdapter.ts:14164`). Until then it appears when the item is stored.
-- A new title is not passed on to a running provider session (`apply-thread-title` is only recorded).
+- What a running command prints comes as `CommandOutput` and is kept in memory only, for the last 64 commands.
+- A new title goes to the provider as `Rename`, and with each `StartTurn`.
 
 ## Missing
 

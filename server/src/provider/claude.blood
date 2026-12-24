@@ -43,6 +43,11 @@ pub struct Claude {
     priv children: bool = false
     /// What the last `initialize` reported: account, models and commands, as raw JSON.
     pub about: str = ""
+    /// Running commands whose output is being followed.
+    pub tails: Vec<Tail>
+    /// The thread's title, and the one Claude was last given.
+    priv title: str = ""
+    priv named: str = ""
 }
 
 @derive(Eq, Show)
@@ -56,7 +61,7 @@ pub fn Claude.new(resume: Option<str>) -> Claude {
     Claude {
         session: resume.clone() ?? "", calls: Map.new(), asks: Map.new(), open: std.OrderedMap.new(),
         background: std.OrderedMap.new(), tools: Map.new(), refused: Set.new(), agent_text: Map.new(),
-        tasks: std.OrderedMap.new(), streamed: Set.new(), steers: Set.new(), context: ClaudeContext {}
+        tasks: std.OrderedMap.new(), streamed: Set.new(), steers: Set.new(), context: ClaudeContext {}, tails: []
     }
 }
 
@@ -126,6 +131,8 @@ pub fn Claude.resume_args(mut c: Claude, turn: t3.core.StartTurn) -> Vec<str> {
         if turn.resume is .Some(id) { c.session = id.clone() }
         return ["--resume", c.session.clone(), "--resume-session-at", mark.clone()]
     }
+    // A new conversation has no title yet.
+    if c.session.is_empty() { c.named = "" }
     if c.session.is_empty() { [] } else { ["--resume", c.session.clone()] }
 }
 
@@ -144,6 +151,8 @@ fn claude_control(mut c: Claude, body: str, kind: str, mut out: Out) {
 pub fn Claude.launched(mut c: Claude) {
     c.initialized = false
     c.about = ""
+    claude_unnamed(mut c)
+    c.tails.clear()
     c.calls.clear()
     c.message = ""
     c.steers.clear()
@@ -168,8 +177,30 @@ pub fn Claude.start(mut c: Claude, move turn: t3.core.StartTurn, blocks: Vec<str
         c.started_ms = out.ms
         claude_control(mut c, "{\"subtype\":\"initialize\",\"hooks\":null}", "initialize", mut out)
     }
+    if !turn.title.is_empty() { c.title = turn.title.clone() }
+    claude_unnamed(mut c)
+    claude_name(mut c, mut out)
     claude_prompt(mut c, turn, blocks, "", mut out)
     c.run = .Some(turn)
+}
+
+/// Names the conversation in Claude Code's own list.
+pub fn Claude.rename(mut c: Claude, title: str, mut out: Out) {
+    c.title = title.clone()
+    claude_name(mut c, mut out)
+}
+
+fn claude_name(mut c: Claude, mut out: Out) {
+    if !c.initialized || c.title.trim().is_empty() || c.title == c.named { return }
+    c.named = c.title.clone()
+    claude_control(mut c, "{\"subtype\":\"rename_session\",\"title\":${t3.provider.js.q(c.title)},\"source\":\"host\"}", "rename", mut out)
+}
+
+/// A title that Claude never confirmed is sent again with the next turn.
+fn claude_unnamed(mut c: Claude) {
+    let waits = false
+    c.calls.for_each { _, kind => if kind == "rename" { waits = true } }
+    if waits { c.named = "" }
 }
 
 fn claude_prompt(mut c: Claude, turn: t3.core.StartTurn, blocks: Vec<str>, priority: str, mut out: Out) -> str {
@@ -267,6 +298,7 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
             let r = t3.provider.js.sub(v, "response")
             let kind = c.calls.remove(t3.provider.js.text(r, "request_id")) ?? ""
             if kind == "initialize" { c.about = t3.provider.js.raw(r, "response", "{}") }
+            if kind == "rename" && t3.provider.js.text(r, "subtype") != "success" { c.named = "" }
         }
         "control_cancel_request" => {
             let rpc = t3.provider.js.text(v, "request_id")
@@ -328,6 +360,14 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
             let head = d[0..d.len() - 1]
             out.item("${c.last_run}:error", "error", "in_progress", "", "$head,\"retry\":{\"attempt\":${t3.provider.js.int(v, "attempt") ?? c.retries},\"maxAttempts\":${t3.provider.js.raw(v, "max_retries", "null")},\"retryDelayMs\":${t3.provider.js.raw(v, "retry_delay_ms", "null")}}}")
         }
+        "task_started" => {
+            let id = t3.provider.js.text(v, "tool_use_id")
+            // One that starts in the background has its result already.
+            if t3.provider.js.text(v, "task_type") != "local_bash" || t3.provider.js.flag(v, "is_backgrounded") || c.tails.any({ t => t.item == id }) { return }
+            let .Some(item) = c.open.get_cloned(id) else { return }
+            if item.kind != "command_execution" { return }
+            if Tail.of(id, t3.provider.js.text(v, "session_id"), t3.provider.js.text(v, "task_id")) is .Some(t) { c.tails.push(t) }
+        }
         "task_progress" => {
             let id = t3.provider.js.text(v, "tool_use_id")
             claude_agent(mut c, id, "in_progress", t3.provider.js.word(v, "description"), .None, mut out)
@@ -350,6 +390,7 @@ fn claude_emit(mut c: Claude, id: str, kind: str, status: str, title: str, data:
         c.open.insert(id.clone(), OpenItem { id: id.clone(), kind: kind.clone(), title: title.clone(), data: data.clone() })
     } else {
         c.open.remove(id)
+        c.tails.retain({ t => t.item != id })
     }
     out.item(id, kind, status, title, data)
 }
@@ -877,7 +918,12 @@ fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Ou
     if c.run.is_none() { return }
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
     let open = std.mem.replace(mut c.open, std.OrderedMap.new())
-    open.for_each { _, item => out.item(item.id, item.kind, settled, item.title, item.data) }
+    open.for_each { id, item =>
+        let printed = ""
+        for t in c.tails { if t.item == id { printed = t.text.clone() } }
+        out.item(item.id, item.kind, settled, item.title, with_output(item.data, printed))
+    }
+    c.tails.clear()
     for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
     c.asks.clear()
     c.refused.clear()
