@@ -13,6 +13,39 @@ fn Host.same_unit(h: Host, text: str) -> bool needs { TaskHost, std.sys.Fs, std.
     h.unit_text() == .Some(text.clone()) && h.manager_matches(.Some(text.clone()))
 }
 
+/// Keep the original CLI result. The step errors describe the action and exit
+/// status without forwarding raw output from the manager.
+fn Host.systemd_recovery_error(h: Host, original: Failed, secondary: Failed, restarting: bool) -> Failed {
+    let status = if restarting { "The service may be stopped." } else { "The service was not stopped." }
+    Failed { message: "${original.message} Recovery also failed. ${secondary.message} $status Check `bloodcode service status ${base_option(h.base)}` before retrying.", code: original.code }
+}
+
+/// An independent launcher can run another verified build. We cannot restore that
+/// launcher from the selected build, so leave a working installation like this alone.
+/// A legacy selection or missing launcher still needs to be replaceable for repair.
+fn Host.systemd_launcher(h: Host, version: str) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
+    if std.text.split(version, BUILD_MARK)[1].len() == 12 || !verified_launcher(h.base) { return false }
+    if installed_program(h.base, version) is .Some(digest)
+        && build_text(t3.platform.join(launcher_dir(h.base), BUILD_DONE)) == .Some(launcher_receipt(digest)) { return true }
+    fail Failed { message: "The verified launcher differs from the selected build. Bloodcode cannot restore it after a failed update. The service was left alone." }
+}
+
+/// Type=simple can report success before the program runs. Runner.selected
+/// acknowledges a verified selection. Check for an immediate exit as well.
+fn Host.check_systemd_start(h: Host, unit: str, version: str) needs { TaskHost, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let marker = h.runtime(".restart-pending")
+    for _ in 0..300 {
+        if !(std.sys.Fs.exists(marker) ?? true) { break }
+        TaskHost.pause(100)
+    }
+    TaskHost.pause(250)
+    if (try TaskHost.check_owned_file(marker)).is_err() || (std.sys.Fs.exists(marker) ?? true)
+        || !h.same_unit(unit) || selected_version(h.base)? != version
+        || !succeeded(h.probe("systemctl", ["--user", "is-active", wire.SYSTEMD_UNIT.clone()])) {
+        fail Failed { message: "Could not confirm the systemd launcher started with bloodcode@$version. Check ${h.log_path()}." }
+    }
+}
+
 /// Keep the new mask even on rollback. A different registration, selection or
 /// launcher may belong to a concurrent update and must not be overwritten.
 fn Host.restore_systemd(h: Host, old: PreviousService, unit: str, attempted: str, restart: bool)
@@ -37,10 +70,14 @@ fn Host.restore_systemd(h: Host, old: PreviousService, unit: str, attempted: str
     try {
         if launcher != previous || receipt != launcher_receipt(previous) { publish_launcher_for(h.base, old.version)? }
         if state != old.state { t3.config.write_atomic(h.runtime("service-state.json"), old.state)? }
-        if pending != old.pending { restore_file(marker, old.pending)? }
+        if restart && old.running { t3.config.write_atomic(marker, "${old.version}\n")? }
+        else if pending != old.pending { restore_file(marker, old.pending)? }
     } catch { e => fail Failed { message: "Could not restore the previous Bloodcode service: ${describe(e)}" } }
     if selected_version(h.base)? != old.version || !h.launcher_current(old.version) { fail bad }
-    if restart && old.running { h.run_steps(h.recover_steps())? }
+    if restart && old.running {
+        h.run_steps(h.recover_steps())?
+        h.check_systemd_start(unit, old.version)?
+    }
 }
 
 fn Host.update_systemd(h: Host, before: ServiceStatus, version: str) needs { TaskHost, std.sys.Host } fails { Failed } {
@@ -51,23 +88,34 @@ fn Host.update_systemd(h: Host, before: ServiceStatus, version: str) needs { Tas
     let selected = selected_version(h.base, true)?
     if before.version != .Some(selected.clone()) { fail changed }
     check_launcher_files(h.base) catch { _ => fail changed }
+    let marker = h.runtime(".restart-pending")
     let old = PreviousService {
-        state, version: selected.clone(), verified: h.launcher_current(selected)
-        pending: saved_file(h.runtime(".restart-pending")) catch { _ => fail changed }
+        state, version: selected.clone(), verified: h.systemd_launcher(selected)?
+        pending: saved_file(marker) catch { _ => fail changed }
         running: !before.problems.contains("service-stopped")
     }
     let unit = h.render(h.plan(version, original))
     if !h.same_unit(original) { fail changed }
-    // Install and load the exact masked unit before touching the active selection.
-    // A failed atomic write leaves both the previous file and process in place.
+    // A new unit on disk does not change the running process's mask. Keep a
+    // restart due through failed reloads and rollbacks before the first restart.
     if original != unit {
-        t3.config.write_atomic(h.unit_path, unit) catch { e => fail Failed { message: "Could not replace the systemd unit: ${describe(e)}. The service was not stopped." } }
+        let mark = old.pending is .None
+        if mark {
+            t3.config.write_atomic(marker, "$selected\n") catch { e => fail Failed { message: "Could not record the pending restart: ${describe(e)}. The service was not stopped." } }
+            old.pending = .Some(std.bytes.of_str("$selected\n").clone())
+        }
+        t3.config.write_atomic(h.unit_path, unit) catch { e => {
+            if mark && h.unit_text() == .Some(original.clone()) && build_text(marker) == .Some("$selected\n") {
+                restore_file(marker, .None) catch { _ => fail Failed { message: "Could not replace the systemd unit or clear the pending restart. The service was not stopped." } }
+            }
+            fail Failed { message: "Could not replace the systemd unit: ${describe(e)}. The service was not stopped." }
+        } }
     }
     h.run_steps(h.reload_steps()) catch { Failed { message, code } => {
         fail Failed { message: "$message The service was not stopped. Check the user manager and reload its units before retrying.", code }
     } }
     if !h.same_unit(unit) || build_text(h.runtime("service-state.json")) != .Some(old.state.clone()) { fail changed }
-    let pending = saved_file(h.runtime(".restart-pending")) catch { _ => fail changed }
+    let pending = saved_file(marker) catch { _ => fail changed }
     if pending != old.pending { fail changed }
     let restarting = false
     let done: Result<(), Failed> = try {
@@ -76,12 +124,10 @@ fn Host.update_systemd(h: Host, before: ServiceStatus, version: str) needs { Tas
         restarting = true
         // This one manager command now covers shutdown as well as startup.
         h.run_step(h.systemctl("starting the service", ["restart", wire.SYSTEMD_UNIT.clone()], false, STOP_SECONDS + STEP_SECONDS))?
+        h.check_systemd_start(unit, version)?
     }
     if done is .Err(e) {
-        h.restore_systemd(old, unit, version, restarting) catch { Failed { message, .. } => {
-            let status = if restarting { "The service may be stopped." } else { "The service was not stopped." }
-            fail Failed { message: "${e.message} Recovery also failed. $message $status Check `bloodcode service status ${base_option(h.base)}` before retrying.", code: e.code }
-        } }
+        h.restore_systemd(old, unit, version, restarting) catch { secondary => fail h.systemd_recovery_error(e, secondary, restarting) }
         fail e
     }
 }
