@@ -50,14 +50,16 @@ export function prepare({ root, home, agent }) {
 export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep, requests, git } = t
   const writes = () => requests().filter((r) => r.writes)
+  // The palette waits for the server to tell about them; the bar itself has no button for it.
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
-  say((await seen("Open pull requests", "button")).length === 0, "a thread that is not there yet has no pull requests")
+  say((await seen("Pull requests", "button")).length === 0, "a thread that is not there yet has no pull requests")
   await press("Message"); await type("WRITE one.txt first"); await key("Enter")
   say(await reads(/Wrote +one\.txt\./), "a turn changes a file")
 
-  await press("Open pull requests", "button")
+  await pulls()
   say(await wait("No pull requests yet"), "the panel opens, with none")
   say(await wait(/Commits the changed file on a new branch/, { ms: 20000 }), "and says what making one would do")
   await shot("none")
@@ -93,7 +95,7 @@ export default async (t) => {
   await shot("list")
 
   await page.go(t.origin); await wait("Message")
-  await press("Open pull requests", "button")
+  await pulls()
   say(await wait(/, #6, Open$/, { ms: 20000 }) && orders().length === 1, "after a reload it is there, and was not ordered again")
   await t.dump()
 }

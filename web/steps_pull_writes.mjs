@@ -8,6 +8,8 @@ export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep, requests, change } = t
   const writes = () => requests().filter((r) => r.writes)
   let before = 0
+  // The palette waits for the server to tell about them; the bar itself has no button for it.
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
   /** Exactly one more write, called `name`, about number 5. */
   const wrote = async (name, fits, what) => {
     for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
@@ -26,8 +28,7 @@ export default async (t) => {
   if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
   await press("Message"); await type("Say hello"); await key("Enter")
-  await wait("Open pull requests", { role: "button" })
-  await press("Open pull requests", "button")
+  await pulls()
   await press("Link a pull request", "button"); await wait(/^https:\/\/github.com\/owner/)
   await type("https://github.com/acme/app/pull/5"); await key("Enter")
   await press(/^Teach it five, #5/)
@@ -46,11 +47,11 @@ export default async (t) => {
   await shot("comment")
 
   // A text that was begun outlives the panel and the page.
-  const open = async () => { await press("Open pull requests", "button"); await press(/^Teach it five, #5/); await wait(/#5( with 1 remark)?$/, { role: "button", ms: 20000 }) }
+  const open = async () => { await pulls(); await press(/^Teach it five, #5/); await wait(/#5( with 1 remark)?$/, { role: "button", ms: 20000 }) }
   await press(box); await type("Half a thought"); await sleep(600)
   await press("Close pull requests", "button")
   say(!/Half +a/.test(await t.words()), "closing the panel puts a begun comment away")
-  await press("Open pull requests", "button")
+  await pulls()
   if (await wait(/^Teach it five, #5/, { ms: 1500 })) await press(/^Teach it five, #5/)
   say(await reads(/Half +a +thought/), "and it is there again when the panel opens")
   await page.go(t.origin); await wait("Message"); await open()

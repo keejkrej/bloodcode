@@ -40,6 +40,9 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
   `entries.blood` and `markdown.blood` draw one row.
 - `dock.blood` is everything below the timeline: composer, menus, approvals, questions. `editor.blood`
   is the text field, `trigger.blood` finds `@`, `/` and `$` and ranks what they offer.
+- `picker.blood` is the menu of models: a rail with every account and the favorites, the chosen one's models, the
+  switches and the permissions below. `hero.blood` is the screen of a new thread. `marks.blood` has the providers'
+  marks and the accounts' letters.
 - `effort.blood` is the model menu's second column, with the effort and the other options of the model, and how the
   button tells them.
 - `queue.blood` is the list of waiting messages, `keep.blood` what a draft is made of on disk.
@@ -115,12 +118,16 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
   text; the original's own `/secret` and `/clear`. Skills stay plain text
   instead of chips. Models that only one folder has are ignored.
 - Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
-- Model options: speed and Ultracode are rows in the same column, not a footer, and other lists are shown whole, not as
+- Model options: other lists are shown whole, not as
   menus beside it. The descriptions of choices are not shown. What was picked for a model comes back when that model
   is picked again, until the app closes; the original remembers it for good.
 - Another provider picked during a turn: the server changes none then, so the choice waits and the next message takes
   it along, as in the original. If the app closes before that message, the thread keeps its old provider; the original
   keeps the choice. Between turns the change goes to the server at once, which the original leaves to the message.
+- Composer: no meter for the context, because our data does not tell how full it is. The order and the hidden models
+  set in the provider settings are not applied to the menu. "Thinking" does not shimmer, and there is no rail with
+  the thread's messages at the left.
+- A new thread cannot be without a project, and with "Current checkout" its branch is only shown.
 - Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
   project's own `t3.json` is not read.
 - Changes cover one repository. A thread cannot go back to the start of a change of provider, because
