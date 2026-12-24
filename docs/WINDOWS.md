@@ -45,6 +45,8 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\t3.exe
    ```
 
+   With `--without-service` at the end it leaves out all of the service, for a user who has not agreed to that.
+
 4. Then go through the list under "What was tried" by hand.
 
 To try a change, edit it in a checkout, build `t3.exe` on the Mac again and copy that one file. Stop the
@@ -106,8 +108,13 @@ What that machine settled, for itself at least:
 - Neither Defender nor SmartScreen objected to the unsigned `t3.exe`. It was unpacked from an archive that no
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
-- A real Claude Code turn asked for its command, ran it once approved and answered. The real Codex started, but it
-  wanted to read a file first, so its turn was stopped, and an approved command of it is still to be seen.
+- A real Claude Code turn asked for its command, ran it once approved and answered.
+- **An approved command of the real Codex has not worked yet.** In three turns with `agent-check.mjs` it wanted to look
+  around first twice, and was stopped. Once it asked for `mkdir yes-codex` alone, and the approval reached it, but the
+  command ended with "access denied" and Codex did not ask again to run it without its sandbox, as it does on a Mac.
+  That is from Codex's own words, the exact error was not kept; the check prints it now. Not known: whether Codex's
+  sandbox (read-only in supervised threads, `windows.sandbox=unelevated` in the check) refused the new folder, or could
+  not start PowerShell 7 from the Microsoft Store, which is the `pwsh.exe` it found there.
 
 ## Second: build there, only after the user's yes
 
@@ -154,8 +161,8 @@ Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A sh
 These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
 JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
 settings, and the parts about links are left out for a user who may not make links. The helpers are in
-`server/src/platform/ground.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
-also once in a copy that follows Windows' rules for paths, with `C:\...` for every file.
+`server/src/platform/ground.blood`. All of them pass on that Windows machine, in about two minutes with four jobs. As
+`PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
 
 31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
 signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:

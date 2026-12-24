@@ -64,7 +64,8 @@ Each of these is refused with a message or an error, except where noted.
   `pair`, `service install`, `connect link` and the other commands that start or open the server refuse with exit
   code 77, whatever the policy says. So `limits.mcpGateway`, `remote` and every other key are not carried out.
   On Windows a policy from Group Policy or Intune (registry key `HKLM\SOFTWARE\Policies\T3Tools\T3Code`) is looked
-  for with `reg.exe`. Tested with a stand-in for `reg.exe` on a Mac, not yet on Windows.
+  for with `RegOpenKeyExW`, and a registry that cannot be read counts as one with a policy. Run on Windows without that
+  key, and refused there by a build that looked for a key that exists. Not run with a real policy.
 - MCP servers are saved, with their secrets, but no agent gets them yet.
 - A provider instance under an impossible name is left out of the settings, but still stands in the list of
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
