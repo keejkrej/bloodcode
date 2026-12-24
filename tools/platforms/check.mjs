@@ -323,7 +323,11 @@ async function service() {
   // What the unit starts, started by hand.
   fs.appendFileSync(path.join(base, "service.env"), `\nBLOODCODE_PORT=${port}\nBLOODCODE_HOST=127.0.0.1\n`);
   const entry = text.match(/^ExecStart=(?:"([^"]+)"|(\S+)) __service-launcher$/m);
-  const child = spawn(entry?.[1] ?? entry?.[2] ?? binary, ["__service-launcher"], { env: { ...env, PATH: `${bin}:${keep.PATH}` }, cwd: user, stdio: ["ignore", "pipe", "pipe"] });
+  const launcher = path.join(base, "runtime", "launcher-blood", "bloodcode");
+  const verified = (entry?.[1] ?? entry?.[2]) === launcher;
+  check("the unit uses the verified stable launcher", verified);
+  if (!verified) return;
+  const child = spawn(launcher, ["__service-launcher"], { env: { ...env, PATH: `${bin}:${keep.PATH}` }, cwd: user, stdio: ["ignore", "pipe", "pipe"] });
   process.once("exit", () => child.kill("SIGTERM"));
   let out = "";
   for (const s of [child.stdout, child.stderr]) s.on("data", (part) => (out += part));
