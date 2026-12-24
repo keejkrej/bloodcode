@@ -23,7 +23,7 @@ const tab = await web.tab();
 await tab.go(`${r.origin}/signin`);
 check("Chrome signs in to the dashboard", await tab.sees("alpha"), await tab.text());
 const refused = tab.log.filter((l) => /Content Security Policy|violates/.test(l));
-check("htmx runs within the strict policy", refused.length === 0 && (await tab.run("typeof htmx")) === "object", refused);
+check("htmx runs within the strict policy", (await until(async () => (await tab.run("typeof htmx")) === "object")) && refused.length === 0, refused);
 if (pictures) await tab.picture(path.join(pictures, "dashboard.png"));
 await tab.run(`document.querySelector('form[action="/machines/${alpha.label}/open"] button').click()`);
 check("one click opens alpha, signed in", await until(async () => (await tab.run("location.href").catch(() => "")).startsWith(`${alpha.origin}/`) && !(await tab.run("location.href")).includes("/pair"), 30000), await tab.run("location.href"));

@@ -140,7 +140,7 @@ check("the health answer reveals nothing", (await request(r.port, { host: "healt
 // ---- behind a refused upgrade ----
 // A server that refuses, keeps the connection and would read whatever comes next as a request.
 let taken = "";
-const naive = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { if (String(d).startsWith("GET /.well-known")) return s.end('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"environmentId":"e-2"}'); taken += d; if (taken.includes("\r\n\r\n")) setTimeout(() => s.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), 100); }); }).listen(0, "127.0.0.1");
+const naive = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { if (String(d).startsWith("GET /.well-known")) return s.end(`HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"environmentId":"${good.id}"}`); taken += d; if (taken.includes("\r\n\r\n")) setTimeout(() => s.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), 100); }); }).listen(0, "127.0.0.1");
 await new Promise((ok) => naive.once("listening", ok));
 const fs = (await import("node:fs")).default;
 const note = path.join(good.home, "userdata", "server-runtime.json"), told = fs.readFileSync(note, "utf8");
