@@ -89,10 +89,12 @@ Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_serv
   login shell, again for each session. A server that names a variable that is not set is left out.
 - **Secrets** go to the agent over its standard input. The real check looked through the arguments of every process
   during each model call, and afterwards through every file under the test's folder: only the secret store had them.
+  If a saved environment value, HTTP header or OAuth client secret cannot be read, the whole affected server stays
+  unavailable. Other configured servers remain usable. Restoring the credential takes effect on the next new session.
 - **A server that does not start** does not stop the turn. The provider list names it (`mcpStartupFailures`), as the
   original's does, until it works, its settings change or it is switched off. The thread also gets one notice, which the
   original does not have. It says whether the server could not be started or reached, wants a sign-in, did not answer,
-  or lacks a variable. It never repeats the agent's own error text, which can hold a secret. The agent's own servers
+  lacks a variable, or is missing a saved credential. It never repeats the agent's own error text, which can hold a secret. The agent's own servers
   appear only in the list.
 - **A server that never answers** held Claude's first turn for 32 seconds and Codex's for 11. New sessions then leave it
   out for 15 minutes, and started in under two seconds. A changed configuration is tried at once.
