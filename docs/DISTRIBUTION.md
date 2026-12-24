@@ -30,7 +30,7 @@ The default build uses local ad hoc signatures, suitable for testing on the buil
 Do not present it as an Apple-verified download. The check packs a disposable copy with
 a fictitious HTTPS relay, mounts the disk read-only and launches a hidden test window
 against its own local server in a temporary home. It verifies both a clean home and one
-with custom settings before installation. Without `--keep`, the check makes a development
+with custom settings before installation. Without `--keep`, the check makes a release
 build with an unrelated test file left in the previous web build to prove its exclusion.
 
 For account sign-in, add `--relay https://relay.example` to `desktop/dmg`, replacing the
@@ -44,10 +44,10 @@ relay can still work locally.
 Use a fresh reviewed release build. Set `SIGNER` to the exact SHA-1 fingerprint of a valid
 Developer ID Application identity available for signing on the Mac. Select the identity
 explicitly. Apple identifies its holder in the signature. Set `RELAY` to the chosen public
-origin. The signing command requests secure timestamps from Apple.
+origin. Signing always rebuilds in release mode and requests secure timestamps from Apple. A reused local build cannot be signed for distribution.
 
 ```sh
-desktop/dmg --keep --sign "$SIGNER" --relay "$RELAY" --out out/Bloodcode.dmg
+desktop/dmg --sign "$SIGNER" --relay "$RELAY" --out out/Bloodcode.dmg
 codesign --verify --strict out/Bloodcode.dmg
 hdiutil verify out/Bloodcode.dmg
 ```
