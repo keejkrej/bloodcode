@@ -196,9 +196,20 @@ fn Work.connect(mut w: Work, origin: str, pairing: Option<str>) -> Trouble
 fn Work.stay(mut w: Work, move socket: Wire)
     needs { authcrypto.Native, Fetch, http.HostLookup, std.sys.TlsRoots, transport.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks, Secrets }
 {
+    let target = w.destination(w.using) ?? { socket.close(); return }
+    if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| {
+        let i = h[0].slot(target.slot) ?? return false
+        if !h[0].permits(target, false) { return false }
+        h[0].slots[i].active = .Some(target.clone())
+        true
+    }) { socket.close(); return }
     let registered = try { std.sys.Poll.register(mut w.poller, socket.fd, std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
     let fd = socket.fd
     if registered { w.converse(mut socket) }
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
+        if h[0].slot(target.slot) is .Some(i) { h[0].slots[i].active = .None }
+    })
+    for job in std.mem.replace(mut w.due, []) { w.link.http_done(job.id, 0, SESSION_CHANGED, std.sys.Clock.now()) }
     w.remember(true)
     let _ = try { std.sys.Poll.deregister(mut w.poller, fd)?; true } catch { _ => false }
     socket.close()
@@ -363,27 +374,38 @@ fn Work.open_route(mut w: Work, id: str, address: str) -> Wire
     if card.id != id { fail .Untrusted { why: "Another machine answers there now." } }
     w.introduce(card)
     w.url = url.clone()
-    w.refresh(url)?
-    let .Some(c) = w.session else { fail .Unauthorized { why: "There is no session." } }
-    let pass = ticket(url, c)?
-    Wire.open(at, pass, c)?
+    w.refresh(address)?
+    let target = w.destination(address) ?? fail .Unauthorized { why: "There is no session." }
+    let pass = ticket(url, target.session)?
+    if !target.current(w.hub, false) { fail .Unreachable { why: SESSION_CHANGED } }
+    Wire.open(at, pass, target.session)?
 }
 
-/// The keeper saves a renewal only if the same slot and session still exist.
-fn Work.refresh(mut w: Work, url: str) needs { authcrypto.Native, Fetch, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError } {
-    let .Some(c) = w.session else { return }
-    if !c.stale(std.sys.Clock.wall().ns / 1_000_000) { return }
-    let next = renewed(url, c)?
-    let n = w.n
+fn Work.destination(w: Work, route: str) -> Option<Endpoint> {
+    let .Some(c) = w.session else { return .None }
+    .Some(Endpoint { slot: w.n, route: route.clone(), url: w.url.clone(), session: c.clone() })
+}
+
+/// A vault read or greeting can block. Check before sending even a fresh token and
+/// again before committing any renewal, while the slot and its route are still current.
+fn Work.refresh(mut w: Work, route: str) needs { authcrypto.Native, Fetch, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let target = w.destination(route) ?? fail .Unauthorized { why: "There is no session." }
+    if !target.current(w.hub, false) { fail .Unreachable { why: SESSION_CHANGED } }
+    if !target.session.stale(std.sys.Clock.wall().ns / 1_000_000) { return }
+    let next = renewed(target.url, target.session)?
     let current = std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| {
-        let i = h[0].slot(n) ?? return false
-        if h[0].closing || h[0].slots[i].incoming is .Some(_) || !h[0].slots[i].local && !h[0].slots[i].saved.has_session(.Some(c.clone())) { return false }
-        h[0].slots[i].active = .Some(next.clone())
+        let i = h[0].slot(target.slot) ?? return false
+        if !h[0].permits(target, false) { return false }
+        if h[0].slots[i].active is .Some(_) {
+            let fresh = target.clone()
+            fresh.session = next.clone()
+            h[0].slots[i].active = .Some(fresh)
+        }
         h[0].slots[i].pending = .Some(VaultWrite { id: h[0].slots[i].saved.id.clone(), name: h[0].members[i].machine.name.clone(), c: next.clone(), fresh: false })
         ring_raw(h[0].keeper_tx)
         true
     })
-    if !current { fail .Unreachable { why: "The session changed." } }
+    if !current { fail .Unreachable { why: SESSION_CHANGED } }
     w.session = .Some(next)
 }
 
@@ -454,7 +476,7 @@ fn Work.converse(mut w: Work, mut socket: Wire)
         for frame in w.link.take_frames() { if open && !socket.send(frame) { open = false } }
         if open && !w.closing {
             if std.sys.Clock.now() >= w.renew_ns {
-                let _ = try { w.refresh(w.url.clone())?; true } catch { _ => false }
+                let _ = try { w.refresh(w.using.clone())?; true } catch { _ => false }
                 w.renew_ns = w.renew_at()
             }
             for job in w.link.take_jobs() {
@@ -485,13 +507,15 @@ fn Work.roused(mut w: Work) -> bool {
 const JOBS_AT_ONCE: u64 = 4
 
 fn Work.start_jobs(mut w: Work) needs { authcrypto.Native, Fetch, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, Secrets } {
-    let n = w.n
     while w.busy < JOBS_AT_ONCE {
         let job = w.due.remove(0) ?? return
-        if job.session { let _ = try { w.refresh(w.url.clone())?; true } catch { _ => false } }
+        if job.session && (try w.refresh(w.using.clone())) is .Err(e) {
+            w.link.http_done(job.id, 0, e.message(), std.sys.Clock.now())
+            continue
+        }
+        let target = w.destination(w.using) ?? { w.link.http_done(job.id, 0, SESSION_CHANGED, std.sys.Clock.now()); continue }
         w.busy += 1
-        let (url, session) = (w.url.clone(), w.session.clone())
-        std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| { h[0].chores.push(.Errand { slot: n, job: job.clone(), url: url.clone(), session: session.clone() }); ring_raw(h[0].keeper_tx) })
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| { h[0].chores.push(.Errand { target: target.clone(), job: job.clone() }); ring_raw(h[0].keeper_tx) })
     }
 }
 
@@ -673,14 +697,12 @@ fn Work.publish(mut w: Work) needs { std.sys.Net } {
     w.shown = w.link.data.rev
     w.card = machine.clone()
     let about = w.link.about()
-    let active: Option<Credential> = if machine.state is .Online { w.session.clone() } else { .None }
     let denied = !w.local && w.denied
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(n) ?? return
         if h[0].slots[i].saved.device != s.device || h[0].slots[i].saved.account != s.account { return }
         h[0].members[i].data = data.clone()
         h[0].members[i].machine = machine.clone()
-        h[0].slots[i].active = active.clone()
         if h[0].slots[i].needs_grant != denied && h[0].slots[i].incoming is .None {
             h[0].slots[i].needs_grant = denied
             ring_raw(h[0].keeper_tx)
