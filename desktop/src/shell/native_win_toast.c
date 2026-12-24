@@ -64,9 +64,8 @@ static bool ready(void) {
     return g_manager != NULL;
 }
 
-// `len` characters of UTF-8 as the text of an XML attribute or element, at the end of `out`.
-static void put_text(wchar_t *out, size_t cap, const uint8_t *at, uint64_t len) {
-    wchar_t *wide = t3_wide(at, len);
+// `wide` as the text of an XML attribute or element, at the end of `out`.
+static void put_wide(wchar_t *out, size_t cap, const wchar_t *wide) {
     size_t n = wcslen(out);
     for (const wchar_t *c = wide; c && *c && n + 12 < cap; c++) {
         bool cut = *c >= 0xD800 && *c < 0xDC00 && n + 14 >= cap;
@@ -76,6 +75,11 @@ static void put_text(wchar_t *out, size_t cap, const uint8_t *at, uint64_t len) 
         else if (*c < 0xFFFE) out[n++] = *c;
     }
     out[n] = 0;
+}
+
+static void put_text(wchar_t *out, size_t cap, const uint8_t *at, uint64_t len) {
+    wchar_t *wide = t3_wide(at, len);
+    put_wide(out, cap, wide);
     free(wide);
 }
 
@@ -95,7 +99,11 @@ int32_t t3_shell_notify(const uint8_t *title, uint64_t title_len, const uint8_t 
     if (!(how & 1)) return 1;
     if (!ready()) return 0;
     wchar_t xml[4096] = L"<toast activationType=\"protocol\" launch=\"", tag_text[20];
-    put_text(xml, 2048, link, link_len);
+    wchar_t to[1024] = L"", *plain = t3_wide(link, link_len);
+    if (plain && wcslen(plain) < 960) wcscpy(to, plain);
+    free(plain);
+    t3_shell_sign_link(to, 1024);
+    put_wide(xml, 2048, to);
     wcscat(xml, L"\"><visual><binding template=\"ToastGeneric\"><text>");
     put_text(xml, 2600, title, title_len);
     wcscat(xml, L"</text><text>");

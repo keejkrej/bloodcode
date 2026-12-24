@@ -518,17 +518,51 @@ static bool hand_over(HWND to, const uint8_t *link, uint32_t len) {
     return SendMessageTimeoutW(to, WM_COPYDATA, 0, (LPARAM)&what, SMTO_ABORTIFHUNG, 10000, &took) && took;
 }
 
-// 1 when this process is the only app of the Bloodcode home; else the running one has been told, and 0.
-int32_t t3_shell_claim(const uint8_t *home, uint64_t home_len) {
-    t3_shell_prepare();
-    wchar_t *path = t3_wide(home, home_len), name[64], lock[80];
-    if (!path) return 1;
+static wchar_t g_app[64]; // The app of a Bloodcode home: its lock and its door have this name.
+
+static bool name_app(const uint8_t *home, uint64_t home_len) {
+    wchar_t *path = t3_wide(home, home_len);
+    if (!path) return false;
     CharLowerW(path);
     uint64_t sum = 0xCBF29CE484222325u;
     for (const wchar_t *c = path; *c; c++) sum = (sum ^ (*c == L'/' ? L'\\' : *c)) * 0x100000001B3u;
     free(path);
-    swprintf(name, 64, L"Bloodcode-%016llx", (unsigned long long)sum);
-    swprintf(lock, 80, L"Local\\%ls", name);
+    swprintf(g_app, 64, L"Bloodcode-%016llx", (unsigned long long)sum);
+    return true;
+}
+
+// Windows opens a notification's link in a new process that knows nothing of the app's options or environment.
+// So the link names the app that showed it.
+void t3_shell_sign_link(wchar_t *link, size_t cap) {
+    size_t n = wcslen(link);
+    if (n && *g_app) swprintf(link + n, cap - n, L"%lsapp=%ls", wcschr(link, L'?') ? L"&" : L"?", g_app);
+}
+
+// 1 when our link belongs to the app of another Bloodcode home than `home`, which gets it if it still runs.
+// A page can write such a link too. It only ever reaches a window that is open, as any other link does.
+int32_t t3_shell_pass_on(const uint8_t *home, uint64_t home_len) {
+    uint32_t len = 0;
+    uint8_t *link = own_link(&len);
+    wchar_t *text = link ? t3_wide(link, len) : NULL;
+    const wchar_t *mark = text ? wcsstr(text, L"app=Bloodcode-") : NULL;
+    bool other = mark && mark > text && wcschr(L"?&", mark[-1]) && wcslen(mark) == 30 && wcsspn(mark + 14, L"0123456789abcdef") == 16
+        && name_app(home, home_len) && wcscmp(mark + 4, g_app) != 0;
+    if (other) {
+        HWND door = FindWindowExW(HWND_MESSAGE, NULL, L"BloodcodeDoor", mark + 4);
+        if (!(door && hand_over(door, link, len)) && !t3_shell_is_quiet())
+            MessageBoxW(NULL, L"This belongs to a Bloodcode with a folder of its own, which is not open any more. Open it again the way you did before.", L"Bloodcode (unofficial)", MB_ICONINFORMATION);
+    }
+    free(text);
+    free(link);
+    return other;
+}
+
+// 1 when this process is the only app of the Bloodcode home; else the running one has been told, and 0.
+int32_t t3_shell_claim(const uint8_t *home, uint64_t home_len) {
+    t3_shell_prepare();
+    if (!name_app(home, home_len)) return 1;
+    wchar_t lock[80];
+    swprintf(lock, 80, L"Local\\%ls", g_app);
     uint32_t len = 0;
     uint8_t *link = own_link(&len);
     // The other one may just be starting, or ending.
@@ -536,7 +570,7 @@ int32_t t3_shell_claim(const uint8_t *home, uint64_t home_len) {
         HANDLE held = CreateMutexW(NULL, FALSE, lock);
         if (held && GetLastError() != ERROR_ALREADY_EXISTS) break;
         if (held) CloseHandle(held);
-        HWND door = FindWindowExW(HWND_MESSAGE, NULL, L"BloodcodeDoor", name);
+        HWND door = FindWindowExW(HWND_MESSAGE, NULL, L"BloodcodeDoor", g_app);
         if (door && hand_over(door, link, len)) { free(link); return 0; }
         if (tries < 100) { Sleep(100); continue; }
         free(link);
@@ -545,7 +579,7 @@ int32_t t3_shell_claim(const uint8_t *home, uint64_t home_len) {
     }
     WNDCLASSW kind = { .lpfnWndProc = door_proc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = L"BloodcodeDoor" };
     RegisterClassW(&kind);
-    g_door = CreateWindowExW(0, kind.lpszClassName, name, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, kind.hInstance, NULL);
+    g_door = CreateWindowExW(0, kind.lpszClassName, g_app, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, kind.hInstance, NULL);
     keep_link(link, len);
     return 1;
 }
