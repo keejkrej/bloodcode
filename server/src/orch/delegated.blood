@@ -33,14 +33,16 @@ pub struct Denied { pub code: str, pub message: str }
 fn deny(code: str, message: str) fails { Denied } { fail Denied { code: code.clone(), message: message.clone() } }
 
 /// What an agent's command may be. Everything else is the user's.
-const AGENT_KINDS: [str; 32] = ["thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink", "delegated_task.request", "delegated_task.cancel", "delegated_task.acknowledge", "delegated_task.wake", "thread.create", "message.dispatch",
+const AGENT_KINDS: [str; 34] = ["delegated_task.remote.request", "delegated_task.remote.complete", "thread.issue.link", "thread.issue.unlink", "thread.pull-request.link", "thread.pull-request.unlink", "delegated_task.request", "delegated_task.cancel", "delegated_task.acknowledge", "delegated_task.wake", "thread.create", "message.dispatch",
     "run.interrupt", "queued-run.cancel", "queued-run.reorder", "queued-run.edit", "queued-run.start", "queue.resume", "queued-message.promote-to-steer", "runtime-request.respond",
     "thread.metadata.update", "thread.settle", "thread.unsettle", "thread.snooze", "thread.unsnooze", "thread.pin", "thread.unpin", "thread.archive", "thread.unarchive",
     "thread.mark-unread", "thread.model-selection.set", "thread.stop", "thread.created.record", "thread.after-run"]
 
 /// The thread an agent works for, if its call may still change anything: it exists, and the agent
-/// is at work in it. A process that outlived its turn may only read.
+/// is at work in it. A process that outlived its turn may only read. A linked machine has no thread
+/// here and acts as [[link_self]].
 pub fn agent_thread(db: sqlite.Db, caller: J) -> J needs { sqlite.Raw } fails { ReadError, Denied } {
+    if is_link_caller(caller) { return link_self(caller)? }
     let id = caller.str_or("threadId", "")
     let me = read_thread(db, id)? ?? J.Null
     if me.is_null() || !me.lacks("deletedAt") { deny("thread_not_found", "The calling thread was not found.")? }
@@ -69,8 +71,9 @@ pub fn check_target(db: sqlite.Db, me: J, id: str) needs { sqlite.Raw } fails { 
     let target = read_thread(db, id)? ?? J.Null
     if target.is_null() || !target.lacks("deletedAt") { deny("thread_not_found", "The thread was not found.")? }
     if is_wider(target, me) {
-        deny("runtime_mode_escalation_denied", "Thread \"$id\" runs in ${target.str_or("runtimeMode", "")}/${target.str_or("interactionMode", "")}, above this caller's ${me.str_or("runtimeMode", "")}/${me.str_or("interactionMode", "")} limit. This call does not create an approval request. Have the user act directly in the target thread.")?
+        deny("runtime_mode_escalation_denied", above_limits(me, target, id))?
     }
+    check_same_link(me, target)?
 }
 
 /// Refuses modes wider than the caller's own.
@@ -88,12 +91,11 @@ fn signs_out(message: J) -> bool { std.text.ascii_lower_str(message.str_or("text
 /// change between the check and the deed.
 fn check_agent(db: sqlite.Db, caller: J, tag: str, c: J) needs { sqlite.Raw } fails { ReadError, Denied } {
     let me = agent_thread(db, caller)?
-    let mine = caller.str_or("threadId", "")
+    let mine = me.str_or("id", "")
     if tag == "projects.mutate" {
-        if !me.is_str("runtimeMode", "full-access") || !me.is_str("interactionMode", "default") {
-            deny("capability_denied", "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.")?
-        }
-        return
+        let what = "change projects or environment settings"
+        if !c.is_str("type", "project.create") { check_not_linked(me, what)? }
+        return check_full(me, "Changing projects or environment settings needs a live full-access/default calling thread or a full-access client.", what)?
     }
     if tag == "orchestration.launchThread" && signs_out(c.copy_at("initialMessage") ?? .Null) { deny("capability_denied", NO_SIGN_OUT)? }
     if tag == "orchestration.launchThread" { return check_modes(me, c.str_or("runtimeMode", "full-access"), c.str_or("interactionMode", "default"))? }
@@ -131,23 +133,25 @@ fn agent_command(db: sqlite.Db, setup: Setup, board: Board, input: J, ms: i64) -
     let c = input.copy_at("payload") ?? J.Null
     let caller = input.copy_at("caller") ?? J.Null
     let nothing = Tx.new("", ms)
-    let stop = try { check_agent(db, caller, tag, c)? } catch {
+    let who = try { check_agent(db, caller, tag, c)?; agent_thread(db, caller)? } catch {
         Denied { code, message } => return Outcome { reply: .Fail(obj([("code", .Str(code.clone())), ("message", .Str(message.clone()))]).text()), tx: nothing }
         e => return Outcome { reply: .Fail(obj([("code", .Str("orchestration_error")), ("message", .Str("The database refused the command: $e"))]).text()), tx: nothing }
     }
     c.set("createdBy", .Str("agent"))
     c.set("creationSource", .Str("mcp"))
     if tag == "projects.mutate" { return mutate_project(db, setup, c, ms) }
-    let me = obj([("threadId", caller.copy_at("threadId") ?? .Null)])
+    let me = reference_of(caller)
     if tag == "orchestration.launchThread" || c.is_str("type", "thread.create") {
-        c.set("launchedFrom", me.clone())
-        if c.copy_at("initialMessage") is .Some(first) { c.set("initialMessage", with(first, [("senderThreadId", caller.copy_at("threadId") ?? .Null)])) }
+        if me.is_null() { c.remove("launchedFrom") } else { c.set("launchedFrom", me.clone()) }
+        stamp_origin(mut c, who)
+        if !is_link_caller(caller) { c.remove("delegatedFrom") }
+        if c.copy_at("initialMessage") is .Some(first) { c.set("initialMessage", sent_by(first, caller)) }
     }
     if tag == "orchestration.launchThread" { return launch_thread(db, setup, c, ms) }
     match c.str_or("type", "") {
-        "message.dispatch" => c.set("senderThreadId", caller.copy_at("threadId") ?? .Null)
-        "run.interrupt" | "delegated_task.cancel" | "thread.stop" => c.set("stoppedBy", me)
-        "runtime-request.respond" => c.set("answeredBy", me)
+        "message.dispatch" => c = sent_by(c, caller)
+        "run.interrupt" | "delegated_task.cancel" | "thread.stop" => if me.is_null() { c.remove("stoppedBy") } else { c.set("stoppedBy", me) }
+        "runtime-request.respond" => if me.is_null() { c.remove("answeredBy") } else { c.set("answeredBy", me) }
         "thread.after-run" => return Outcome { reply: .Value("null"), tx: nothing }
         _ => {}
     }
@@ -207,13 +211,8 @@ fn note_transfer(db: sqlite.Db, mut tx: Tx, stream: str, kind: str, from: str, t
         ("createdAt", at.clone()), ("updatedAt", at.clone()), ("consumedAt", at)]))?
 }
 
-/// `delegated_task.request`: makes the child thread and starts its first turn.
-fn request_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
-    let parent = live_thread(db, id)?
-    let run = active_run(db, id)? ?? J.Null
-    let name = run.str_or("id", "")
-    let turn: Option<J> = if run.is_null() { .None } else { running_turn(db, id, run.str_or("activeAttemptId", ""))? }
-    if turn.is_none() || is_stopping(db, name)? { refuse("Delegated tasks require an active run owned by this MCP provider session.")? }
+/// Whether a thread may give out one more task, here or elsewhere.
+fn check_room(db: sqlite.Db, parent: J, id: str) needs { sqlite.Raw } fails { ReadError, Refusal } {
     if task_depth(db, parent)? >= TASK_DEPTH { refuse("This thread is itself a delegated task $TASK_DEPTH levels deep and cannot delegate further. Do the work yourself.")? }
     if count_of(db, "SELECT COUNT(*) FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND $OPEN", id)? >= OPEN_TASKS {
         refuse("This thread already has $OPEN_TASKS delegated tasks running. Wait for one to finish, or cancel one.")?
@@ -223,6 +222,17 @@ fn request_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { 
         SELECT COUNT(*) FROM orchestration_v2_projection_subagents AS task JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = task.thread_id
         WHERE task.origin = 'app_owned' AND task.status IN ('pending', 'running', 'waiting') AND json_extract(thread.payload_json, '$$.lineage.rootThreadId') = ?
         """, root)? >= ROOT_TASKS { refuse("$ROOT_TASKS delegated tasks are already running below this conversation. Wait for some to finish, or cancel some.")? }
+}
+
+/// `delegated_task.request`: makes the child thread and starts its first turn.
+fn request_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let parent = live_thread(db, id)?
+    let run = active_run(db, id)? ?? J.Null
+    let name = run.str_or("id", "")
+    let turn: Option<J> = if run.is_null() { .None } else { running_turn(db, id, run.str_or("activeAttemptId", ""))? }
+    if turn.is_none() || is_stopping(db, name)? { refuse("Delegated tasks require an active run owned by this MCP provider session.")? }
+    check_room(db, parent, id)?
+    let root = (parent.copy_at("lineage") ?? J.Null).str_or("rootThreadId", id)
     let task = delegated_id(tx.command)
     let child = task_part("thread", tx.command)
     let item = task_part("turn-item", tx.command)
@@ -240,6 +250,8 @@ fn request_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { 
         ("branch", if own_folder { .Null } else { parent.copy_at("branch") ?? .Null }), ("worktreePath", if own_folder { .Null } else { parent.copy_at("worktreePath") ?? .Null })]), child, tx.now)
     made.set("lineage", obj([("parentThreadId", .Str(id.clone())), ("relationshipToParent", .Str("subagent")), ("rootThreadId", .Str(root))]))
     made.set("forkedFrom", obj([("type", .Str("node")), ("nodeId", .Str(task.clone()))]))
+    // What a link started stays its work, however deep.
+    if parent.copy_at("linkOrigin") is .Some(origin) { made.set("linkOrigin", origin) }
     emit(db, mut tx, child, "thread.created", instance_of(made), made)?
     let about = About { run: name.clone(), node: task.clone(), driver: driver.clone(), instance: instance.clone() }
     emit(db, mut tx, id, "node.updated", about, obj([("id", .Str(task.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("parentNodeId", .Str(node.clone())),
@@ -283,11 +295,14 @@ fn own_task(db: sqlite.Db, c: J, id: str) -> J needs { sqlite.Raw } fails { Read
 }
 
 /// Stops what a thread does and every task it gave out. What the user typed there stays queued.
-fn stop_tree(db: sqlite.Db, mut tx: Tx, id: str, reason: str, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn stop_tree(db: sqlite.Db, mut tx: Tx, id: str, reason: str, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
     for thread in tasks_below(db, id)? {
         for w in waiting_runs(db, thread)? { if !w.message.is_str("createdBy", "user") { drop_queued(db, mut tx, thread, w.run)? } }
         if active_run(db, thread)? is .Some(run) { if !is_stopping(db, run.str_or("id", ""))? { stop_run(db, mut tx, thread, run, .Some(reason.clone()), by)? } }
-        for task in records(db, "subagents", thread, "origin = 'app_owned' AND $OPEN", [])? { let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])? }
+        for task in records(db, "subagents", thread, "origin = 'app_owned' AND ($OPEN OR json_type(payload_json, '$.remoteChild') = 'object')", [])? {
+            let quiet = if is_task_over(task) { task.clone() } else { put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])? }
+            if is_remote(quiet) { stop_remote(db, mut tx, quiet, "Stopped with its parent: $reason")? }
+        }
     }
 }
 
@@ -300,6 +315,7 @@ fn drop_queued(db: sqlite.Db, mut tx: Tx, id: str, run: J) needs { sqlite.Raw, s
 /// `delegated_task.cancel`. One that is over already is only not reported any more.
 fn cancel_task(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
     let task = own_task(db, c, id)?
+    if is_remote(task) { refuse("Delegated task ${task.str_or("id", "")} runs in a linked environment and is cancelled there.")? }
     let child = task.str_or("childThreadId", "")
     let run = active_run(db, child)? ?? J.Null
     if is_task_over(task) && run.is_null() { return acknowledge(db, mut tx, task, "disposed", "")? }
@@ -311,7 +327,7 @@ fn cancel_task(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std
 }
 
 /// Ends the tasks of a run that is stopped, and keeps their results from starting anything.
-fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
     let name = run.str_or("id", "")
     let given = records(db, "subagents", id, "run_id = ?2 AND origin = 'app_owned'", [.Text(name.clone())])?
     if given.len() == 0 { return }
@@ -321,8 +337,8 @@ fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.
     emit(db, mut tx, id, "run.updated", about_run(run, ""), with(now_run, [("delegatedCompletion", obj([("disposition", .Str("stopped")), ("nextGeneration", J.int(cohort.int_at("nextGeneration") ?? 1)), ("delivery", .Null)]))]))?
     for task in given {
         if delivery_of(task) is "acknowledged" | "delivered" | "disposed" { continue }
-        let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])?
-        if !is_task_over(task) { stop_tree(db, mut tx, task.str_or("childThreadId", ""), "Stopped with the run that delegated this task", by)? }
+        let quiet = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])?
+        if is_remote(quiet) { if !is_task_over(quiet) { stop_remote(db, mut tx, quiet, "Stopped with its parent.")? } } else if !is_task_over(task) { stop_tree(db, mut tx, task.str_or("childThreadId", ""), "Stopped with the run that delegated this task", by)? }
     }
 }
 
@@ -391,7 +407,7 @@ fn wake_text(tasks: Vec<J>) -> str {
     for t in tasks {
         let title = one_line(t.str_or("title", ""))
         let id = t.str_or("id", "")
-        let label = "Delegated task ${if title.is_empty() { "" } else { "\"$title\" " }}[${t.str_or("status", "")}] in child thread ${t.str_or("childThreadId", "")} (…${id[id.len() - std.num.min(id.len(), 4u64)..]})"
+        let label = "Delegated task ${if title.is_empty() { "" } else { "\"$title\" " }}[${t.str_or("status", "")}] ${if is_remote(t) { "" } else { "in child thread ${t.str_or("childThreadId", "")} " }}(…${id[id.len() - std.num.min(id.len(), 4u64)..]})"
         let told = "$label:\n${t.str_or("result", "")}"
         if !t.lacks("result") && told.len() <= left {
             left -= told.len()
@@ -411,7 +427,7 @@ fn task_label(t: J) -> str {
 fn wake_notice(tasks: Vec<J>) -> J {
     let ids: Vec<str> = tasks.map({ t => t.str_or("id", "") })
     let source = obj([("kind", .Str("delegated_task")), ("taskIds", names_json(ids))])
-    if tasks.len() == 1 { source.set("childThreadId", tasks[0].copy_at("childThreadId") ?? .Null) }
+    if tasks.len() == 1 && !is_remote(tasks[0]) { source.set("childThreadId", tasks[0].copy_at("childThreadId") ?? .Null) }
     let failed = tasks.any({ t => t.is_str("status", "failed") })
     let stopped = tasks.any({ t => t.is_str("status", "cancelled") || t.is_str("status", "interrupted") })
     let outcome = if failed { "failed" } else if stopped { "cancelled" } else { "completed" }
@@ -601,6 +617,8 @@ fn tend(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sqlite.Raw, st
     let parent = read_thread(db, id)? ?? J.Null
     if parent.is_null() || !parent.lacks("deletedAt") { return }
     for task in records(db, "subagents", id, "origin = 'app_owned' AND $OPEN", [])? {
+        // Whoever follows it on its own machine reports how it ends.
+        if is_remote(task) { continue }
         let child = task.str_or("childThreadId", "")
         let thread = read_thread(db, child)? ?? J.Null
         if thread.is_null() || !thread.lacks("deletedAt") { complete_task(db, mut tx, parent, task, .Null, "The child thread was deleted.")? } else if child_end(db, child)? is .Some(run) {
@@ -656,6 +674,10 @@ fn change_task(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, kind: str, id: str
     match kind {
         "delegated_task.request" => request_task(db, setup, mut tx, c, id)?
         "delegated_task.cancel" => cancel_task(db, mut tx, c, id)?
+        "delegated_task.remote.request" => request_remote(db, mut tx, c, id)?
+        "delegated_task.remote.start" => start_remote(db, mut tx, c, id)?
+        "delegated_task.remote.complete" => complete_remote(db, mut tx, c, id)?
+        "delegated_task.remote.stop" => owe_stop(db, mut tx, remote_task(db, c, id)?)?
         "delegated_task.acknowledge" => {
             let task = own_task(db, c, id)?
             if is_task_over(task) { acknowledge(db, mut tx, task, "acknowledged", c.str_or("runId", ""))? }

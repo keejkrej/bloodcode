@@ -1,0 +1,220 @@
+/// Work that crosses to or from a linked T3 Code machine: what a linked machine may do here, and
+/// tasks of a thread here that run there. The link itself, its key and its address belong to
+/// `server/src/peers`; nothing in this file talks to another machine.
+namespace t3.orch
+
+/// Who acts when a linked machine calls: no thread of this server, but the modes its link allows,
+/// already narrowed to those of the agent it calls for. It has the shape of a thread, so that every
+/// check of a caller against a target holds for it too.
+fn link_self(caller: J) -> J fails { Denied } {
+    let link = caller.copy_at("link") ?? J.Null
+    if !(link.str_or("access", "") is "approval-required" | "auto-accept-edits" | "auto" | "full-access") {
+        deny("capability_denied", "This tool changes the environment, and this MCP client was approved for read-only access.")?
+    }
+    obj([("id", .Str("link:${link.str_or("sessionId", "")}")), ("runtimeMode", caller.copy_at("runtimeMode") ?? .Str("approval-required")), ("interactionMode", caller.copy_at("interactionMode") ?? .Str("plan")),
+        ("linkOrigin", link)])
+}
+
+pub fn is_link_caller(caller: J) -> bool { !caller.lacks("link") }
+
+/// The link that limits a thread or a caller to what the link itself started. One with full access
+/// limits nothing: agents it starts run as this machine's user anyway.
+pub fn fence_of(who: J) -> Option<J> {
+    let origin = who.copy_at("linkOrigin")?
+    if !(origin is .Obj(_)) || origin.is_str("access", "full-access") || origin.is_true("adopted") { return .None }
+    .Some(origin)
+}
+
+fn outside(origin: J, why: str) fails { Denied } {
+    deny("capability_denied", "This work was started from ${origin.str_or("label", "another machine")} through a linked environment, so $why A link paired with full access is not limited this way.")?
+}
+
+/// Work of a link that is not trusted fully changes only what that link started.
+pub fn check_same_link(me: J, target: J) fails { Denied } {
+    let origin = fence_of(me) ?? return
+    let theirs = (target.copy_at("linkOrigin") ?? J.Null).str_or("sessionId", "")
+    if theirs.is_empty() || theirs != origin.str_or("sessionId", "") { outside(origin, "it may change only threads that link started.")? }
+}
+
+/// Refuses such work what the machine already has: projects, settings, scheduled tasks.
+pub fn check_not_linked(me: J, what: str) fails { Denied } { if fence_of(me) is .Some(origin) { outside(origin, "it cannot $what.")? } }
+
+/// Full access, or a refusal that names what is missing.
+pub fn check_full(me: J, message: str, what: str) fails { Denied } {
+    if me.is_str("runtimeMode", "full-access") && me.is_str("interactionMode", "default") { return }
+    if fence_of(me) is .Some(origin) {
+        let access = origin.str_or("access", "")
+        outside(origin, "it has that link's ${if access.is_empty() { "" } else { "$access " }}access, which is below the full access needed to $what.")?
+    }
+    deny("capability_denied", message)?
+}
+
+/// What an answer says when a target may do more than the caller.
+fn above_limits(me: J, target: J, id: str) -> str {
+    let modes = "${target.str_or("runtimeMode", "")}/${target.str_or("interactionMode", "")}"
+    let end = "This call does not create an approval request. Have the user act directly in the target thread through an authorized client."
+    let access = (me.copy_at("linkOrigin") ?? J.Null).str_or("access", "")
+    if !me.str_or("id", "").starts_with("link:") { return "Thread \"$id\" runs in $modes, above this caller's ${me.str_or("runtimeMode", "")}/${me.str_or("interactionMode", "")} limit. $end" }
+    if me.is_str("runtimeMode", access) && interaction_rank(target.str_or("interactionMode", "")) <= interaction_rank(me.str_or("interactionMode", "")) {
+        return "Thread \"$id\" runs in $modes, above the environment link's approved $access access, not the caller's own mode. Link the environments again with broader access to allow this. $end"
+    }
+    "Thread \"$id\" runs in $modes, above this caller's ${me.str_or("runtimeMode", "")}/${me.str_or("interactionMode", "")} limit. For linked calls, this limit is also capped by the link's approved access. $end"
+}
+
+/// How a transcript names the caller: a thread here, or one on the linked machine.
+fn reference_of(caller: J) -> J {
+    if !is_link_caller(caller) { return obj([("threadId", caller.copy_at("threadId") ?? .Null)]) }
+    caller.copy_at("sender") ?? J.Null
+}
+
+/// Marks a message with who sent it.
+fn sent_by(message: J, caller: J) -> J {
+    let out = message.clone()
+    for key in ["senderThreadId", "linkedSender"] { out.remove(key) }
+    if is_link_caller(caller) {
+        if caller.copy_at("sender") is .Some(sender) { out.set("linkedSender", sender) }
+    } else { out.set("senderThreadId", caller.copy_at("threadId") ?? .Null) }
+    out
+}
+
+/// Marks a new thread with the link it comes from, which it can never lose again.
+fn stamp_origin(mut c: J, me: J) {
+    c.remove("linkOrigin")
+    if me.copy_at("linkOrigin") is .Some(origin) { c.set("linkOrigin", origin) } else { c.remove("delegatedFrom") }
+}
+
+/// A task that runs on a linked machine.
+pub fn is_remote(task: J) -> bool { task.get("remoteChild") is .Some(.Obj(_)) }
+
+fn remote_task(db: sqlite.Db, c: J, id: str) -> J needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let task = own_task(db, c, id)?
+    if !is_remote(task) { refuse("Delegated task ${c.str_or("taskId", "")} is not a remote task of thread $id.")? }
+    task
+}
+
+/// The run that a follow-up to a finished task belongs to: the one at work, or the last that was.
+pub fn owner_run(db: sqlite.Db, id: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    if active_run(db, id)? is .Some(run) { return .Some(run) }
+    let last = parsed_rows(db, "SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND json_extract(payload_json, '$.startedAt') IS NOT NULL ORDER BY ordinal DESC LIMIT 1", [.Text(id.clone())])?
+    if last.is_empty() { .None } else { .Some(last[0].clone()) }
+}
+
+/// `delegated_task.remote.request`: records a task that already runs on a linked machine.
+fn request_remote(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let parent = live_thread(db, id)?
+    let child = c.copy_at("remoteChild") ?? J.Null
+    let again = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND json_extract(payload_json, '$.result') IS NOT NULL AND json_extract(payload_json, '$.remoteChild.environmentId') = ?2 AND json_extract(payload_json, '$.remoteChild.threadId') = ?3", [.Text(id.clone()), .Text(child.str_or("environmentId", "")), .Text(child.str_or("threadId", ""))])?
+    let run = (if again { owner_run(db, id)? } else { active_run(db, id)? }) ?? J.Null
+    let name = run.str_or("id", "")
+    if run.is_null() || (!c.lacks("parentRunId") && !c.is_str("parentRunId", name)) { refuse("Parent run ${c.str_or("parentRunId", "")} is not active.")? }
+    if is_stopping(db, name)? { refuse("Parent run $name is stopping.")? }
+    check_room(db, parent, id)?
+    let task = delegated_id(tx.command)
+    let node = run.str_or("rootNodeId", "")
+    let model = c.copy_at("modelSelection") ?? J.Null
+    let (driver, instance) = (c.str_or("driver", "remote"), model.str_or("instanceId", ""))
+    let title = c.copy_at("title") ?? J.Null
+    let state = if c.is_true("queued") { "pending" } else { "running" }
+    let turn = running_turn(db, id, run.str_or("activeAttemptId", ""))? ?? J.Null
+    let at: J = .Str(tx.now.clone())
+    let about = About { run: name.clone(), node: task.clone(), driver: driver.clone(), instance: instance.clone() }
+    emit(db, mut tx, id, "node.updated", about, obj([("id", .Str(task.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("parentNodeId", .Str(node.clone())),
+        ("rootNodeId", .Str(node.clone())), ("kind", .Str("subagent")), ("status", .Str(state.clone())), ("countsForRun", .Bool(false)), ("providerThreadId", .Null), ("providerTurnId", .Null),
+        ("nativeItemRef", .Null), ("runtimeRequestId", .Null), ("checkpointScopeId", .Null), ("startedAt", at.clone()), ("completedAt", .Null)]))?
+    emit(db, mut tx, id, "subagent.updated", about, obj([("id", .Str(task.clone())), ("threadId", .Str(id.clone())), ("runId", .Str(name.clone())), ("parentNodeId", .Str(node)),
+        ("origin", .Str("app_owned")), ("createdBy", .Str("agent")), ("driver", .Str(driver.clone())), ("providerInstanceId", .Str(instance.clone())), ("providerThreadId", .Null),
+        ("childThreadId", .Null), ("remoteChild", child.clone()), ("nativeTaskRef", .Null), ("prompt", c.copy_at("task") ?? .Null), ("title", title.clone()), ("model", model.copy_at("model") ?? .Null),
+        ("modelSelection", model), ("completionWake", c.copy_at("completionWake") ?? .Str("always")), ("status", .Str(state.clone())), ("result", .Null),
+        ("startedAt", at.clone()), ("completedAt", .Null), ("updatedAt", at.clone())]))?
+    emit(db, mut tx, id, "turn-item.updated", about, obj([("id", .Str(task_part("turn-item", tx.command))), ("threadId", .Str(id.clone())), ("runId", .Str(name)), ("nodeId", .Str(task.clone())),
+        ("providerThreadId", run.copy_at("providerThreadId") ?? .Null), ("providerTurnId", turn.copy_at("id") ?? .Null), ("nativeItemRef", .Null), ("parentItemId", .Null),
+        ("ordinal", J.int(0)), ("status", .Str(state.clone())), ("title", title), ("startedAt", at.clone()), ("completedAt", .Null), ("updatedAt", at), ("type", .Str("subagent")),
+        ("subagentId", .Str(task)), ("origin", .Str("app_owned")), ("driver", .Str(driver)), ("providerInstanceId", .Str(instance)), ("childThreadId", .Null), ("remoteChild", child),
+        ("prompt", c.copy_at("task") ?? .Null), ("result", .Null)]))?
+}
+
+/// The node and the transcript row of a remote task follow it.
+fn put_beside(db: sqlite.Db, mut tx: Tx, task: J, changes: Vec<(str, J)>, result: Option<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let (id, about) = (task.str_or("threadId", ""), about_task(task))
+    for n in records(db, "nodes", id, "node_id = ?2", [.Text(task.str_or("id", ""))])? { emit(db, mut tx, id, "node.updated", about, with(n, changes))? }
+    for i in records(db, "turn_items", id, "node_id = ?2 AND type = 'subagent'", [.Text(task.str_or("id", ""))])? {
+        let next = with(i, changes)
+        if result is .Some(words) { next.set("result", .Str(words.clone())) }
+        next.set("updatedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "turn-item.updated", about, move next)?
+    }
+}
+
+/// Notes that the thread over there must still be stopped. Each such stop is counted, so that the
+/// answer to an earlier one does not settle it.
+fn owe_stop(db: sqlite.Db, mut tx: Tx, task: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let there = task.copy_at("remoteChild") ?? J.Null
+    let _ = put_task(db, mut tx, task, [("remoteChild", with(there, [("stoppedThere", .Bool(false)), ("stopCount", J.int((there.int_at("stopCount") ?? 0) + 1))]))])?
+}
+
+/// `delegated_task.remote.complete`: how a remote task ended, or that it was stopped there. The first
+/// result stands; what is said again changes nothing.
+fn complete_remote(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let task = remote_task(db, c, id)?
+    let there = task.copy_at("remoteChild") ?? J.Null
+    let stopped = c.str_or("stoppedThere", "")
+    if stopped == "stopped" && (c.int_at("stopCount") ?? 0) != (there.int_at("stopCount") ?? 0) { return }
+    let settled = if stopped.is_empty() { there.clone() } else { with(there, [("stoppedThere", .Bool(true))]) }
+    if !task.lacks("result") {
+        // A stop here that lost the race to the result must still reach the thread there.
+        if stopped.is_empty() { return owe_stop(db, mut tx, task)? }
+        let owes = task.is_str("status", "cancelled") || task.is_str("status", "interrupted") || there.get("stoppedThere") is .Some(.Bool(false))
+        if there.is_true("stoppedThere") || (owes && stopped != "stopped") { return }
+        let _ = put_task(db, mut tx, task, [("remoteChild", settled)])?
+        return
+    }
+    let status = c.str_or("status", "failed")
+    if !(status is "completed" | "failed" | "cancelled" | "interrupted") { refuse("A task cannot end as $status.")? }
+    let words = c.str_or("result", "")
+    let over: Vec<(str, J)> = [("status", J.Str(status)), ("completedAt", J.Str(tx.now.clone()))]
+    let fields = over.clone()
+    fields.push(("remoteChild", settled))
+    fields.push(("result", .Str(words.clone())))
+    for key in ["remoteResultRunId", "executedModel"] { if c.copy_at(key) is .Some(v) { fields.push((key.clone(), v)) } }
+    if delivery_of(task).is_empty() {
+        // Several messages can get one answer there. The parent hears it once.
+        let told = !c.lacks("remoteResultRunId") && has_rows(db, """
+            SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND json_extract(payload_json, '$$.result') IS NOT NULL
+              AND json_extract(payload_json, '$$.remoteChild.environmentId') = ?2 AND json_extract(payload_json, '$$.remoteChild.threadId') = ?3 AND json_extract(payload_json, '$$.remoteResultRunId') = ?4
+              AND COALESCE(json_extract(payload_json, '$$.completionDelivery.state'), '') <> 'disposed'
+            """, [.Text(id.clone()), .Text(there.str_or("environmentId", "")), .Text(there.str_or("threadId", "")), .Text(c.str_or("remoteResultRunId", ""))])?
+        fields.push(("completionDelivery", if told { with(delivered_as("disposed"), [("sharedRemoteResult", .Bool(true))]) } else { delivered_as("pending") }))
+    }
+    let _ = put_task(db, mut tx, task, fields)?
+    put_beside(db, mut tx, task, over, .Some(words))?
+    for run in records(db, "runs", id, "status = 'queued'", [])? { if run.str_or("userMessageId", "").starts_with(remote_question(task.str_or("id", ""))) { drop_queued(db, mut tx, id, run)? } }
+}
+
+/// How the ids of messages begin that pass on questions of a remote task.
+pub fn remote_question(task: str) -> str { "message:remote-question:${encode_part(task)}:" }
+
+/// `delegated_task.remote.start`: the message that carries the task left the queue there.
+fn start_remote(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let task = remote_task(db, c, id)?
+    if !task.is_str("status", "pending") || !task.lacks("result") { refuse("Delegated task ${c.str_or("taskId", "")} is not a pending remote task of thread $id.")? }
+    let next: Vec<(str, J)> = [("status", J.Str("running"))]
+    let _ = put_task(db, mut tx, task, next)?
+    put_beside(db, mut tx, task, next, .None)?
+}
+
+/// Stops a remote task with the run or the thread that gave it out: it ends here, and whoever
+/// follows it stops it there.
+fn stop_remote(db: sqlite.Db, mut tx: Tx, task: J, reason: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let id = task.str_or("threadId", "")
+    if !task.lacks("result") { return owe_stop(db, mut tx, task)? }
+    complete_remote(db, mut tx, obj([("taskId", task.copy_at("id") ?? .Null), ("status", .Str("interrupted")), ("result", .Str(reason.clone()))]), id)?
+}
+
+/// Tasks on other machines that somebody must follow: those that run, and those to be stopped there.
+pub fn open_remote_tasks(db: sqlite.Db) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_subagents WHERE origin = 'app_owned' AND json_type(payload_json, '$$.remoteChild') = 'object'
+          AND (((json_extract(payload_json, '$$.result') IS NULL OR status IN ('cancelled', 'interrupted')) AND json_type(payload_json, '$$.remoteChild.stoppedThere') IS NOT 'true')
+            OR json_type(payload_json, '$$.remoteChild.stoppedThere') = 'false')
+        """, [])?
+}
