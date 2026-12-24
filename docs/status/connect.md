@@ -1,11 +1,15 @@
 # T3 Connect, the host half (B1)
 
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. "The rig" is the original
-relay's own code on local ports, with stand-ins for the sign-in service, Cloudflare's API, its edge
+relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its clients' code), with stand-ins for the sign-in service, Cloudflare's API, its edge
 and cloudflared. **Nothing here has run against production.** The last section is how to do that.
 
 Blood's authors call its cryptography and TLS "early pre-alpha and unaudited" and advise against
 using them in production. The link's keys, the signatures and every connection to the relay rest on them.
+
+**Target: 0.1.18-nightly.20261223.6701.** Everything it changed for T3 Connect on the host is in. Its
+paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. No binary of
+6701 ran here: comparisons with "official" used 6627, and 6701 was read as source.
 
 ## Works on the rig
 
@@ -21,6 +25,7 @@ using them in production. The link's keys, the signatures and every connection t
 | cloudflared | Downloaded once for real from GitHub. The checksum matched, and the official `t3` found the same copy. `cloud.getRelayClientStatus` and `cloud.installRelayClient` give the original's shapes. |
 | Notifications | With `connect publish`, a turn that asks for approval and one that asks a question gave the same pushes as with the official server. So did finished work. |
 | Private network | While linked, a server without `--host` also listens on up to four private addresses and tells clients of them (`directEndpoints`). The list was the official server's on this Mac. After an unlink the addresses closed, and sockets on them ended, within 5 seconds. |
+| Device keys | The list of signed-in clients carries `proofKeyThumbprint`, the phone's own key. Revoking one session of a phone ended its other one too. |
 | Device approval | In tests only: with `requireConnectDeviceApproval`, a new device waits until someone lets it in. |
 
 ### Attacks
