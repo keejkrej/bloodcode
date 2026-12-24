@@ -37,6 +37,7 @@ check("only openid, S256 and the exact callback", asked.get("scope") === "openid
 check("state, nonce and verifier are distinct", new Set([asked.get("nonce"), asked.get("code_challenge"), asked.get("state")]).size === 3 && asked.get("nonce")?.length === 64);
 const success = await browser.open(callback.href, { follow: false });
 check("only the established owner gets a protected cookie", success.status === 303 && success.headers["set-cookie"]?.some((v) => v.startsWith("__Host-homeport=") && /; Secure; HttpOnly; SameSite=Lax/.test(v)));
+check("the OAuth callback never passes its query to another page", success.headers["referrer-policy"] === "no-referrer");
 check("the dashboard is protected", (await browser.open(r.origin + "/devices")).status === 200 && (await fresh().open(r.origin + "/devices")).status === 401);
 check("the callback cannot be reused", (await browser.open(callback.href)).status === 403);
 check("profile and user-info endpoints unused", service.me === 0);

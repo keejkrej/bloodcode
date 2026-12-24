@@ -2,8 +2,8 @@
 // No compatibility linking, unrecorded code grants or third-party service calls.
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { Browser, check, Device, finish, onward, relay, request, signIn, signInService, stop, until } from "./stand.mjs";
-import { connect, machineEnv, prepare } from "./native.mjs";
+import { Browser, check, Device, finish, onward, press, relay, request, rpc, signIn, signInService, stop, until } from "./stand.mjs";
+import { connect, machineEnv, machineRequest, prepare } from "./native.mjs";
 import { signInDevice } from "./notifications.mjs";
 
 const [program, binary] = process.argv.slice(2).map((p) => path.resolve(p));
@@ -57,7 +57,16 @@ const cookie = await cookieOf();
 const socket = await openSocket(cookie);
 const unused = await open();
 check("a dashboard browser opens a session on the embedded machine", await active(cookie));
-await owner.open(hub.origin + "/signout", { form: {} });
+const devicesPage = await owner.open(hub.origin + "/devices");
+const logout = dashboard.body.match(/<form method="post" action="(\/signout)">/)?.[1];
+check("dashboard sign-out forms preserve the same-origin POST header", logout === "/signout" &&
+  [dashboard, first, devicesPage].every((p) => p.headers["referrer-policy"] === "same-origin"));
+const signout = hub.origin + "/signout";
+check("a form with a null or sibling origin cannot sign out this browser",
+  (await owner.open(signout, { form: {}, from: "null" })).status === 403 &&
+  (await owner.open(signout, { form: {}, from: machine.origin })).status === 403 && await active(cookie));
+const signedOut = await owner.open(signout, { form: {}, follow: false });
+check("the dashboard form submits without client-side scripting", signedOut.status === 303 && !owner.cookies(hub.domain));
 check("dashboard sign-out ends both the socket and the session cookie",
   await until(() => socket.readyState === WebSocket.CLOSED, 3000) && await until(async () => await active(cookie) === false));
 check("even an unused browser grant expires with the browser", (await redeem(unused)).status === 401);
@@ -84,9 +93,39 @@ await connect(stale, box);
 await stop(hub.child);
 const db = new DatabaseSync(path.join(hub.data, "relay.db"));
 db.exec("UPDATE devices SET seen_ms = 1; UPDATE sessions SET made_ms = 1");
+// Only this temporary relay has the constraint. Two devices below can conflict on name
+// to force a deterministic insert failure without altering any production code.
+db.exec("CREATE UNIQUE INDEX distinct_names ON devices(name)");
 db.close();
 hub = await relay(program, issuer, { env, port: hub.port, data: hub.data });
 check("the first renewal after a restart already enforces the inactivity limit", (await stale.renew()).status === 401);
 check("startup retires expired browsers and their machine access", (await owner.open(hub.origin + "/")).status === 401 &&
   await until(async () => await active(final) === false));
+
+// The failed insert must preserve the previous device, its machine grants and the authorization code.
+const phone = await signInDevice(new Device(hub, "Phone"), owner);
+const other = await signInDevice(new Device(hub, "Occupied"), owner);
+const token = await connect(phone, box);
+const appSocket = await rpc(box.url, token, phone);
+const appActive = async () => (await machineRequest(phone, box.url, "/api/auth/session", { token })).json?.authenticated === true;
+check("the original key and machine grant work before replacement", !appSocket.closed && await appActive());
+phone.name = "Occupied";
+const { to } = await press(owner, await owner.open(phone.opens()), hub);
+const code = new URL(to).searchParams.get("code");
+const denied = await phone.enter(code);
+check("a failed replacement insert returns a retryable error and no token",
+  denied.status === 503 && denied.json?.error === "not_saved" && !denied.json?.access_token);
+check("the prior app, active socket and machine credential survive the failed insertion",
+  (await phone.renew()).status === 200 && !appSocket.closed && await appActive());
+check("removing the conflicting device permits a retry", (await other.ask("POST", "/sign-out")).status === 204);
+const retried = await phone.enter(code);
+check("the same authorization succeeds exactly once with a fresh proof",
+  retried.status === 200 && retried.json?.access_token && (await phone.enter(code)).status === 400);
+check("only a committed replacement retires the previous app and closes its socket",
+  (await phone.renew()).status === 401 && await until(() => appSocket.closed));
+if (retried.json?.access_token) {
+  phone.token = retried.json.access_token;
+  check("the new device can obtain a fresh machine grant after revocation", await until(async () =>
+    (await phone.ask("GET", "/machines")).json?.machines?.some((m) => m.online)) && !await appActive() && Boolean(await connect(phone, box)));
+}
 await finish();
