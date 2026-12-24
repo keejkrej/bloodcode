@@ -18,16 +18,25 @@ const TICKET_FOR: u32 = 14
 /// One route for each method, all answered alike.
 const OTHER_API: [u32; 4] = [15, 16, 17, 18]
 
-/// How `handle` asks `on_send` to end the connection, which only that one can. It is never sent.
-const LAST_ANSWER: str = "x-last-answer"
-
 const GRANT: str = "urn:ietf:params:oauth:grant-type:token-exchange"
 const ACCESS_TOKEN: str = "urn:ietf:params:oauth:token-type:access_token"
 const BOOTSTRAP_TOKEN: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
 
+/// The official server reads heads of 16 KiB and up to 2000 fields. Proxies add some of their own.
+const MAX_HEAD: u64 = 32_768
+const MAX_FIELDS: u64 = 2000
+
+/// How every listener of this server is set up.
+pub fn listener(addr: u32, port: u16) -> httpd.ServerConfig {
+    httpd.ServerConfig { addr, port, drain_ms: 1000, config: httpd.Config { max_head: MAX_HEAD, max_headers: MAX_FIELDS } }
+}
+
 /// `door` is the private address of a listener that T3 Connect opened, or 0.
-pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32): http.Exchange needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32): httpd.Exchange needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    /// The requests that asked for an upgrade, by the place of their connection.
+    let upgrades: std.sync.Shared<std.sync.Mutex<Map<u32, u64>>> = std.sync.Shared.new_mutex(Map.new())
+
+    fn routes(mut b: httpd.RouterBuilder) fails { httpd.RouteConflict } {
         b.add(.Get, "/.well-known/t3/environment", ENVIRONMENT)?
         b.add(.Get, "/.well-known/t3/desktop-readiness", READINESS)?
         b.add(.Get, "/api/auth/session", SESSION)?
@@ -42,114 +51,114 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
         b.add(.Post, "/api/auth/connect-devices/approve", APPROVE_DEVICE)?
         b.add(.Post, "/api/auth/connect-devices/revoke", REVOKE_DEVICE)?
         b.add(.Get, "/ws", SOCKET)?
-        let methods = [http.Method.Get, http.Method.Post, http.Method.Put, http.Method.Delete]
+        let methods = [httpd.Method.Get, httpd.Method.Post, httpd.Method.Put, httpd.Method.Delete]
         for i in 0..4 { b.add(methods[i], "/api/*rest", OTHER_API[i])? }
         area_routes(mut b)?
     }
 
-    fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
-        // What follows an upgrade that is refused belongs to another protocol. Read as a request, it
-        // could carry headers that a proxy in front never saw, so the connection ends.
-        let wanted = req.header("upgrade") is .Some(_)
-        match move outcome(live, files, door, meta, mut req) {
-            .Reply(r) if wanted => .Reply((move r).with_header(LAST_ANSWER, "yes"))
-            other => move other
-        }
+    /// What follows an upgrade that is refused belongs to another protocol. Read as a request, it could
+    /// carry headers that a proxy in front never saw, so the connection ends. This and `on_send` see
+    /// every request, also those that `Areas` answers or that find it too busy.
+    fn check_head(meta: httpd.RequestMeta, req: httpd.Request) -> httpd.ExchangeHeadVerdict {
+        if req.header("upgrade") is .Some(_) { std.sync.Shared.with_mutex(upgrades, |mut u| { u.insert(meta.conn_id.slot, meta.request_id) }) }
+        .Proceed
     }
 
-    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
-        if head.headers.get(LAST_ANSWER) is .Some(_) {
-            head.headers.remove(LAST_ANSWER)
-            let _ = try head.headers.set("connection", "close")
-        }
+    fn handle(meta: httpd.RequestMeta, mut req: httpd.Request, _body: httpd.CompletedBody) -> httpd.Outcome {
+        outcome(live, files, door, meta, mut req)
+    }
+
+    fn on_send(meta: httpd.RequestMeta, mut head: httpd.ResponseHead) {
+        let wanted = std.sync.Shared.with_mutex(upgrades, |mut u| -> bool { u.remove(meta.conn_id.slot) == .Some(meta.request_id) })
+        if wanted && head.status != 101 { let _ = try head.headers.set("connection", "close") }
         // No page may read what the agents' tools answer.
         if is_agent_route(meta.route_id) { return }
         let _ = try head.headers.set("access-control-allow-origin", "*")
         let _ = try head.headers.set("access-control-expose-headers", "etag,content-range,content-encoding")
     }
 
-    fn on_upgrade(_meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+    fn on_upgrade(_meta: httpd.RequestMeta, flight: httpd.FlightId, move detached: httpd.DetachedConn) -> Option<httpd.DetachedConn> {
         let fd = detached.fd()
         let early = std.bytes.Bytes.new()
         early.push_bytes(detached.buffered_view())
         let taken = std.sync.Shared.with_mutex(live, |mut l| -> bool { l.socket_ready(flight.raw, fd, early) })
         if !taken { return .Some(move detached) }
         // The hub owns the descriptor from here.
-        let _ = http.DetachedConn.into_raw(move detached)
+        let _ = httpd.DetachedConn.into_raw(move detached)
         .None
     }
 }
 
-fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32, meta: http.RequestMeta, mut req: http.Request) -> http.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32, meta: httpd.RequestMeta, mut req: httpd.Request) -> httpd.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     if req.method() is .Options && !is_agent_route(meta.route_id) { return .Reply(preflight()) }
     let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
     // T3 Connect keeps what it cannot deliver for a day, but only when the answer is a 503. So a
     // home that goes back to the official server still gets the requests its tasks wait for.
     if path.starts_with("/api/hooks/") { return .Reply(json(503, "{\"error\":\"webhooks_unsupported\"}")) }
     // Files need nothing shared, so they do not wait for the lock.
-    if meta.route_id == http.NO_ROUTE {
-        if !(req.method() is .Get || req.method() is .Head) { return .Reply(http.Response.empty(404)) }
+    if meta.route_id == httpd.NO_ROUTE {
+        if !(req.method() is .Get || req.method() is .Head) { return .Reply(httpd.Response.empty(404)) }
         return .Reply(client_file(files, path, req))
     }
     let now = t3.config.now_ms()
     let marker: Option<str> = match req.header("x-t3-relay") { .Some(m) => .Some(m.clone()), .None => .None }
-    std.sync.Shared.with_mutex(live, |mut l| -> http.Outcome {
-        if relayed(l.setup.relay_key, marker) is .None { return .Reply(http.Response.empty(400)) }
+    std.sync.Shared.with_mutex(live, |mut l| -> httpd.Outcome {
+        if relayed(l.setup.relay_key, marker) is .None { return .Reply(httpd.Response.empty(400)) }
         l.door = door
         answer(mut l, meta.route_id, path, req, now)
     })
 }
 
-fn preflight() -> http.Response {
-    http.Response.empty(204)
+fn preflight() -> httpd.Response {
+    httpd.Response.empty(204)
         .with_header("access-control-allow-methods", "GET, POST, OPTIONS")
         .with_header("access-control-max-age", "600")
         .with_header("access-control-allow-headers", "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol")
 }
 
-fn json(status: u16, body: str) -> http.Response {
-    http.Response.text(status, body.clone()).with_content_type("application/json")
+fn json(status: u16, body: str) -> httpd.Response {
+    httpd.Response.text(status, body.clone()).with_content_type("application/json")
 }
 
 /// Answers that carry a credential, or the refusal of one, are never kept.
-fn secret(move r: http.Response) -> http.Response { r.with_header("cache-control", "no-store").with_header("pragma", "no-cache") }
+fn secret(move r: httpd.Response) -> httpd.Response { r.with_header("cache-control", "no-store").with_header("pragma", "no-cache") }
 
 fn trace_id() -> str needs { std.sys.Random } {
     let bytes = (try std.sys.Random.bytes(16)).ok() ?? Vec.filled(16, 0u8)
     std.enc.hex_str(bytes.view_of())
 }
 
-fn error(status: u16, tag: str, code: str, fields: str) -> http.Response needs { std.sys.Random } {
+fn error(status: u16, tag: str, code: str, fields: str) -> httpd.Response needs { std.sys.Random } {
     json(status, "{\"_tag\":\"$tag\",\"code\":\"$code\",$fields\"traceId\":\"${trace_id()}\"}")
 }
 
-fn scope_missing(scope: str) -> http.Response needs { std.sys.Random } {
+fn scope_missing(scope: str) -> httpd.Response needs { std.sys.Random } {
     error(403, "EnvironmentScopeRequiredError", "insufficient_scope", "${t3.auth.required_fields(scope)},")
 }
 
-fn invalid_request(reason: str) -> http.Response needs { std.sys.Random } {
+fn invalid_request(reason: str) -> httpd.Response needs { std.sys.Random } {
     error(400, "EnvironmentRequestInvalidError", "invalid_request", "\"reason\":\"$reason\",")
 }
 
-fn unsupported(what: str) -> http.Response needs { std.sys.Random } {
+fn unsupported(what: str) -> httpd.Response needs { std.sys.Random } {
     error(500, "EnvironmentInternalError", "internal_error", "\"reason\":\"internal_error\",\"detail\":\"This server does not support $what yet\",")
 }
 
-fn invalid(more: str) -> http.Response needs { std.sys.Random } {
+fn invalid(more: str) -> httpd.Response needs { std.sys.Random } {
     error(401, "EnvironmentAuthInvalidError", "auth_invalid", "\"reason\":\"invalid_credential\",$more")
 }
 
 /// Tells a client that signs its requests to do so.
-fn challenge(move r: http.Response) -> http.Response { r.with_header("www-authenticate", "DPoP") }
+fn challenge(move r: httpd.Response) -> httpd.Response { r.with_header("www-authenticate", "DPoP") }
 
 /// A refusal of a request's own credential, with a challenge when it came as a signed one.
-fn not_signed_in(e: t3.auth.Refusal, req: http.Request) -> http.Response needs { std.sys.Random } {
+fn not_signed_in(e: t3.auth.Refusal, req: httpd.Request) -> httpd.Response needs { std.sys.Random } {
     let r = refused(e, "internal_error")
     if r.status == 401 && after_scheme(req.header("authorization") ?? "", "dpop ") is .Some(_) { challenge(move r) } else { move r }
 }
 
 /// `reason` names the operation that failed when it is the server's fault.
-fn refused(e: t3.auth.Refusal, reason: str) -> http.Response needs { std.sys.Random } {
+fn refused(e: t3.auth.Refusal, reason: str) -> httpd.Response needs { std.sys.Random } {
     match e {
         .Missing => error(401, "EnvironmentAuthInvalidError", "auth_invalid", "\"reason\":\"missing_credential\",")
         .Invalid => invalid("")
@@ -166,7 +175,7 @@ fn refused(e: t3.auth.Refusal, reason: str) -> http.Response needs { std.sys.Ran
     }
 }
 
-fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: http.Request, now: i64) -> http.Outcome
+fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: httpd.Request, now: i64) -> httpd.Outcome
     needs { sqlite.Raw, std.sys.Fs, std.sys.Random }
 {
     let query = (try std.bytes.to_str(req.query())).ok() ?? ""
@@ -188,15 +197,15 @@ fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: http.Request, now: i64
 }
 
 /// Proves to the desktop app that this process is the server it started.
-fn readiness(l: t3.rpc.Live, query: str) -> http.Response {
-    let key = match l.setup.readiness_secret { .Some(s) => s.clone(), .None => return http.Response.empty(404) }
+fn readiness(l: t3.rpc.Live, query: str) -> httpd.Response {
+    let key = match l.setup.readiness_secret { .Some(s) => s.clone(), .None => return httpd.Response.empty(404) }
     let challenge = param(query, "challenge") ?? ""
-    if challenge.is_empty() || challenge.len() > 128 { return http.Response.empty(400) }
+    if challenge.is_empty() || challenge.len() > 128 { return httpd.Response.empty(400) }
     let mac = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("t3-desktop-readiness:$challenge"))
-    http.Response.text(200, std.enc.hex_str(mac[0..32])).with_header("cache-control", "no-store")
+    httpd.Response.text(200, std.enc.hex_str(mac[0..32])).with_header("cache-control", "no-store")
 }
 
-fn session_state(l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn session_state(l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let who: Result<t3.auth.Session, t3.auth.Refusal> = try session_of(l, req, now)
     match who {
         .Ok(s) => json(200, "{\"authenticated\":true,\"auth\":${l.auth()},${t3.auth.scope_fields(s.scopes)},\"sessionMethod\":\"${s.method}\",\"sessionId\":${std.json.encode<str>(s.id)},\"expiresAt\":\"${t3.config.iso(s.expires_ms)}\"}")
@@ -204,7 +213,7 @@ fn session_state(l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response n
     }
 }
 
-fn body_json(req: http.Request) -> Option<std.json.Value> {
+fn body_json(req: httpd.Request) -> Option<std.json.Value> {
     let text = (try std.bytes.to_str(req.body_bytes())).ok()?
     let v = (try t3.config.parse(text)).ok()?
     if t3.config.is_object(v) { .Some(v) } else { .None }
@@ -216,11 +225,11 @@ fn filled(v: std.json.Value, key: str) -> Option<str> {
     if s.is_empty() { .None } else { .Some(s) }
 }
 
-fn is_https(req: http.Request) -> bool { first_value(req.header("x-forwarded-proto")) == "https" }
+fn is_https(req: httpd.Request) -> bool { first_value(req.header("x-forwarded-proto")) == "https" }
 
-fn browser_session(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Random } {
-    let body = body_json(req) ?? return http.Response.empty(400)
-    let given = filled(body, "credential") ?? return http.Response.empty(400)
+fn browser_session(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Random } {
+    let body = body_json(req) ?? return httpd.Response.empty(400)
+    let given = filled(body, "credential") ?? return httpd.Response.empty(400)
     let replace: t3.auth.Replace = .Nothing
     if credential(l.setup, req) is .Some((old, source)) && (source is .Cookie || source is .OldCookie) {
         if (try t3.auth.verify_session(l.db, l.key, old, now)) is .Ok(s) && s.method == "browser-session-cookie" { replace = .Id(s.id.clone()) }
@@ -261,14 +270,14 @@ fn form(body: str, name: str) -> Option<str> {
     if v.is_empty() { .None } else { .Some(v) }
 }
 
-fn token(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let body = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
-    let given = form(body, "subject_token") ?? return http.Response.empty(400)
+    let given = form(body, "subject_token") ?? return httpd.Response.empty(400)
     let kind = form(body, "subject_token_type") ?? ""
     let device = form(body, "client_device_type")
     let known_device = match device { .Some(d) => d == "desktop" || d == "mobile" || d == "tablet" || d == "bot" || d == "unknown", .None => true }
     if form(body, "grant_type") != .Some(GRANT) || form(body, "requested_token_type") != .Some(ACCESS_TOKEN) || (kind != BOOTSTRAP_TOKEN && kind != ACCESS_TOKEN) || !known_device {
-        return http.Response.empty(400)
+        return httpd.Response.empty(400)
     }
     let wanted: Option<Vec<str>> = .None
     if form(body, "scope") is .Some(text) {
@@ -336,25 +345,25 @@ fn token(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs
     }
 }
 
-fn token_answer(m: t3.auth.Issued, now: i64) -> http.Response {
+fn token_answer(m: t3.auth.Issued, now: i64) -> httpd.Response {
     let kind = if m.session.thumbprint is .Some(_) { "DPoP" } else { "Bearer" }
     json(200, "{\"access_token\":\"${m.token}\",\"issued_token_type\":\"$ACCESS_TOKEN\",\"token_type\":\"$kind\",\"expires_in\":${(m.session.expires_ms - now) / 1000},\"scope\":\"${std.text.join(m.session.scopes, " ")}\"}")
 }
 
 /// Requests that need a session. Each checks its own scope.
-fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session, req: http.Request, now: i64) -> http.Response
+fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session, req: httpd.Request, now: i64) -> httpd.Response
     needs { sqlite.Raw, std.sys.Fs, std.sys.Random }
 {
     if route >= OTHER_API[0] {
         // The client's own traces. Nothing collects them here, and refusing makes it retry.
         if path == "/api/observability/v1/traces" && req.method() is .Post {
-            return if session.scopes.contains("orchestration:operate") { http.Response.empty(204) } else { scope_missing("orchestration:operate") }
+            return if session.scopes.contains("orchestration:operate") { httpd.Response.empty(204) } else { scope_missing("orchestration:operate") }
         }
-        return other_api(l, req.method(), path, (try std.bytes.to_str(req.query())).ok() ?? "", req.body_bytes(), session) ?? http.Response.empty(404)
+        return other_api(l, req.method(), path, (try std.bytes.to_str(req.query())).ok() ?? "", req.body_bytes(), session) ?? httpd.Response.empty(404)
     }
     if route == TICKET || route == TICKET_FOR {
         let use_for: Option<str> = match after(path, "/api/auth/websocket-ticket/") {
-            .Some(name) => if name == "rpc" || name == "media" { .Some(name.clone()) } else { return http.Response.empty(400) }
+            .Some(name) => if name == "rpc" || name == "media" { .Some(name.clone()) } else { return httpd.Response.empty(400) }
             .None => .None
         }
         let ticket = t3.auth.issue_ticket(l.key, session, use_for, now)
@@ -363,16 +372,16 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
     if !session.scopes.contains(t3.auth.ACCESS_WRITE) { return scope_missing(t3.auth.ACCESS_WRITE) }
     if route == PAIRING_TOKEN { return pairing_token(mut l, session, req, now) }
     let body = body_json(req) ?? .Null
-    let done: Result<http.Response, t3.auth.Refusal> = try {
+    let done: Result<httpd.Response, t3.auth.Refusal> = try {
         match route {
             REVOKE_LINK => {
-                let id = filled(body, "id") ?? return http.Response.empty(400)
+                let id = filled(body, "id") ?? return httpd.Response.empty(400)
                 let revoked = t3.auth.revoke_pairing_link(l.db, id, now)?
                 if revoked { l.link_removed(id) }
                 json(200, "{\"revoked\":$revoked}")
             }
             REVOKE_CLIENT => {
-                let id = filled(body, "sessionId") ?? return http.Response.empty(400)
+                let id = filled(body, "sessionId") ?? return httpd.Response.empty(400)
                 let ended = t3.auth.revoke_session(l.db, .Some(session.id.clone()), id, now)?
                 l.sessions_ended(ended)
                 json(200, "{\"revoked\":${!ended.is_empty()}}")
@@ -384,14 +393,14 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
                 json(200, "{\"revokedCount\":${ended.len()}}")
             }
             REVOKE_DEVICE => {
-                let key = filled(body, "proofKeyThumbprint") ?? return http.Response.empty(400)
+                let key = filled(body, "proofKeyThumbprint") ?? return httpd.Response.empty(400)
                 let (revoked, ended) = t3.auth.revoke_device(l.db, key, now)?
                 l.sessions_ended(ended)
                 l.access_resync(now)?
                 json(200, "{\"revoked\":$revoked}")
             }
             _ => {
-                let id = filled(body, "pairingLinkId") ?? return http.Response.empty(400)
+                let id = filled(body, "pairingLinkId") ?? return httpd.Response.empty(400)
                 let approved = t3.auth.approve_device(l.db, id, now)?
                 if approved { l.link_removed(id); l.access_resync(now)? }
                 json(200, "{\"approved\":$approved}")
@@ -401,15 +410,15 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
     match done { .Ok(r) => move r, .Err(e) => refused(e, if route == APPROVE_DEVICE { "connect_device_approve_failed" } else if route == REVOKE_DEVICE { "connect_device_revoke_failed" } else { "client_session_revoke_failed" }) }
 }
 
-fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Random } {
-    let body = body_json(req) ?? return http.Response.empty(400)
+fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Random } {
+    let body = body_json(req) ?? return httpd.Response.empty(400)
     if t3.config.get(body, "access") is .Some(_) || t3.config.get(body, "purpose") is .Some(_) { return unsupported("pairing codes for agents and linked environments") }
     let scopes = t3.auth.standard_scopes()
     if t3.config.get(body, "scopes") is .Some(list) {
         scopes = []
         for v in t3.config.items_of(list) {
-            let s = match v { .Str { value } => value.clone(), _ => return http.Response.empty(400) }
-            if !t3.auth.is_scope(s) || s == "review:write" { return http.Response.empty(400) }
+            let s = match v { .Str { value } => value.clone(), _ => return httpd.Response.empty(400) }
+            if !t3.auth.is_scope(s) || s == "review:write" { return httpd.Response.empty(400) }
             if scopes.contains(s) { return invalid_request("invalid_scope") }
             scopes.push(s)
         }
@@ -433,21 +442,21 @@ fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: http.Request
     }
 }
 
-fn upgrade(mut l: t3.rpc.Live, req: http.Request, query: str, now: i64) -> http.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn upgrade(mut l: t3.rpc.Live, req: httpd.Request, query: str, now: i64) -> httpd.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     if param(query, "orchestrationProtocol") != .Some("${t3.rpc.PROTOCOL}") {
         return .Reply(json(426, "{\"code\":\"orchestration_protocol_incompatible\",\"message\":\"Update this client to one that supports orchestration protocol ${t3.rpc.PROTOCOL}.\",\"orchestrationProtocolVersion\":${t3.rpc.PROTOCOL}}"))
     }
     let who: Result<t3.auth.Session, t3.auth.Refusal> = try socket_session(l, req, query, "rpc", now)
     let session = match who { .Ok(s) => s, .Err(e) => return .Reply(not_signed_in(e, req)) }
-    let key = req.header("sec-websocket-key") ?? return .Reply(http.Response.empty(400))
+    let key = req.header("sec-websocket-key") ?? return .Reply(httpd.Response.empty(400))
     if std.text.ascii_lower_str((req.header("upgrade") ?? "").clone()) != "websocket" || req.header("sec-websocket-version") != .Some("13") {
-        return .Reply(http.Response.empty(400))
+        return .Reply(httpd.Response.empty(400))
     }
     let window = match (try std.text.parse_u64(param(query, "ackWindow") ?? "1")).ok() { .Some(n) => std.num.max(1, std.num.min(n, 4)), .None => 1 }
     let up = t3.rpc.Upgrade { session, ack_window: window, parts: param(query, "frameParts") is .Some(_), door: l.door }
     let head = try {
-        http.ResponseHead.new(101).with_header("upgrade", "websocket")?.with_header("connection", "Upgrade")?
-            .with_header("sec-websocket-accept", http.websocket_accept_key(key))?
-    } catch { _ => return .Reply(http.Response.empty(400)) }
-    .Upgrade { head, flight: http.FlightId.new(l.expect_socket(move up)) }
+        httpd.ResponseHead.new(101).with_header("upgrade", "websocket")?.with_header("connection", "Upgrade")?
+            .with_header("sec-websocket-accept", httpd.websocket_accept_key(key))?
+    } catch { _ => return .Reply(httpd.Response.empty(400)) }
+    .Upgrade { head, flight: httpd.FlightId.new(l.expect_socket(move up)) }
 }

@@ -43,8 +43,17 @@ pub struct Claude {
     priv message: str = ""
     priv block: i64 = 0
     priv streamed: Set<str>
-    /// Messages sent into the running turn that Claude has not picked up.
-    priv steers: Set<str>
+    /// Messages sent into the running turn that Claude has not picked up, by the id it was given.
+    priv steers: std.OrderedMap<str, str>
+    /// How the run ends, unless Claude goes on with one of those. It ended a turn of its own, and
+    /// begins the next by itself.
+    priv held: Option<t3.core.ProviderEventKind> = .None
+    priv held_ms: u64 = 0
+    /// Whether this Claude tells what becomes of a message. An old one does not.
+    priv tells: bool = false
+    /// Set when a message was left unread in a process that would still work on it, though its run
+    /// is over. Only the end of the process keeps it from that.
+    pub abandoned: bool = false
     priv retries: i64 = 0
     /// The latest message of the running turn that the conversation can continue from.
     priv mark: str = ""
@@ -101,7 +110,7 @@ pub fn Claude.new(resume: Option<str>) -> Claude {
     Claude {
         session: resume.clone() ?? "", calls: Map.new(), asks: Map.new(), open: std.OrderedMap.new(),
         background: std.OrderedMap.new(), tools: Map.new(), refused: Set.new(), agent_text: Map.new(),
-        tasks: std.OrderedMap.new(), working: Set.new(), skills: Map.new(), streamed: Set.new(), steers: Set.new(), models: [], spent: ClaudeSpent {}, ledger: if resume.is_some() { .None } else { .Some(Map.new()) }, context: ClaudeContext {}, tails: []
+        tasks: std.OrderedMap.new(), working: Set.new(), skills: Map.new(), streamed: Set.new(), steers: std.OrderedMap.new(), models: [], spent: ClaudeSpent {}, ledger: if resume.is_some() { .None } else { .Some(Map.new()) }, context: ClaudeContext {}, tails: []
     }
 }
 
@@ -209,15 +218,18 @@ pub fn Claude.launched(mut c: Claude) {
     c.wakes_ms = 0
     c.crons = 0
     c.steers.clear()
+    c.held = .None
+    c.tells = false
+    c.abandoned = false
 }
 
 /// Starts a run, or adds the message to the active one when it has the same run id. A different
 /// run must wait until this one is over. `blocks` are image content blocks as raw JSON.
 pub fn Claude.start(mut c: Claude, move turn: t3.core.StartTurn, blocks: Vec<str>, mut out: Out) {
     if c.run is .Some(active) {
-        if active.run_id != turn.run_id || c.stopping { return }
+        if active.run_id != turn.run_id || c.stopping { return out.decline(turn.steer) }
         let id = claude_prompt(mut c, turn, blocks, "next", mut out)
-        c.steers.insert(id)
+        c.steers.insert(id, turn.steer.clone())
         return
     }
     c.stopping = false
@@ -320,7 +332,6 @@ fn claude_prompt(mut c: Claude, turn: t3.core.StartTurn, blocks: Vec<str>, prior
 pub fn Claude.interrupt(mut c: Claude, mut out: Out) {
     if c.run.is_none() || c.stopping { return }
     c.stopping = true
-    c.steers.clear()
     claude_control(mut c, "{\"subtype\":\"interrupt\"}", "interrupt", mut out)
 }
 
@@ -405,7 +416,14 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
             }
         }
         "command_lifecycle" => {
-            if t3.provider.js.text(v, "state") != "queued" { let _ = c.steers.remove(t3.provider.js.text(v, "command_uuid")) }
+            c.tells = true
+            let state = t3.provider.js.text(v, "state")
+            if state == "queued" { return }
+            let .Some(message) = c.steers.remove(t3.provider.js.text(v, "command_uuid")) else { return }
+            if state == "started" { c.held = .None; return }
+            // Claude will not read it any more.
+            if state != "completed" { out.decline(message) }
+            if c.steers.len() == 0 { claude_release(mut c, mut out) }
         }
         "system" => claude_system(mut c, v, mut out)
         "stream_event" => {
@@ -420,9 +438,35 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
     }
 }
 
+/// Ends a run that waited for a message, now that Claude does not go on with one.
+fn claude_release(mut c: Claude, mut out: Out) { if std.mem.replace(mut c.held, .None) is .Some(how) { claude_finish(mut c, how.clone(), mut out) } }
+
+/// An old Claude says neither that it read a message nor that it goes on with it, so the run ends
+/// once nothing came for this long. Then the message was read during the turn.
+const CLAUDE_SILENT_MS: u64 = 5000
+pub fn Claude.tick(mut c: Claude, mut out: Out) {
+    if c.held.is_none() || c.tells || out.ms < c.held_ms + CLAUDE_SILENT_MS { return }
+    c.steers.clear()
+    claude_release(mut c, mut out)
+}
+
+/// Whether the run stays open although Claude ended a turn: a message sent during its last reply gets
+/// a turn of its own, which belongs to the same run.
+fn claude_holds(mut c: Claude, how: t3.core.ProviderEventKind, ms: u64) -> bool {
+    if c.steers.len() == 0 { return false }
+    c.held = .Some(how.clone())
+    c.held_ms = ms
+    true
+}
+
 fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
     match t3.provider.js.text(v, "subtype") {
         "init" => {
+            if c.held.is_some() && !c.tells {
+                // It takes them one by one, in the order they came.
+                for id in c.steers.keys() { let _ = c.steers.remove(id); break }
+                c.held = .None
+            }
             out.opened = true
             c.model = t3.provider.js.text(v, "model")
             let id = t3.provider.js.text(v, "session_id")
@@ -1115,6 +1159,7 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
     }
     c.ledger = told
     if c.run.is_none() { return }
+    for id in t3.provider.js.texts(v, "user_message_uuids") { let _ = c.steers.remove(id) }
     let origin = t3.provider.js.text(t3.provider.js.sub(v, "origin"), "kind")
     // A finished background task wakes Claude for a turn of its own.
     if !origin.is_empty() && origin != "human" { return }
@@ -1146,8 +1191,7 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
     }
     if !failed {
         claude_fast(mut c, v, mut out)
-        // A message sent during the last reply gets a turn of its own, in the same run.
-        if c.steers.len() > 0 { return }
+        if claude_holds(mut c, .TurnCompleted, out.ms) { return }
         claude_finish(mut c, .TurnCompleted, mut out)
         return
     }
@@ -1169,6 +1213,8 @@ fn claude_unforked(mut c: Claude, message: str, mut out: Out) -> bool {
 
 fn claude_fail(mut c: Claude, class: str, message: str, code: Option<str>, mut out: Out) {
     out.item("${c.last_run}:error", "error", "failed", "", failure_data(class, message, code, .None))
+    // Claude goes on with the next message after a failure too.
+    if class != "transport_error" && claude_holds(mut c, .TurnFailed { message: message.clone() }, out.ms) { return }
     claude_finish(mut c, .TurnFailed { message: message.clone() }, mut out)
 }
 
@@ -1186,7 +1232,9 @@ fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Ou
     c.asks.clear()
     c.refused.clear()
     c.streamed.clear()
-    c.steers.clear()
+    let unread = std.mem.replace(mut c.steers, std.OrderedMap.new())
+    if unread.len() > 0 { c.abandoned = true }
+    c.held = .None
     if c.background.len() == 0 {
         c.tools.clear()
         c.agent_text.clear()
@@ -1196,6 +1244,7 @@ fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Ou
     c.stopping = false
     if !c.mark.is_empty() { out.emit(.TurnMark { native_id: c.mark.clone() }) }
     out.emit(move how)
+    unread.for_each { _, message => out.decline(message) }
 }
 
 /// The process ends, and background agents with it.
@@ -1211,6 +1260,8 @@ pub fn Claude.exited(mut c: Claude, detail: str, mut out: Out) {
     if c.stopping { claude_finish(mut c, .TurnInterrupted, mut out) } else {
         if detail.contains("No conversation found") { c.session = "" }
         if claude_unforked(mut c, detail, mut out) { return }
+        // The turn itself had ended. What it left unread gets a run of its own.
+        if c.held.is_some() { return claude_release(mut c, mut out) }
         claude_fail(mut c, "transport_error", detail, .None, mut out)
     }
 }

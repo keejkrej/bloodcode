@@ -20,6 +20,7 @@ fresh test homes. Linux was not tried.
 | Written commit messages, and titles and bodies of pull requests | A stand-in for the CLIs that write them. When the text cannot be written, the action fails before it changes anything. |
 | Skills named in a message, and plain words around them | 40,008 made-up messages gave the same prompt parts as the original's code. |
 | A Claude model's options | A model runs with its own usual effort when none is chosen, and gets no option that it does not have. 2,560 choices equal the original's. |
+| Messages into a running turn | Each is worked on in one run that is active until its answer ends. `tools/steer-check.mjs` sends 100 of them around the begin and the end of a turn, and 24 with a Stop after them, to Claude 2.1.357/2.1.358 and Codex 0.180 with a stand-in model, and to the scripted agents of `server/src/tools/check`, whose late answers also ask, want approval and call `create_threads` |
 | Idle agents | A session without a turn closes after the original's times: 2 minutes when the conversation can be resumed, 30 when it cannot. A Codex whose thread a client has open stays up to 8 minutes, unless its sign-in or its program changes. Nothing is closed while it has work that would end with it: a command or subagent in the background, a wake-up or a scheduled prompt of Claude's, or a program it started that listens on a port. `tools/idle-check.mjs` waits for the real two minutes with stand-ins: of 40 messages sent around the end, 19 went to the running process and 21 to one that resumed, and all were answered in their conversation. See "What closing an idle agent costs". |
 | What a turn used (`turnTokenUsage`) | Models, tokens of turns with added messages, and what subagents used beside it. 400 made-up Claude turns give the same as the original's function. Codex's models follow its settings and reroutes, in tests. |
 | Codex replaced by another version while a session runs | Seen with a copy of the real program: the session says so and the next turn starts a new one. |
@@ -83,6 +84,7 @@ node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]    # no model is call
 node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 node tools/claude-fork-check.mjs PATH/TO/t3 PORT     # a stand-in model
 node tools/idle-check.mjs PATH/TO/t3 PORT            # stand-ins; takes two and a half minutes
+node tools/steer-check.mjs PATH/TO/t3 PORT [claude|codex|old-claude|old-codex …]    # stand-in models; uses PORT and PORT+1
 node tools/pulls-write-check.mjs PATH/TO/t3 PORT     # a stand-in gh, which fails when it is missing
 node tools/pulls-watch-check.mjs PATH/TO/t3 PORT     # the same
 node tools/pulls-compare.mjs PATH/TO/t3 PATH/TO/OFFICIAL/t3 PORT [NAME…]    # reads public GitHub
@@ -105,6 +107,10 @@ conversation can go back, without the rest of the server.
 ## For orchestration
 
 - **Live output.** `CommandOutput { item_id, text }` carries what a running command printed so far, at most its last 64 KiB. It replaces the earlier one and is never stored; before, Codex's output went into the event log 2.5 times a second. The finished item has the whole output, and one that was stopped has what was printed.
+- **Messages into a running turn.** `StartTurn.steer` holds the message's id when it is meant for the turn that runs under `run_id`. Such a message never starts a turn. When the agent did not read it, `SteerDeclined { message_id }` comes with that run, also after the run's end, and the message then gets a run of its own, in its place by when it was sent. After a Stop it is only told as not delivered, like in the original.
+  - Claude: a turn that ends with unread messages stays open, because Claude goes on with them by itself. That is one run. After a Stop it would do so too, so its process is ended at once and the next message resumes the conversation.
+  - Codex: a message counts as read once Codex has recorded it. What it took but did not record by the turn's end is given back.
+  - A Claude that does not tell what becomes of a message (without `command_lifecycle`) keeps the run open for up to 5 seconds after its last word.
 - **Titles.** `Rename { thread_id, title }` reaches a session that runs, and `StartTurn.title` one that does not. A title the provider refused or never confirmed is sent again with the next turn.
 - **Going back.** `TurnMark { native_id }` names a point to go back to, and `StartTurn.resume_at` goes back to it before the turn runs. Send `resume_at` again with each turn until one has reported a `TurnMark`: a turn that failed earlier may not have gone back. A Claude turn without any message from the assistant has no mark.
 - **Whether it can.** Ask `Workspace.why_no_rewind(instance_id, native_id)` before any file changes. It gives the reason as text, or nothing when the provider can. It takes about half a second for Codex and no model call. Codex refuses threads with legacy history. A turn with `resume_at` in such a thread fails without running.
@@ -173,7 +179,8 @@ Providers:
 - Signing in to a provider, and installing or updating one, from T3 Code. Each fails with a typed error.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
-- A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that loses the message.
+- A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that tells it as not delivered.
+- A message into a running turn is stored as delivered at once. When the server is killed before the agent read it, it is not sent again; the original keeps it as pending. One that was read late also keeps its place in the chat, before the end of the reply it came into.
 - A custom Claude model whose name is an alias such as `opus` is not kept from meaning Claude Code's own.
 - Work Claude starts by itself after a background task ends is dropped. MCP questions are cancelled, with a notice.
 - Claude's usage limits. Its models are a fixed list.

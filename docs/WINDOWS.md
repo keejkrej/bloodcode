@@ -45,6 +45,8 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\t3.exe
    ```
 
+   With `--without-service` at the end it leaves out all of the service, for a user who has not agreed to that.
+
 4. Then go through the list under "What was tried" by hand.
 
 To try a change, edit it in a checkout, build `t3.exe` on the Mac again and copy that one file. Stop the
@@ -106,8 +108,19 @@ What that machine settled, for itself at least:
 - Neither Defender nor SmartScreen objected to the unsigned `t3.exe`. It was unpacked from an archive that no
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
-- A real Claude Code turn asked for its command, ran it once approved and answered. The real Codex started, but it
-  wanted to read a file first, so its turn was stopped, and an approved command of it is still to be seen.
+- A real Claude Code turn asked for its command, ran it once approved and answered.
+- **An approved command of the real Codex has not worked, and that is Codex's sandbox, not this server.** In four turns
+  with `agent-check.mjs` it asked for `mkdir yes-codex` alone once; the others were stopped because it wanted to look around first.
+  The approved command ended with "access denied". `codex sandbox` 0.180.0 shows why without any model, with `windows.sandbox=unelevated`:
+  - PowerShell 7 from the Microsoft Store, which Codex picks there, cannot be started in it at all, not even to print a word
+    (`CreateProcessAsUserW failed: 5`), read-only or not.
+  - `cmd` and Windows PowerShell start, but read-only, as in a supervised thread, they may not make the folder. With
+    workspace-write they may.
+  - Codex runs an approved command in the sandbox first, and asks again to run it without only when the output has words from a
+    list, such as "permission denied". "Access is denied", as Windows says it, is not among them (its source, `sandboxing/src/violation.rs`).
+
+  So a supervised command that writes works only if Codex itself asks to run it outside the sandbox. The original sends the same
+  policy, sandbox and answer. Not tried: Codex's other sandbox on Windows, which needs an administrator to set up.
 
 ## Second: build there, only after the user's yes
 
@@ -148,12 +161,24 @@ cd out\windows-src; blood check server
 `t3.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
 one of the two builds points at the build.
 
-Unit tests: `$env:BLOODCODE_TEST = "server/src/platform server/src/cli wire"`, then `build.ps1`.
-Start with these. 56 of their 72 passed. The tests were not ported, so what fails on Windows says little yet: they
-expect `/` in paths and Unix file modes, put paths into JSON without escaping them, look for Git only in
-`/usr/bin`, or use stand-in shell scripts (`#!/bin/sh`). With `core.autocrlf` on, "files go back" fails as well;
-the original's tests switch that off. Each failure was looked at, and what it is about was tried in a running
-server where that was in doubt. Porting them is still to be done.
+Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A shorter start is
+`"server/src/platform server/src/cli wire"`.
+
+These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
+JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
+settings, and the parts about links are left out for a user who may not make links. The helpers are in
+`server/src/platform/ground.blood`. All of them pass on that Windows machine, in about two minutes with four jobs. As
+`PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
+
+31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
+signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:
+
+| Left out | On Windows |
+| --- | --- |
+| A provider's session: start, a command, the answer, a restart of the server | `check.mjs` with its stand-in provider |
+| A terminal: open, input, what runs in it | `check.mjs` |
+| The service on launchd and systemd | `cli/tasks_tests.blood` with a made-up Task Scheduler, `service-check.mjs` |
+| Interrupts, a rewind, a changed option, a crash; `up` and `status`; names, skills and commands from the CLIs; pull requests through `gh`; the desktop app's bootstrap line | not covered by a check |
 
 ## Known gaps
 
@@ -187,9 +212,49 @@ $node = powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\node
 & $node tools\platforms\service-check.mjs .\t3.exe 24611 --register-a-task
 ```
 
-It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end, and compares the user's own
-task before and after. If it is interrupted, remove its task by hand: `schtasks /Query /FO LIST | findstr bloodcode-check`
-shows the name, then `schtasks /End /TN NAME` and `schtasks /Delete /TN NAME /F`.
+It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end.
+
+*See for yourself that your own service stays as it is.* This only reads. In one PowerShell window, before the check:
+
+```powershell
+function Look {
+  $name = "t3code-$env:USERDOMAIN-$env:USERNAME"
+  "== task $name"
+  schtasks /Query /TN $name /XML
+  "== its state"
+  (Get-ScheduledTask -TaskPath '\' -TaskName $name -ErrorAction SilentlyContinue).State
+  "== launchers"
+  Get-CimInstance Win32_Process -Filter "Name='conhost.exe'" | Where-Object CommandLine -Match '__service-launcher' |
+    ForEach-Object { "$($_.ProcessId) since $($_.CreationDate.ToString('o')) $($_.CommandLine)" }
+  "== port 3773"
+  Get-NetTCPConnection -LocalPort 3773 -State Listen -ErrorAction SilentlyContinue |
+    ForEach-Object { $p = Get-Process -Id $_.OwningProcess; "$($_.LocalAddress) $($p.Id) $($p.ProcessName) since $($p.StartTime.ToString('o'))" }
+  "== tasks of a check"
+  (Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -Match '^bloodcode-check-').TaskName
+}
+Look | Tee-Object "$env:TEMP\service-before.txt"
+```
+
+And after it, in the same window:
+
+```powershell
+Look | Tee-Object "$env:TEMP\service-after.txt"
+Compare-Object (Get-Content "$env:TEMP\service-before.txt") (Get-Content "$env:TEMP\service-after.txt")
+```
+
+The last line prints nothing when all is the same: the same task, state, launcher (number and start time) and server on
+port 3773, and no task of a check. Without a service of your own the first line of the task is an error, both times.
+An update of your own T3 Code in these two minutes would show up here as well.
+
+*If the check breaks off half way*, this one command removes its task and nothing else. The name must match whole, so
+`t3code-...` cannot:
+
+```powershell
+Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -Match '^bloodcode-check-[0-9a-f]{12}$' | ForEach-Object { $null = $_ | Disable-ScheduledTask; $_ | Stop-ScheduledTask; $_ | Unregister-ScheduledTask -Confirm:$false }
+```
+
+Its launcher then sees that its console is gone and stops the check's server, within about 15 seconds. `Look` shows
+whether both are gone. What stays is one temporary folder.
 
 `t3` takes that name only when both the variable `T3CODE_CHECK_TASK` and the file `check-task` in the T3 home hold the
 same twelve letters. With only one of them every service command fails; it never goes on with the real name.

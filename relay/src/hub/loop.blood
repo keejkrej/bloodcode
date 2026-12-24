@@ -64,6 +64,7 @@ pub fn serve(s: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.
     let raw = listener.borrow().raw_fd()
     std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
     let h = Hub.new(s, book.seed, now)
+    h.programs = find_programs(s.programs)
     log("The relay listens on port ${std.sys.Net.local_port(listener)?} for ${s.domain}${if s.shared { ", one machine only, because no RELAY_DOMAIN is set" } else { "" }}.")
     if s.by_key() { log("Sign in at ${s.origin()}${s.base()}/ with the key in RELAY_KEY.") } else if book.owner is .None { log("Nobody owns it yet. Sign in at ${s.origin()}${s.base()}/ and enter the setup code.") }
     scope {
@@ -83,9 +84,12 @@ fn turn(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, listener: std.os.Fd
     let events: Vec<std.sys.PollEvent> = []
     let bytes = std.bytes.Bytes.new()
     let ticked = h.now
+    let began = h.now
     while true {
+        if h.settings.trace { h.trace(relay.now_ms() - began) }
         let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
         h.now = relay.now_ms()
+        began = h.now
         if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
         for e in events {
             if e.token.raw == LISTENER { accept(mut h, listener); continue }
@@ -96,9 +100,11 @@ fn turn(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, listener: std.os.Fd
         while done.try_recv() is .Ok(d) { h.signed_in(mut b, d) }
         while (try h.jobs.pop()) is .Ok(j) { let _ = jobs.send(move j) }
         if h.now - ticked >= 1000 || h.now < ticked { ticked = h.now; h.tick(b); h.tell_wrong(mut b); h.save_some(mut b) }
+        h.now = relay.now_ms()
         h.pump()
         for i in 0..h.conns.len() {
             if h.conns[i].role == .Free { continue }
+            h.read_on(i)
             flush(mut h, i)
             settle(mut h, mut b, mut poller, i)
         }
@@ -133,7 +139,7 @@ fn Hub.drop_dawdler(mut h: Hub) -> bool {
     oldest is .Some(_)
 }
 
-fn read(mut h: Hub, mut b: Book, i: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn read(mut h: Hub, mut b: Book, i: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let fd = std.os.from_raw(h.conns[i].fd)
     bytes.clear()
     let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut bytes, if h.conns[i].role == .Machine { READ_MACHINE } else { READ_VISITOR })
@@ -143,7 +149,11 @@ fn read(mut h: Hub, mut b: Book, i: u64, mut bytes: std.bytes.Bytes) needs { std
         .Ok(n) if n > 0 => match h.conns[i].role {
             .Fresh | .Form => h.arrived(mut b, i, bytes.view_of())
             .Through => h.from_visitor(i, bytes.view_of())
-            .Machine => h.from_machine(mut b, i, bytes.view_of())
+            .Machine => {
+                // The other side learns when these bytes came, so an older time would look like a short way.
+                h.now = relay.now_ms()
+                h.from_machine(mut b, i, bytes.view_of())
+            }
             // Nothing more is expected, so nothing more is kept.
             .Awaiting | .Held | .Leaving | .Free => ()
         }
@@ -197,7 +207,7 @@ fn flush(mut h: Hub, i: u64) needs { std.sys.Net } {
 fn settle(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
     let waiting = if h.conns[i].role == .Machine { h.conns[i].tunnel.out.waiting() } else { h.conns[i].line.out.waiting() }
     let over = h.conns[i].role == .Machine && h.conns[i].tunnel.closing && waiting == 0
-    if h.conns[i].role == .Leaving && waiting == 0 && !h.conns[i].shut {
+    if h.conns[i].role == .Leaving && waiting == 0 && h.conns[i].sends is .None && !h.conns[i].shut {
         // What the visitor still sends is read and dropped for a moment: closing at once could
         // make its system throw the answer away.
         h.conns[i].shut = true
@@ -217,13 +227,29 @@ fn settle(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, i: u64) needs { s
     }
     let want = std.sys.Interest.empty()
     if reads { want = want.with(.Readable) }
-    if waiting > 0 { want = want.with(.Writable) }
+    if waiting > 0 || h.conns[i].sends is .Some(_) { want = want.with(.Writable) }
     if want == h.conns[i].watched { return }
     let token = std.sys.Token { raw: h.conns[i].id.to_u64() }
     let asked: Result<(), std.sys.IoError> = if want.is_empty() { try std.sys.Poll.deregister(mut poller, h.conns[i].fd) }
         else if h.conns[i].watched.is_empty() { try std.sys.Poll.register(mut poller, h.conns[i].fd, token, want) }
         else { try std.sys.Poll.modify(mut poller, h.conns[i].fd, token, want) }
     if asked is .Err(_) { h.conns[i].gone = true } else { h.conns[i].watched = want }
+}
+
+/// Counts what each machine's long transfers wait for until the next turn. This one worked for `busy` ms.
+fn Hub.trace(mut h: Hub, busy: i64) needs { std.sys.Clock } {
+    let now = relay.now_ms()
+    for m in 0..h.conns.len() {
+        if h.conns[m].role != .Machine || h.conns[m].peer.step != .Ready { continue }
+        let hold: relay.Hold = .Nothing
+        for c in h.conns { if c.role == .Through && c.via == h.conns[m].id { hold = relay.later(hold, c.line.holds(h.conns[m].tunnel)) } }
+        let trace = std.mem.replace(mut h.conns[m].trace, relay.Trace {})
+        let line = trace.turn(h.conns[m].tunnel, "relay", hold, busy, now)
+        h.conns[m].trace = move trace
+        if line == "" { continue }
+        if h.traces.len() >= MAX_TRACES { let _ = h.traces.try_remove(0) }
+        h.traces.push(line)
+    }
 }
 
 /// Now and then: writes down what machines said about themselves.
@@ -260,7 +286,7 @@ fn Hub.tick(mut h: Hub, b: Book) {
                     if before { h.answer(i, plain(408, "The rest of this request did not come.")) } else { h.conns[i].gone = true }
                 }
             }
-            .Leaving => if h.conns[i].line.out.waiting() == 0 && late || now - h.conns[i].moved_ms > STUCK_MS { h.conns[i].gone = true }
+            .Leaving => if h.conns[i].line.out.waiting() == 0 && h.conns[i].sends is .None && late || now - h.conns[i].moved_ms > STUCK_MS { h.conns[i].gone = true }
             .Machine => {
                 h.conns[i].peer.words = 0
                 if h.conns[i].tunnel.broken is .Some(_) || !h.conns[i].tunnel.tick(now) { h.conns[i].gone = true }
