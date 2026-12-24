@@ -7,6 +7,7 @@ import * as NodeHttp from "node:http";
 import * as NodeHttps from "node:https";
 import * as NodeNet from "node:net";
 import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
 import * as Boundaries from "../testkit/story/Boundaries.ts";
 
 const dir = process.argv[2]!;
@@ -45,6 +46,20 @@ const main = Effect.gen(function* () {
     redirect: "",
     devicePending: 0,
     logHosts: false,
+    // Changes members of the relay's own answers on paths that contain `on`.
+    lie: null as null | { on: string; set: Record<string, unknown> },
+  };
+  const lied = (path: string, text: string) => {
+    if (!bend.lie || !path.includes(bend.lie.on)) return text;
+    const value = JSON.parse(text);
+    for (const [where, what] of Object.entries(bend.lie.set)) {
+      const names = where.split("."), last = names.pop()!;
+      const holder = names.reduce((at: any, name) => at?.[name], value);
+      if (!holder) continue;
+      if (what === undefined || what === "(removed)") delete holder[last]; else holder[last] = what;
+    }
+    log({ to: "relay", path, lied: Object.keys(bend.lie.set) });
+    return JSON.stringify(value);
   };
 
   // --- sign-in ---
@@ -230,7 +245,7 @@ const main = Effect.gen(function* () {
     const headers: Record<string, string> = {};
     reply.headers.forEach((value, name) => { if (name !== "content-length") headers[name] = value; });
     response.writeHead(reply.status, headers);
-    response.end(reply.text);
+    response.end(reply.status < 400 ? lied(path, reply.text) : reply.text);
   });
 
   // --- how the stand-in cloudflared and the tests reach this process ---
@@ -277,6 +292,15 @@ const main = Effect.gen(function* () {
         const code = NodeCrypto.randomUUID();
         codes.set(code, { userId: input.userId, challenge: input.challenge });
         return answer(response, 200, { code });
+      }
+      case "/sign": {
+        // A token as the relay signs it, or with a key that is not the relay's.
+        const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+        const signed = `${part({ alg: "EdDSA", typ: input.typ, ...input.header })}.${part(input.claims)}`;
+        const relayKey: any = ctx.config.cloudMintPrivateKey;
+        const key = input.stranger ? NodeCrypto.generateKeyPairSync("ed25519").privateKey
+          : NodeCrypto.createPrivateKey(typeof relayKey === "string" ? relayKey : Redacted.value(relayKey));
+        return answer(response, 200, { token: `${signed}.${NodeCrypto.sign(null, Buffer.from(signed), key).toString("base64url")}` });
       }
       case "/drop":
         for (const connector of connectors) connector.response.destroy();
