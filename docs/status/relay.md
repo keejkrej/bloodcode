@@ -56,7 +56,9 @@ headers as the API. Sign the HTTPS URL without the query. A fresh connection
 gets a `hello` snapshot. A reconnect with a valid cursor gets a `hello` at that
 cursor, missed events, then a current `hello`. The open-item list in the final
 snapshot is authoritative. A stale cursor or a relay restart yields a fresh
-snapshot. The last 256 events stay in memory.
+snapshot. Any gap, including an event from a removed machine at the end of
+a requested replay, also resets the cursor with a single current snapshot. The
+last 256 events stay in memory.
 
 ```json
 {"t":"hello","seq":10,"machines":[],"open":[]}
