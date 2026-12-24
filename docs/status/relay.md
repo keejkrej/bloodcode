@@ -16,8 +16,11 @@ link flow exist for local compatibility tests. Hosted machines join through
 The dashboard accepts only the configured Railway subject. The browser
 authorization uses an independent cookie, state, nonce and S256 PKCE. The
 server verifies the signed ID token against the pinned issuer, client and
-published ES256 keys. The login queue has 64 slots. Response sizes and request
-times are bounded. The dashboard's secure, host-only session lasts 30 days.
+published ES256 keys. The login queue has 64 slots. The three issuer requests
+share a ten-second deadline and each response is limited to 128 KiB. Shutdown
+discards queued sign-ins and stops before the next request. An in-progress
+network call must return before shutdown completes. The dashboard's secure,
+host-only session lasts 30 days.
 
 HTTP and WebSockets to a machine share its tunnel. Each stream has a separate
 flow-control window, from 64 KiB to 1 MiB, with a combined budget of 24 MiB.
@@ -36,7 +39,10 @@ supply assets for the dashboard.
 
 The client sends `X-Bloodcode-Fleet: 1` on all API calls. A same-origin
 `GET /-relay/fleet/machines` returns the native roster plus a session-specific
-`csrf` value. The following form requests also require a matching
+`csrf` value and `sessionExpiresAt`, the absolute expiry in Unix milliseconds.
+A roster refresh does not extend the session. Clear protected content at that
+time, including after a disconnected browser resumes. The following form
+requests also require a matching
 `X-Bloodcode-CSRF` header and the exact dashboard origin.
 
 - `POST /-relay/fleet/machines/<id>/connect` requires `dpop_jkt` and accepts a
@@ -74,6 +80,12 @@ limit. Proofs name the HTTP method and exact HTTPS URL without query or fragment
 Protected API calls also bind the proof to the access token. The relay remembers
 spent proof identifiers across restarts and refuses new ones if it cannot record
 them safely.
+
+An expired access token returns `401 expired`, including when the token
+expires during a long poll. The app can renew it. A revoked or unknown
+device returns `401 signed_out`. A temporary failure to sign or verify the
+token returns `503 temporarily_unavailable`. Keep the credentials and retry
+with a new proof.
 
 ### Notifications
 
@@ -129,6 +141,7 @@ blood test relay/src
 blood test relay/shared
 node relay/check/context.mjs
 node relay/check/oidc.mjs out/t3-relay
+node relay/check/shutdown.mjs out/t3-relay
 node relay/check/app.mjs out/t3-relay
 node relay/check/provision.mjs out/t3-relay
 node relay/check/feed.mjs out/t3-relay
@@ -143,6 +156,8 @@ node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
   and failed replacement builds in a temporary Git repository.
 - `oidc` covers configuration failures, signature and claim checks, one-use
   state, browser binding, key rollover and rejection of other subjects.
+- `shutdown` delays discovery and token exchange to check the shared deadline
+  and stops a relay with pending sign-ins.
 - `app`, `provision` and `feed` cover proof replay, key restrictions,
   removal, reconnect, event order and bounded admission.
 - `browser` covers browser grants, session expiry, owner rotation and restart.

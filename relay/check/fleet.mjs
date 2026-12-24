@@ -44,15 +44,20 @@ const roster = async (browser) => {
   if (page.status !== 200) throw new Error("failed to retrieve roster " + page.status);
   return JSON.parse(page.body);
 };
-check("the page, client modules and roster require a dashboard session",
-  (await owner.open(base)).status === 401 && (await owner.open(base + manifest.at(-1).file)).status === 401 &&
+const bookmark = await owner.open(base);
+check("a signed-out bookmark offers Railway login, keeping modules and roster private",
+  bookmark.status === 401 && bookmark.body.includes("Login with Railway") && (await owner.open(base + manifest.at(-1).file)).status === 401 &&
   (await owner.open(base + "machines", { headers: api })).status === 401);
+const started = Date.now();
 const dashboard = await signIn(owner, hub);
 check("the owner sees Open all, per-machine Open and no linking controls", dashboard.status === 200 &&
   dashboard.body.includes('href="/-relay/fleet/"') && dashboard.body.includes('/open"') && !dashboard.body.includes('action="/link"'));
 const page = await owner.open(base);
 const first = await roster(owner);
 const csp = page.headers["content-security-policy"] ?? "";
+const lifetime = 30 * 24 * 60 * 60 * 1000;
+check("the browser receives its fixed session expiry in Unix milliseconds",
+  Number.isSafeInteger(first.sessionExpiresAt) && first.sessionExpiresAt >= started + lifetime && first.sessionExpiresAt <= Date.now() + lifetime);
 check("the trusted page only loads local scripts, styles and the listed machine connections", page.status === 200 &&
   csp.includes("script-src 'self' 'wasm-unsafe-eval'") && csp.includes("frame-ancestors 'none'") && csp.includes("worker-src 'none'") &&
   !csp.includes("*") && !csp.includes("unsafe-inline") && first.machines.every((m) => csp.includes(m.url)) &&
@@ -106,6 +111,7 @@ for (const m of machines) await m.join(hub);
 const online = async (who) => until(async () => { const r = await roster(who); return r.machines.length === 4 && r.machines.every((m) => m.online && m.environmentId) && r; });
 const list = await online(owner);
 if (!list) throw new Error("missing machine");
+check("refreshing the roster cannot extend the session", list.sessionExpiresAt === first.sessionExpiresAt);
 const machineRequest = async (m, route, { device = web, form, token, method = form ? "POST" : "GET", headers = {} } = {}) => {
   const u = new URL(m.url);
   if (!u.host.endsWith("." + hub.domain)) throw new Error("machine outside the test relay");
@@ -184,7 +190,7 @@ const unused = await grant(two);
 privateValues.push(unused);
 await signIn(other, hub);
 const second = await roster(other);
-check("anti-forgery values are isolated by session", second.csrf !== list.csrf && (await post(other, target, list.csrf, form)).status === 403);
+check("the second session has its own expiration and anti-forgery value", second.sessionExpiresAt > first.sessionExpiresAt && second.csrf !== list.csrf && (await post(other, target, list.csrf, form)).status === 403);
 const keep = await getToken(one, await grant(one, other, second.csrf));
 const signedOut = await post(owner, "sign-out", list.csrf);
 check("logout clears the browser and closes all four sockets", signedOut.status === 204 && !owner.cookies(hub.domain) &&
