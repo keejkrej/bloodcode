@@ -1,0 +1,333 @@
+/// Tools that talk to a thread: send, wait, interrupt, its queue and its questions.
+namespace t3.tools
+
+/// The thread an agent names, or its own.
+fn Desk.named(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.me()?
+    let .Some(id) = input.str_at("threadId") else { return me }
+    let thread = d.thread(id)?
+    if thread.is_null() { fail wrong("thread_not_found", "The thread was not found.") }
+    thread
+}
+
+/// A thread that the caller may change, as far as can be told now. The engine decides again.
+fn Desk.changeable(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.at_work()?
+    let thread = d.thread(id)?
+    if thread.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    t3.orch.check_target(d.db, me, id) catch {
+        t3.orch.Denied { code, message } => fail wrong(code, message)
+        e => fail wrong("orchestration_error", "The database could not be read.")
+    }
+    thread
+}
+
+/// A field the chosen action needs. `null` counts as given.
+fn needed(input: t3.orch.J, key: str) -> t3.orch.J fails { Failure } {
+    let .Some(v) = input.copy_at(key) else { fail wrong("invalid_request", "This action needs `$key`.") }
+    v
+}
+
+fn is_over(status: str) -> bool { status is "completed" | "failed" | "cancelled" | "interrupted" | "rolled_back" }
+
+/// Why nothing can be sent to a thread a provider runs by itself.
+fn check_sendable(d: Desk, thread: t3.orch.J) fails { Failure } {
+    if !is_read_only(thread) { return }
+    let parent = (thread.copy_at("lineage") ?? t3.orch.J.Null).str_or("parentThreadId", "")
+    let more = if parent == d.caller.thread { " It is your own subagent: use your provider's subagent tool if it can still reach it." } else if parent.is_empty() { "" } else { " To change its work, message its parent thread $parent." }
+    fail wrong("thread_not_sendable", "Nothing was sent: thread ${thread.str_or("id", "")} is a subagent its provider runs, so it is read-only. Do not send to it again. t3_thread_read shows its work.$more")
+}
+
+/// Whether a command was carried out before, under this id.
+fn Desk.is_repeat(d: Desk, command: str) -> bool needs { sqlite.Raw } fails { Failure } {
+    d.rows("SELECT 1 FROM orchestration_command_receipts WHERE command_id = ?", [.Text(command.clone())])?.len() > 0
+}
+
+/// `t3_thread_send`.
+fn thread_send(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = input.str_or("threadId", "")
+    let thread = d.changeable(id)?
+    check_sendable(d, thread)?
+    let mode = input.str_or("mode", "auto")
+    let text = input.str_or("message", "")
+    let command = d.command_id("thread-send", input.str_at("clientRequestId"))
+    let message = "message${command[7..command.len()]}"
+    let repeat = d.is_repeat(command)?
+    if !thread.lacks("archivedAt") { fail wrong("thread_not_sendable", "Thread $id is archived and cannot receive messages.") }
+    let running = if mode == "queue" { t3.orch.J.Null } else { d.record("runs", id, "status = 'running'", [])? }
+    if !running.is_null() && d.record("provider_turns", id, "run_attempt_id = ?2 AND status = 'running'", [.Text(running.str_or("activeAttemptId", ""))])?.is_null() { running = .Null }
+    let joins = mode == "steer" || mode == "restart"
+    if joins && running.is_null() && !repeat {
+        fail wrong("thread_not_sendable", "Thread $id has no running turn that can be ${if mode == "steer" { "steered" } else { "restarted" }}. Send with mode: \"auto\" or \"queue\" to start a new turn there.")
+    }
+    let how = t3.orch.obj([("type", .Str(if mode == "queue" { "queue_after_active" } else if running.is_null() { "start_immediately" } else if mode == "restart" { "restart_active" } else { "steer_active" }))])
+    if !running.is_null() { how.set("targetRunId", running.copy_at("id") ?? .Null) }
+    let fields: Vec<(str, t3.orch.J)> = [("messageId", .Str(message.clone())), ("text", .Str(text.clone())), ("attachments", .Arr([])), ("dispatchMode", how)]
+    if mode == "auto" { fields.push(("deliveryIntent", .Str("auto"))) }
+    if mode == "queue" { fields.push(("explicitQueue", .Bool(true))) }
+    let sent: Result<t3.orch.J, Failure> = try d.command("message.dispatch", command, id, fields)
+    if sent is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "Unable to send to thread $id: ${f.message}" } else { f.message }) }
+    if repeat {
+        let first = d.rows("SELECT payload_json FROM orchestration_events WHERE command_id = ? AND event_type = 'message.updated' ORDER BY sequence LIMIT 1", [.Text(command.clone())])?
+        // What was sent first counts, not what a user may have made of it since.
+        if first.get_view(0) is .Some(r) { if !sent_text(t3.orch.J.stored(r[0].text())).is_str("text", text) {
+            fail wrong("invalid_request", "clientRequestId ${input.str_or("clientRequestId", "")} was already used for a different message, so this message was not sent. Use a new clientRequestId.")
+        } }
+    }
+    let kept = d.record("messages", id, "message_id = ?2", [.Text(message.clone())])?
+    let run = d.record("runs", id, "run_id = ?2", [.Text(kept.str_or("runId", ""))])?
+    if run.is_null() { fail wrong("orchestration_error", "Message $message is not in thread $id.") }
+    let row = d.record("turn_items", id, "type = 'user_message' AND json_extract(payload_json, '$.messageId') = ?2", [.Text(message.clone())])?
+    let intent = row.str_or("inputIntent", "queued_turn")
+    let delivery = if intent == "queued_turn" { "queued" } else if intent == "turn_start" { "started" } else if mode == "restart" { "restarted" } else { "steered" }
+    let out = t3.orch.obj([("threadId", .Str(id.clone())), ("link", .Str(d.link(id, thread.str_or("title", "")))), ("messageId", .Str(message)), ("runId", run.copy_at("id") ?? .Null)])
+    if run.str_at("delegatedTaskId") is .Some(task) { out.set("taskId", .Str(task)) }
+    out.set("status", run.copy_at("status") ?? .Null)
+    out.set("delivery", .Str(delivery.clone()))
+    // A steer is stored as done at once. Only when the provider says so later was it read.
+    if delivery == "steered" { out.set("read", .Bool(row.is_str("status", "completed") && moment(row, "completedAt") > moment(row, "startedAt"))) }
+    out
+}
+
+fn moment(j: t3.orch.J, key: str) -> i64 { t3.orch.parse_iso(j.str_or(key, "")) ?? 0 }
+
+/// An event is stored with its record inside or as its record.
+fn sent_text(event: t3.orch.J) -> t3.orch.J { event.copy_at("payload") ?? event.clone() }
+
+/// What a wait found: the run that answers, whether that settles it, and the last run of the work
+/// it gave out.
+struct Found { run: t3.orch.J, done: bool, result: t3.orch.J }
+
+/// The run to wait for. A run cut short by a restart goes on in another, and a message taken out
+/// of the queue in the run that got it.
+fn awaited(d: Desk, id: str, name: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let run = if name.is_empty() { d.record("runs", id, "NOT (status = 'queued' AND COALESCE(json_extract(payload_json, '$.queueHeld'), 0) = 1)", [])? } else { d.record("runs", id, "run_id = ?2", [.Text(name.clone())])? }
+    if !name.is_empty() && run.is_str("status", "cancelled") {
+        let message = d.record("messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])?
+        let moved = message.str_or("runId", name)
+        if moved != name { run = d.record("runs", id, "run_id = ?2", [.Text(moved)])? }
+    }
+    for _ in 0..20 {
+        let next = d.record("runs", id, "json_extract(payload_json, '$.restartContinuationOfRunId') = ?2", [.Text(run.str_or("id", ""))])?
+        if next.is_null() { break }
+        run = next
+    }
+    run
+}
+
+/// A run and those that its own tasks woke, until nothing of it is open.
+fn work_settled(d: Desk, id: str, run: t3.orch.J) -> Option<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
+    let counted: Vec<str> = [run.str_or("id", "")]
+    let last = run.clone()
+    for later in d.records("runs", id, "ordinal > ?2", [.Int(run.int_at("ordinal") ?? 0)])? {
+        let message = d.record("messages", id, "message_id = ?2", [.Text(later.str_or("userMessageId", ""))])?
+        let of = (message.copy_at("delegatedCompletion") ?? t3.orch.J.Null).str_or("parentRunId", "")
+        if of.is_empty() || !counted.contains(of) { continue }
+        counted.push(later.str_or("id", ""))
+        if !is_over(later.str_or("status", "")) { return .None }
+        last = later.clone()
+    }
+    for name in counted {
+        if d.records("subagents", id, "run_id = ?2 AND origin = 'app_owned' AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')", [.Text(name.clone())])?.len() > 0 { return .None }
+    }
+    .Some(last)
+}
+
+fn look(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
+    let run = awaited(d, id, name)?
+    if run.is_null() { return Found { run, done: true, result: .Null } }
+    if !is_over(run.str_or("status", "")) { return Found { run, done: false, result: .Null } }
+    if !whole { return Found { run, done: true, result: .Null } }
+    let end = if name.is_empty() { t3.orch.child_end(d.db, id) catch { e => fail unreadable(e) } } else { work_settled(d, id, run)? }
+    if end is .Some(last) { Found { run, done: true, result: last.clone() } } else { Found { run, done: false, result: .Null } }
+}
+
+/// `t3_thread_wait`.
+fn thread_wait(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Clock } fails { Failure } {
+    let _ = d.me()?
+    let id = input.str_or("threadId", "")
+    let thread = d.thread(id)?
+    if thread.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    let ms = input.int_at("timeoutMs") ?? WAIT_MS
+    if ms > LONGEST_WAIT_MS { fail wrong("invalid_request", "timeoutMs ($ms) exceeds the $LONGEST_WAIT_MS ms maximum for t3_thread_wait. Pass timeoutMs <= $LONGEST_WAIT_MS (default $WAIT_MS) and call again on timeout.") }
+    if ms < 1 { fail wrong("invalid_request", "timeoutMs ($ms) must be between 1 and $LONGEST_WAIT_MS ms for t3_thread_wait (default $WAIT_MS).") }
+    let name = input.str_or("runId", "")
+    if !name.is_empty() && d.record("runs", id, "run_id = ?2", [.Text(name.clone())])?.is_null() { fail wrong("run_not_found", "Run $name does not belong to thread $id.") }
+    let whole = input.is_true("untilDelegatedWorkSettled")
+    let found = look(d, id, name, whole)?
+    if found.run.is_null() { return t3.orch.obj([("threadId", .Str(id)), ("runId", .Null), ("status", .Str("idle")), ("timedOut", .Bool(false))]) }
+    // Newer messages do not make this call wait longer.
+    if name.is_empty() && !whole { name = found.run.str_or("id", "") }
+    if !found.done {
+        let until = d.begin_wait(ms)
+        let looked: Result<Found, Failure> = .Ok(found.clone())
+        while (if looked is .Ok(f) { !f.done } else { false }) && d.goes_on(until) { looked = try look(d, id, name, whole) }
+        d.end_wait(until)
+        found = looked?
+    }
+    let status = state_of_wait(found.run)
+    let out = t3.orch.obj([("threadId", .Str(id.clone())), ("runId", found.run.copy_at("id") ?? .Null), ("status", .Str(status.clone())), ("timedOut", .Bool(!found.done))])
+    if !found.done && status != "waiting" && wakes_me(d, id)? { out.set("next", .Str(NEXT)) }
+    if !found.result.is_null() { out.set("resultRun", t3.orch.obj([("runId", found.result.copy_at("id") ?? .Null), ("status", .Str(state_of_wait(found.result)))])) }
+    out
+}
+
+/// A run whose work a restart of the server cut off did not end by itself.
+fn state_of_wait(run: t3.orch.J) -> str {
+    let status = run.str_or("status", "")
+    if (status == "completed" || status == "cancelled") && members(run, "restartCancelledBackgroundWork").any({ w => !w.has("awaited") || w.is_true("awaited") }) { "interrupted" } else { status }
+}
+
+/// Whether the caller will be told anyway: the thread does an open task of its own and asks nothing.
+fn wakes_me(d: Desk, id: str) -> bool needs { sqlite.Raw } fails { Failure } {
+    let open = false
+    for task in d.records("subagents", d.caller.thread, "child_thread_id = ?2 AND origin = 'app_owned'", [.Text(id.clone())])? {
+        if task.lacks("result") && !(task.copy_at("completionDelivery") ?? t3.orch.J.Null).is_str("state", "disposed") { open = true }
+    }
+    if !open { return false }
+    for r in d.records("runtime_requests", id, "status = 'pending'", [])? { if (r.copy_at("responseCapability") ?? t3.orch.J.Null).is_str("type", "live") { return false } }
+    true
+}
+
+/// `t3_thread_interrupt`.
+fn thread_interrupt(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = input.str_or("threadId", "")
+    let _ = d.changeable(id)?
+    let reason = if input.str_at("reason") is .Some(why) { "Stopped by an agent: $why" } else { "Stopped by an agent" }
+    let key = input.str_at("clientRequestId")
+    if input.is_true("stop") {
+        let command = d.command_id("thread-stop", key)
+        let done: Result<t3.orch.J, Failure> = try d.command("thread.stop", command, id, [("reason", .Str(reason))])
+        if done is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "Unable to stop thread $id." } else { f.message }) }
+        // From what this command did, so that a repeat says the same.
+        let ended = d.rows("""
+            SELECT json_extract(payload_json, '$$.runId') FROM orchestration_events WHERE command_id = ?1 AND stream_id = ?2 AND event_type = 'turn-item.updated'
+              AND json_extract(payload_json, '$$.type') = 'run_interrupt_request' ORDER BY sequence LIMIT 1
+            """, [.Text(command), .Text(id.clone())])?
+        return if ended.get_view(0) is .Some(r) { interrupted(id, .Str(r[0].text()), "interrupt_requested") } else { interrupted(id, .Null, "no_active_run") }
+    }
+    let command = d.command_id("thread-interrupt", key)
+    let active = d.record("runs", id, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
+    if input.str_at("runId") is .Some(name) {
+        let run = d.record("runs", id, "run_id = ?2", [.Text(name.clone())])?
+        if run.is_null() { fail wrong("run_not_found", "Run $name does not belong to thread $id.") }
+        let status = run.str_or("status", "")
+        if is_over(status) { return interrupted(id, .Str(name), status) }
+        if status == "queued" {
+            interrupt_with(d, "queued-run.cancel", command, id, name, reason)?
+            return interrupted(id, .Str(name), "interrupt_requested")
+        }
+        if !active.is_str("id", name) { fail wrong("thread_not_interruptible", "Run $name in thread $id cannot be interrupted.") }
+    }
+    if active.is_null() { return interrupted(id, .Null, "no_active_run") }
+    let name = active.str_or("id", "")
+    interrupt_with(d, "run.interrupt", command, id, name, reason)?
+    interrupted(id, .Str(name), "interrupt_requested")
+}
+
+fn interrupted(id: str, run: t3.orch.J, status: str) -> t3.orch.J { t3.orch.obj([("threadId", .Str(id.clone())), ("runId", run.clone()), ("status", .Str(status.clone()))]) }
+
+fn interrupt_with(d: Desk, kind: str, command: str, id: str, run: str, reason: str) fails { Failure } {
+    let done: Result<t3.orch.J, Failure> = try d.command(kind, command, id, [("runId", .Str(run.clone())), ("reason", .Str(reason.clone()))])
+    if done is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "Unable to interrupt thread $id: ${f.message}" } else { f.message }) }
+}
+
+/// The first characters of a text, and whether that is not all.
+fn first_characters(text: str, most: u64) -> (str, bool) {
+    let n: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b < 128 || b >= 192 {
+            if n == most { return (text[0..i].clone(), true) }
+            n += 1
+        }
+    }
+    (text.clone(), false)
+}
+
+fn queue_entry(run: t3.orch.J, message: t3.orch.J, most: u64) -> t3.orch.J {
+    let (text, cut) = first_characters(message.str_or("text", ""), most)
+    t3.orch.obj([("queuedRunId", run.copy_at("id") ?? .Null), ("text", .Str(text)), ("truncated", .Bool(cut))])
+}
+
+/// `t3_queue`.
+fn queue(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let action = input.str_or("action", "")
+    if action == "list" || action == "read" {
+        let id = d.named(input)?.str_or("id", "")
+        let waiting = t3.orch.read_queue(d.db, id) catch { e => fail unreadable(e) }
+        if action == "list" {
+            let from = std.num.max(input.int_at("cursor") ?? 0i64, 0i64)
+            let to = from + (input.int_at("limit") ?? 20)
+            let items: Vec<t3.orch.J> = []
+            for i in 0..waiting.len() { if i.to_i64() >= from && i.to_i64() < to && !waiting[i].1.is_null() { items.push(queue_entry(waiting[i].0, waiting[i].1, 1000)) } }
+            return t3.orch.obj([("items", .Arr(items)), ("nextCursor", if to < waiting.len().to_i64() { t3.orch.J.int(to) } else { .Null })])
+        }
+        let _ = needed(input, "queuedRunId")?
+        let name = input.str_or("queuedRunId", "")
+        for (run, message) in waiting { if run.is_str("id", name) && !message.is_null() { return queue_entry(run, message, 16_000) } }
+        fail wrong("invalid_request", "The queued message was not found.")
+    }
+    let run = needed(input, "queuedRunId")?
+    let id = d.named(input)?.str_or("id", "")
+    let command = d.command_id("queue", .None)
+    match action {
+        "edit" => d.command("queued-run.edit", command, id, [("runId", run), ("text", needed(input, "text")?)])?
+        "reorder" => d.command("queued-run.reorder", command, id, [("runId", run), ("beforeRunId", needed(input, "beforeRunId")?)])?
+        "promote_to_steer" => d.command("queued-message.promote-to-steer", command, id, [("queuedRunId", run), ("targetRunId", needed(input, "targetRunId")?)])?
+        _ => d.command("queued-run.cancel", command, id, [("runId", run)])?
+    }
+}
+
+/// A question that still waits, as its row in the transcript.
+fn open_question(d: Desk, id: str, request: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let found = d.record("runtime_requests", id, "runtime_request_id = ?2 AND kind = 'user_input'", [.Text(request.clone())])?
+    let row = d.record("turn_items", id, "type = 'user_input_request' AND json_extract(payload_json, '$.requestId') = ?2", [.Text(request.clone())])?
+    if found.is_null() || row.is_null() { fail wrong("invalid_request", "The pending user-input request was not found.") }
+    match found.str_or("status", "") {
+        "pending" => row
+        "resolved" => fail wrong("invalid_request", "The user-input request was already answered.")
+        s => fail wrong("invalid_request", "The user-input request is no longer pending ($s).")
+    }
+}
+
+/// Answers whose keys some harnesses put in quotes, under the questions they mean.
+fn plain_keys(answers: t3.orch.J, questions: Vec<str>) -> t3.orch.J {
+    let .Obj(given) = answers else { return answers.clone() }
+    let out = t3.orch.J.Obj([])
+    for m in given {
+        let key = m.key.clone()
+        if !questions.contains(key) && key.len() > 2 && key.starts_with("\"") && key.ends_with("\"") {
+            let bare = key[1..key.len() - 1].clone()
+            if questions.contains(bare) && !answers.has(bare) { key = bare }
+        }
+        out.set(key, m.value.clone())
+    }
+    out
+}
+
+/// `t3_pending_request`. Only the user decides on approvals, so those do not show here.
+fn pending_request(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let action = input.str_or("action", "")
+    if action == "list" {
+        let id = d.named(input)?.str_or("id", "")
+        return t3.orch.obj([("requestIds", .Arr(d.records("runtime_requests", id, "status = 'pending' AND kind = 'user_input'", [])?.map({ r => r.copy_at("id") ?? t3.orch.J.Null })))])
+    }
+    let _ = needed(input, "requestId")?
+    let request = input.str_or("requestId", "")
+    if action != "respond" {
+        let id = d.named(input)?.str_or("id", "")
+        return t3.orch.obj([("requestId", .Str(request.clone())), ("questions", field(open_question(d, id, request)?, "questions"))])
+    }
+    let answers = needed(input, "answers")?
+    let id = d.changeable(input.str_or("threadId", d.caller.thread))?.str_or("id", "")
+    let row = open_question(d, id, request)?
+    let names: Vec<str> = members(row, "questions").map({ q => q.str_or("id", "") })
+    d.command("runtime-request.respond", d.command_id("pending-request", .None), id, [("requestId", .Str(request)), ("answers", plain_keys(answers, names))])?
+}
+
+test "quoted question ids find their question" {
+    assert plain_keys(t3.orch.J.stored("{\"\\\"a b\\\"\":\"x\",\"c\":\"y\"}"), ["a b", "c"]).text() == "{\"a b\":\"x\",\"c\":\"y\"}"
+    assert plain_keys(t3.orch.J.stored("{\"\\\"a\\\"\":\"x\",\"a\":\"y\"}"), ["a"]).text() == "{\"\\\"a\\\"\":\"x\",\"a\":\"y\"}"
+    assert first_characters("aé🍞b", 3).0 == "aé🍞" && first_characters("aé🍞b", 3).1 && !first_characters("aé", 2).1
+}

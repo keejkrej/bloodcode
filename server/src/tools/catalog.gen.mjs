@@ -1,4 +1,5 @@
-// Writes catalog.blood: the tools as the official server lists them, but only those that work here.
+// Writes catalog.blood: the tools as the official server lists them, but only those that work here
+// and only what they can do here.
 // usage: node catalog.gen.mjs CAPTURE.json
 // CAPTURE.json is the official answer to `tools/list`: check/official.mjs writes one.
 import { readFileSync, writeFileSync } from "node:fs";
@@ -12,9 +13,43 @@ export const offered = [
   "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
 ];
 
+/** What this server cannot do for a tool: arguments it leaves out, and words that promise them. */
+export const changes = {
+  t3_thread_send: { without: ["freshContext", "outputSchema"] },
+  t3_thread_wait: { without: ["untilOutput"] },
+  t3_thread_launch: {
+    without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "delegatedFrom", "workflowRun", "workspaceStrategy.repositories"],
+    words: [[" Outside a thread: `projectId` or `scratch`.", ""], ["Omit it and `attachments` for idle.", "Omit it for idle."]],
+  },
+  t3_project_create: { needs: ["workspaceRoot"], words: [[/ No `workspaceRoot`: makes .*$/, ""]] },
+  t3_environment_read: { words: [["identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`.", "identity and preferences."]] },
+};
+
+function changed(tool) {
+  const change = changes[tool.name];
+  if (!change) return tool;
+  const next = structuredClone(tool);
+  for (const path of change.without ?? []) {
+    const parts = path.split(".");
+    const name = parts.pop();
+    const schema = parts.reduce((at, part) => at.properties[part], next.inputSchema);
+    if (!schema.properties[name] || schema.required?.includes(name)) throw new Error(`${tool.name} cannot go without ${path}`);
+    delete schema.properties[name];
+  }
+  if (change.needs) next.inputSchema.required = [...(next.inputSchema.required ?? []), ...change.needs];
+  for (const [from, to] of change.words ?? []) {
+    let done = false;
+    const swap = (text) => { const out = text.replace(from, to); done ||= out !== text; return out; };
+    next.description = swap(next.description);
+    for (const p of Object.values(next.inputSchema.properties)) if (p.description) p.description = swap(p.description);
+    if (!done) throw new Error(`${tool.name} no longer says ${from}`);
+  }
+  return next;
+}
+
 if (process.argv[2]) {
   const tools = JSON.parse(readFileSync(process.argv[2], "utf8"));
-  const wanted = tools.filter((t) => offered.includes(t.name));
+  const wanted = tools.filter((t) => offered.includes(t.name)).map(changed);
   const lost = offered.filter((name) => !wanted.some((t) => t.name === name));
   if (lost.length) throw new Error(`the capture does not list ${lost.join(", ")}`);
   const raw = (text) => {
