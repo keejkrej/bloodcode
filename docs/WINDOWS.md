@@ -1,4 +1,8 @@
-# The server on Windows x64: handover
+# Bloodcode on Windows x64: handover
+
+The desktop app is a window of its own with this server in it. Its installer, its updates and what they do are in
+[Distribution](DISTRIBUTION.md#builds-on-github), its parts under "The desktop app" below. The rest of this page is
+about the server.
 
 State on 2026-12-24. All of this was written on a Mac, and then run for the first time on one Windows 11
 Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. What came of it is under
@@ -154,9 +158,9 @@ programs named `clang.exe`, `lld-link.exe` and `llvm-ar.exe` that pass their arg
 the path of the first, are enough. Zig's `clang` does not look for Visual Studio, so `INCLUDE` and `LIB` must
 come from `vcvars64.bat`, and it needs `-resource-dir ZIG\lib --target=x86_64-pc-windows-msvc`.
 
-Blood itself need not be installed. The project uses 0.0.20, but 0.0.21 is the first for Windows, and
-with it the desktop app's packages cannot be resolved. So the script builds the server alone, in a
-copy at `out\windows-src` that it makes anew each time. Change code in the checkout. To have
+Blood itself need not be installed. The project uses 0.0.20, but 0.0.21 is the first for Windows. The script builds the
+server alone, in a copy at `out\windows-src` that it makes anew each time. For the desktop app's tests the copy also
+holds Blood's terminal pane as a package named `uiterm`, because 0.0.21 cannot resolve its own `ui.terminal`. Change code in the checkout. To have
 `blood` in a shell for `check`, `test` and `show`, run a build once, then:
 
 ```powershell
@@ -169,7 +173,8 @@ cd out\windows-src; blood check server
 `bloodcode.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
 one of the two builds points at the build.
 
-Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A shorter start is
+Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite desktop"`, then `build.ps1`; `windows-try\lib\tests.cmd FOLDER...`
+does the same from any prompt, and the workflow "Windows try" runs it on each branch `try/NAME`. A shorter start is
 `"server/src/platform server/src/cli wire"`.
 
 These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
@@ -192,14 +197,38 @@ signals, `launchd` or `systemd`. What covers the same on Windows, with the built
 
 Each of the first two is refused with a message.
 
-- `--bootstrap-fd` other than 0. A desktop app for Windows would use standard input.
+- `--bootstrap-fd` other than 0. The desktop app uses standard input.
 - Setup scripts when the machine has only `cmd.exe`; the original refuses the same.
 - Everything that `docs/status/server.md` lists as missing on every system.
 - Live output of a Claude command while it runs. The original leaves it out on Windows too.
-- The server does not notice that a desktop app which started it is gone; the original neither.
+- The server notices that the app which started it is gone only if the app says `stopOnClose` in its bootstrap line, as ours does (see "The desktop app's server").
 - Secret files get the rights of their folder. Below the user's profile only that user, administrators and the system can read them; a home elsewhere may be open to others.
 - WSL paths (`\\wsl$\...`), drives of other machines, and Windows on ARM were not considered beyond the path rules.
-- The desktop app does not build for Windows, and `tools/dev-env.sh` is for `sh` only.
+- The desktop app is built on a Mac, not on Windows, and `tools/dev-env.sh` is for `sh` only.
+
+## The desktop app
+
+`tools/platforms/build-desktop-windows.sh` links it on a Mac against the same mingw-w64 files as the server:
+
+- `windows-headers.pl` takes the inline assembly out of those headers, which Blood does not allow in a package's
+  C code, and gives Direct3D's macros the form the toolkit expects.
+- `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
+  controls 6). It takes the place of the resource that Blood makes, so there is only one manifest.
+- `native_console_win.c` lets the windowed program write to the console it was started from, for `--headless-render`,
+  `--states` and the like.
+
+A branch `try/NAME` runs it on Windows, see [Trying the Windows app from a Mac](DISTRIBUTION.md#trying-the-windows-app-from-a-mac).
+
+## The desktop app's server
+
+The app runs the `bloodcode.exe` beside its folder with `--bootstrap-fd 0` and keeps that pipe open. Closing it is what
+SIGTERM is elsewhere: the server ends its sessions and terminals and goes. It also closes when the app crashes, and the
+server is in a job of the app that Windows ends with it. `tools/platforms/windows-try/client.ps1` checks both, after it
+sent a message to a stand-in for Claude and ran commands in a terminal, in a folder with a space and umlauts in its name.
+
+`desktop/src/model/ground.blood` holds what differs by system: the names of keys, paths and words such as "File Explorer".
+The toolkit's `cmd` is Ctrl on Windows, and `keys.blood` follows the original's `mod+` rules with it. In a terminal
+Ctrl+letter goes to the shell, except the window's own shortcuts there, Ctrl+C with a selection and Ctrl+V.
 
 ## The background service
 
