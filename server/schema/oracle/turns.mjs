@@ -1,11 +1,12 @@
 // Runs whole turns through our engine with a scripted provider and checks what clients see.
-// usage: node turns.mjs BINARY DB_FILE WORK_DIR [rewinds]    (DB_FILE: a T3 database without threads)
-// With `rewinds` it runs the checks of rewinds.mjs instead.
+// usage: node turns.mjs BINARY DB_FILE WORK_DIR [rewinds|carries]    (DB_FILE: a T3 database without threads)
+// With `rewinds` or `carries` it runs the checks of that file instead.
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { connect } from "./client.mjs";
+import { carries } from "./carries.mjs";
 import { rewinds } from "./rewinds.mjs";
 
 const [binary, file, work, part] = process.argv.slice(2);
@@ -466,6 +467,8 @@ const restart = async () => {
   commands = [];
   await start();
 };
-if (part !== "rewinds") await turns();
-else await rewinds({ client: () => client, file, work, restart, next, quiet, ok, refused, thread, send, read, create, voice, settled, statuses, last, passed });
+const helpers = { client: () => client, file, work, restart, next, quiet, ok, refused, thread, send, read, create, voice, settled, statuses, last, passed };
+if (part === "rewinds") await rewinds(helpers);
+else if (part === "carries") await carries(helpers);
+else await turns();
 await client.close();

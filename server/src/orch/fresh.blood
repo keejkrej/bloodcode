@@ -1,0 +1,102 @@
+/// Fresh sessions: a message that begins a new conversation in a thread that has one already.
+///
+/// After one from the user (`/clear`) the thread goes on in the new conversation. One from a
+/// schedule is a talk of its own beside the thread's, which later messages do not join.
+namespace t3.orch
+
+/// The runs of a thread that began a fresh session.
+struct Beginnings {
+    /// The place of the newest one from the user. No conversation from before it is used again.
+    boundary: i64 = 0
+    /// The places of those from schedules.
+    beside: Vec<i64> = []
+}
+
+fn beginnings(db: sqlite.Db, id: str) -> Beginnings needs { sqlite.Raw } fails { ReadError } {
+    let out = Beginnings { beside: [] }
+    let started: Vec<str> = []
+    for r in rows(db, """
+        SELECT run.ordinal, run.payload_json, json_extract(message.payload_json, '$$.scheduledTaskId') FROM orchestration_v2_projection_runs AS run
+        LEFT JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+        WHERE run.thread_id = ? AND json_extract(run.payload_json, '$$.freshContext') = 1
+        """, [.Text(id.clone())])? {
+        let run = J.stored(r[1].text())
+        let unused = run.str_or("status", "") == "queued" || never_started(run)
+        if r[2].opt_text() is .Some(task) {
+            out.beside.push(r[0].int())
+            if !unused { started.push(task) }
+        } else if !unused && !run.is_str("status", "rolled_back") { out.boundary = std.num.max(out.boundary, r[0].int()) }
+    }
+    if started.len() == 0 { return out }
+    // The run that made the thread for such a schedule says nothing of it. Its conversation is the
+    // thread's only once another run went on in it.
+    let first = rows(db, """
+        SELECT json_extract(message.payload_json, '$$.scheduledTaskId') FROM orchestration_v2_projection_runs AS run
+        JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+        WHERE run.thread_id = ?1 AND run.ordinal = 1 AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_threads
+          WHERE thread_id = ?1 AND first_run_ordinal = 1 AND last_run_ordinal > 1)
+        """, [.Text(id.clone())])?
+    if first.get_view(0) is .Some(r) { if r[0].opt_text() is .Some(task) { if started.contains(task) { out.beside.push(1) } } }
+    out
+}
+
+/// Whether a message may go on in this conversation.
+fn Beginnings.allow(b: Beginnings, owner: J) -> bool {
+    let first = owner.int_at("firstRunOrdinal") ?? 0
+    first >= b.boundary && !b.beside.contains(first)
+}
+
+/// The newest of the conversations that may go on.
+fn Beginnings.newest(b: Beginnings, found: Vec<J>) -> Option<J> {
+    let best: Option<J> = .None
+    for p in found {
+        if !b.allow(p) { continue }
+        let (last, at) = (p.int_at("lastRunOrdinal") ?? 0, p.str_or("updatedAt", ""))
+        let later = if best is .Some(o) { let most = o.int_at("lastRunOrdinal") ?? 0; last > most || (last == most && at > o.str_or("updatedAt", "")) } else { true }
+        if later { best = .Some(p.clone()) }
+    }
+    best
+}
+
+/// The conversation the thread is in, whichever provider has it.
+fn thread_talk(db: sqlite.Db, thread: J, b: Beginnings) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let id = thread.str_or("id", "")
+    let active = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(thread.str_or("activeProviderThreadId", ""))])?
+    if active is .Some(p) { if b.allow(p) { return .Some(p.clone()) } } else { return .None }
+    let other = b.newest(records(db, "provider_threads", id, "owner_node_id IS NULL AND last_run_ordinal IS NOT NULL", [])?)
+    if other is .Some(_) { other } else { active }
+}
+
+/// The thread's conversation with an instance, the one in use first.
+fn conversation(db: sqlite.Db, thread: J, id: str, instance: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let b = beginnings(db, id)?
+    if thread_talk(db, thread, b)? is .Some(p) { if p.is_str("providerInstanceId", instance) { return .Some(p.clone()) } }
+    b.newest(records(db, "provider_threads", id, "provider_instance_id = ?2 AND owner_node_id IS NULL", [.Text(instance.clone())])?)
+}
+
+/// What a fresh session may not leave behind.
+fn check_fresh(db: sqlite.Db, thread: J, scheduled: bool) needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let id = thread.str_or("id", "")
+    if transfers(db, id, "type = 'merge_back' AND status = 'pending'")?.len() > 0 { refuse("Send a message without /clear to apply the merged context first.")? }
+    if scheduled {
+        if transfers(db, id, "type = 'fork' AND status = 'pending'")?.len() > 0 { refuse("A fresh session can't start while a fork or merge is still being applied.")? }
+    } else if background_work(db, thread, id)? {
+        refuse("The current session is still running background agents or commands, and a fresh session would end them. Wait for them to finish, or press Stop, then send the message again.")?
+    }
+}
+
+/// A fork that was still to be told what came before no longer is.
+fn drop_fork_context(db: sqlite.Db, thread: J, now: str, mut carry: Carry) needs { sqlite.Raw } fails { ReadError } {
+    for t in transfers(db, thread.str_or("id", ""), "type = 'fork' AND status = 'pending'")? {
+        carry.last.push(("context-transfer.updated", with(t, [("status", .Str("superseded")), ("error", .Str("Superseded by a fresh session.")), ("updatedAt", .Str(now.clone()))])))
+    }
+}
+
+test "later messages stay out of a schedule's talk and of what was cleared" {
+    let b = Beginnings { boundary: 3, beside: [5] }
+    let talks: Vec<J> = []
+    for (id, first, last) in [("old", 1i64, 2i64), ("cleared", 3, 4), ("side", 5, 5)] { talks.push(J.stored("{\"id\":\"$id\",\"firstRunOrdinal\":$first,\"lastRunOrdinal\":$last}")) }
+    assert (b.newest(talks) ?? J.Null).is_str("id", "cleared")
+    assert (Beginnings { beside: [5] }.newest(talks) ?? J.Null).is_str("id", "cleared")
+    assert (Beginnings { boundary: 6, beside: [5] }.newest(talks)).is_none()
+}
