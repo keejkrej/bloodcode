@@ -1,0 +1,111 @@
+/// The connector for each system, which an image may carry. Only the signed-in owner gets a ticket
+/// for them, and a terminal needs that ticket: strangers cannot spend the relay's traffic on them.
+/// Browsers are not offered the files, because macOS and Windows distrust what a browser saved.
+namespace relay.hub
+
+pub struct Program {
+    /// Its part of the address and of the file's name.
+    pub name: str
+    pub file: str
+    pub sum: str
+    pub size: u64
+}
+
+/// Where the image keeps them, each as `t3-relay-NAME`.
+pub const PROGRAMS: str = "/usr/local/share/t3-relay"
+
+/// Name, and what people call it.
+const SYSTEMS: [(str, str); 4] = [("macos-arm64", "macOS, Apple silicon"), ("linux-x64", "Linux, x64"), ("linux-arm64", "Linux, arm64"), ("windows-x64", "Windows, x64 (PowerShell)")]
+
+/// The programs that are there. A file that cannot be read is left out.
+pub fn find_programs(folder: str) -> Vec<Program> needs { std.sys.Fs } {
+    let out: Vec<Program> = []
+    for (name, _) in SYSTEMS {
+        let file = std.path.join(folder, "t3-relay-$name")
+        let p: Option<Program> = try summed(name, file)
+        if p is .Some(x) && x.size > 0 { out.push(x) }
+    }
+    out
+}
+
+fn summed(name: str, file: str) -> Program needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let sum = std.crypto.Sha256.new()
+    let at: u64 = 0
+    let part = std.bytes.Bytes.new()
+    while true {
+        part.clear()
+        let n = std.sys.Fs.read_at(fd, at, 65_536, mut part)?
+        if n == 0 { break }
+        sum.update(part.view_of())
+        at += n
+    }
+    Program { name: name.clone(), file: file.clone(), sum: std.enc.hex_str(sum.finish()), size: at }
+}
+
+/// Lets a terminal fetch programs for a while.
+pub struct Ticket { pub hash: str, pub until_ms: i64, pub left: u64 }
+const TICKET_MS: i64 = 900_000
+const TICKET_USES: u64 = 12
+const MAX_TICKETS: u64 = 8
+
+/// How much of a program waits in memory for one visitor.
+const CHUNK: u64 = 65_536
+
+fn Hub.new_ticket(mut h: Hub) -> str needs { std.sys.Random } {
+    let secret = relay.random_hex(16)
+    h.tickets = h.tickets.filter { t => t.until_ms > h.now && t.left > 0 }
+    if h.tickets.len() >= MAX_TICKETS { let _ = h.tickets.try_remove(0) }
+    h.tickets.push(Ticket { hash: hash_of(secret), until_ms: h.now + TICKET_MS, left: TICKET_USES })
+    secret
+}
+
+/// Answers with a program, for a ticket in a header, where logs do not look.
+fn Hub.hand_over(mut h: Hub, i: u64, r: relay.Request, name: str) {
+    let hash = hash_of(relay.field(r.fields, "x-ticket") ?? "")
+    let k = h.programs.find_index(|p| p.name == name)
+    let t = h.tickets.find_index(|t| t.hash == hash && t.until_ms > h.now && t.left > 0) ?? { h.answer(i, plain(404, "Nothing here. The command works for 15 minutes; make a new one in the dashboard.")); return }
+    let at = k ?? { h.answer(i, plain(404, "Nothing here.")); return }
+    h.tickets[t].left -= 1
+    let p = h.programs[at].clone()
+    h.answer_with(i, Page { kind: "application/octet-stream" }, p.size)
+    if r.method != "HEAD" { h.conns[i].sends = .Some((at, 0)) }
+}
+
+/// Reads on in a program that a visitor gets, as far as the visitor took it.
+pub fn Hub.read_on(mut h: Hub, i: u64) needs { std.sys.Fs } {
+    let (k, at) = h.conns[i].sends ?? return
+    if h.conns[i].line.out.waiting() >= CHUNK { return }
+    let left = h.programs[k].size - at
+    let got: Result<u64, std.sys.IoError> = try read_part(h.programs[k].file, at, std.num.min(CHUNK, left), mut h.conns[i].line.out.bytes)
+    match got {
+        .Ok(n) if n > 0 => { h.conns[i].sends = if n == left { .None } else { .Some((k, at + n)) } }
+        // The visitor was promised more, so an end is the only honest answer.
+        _ => { h.conns[i].gone = true }
+    }
+}
+
+fn read_part(file: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.read_at(fd, at, len, mut into)?
+}
+
+/// One line to paste: it fetches the program, compares it and links the machine.
+fn paste_of(p: Program, origin: str, base: str, ticket: str) -> str {
+    let get = "-H 'X-Ticket: $ticket' $origin$base/programs/${p.name}"
+    if p.name.starts_with("windows") { return "curl.exe -f -o t3-relay.exe $get; if ((Get-FileHash t3-relay.exe).Hash -eq '${p.sum}') { .\\t3-relay.exe link $origin --service } else { 'This is not the right file.' }" }
+    let sums = if p.name.starts_with("macos") { "shasum -a 256" } else { "sha256sum" }
+    "curl -f -o t3-relay $get && echo '${p.sum}  t3-relay' | $sums -c && chmod +x t3-relay && ./t3-relay link $origin --service"
+}
+
+pub fn programs_page(base: str, origin: str, programs: Vec<Program>, ticket: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for p in programs {
+        let title = match SYSTEMS.find_index(|s| s.0 == p.name) { .Some(k) => SYSTEMS[k].1.clone(), .None => p.name.clone() }
+        let note = if p.name.starts_with("windows") { "<p>This one has never run on Windows. Try it only if you can do without it.</p>" } else { "" }
+        out.push_str("<section><h2>${esc(title)}</h2>$note<pre>${esc(paste_of(p, origin, base, ticket))}</pre><p>SHA-256 <code>${p.sum}</code></p></section>")
+    }
+    whole("Get the connector", true, base, "<p><a href=\"$base/\">← Machines</a></p><h1>Get the connector</h1><p>Paste this into a terminal on the machine. It fetches the program, compares it with its checksum, links the machine and keeps it connected. The commands work for 15 minutes.</p>${out.into_str_lossy()}")
+}

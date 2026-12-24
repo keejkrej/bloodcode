@@ -36,9 +36,9 @@ Railway account or this service can use every machine that is linked to it, just
   read theirs or the dashboard's. Link only machines you trust.
 - The TLS library is Blood's own. It speaks TLS 1.3 only, and nobody has audited it.
 
-What would remove this trust is TLS that ends on your computer: Railway's TCP proxy would pass bytes
-that it cannot read, and the certificate would live on the machine. That needs a certificate and a
-port for each machine. It is not built.
+TLS that ends on your computer would hide the traffic from someone who only looks on. It is not built, and
+whoever controls the relay and the domain could still get a certificate of their own.
+`docs/status/relay.md` says what it would cost.
 
 ## What it costs
 
@@ -109,12 +109,12 @@ cd ..
 railway up --service relay
 ```
 
-The build compiles the relay and takes several minutes. If the builder fails, build the program on
-your computer and send only that. First change `dockerfilePath` in `railway.ts` to
-`Dockerfile.prebuilt` and apply it, then:
+The build compiles the relay and takes several minutes. You can also build on your computer and send
+only the programs. **The dashboard then offers the connector to you**, for each system that you built. First
+change `dockerfilePath` in `railway.ts` to `Dockerfile.prebuilt` and apply it, then:
 
 ```sh
-relay/build.sh linux-x64 relay/dist/t3-relay
+relay/build.sh image
 railway up relay --service relay --path-as-root --no-gitignore
 ```
 
@@ -149,8 +149,13 @@ the key also forgets the owner's account, so going back takes the setup code aga
 The connector is one program. It runs beside the official T3 Code, changes none of its files, and
 leaves T3 Connect and links between your machines as they are, so you can move one machine at a time.
 
-Build it with `relay/build.sh mac`, `linux-x64` or `linux-arm64`, and copy the result to the machine.
-Then, there:
+**If the dashboard has the button "Get the connector"**, press it and paste the line for your system into a
+terminal on the machine. It fetches the program, compares its checksum, links the machine and starts the
+service. It works for 15 minutes. Only you get such a line, and without it nobody can download anything. The
+checksum shows that the file arrived whole. It comes from the same relay, so it does not prove who built it.
+
+Otherwise build it with `relay/build.sh mac`, `linux-x64` or `linux-arm64`, and copy the result to the
+machine. Then, there:
 
 ```sh
 ./t3-relay link https://connect.example.com --service

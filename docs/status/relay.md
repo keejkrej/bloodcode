@@ -51,7 +51,7 @@ tested. Open before a real machine is linked: the reviewer has to confirm the fi
 ## Checked
 
 `relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]` runs everything below on loopback, with fresh homes, a
-stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 57
+stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 58
 unit tests (`blood test 'relay.*' relay`).
 
 | Check | What it shows |
@@ -63,6 +63,7 @@ unit tests (`blood test 'relay.*' relay`).
 | `key` | Signing in with the key: wrong and short keys, keys in an address or from another page, floods, a changed key, both ways and back, one shared name, and the key in no log, file or page. |
 | `service` | Install, update and remove the background service, with a stand-in `launchctl`. |
 | `homes` | Two T3 homes with a connector each, our `t3` and the official one: each code works only at its own. |
+| `programs` | The line that the dashboard gives to paste, from the download to the running service. Strangers get no byte. |
 | `shared` | One machine without a domain of one's own. |
 | `load` | The first table below. |
 | `far` | The second one. |
@@ -97,7 +98,8 @@ repeats this against a relay that is deployed.
 ## Not run
 
 - **Linux x64:** the relay ran on Railway, the connector nowhere.
-- **Docker:** the image was never built here, because Docker was not running.
+- **Docker:** neither image was built here, because Docker was not running. That counts also for the programs in
+  `Dockerfile.prebuilt`, which changed after the trial.
 - **Windows:** the connector builds and links for x64 on a Mac. It never ran. The list below is for the first try.
 - **Folders with an odd name on Linux:** refused by a rule that is tested alone, not with systemd.
 - **Background services:** the real `launchctl`, `systemctl` and `schtasks` were never called.
@@ -135,10 +137,25 @@ at the top of `docs/WINDOWS.md` hold. `t3-relay.exe` is one file: `relay/build.s
 
 ## Missing
 
-- Counts of running and waiting threads in the list.
 - Notifications, a second factor, several users, and webhooks.
-- Connectors to download from the dashboard. They are built here and copied by hand.
-- TLS that ends on the machine, so that the relay could not read traffic.
+- Counts of running and waiting threads in the list. The connector would need a standing sign-in to T3 Code or
+  would have to read its database. It has neither now, and a number is not worth either.
+- TLS that ends on the machine, so that the relay could not read traffic. See below.
 - With `approve on`, open sessions stay open, and the name of a waiting device comes from the relay.
 - Links between machines (`/mcp`) pass through, and the official server takes them. Our `t3` refuses `/mcp`
   under any name but a local one (`server/src/tools/endpoint.blood`), so they do not reach it yet.
+
+## What TLS that ends on the machine would cost
+
+Not worth building for this relay:
+
+- **It cannot run behind Railway's own names and certificates.** Railway's edge ends TLS and passes on plain HTTP.
+  Its TCP proxy passes bytes through, but on a port of its choice, which would be part of every address. A
+  relay that sorts connections by name on port 443 needs a server of one's own.
+- Each machine would need a certificate for its name, a program that renews it, and TLS in the connector. The
+  relay would lose what it does with requests now: naming the visitor's address, limits, the page for a machine
+  that is away, and holding requests while a machine returns.
+- **It helps less than it seems.** Whoever controls the relay and the domain can get a certificate for the same
+  name and read along. It would only keep out someone who reads the relay's memory but changes nothing.
+
+Who does not want to trust the host can use Tailscale or a server of their own. The relay runs on any Docker host.

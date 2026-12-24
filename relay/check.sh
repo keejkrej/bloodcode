@@ -19,6 +19,7 @@ run() { # NAME COMMAND...
 run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
+run programs node relay/check/programs.mjs "$relay"
 run shared node relay/check/shared.mjs "$relay"
 run path node relay/check/path.mjs "$relay" "$t3"
 run homes node relay/check/homes.mjs "$relay" "$t3" $official
