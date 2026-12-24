@@ -1,30 +1,29 @@
-/// The copy of this build that the background service runs: the binary and its web client, kept
-/// under the Bloodcode home so that building again cannot change a server that is running.
-///
-/// The version adds a build number made from the executable and web client.
+/// A per-user copy of the running executable and its web client. Every staged build
+/// is named by its release and the full SHA-256 digest of its contents.
 namespace t3.cli
 
 const BUILD_MARK: str = "+blood."
+const BUILD_DONE: str = ".install-complete"
 
 struct Build {
-    /// `0.1.18-nightly.20261222.6627+blood.0123456789ab`
     version: str
     binary: str
     client: Option<str>
 }
 
-/// Service state selects one of our build directories by name. It cannot provide a path.
+/// Recognize the old 12-hex names when managing an existing unit. Only the full digest
+/// can pass verification for launch or reuse. No name from service state can supply a path.
 fn own_version(version: str) -> bool {
+    if version.len() > 255 { return false }
     let parts = std.text.split(version, BUILD_MARK)
-    if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() || version.contains("..") { return false }
-    if !std.text.is_ascii_digit(parts[0].byte(0)) { return false }
+    if parts.len() != 2 || (parts[1].len() != 64 && parts[1].len() != 12) || exact_version(parts[0]) is .None { return false }
     std.bytes.of_str(parts[0]).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || c == '-' || c == '.' })
-        && std.bytes.of_str(parts[1]).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') })
+        && std.bytes.of_str(parts[1]).all({ c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') })
 }
 
 test "a service state cannot name a different program or escape the versions directory" {
     assert own_version("0.1.18-nightly.20261222.6627+blood.0123456789ab")
-    for other in ["0.1.18", "", "+blood.build", "0.1+blood.", "../0.1+blood.build", "0.1+blood.build/elsewhere", "0.1+blood.build\\elsewhere"] {
+    for other in ["0.1.18", "", "+blood.build", "0.1+blood.", "../0.1+blood.build", "0.1+blood.build/elsewhere", "0.1+blood.build\\elsewhere", "0.1.18+blood.0123456789ag", "0.1.18+blood.0123456789AB"] {
         assert !own_version(other)
     }
 }
@@ -33,79 +32,104 @@ fn versions_dir(base: str) -> str { t3.platform.join(base, "runtime/versions") }
 
 fn build_entry(base: str, version: str) -> str { t3.platform.join(t3.platform.join(versions_dir(base), version), t3.platform.program_name(wire.COMMAND)) }
 
-/// Only an executable in this home's staging area can be a service target.
+/// This checks a unit's spelling for ownership. Starting the executable also requires is_complete.
 fn is_build_entry(base: str, program: str) -> bool {
     let version = t3.platform.file_name(t3.platform.parent(program) ?? "") ?? return false
     own_version(version) && t3.platform.is_same_path(program, build_entry(base, version))
 }
 
-/// Every file below `dir`, as sorted paths relative to it.
-fn files_below(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
-    let out: Vec<str> = []
-    let todo: Vec<str> = [""]
-    let at: u64 = 0
-    while at < todo.len() {
-        let here = todo[at].clone()
-        at += 1
-        for e in std.sys.Fs.list(if here == "" { dir.clone() } else { t3.platform.join(dir, here) })? {
-            let name = if here == "" { e.name.clone() } else { "$here/${e.name}" }
-            match e.kind { .Dir => todo.push(name), .File => out.push(name), _ => {} }
-        }
+/// The Mac bundle puts its one client in Resources. Accept only the bundle's exact relative
+/// link beside the helper, and copy from the real directory. Staged clients are never links.
+fn source_client(binary: str, client: Option<str>) -> Option<str> needs { TaskHost, std.sys.Fs } fails { std.sys.IoError } {
+    let parent = t3.platform.parent(binary) ?? fail std.sys.io(.Invalid, binary)
+    let beside = t3.platform.join(parent, "client")
+    let dir = client ?? {
+        if std.sys.Fs.exists(beside)? { fail std.sys.io(.Invalid, beside) }
+        return .None
     }
-    out.sort()
-    out
+    if std.os.target() is .MacOs && dir == beside && parent.ends_with("/Contents/Helpers")
+        && (try std.sys.Fs.read_link(dir)).ok() == .Some("../Resources/client") {
+        let resources = t3.platform.join(t3.platform.parent(parent) ?? fail std.sys.io(.Invalid, parent), "Resources")
+        if !owned_build_dir(resources) { fail std.sys.io(.Denied, resources) }
+        return .Some(t3.platform.join(resources, "client"))
+    }
+    .Some(dir.clone())
 }
 
-/// This binary and its client, with the version that names them together.
-fn this_build(client: Option<str>) -> Build needs { std.sys.Fs, std.sys.Process } fails { Failed } {
+fn this_build(client: Option<str>) -> Build needs { TaskHost, std.sys.Fs, std.sys.Process } fails { Failed } {
     let binary = std.sys.Fs.resolve(std.sys.Process.self_path() ?? "") ?? fail Failed { message: "Cannot find this program's own file." }
-    let hash = std.crypto.Sha256.new()
-    let read: Option<()> = try {
-        hash.update(std.sys.Fs.read(binary)?.view_of())
-        if client is .Some(dir) {
-            // The client's page names its hashed files, so their names and sizes are enough for the rest.
-            for f in files_below(dir)? { hash.update(std.bytes.of_str("\n$f ${std.sys.Fs.stat(t3.platform.join(dir, f))?.len}")) }
-            hash.update(std.sys.Fs.read(t3.platform.join(dir, "index.html"))?.view_of())
-        }
+    try {
+        let source = source_client(binary, client)?
+        let id = identify_build(t3.rpc.SERVER_VERSION, binary, source)?
+        Build { version: id.version, binary, client: source }
+    } catch { e => fail Failed { message: "Cannot verify this build's files beside $binary: ${describe(e)}" } }
+}
+
+fn build_root(base: str) -> bool needs { TaskHost, std.sys.Fs } {
+    owned_build_dir(base) && owned_build_dir(t3.platform.join(base, "runtime")) && owned_build_dir(versions_dir(base))
+}
+
+/// No extra files are allowed beside the program. In particular a client cannot appear,
+/// disappear or change independently of the executable. Return its verified program digest.
+fn verified_program(dir: str, version: str) -> Option<str> needs { TaskHost, std.sys.Fs } {
+    let program = t3.platform.program_name(wire.COMMAND)
+    let client: Option<str> = .None
+    let entries = build_entries(dir) ?? return .None
+    for entry in entries {
+        if entry.name == "client" && entry.kind is .Dir { client = .Some(t3.platform.join(dir, "client")); continue }
+        if !(entry.kind is .File) || (entry.name != program && entry.name != BUILD_DONE) { return .None }
     }
-    if read is .None { fail Failed { message: "Cannot read this build's own files beside $binary." } }
-    let digest = std.enc.hex_str(hash.finish())
-    Build { version: "${t3.rpc.SERVER_VERSION}$BUILD_MARK${digest[0u64..12]}", binary, client: client.clone() }
+    if build_text(t3.platform.join(dir, BUILD_DONE)) != .Some("$version\n") { return .None }
+    let release = std.text.split(version, BUILD_MARK)[0].clone()
+    let id = identify_build(release, t3.platform.join(dir, program), client) ?? return .None
+    if id.version != version { return .None }
+    .Some(id.program_hash)
 }
 
-fn is_complete(base: str, version: str) -> bool needs { std.sys.Fs } {
-    let done = std.sys.Fs.read_text(t3.platform.join(t3.platform.join(versions_dir(base), version), ".install-complete")) ?? return false
-    done.trim() == version && (std.sys.Fs.exists(build_entry(base, version)) ?? false)
+fn installed_program(base: str, version: str) -> Option<str> needs { TaskHost, std.sys.Fs } {
+    if !own_version(version) || !build_root(base) { return .None }
+    verified_program(t3.platform.join(versions_dir(base), version), version)
 }
 
-/// Copies this build into the home, unless it is there. The copy appears whole or not at all.
-fn install_build(base: str, b: Build) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
-    if is_complete(base, b.version) { return }
+fn is_complete(base: str, version: str) -> bool needs { TaskHost, std.sys.Fs } {
+    installed_program(base, version) is .Some(_)
+}
+
+/// Publish only a verified copy. Never remove an existing unverified directory to make room.
+fn install_build(base: str, b: Build) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { Failed } {
+    if !own_version(b.version) || !build_root(base) { fail Failed { message: "Invalid Bloodcode build or runtime directory." } }
     let dir = t3.platform.join(versions_dir(base), b.version)
+    if std.sys.Fs.exists(dir) ?? true {
+        if is_complete(base, b.version) { return }
+        fail Failed { message: "Cannot verify the existing build in $dir. Move it aside before reinstalling." }
+    }
     let staged = t3.platform.join(versions_dir(base), ".staging-blood-${t3.config.uuid()}")
     try {
-        std.sys.Fs.make_dir_all(staged)?
+        std.sys.Fs.create_dir_mode(staged, 0o700)?
+        errdefer { let _ = try std.sys.Fs.remove_tree(staged) }
         let _ = std.sys.Fs.copy_file(b.binary, t3.platform.join(staged, t3.platform.program_name(wire.COMMAND)))?
         if b.client is .Some(client) {
             let to = t3.platform.join(staged, "client")
+            wire.private_dir(to)?
             for f in files_below(client)? {
-                let path = t3.platform.join(to, f)
-                std.sys.Fs.make_dir_all(t3.platform.parent(path) ?? to.clone())?
-                let _ = std.sys.Fs.copy_file(t3.platform.join(client, f), path)?
+                let parts = std.text.split(f, "/")
+                let folder = to.clone()
+                for i in 0..(parts.len() - 1) {
+                    folder = t3.platform.join(folder, parts[i])
+                    wire.private_dir(folder)?
+                }
+                let _ = std.sys.Fs.copy_file(t3.platform.join(client, f), t3.platform.join(to, f))?
             }
         }
-        std.sys.Fs.write_durable(t3.platform.join(staged, ".install-complete"), std.bytes.of_str("${b.version}\n"), .Ordered)?
-        // An incomplete one of ours is left from an interrupted copy.
-        if std.sys.Fs.exists(dir)? { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.write_durable(t3.platform.join(staged, BUILD_DONE), std.bytes.of_str("${b.version}\n"), .Ordered)?
+        if verified_program(staged, b.version) is .None { fail std.sys.io(.Invalid, staged) }
         std.sys.Fs.rename(staged, dir)?
-    } catch { e => {
-        let _ = try std.sys.Fs.remove_tree(staged)
-        fail Failed { message: "Cannot copy this build to $dir: ${describe(e)}" }
-    } }
+    } catch { e => fail Failed { message: "Cannot copy this build to $dir: ${describe(e)}" } }
 }
 
-/// Removes earlier builds of ours. The original's runtimes are not ours to remove.
-fn prune_builds(base: str, keep: str, running: str) needs { std.sys.Fs } {
+/// Removes verified earlier builds of ours. Leave other programs and unverified trees alone.
+fn prune_builds(base: str, keep: str, running: str) needs { TaskHost, std.sys.Fs } {
+    if !build_root(base) { return }
     let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(versions_dir(base))
     for e in found ?? [] {
         let dir = t3.platform.join(versions_dir(base), e.name)
@@ -117,18 +141,28 @@ fn prune_builds(base: str, keep: str, running: str) needs { std.sys.Fs } {
 /// across builds.
 fn launcher_dir(base: str) -> str { t3.platform.join(base, "runtime/launcher-blood") }
 
-fn launcher_is(base: str, version: str) -> bool needs { std.sys.Fs } {
-    let said = std.sys.Fs.read_text(t3.platform.join(launcher_dir(base), ".install-complete")) ?? return false
-    said.trim() == version && (std.sys.Fs.exists(t3.platform.join(launcher_dir(base), wire.COMMAND)) ?? false)
+fn launcher_is(base: str, version: str) -> bool needs { TaskHost, std.sys.Fs } {
+    let dir = launcher_dir(base)
+    let wanted = installed_program(base, version) ?? return false
+    if !owned_build_dir(dir) || build_text(t3.platform.join(dir, BUILD_DONE)) != .Some("$version\n") { return false }
+    (build_hash(t3.platform.join(dir, wire.COMMAND), true) ?? "") == wanted
 }
 
-fn publish_launcher(base: str, version: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+fn publish_launcher(base: str, version: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let dir = launcher_dir(base)
-    std.sys.Fs.make_dir_all(dir)?
+    let wanted = installed_program(base, version) ?? fail std.sys.io(.Invalid, dir)
+    TaskHost.check_owned_dir(dir)?
+    wire.private_dir(dir)?
+    let program = t3.platform.join(dir, wire.COMMAND)
+    let marker = t3.platform.join(dir, BUILD_DONE)
+    TaskHost.check_owned_file(program)?
+    TaskHost.check_owned_file(marker)?
     let staged = t3.platform.join(dir, ".new-${t3.config.uuid()}")
     let _ = std.sys.Fs.copy_file(build_entry(base, version), staged)?
-    std.sys.Fs.rename(staged, t3.platform.join(dir, wire.COMMAND))?
-    std.sys.Fs.write_durable(t3.platform.join(dir, ".install-complete"), std.bytes.of_str("$version\n"), .Ordered)?
+    errdefer { let _ = try std.sys.Fs.remove(staged) }
+    if build_hash(staged, true)? != wanted { fail std.sys.io(.Invalid, staged) }
+    std.sys.Fs.rename(staged, program)?
+    std.sys.Fs.write_durable(marker, std.bytes.of_str("$version\n"), .Ordered)?
 }
 
 /// `major.minor.patch-pre+build` as numbers and words that compare.

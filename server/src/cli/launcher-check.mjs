@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { check, finish, root, start, stop, until } from "../../../relay/check/stand.mjs";
+import { stageServiceBuild } from "../../../tools/test-server.mjs";
 
 if (process.platform === "win32") throw new Error("On Windows use tools/platforms/service-check.mjs");
 const binary = fs.realpathSync(process.argv[2]);
@@ -34,13 +35,11 @@ fs.writeFileSync(path.join(base, "service.env"), [
 ].join("\n"), { mode: 0o600 });
 
 const writeState = (version) => fs.writeFileSync(path.join(runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: version }), { mode: 0o600 });
-async function selected(version, page) {
-  const dir = path.join(runtime, "versions", version);
-  const program = path.join(dir, "bloodcode");
-  fs.mkdirSync(path.join(dir, "client"), { recursive: true });
-  fs.copyFileSync(binary, program);
-  fs.writeFileSync(path.join(dir, "client", "index.html"), page);
-  fs.writeFileSync(path.join(dir, ".install-complete"), version + "\n");
+async function selected(release, page) {
+  const client = path.join(root, "client");
+  fs.mkdirSync(client, { recursive: true });
+  fs.writeFileSync(path.join(client, "index.html"), page);
+  const { version, program } = stageServiceBuild(runtime, release, binary, client);
   writeState(version);
   const launcher = start(program, ["__service-launcher"], env);
   try {
@@ -61,8 +60,8 @@ async function selected(version, page) {
   } finally { await stop(launcher); }
   check("stopping the launcher ends the child cleanly", launcher.exitCode === 0 && !fs.existsSync(record));
 }
-await selected("0.0.1+blood.first", "first page");
-await selected("0.0.2+blood.second", "second page");
+await selected("0.0.1", "first page");
+await selected("0.0.2", "second page");
 writeState("0.0.3");
 const unrecognized = start(binary, ["__service-launcher"], env);
 check("an unrelated version cannot launch", !!await until(() => unrecognized.exitCode === 1) && !fs.existsSync(record));

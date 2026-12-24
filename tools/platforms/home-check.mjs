@@ -1,9 +1,9 @@
 // Probe the CLI in an artificial user folder. No service is installed and no link points outside it.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 
 const binary = realpathSync(process.argv[2]);
 const root = mkdtempSync(join(tmpdir(), "bloodcode-home-test-"));
@@ -29,21 +29,41 @@ try {
   };
   blocked(["status", "--base-dir", theirs]);
   blocked(["relay", "prepare"], join(alias, "new"));
+  // Resolving this after following the link would select the test user's .t3.
+  // Lexically dropping ".." first would select a different tree under root.
+  const ambiguous = [alias, "..", ".t3", "new"].join(sep);
+  blocked(["relay", "prepare", "--base-dir", ambiguous]);
+  blocked(["serve"], ambiguous);
+  assert.equal(existsSync(join(root, ".t3")), false);
+  assert.deepEqual(readdirSync(theirs), ["userdata"]);
   link(theirs, ours);
   for (const command of [["serve"], ["status"], ["doctor"], ["pair"], ["relay", "prepare"]]) blocked(command);
   unlinkSync(ours);
-  mkdirSync(ours);
+  mkdirSync(ours, { mode: 0o700 });
   const state = join(ours, "userdata");
   link(data, state);
   blocked(["relay", "prepare"]);
   blocked(["serve"]);
   unlinkSync(state);
-  mkdirSync(join(state, "secrets"), { recursive: true });
-  mkdirSync(join(state, "logs"));
+  mkdirSync(join(state, "secrets"), { recursive: true, mode: 0o700 });
+  mkdirSync(join(state, "logs"), { mode: 0o700 });
+  const runtime = join(ours, "runtime");
+  mkdirSync(runtime, { mode: 0o700 });
+  if (process.platform !== "win32") {
+    for (const dir of [ours, state, join(state, "secrets"), runtime]) {
+      for (const mode of [0o720, 0o702]) {
+        chmodSync(dir, mode);
+        blocked(["relay", "prepare"]);
+        assert.equal(lstatSync(dir).mode & 0o777, mode, "the guard changed an existing folder");
+      }
+      chmodSync(dir, 0o700);
+    }
+  }
   const outside = join(root, "another-file");
   writeFileSync(outside, Buffer.alloc(32, 1), { mode: 0o600 });
   for (const file of [
-    "server-owner.sqlite", "secrets/server-signing-key.bin",
+    "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "statev2.sqlite-journal",
+    "server-owner.sqlite", "secrets/server-signing-key.bin", "../runtime/.restart-pending",
     "secrets/bloodcode-machine-key.bin", "secrets/bloodcode-relay-link.bin",
     "logs/boot-service.log", "logs/boot-service.log.1",
   ]) {
@@ -54,7 +74,16 @@ try {
     blocked(["__service-launcher"], ours);
     assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
     unlinkSync(path);
+    linkSync(outside, path);
+    blocked(["relay", "prepare"]);
+    blocked(["__service-launcher"]);
+    assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
+    unlinkSync(path);
   }
+  const dynamic = join(state, "secrets", "synthetic-provider.bin");
+  linkSync(outside, dynamic);
+  blocked(["relay", "prepare"]);
+  unlinkSync(dynamic);
   rmSync(ours, { recursive: true });
   const result = run(["relay", "prepare", "--json"]);
   assert.equal(result.status, 0, "preparation in a linked user folder failed");
@@ -63,7 +92,7 @@ try {
     for (const dir of [ours, state, join(state, "secrets")]) assert.equal(lstatSync(dir).mode & 0o777, 0o700);
   }
   assert.deepEqual(readdirSync(data), []);
-  console.log("ok  CLI refuses linked homes, data directories, T3 and its aliases, and creates 0700 directories under a linked user folder");
+  console.log("ok  CLI rejects aliases, linked files and unsafe homes, and creates private directories under a linked parent");
 } finally {
   rmSync(root, { recursive: true, force: true });
 }
