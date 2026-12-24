@@ -1,0 +1,543 @@
+/// Signing in to a provider and out of it, for one instance. The provider's own program does it, in
+/// the instance's own home: Codex's app-server, and `claude auth`. This server only shows the page
+/// they name and passes on what the person types: it never reads, keeps or logs a credential.
+namespace t3.provider
+
+const SIGN_IN_MS: i64 = 300_000
+const SIGN_STEP_NS: u64 = 30_000_000_000
+const CODEX_METHODS: str = r#"[{"id":"chatgpt","name":"ChatGPT account","description":null,"type":"agent"},{"id":"apiKey","name":"API key","description":null,"type":"credentials"}]"#
+const CLAUDE_METHODS: str = r#"[{"id":"claudeai","name":"Claude subscription","description":"Use a Claude Pro, Max, Team, or Enterprise plan.","type":"agent"},{"id":"console","name":"Anthropic Console","description":"Use API usage billing from an Anthropic Console account.","type":"agent"},{"id":"sso","name":"Single sign-on","description":"Use your organization's SSO.","type":"agent"}]"#
+const EXPIRED: str = "Sign-in expired. Start again."
+
+/// The last sign-in of an instance, or none yet. `key` names the home: instances that share one
+/// share the sign-in.
+@derive(Eq, Show)
+struct Flow {
+    instance: str
+    driver: str
+    key: str
+    id: str = ""
+    /// The connection that began it. Only that one sees the page and the code; when it is gone, whoever looks next.
+    owner: Option<u64> = .None
+    phase: str = "idle"
+    message: Option<str> = .None
+    until_ms: i64 = 0
+    /// Raw JSON of what the person has to do, and its address.
+    interaction: str = "null"
+    url: str = ""
+    /// `code` or `apiKey` while it waits for one, and what was given until the program has it.
+    takes: str = ""
+    given: Option<str> = .None
+    /// A program of this sign-in or sign-out still runs.
+    busy: bool = false
+    was_out: bool = false
+}
+
+struct SignDesk { flows: Vec<Flow> = [], watchers: Vec<(t3.core.Target, str)> = [] }
+
+/// `to` waits for a sign-out to end. Without an instance it asks for T3 Code's accounts, and `here`
+/// whether to look at them: only this thread can tell whose a file is.
+@derive(Eq, Show)
+struct SignJob { instance: str, flow: str = "", method: str = "", here: bool = false, to: Option<t3.core.Target> = .None }
+
+/// The way to sign-ins, for any thread.
+pub struct SignIns { desk: std.sync.Shared<std.sync.Mutex<SignDesk>>, jobs: std.sync.Sink<SignJob> }
+
+fn SignIns.new(jobs: std.sync.Channel<SignJob>) -> SignIns { SignIns { desk: std.sync.Shared.new_mutex(SignDesk {}), jobs: jobs.sink() } }
+fn SignIns.share(s: SignIns) -> SignIns { SignIns { desk: s.desk.share(), jobs: s.jobs.share() } }
+fn SignIns.release(move s: SignIns) {
+    let SignIns { desk, jobs } = move s
+    desk.release_mutex()
+    jobs.release()
+}
+
+/// What `conn` may know of it, as the original's `ProviderAuthState`.
+fn Flow.json(f: Flow, conn: u64) -> str {
+    let mine = f.owner is .None || f.owner == .Some(conn)
+    let active = f.phase == "starting" || f.phase == "waiting" || f.phase == "verifying"
+    let o = t3.provider.js.Obj.new()
+    o.text("instanceId", f.instance)
+    o.text("phase", f.phase)
+    o.raw("flowId", if mine && !f.id.is_empty() { t3.provider.js.q(f.id) } else { "null" })
+    o.raw("authorizationUrl", if mine && !f.url.is_empty() { t3.provider.js.q(f.url) } else { "null" })
+    o.raw("expiresAt", if mine && active { t3.provider.js.q(iso_at(f.until_ms)) } else { "null" })
+    let message: Option<str> = if !mine && active { .Some("Sign-in is in progress in another client.") } else { f.message.clone() }
+    o.raw("message", if message is .Some(m) { t3.provider.js.q(m) } else { "null" })
+    o.raw("methods", if f.driver == "codex" { CODEX_METHODS } else { CLAUDE_METHODS })
+    o.raw("interaction", if mine { f.interaction.clone() } else { "null" })
+    o.text("credentialOwner", "provider")
+    o.done()
+}
+
+fn SignDesk.at(d: SignDesk, instance: str) -> Option<u64> {
+    for i in 0..d.flows.len() { if d.flows[i].instance == instance { return .Some(i) } }
+    .None
+}
+
+/// The place of the instance's flow. A home that changed is another sign-in.
+fn SignDesk.place(mut d: SignDesk, i: Instance, key: str) -> u64 {
+    if d.at(i.id) is .Some(at) {
+        if d.flows[at].key != key && !d.flows[at].busy { d.flows[at] = Flow { instance: i.id.clone(), driver: i.driver.clone(), key: key.clone() } }
+        return at
+    }
+    d.flows.push(Flow { instance: i.id.clone(), driver: i.driver.clone(), key: key.clone() })
+    d.flows.len() - 1
+}
+
+fn SignDesk.tell(d: SignDesk, at: u64, out: std.sync.Sink<t3.core.Frame>) {
+    for (to, instance) in d.watchers {
+        if instance == d.flows[at].instance { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${d.flows[at].json(to.conn)}]") }) }
+    }
+}
+
+/// Changes a flow that still counts, and tells who watches. False once it was cancelled or replaced.
+fn SignIns.change(s: SignIns, job: SignJob, out: std.sync.Sink<t3.core.Frame>, edit: |mut Flow| -> ()) -> bool {
+    s.desk.with_mutex({ mut d =>
+        let at = d.at(job.instance) ?? return false
+        if d.flows[at].id != job.flow || d.flows[at].phase == "cancelled" { return false }
+        edit(mut d.flows[at])
+        d.tell(at, out)
+        true
+    })
+}
+
+fn SignIns.is_on(s: SignIns, job: SignJob) -> bool {
+    s.desk.with_mutex({ mut d => if d.at(job.instance) is .Some(at) { d.flows[at].id == job.flow && d.flows[at].phase != "cancelled" } else { false } })
+}
+
+/// Takes what the person typed, once.
+fn SignIns.given(s: SignIns, job: SignJob) -> Option<str> {
+    s.desk.with_mutex({ mut d =>
+        let at = d.at(job.instance) ?? return .None
+        if d.flows[at].id != job.flow { return .None }
+        std.mem.replace(mut d.flows[at].given, .None)
+    })
+}
+
+/// Somebody signed in some other way since, so an attempt that failed says nothing any more.
+fn SignIns.noticed(s: SignIns, list: Vec<Listed>, out: std.sync.Sink<t3.core.Frame>) {
+    s.desk.with_mutex({ mut d =>
+        for p in list {
+            let at = d.at(p.id) ?? continue
+            let f = d.flows[at]
+            if f.busy || !f.was_out || !(f.phase == "failed" || f.phase == "cancelled") || !p.text.contains("\"auth\":{\"status\":\"authenticated\"") { continue }
+            d.flows[at] = Flow { instance: f.instance.clone(), driver: f.driver.clone(), key: f.key.clone() }
+            d.tell(at, out)
+        }
+    })
+}
+
+fn SignIns.left(s: SignIns, to: t3.core.Target) {
+    s.desk.with_mutex({ mut d =>
+        d.watchers.retain({ w => w.0.conn != to.conn || (!to.request.is_empty() && w.0.request != to.request) })
+        if to.request.is_empty() { for i in 0..d.flows.len() { if d.flows[i].owner == .Some(to.conn) { d.flows[i].owner = .None } } }
+    })
+}
+
+fn sign_key(i: Instance, around: Surroundings) -> str { "${i.driver}:${default_home(i, around)}" }
+
+fn has_blank(s: str) -> bool {
+    for c in s.chars() { if c <= ' ' { return true } }
+    false
+}
+
+/// A code as claude.ai shows it: one word.
+fn is_code(s: str) -> bool { !s.is_empty() && s.len() <= 4096 && !has_blank(s) }
+
+/// Answers `provider.auth.*`.
+fn Registry.sign(r: Registry, call: str, v: std.json.Value, id: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let found: Option<Instance> = .None
+    for i in load_instances(r.home, r.around.user_home) { if i.id == id { found = .Some(i.clone()) } }
+    let .Some(i) = found else { return setup_error(id, call, "This provider instance is no longer available.") }
+    if i.driver != "codex" && i.driver != "claudeAgent" { return setup_error(id, call, "This provider does not support sign-in here.") }
+    let key = sign_key(i, r.around)
+    let out_now = r.listed().any({ p => p.id == id && p.text.contains("\"auth\":{\"status\":\"unauthenticated\"") })
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let flow = t3.config.uuid()
+    let job: Option<SignJob> = .None
+    let reply = r.signs.desk.with_mutex({ mut d =>
+        let at = d.place(i, key)
+        let f = d.flows[at].clone()
+        let mine = f.owner is .None || f.owner == .Some(to.conn)
+        let active = f.phase == "starting" || f.phase == "waiting" || f.phase == "verifying"
+        match call {
+            "subscribe" => {
+                d.watchers.push((to.clone(), id.clone()))
+                if active && f.owner is .None { d.flows[at].owner = .Some(to.conn) }
+                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${d.flows[at].json(to.conn)}]") })
+                return .Streaming
+            }
+            "start" | "logout" => {
+                if call == "start" && active && f.busy && f.owner == .Some(to.conn) { return .Value(f.json(to.conn)) }
+                if f.busy { return setup_error(id, call, "Provider setup is already in progress.") }
+                if d.flows.any({ o => o.busy && o.key == key }) { return setup_error(id, call, "Another provider instance is changing this shared sign-in. Finish or cancel it first.") }
+                if call == "logout" {
+                    d.flows[at].busy = true
+                    d.flows[at].id = flow.clone()
+                    job = .Some(SignJob { instance: id.clone(), flow: flow.clone(), to: .Some(to.clone()) })
+                    return .Streaming
+                }
+                let method = t3.provider.js.word(v, "methodId") ?? if i.driver == "codex" { "chatgpt" } else { "claudeai" }
+                if !["chatgpt", "apiKey"].any({ m => m == method }) == (i.driver == "codex") || (i.driver == "claudeAgent" && !["claudeai", "console", "sso"].any({ m => m == method })) { return setup_error(id, call, "The provider did not advertise this sign-in method.") }
+                d.flows[at] = Flow { instance: id.clone(), driver: i.driver.clone(), key: key.clone(), id: flow.clone(), owner: .Some(to.conn), phase: "starting", message: .Some("Starting sign-in."), until_ms: now + SIGN_IN_MS, busy: true, was_out: out_now }
+                job = .Some(SignJob { instance: id.clone(), flow: flow.clone(), method, here: t3.provider.js.text(v, "callbackMode") == "server" })
+            }
+            "respond" | "complete" | "cancel" => {
+                if !active || !f.busy || !mine || f.id != t3.provider.js.text(v, "flowId") || now >= f.until_ms { return setup_error(id, call, "This sign-in is no longer active in this client.") }
+                if call == "cancel" {
+                    d.flows[at] = Flow { phase: "cancelled", message: .Some("Sign-in cancelled."), interaction: "null", url: "", takes: "", given: .None, ..f }
+                } else {
+                    let said = if call == "complete" { t3.provider.js.text(v, "callbackUrl") } else { t3.provider.js.text(t3.provider.js.sub(t3.provider.js.sub(v, "response"), "values"), "apiKey") }
+                    said = said.trim()
+                    if f.takes != (if call == "complete" { "code" } else { "apiKey" }) { return setup_error(id, call, if call == "complete" && f.driver == "claudeAgent" && f.phase == "verifying" { "A code was already sent. Start sign-in again to retry." } else if call == "complete" { "This sign-in does not accept a redirect URL." } else { "This sign-in interaction is no longer available." }) }
+                    if call == "complete" && !is_code(said) { return setup_error(id, call, "Paste the code that claude.ai shows, then try again.") }
+                    if call == "respond" && (said.is_empty() || said.len() > 4096) { return setup_error(id, call, "Enter an OpenAI API key.") }
+                    d.flows[at] = Flow { given: .Some(said), phase: "verifying", message: .Some("Checking provider sign-in."), interaction: "null", url: "", takes: "", ..f }
+                }
+            }
+            _ => return setup_error(id, call, "This provider does not support removing saved sign-in methods.")
+        }
+        d.tell(at, out)
+        .Value(d.flows[at].json(to.conn))
+    })
+    if job is .Some(j) { let _ = r.signs.jobs.send(j) }
+    reply
+}
+
+/// Signs in and out until `jobs` closes. Each takes as long as the person does, so each has a thread.
+fn run_sign_ins(r: Registry, host: Host, jobs: std.sync.Channel<SignJob>, out: std.sync.Sink<t3.core.Frame>) needs { std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.tasks.Tasks } {
+    let next: std.sync.Channel<SignJob> = std.sync.Channel.unbounded()
+    let give = next.sink()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        while (try jobs.recv()) is .Ok(j) {
+            if j.instance.is_empty() {
+                let found = t3.config.other_accounts(wire.Paths.under(host.home), host.around.user_home, j.here)
+                if j.to is .Some(to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, found.json()) }) }
+                continue
+            }
+            let _ = give.send(j)
+            workers.push_linear(fork { if (try next.recv()) is .Ok(mine) { sign_one(r, host, mine, out) } })
+        }
+        for w in move workers { w.join_ok() }
+    }
+    give.release()
+    next.release()
+}
+
+fn sign_one(r: Registry, host: Host, job: SignJob, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let wrong = sign_with(r, host, job, out)
+    // Whatever became of it, the program may have changed the account.
+    r.refresh()
+    r.signs.desk.with_mutex({ mut d =>
+        let at = d.at(job.instance) ?? return
+        if d.flows[at].id != job.flow { return }
+        d.flows[at].busy = false
+        d.flows[at].given = .None
+        if d.flows[at].phase == "cancelled" { return }
+        let old = d.flows[at].clone()
+        let done = if job.to is .Some(_) { "Signed out of ${if old.driver == "codex" { "Codex" } else { "Claude Code" }}." } else { "Sign-in complete." }
+        d.flows[at] = Flow {
+            instance: old.instance.clone(), driver: old.driver.clone(), key: old.key.clone(), id: old.id.clone(), was_out: old.was_out
+            phase: if wrong is .Some(_) { "failed" } else if job.to is .Some(_) { "idle" } else { "succeeded" }, message: .Some(wrong.clone() ?? done)
+        }
+        d.tell(at, out)
+        if job.to is .Some(to) {
+            let text = match wrong { .Some(why) => if setup_error(job.instance, "logout", why) is .Fail(e) { wire.rpc.failure(to.request, e) } else { "" }, .None => wire.rpc.success(to.request, d.flows[at].json(to.conn)) }
+            let _ = out.send(t3.core.Frame { to: to.clone(), text })
+        }
+    })
+}
+
+/// Why it did not work, or nothing.
+fn sign_with(r: Registry, host: Host, job: SignJob, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let all = load_instances(host.home, host.around.user_home)
+    let found: Option<Instance> = .None
+    for i in all { if i.id == job.instance { found = .Some(i.clone()) } }
+    let .Some(i) = found else { return .Some("This provider instance is no longer available.") }
+    if i.credential_error() is .Some(why) { return .Some(why) }
+    let name = if i.driver == "codex" { "Codex" } else { "Claude Code" }
+    let .Some(program) = find_binary(i.binary, host.around.path) else { return .Some("$name is not installed. Install $name, then sign in.") }
+    let key = sign_key(i, host.around)
+    let sharing: Vec<str> = []
+    for x in all { if sign_key(x, host.around) == key { sharing.push(x.id.clone()) } }
+    // An agent keeps the account it started with, so none may go on under the old one.
+    host.stop_instances(sharing)
+    if !i.home.is_empty() { if (try std.sys.Fs.make_dir_all(i.home)).is_err() { return .Some("The folder ${i.home} could not be made.") } }
+    let env = instance_env(i, host.around, host.home)
+    if i.driver == "claudeAgent" { return if job.to is .Some(_) { claude_logout(program, env, host) } else { claude_login(r, host, job, program, env, out) } }
+    let args: Vec<str> = ["app-server"]
+    args.append_cloned(i.launch_args)
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let cmd = t3.platform.command_of(program, args, env)
+    cmd.cwd = host.around.user_home.clone()
+    match (try std.sys.spawn_io(cmd, opts)) {
+        .Err(_) => .Some("Could not start Codex. Try again.")
+        .Ok(child) => {
+            guard_add(host.guard, child.pid())
+            let pid = child.pid()
+            let wrong = codex_sign(r, host, job, mut child, out)
+            child.close_stdin()
+            let _ = try child.wait_within(1_000_000_000)
+            child.abort()
+            guard_drop(host.guard, pid)
+            wrong
+        }
+    }
+}
+
+/// The messages a program sent within a moment. Nothing once it is over.
+fn said_now(mut child: std.sys.IoChild, mut rest: std.bytes.Bytes) -> Option<Vec<str>> needs { std.sys.Process, std.sys.Clock } {
+    match (try child.read_stdout_within(mut rest, 100_000_000)) {
+        .Ok(n) => if n == 0 { return .None }
+        .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { return .None }
+    }
+    let lines: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(rest.view_of(), at, rest.len(), '\n')
+        if end >= rest.len() { break }
+        lines.push(std.text.from_utf8_lossy(rest.view_of()[at..end]))
+        at = end + 1
+    }
+    drop_front(mut rest, at)
+    if rest.len() > 1_048_576 { .None } else { .Some(lines) }
+}
+
+/// The answer to request `id`.
+fn sign_reply(host: Host, mut child: std.sys.IoChild, mut rest: std.bytes.Bytes, id: i64, mut news: Vec<std.json.Value>) -> Result<std.json.Value, str> needs { std.sys.Process, std.sys.Clock } {
+    let until = std.sys.Clock.now() + SIGN_STEP_NS
+    let found: Option<std.json.Value> = .None
+    while found is .None && std.sys.Clock.now() < until && !host.is_closing() {
+        let lines = said_now(mut child, mut rest) ?? return .Err("")
+        for line in lines {
+            let v = t3.provider.js.parse(line) ?? continue
+            if t3.provider.js.has(v, "method") { news.push(v) } else if t3.provider.js.int(v, "id") == .Some(id) { found = .Some(v) }
+        }
+    }
+    let .Some(v) = found else { return .Err("") }
+    if t3.provider.js.has(v, "error") { .Err(t3.provider.js.text(t3.provider.js.sub(v, "error"), "message")) } else { .Ok(t3.provider.js.sub(v, "result")) }
+}
+
+const NO_CHATGPT: str = "Codex could not finish ChatGPT sign-in. Start again."
+
+fn chatgpt_problem(said: str) -> str {
+    let low = std.text.ascii_lower_str(said)
+    if low.contains("device code login is not enabled") || low.contains("device code request failed with status 403") || low.contains("device code request failed with status 404") {
+        "ChatGPT refused device code sign-in. Turn on device code sign-in for Codex in ChatGPT security settings, or use an API key."
+    } else { NO_CHATGPT }
+}
+
+fn codex_sign(r: Registry, host: Host, job: SignJob, mut child: std.sys.IoChild, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let rest = std.bytes.Bytes.new()
+    let news: Vec<std.json.Value> = []
+    let until = std.sys.Clock.now() + SIGN_IN_MS.to_u64() * 1_000_000
+    let _ = try child.write_all("{\"id\":1,\"method\":\"initialize\",\"params\":$CODEX_INITIALIZE}\n{\"method\":\"initialized\"}\n")
+    if sign_reply(host, mut child, mut rest, 1, mut news) is .Err(_) { return .Some("Could not start Codex. Try again.") }
+    if job.to is .Some(_) {
+        let _ = try child.write_all("{\"id\":2,\"method\":\"account/logout\"}\n")
+        return if sign_reply(host, mut child, mut rest, 2, mut news) is .Ok(_) { .None } else { .Some("Codex could not sign out. Try again.") }
+    }
+    if job.method == "apiKey" {
+        r.signs.change(job, out, |mut f| {
+            f.phase = "waiting"
+            f.message = .Some("Complete sign-in to continue.")
+            f.interaction = r#"{"type":"credentials","id":"apiKey","fields":[{"name":"apiKey","label":"OpenAI API key","secret":true}]}"#
+            f.takes = "apiKey"
+        })
+        let typed: Option<str> = .None
+        while typed is .None {
+            if !r.signs.is_on(job) || host.is_closing() { return .None }
+            if std.sys.Clock.now() >= until { return .Some(EXPIRED) }
+            if said_now(mut child, mut rest) is .None { return .Some("Codex stopped before sign-in finished. Start again.") }
+            typed = r.signs.given(job)
+        }
+        let _ = try child.write_all("{\"id\":2,\"method\":\"account/login/start\",\"params\":{\"type\":\"apiKey\",\"apiKey\":${t3.provider.js.q(typed ?? "")}}}\n")
+        // What Codex says of it could hold the key.
+        if sign_reply(host, mut child, mut rest, 2, mut news) is .Err(_) { return .Some("Codex did not accept the API key.") }
+        return codex_confirm(host, mut child, mut rest)
+    }
+    let _ = try child.write_all("{\"id\":2,\"method\":\"account/login/start\",\"params\":{\"type\":\"${if job.here { "chatgpt" } else { "chatgptDeviceCode" }}\"}}\n")
+    let started = match sign_reply(host, mut child, mut rest, 2, mut news) { .Ok(v) => v, .Err(why) => return .Some(chatgpt_problem(why)) }
+    let login = t3.provider.js.text(started, "loginId")
+    let url = t3.provider.js.text(started, if job.here { "authUrl" } else { "verificationUrl" })
+    let code = t3.provider.js.text(started, "userCode").trim()
+    if !(url.starts_with("https://") || url.starts_with("http://")) || url.len() > 16384 || has_blank(url) { return .Some("Codex returned an invalid sign-in link.") }
+    if !job.here && (code.is_empty() || code.len() > 256) { return .Some("Codex returned an invalid device code.") }
+    let page = t3.provider.js.q(url)
+    r.signs.change(job, out, |mut f| {
+        f.phase = "waiting"
+        f.message = .Some("Complete sign-in to continue.")
+        f.url = url.clone()
+        f.interaction = if job.here { "{\"type\":\"browser\",\"id\":\"browser\",\"url\":$page,\"requiresConsent\":false,\"acceptsCallback\":false}" } else { "{\"type\":\"deviceCode\",\"id\":\"deviceCode\",\"url\":$page,\"userCode\":${t3.provider.js.q(code)}}" }
+    })
+    loop {
+        for n in news {
+            let p = t3.provider.js.sub(n, "params")
+            if t3.provider.js.text(n, "method") != "account/login/completed" || t3.provider.js.text(p, "loginId") != login { continue }
+            if !t3.provider.js.flag(p, "success") { return .Some(chatgpt_problem(t3.provider.js.text(p, "error"))) }
+            r.signs.change(job, out, verifying)
+            return codex_confirm(host, mut child, mut rest)
+        }
+        news.clear()
+        let late = std.sys.Clock.now() >= until
+        if late || !r.signs.is_on(job) || host.is_closing() {
+            let _ = try child.write_all("{\"id\":4,\"method\":\"account/login/cancel\",\"params\":{\"loginId\":${t3.provider.js.q(login)}}}\n")
+            let _ = sign_reply(host, mut child, mut rest, 4, mut news)
+            return if late { .Some(EXPIRED) } else { .None }
+        }
+        let lines = said_now(mut child, mut rest) ?? return .Some("Codex stopped before sign-in finished. Start again.")
+        for line in lines { if t3.provider.js.parse(line) is .Some(v) { news.push(v) } }
+    }
+}
+
+fn verifying(mut f: Flow) {
+    f.phase = "verifying"
+    f.message = .Some("Checking provider sign-in.")
+    f.interaction = "null"
+    f.url = ""
+    f.takes = ""
+}
+
+fn codex_confirm(host: Host, mut child: std.sys.IoChild, mut rest: std.bytes.Bytes) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let _ = try child.write_all("{\"id\":3,\"method\":\"account/read\",\"params\":{\"refreshToken\":false}}\n")
+    let news: Vec<std.json.Value> = []
+    match sign_reply(host, mut child, mut rest, 3, mut news) {
+        .Err(_) => .Some("Codex could not confirm the sign-in. Try again.")
+        .Ok(v) => if t3.provider.js.sub(v, "account").is_null() { .Some("Codex did not report a signed-in account. Start again.") } else { .None }
+    }
+}
+
+/// An address the CLI printed or opened, when it is one of Claude's sign-in pages.
+fn claude_page(text: str) -> Option<str> {
+    let s = text.trim()
+    if s.len() > 16384 || !s.starts_with("https://") || has_blank(s) { return .None }
+    let u: Option<std.url.Url> = try std.url.parse(s)
+    let url = u ?? return .None
+    let rest = s[8..s.len()]
+    let end = rest.find("/") ?? rest.find("?") ?? rest.len()
+    if rest[0..end].contains("@") || rest[0..end].contains("\\") { return .None }
+    let host = std.text.ascii_lower_str(url.host)
+    if ["claude.ai", "claude.com", "anthropic.com"].any({ h => host == h || host.ends_with(".$h") }) { .Some(s.clone()) } else { .None }
+}
+
+/// The text without what colours it in a terminal.
+fn plain_text(s: str) -> str {
+    let out = ""
+    let state: u64 = 0
+    for c in s.chars() {
+        match state {
+            0 => if c == '\x1b' { state = 1 } else { out.push_scalar(c) }
+            1 => state = if c == '[' { 2 } else if c == ']' { 3 } else { 0 }
+            2 => if c >= '@' && c <= '~' { state = 0 }
+            3 => if c == '\x07' { state = 0 } else if c == '\x1b' { state = 4 }
+            _ => state = 0
+        }
+    }
+    out
+}
+
+fn printed_page(line: str) -> Option<str> {
+    let text = plain_text(line)
+    let at = text.find("https://") ?? return .None
+    let word = text[at..text.len()].split_whitespace()[0].clone()
+    while word.len() > 0 && ".,;:!?)>]\"'".contains(word[word.len() - 1..word.len()]) { word = word[0..word.len() - 1].clone() }
+    claude_page(word)
+}
+
+/// Whether the page sends the browser back to a program on this machine, instead of showing a code.
+fn returns_here(page: str) -> bool {
+    let u: Option<std.url.Url> = try std.url.parse(page)
+    let url = u ?? return false
+    let back: Option<str> = try std.url.query_param(url.query ?? "", "redirect_uri")
+    let to = back ?? return false
+    let b: Option<std.url.Url> = try std.url.parse(to)
+    let there = b ?? return false
+    to.starts_with("http://") && !to.contains("@") && ["localhost", "127.0.0.1", "[::1]", "::1"].any({ h => h == std.text.ascii_lower_str(there.host) })
+}
+
+fn claude_logout(program: str, env: Vec<str>, host: Host) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let until = std.sys.Clock.now() + SIGN_STEP_NS
+    let said = converse_once(program, ["auth", "logout"], env, host.around.user_home, "", || std.sys.Clock.now() >= until || host.is_closing())
+    if said is .Some(s) && s.code == .Some(0) { .None } else { .Some("Could not sign out of Claude Code.") }
+}
+
+fn claude_login(r: Registry, host: Host, job: SignJob, program: str, env: Vec<str>, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let place = t3.platform.join(t3.platform.join(host.home, "caches"), "sign-in-${t3.config.uuid()}")
+    defer { let _ = try std.sys.Fs.remove_tree(place) }
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(t3.platform.join(host.home, "caches"))?; std.sys.Fs.create_dir_mode(place, 0o700)? }
+    if made is .None { return .Some("Could not prepare Claude Code sign-in.") }
+    // Stands in for the browser and notes the page, so that none opens on this machine by itself.
+    // Windows has no such helper that works everywhere: there the page is always the one with a code.
+    let helper = t3.platform.join(place, "browser")
+    let opened = t3.platform.join(place, "url")
+    if !t3.platform.is_windows() {
+        let to = std.text.replace(opened, "'", "'\"'\"'")
+        let wrote: Option<()> = try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(helper), .CreateNew, 0o700)?
+            let text = "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$to.partial' && mv '$to.partial' '$to'\n"
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+        }
+        if wrote is .None { return .Some("Could not prepare Claude Code sign-in.") }
+    }
+    let with_helper = env.filter({ kv => !kv.starts_with("BROWSER=") })
+    with_helper.push("BROWSER=${if t3.platform.is_windows() { "true" } else { helper }}")
+    let cmd = t3.platform.command_of(program, ["auth", "login", "--${job.method}"], with_helper)
+    cmd.cwd = place.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = match (try std.sys.spawn_io(cmd, opts)) { .Ok(c) => move c, .Err(_) => return .Some("Could not start Claude Code sign-in.") }
+    let pid = child.pid()
+    guard_add(host.guard, pid)
+    let ended = claude_talk(r, host, job, mut child, if job.here && !t3.platform.is_windows() { opened } else { "" }, out)
+    child.close_stdin()
+    let code: Option<u8> = if ended is .Some(_) { .None } else { match (try child.wait_within(5_000_000_000)).ok() ?? .None { .Some(.Code { code }) => .Some(code), _ => .None } }
+    child.abort()
+    guard_drop(host.guard, pid)
+    if ended is .Some(why) { return .Some(why) }
+    if !r.signs.is_on(job) || host.is_closing() { return .None }
+    if code != .Some(0) { return .Some("Claude Code could not finish sign-in. Start sign-in again.") }
+    r.signs.change(job, out, verifying)
+    let until = std.sys.Clock.now() + SIGN_STEP_NS
+    let said = converse_once(program, ["auth", "status", "--json"], env, host.around.user_home, "", || std.sys.Clock.now() >= until || host.is_closing())
+    let signed = if said is .Some(s) { s.code == .Some(0) && t3.provider.js.flag(t3.provider.js.parse(s.out) ?? .Null, "loggedIn") } else { false }
+    if signed { .None } else { .Some("Claude Code did not report a signed-in account. Start sign-in again.") }
+}
+
+/// Goes along with `claude auth login` until it ends. `opened` is where the page it opens is noted, for a browser on this machine.
+fn claude_talk(r: Registry, host: Host, job: SignJob, mut child: std.sys.IoChild, opened: str, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let rest = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + SIGN_IN_MS.to_u64() * 1_000_000
+    let printed: Option<(str, u64)> = .None
+    let shown = false
+    loop {
+        if !r.signs.is_on(job) || host.is_closing() { return .None }
+        if std.sys.Clock.now() >= until { return .Some(EXPIRED) }
+        let lines = said_now(mut child, mut rest)
+        // The question for the code ends without a new line, and so may the one with the page.
+        let tail = std.text.from_utf8_lossy(rest.view_of())
+        for line in lines.clone() ?? [] { if printed is .None && printed_page(line) is .Some(page) { printed = .Some((page, std.sys.Clock.now())) } }
+        if printed is .None && lines is .None && printed_page(tail) is .Some(page) { printed = .Some((page, std.sys.Clock.now())) }
+        if !shown {
+            let page: Option<(str, bool)> = .None
+            let noted: Option<str> = if opened.is_empty() { .None } else { try std.sys.Fs.read_text(opened) }
+            if noted is .Some(text) { for l in text.split("\n") { if page is .None && claude_page(l) is .Some(u) { page = .Some((u, !returns_here(u))) } } }
+            // Claude can leave the browser alone, as over SSH: then the page it printed will do.
+            if page is .None && printed is .Some((u, at)) && (opened.is_empty() || std.sys.Clock.now() > at + 1_000_000_000) { page = .Some((u.clone(), true)) }
+            if page is .Some((url, code)) {
+                shown = true
+                r.signs.change(job, out, |mut f| {
+                    f.phase = "waiting"
+                    f.message = .Some("Complete sign-in to continue.")
+                    f.url = url.clone()
+                    f.interaction = "{\"type\":\"browser\",\"id\":${t3.provider.js.q(job.flow)},\"url\":${t3.provider.js.q(url)},\"requiresConsent\":false,\"acceptsCallback\":$code,\"callbackKind\":\"code\"}"
+                    f.takes = if code { "code" } else { "" }
+                })
+            }
+        }
+        if r.signs.given(job) is .Some(code) { let _ = try child.write_all("$code\n") }
+        if lines is .None { return if shown { .None } else { .Some("Claude Code stopped before it showed a sign-in link.") } }
+    }
+}

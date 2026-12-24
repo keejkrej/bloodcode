@@ -32,6 +32,8 @@ fresh test homes. Linux was not tried.
 | Another provider, fresh context, `/compact` | Orchestration's check (`server/schema/driver/check.sh`), with the real Codex program and a stand-in model. |
 | Pull requests and issues on GitHub | See below. |
 | Provider list | Both CLIs' version, sign-in, models, skills and (Codex) usage limits, compared field by field with the official server on the same machine. `server.getConfig`, `server.refreshProviders`, `providerStatuses` events, and `provider.auth.subscribe` / `provider.install.subscribe`, which always say idle. |
+| Several accounts of one provider | Each instance has a home folder, variables, sessions, models and status of its own. `tools/accounts-check.mjs` runs two of each driver with `tools/stand-in-account.mjs` against both servers. |
+| Signing in and out, per instance | The provider's own program does it with the instance's home (`sign_in.blood`): the browser page, a device code, a pasted code or a key given straight to it. The server keeps none of them. `tools/accounts-sign-in.mjs`; no real account was used, and Windows was not tried. |
 | Terminals | One script of 14 calls against both servers gave the same frames, except how output is cut into pieces. |
 | Git | `vcs.*`, `git.*`, `review.*`: status and branch subscriptions, branches, worktrees, pull, commit and push, branch and commit diffs. The replies follow answers recorded from the official server. |
 | Files | `filesystem.*`, `projects.*`, `workspace.*`, in the same way. Nothing outside the workspace is read or written, also not through links. |
@@ -230,7 +232,9 @@ Providers:
   its mark cannot be read.
 - Threads of delegated work report failing MCP servers like any other. In the original they do not.
 - Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
-- Signing in to a provider, and installing or updating one, from T3 Code. Each fails with a typed error.
+- Installing or updating a provider's program from T3 Code. It fails with a typed error.
+- For an account: `shadowHomePath` (such an instance is refused), `autoCompactWindow` and `idleCompaction`, and
+  anything that uses `usageAccess`, which is only kept.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
 - A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that tells it as not delivered.
