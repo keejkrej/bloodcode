@@ -330,6 +330,14 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
     defer std.sync.Channel.release(move chores)
     let errands = std.sync.Channel.unbounded<t3.orch.Errand>()
     defer std.sync.Channel.release(move errands)
+    let bell = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move bell)
+    let way_poller = std.sys.Poll.open()?
+    let way_waker = way_poller.waker(std.sys.Token { raw: relay.WAKER })?
+    defer std.sys.Waker.release(move way_waker)
+    let way_handover = std.sync.Channel.new<std.sys.Poller>(1)
+    defer std.sync.Channel.release(move way_handover)
+    let _ = way_handover.send(move way_poller)
     let frames = std.sync.Channel.unbounded<t3.core.Frame>()
     defer std.sync.Channel.release(move frames)
     let pool = httpd.WorkerPool.new(httpd.WorkerConfig { workers: HTTP_WORKERS, offload: httpd.OffloadOptions { max_in_flight: HTTP_WAITING }, max_response_bytes: t3.web.AREA_RESPONSE_BYTES }) catch {
@@ -343,12 +351,17 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
     let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
     defer t3.provider.Wiring.release(move wiring)
     let workspace = t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, paths.db, around, move Option.Some(orchestration.share()))
-    let areas = t3.rpc.Areas.new(move orchestration, move workspace, t3.connect.Connect.open(paths, environment, answers_locally(o.host), o.desktop, machine.os, machine.arch))
+    let areas = t3.rpc.Areas.new(move orchestration, move workspace, t3.connect.Connect.open(paths, environment, answers_locally(o.host), o.desktop, machine.os, machine.arch), t3.way.Way.open(paths.secrets_dir, bell.sink(), way_waker.share()))
     defer t3.rpc.Areas.release(move areas)
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
     // Nothing after this line may fail: the listener and the database would stay open.
     let (db, token) = open_db(paths, o.desktop || o.service, now)?
+    // After an interruption between leaving and revocation, complete it before listening.
+    if !areas.way.linked() && (try t3.auth.forget_relay(db, .None, now)) is .Err(e) {
+        sqlite.Db.close(move db)
+        fail refused_by(e)
+    }
     let (server, handle) = bind(o) catch { Failed { message, code } => { sqlite.Db.close(move db); fail Failed { message, code } } }
     defer httpd.ServerHandle.release(move handle)
     let port = server.port()
@@ -357,8 +370,10 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
     let origin = local_origin(o.host, port)
     let (cookie, old_cookie) = cookie_of(paths, environment, o.host, o.desktop, port)
     let orchestration_setup = t3.rpc.orchestration_setup(paths, machine.home, settings.value)
+    let mark = relay.random_hex(32)
+    let about = t3.way.About { environment: environment.clone(), version: t3.rpc.SERVER_VERSION, system: "${if machine.os == "darwin" { "macOS" } else if machine.os == "windows" { "Windows" } else { "Linux" }}, ${machine.arch}", port: if answers_locally(o.host) { .Some(port) } else { .None }, mark: mark.clone() }
     let setup = t3.rpc.Setup {
-        paths: paths.clone(), cwd: o.cwd.clone(), host: o.host.clone(), port, origin: origin.clone(), desktop: o.desktop
+        relay_key: .Some(mark), paths: paths.clone(), cwd: o.cwd.clone(), host: o.host.clone(), port, origin: origin.clone(), desktop: o.desktop
         environment_id: environment, machine, cookie, old_cookie
         policy: if !is_loopback(o.host) { "remote-reachable" } else if o.desktop { "desktop-managed-local" } else { "loopback-browser" }
         client_dir: o.client_dir.clone()
@@ -418,6 +433,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
         let doors_task = fork { provide { std.sys.Env.Snapshot } { run_doors(o, port, areas.connect, live, files, road, turned, quit_doors) } }
         let link_task = fork { provide { std.sys.Env.Snapshot } { areas.connect.keep(road, out) } }
         let tunnel_task = fork { provide { std.sys.Env.Snapshot, httpd.ClientFetch(t3.connect.LOCAL_NET) } { t3.connect.run_tunnel(areas.connect) } }
+        let way_task = fork { provide { std.sys.Env.Snapshot } { t3.way.run(areas.way, about, live, bell, way_handover) } }
         let fault: Option<str> = provide { PrivateNet(turned, o.lan), t3.web.Site(live, files, 0), httpd.Ticker.None, httpd.SseHub.None, httpd.WorkerLane.FromPool(pool), httpd.PipeLane.None } {
             try { server.run_on_signals(signals)?; .None } catch {
                 std.sys.IoError { kind, .. } => .Some("$kind")
@@ -427,6 +443,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
         // It ends beside all that follows: a relay that does not answer must not keep the agents
         // from ending in order before the desktop app loses patience.
         areas.connect.stop()
+        areas.way.stop()
         areas.workspace.tools.close()
         std.sync.Channel.close(quit_doors)
         doors_task.join_ok()
@@ -446,6 +463,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
         hands_task.join_ok()
         link_task.join_ok()
         tunnel_task.join_ok()
+        way_task.join_ok()
         let _ = post.send(t3.rpc.Mail.Stop)
         waker.wake()
         std.sync.Channel.close(any)

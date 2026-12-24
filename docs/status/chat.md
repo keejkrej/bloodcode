@@ -40,6 +40,8 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
   `entries.blood` and `markdown.blood` draw one row.
 - `dock.blood` is everything below the timeline: composer, menus, approvals, questions. `editor.blood`
   is the text field, `trigger.blood` finds `@`, `/` and `$` and ranks what they offer.
+- `effort.blood` is the model menu's second column, with the effort and the other options of the model, and how the
+  button tells them.
 - `queue.blood` is the list of waiting messages, `keep.blood` what a draft is made of on disk.
 - `place.blood` is where a new thread will work (current checkout or new worktree, and its base branch)
   and the card that shows the worktree being made ready.
@@ -63,6 +65,7 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | Command output grows while the command runs, and is complete afterwards | Real window, official server |
 | Output and diffs the server leaves out load when opened | Output: real server. Diffs: tests only |
 | `/` offers the provider's commands and skills, `$` the skills, `@` the files of the thread's own folder | Real window, official server |
+| The model's effort and its other options, as the server lists them: told beside the model (as bars with `effortDisplay`), picked in the model menu or with their keys, kept per thread, and given to every turn, also a waiting one, one right after a change of model or provider, and one in a fork | In the browser with our server and stand-in agents, read from its database (`web/steps_options.mjs`); tests and PNGs |
 | Drafts, and threads never sent, survive quitting with text, mentions, model and permissions | Real window, two runs of the app |
 | Typing while nothing has focus goes to the composer | Real window; tests |
 | New thread in a new worktree: base branch from a searched list, start from origin, default from `defaultThreadEnvMode`; stages with the setup script's output; Stop; Try again | Real window, our server, files looked at on disk; start from origin: tests only |
@@ -104,13 +107,18 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
   text; the original's own `/secret` and `/clear`. Skills stay plain text
   instead of chips. Models that only one folder has are ignored.
 - Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
+- Model options: speed and Ultracode are rows in the same column, not a footer, and other lists are shown whole, not as
+  menus beside it. The descriptions of choices are not shown. What was picked for a model comes back when that model
+  is picked again, until the app closes; the original remembers it for good.
+- Another provider picked during a turn: the server changes none then, so the choice waits and the next message takes
+  it along, as in the original. If the app closes before that message, the thread keeps its old provider; the original
+  keeps the choice. Between turns the change goes to the server at once, which the original leaves to the message.
 - Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
   project's own `t3.json` is not read.
 - Changes cover one repository. A thread cannot go back to the start of a change of provider, because
   the server refuses it.
 - A log has no "copy path" button. A subagent's long prompt and result stay cut off.
-- Drafts of answers to questions, and of edits to waiting messages, are not kept. A new thread's draft
-  keeps its provider and model but not further model options. Drafts of the official app are not taken over.
+- Drafts of answers to questions, and of edits to waiting messages, are not kept. Drafts of the official app are not taken over.
 - A click on a picture opens it in the user's own app; there is no large view here. SVG files show a sign
   instead of the picture. Pictures dragged out of a browser, which are not files, are not taken.
 - Text in the diff panel cannot be selected; a file's path can be copied.

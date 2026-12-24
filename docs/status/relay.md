@@ -55,8 +55,8 @@ tested. Open before a real machine is linked: the reviewer has to confirm the fi
 ## Checked
 
 `relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]` runs everything below on loopback, with fresh homes, a
-stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 61
-unit tests (`blood test 'relay.*' relay`).
+stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 115
+unit tests (`blood test 'relay.*' relay/shared` and `blood test 'relayd.*' relay`).
 
 | Check | What it shows |
 |---|---|

@@ -1,0 +1,96 @@
+/// What the relay may ask of this server for its owner: a code for an app, the list of who is signed in,
+/// and the end of a sign-in. Each question is signed by the relay's key for this one connection, which
+/// `relay/shared` checked before it gets here.
+namespace t3.way
+
+const MAX_DEVICES: u64 = 100
+
+layer Owner(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, w: Way, turn: u64): relay.Answers needs { sqlite.Raw, std.sys.Random, std.sys.Clock } {
+    fn answer(task: relay.Task) -> relay.Said {
+        let done: Result<str, Refused> = match task {
+            .Pair { label, device, jkt, .. } => try code_for(w, turn, live, relay.tidy(label, 80), device, jkt)
+            .Devices => try devices(w, turn, live)
+            .SignOut { id } => try sign_out(w, turn, live, id)
+            .Forget { device } => try { forget(w, turn, live, .Some(device.clone()))?; "" }
+        }
+        match done { .Ok(value) => relay.Said { value: value.clone() }, .Err(e) => relay.Said { problem: e.message.clone() } }
+    }
+}
+
+fn failed(what: str, e: t3.auth.Refusal) -> Refused { let _ = e; Refused { message: "$what. Try again." } }
+
+/// Whether this can name a session's key: a SHA-256 in base64url.
+fn is_thumbprint(s: str) -> bool { s.len() == 43 && !std.bytes.of_str(s).any({ b => !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '_') }) }
+
+/// A name that the relay gave an app. It goes into the subject of a session.
+fn is_device(s: str) -> bool { s.len() <= 100 && !std.bytes.of_str(s).any({ b => b <= ' ' || b > '~' }) }
+
+fn code_for(w: Way, turn: u64, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, label: str, device: str, jkt: str) -> str needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { Refused } {
+    if !is_device(device) || device.is_empty() != jkt.is_empty() || (!jkt.is_empty() && !is_thumbprint(jkt)) { fail Refused { message: "The relay named an app that cannot be one." } }
+    let key: Option<str> = if jkt.is_empty() { .None } else { .Some(jkt.clone()) }
+    let made = std.sync.Shared.with_mutex(live, |mut l| -> Result<Option<str>, t3.auth.Refusal> { try {
+        if w.is_over(turn) { return .Err(.Revoked) }
+        let approval = t3.config.get_bool(l.settings, "requireConnectDeviceApproval") ?? false
+        // Without a key nothing could tell the one that waits from another.
+        if approval && key is .None { return .Ok(.None) }
+        let (link, is_new) = t3.auth.relay_code(l.db, device, if label.is_empty() { "Relay" } else { label }, key, approval, t3.config.now_ms())?
+        if is_new { l.link_added(link) }
+        .Some(link.credential.clone())
+    } })
+    match made {
+        .Ok(.Some(code)) => code.clone()
+        .Ok(.None) => fail Refused { message: "New devices need a yes at this machine, and a browser cannot wait for it. Use the app, or turn the approval off in its settings." }
+        .Err(e) => fail failed("This machine could not make a code", e)
+    }
+}
+
+/// Ends all that one app got through the relay, or with `.None` everyone. It may be asked again and again.
+fn forget(w: Way, turn: u64, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, device: Option<str>) needs { sqlite.Raw, std.sys.Clock } fails { Refused } {
+    let done = std.sync.Shared.with_mutex(live, |mut l| -> Result<(), t3.auth.Refusal> { if w.is_over(turn) { return .Err(.Revoked) }; try end_relayed(mut l, device, t3.config.now_ms()) })
+    if done is .Err(e) { fail failed("This machine could not end the sign-in", e) }
+}
+
+/// The same with the shared state at hand.
+pub fn end_relayed(mut l: t3.rpc.Live, device: Option<str>, now: i64) needs { sqlite.Raw } fails { t3.auth.Refusal } {
+    let (links, sessions) = t3.auth.forget_relay(l.db, device, now)?
+    for id in links { l.link_removed(id) }
+    l.sessions_ended(sessions)
+    if !sessions.is_empty() { l.access_resync(now)? }
+}
+
+fn devices(w: Way, turn: u64, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>) -> str needs { sqlite.Raw, std.sys.Clock } fails { Refused } {
+    let found = std.sync.Shared.with_mutex(live, |mut l| -> Result<(Vec<t3.auth.SessionRow>, Vec<str>), t3.auth.Refusal> { try {
+        if w.is_over(turn) { return .Err(.Revoked) }
+        let connected = l.connected()
+        (t3.auth.list_sessions(l.db, connected, t3.config.now_ms())?, connected.clone())
+    } })
+    let (rows, connected) = match found { .Ok(r) => r, .Err(e) => fail failed("This machine could not list its devices", e) }
+    let all: Vec<relay.Device> = []
+    for r in rows { all.push(shown(r, connected.contains(r.session.id))) }
+    // The newest matter most when there are too many to send.
+    if all.len() > MAX_DEVICES { all = all.filter { d => d.connected || !d.seen.is_empty() } }
+    all.truncate(MAX_DEVICES)
+    std.json.encode<Vec<relay.Device>>(all)
+}
+
+fn shown(r: t3.auth.SessionRow, connected: bool) -> relay.Device {
+    let label = relay.tidy(r.client.label ?? "", 80)
+    let about: Vec<str> = []
+    for part in [(r.client.browser ?? "").clone(), (r.client.os ?? "").clone(), r.client.device.clone()] { if !part.is_empty() && part != "unknown" { about.push(relay.tidy(part, 40)) } }
+    relay.Device { id: r.session.id.clone(), label: if label.is_empty() { "Unnamed device" } else { label }, about: std.text.join(about, ", "), connected, seen: relay.tidy(r.last_connected ?? "", 13) }
+}
+
+fn sign_out(w: Way, turn: u64, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, id: str) -> str needs { sqlite.Raw, std.sys.Clock } fails { Refused } {
+    let done = std.sync.Shared.with_mutex(live, |mut l| -> Result<bool, t3.auth.Refusal> { try {
+        if w.is_over(turn) { return .Err(.Revoked) }
+        let ended = t3.auth.revoke_session(l.db, .None, id, t3.config.now_ms())?
+        l.sessions_ended(ended)
+        l.access_resync(t3.config.now_ms())?
+        !ended.is_empty()
+    } })
+    match done {
+        .Ok(true) => devices(w, turn, live)?
+        .Ok(false) => fail Refused { message: "This device is not signed in any more." }
+        .Err(e) => fail failed("The device may still be signed in", e)
+    }
+}

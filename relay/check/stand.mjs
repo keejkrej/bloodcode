@@ -297,7 +297,7 @@ export function identity() {
   const sign = (role, about, more = "") => crypto.sign(null, Buffer.from(`${role}\n${about}\n${more}\n`), privateKey).toString("hex");
   return { key: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), sign };
 }
-export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 2", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
+export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 3", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
 export const word = (w) => Buffer.concat([Buffer.from([9, 0, 0, 0, 0]), Buffer.from(JSON.stringify(w))]);
 export const wordOf = (m) => (m[0] === 9 ? JSON.parse(Buffer.from(m).subarray(5).toString()) : undefined);
 export const nonce = () => crypto.randomBytes(32).toString("hex");

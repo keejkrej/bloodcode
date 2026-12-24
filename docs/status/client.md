@@ -61,6 +61,18 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 `model.blood` gained `Machine`, `Route`, `Peer`, `MachineJob` and the actions about machines; `machine` on
 `AddProject` and `PatchSettings`; `Data.machines`, `at`, `settings_of`, `settings_models` and `job`.
 
+## A very long thread, over a slow line
+
+`tools/long-thread.mjs` makes one on an official server with a stand-in provider: 260 turns and 10,818 entries with 13
+compactions, 12 delegated tasks, pictures, links to threads and files. `tools/long-check.mjs PROBE T3 OFFICIAL_T3 PORT
+FOLDER open|files` uses it over a line slowed to 100 ms there and back and 10 Mbit/s:
+
+| What | Seen on 6627 |
+| --- | --- |
+| Open it | 350 entries, 1.2 MB, after 1.8 s |
+| Read all of it back | 75 pages, 14 MB, 33 s |
+| Copy a file of 60 MB, meanwhile a small file, a picture and a message with its answer | All of them, the small ones without waiting |
+
 ## Works, seen live through the client
 
 | What | Seen |
@@ -122,12 +134,11 @@ New threads take their permissions from `defaultRuntimeMode`, or from the projec
 that cannot be read they are supervised. Until 2026-12-24 they always had full access.
 
 Two capabilities of the server are read. Without `commandOutputStreaming` there is no live output. Without
-`threadStop`, which our server does not have, a run is stopped with `run.interrupt`.
+`threadStop` a run is stopped with `run.interrupt`.
 
 ## Tested only with fixtures or by hand-made input
 
 - Questions, both showing and answering. The payloads follow the original's contracts.
-- `LoadOlder`: paging and merging. No live thread was long enough to have older entries.
 - Items other than user, assistant, reasoning, command and notice: file changes and their diffs, tools, plans,
   errors and the rest follow the contracts.
 - Sending while offline: messages wait and go out on reconnect.
@@ -208,6 +219,45 @@ offer ("may be too old"), and when the port has no encryption at all. No code is
 - Windows' own (IIS) from Windows 11 and Server 2022; Windows 10 and Server 2019 cannot.
 - Companies' inspecting proxies and old routers are the likely rest.
 
+## Adding a machine by hand
+
+Settings > Environments > "Add environment", once for each machine, or once for the Mac mini and then "Connect" at the
+others, which appear in the list by themselves.
+
+- **From the official app or the phone:** Settings > Sharing & access, choose the machine, "New pairing link", route
+  "T3 Connect". The link has the address and the code in it: paste it whole. It lasts 5 minutes and works once.
+- **At the machine:** `t3 auth pairing create --ttl 7d --label "MacBook" --json` prints a code as "credential", and
+  `t3 mcp url --json` the T3 Connect address, to be entered without "/mcp". A code works once. Without `--ttl` it lasts
+  5 minutes; there is no upper limit. It gives the rights a client of T3 Connect gets, everything but changing T3 Connect.
+- The session is tied to a key made in the app, lasts an hour and is renewed by itself. It ends 30 days after the last
+  renewal, or when it is revoked there.
+- "Connect" needs a link with Full access that was used in the last 30 days. The official 6627 and 6701 can do it at
+  both ends.
+
+## When an address, a network or a machine changes
+
+- **The T3 Connect address of a machine stays.** Its name is made from the account and the machine's id, so it is the same
+  after a restart, and after unlinking and linking again. Only another account or a new `userdata/environment-id` changes
+  it (read in the original's source; seen with the stand-in relay, [connect.md](connect.md)).
+- While a machine is off the tunnel answers for it (530, "error code: 1033", or a page of its own with 403). That means
+  "offline, try again" here, never that the session ended.
+- A lost connection is tried again at once, then with growing pauses of up to 30 s, and at once when the user turns to
+  the window or presses "Reconnect". Until 2026-12-24 the pause grew to 5 minutes, as in the original, but nothing cut
+  it short as there.
+- After a sleep every connection has 4 s to show that it still works. After a change of network without a sleep the
+  dead one is noticed within 20 s.
+- A machine that does not answer is also looked for where another connected machine's link says it is, 10 seconds after
+  the start and then every minute. Only a link with Full access counts, and only if the same machine answers. The new
+  address is kept. A link has the addresses from when it was made, so this helps when it was made again since.
+
+## Files and links of another machine
+
+- `t3-thread://…` links and copied links of the official app open the thread, on whichever machine it is.
+- "Save a copy…" on a file of another machine copies it here in the background, of any size, and says how far it is.
+  Pictures open in the user's app for them.
+- Pictures, uploads, older entries and downloads each run on a thread of their own, at most four per machine at once,
+  so the conversation goes on meanwhile.
+
 ## Getting in through a link
 
 A machine that is linked to another one with Full access can get this app a code from there. Environments lists every
@@ -229,20 +279,21 @@ through a link does not end with it.
 | The app restarted after the link was removed | Its session goes on |
 | Another machine at the address; the machine off | Refused, no code sent |
 
-Not checked: links that start from or lead to our own server, which has none yet. The same script takes
-`ours-official`, `official-ours` or `ours-ours` for that.
+Links that start from or lead to our own server are checked with `ours-official`, `official-ours` or `ours-ours`; they
+need the server's part (B4), which is not in this branch.
 
 ## Missing compared with the original
 
-- Machines: the account's list of T3 Connect (a machine's T3 Connect address works with a code, see
-  [connect.md](connect.md) for the server's side), SSH, finding machines by itself, load balancing, and sharing pull
-  requests between them. Our own server has no links between machines.
+- Machines: the account's list of T3 Connect (a machine's T3 Connect address works with a code), SSH,
+  finding machines by itself, load balancing, and sharing pull requests between them.
 - The messages of a machine that is away: only its list is kept.
 - Moving a thread from one machine to another.
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
-- Thread groups, goals, provider sign-in and a file browser: not in the model contract yet.
+- Thread groups, `/goal` as more than a message, signing a provider in, and a file browser. A server's groups are kept
+  as they are.
+- WebSocket and HTTP compression: opening a long thread takes about five times the bytes of the official client.
 - What is missing for pull requests and scheduled tasks is in [pull-requests.md](pull-requests.md) and
   [scheduled-tasks.md](scheduled-tasks.md).
 - Terminals: an attach that failed is tried again only on reconnect, and very long pastes go in one write.
@@ -256,11 +307,11 @@ Not checked: links that start from or lead to our own server, which has none yet
 ## Not checked for several machines
 
 - The real Keychain, see above.
-- Real networks, Tailscale, T3 Connect's tunnels, name lookups that hang, sleep. IPv6 only on loopback.
+- Real networks, Tailscale, the real T3 Connect, name lookups that hang, a real sleep. IPv6 only on loopback.
 
 ## Known limits
 
-- Uploads (50 MB at most), `LoadOlder` and pairing run on the worker, so updates pause meanwhile.
+- Uploads hold the file in memory, 50 MB at most.
 - `data()` copies the whole state. The worker publishes at most every 16 ms, but a very long open
   thread is copied each time it changes.
 - `Data.error` stays until the next action or `DismissError`; reconnecting does not clear it.
