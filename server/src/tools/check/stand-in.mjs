@@ -9,7 +9,7 @@
 //   CALL tool {…} calls one of T3's own tools with the credential of this session, and says the answer
 //   SAY text      ends the turn with this text
 //   FAIL text     ends the turn with an error
-// Anything else is answered with "done".
+// Anything else is answered with "done". While the file WORK/go/refuse is there, Codex takes no prompt.
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { join } from "node:path";
@@ -156,6 +156,7 @@ if (kind === "codex") {
     const m = JSON.parse(line);
     if (m.method === undefined) { pending.get(m.id)?.(m.result ?? m.error); pending.delete(m.id); return; }
     if (m.id === undefined) return;
+    if (m.method === "turn/start" && existsSync(join(work, "go", "refuse"))) { log({ refused: true }); write({ id: m.id, error: { code: -32000, message: "not now" } }); return; }
     if (m.method === "turn/start") { log({ turn: Object.keys(m.params), permissions: [m.params.approvalPolicy, m.params.sandboxPolicy, m.params.model, m.params.effort] }); write({ id: m.id, result: turn(m.params) }); return; }
     const answer = answers[m.method];
     if (!answer) log({ unknown: m.method });

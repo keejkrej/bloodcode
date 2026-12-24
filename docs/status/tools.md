@@ -19,6 +19,8 @@ config files. It stands for one thread and ends with the process.
 | Scheduled tasks | The same script, and `attack.mjs` for their limits |
 | Pull requests, checks, watching, issues | `pulls.mjs`: both servers against the same stand-in GitHub. Answers and what is sent to GitHub are alike, each change sent once. No real host was written to |
 | The app's browser (`preview_*`) | `browser.mjs`: a stand-in app over the real socket. `window.mjs`: an agent of our server in the real panel of our app, in a hidden window: open, wait, snapshot, click, type, keys, script, close |
+| Work that a restart cuts goes on by itself, in a child here and on a linked machine, and the parent hears of it once | `work.mjs`; `errands.mjs` for linked machines; `server/schema/oracle/restart-tasks.mjs` against the official server. `docs/status/orchestration.md` describes the engine's part |
+| `t3_thread_wait` holds on while cut work is about to go on, also for the minute before a prompt that no agent took is sent again | `waits.mjs`: the same answers as the official server |
 | Links between machines | See their own section below |
 | T3 Code's instructions for the agent | Compared with the official ones; a test checks that they name only listed tools |
 | Real Claude Code | Two turns on `claude-haiku-4-5`: it found `t3_project_list`, called it and named the project |
@@ -149,7 +151,6 @@ app talking to our server about links.
 - At most 24 calls wait at once. One more answers that its time is up, and a tool that needs GitHub or
   the browser says that nothing was done.
 - A result wakes its parent with a turn of its own and does not steer a running one.
-- Work that ran when the server stopped is reported as interrupted. It does not go on by itself.
 - Arguments that do nothing here are left out of the listed schemas.
 - Pull request and issue tools appear only for a project on github.com, `preview_*` only while an app is
   connected that can do them. An agent that keeps its first tool list sees them in its next process.
@@ -165,7 +166,6 @@ app talking to our server about links.
   widgets, T3 Connect, secrets.
 - Stacked and private pull requests, artifacts of a run, and hosts other than github.com.
 - Schedules started by a webhook, which need T3 Connect.
-- Going on with work after a restart (needs the orchestration part).
 
 ## Not verified
 
@@ -184,6 +184,7 @@ cd server/src/tools/check           # each takes up to two minutes; give each it
 node compare.mjs T3 [4471]          # every tool, against the official server
 node attack.mjs T3 [4431]           # tries to break the rules
 node work.mjs T3 [4441]             # delegated work from start to end, and a restart
+node waits.mjs T3 [4651]            # waiting for work that a restart cut
 node pulls.mjs T3 [4481]            # pull requests and issues, on a stand-in GitHub
 node browser.mjs T3 [4501]          # the browser tools, with a stand-in app
 node links.mjs T3 [4491]            # what a linked machine may do here
