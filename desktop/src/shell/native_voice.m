@@ -363,6 +363,111 @@ void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const
     }
 }
 
+// ---- the microphone's test: ten seconds, played back from this Mac only
+
+enum { TEST_DROP, TEST_RECORD, TEST_STOP, TEST_PLAY, TEST_PAUSE, TEST_MS = 10000 };
+
+@interface T3MicTest : NSObject
+@property(nonatomic, strong) id<T3Microphone> microphone;
+@property(nonatomic, strong) AVAudioFile *file;
+@property(nonatomic, strong) NSURL *place;
+@property(nonatomic, strong) AVAudioPlayer *player;
+@property(nonatomic, strong) NSTimer *clock;
+@property(nonatomic) CFTimeInterval since;
+@property(nonatomic) double ms, at;
+@property(nonatomic) bool stopped;
+@end
+
+static T3MicTest *g_test;
+
+@implementation T3MicTest
+- (void)record {
+    self.place = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSUUID.UUID.UUIDString stringByAppendingString:@".caf"]]];
+    __weak T3MicTest *weak = self;
+    self.since = CACurrentMediaTime();
+    NSString *why = [self.microphone open:^(AVAudioPCMBuffer *sound) {
+        int level = loudness(sound);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            T3MicTest *t = weak;
+            if (!t || t.stopped || g_test != t) return;
+            if (!t.file) t.file = [[AVAudioFile alloc] initForWriting:t.place settings:sound.format.settings commonFormat:sound.format.commonFormat interleaved:sound.format.interleaved error:nil];
+            if (![t.file writeFromBuffer:sound error:nil]) { [t fail:@"no-file"]; return; }
+            t.ms = fmin(TEST_MS, t.file.length * 1000.0 / sound.format.sampleRate);
+            tell(@{ @"what" : @"test-level", @"level" : @(level), @"ms" : @((int)t.ms) });
+            if (t.ms >= TEST_MS) [t stop];
+        });
+    } gone:^{ [weak stop]; }];
+    if (why) { [self fail:why]; return; }
+    tell(@{ @"what" : @"test-on" });
+}
+- (void)stop {
+    if (self.stopped) return;
+    self.stopped = true;
+    [self.microphone close];
+    // The file is whole only once nothing writes to it.
+    self.file = nil;
+    if (self.ms <= 0.0) { [self fail:@"silent"]; return; }
+    if (!t3_shell_is_quiet()) self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:self.place error:nil];
+    tell(@{ @"what" : @"test-ready", @"ms" : @((int)self.ms) });
+}
+- (double)now { return self.clock ? fmin(self.ms, self.at + (CACurrentMediaTime() - self.since) * 1000.0) : self.at; }
+- (void)pause {
+    self.at = [self now];
+    [self.clock invalidate];
+    self.clock = nil;
+    [self.player pause];
+    tell(@{ @"what" : @"test-at", @"ms" : @((int)self.at), @"playing" : @false });
+}
+- (void)play {
+    if (!self.stopped || self.clock) return;
+    if (self.at >= self.ms) self.at = 0.0;
+    self.player.currentTime = self.at / 1000.0;
+    if (!t3_shell_is_quiet() && ![self.player play]) { [self fail:@"no-play"]; return; }
+    self.since = CACurrentMediaTime();
+    __weak T3MicTest *weak = self;
+    self.clock = [NSTimer scheduledTimerWithTimeInterval:0.1 repeats:YES block:^(NSTimer *c) {
+        (void)c;
+        T3MicTest *t = weak;
+        if ([t now] >= t.ms) { [t pause]; return; }
+        tell(@{ @"what" : @"test-at", @"ms" : @((int)[t now]), @"playing" : @true });
+    }];
+}
+- (void)drop {
+    self.stopped = true;
+    [self.microphone close];
+    [self.clock invalidate];
+    self.clock = nil;
+    [self.player stop];
+    self.file = nil;
+    if (self.place) [NSFileManager.defaultManager removeItemAtURL:self.place error:nil];
+    if (g_test == self) g_test = nil;
+}
+- (void)fail:(NSString *)why { [self drop]; tell(@{ @"what" : @"test-fail", @"why" : why }); }
+@end
+
+void t3_shell_voice_test(uint32_t what, const uint8_t *mic, uint64_t len) {
+    @autoreleasepool {
+        if (what == TEST_STOP) { [g_test stop]; return; }
+        if (what == TEST_PLAY) { [g_test play]; return; }
+        if (what == TEST_PAUSE) { [g_test pause]; return; }
+        [g_test drop];
+        if (what != TEST_RECORD) return;
+        T3MicTest *t = [[T3MicTest alloc] init];
+        g_test = t;
+        if (t3_shell_is_quiet()) { t.microphone = [[T3ToneMicrophone alloc] init]; [t record]; return; }
+        if (!NSBundle.mainBundle.infoDictionary[@"NSMicrophoneUsageDescription"]) { [t fail:@"not-bundled"]; return; }
+        T3SystemMicrophone *from = [[T3SystemMicrophone alloc] init];
+        from.uid = string(mic, len);
+        t.microphone = from;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL yes) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_test != t) return;
+                if (yes) [t record]; else [t fail:@"no-mic-right"];
+            });
+        }];
+    }
+}
+
 // Copies the next piece of news as JSON and returns its length, or 0. One longer than `cap` stays.
 uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
