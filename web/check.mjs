@@ -5,14 +5,21 @@ import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { open, sleep } from "./chrome.mjs"
 
-const [t3, port, out, client, home, repo] = process.argv.slice(2)
+const [t3, port, out, client, home, firstRepo] = process.argv.slice(2)
+// `STEPS` names another file, to try something out. It may bring its own repository, settings and
+// environment for the server (`prepare`), as when `gh` has to be a stand-in, and more machines
+// beside it (`machines`).
+const plan = await import(process.env.STEPS ?? "./steps.mjs")
+const own = plan.prepare?.({ root: dirname(firstRepo), home, agent: join(dirname(fileURLToPath(import.meta.url)), "../desktop/src/shell/stand_in_claude.mjs") }) ?? {}
+const repo = own.repo ?? firstRepo
 const origin = `http://127.0.0.1:${port}`
 const agent = join(dirname(fileURLToPath(import.meta.url)), "../desktop/src/shell/stand_in_claude.mjs")
 writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
   defaultRuntimeMode: "approval-required",
   providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: agent } } },
+  ...own.settings,
 }))
-const env = { ...process.env, T3CODE_CLIENT_DIR: client }
+const env = { ...(own.env ?? process.env), T3CODE_CLIENT_DIR: client }
 
 let server = null, away = false
 // Also when this process ends in the middle, as when nobody reads its output any more.
@@ -42,13 +49,11 @@ let failed = 0
 const say = (ok, what) => { console.log(`${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failed++; return ok }
 const began = Date.now()
 let page = null, more = {}
-// `STEPS` names another file, to try something out.
-const steps = await import(process.env.STEPS ?? "./steps.mjs")
 try {
   await start()
   const code = JSON.parse(execFileSync(t3, ["auth", "pairing", "create", "--json", "--base-dir", home], { env, cwd: home })).credential
-  // A step file may bring more machines: Chrome arguments that let the page trust them, and their addresses.
-  more = await steps.prepare?.({ t3, port: Number(port), home }) ?? {}
+  // More machines come with Chrome arguments that let the page trust them, and their addresses.
+  more = await plan.machines?.({ t3, port: Number(port), home }) ?? {}
   page = await open({ width: 1200, height: 800, args: more.args })
   const { js, mouse, key, type } = page
 
@@ -83,7 +88,7 @@ try {
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
   const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
-  await steps.default(tools)
+  await plan.default({ ...tools, ...own.more })
 
   // A server that is gone, or only just back, and a wrong code: Chrome notes each on its own.
   const errors = page.errors.filter((e) => !((away || more.away?.()) && /ERR_(CONNECTION_REFUSED|FAILED)|CORS policy/.test(e)) && !(more.hosts && / 401 .*\/oauth\/token/.test(e)))

@@ -7,7 +7,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { fleet } from "../tools/fleet-machines.mjs"
 
-export async function prepare({ t3, port }) {
+export async function machines({ t3, port }) {
   const official = process.env.OFFICIAL_T3
   if (!official) throw new Error("OFFICIAL_T3 is not set")
   const root = realpathSync(mkdtempSync(join(tmpdir(), "t3-web-fleet-"))), f = fleet(root)

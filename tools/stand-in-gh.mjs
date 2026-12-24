@@ -92,6 +92,9 @@ if (repository) {
   if (method === "GET" && /^actions\/jobs\/\d+$/.test(rest)) answer(200, { id: Number(rest.slice(13)), run_id: 900 });
   if (method === "GET" && rest.startsWith("actions/runs/900/jobs")) answer(200, { total_count: 3, jobs: [{ id: 11, conclusion: "failure" }, { id: 12, conclusion: "failure" }, { id: 13, conclusion: "success" }] });
   if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(rest)) answer(200, "one\ntwo\nthree\n");
+  // `patch` of a pull request in the state is its whole diff.
+  const patch = method === "GET" && args.includes("Accept: application/vnd.github.diff") && find(id, rest.match(/^pulls\/(\d+)$/)?.[1])?.patch;
+  if (patch) answer(200, patch);
   if (method === "GET" && rest.startsWith("actions/runs?")) answer(200, { total_count: 0, workflow_runs: [] });
   if (method === "POST" && rest === "pulls") {
     const [from, head] = body.head.includes(":") ? body.head.split(":") : [owner, body.head];
