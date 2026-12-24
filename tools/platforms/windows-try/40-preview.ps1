@@ -6,8 +6,8 @@ $app = Join-Path $Package 'app\Bloodcode.exe'
 $page = Start-Process node -ArgumentList "`"$PSScriptRoot\..\..\..\desktop\src\shell\preview_page.mjs`"", $port -PassThru -NoNewWindow -RedirectStandardOutput "$Out\page.log"
 try {
   Wait-For 'test page' { (Get-Content -LiteralPath "$Out\page.log" -Raw) -match 'ready' } 20 $page | Out-Null
-  # Out of sight, as on a computer in use, and then in front of the screen's pictures.
-  foreach ($seen in $false, $true) {
+  # On the screen for its pictures, and then out of sight, as on a computer in use.
+  foreach ($seen in $true, $false) {
     $shots = (New-Item -ItemType Directory -Force "$Out\$(if ($seen) { 'seen' } else { 'unseen' })").FullName
     New-Item -ItemType Directory -Force "$shots\up" | Out-Null
     foreach ($n in 'one', 'two') { Set-Content -LiteralPath "$shots\up\$n.txt" $n }
