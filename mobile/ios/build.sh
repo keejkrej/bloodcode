@@ -28,6 +28,6 @@ fi
 SIGN=(CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual)
 [ $SDK = iphoneos ] && SIGN=(BLOODCODE_TEAM="$2" -allowProvisioningUpdates)
 [ -n "${3:-}" ] && SIGN+=(BLOODCODE_ID="$3")
-xcodebuild -project mobile/ios/bloodcode.xcodeproj -target bloodcode -configuration Release -sdk $SDK -quiet \
+xcodebuild -jobs "${BLOOD_JOBS:-1}" -project mobile/ios/bloodcode.xcodeproj -target bloodcode -configuration Release -sdk $SDK -quiet \
     SYMROOT="$PWD/$OUT/build" OBJROOT="$PWD/$OUT/objects" "${SIGN[@]}" build
 echo "ok: $OUT/build/Release-$SDK/bloodcode.app"
