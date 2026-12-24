@@ -30,6 +30,19 @@ pub struct Codex {
     priv run: Option<t3.core.StartTurn> = .None
     /// Messages for the active run that arrived before its turn had an id.
     priv early: Vec<t3.core.StartTurn> = []
+    /// Messages that name a skill, which Codex loads only when a turn begins: each gets a turn of its
+    /// own in the same run. `unsure` ones wait to hear which skills there are.
+    priv later: Vec<t3.core.StartTurn> = []
+    priv unsure: Vec<t3.core.StartTurn> = []
+    priv unsure_ms: u64 = 0
+    /// Whether the last run was stopped, so that what its subagents still begin must not run.
+    priv halted: bool = false
+    /// The running turn of each native child thread.
+    priv children: Map<str, str>
+    /// Names of children that were told something but have not begun a turn for it.
+    priv messaged: Map<str, str>
+    /// Whether the program was replaced on disk since this process began.
+    pub outdated: bool = false
     priv stopping: bool = false
     priv interrupt_sent: bool = false
     priv next_id: i64 = 1
@@ -72,18 +85,22 @@ const CODEX_START_DEADLINE_MS: u64 = 120000
 /// How often, and for how long, a stopped command is looked for among the running ones.
 const CODEX_STRAY_EVERY_MS: u64 = 300
 const CODEX_STRAY_FOR_MS: u64 = 5000
+/// How long a message that may name a skill waits for the list of them.
+const CODEX_SKILLS_MS: u64 = 5000
 
 pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
     Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
         dirty: Set.new(), processes: Map.new(), strays: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
-        allowed: Set.new(), used: CodexUsed {}
+        children: Map.new(), messaged: Map.new(), allowed: Set.new(), used: CodexUsed {}
     }
 }
 
 pub fn Codex.busy(c: Codex) -> bool { c.run.is_some() }
 pub fn Codex.run_id(c: Codex) -> str { if c.run is .Some(r) { r.run_id.clone() } else { "" } }
+/// Whether the conversation is open, so that what runs is Codex itself and no launcher.
+pub fn Codex.is_ready(c: Codex) -> bool { c.phase is .Ready }
 pub fn Codex.is_stopping(c: Codex) -> bool { c.stopping }
 
 /// Why the process must be given up on, when it stopped answering a request that starts work.
@@ -111,6 +128,9 @@ pub fn Codex.launched(mut c: Codex) {
     codex_unnamed(mut c)
     c.calls.clear()
     c.strays.clear()
+    c.children.clear()
+    c.messaged.clear()
+    c.outdated = false
     c.turn = ""
 }
 
@@ -122,10 +142,11 @@ pub fn Codex.unusable(c: Codex) -> bool { c.run.is_none() && c.phase is .New }
 pub fn Codex.start(mut c: Codex, move turn: t3.core.StartTurn, mut out: Out) {
     if c.run is .Some(active) {
         if active.run_id != turn.run_id || c.stopping { return }
-        if c.turn.is_empty() { c.early.push(move turn) } else { codex_steer(mut c, turn, mut out) }
+        if c.turn.is_empty() { c.early.push(move turn) } else { codex_join(mut c, turn, mut out) }
         return
     }
     c.stopping = false
+    c.halted = false
     c.interrupt_sent = false
     c.failure = .None
     c.retries = 0
@@ -167,6 +188,40 @@ fn codex_unnamed(mut c: Codex) {
     if waits { c.named = "" }
 }
 
+/// Adds a message to the running turn, or keeps it for the next one when it names a skill.
+fn codex_join(mut c: Codex, t: t3.core.StartTurn, mut out: Out) {
+    if mentions(t.prompt).is_empty() { return codex_steer(mut c, t, mut out) }
+    if c.unsure.is_empty() {
+        c.unsure_ms = out.ms
+        codex_call(mut c, "skills/list", "{\"cwds\":[${t3.provider.js.q(t.cwd)}]}", mut out)
+    }
+    c.unsure.push(t.clone())
+}
+
+/// Decides about the messages that waited for the list of skills.
+fn codex_sure(mut c: Codex, skills: Vec<str>, mut out: Out) {
+    let held = std.mem.replace(mut c.unsure, [])
+    if c.run.is_none() || c.stopping { return }
+    for t in held { if names_skill(t.prompt, skills) { c.later.push(t.clone()) } else { codex_steer(mut c, t, mut out) } }
+}
+
+/// Goes on with the next message that waited for a turn of its own. Whether there was one.
+fn codex_follow(mut c: Codex, mut out: Out) -> bool {
+    if c.run.is_none() || c.stopping { return false }
+    let waiting = std.mem.replace(mut c.later, [])
+    for t in c.unsure { waiting.push(t.clone()) }
+    c.unsure.clear()
+    let next = (try waiting.remove(0)).ok() ?? return false
+    c.later = waiting
+    codex_settle(mut c, "completed", mut out)
+    c.run = .Some(next)
+    c.turn = ""
+    c.failure = .None
+    c.retries = 0
+    codex_send_turn(mut c, mut out)
+    true
+}
+
 fn codex_steer(mut c: Codex, t: t3.core.StartTurn, mut out: Out) {
     let p = t3.provider.js.Obj.new()
     p.text("threadId", c.thread)
@@ -179,7 +234,7 @@ const CODEX_INITIALIZE: str = r#"{"capabilities":{"experimentalApi":true,"optOut
 
 fn codex_input(t: t3.core.StartTurn) -> str {
     let parts: Vec<str> = []
-    if !t.prompt.is_empty() { parts.push("{\"type\":\"text\",\"text\":${t3.provider.js.q(t.prompt)}}") }
+    if !t.prompt.is_empty() { parts.push("{\"type\":\"text\",\"text\":${t3.provider.js.q(codex_mentions(t.prompt))}}") }
     for path in t.images { parts.push("{\"type\":\"localImage\",\"path\":${t3.provider.js.q(path)}}") }
     t3.provider.js.array(parts)
 }
@@ -316,6 +371,15 @@ fn codex_try_interrupt(mut c: Codex, mut out: Out) {
     if !c.stopping || c.interrupt_sent || c.turn.is_empty() { return }
     c.interrupt_sent = true
     codex_call(mut c, "turn/interrupt", "{\"threadId\":${t3.provider.js.q(c.thread)},\"turnId\":${t3.provider.js.q(c.turn)}}", mut out)
+    // Codex stops only the turn it is told to, so the subagents' turns are named too.
+    c.children.for_each { thread, turn => c_interrupt_child(mut c.calls, mut c.next_id, thread, turn, mut out) }
+}
+
+fn c_interrupt_child(mut calls: Map<i64, str>, mut next_id: i64, thread: str, turn: str, mut out: Out) {
+    let id = next_id
+    next_id += 1
+    calls.insert(id, "child/interrupt")
+    out.send.push("{\"id\":$id,\"method\":\"turn/interrupt\",\"params\":{\"threadId\":${t3.provider.js.q(thread)},\"turnId\":${t3.provider.js.q(turn)}}}")
 }
 
 /// Answers an approval or a question. An id nobody asked is ignored.
@@ -425,6 +489,11 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
             if c.turn.is_empty() && !c.stopping { c.turn = id }
         }
         "thread/backgroundTerminals/list" => codex_end_strays(mut c, r, mut out)
+        "skills/list" => {
+            let names: Vec<str> = []
+            for d in t3.provider.js.list(r, "data") { for s in t3.provider.js.list(d, "skills") { if t3.provider.js.opt_flag(s, "enabled") ?? true { names.push(t3.provider.js.text(s, "name")) } } }
+            codex_sure(mut c, names, mut out)
+        }
         _ => {}
     }
 }
@@ -474,6 +543,8 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
             }
         }
         "turn/interrupt" => c.interrupt_sent = false
+        // Without the list the message must not be lost.
+        "skills/list" => codex_sure(mut c, [], mut out)
         "turn/steer" => out.item("${c.turn}:steer:${c.next_id}", "error", "failed", "", failure_data("provider_error", "Codex did not take the message: $message", .None, .None))
         _ => {}
     }
@@ -495,18 +566,31 @@ fn codex_unforked(mut c: Codex, message: str, mut out: Out) -> bool {
 fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out) {
     if c.run.is_none() { return }
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
-    let open = std.mem.replace(mut c.open, std.OrderedMap.new())
-    open.for_each { id, item => out.item(item.id, item.kind, settled, item.title, with_output(item.data, c.outputs.lookup(id) ?? "")) }
     if how is .TurnInterrupted {
+        c.halted = true
         // Codex leaves an interrupted command running in the background.
         c.processes.for_each { _, pid => c_terminate(mut c.calls, mut c.next_id, c.thread, pid, mut out) }
         // It announces a command that needs approval before it runs and never tells its process id
         // later, so such a command has to be found by its item.
-        open.for_each { id, item =>
+        c.open.for_each { id, item =>
             if item.kind == "command_execution" { c.strays.insert(id.clone(), CodexStray { until_ms: out.ms + CODEX_STRAY_FOR_MS, named: c.processes.contains(id) }) }
         }
         codex_find_strays(mut c, mut out)
     }
+    codex_settle(mut c, settled, mut out)
+    c.early.clear()
+    c.later.clear()
+    c.unsure.clear()
+    c.run = .None
+    c.turn = ""
+    c.stopping = false
+    out.emit(move how)
+}
+
+/// Ends what a turn left open.
+fn codex_settle(mut c: Codex, settled: str, mut out: Out) {
+    let open = std.mem.replace(mut c.open, std.OrderedMap.new())
+    open.for_each { id, item => out.item(item.id, item.kind, settled, item.title, with_output(item.data, c.outputs.lookup(id) ?? "")) }
     for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
     c.asks.clear()
     c.processes.clear()
@@ -516,11 +600,6 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
     c.streamed.clear()
     c.child_text.clear()
     c.child_prompt.clear()
-    c.early.clear()
-    c.run = .None
-    c.turn = ""
-    c.stopping = false
-    out.emit(move how)
 }
 
 fn c_terminate(mut calls: Map<i64, str>, mut next_id: i64, thread: str, pid: str, mut out: Out) {
@@ -568,6 +647,7 @@ pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
 /// Sends the merged output and plan text that arrived since the last flush, and looks after stopped commands.
 pub fn Codex.tick(mut c: Codex, mut out: Out) {
     if c.strays.len() > 0 && out.ms >= c.strays_ms + CODEX_STRAY_EVERY_MS { codex_find_strays(mut c, mut out) }
+    if c.unsure.len() > 0 && out.ms > c.unsure_ms + CODEX_SKILLS_MS { codex_sure(mut c, [], mut out) }
     if c.dirty.len() == 0 || out.ms < c.flushed_ms + CODEX_FLUSH_MS { return }
     c.flushed_ms = out.ms
     for id in c.dirty.items() {
@@ -608,7 +688,7 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
             c.turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
             out.emit(.TurnMark { native_id: c.turn.clone() })
             let early = std.mem.replace(mut c.early, [])
-            if c.stopping { codex_try_interrupt(mut c, mut out) } else { for t in early { codex_steer(mut c, t, mut out) } }
+            if c.stopping { codex_try_interrupt(mut c, mut out) } else { for t in early { codex_join(mut c, t, mut out) } }
         }
         "turn/completed" => codex_turn_completed(mut c, t3.provider.js.sub(p, "turn"), mut out)
         "item/started" => codex_item(mut c, t3.provider.js.sub(p, "item"), false, mut out)
@@ -646,7 +726,18 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
 /// Work of a native subagent. Its items stay out of the parent's transcript, and its turns never
 /// end the parent's run.
 fn codex_child(mut c: Codex, method: str, thread: str, p: std.json.Value, mut out: Out) {
-    if method == "serverRequest/resolved" || method != "item/completed" { return }
+    match method {
+        "turn/started" => {
+            let turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
+            // One that begins after the run was stopped would go on without anybody seeing it.
+            if c.stopping || (c.run.is_none() && c.halted) { return c_interrupt_child(mut c.calls, mut c.next_id, thread, turn, mut out) }
+            c.children.insert(thread.clone(), turn)
+            if c.messaged.remove(thread) is .Some(name) { if c.run.is_some() { codex_subagent(mut c, thread, name, "in_progress", mut out) } }
+        }
+        "turn/completed" | "thread/closed" => { let _ = c.children.remove(thread) }
+        _ => {}
+    }
+    if method != "item/completed" { return }
     let item = t3.provider.js.sub(p, "item")
     if t3.provider.js.text(item, "type") == "agentMessage" {
         c.child_text.insert(thread.clone(), t3.provider.js.text(item, "text"))
@@ -656,8 +747,13 @@ fn codex_child(mut c: Codex, method: str, thread: str, p: std.json.Value, mut ou
 fn codex_turn_completed(mut c: Codex, turn: std.json.Value, mut out: Out) {
     let id = t3.provider.js.text(turn, "id")
     if !c.turn.is_empty() && !id.is_empty() && id != c.turn { return }
-    match t3.provider.js.text(turn, "status") {
-        "completed" => codex_finish(mut c, .TurnCompleted, mut out)
+    let status = t3.provider.js.text(turn, "status")
+    if c.outdated && status != "interrupted" {
+        // Codex reports a tool that lost its helper only to the model.
+        out.item("codex-program-replaced:$id", "system_notice", "completed", "Codex was updated outside T3 Code", "{\"message\":\"Send another message if a tool failed. Codex was updated.\",\"level\":\"warning\"}")
+    }
+    match status {
+        "completed" => if !codex_follow(mut c, mut out) { codex_finish(mut c, .TurnCompleted, mut out) }
         "interrupted" => codex_finish(mut c, .TurnInterrupted, mut out)
         _ => {
             let e = t3.provider.js.sub(turn, "error")
@@ -874,7 +970,16 @@ fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
             if done { return }
             let child = t3.provider.js.text(item, "agentThreadId")
             let name = t3.platform.file_name(t3.provider.js.text(item, "agentPath")) ?? ""
-            let ended = match t3.provider.js.text(item, "kind") { "completed" => "completed", "interrupted" => "interrupted", "failed" | "errored" => "failed", _ => "in_progress" }
+            let kind = t3.provider.js.text(item, "kind")
+            if kind == "interacted" && !c.open.contains("agent:$child") {
+                // A message alone does not wake a child that is done. A child can also message its parent.
+                if child == c.thread { return }
+                if !c.children.contains(child) {
+                    c.messaged.insert(child, name)
+                    return
+                }
+            }
+            let ended = match kind { "completed" => "completed", "interrupted" => "interrupted", "failed" | "errored" => "failed", _ => "in_progress" }
             codex_subagent(mut c, child, name, ended, mut out)
         }
         _ => {}

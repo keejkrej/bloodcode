@@ -11,6 +11,8 @@ struct ClaudeTool { name: str, input: std.json.Value }
 pub struct Claude {
     /// T3 Code's own tools, for the process that runs now.
     pub access: Option<t3.tools.Access> = .None
+    /// The skills a message can name, for the message about to be sent.
+    pub skills: Map<str, SkillTarget>
     priv run: Option<t3.core.StartTurn> = .None
     priv last_run: str = ""
     priv stopping: bool = false
@@ -49,6 +51,13 @@ pub struct Claude {
     priv context: ClaudeContext
     priv window: i64 = 0
     priv children: bool = false
+    /// The speed of the running turn's last reply (`""` when Claude did not say), and why Claude
+    /// refused fast mode. `fast_told` is set once this conversation showed that it was not applied.
+    priv speed: Option<str> = .None
+    priv fast_refused: str = ""
+    priv fast_told: bool = false
+    /// How many background tasks Claude last said are running.
+    priv working: u64 = 0
     /// What the last `initialize` reported: account, models and commands, as raw JSON.
     pub about: str = ""
     /// Running commands whose output is being followed.
@@ -69,13 +78,15 @@ pub fn Claude.new(resume: Option<str>) -> Claude {
     Claude {
         session: resume.clone() ?? "", calls: Map.new(), asks: Map.new(), open: std.OrderedMap.new(),
         background: std.OrderedMap.new(), tools: Map.new(), refused: Set.new(), agent_text: Map.new(),
-        tasks: std.OrderedMap.new(), streamed: Set.new(), steers: Set.new(), context: ClaudeContext {}, tails: []
+        tasks: std.OrderedMap.new(), skills: Map.new(), streamed: Set.new(), steers: Set.new(), context: ClaudeContext {}, tails: []
     }
 }
 
 pub fn Claude.busy(c: Claude) -> bool { c.run.is_some() }
 /// The active run, or the one a background task still belongs to.
 pub fn Claude.run_id(c: Claude) -> str { c.last_run.clone() }
+/// Whether work goes on that ends with the process.
+pub fn Claude.has_work(c: Claude) -> bool { c.background.len() > 0 || c.working > 0 }
 /// Why the process must be given up on, when it never answered its first request.
 pub fn Claude.overdue(c: Claude, ms: u64) -> Option<str> {
     if c.run.is_none() || !c.about.is_empty() || ms < c.started_ms + CODEX_START_DEADLINE_MS { return .None }
@@ -180,6 +191,7 @@ pub fn Claude.launched(mut c: Claude) {
     c.tails.clear()
     c.calls.clear()
     c.message = ""
+    c.working = 0
     c.steers.clear()
 }
 
@@ -196,6 +208,9 @@ pub fn Claude.start(mut c: Claude, move turn: t3.core.StartTurn, blocks: Vec<str
     c.retries = 0
     c.mark = ""
     c.children = false
+    c.speed = .None
+    c.fast_refused = ""
+    if option(turn.options, "fastMode") != .Some("true") { c.fast_told = false }
     c.last_run = turn.run_id.clone()
     if !c.initialized {
         c.initialized = true
@@ -232,21 +247,53 @@ fn claude_unnamed(mut c: Claude) {
     if waits { c.named = "" }
 }
 
+fn claude_text(text: str) -> str { "{\"type\":\"text\",\"text\":${t3.provider.js.q(text)}}" }
+
+fn is_goal(text: str) -> bool {
+    let t = text.trim()
+    t == "/goal" || t.starts_with("/goal ") || t.starts_with("/goal\n") || t.starts_with("/goal\t")
+}
+
+fn begins_with_path(text: str) -> bool {
+    if !text.starts_with("/") { return false }
+    for ch in text[1..text.len()].chars() {
+        if ch == '/' { return true }
+        if is_blank(ch) { return false }
+    }
+    false
+}
+
 fn claude_prompt(mut c: Claude, turn: t3.core.StartTurn, blocks: Vec<str>, priority: str, mut out: Out) -> str {
     let id = std.Uuid.v7_from(out.ms & 0xffffffffffff, out.seed & 0xfff, claude_next(mut c)).text()
     let think = option(turn.options, "effort") == .Some("ultrathink") && !turn.prompt.trim().starts_with("Ultrathink:")
-    let content = t3.provider.js.q(if think { "Ultrathink:\n${turn.prompt}" } else { turn.prompt })
-    if blocks.len() > 0 {
-        let parts = blocks.clone()
-        if !turn.prompt.is_empty() { parts.push("{\"type\":\"text\",\"text\":$content}") }
-        content = t3.provider.js.array(parts)
+    let text = if think { "Ultrathink:\n${turn.prompt}" } else { turn.prompt.clone() }
+    let parts: Vec<str> = []
+    if claude_mentions(text, c.skills) is .Some((lead, command)) {
+        if is_goal(text) {
+            // Claude Code takes a goal only from a prompt that is one text.
+            if lead is .Some(whole) { text = whole.clone() }
+            for b in blocks { parts.push(b.clone()) }
+            if parts.len() > 0 { parts.push(claude_text(text)) }
+        } else {
+            if lead is .Some(whole) { parts.push(claude_text(whole)) }
+            for b in blocks { parts.push(b.clone()) }
+            parts.push(claude_text(command))
+        }
+    } else if blocks.len() > 0 {
+        parts = blocks.clone()
+        if !turn.prompt.is_empty() { parts.push(claude_text(text)) }
     }
+    let content = if parts.len() > 0 { t3.provider.js.array(parts) } else { t3.provider.js.q(text) }
     let o = t3.provider.js.Obj.new()
     o.text("type", "user")
     o.raw("message", "{\"role\":\"user\",\"content\":$content}")
     o.raw("parent_tool_use_id", "null")
     o.text("uuid", id)
-    if !priority.is_empty() { o.text("priority", priority) }
+    if !priority.is_empty() {
+        o.text("priority", priority)
+        // Claude Code holds a message that begins with a slash for a turn of its own; a path is none.
+        if begins_with_path(turn.prompt) { o.flag("client_composed", true) }
+    }
     out.send.push(o.done())
     id
 }
@@ -379,6 +426,14 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
             o.opt_int("afterTokenCount", t3.provider.js.int(m, "post_tokens"))
             claude_emit(mut c, "${c.last_run}:compaction", "compaction", "completed", "", o.done(), mut out)
         }
+        "notification" => {
+            if c.run.is_some() && t3.provider.js.text(v, "key") == "fast-mode-overage-rejected" { c.fast_refused = t3.provider.js.text(v, "text") }
+        }
+        "background_tasks_changed" => c.working = t3.provider.js.list(v, "tasks").len()
+        "peer_message_hold" => {
+            if c.last_run.is_empty() { return }
+            if claude_hold_notice(v) is .Some(said) { claude_notice(mut out, "peer-message-hold:${t3.provider.js.text(v, "hold_id")}:${t3.provider.js.text(v, "state")}", said) }
+        }
         "api_retry" => {
             if c.run.is_none() { return }
             c.retries += 1
@@ -413,6 +468,57 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         }
         _ => {}
     }
+}
+
+fn claude_notice(mut out: Out, id: str, text: str) {
+    out.item(id, "system_notice", "completed", text, "{\"message\":${t3.provider.js.q(text)}}")
+}
+
+/// What to tell about a message from another session that Claude keeps back.
+fn claude_hold_notice(v: std.json.Value) -> Option<str> {
+    let sender = t3.vcs.own(t3.provider.js.text(v, "from_name").trim())
+    if sender.is_empty() { sender = t3.vcs.own(t3.provider.js.text(v, "from").trim()) }
+    if sender.is_empty() { sender = "an unnamed sender" }
+    let state = t3.provider.js.text(v, "state")
+    if state == "dropped" && t3.provider.js.text(v, "outcome") == "expired" { return .Some("Cross-session message from $sender expired before it was delivered.") }
+    // Without a cause the message only waits for room in the queue.
+    if state != "held" { return .None }
+    let cause = t3.provider.js.opt_text(v, "cause") ?? return .None
+    let why = match cause {
+        "mode-mismatch" => ": the sender runs in a different permission mode"
+        "no-mode-asserted" => ": the sender did not report its permission mode"
+        "explicit-setting" | "invalid-setting" => ": Claude Code's crossSessionInbound setting holds these messages"
+        _ => ""
+    }
+    .Some("Cross-session message from $sender is held and has not been delivered$why.")
+}
+
+/// Says once per conversation that fast mode was asked for and not applied.
+fn claude_fast(mut c: Claude, v: std.json.Value, mut out: Out) {
+    let .Some(turn) = c.run.clone() else { return }
+    let speed = c.speed.clone() ?? return
+    if option(turn.options, "fastMode") != .Some("true") || speed == "fast" || c.fast_told { return }
+    let state = t3.provider.js.text(v, "fast_mode_state")
+    let reason = t3.provider.js.text(v, "fast_mode_disabled_reason")
+    let off = if state != "off" { "" } else {
+        match reason {
+            "free" => "it needs a paid Claude plan"
+            "preference" => "your organization turned it off"
+            "extra_usage_disabled" => "it needs usage credits, which are off for this account"
+            "network_error" => "Claude Code could not check whether it is available"
+            "not_first_party" => "this API provider does not offer it"
+            "disabled_by_env" => "CLAUDE_CODE_DISABLE_FAST_MODE is set"
+            "model_not_allowed" => "this model cannot use it"
+            _ => ""
+        }
+    }
+    let cause = if state == "cooldown" { "Fast mode is cooling down after a rate limit." } else if !off.is_empty() { "Fast mode is off: $off." } else { "" }
+    let refused = if cause.is_empty() { c.fast_refused.clone() } else { "" }
+    let turned_off = state == "off" && reason != "pending"
+    if cause.is_empty() && refused.is_empty() && !turned_off && speed.is_empty() { return }
+    c.fast_told = true
+    if cause.is_empty() { cause = "Fast mode was not applied." }
+    claude_notice(mut out, "fast-mode:${turn.run_id}", if refused.is_empty() { "$cause Claude is answering at standard speed." } else { refused })
 }
 
 fn claude_emit(mut c: Claude, id: str, kind: str, status: str, title: str, data: str, mut out: Out) {
@@ -515,6 +621,12 @@ fn claude_assistant(mut c: Claude, v: std.json.Value, mut out: Out) {
         out.emit(.SessionStarted { native_id: c.session.clone() })
     }
     c.mark = t3.provider.js.word(v, "uuid") ?? c.mark.clone()
+    let speed = t3.provider.js.text(t3.provider.js.sub(m, "usage"), "speed")
+    if speed == "fast" {
+        c.fast_refused = ""
+        c.fast_told = false
+    }
+    c.speed = .Some(speed)
     let id = t3.provider.js.text(m, "id")
     let live = id == c.message
     if !live {
@@ -643,7 +755,10 @@ fn claude_tool_data(name: str, input: std.json.Value, result: std.json.Value, te
         "command_execution" => {
             o.text("input", claude_first(input, ["command", "cmd", "script"]) ?? "$name: ${input.encode()}")
             o.opt("description", t3.provider.js.word(input, "description"))
-            if t3.provider.js.word(result, "persistedOutputPath") is .Some(path) { o.text("savedOutputPath", path) }
+            // The output is whole here when nothing more of it was saved.
+            let size = t3.provider.js.int(result, "persistedOutputSize")
+            let more = if size is .Some(n) { n > t3.provider.js.text(result, "stdout").len().to_i64() } else { true }
+            if more { if t3.provider.js.word(result, "persistedOutputPath") is .Some(path) { o.text("savedOutputPath", path) } else if size.is_some() { o.raw("savedOutputPath", "null") } }
             let shown = claude_streams(result)
             if shown.is_empty() { shown = text.clone() }
             if !shown.is_empty() { o.text("output", shown) }
@@ -753,7 +868,7 @@ fn claude_results(mut c: Claude, v: std.json.Value, mut out: Out) {
             if c.stopping { "interrupted" } else { "failed" }
         } else { "completed" }
         if tool.name == "Agent" || tool.name == "Task" {
-            let waits = t3.provider.js.flag(result, "isAsync") || t3.provider.js.text(result, "status") == "async_launched"
+            let waits = t3.provider.js.flag(result, "isAsync") || t3.provider.js.text(result, "status") == "async_launched" || t3.provider.js.text(result, "status") == "remote_launched"
             if waits && status == "completed" {
                 if c.open.remove(id) is .Some(item) { c.background.insert(id.clone(), item) }
             } else {
@@ -764,6 +879,14 @@ fn claude_results(mut c: Claude, v: std.json.Value, mut out: Out) {
             if status == "completed" { claude_tasks(mut c, tool.name, tool.input, result, text, mut out) }
         } else if !claude_special(tool.name) && c.open.contains(id) {
             claude_emit(mut c, id, claude_kind(tool.name), status, "", claude_tool_data(tool.name, tool.input, result, text, status), mut out)
+            // In brief mode Claude answers through this tool; its closing text only refers to it.
+            if tool.name == "SendUserMessage" && status == "completed" {
+                let said = t3.provider.js.text(tool.input, "message")
+                if !said.trim().is_empty() {
+                    out.text("$id:message", said)
+                    out.item("$id:message", "assistant_message", "completed", "", "{\"text\":${t3.provider.js.q(said)}}")
+                }
+            }
         }
     }
 }
@@ -932,6 +1055,7 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
         return
     }
     if !failed {
+        claude_fast(mut c, v, mut out)
         // A message sent during the last reply gets a turn of its own, in the same run.
         if c.steers.len() > 0 { return }
         claude_finish(mut c, .TurnCompleted, mut out)
@@ -984,10 +1108,15 @@ fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Ou
     out.emit(move how)
 }
 
+/// The process ends, and background agents with it.
+pub fn Claude.left(mut c: Claude, how: str, mut out: Out) {
+    let lost = std.mem.replace(mut c.background, std.OrderedMap.new())
+    lost.for_each { _, item => out.item(item.id, item.kind, how, item.title, item.data) }
+}
+
 /// The process is gone. An active run and background work cannot finish any more.
 pub fn Claude.exited(mut c: Claude, detail: str, mut out: Out) {
-    let lost = std.mem.replace(mut c.background, std.OrderedMap.new())
-    lost.for_each { _, item => out.item(item.id, item.kind, "interrupted", item.title, item.data) }
+    c.left(if c.stopping { "interrupted" } else { "failed" }, mut out)
     if c.run.is_none() { return }
     if c.stopping { claude_finish(mut c, .TurnInterrupted, mut out) } else {
         if detail.contains("No conversation found") { c.session = "" }
