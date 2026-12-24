@@ -156,6 +156,12 @@ be opened without signing in. The account connects other machines and lists thos
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
   the system voice writes into memory.
+- Voice settings: `voice_set.blood`, `voice_mics.blood`, `mic_trial.blood` (the ten second test), `voice_words.blood` (the
+  dictionary) and `voice_tidy.blood`, which has the server clean a transcript up; without an answer in 60 s the words stay as heard.
+- Keybindings: `keymap.blood` (names, conflicts, conditions as a tree), `keys_act.blood`, `settings_keybindings.blood` and
+  `settings_when.blood`. The rules are the server's (`Data.keys`), so a change there or in the file holds at once.
+- Fonts and sizes: `type.blood` and `settings_type.blood`. Glass menus and sliding panels: `glass.blood`.
+- SnapShots, Mac only: `snap.blood`, `snap_setup.blood`, `snap_io.blood`, `native_snap.m`.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
 
 ## Works
@@ -195,6 +201,10 @@ be opened without signing in. The account connects other machines and lists thos
 | Chat width, visible steps, 24 hours, the send shortcut, opening at the last message, diffs, contrast, blue and orange, project order, toasts | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
+| Settings > Keybindings: search, recording, conflicts, conditions, add, unassign, remove, reset; an edit of `keybindings.json` holds as well | Tests; PNGs beside the original's; `web/steps_keys.mjs` with a real server and browser |
+| Settings > Appearance: font families and sizes with samples, glass opacity, panel animations | Tests; PNGs beside the original's |
+| Settings > Voice: microphone order and test, dictionary, clean-up by a model, voice, speed | Tests with stand-ins; PNGs; clean-up over HTTP with a stand-in `claude` |
+| Settings > SnapShots: setup, shortcut, sound, flash, the picture in the draft | Tests with the system's answers typed in; PNGs beside the original's |
 | Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
 | Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
@@ -223,7 +233,8 @@ be opened without signing in. The account connects other machines and lists thos
 - System notifications, their sound and what a click on one opens, on a screen. Linux and Windows show none yet.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
-- Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
+- SnapShots with the real system: both permissions, capturing another app's window, its text, and the shortcut from another app.
+- Voice by hand: the microphone test, the first press of the microphone (macOS asks for speech recognition, then for the
   microphone), real speech, a denied permission, a missing dictation language, and how reading sounds.
 - The browser panel on a screen: how the page sits in its place, the menu and palette over it, dialogs
   of a page as the user sees them, trackpad gestures, and cookies after a restart. The inspector: a check only
@@ -249,17 +260,18 @@ be opened without signing in. The account connects other machines and lists thos
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
 - The browser panel lacks the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
   profiles, downloads, and tabs after a restart.
-- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
-  voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
+- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, a dictionary shared through the server,
+  pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: SnapShots, Tools, Devices. Left out of the others: language, usage data,
-  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
-  entries, project grouping, side chat target, proactive panels, editing snooze times and keybindings,
+  dropped. Without a page: Tools, Devices. Left out of the others: language, usage data,
+  the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview width, shared panel width, math, rich text composer, resizing images, navigation
+  entries, project grouping, side chat target, proactive panels, editing snooze times,
   hosts and issue trackers, clean-up rules for worktrees and default actions.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
+- The right panel does not slide, and the composer is not glass: the toolkit blurs only under menus and dialogs.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.

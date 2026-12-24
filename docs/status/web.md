@@ -36,7 +36,7 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
 are in `web/steps_family.mjs` and `web/steps_agents.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull
 requests in `web/steps_pulls.mjs` and `steps_pull_writes.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks (also `web/steps_task_due.mjs`) in
-`web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). The settings window is in `web/steps_settings.mjs`. Each run has a home of its own, so all of
+`web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). The settings window is in `web/steps_settings.mjs`, its keybindings in `web/steps_keys.mjs`. Each run has a home of its own, so all of
 them can run at once on different ports. Steps may export `prepare({ root, home, agent })`,
 which gives the server its folder, environment and settings, and
 `machines({ t3, port, home })`, which starts more machines beside it.
@@ -75,8 +75,7 @@ keybindings, palette, model menu, light look.
 
 - Choosing a folder in a dialog, Finder, full screen, the browser panel and voice. A path is typed instead.
 - Importing and exporting themes, and themes the server publishes. Own themes stay in this browser.
-- `keybindings.json` of the server is not read; the default keys apply. Some keys, such as Cmd+W and Cmd+T,
-  stay with the browser.
+- Some keys, such as Cmd+W and Cmd+T, stay with the browser. The page of the keybindings says so.
 - The text of a conversation is not told to screen readers, and the browser's own search does not find it.
   The desktop does not tell it either.
 - No service worker, notifications or installing as an app.

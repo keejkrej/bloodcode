@@ -18,6 +18,7 @@ fresh test homes. Linux was not tried.
 | Skills and commands of a folder (`skills.blood`, `folders.blood`) | Against the official server in a test repository with its own skills: Claude 69 commands and 17 skills, equal in names, order and every field; Codex 105 skills, the same set. The real window shows 80 entries under `/` and 15 under `$`, as with the official server. A session that starts where something changed makes clients ask again. |
 | Attachments and assets | Upload, delete, message images, file previews and project icons over the real socket and HTTP, with wrong tokens, paths and ranges. Both agents named the two colours of an uploaded picture. |
 | Names for threads and branches (`names.blood`) | One real call for each of title and branch with each provider. |
+| Cleaning up a dictated text (`tidying.blood`, `POST /api/voice/post-process`), with the prompts, limits and dictionary of the original | Tests, and over HTTP with a stand-in for the CLI; no real model |
 | Written commit messages, and titles and bodies of pull requests | A stand-in for the CLIs that write them. When the text cannot be written, the action fails before it changes anything. |
 | Skills named in a message, and plain words around them | 40,008 made-up messages gave the same prompt parts as the original's code. |
 | A Claude model's options | A model runs with its own usual effort when none is chosen, and gets no option that it does not have. 2,560 choices equal the original's. |
