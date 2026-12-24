@@ -4,9 +4,10 @@
 // is worth nothing to a reader: tied to a key that the browser signs with and never hands out. A
 // server that cannot do that, or a page without a secure context, gets a session for this tab only.
 const EARLY = 299000
-const GRANT = "urn:ietf:params:oauth:grant-type:token-exchange", ACCESS = "urn:ietf:params:oauth:token-type:access_token"
+export const GRANT = "urn:ietf:params:oauth:grant-type:token-exchange", ACCESS = "urn:ietf:params:oauth:token-type:access_token"
+export const BOOTSTRAP = "urn:t3:params:oauth:token-type:environment-bootstrap"
 const utf8 = new TextEncoder()
-const base64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")
+export const base64 = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=/g, "")
 const TAB = "t3code:session:"
 
 /** Why something did not work; `refused` when trying again cannot help. */
@@ -63,13 +64,18 @@ function good(r) {
 }
 
 /** Says that the owner of the key makes this one request (RFC 9449). */
-async function proof(s, method, url, token) {
+export async function proof(s, method, url, token) {
   const plain = new URL(url)
   plain.search = plain.hash = ""
   const claims = { htm: method, htu: plain.href, jti: crypto.randomUUID(), iat: Math.floor(Date.now() / 1000) }
   if (token) claims.ath = base64(await crypto.subtle.digest("SHA-256", utf8.encode(token)))
   const text = [{ typ: "dpop+jwt", alg: "ES256", jwk: s.jwk }, claims].map((part) => base64(utf8.encode(JSON.stringify(part)))).join(".")
   return `${text}.${base64(await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, s.key, utf8.encode(text)))}`
+}
+export async function proofKey() {
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
+  const { kty, crv, x, y } = await crypto.subtle.exportKey("jwk", pair.publicKey)
+  return { key: pair.privateKey, jwk: { kty, crv, x, y } }
 }
 const signed = async (s, method, url) => (s.key ? { authorization: `DPoP ${s.token}`, dpop: await proof(s, method, url, s.token) } : { authorization: `Bearer ${s.token}` })
 
@@ -104,15 +110,10 @@ export const greet = async (url, ms) => good(await ask(`${url}/.well-known/t3/en
 
 /** Trades a code for a session with `id`, for this tab when it cannot be kept safely. */
 export async function enlist(url, id, code, bound) {
-  let s
-  if (bound && globalThis.isSecureContext) {
-    const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign"])
-    const { kty, crv, x, y } = await crypto.subtle.exportKey("jwk", pair.publicKey)
-    s = { key: pair.privateKey, jwk: { kty, crv, x, y } }
-  }
+  const s = bound && globalThis.isSecureContext ? await proofKey() : undefined
   let got
   try {
-    got = await trade(url, { subject_token: code, subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", client_label: "Bloodcode in a browser", client_device_type: "unknown" }, s)
+    got = await trade(url, { subject_token: code, subject_token_type: BOOTSTRAP, client_label: "Bloodcode in a browser", client_device_type: "unknown" }, s)
   } catch (e) { throw e.refused ? new Trouble("The machine did not accept this code. Codes work once and end after a few minutes: make a new one there.", true) : e }
   if (got.key) try { await wait((await sessions("readwrite")).put(got, id)); sessionStorage.removeItem(TAB + id); return } catch { throw new Trouble("This browser does not let the page keep a session, so the machine cannot be added.") }
   await forget(id)
