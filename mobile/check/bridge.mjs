@@ -176,9 +176,9 @@ execFileSync(T3, ["project", "add", repo, "--base-dir", HOME_DIR], { env, stdio:
 await call("open", { a: "{}" });
 await call("size", size);
 await tell(ACCOUNT, 0, "", "https://relay.example.net");
-await sees("it starts with Railway", "Login with Railway");
+await sees("it starts with Railway", "Sign in with Railway");
 await picture("0-welcome");
-await tap("Login with Railway");
+await tap("Sign in with Railway");
 check("the host was asked to open the browser", signIn);
 // Stand in for a signed-in Android host. Only this local check knows the one-use bootstrap.
 // The shared app receives the roster and never sees a credential.
@@ -339,7 +339,7 @@ await tap("Settings");
 await picture("9-settings");
 await tap("Sign out");
 await tap("Sign out");
-await sees("signing out leads back to the start", "Login with Railway");
+await sees("signing out leads back to the start", "Sign in with Railway");
 check("the host ended the sign-in", !signIn);
 check("and drops its session and the connection", vault.size === 0 && sockets.size === 0 && kept.size === 0, [vault.size, sockets.size, kept.size]);
 check("and what is saved names no machine", !saved.includes(origin), saved);
