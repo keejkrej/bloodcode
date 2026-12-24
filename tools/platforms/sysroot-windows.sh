@@ -59,7 +59,7 @@ lib=$work/root/lib
 # One package's headers are mostly links to the other's.
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
-for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
+for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32 d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid gdi32 shell32 shlwapi uuid comdlg32 uiautomationcore windowscodecs; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
 gnu="$clang --target=x86_64-w64-windows-gnu"
