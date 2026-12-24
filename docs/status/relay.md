@@ -51,7 +51,7 @@ tested. Open before a real machine is linked: the reviewer has to confirm the fi
 ## Checked
 
 `relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]` runs everything below on loopback, with fresh homes, a
-stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 54
+stand-in sign-in service and a stand-in provider. All of it passed together on macOS arm64, beside 57
 unit tests (`blood test 'relay.*' relay`).
 
 | Check | What it shows |
@@ -62,6 +62,7 @@ unit tests (`blood test 'relay.*' relay`).
 | `attacks` | Wrong state, replayed code, wrong user, stolen link code, a machine that imitates another, a page of a machine that uses the dashboard, smuggled requests, slow heads, forged and repeated asks, a relay with a changed key, `/mcp` unchanged, no secret in a log. |
 | `key` | Signing in with the key: wrong and short keys, keys in an address or from another page, floods, a changed key, both ways and back, one shared name, and the key in no log, file or page. |
 | `service` | Install, update and remove the background service, with a stand-in `launchctl`. |
+| `homes` | Two T3 homes with a connector each, our `t3` and the official one: each code works only at its own. |
 | `shared` | One machine without a domain of one's own. |
 | `load` | The first table below. |
 | `far` | The second one. |
@@ -70,7 +71,7 @@ unit tests (`blood test 'relay.*' relay`).
 |---|---|
 | One message there and back | 0.3 ms, against 0.06 ms straight |
 | 80 sockets at once | 3 to 5 ms |
-| 25 Mbit/s line with 30 ms | 33 to 37 ms; 67 to 100 ms while files go both ways |
+| 25 Mbit/s line with 30 ms | 34 to 39 ms; 88 to 158 ms while files go both ways at 18 to 24 Mbit/s |
 | Beside 40 visitors who stop reading 500 MB each | 1 to 4 ms |
 | Memory of the relay | 8 MB empty, 10 MB in use, 54 MB at most |
 | Memory of a connector | 6 MB |
@@ -80,7 +81,7 @@ unit tests (`blood test 'relay.*' relay`).
 |---|---|---|
 | One download, two at once (line: 37) | 15, 21 Mbit/s | 35, 35 Mbit/s |
 | One upload (line: 37) | 8 Mbit/s | 35 Mbit/s |
-| A message there and back, 147 ms alone | 148 to 160 ms | 255 beside a download, 385 beside an upload |
+| A message there and back, 149 ms alone | 148 to 160 ms | 208 beside a download, 371 beside an upload |
 
 "Before" is 257a947. On Railway the same relay gave 12 to 15 Mbit/s and 20 for two, so the stand-in for the
 line is close. "Now" has not run there.
@@ -97,7 +98,8 @@ repeats this against a relay that is deployed.
 
 - **Linux x64:** the relay ran on Railway, the connector nowhere.
 - **Docker:** the image was never built here, because Docker was not running.
-- **Windows:** the code compiles for x64. It was not linked or run, and `build.sh` has no target for it.
+- **Windows:** the connector builds and links for x64 on a Mac. It never ran. The list below is for the first try.
+- **Folders with an odd name on Linux:** refused by a rule that is tested alone, not with systemd.
 - **Background services:** the real `launchctl`, `systemctl` and `schtasks` were never called.
 - **Phone and desktop app:** their links and QR code follow the official source. No app opened one.
 - **Railway's configuration** evaluates with Railway's npm package. No plan was made from it.
@@ -105,6 +107,23 @@ repeats this against a relay that is deployed.
 Only a deployment can show whether Railway's builder can compile the relay. Only one with a domain can show
 which DNS records Railway makes for a domain bought there, whether that domain counts toward the two of the
 Hobby plan, and how two names behave.
+
+## First try on Windows
+
+Use a fresh T3 home and a connector folder of its own, never the T3 in use, and a throwaway relay. The rules
+at the top of `docs/WINDOWS.md` hold. `t3-relay.exe` is one file: `relay/build.sh windows-x64` on a Mac.
+
+1. `t3-relay.exe status --home D:\try\link` says that nothing is linked and leaves no folder.
+2. Start `t3.exe serve --port 3999 --base-dir D:\try\home`. Then `t3-relay.exe link https://... --home D:\try\link
+   --base-dir D:\try\home`, and approve it. It must find Windows' certificates and say `Online at`.
+3. `status` names the home, the port and the full path of that `t3.exe`. With the official T3, whose server may
+   run as `node.exe`, it may only say `t3`. Then `--t3` has to name its `t3.exe`, since a `.cmd` cannot be started.
+4. In the dashboard: Open, a chat, a terminal, a 50 MB download, the list of devices, signing one out.
+5. A second `run` says that a connector runs already. Ctrl+C ends the first within a second.
+6. **After the user's yes, because it adds a task that starts at logon:** `service` shows the task, `service install`
+   adds it. No window may appear. Killing `t3-relay.exe` has it back within a minute, and `log.txt` in the
+   folder tells what it said. After Remove in the dashboard it must not come back: the task disables itself.
+   `unlink` deletes the task and the folder.
 
 ## Signing a device out
 

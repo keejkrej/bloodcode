@@ -179,8 +179,8 @@ behind the background service without running them:
 
 Everything else is in `~/.t3-relay`. `t3-relay unlink` stops the service and deletes both.
 
-**Windows is not ready.** The code compiles for it, but no program has been linked or run there.
-Until then, reach that machine through T3 Connect or Tailscale.
+**Windows is not ready.** `relay/build.sh windows-x64` builds the connector, but it has never run there.
+Until it has, reach that machine through T3 Connect or Tailscale.
 
 ## Use it
 
