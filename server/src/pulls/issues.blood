@@ -1,0 +1,477 @@
+/// Reads issues of GitHub for clients and agents. Nothing here changes one: orders to do so get a
+/// typed refusal, and what clients are told of an issue offers none.
+namespace t3.pulls
+
+/// The original also offers to create, edit, comment, label, assign and react.
+const ISSUE_CAPABILITIES: str = r#"{"create":false,"edit":false,"comment":false,"labels":false,"assignees":false,"reactions":false,"templates":false,"linkedPullRequests":true,"events":true,"search":true}"#
+const ISSUE_PERMISSIONS: str = r#"{"setState":false,"comment":false,"edit":false,"labels":false,"assignees":false}"#
+const ISSUE_AGE_MS: i64 = 30_000
+/// How many repositories are searched in one request.
+const SEARCHES: u64 = 10
+
+fn issue_error(op: str, detail: str, reason: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "IssueOperationError")
+    o.text("operation", op)
+    o.text("detail", detail)
+    if !reason.is_empty() { o.text("reason", reason) }
+    o.done()
+}
+
+fn issues_unavailable(reason: str, tracker: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "IssueUnavailableError")
+    o.text("reason", reason)
+    if !tracker.is_empty() { o.text("tracker", tracker) }
+    o.done()
+}
+
+fn issue_detail_of(t: Trouble) -> str {
+    match t.why {
+        .NoCli => "GitHub CLI is not installed.", .SignedOut => "GitHub authentication is unavailable. Sign in and retry."
+        .Limited => "GitHub API rate limit exceeded.", .NotFound => "GitHub could not find the requested issue.", _ => "The GitHub issue request failed."
+    }
+}
+
+fn issue_trouble(op: str, t: Trouble) -> str {
+    if t.why is .NoCli { return issues_unavailable("tool-missing", "github") }
+    if t.why is .SignedOut { return issues_unavailable("unauthenticated", "github") }
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "IssueOperationError")
+    o.text("operation", op)
+    o.text("detail", issue_detail_of(t))
+    if t.why is .NotFound { o.text("reason", "not-found") }
+    if t.why is .Limited { o.text("reason", "rate-limited"); if t.retry_at > 0 { o.int("retryAt", t.retry_at) } }
+    o.done()
+}
+
+// What GitHub says, as clients read it.
+
+fn issue_actor(v: std.json.Value) -> Option<str> {
+    let login = t3.provider.js.word(v, "login") ?? return .None
+    .Some("{\"login\":${t3.provider.js.q(login)},\"name\":${word_json(v, "name")},\"avatarUrl\":${word_json(v, "avatarUrl")}}")
+}
+
+fn issue_actors(all: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in all { if issue_actor(a) is .Some(x) { out.push(x) } }
+    out
+}
+
+fn issue_labels(all: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in all { if t3.provider.js.word(l, "name") is .Some(name) { out.push("{\"name\":${t3.provider.js.q(name)},\"color\":${word_json(l, "color")}}") } }
+    out
+}
+
+const ISSUE_STATES: str = r#"[{"category":"open","name":"Open"},{"category":"closed","name":"Completed","closeReason":"completed"},{"category":"closed","name":"Not planned","closeReason":"not-planned"},{"category":"closed","name":"Duplicate","closeReason":"duplicate"}]"#
+
+/// A state that the repository named itself.
+fn planning_state(status: std.json.Value) -> str {
+    let category = t3.provider.js.sub(status, "category")
+    let name = t3.provider.js.raw(status, "name", "\"\"")
+    if t3.provider.js.text(category, "state") != "CLOSED" { return "{\"category\":\"open\",\"name\":$name}" }
+    let reason = t3.provider.js.text(category, "stateReason")
+    let more = if reason.is_empty() || reason == "REOPENED" { "" } else { ",\"closeReason\":${t3.provider.js.q(std.text.replace(std.text.ascii_lower_str(reason), "_", "-"))}" }
+    "{\"category\":\"closed\",\"name\":$name$more}"
+}
+
+fn issue_state(v: std.json.Value) -> str {
+    if t3.provider.js.has(v, "status") { return planning_state(t3.provider.js.sub(v, "status")) }
+    if upper(v, "state") != "CLOSED" { return "{\"category\":\"open\",\"name\":\"Open\"}" }
+    match upper(v, "stateReason") {
+        "COMPLETED" => "{\"category\":\"closed\",\"name\":\"Completed\",\"closeReason\":\"completed\"}"
+        "NOT_PLANNED" => "{\"category\":\"closed\",\"name\":\"Not planned\",\"closeReason\":\"not-planned\"}"
+        "DUPLICATE" => "{\"category\":\"closed\",\"name\":\"Duplicate\",\"closeReason\":\"duplicate\"}"
+        _ => "{\"category\":\"closed\",\"name\":\"Closed\"}"
+    }
+}
+
+/// `IssueSummary` with its project.
+fn issue_summary(v: std.json.Value, place: Place, assignees: Vec<std.json.Value>, labels: Vec<std.json.Value>) -> t3.provider.js.Obj {
+    let number = t3.provider.js.int(v, "number") ?? 0
+    let o = t3.provider.js.Obj.new()
+    o.text("tracker", "github")
+    o.text("host", "github.com")
+    o.text("scope", place.repository)
+    o.text("key", "$number")
+    o.text("displayKey", "#$number")
+    o.text("title", t3.provider.js.text(v, "title"))
+    o.text("url", t3.provider.js.text(v, "url"))
+    o.raw("author", or_null(issue_actor(t3.provider.js.sub(v, "author"))))
+    o.raw("state", issue_state(v))
+    o.text("createdAt", t3.provider.js.text(v, "createdAt"))
+    o.text("updatedAt", t3.provider.js.text(v, "updatedAt"))
+    o.raw("closedAt", word_json(v, "closedAt"))
+    o.raw("assignees", t3.provider.js.array(issue_actors(assignees)))
+    o.raw("labels", t3.provider.js.array(issue_labels(labels)))
+    o.int("commentCount", std.num.max(0, t3.provider.js.int(t3.provider.js.sub(v, "comments"), "totalCount") ?? 0))
+    o.text("projectId", place.project)
+    o.text("projectTitle", place.title)
+    o
+}
+
+fn remarks_json(comments: std.json.Value, viewer: str) -> str {
+    let out: Vec<str> = []
+    for c in t3.provider.js.list(comments, "nodes") {
+        let id = t3.provider.js.word(c, "id") ?? continue
+        let o = t3.provider.js.Obj.new()
+        o.text("id", id)
+        o.raw("author", or_null(issue_actor(t3.provider.js.sub(c, "author"))))
+        o.text("body", t3.provider.js.text(c, "body"))
+        o.text("createdAt", t3.provider.js.text(c, "createdAt"))
+        o.raw("url", word_json(c, "url"))
+        o.raw("reactions", t3.provider.js.array(reactions_json(t3.provider.js.list(c, "reactionGroups"), viewer)))
+        out.push(o.done())
+    }
+    t3.provider.js.array(out)
+}
+
+/// Comments are read from the newest back.
+fn earlier_cursor(comments: std.json.Value) -> str {
+    let page = t3.provider.js.sub(comments, "pageInfo")
+    if t3.provider.js.flag(page, "hasPreviousPage") { word_json(page, "startCursor") } else { "null" }
+}
+
+fn linked_pull(v: std.json.Value, closes: bool) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("repository", t3.provider.js.text(t3.provider.js.sub(v, "repository"), "nameWithOwner"))
+    o.int("number", t3.provider.js.int(v, "number") ?? 0)
+    o.text("title", t3.provider.js.text(v, "title"))
+    o.text("url", t3.provider.js.text(v, "url"))
+    o.text("state", match upper(v, "state") { "MERGED" => "merged", "CLOSED" => "closed", _ => "open" })
+    o.flag("isDraft", t3.provider.js.flag(v, "isDraft"))
+    o.flag("closesIssue", closes)
+    o.done()
+}
+
+fn pull_key_of(v: std.json.Value) -> str { "${std.text.ascii_lower_str(t3.provider.js.text(t3.provider.js.sub(v, "repository"), "nameWithOwner"))}#${t3.provider.js.int(v, "number") ?? 0}" }
+
+/// `IssueEvent`, or nothing for one that clients do not show.
+fn issue_event(v: std.json.Value) -> Option<str> {
+    let id = t3.provider.js.word(v, "id") ?? return .None
+    let at = t3.provider.js.word(v, "createdAt") ?? return .None
+    let label = word_json(t3.provider.js.sub(v, "label"), "name")
+    let who = word_json(t3.provider.js.sub(v, "assignee"), "login")
+    let (kind, detail) = match t3.provider.js.text(v, "__typename") {
+        "ClosedEvent" => ("closed", "null"), "ReopenedEvent" => ("reopened", "null"), "LabeledEvent" => ("labeled", label), "UnlabeledEvent" => ("unlabeled", label)
+        "AssignedEvent" => ("assigned", who), "UnassignedEvent" => ("unassigned", who), "RenamedTitleEvent" => ("renamed", word_json(v, "currentTitle")), "CrossReferencedEvent" => ("referenced", "null"), _ => return .None
+    }
+    let o = t3.provider.js.Obj.new()
+    o.text("id", id)
+    o.text("kind", kind)
+    let source = t3.provider.js.sub(v, "source")
+    let number = t3.provider.js.int(source, "number") ?? 0
+    let repository = t3.provider.js.word(t3.provider.js.sub(source, "repository"), "nameWithOwner")
+    let from = t3.provider.js.text(source, "__typename")
+    if kind == "referenced" && from is "PullRequest" | "Issue" && number > 0 && repository is .Some(name) {
+        detail = t3.provider.js.q("$name#$number")
+        if t3.provider.js.word(source, "url") is .Some(url) {
+            o.raw("reference", "{\"repository\":${t3.provider.js.q(name)},\"number\":$number,\"kind\":\"${if from == "Issue" { "issue" } else { "pull-request" }}\",\"url\":${t3.provider.js.q(url)}}")
+        }
+    }
+    o.raw("detail", detail)
+    o.raw("actor", or_null(issue_actor(t3.provider.js.sub(v, "actor"))))
+    o.text("createdAt", at)
+    .Some(o.done())
+}
+
+fn issue_json(data: std.json.Value, issue: std.json.Value, place: Place, writable: bool, rest: Rest) -> str {
+    let viewer = t3.provider.js.text(t3.provider.js.sub(data, "viewer"), "login")
+    let statuses = nodes(t3.provider.js.sub(data, "repository"), "planningStatuses")
+    let assignees = nodes(issue, "assignees")
+    assignees.append_cloned(rest.assignees)
+    let labels = nodes(issue, "labels")
+    labels.append_cloned(rest.labels)
+    let closing = nodes(issue, "closedByPullRequestsReferences")
+    closing.append_cloned(rest.closing)
+    let known: Vec<str> = []
+    let pulls: Vec<str> = []
+    for c in closing { if !known.contains(pull_key_of(c)) { known.push(pull_key_of(c)); pulls.push(linked_pull(c, true)) } }
+    let events: Vec<str> = []
+    for e in t3.provider.js.list(t3.provider.js.sub(issue, "timelineItems"), "nodes") {
+        let source = t3.provider.js.sub(e, "source")
+        if t3.provider.js.text(source, "__typename") == "PullRequest" && !known.contains(pull_key_of(source)) { known.push(pull_key_of(source)); pulls.push(linked_pull(source, false)) }
+        if issue_event(e) is .Some(x) { events.push(x) }
+    }
+    let comments = t3.provider.js.sub(issue, "comments")
+    let o = issue_summary(issue, place, assignees, labels)
+    o.flag("writable", writable)
+    o.raw("capabilities", ISSUE_CAPABILITIES)
+    o.raw("viewerPermissions", ISSUE_PERMISSIONS)
+    o.raw("states", if statuses.is_empty() { ISSUE_STATES.clone() } else { t3.provider.js.array(statuses.map({ s => planning_state(s) })) })
+    o.raw("viewer", if viewer.is_empty() { "null" } else { t3.provider.js.q(viewer) })
+    o.text("body", t3.provider.js.text(issue, "body"))
+    o.raw("reactions", t3.provider.js.array(reactions_json(t3.provider.js.list(issue, "reactionGroups"), viewer)))
+    o.raw("comments", remarks_json(comments, viewer))
+    o.raw("commentsCursor", earlier_cursor(comments))
+    o.raw("events", t3.provider.js.array(events))
+    o.raw("linkedPullRequests", t3.provider.js.array(pulls))
+    o.done()
+}
+
+// Reading.
+
+/// Labels, assignees and pull requests beyond the first page.
+struct Rest { labels: Vec<std.json.Value> = [], assignees: Vec<std.json.Value> = [], closing: Vec<std.json.Value> = [] }
+
+fn the_issue(data: std.json.Value) -> std.json.Value fails { Trouble } {
+    let v = js_at(data, ["repository", "issue"])
+    if v.is_null() { fail gone() }
+    v
+}
+
+/// Some repositories may not tell the states they named themselves. Then GitHub's own must do.
+fn status_refused(t: Trouble) -> bool { t.why is .Refused && std.text.contains(std.text.ascii_lower_str(t.message), "status") }
+
+/// `key` is an issue's number as text.
+fn issue_number(key: str) -> i64 fails { Trouble } {
+    let n = (try std.text.parse_i64(key)).ok() ?? 0
+    if n <= 0 || n > 2_147_483_647 || "$n" != key { fail gone() }
+    n
+}
+
+fn Gh.issue(g: Gh, place: Place, key: str, writable: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let vars = naming(place, issue_number(key)?).done()
+    let data: std.json.Value = try { g.query("IssueDetailWithStatus", vars, true)? } catch {
+        Trouble { why, message, retry_at } => { let t = Trouble { why, message, retry_at }; if !status_refused(t) { fail t }; g.query("IssueDetail", vars, true)? }
+    }
+    let issue = the_issue(data)?
+    let rest = Rest {}
+    let labels = next_cursor(t3.provider.js.sub(issue, "labels"))
+    let assignees = next_cursor(t3.provider.js.sub(issue, "assignees"))
+    let closing = next_cursor(t3.provider.js.sub(issue, "closedByPullRequestsReferences"))
+    for _ in 0..PAGES {
+        if labels is .None && assignees is .None && closing is .None { break }
+        let o = naming(place, issue_number(key)?)
+        o.opt("labelsCursor", labels)
+        o.opt("assigneesCursor", assignees)
+        o.opt("closingPullRequestsCursor", closing)
+        o.flag("withLabels", labels is .Some(_))
+        o.flag("withAssignees", assignees is .Some(_))
+        o.flag("withClosingPullRequests", closing is .Some(_))
+        let more = the_issue(g.query("IssueCollections", o.done(), true)?)?
+        rest.labels.append_cloned(nodes(more, "labels"))
+        rest.assignees.append_cloned(nodes(more, "assignees"))
+        rest.closing.append_cloned(nodes(more, "closedByPullRequestsReferences"))
+        labels = next_cursor(t3.provider.js.sub(more, "labels"))
+        assignees = next_cursor(t3.provider.js.sub(more, "assignees"))
+        closing = next_cursor(t3.provider.js.sub(more, "closedByPullRequestsReferences"))
+    }
+    issue_json(data, issue, place, writable, rest)
+}
+
+fn Gh.issue_comments(g: Gh, place: Place, key: str, cursor: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let o = naming(place, issue_number(key)?)
+    o.text("cursor", cursor)
+    let data = g.query("IssueComments", o.done(), true)?
+    let comments = t3.provider.js.sub(the_issue(data)?, "comments")
+    "{\"comments\":${remarks_json(comments, t3.provider.js.text(t3.provider.js.sub(data, "viewer"), "login"))},\"nextCursor\":${earlier_cursor(comments)}}"
+}
+
+fn Gh.issue_candidates(g: Gh, place: Place) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let repository = t3.provider.js.sub(g.query("IssueCandidates", "{\"owner\":${t3.provider.js.q(place.owner())},\"name\":${t3.provider.js.q(place.name())}}", true)?, "repository")
+    if repository.is_null() { fail gone() }
+    let labels = nodes(repository, "labels").map({ l => "{\"name\":${t3.provider.js.raw(l, "name", "\"\"")},\"color\":${t3.provider.js.raw(l, "color", "null")},\"description\":${t3.provider.js.raw(l, "description", "null")}}" })
+    let people: Vec<str> = []
+    for u in nodes(repository, "assignableUsers") {
+        let login = t3.provider.js.word(u, "login") ?? continue
+        people.push("{\"login\":${t3.provider.js.q(login)},\"name\":${word_json(u, "name")},\"avatarUrl\":${word_json(u, "avatarUrl")},\"id\":${t3.provider.js.q(login)}}")
+    }
+    let cut = has_more(t3.provider.js.sub(repository, "labels")) || has_more(t3.provider.js.sub(repository, "assignableUsers"))
+    "{\"labels\":${t3.provider.js.array(labels)},\"assignees\":${t3.provider.js.array(people)},\"truncated\":$cut}"
+}
+
+fn has_more(connection: std.json.Value) -> bool { t3.provider.js.flag(t3.provider.js.sub(connection, "pageInfo"), "hasNextPage") }
+
+fn search_word(s: str) -> str { "\"${std.text.replace(std.text.replace(s, "\\", "\\\\"), "\"", "\\\"")}\"" }
+
+/// The words for GitHub's search. What the user typed is quoted, so that it cannot name another repository.
+fn issue_search(v: std.json.Value, repository: str, viewer: str) -> str {
+    let parts: Vec<str> = ["is:issue", "repo:$repository"]
+    let state = t3.provider.js.text(v, "state")
+    if state != "all" { parts.push("is:$state") }
+    match t3.provider.js.text(v, "involvement") { "assigned" => parts.push("assignee:$viewer"), "authored" => parts.push("author:$viewer"), "mentioned" => parts.push("mentions:$viewer"), _ => {} }
+    for l in t3.provider.js.texts(v, "labels") { parts.push("label:${search_word(l)}") }
+    if t3.provider.js.word(v, "assignee") is .Some(a) { parts.push("assignee:${search_word(a)}") }
+    parts.push("sort:${t3.provider.js.word(v, "sort") ?? "updated"}-desc")
+    for w in std.text.replace(std.text.replace(t3.provider.js.text(v, "query"), "\n", " "), "\t", " ").split(" ") { if !w.is_empty() { parts.push(search_word(w)) } }
+    std.text.join(parts, " ")
+}
+
+/// Projects whose own repository, not a tracked folder's, has issues to read here.
+fn Pulls.issue_places(p: Pulls, v: std.json.Value) -> Vec<Place> needs { std.sys.Clock } {
+    let without = t3.provider.js.texts(v, "excludeProjectIds")
+    p.places_like(v).filter({ x => !without.contains(x.project) && (if p.project_named(x.project) is .Some(own) { own.root == x.root } else { false }) })
+}
+
+fn is_ours(x: Place) -> bool { x.kind == "github" && x.host == "github.com" && is_repository(x.repository) }
+
+struct Dated { at: str, json: str }
+
+/// `IssueListResult`.
+fn Pulls.issue_list(p: Pulls, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let all = p.issue_places(v)
+    let cursors = t3.provider.js.sub(v, "cursors")
+    let scopes: Vec<Place> = []
+    let trackers: Vec<(str, str, bool, Vec<str>)> = []
+    for x in all {
+        match trackers.find_index({ t => t.0 == x.host }) {
+            .Some(i) => if !trackers[i].3.contains(x.project) { trackers[i].3.push(x.project.clone()) }
+            .None => trackers.push((x.host.clone(), x.kind.clone(), is_ours(x), [x.project.clone()]))
+        }
+        if is_ours(x) && !scopes.any({ s => same_word(s.repository, x.repository) }) { scopes.push(x.clone()) }
+    }
+    let mine = t3.provider.js.text(v, "involvement") is "assigned" | "authored" | "mentioned"
+    let viewer = ""
+    let trouble: Option<Trouble> = .None
+    if mine && !scopes.is_empty() { match (try p.viewer(true)) { .Ok(who) => viewer = who, .Err(t) => trouble = .Some(t) } }
+    let rows = std.num.clamp(t3.provider.js.int(v, "limit") ?? 50, 1, 100)
+    let wanted = scopes.filter({ s => cursors.is_null() || t3.provider.js.has(cursors, cursor_key(s)) })
+    let entries: Vec<Dated> = []
+    let errors: Vec<str> = []
+    let next = t3.provider.js.Obj.new()
+    let unusable = ""
+    let start = 0u64
+    while start < wanted.len() {
+        let some = wanted[start..std.num.min(start + SEARCHES, wanted.len())].to_vec()
+        start += SEARCHES
+        let parts = some.map({ s => Part { variables: [("q", "String!", t3.provider.js.q(issue_search(v, s.repository, viewer))), ("cursor", "String", t3.provider.js.raw(cursors, cursor_key(s), "null")), ("rows", "Int!", "$rows")] } })
+        let read: Result<Vec<std.json.Value>, Trouble> = if trouble is .Some(t) { .Err(t.clone()) } else { try p.gh.query_each("IssueSearchWithStatus", parts, true) }
+        if read is .Err(t) { if status_refused(t) { read = try p.gh.query_each("IssueSearch", parts, true) } }
+        for i in 0..some.len() {
+            let s = some[i].clone()
+            let page: std.json.Value = if read is .Ok(answers) { answers[i].clone() } else { .Null }
+            if page.is_null() {
+                let why = if read is .Err(t) { t.clone() } else { Trouble { why: .Refused, message: "" } }
+                if why.why is .NoCli || why.why is .SignedOut { unusable = issue_detail_of(why) }
+                if t3.provider.js.word(cursors, cursor_key(s)) is .Some(c) { next.text(cursor_key(s), c) }
+                errors.push("{\"projectId\":${t3.provider.js.q(s.project)},\"projectTitle\":${t3.provider.js.q(s.title)},\"message\":${t3.provider.js.q(issue_detail_of(why))}}")
+                continue
+            }
+            for n in t3.provider.js.list(page, "nodes") {
+                if t3.provider.js.text(n, "__typename") != "Issue" { continue }
+                entries.push(Dated { at: t3.provider.js.text(n, if t3.provider.js.text(v, "sort") == "created" { "createdAt" } else { "updatedAt" }), json: issue_summary(n, s, nodes(n, "assignees"), nodes(n, "labels")).done() })
+            }
+            if next_cursor(page) is .Some(c) { next.text(cursor_key(s), c) }
+        }
+    }
+    entries.sort_by({ a, b => b.at.cmp(a.at) })
+    let o = t3.provider.js.Obj.new()
+    o.raw("viewers", if viewer.is_empty() { "{}" } else { "{\"github.com\":${t3.provider.js.q(viewer)}}" })
+    o.raw("trackers", t3.provider.js.array(trackers.map({ t => tracker_json(t.0, t.1, t.2, t.3.len(), unusable) })))
+    o.raw("entries", t3.provider.js.array(entries.map({ e => e.json.clone() })))
+    o.raw("errors", t3.provider.js.array(errors))
+    o.raw("nextCursors", next.done())
+    o.raw("scopes", t3.provider.js.array(scopes.map({ s => "{\"projectId\":${t3.provider.js.q(s.project)},\"tracker\":\"github\",\"host\":\"github.com\",\"scope\":${t3.provider.js.q(s.repository)}}" })))
+    o.done()
+}
+
+fn cursor_key(s: Place) -> str { "github.com ${std.text.ascii_lower_str(s.repository)}" }
+
+fn tracker_json(host: str, kind: str, ours: bool, count: u64, unusable: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("tracker", kind)
+    o.text("host", host)
+    o.int("projectCount", count.to_i64())
+    o.raw("capabilities", if ours { ISSUE_CAPABILITIES } else { "null" })
+    o.flag("configured", ours && unusable.is_empty())
+    o.raw("detail", if !ours { t3.provider.js.q("Issues cannot be browsed for this host yet.") } else if unusable.is_empty() { "null" } else { t3.provider.js.q(unusable) })
+    o.done()
+}
+
+/// The project that an issue is read through, and whether the issue is of its own repository.
+fn Pulls.issue_place(p: Pulls, v: std.json.Value) -> Result<(Place, bool), str> needs { std.sys.Clock } {
+    let unsupported = issues_unavailable("tracker-unsupported", "")
+    if t3.provider.js.text(v, "tracker") != "github" { return .Err(unsupported) }
+    p.meet(t3.provider.js.text(v, "projectId"))
+    let own = p.issue_places(v).filter({ x => is_ours(x) })
+    if own.is_empty() { return .Err(unsupported) }
+    let scope = t3.provider.js.text(v, "scope").trim().clone()
+    if !is_repository(scope) { return .Err(issue_error("resolveRepository", "A repository was named that GitHub cannot address.", "")) }
+    let x = own[0].clone()
+    .Ok((Place { project: x.project, title: x.title, root: x.root, repository: scope.clone() }, own.any({ o => same_word(o.repository, scope) })))
+}
+
+/// `IssueLinkedThreadsResult`.
+fn Pulls.issue_threads(p: Pulls, v: std.json.Value) -> Result<str, str> needs { sqlite.Raw } {
+    let failed = issue_error("linkedThreads", "Could not load linked threads.", "")
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return .Err(failed)
+    let rows = (try db.query("""
+        SELECT t.thread_id, t.project_id, t.title, t.archived_at, $SETTLED,
+          COALESCE(json_extract(l.value, '$$.tracker'), ''), COALESCE(json_extract(l.value, '$$.host'), ''), COALESCE(json_extract(l.value, '$$.scope'), ''), COALESCE(json_extract(l.value, '$$.key'), '')
+        FROM orchestration_v2_projection_threads t JOIN json_each(t.payload_json, '$$.issues') l
+        WHERE t.deleted_at IS NULL AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$$.issues[0]') END) IS NOT NULL
+          AND json_extract(t.payload_json, '$$.lineage.sideChat') IS NOT 1
+        ORDER BY t.updated_at DESC, t.thread_id ASC
+        """, [])).ok()
+    let out: Vec<str> = []
+    let seen: Vec<str> = []
+    if rows is .Some(found) { for r in found {
+        let same = r[5].text() == t3.provider.js.text(v, "tracker") && same_word(r[6].text(), t3.provider.js.text(v, "host").trim().clone()) && same_word(r[7].text(), t3.provider.js.text(v, "scope").trim().clone()) && same_word(r[8].text(), t3.provider.js.text(v, "key").trim().clone())
+        if !same || seen.contains(r[0].text()) { continue }
+        seen.push(r[0].text())
+        out.push("{\"id\":${t3.provider.js.q(r[0].text())},\"projectId\":${t3.provider.js.q(r[1].text())},\"title\":${t3.provider.js.q(r[2].text())},\"archivedAt\":${if r[3].text().is_empty() { "null" } else { t3.provider.js.q(r[3].text()) }},\"settled\":${r[4].int() == 1}}")
+    } }
+    let sound = rows is .Some(_)
+    sqlite.Db.close(move db)
+    if sound { .Ok("{\"threads\":${t3.provider.js.array(out)}}") } else { .Err(failed) }
+}
+
+/// What a method of `issues.` lacks, as the client reads it.
+fn wrong_issue_input(kind: str, v: std.json.Value) -> Option<str> {
+    if kind == "list" { return if t3.provider.js.text(v, "state") is "all" | "open" | "closed" { .None } else { .Some("Missing key\n  at [\"state\"]") } }
+    let names: Vec<str> = if kind == "linkedThreads" { ["tracker", "host", "scope", "key"] } else if kind == "candidates" { ["projectId", "tracker", "scope"] } else { ["projectId", "tracker", "scope", "key"] }
+    if kind == "comments" { names.push("cursor") }
+    for key in names { if t3.provider.js.word(v, key) is .None { return .Some("Missing key\n  at [\"$key\"]") } }
+    .None
+}
+
+/// Answers a method of `issues.` with its result or its error. Nothing is changed on GitHub.
+pub fn Pulls.issue_call(p: Pulls, tag: str, v: std.json.Value) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let kind = std.text.replace(tag, "issues.", "")
+    match kind {
+        "list" => return .Ok(p.issue_list(v))
+        "linkedThreads" => return p.issue_threads(v)
+        // GitHub's issues are read one by one in the original, too.
+        "summaries" => return .Err(issue_error(kind, "This tracker does not support reading linked issues together.", ""))
+        "detail" | "comments" | "candidates" => {}
+        _ => return .Err(issue_error(kind, "This server cannot change issues yet.", "read-only"))
+    }
+    let (place, own) = match p.issue_place(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let key = t3.provider.js.text(v, "key")
+    let read: Result<str, Trouble> = try {
+        match kind {
+            "comments" => p.gh.issue_comments(place, key, t3.provider.js.text(v, "cursor"))?
+            "candidates" => p.gh.issue_candidates(place)?
+            _ => {
+                let shelf = "issue|${place.project}|${std.text.ascii_lower_str(place.repository)}|$key"
+                if t3.provider.js.flag(v, "refresh") { p.forget([shelf.clone()]) }
+                let (held, epoch) = p.claim(shelf, ISSUE_AGE_MS)
+                if held is .Some(text) { text } else {
+                    let fresh: Result<str, Trouble> = try p.gh.issue(place, key, own)
+                    p.finish(shelf, epoch, if fresh is .Ok(text) { .Some(text.clone()) } else { .None })
+                    match fresh { .Ok(text) => text, .Err(t) => fail t }
+                }
+            }
+        }
+    }
+    match read { .Ok(text) => .Ok(text), .Err(t) => .Err(issue_trouble(kind, t)) }
+}
+
+test "an issue is told as clients read it" {
+    let raw = r#"{"viewer":{"login":"me"},"repository":{"planningStatuses":{"nodes":[]},"issue":{"number":5,"title":"T","url":"u","state":"CLOSED","stateReason":"NOT_PLANNED","createdAt":"a","updatedAt":"b","closedAt":"c","author":null,"assignees":{"nodes":[{"login":"ann","name":"","avatarUrl":"x"}]},"labels":{"nodes":[{"name":"bug","color":"red"}]},"body":"B","reactionGroups":[],"comments":{"totalCount":2,"pageInfo":{"hasPreviousPage":true,"startCursor":"s"},"nodes":[{"id":"1","author":{"login":"bo"},"body":"hi","createdAt":"d","url":"v","reactionGroups":[]}]},"closedByPullRequestsReferences":{"nodes":[{"number":7,"title":"P","url":"w","state":"MERGED","isDraft":false,"repository":{"nameWithOwner":"O/n"}}]},"timelineItems":{"nodes":[{"__typename":"LabeledEvent","id":"e","createdAt":"f","actor":{"login":"ann"},"label":{"name":"bug"}},{"__typename":"CrossReferencedEvent","id":"g","createdAt":"h","actor":null,"source":{"__typename":"PullRequest","number":7,"title":"P","url":"w","state":"MERGED","repository":{"nameWithOwner":"o/n"}}},{"__typename":"Other"}]}}}}"#
+    let data = t3.provider.js.parse(raw) ?? .Null
+    let v = t3.provider.js.parse(issue_json(data, js_at(data, ["repository", "issue"]), Place { project: "p", title: "t", root: "/", repository: "o/n" }, true, Rest {})) ?? .Null
+    assert t3.provider.js.text(v, "displayKey") == "#5" && t3.provider.js.raw(v, "state", "") == r#"{"category":"closed","name":"Not planned","closeReason":"not-planned"}"#
+    assert t3.provider.js.text(v, "commentsCursor") == "s" && t3.provider.js.list(v, "comments").len() == 1 && t3.provider.js.list(v, "states").len() == 4 && t3.provider.js.raw(v, "assignees", "") == r#"[{"login":"ann","name":null,"avatarUrl":"x"}]"#
+    let events = t3.provider.js.list(v, "events")
+    assert events.len() == 2 && t3.provider.js.text(events[0], "detail") == "bug" && t3.provider.js.text(events[1], "detail") == "o/n#7" && t3.provider.js.text(t3.provider.js.sub(events[1], "reference"), "kind") == "pull-request"
+    let pulls = t3.provider.js.list(v, "linkedPullRequests")
+    assert pulls.len() == 1 && t3.provider.js.flag(pulls[0], "closesIssue") && t3.provider.js.text(pulls[0], "state") == "merged"
+}
+
+test "what a user searches for cannot leave the repository" {
+    let v = t3.provider.js.parse(r#"{"state":"open","involvement":"assigned","labels":["a b"],"query":"crash repo:x/y \"q"}"#) ?? .Null
+    assert issue_search(v, "o/n", "me") == r#"is:issue repo:o/n is:open assignee:me label:"a b" sort:updated-desc "crash" "repo:x/y" "\"q""#
+}
