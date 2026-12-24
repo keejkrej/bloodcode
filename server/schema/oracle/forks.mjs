@@ -3,6 +3,7 @@
 // The real Codex program runs, but its model is a stand-in in this script: no account, no network.
 // usage: node forks.mjs ORIGIN TOKEN_FILE HOME_DIR WORK_DIR OUT_FILE PART    (PAIRING: a pairing token)
 // PART is forks, sides, or switch; each wants a server with a fresh home, so they can run side by side.
+// PART stay makes one thread and keeps the model up until it is killed, for the web client.
 // CODEX names the program when it is not `codex` on the PATH. This script writes the home's settings.json.
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -176,6 +177,13 @@ const parts = {
     await turn("other", "with another provider", { modelSelection: two });
     ok(await command("thread.archive", "src", "archive-src"));
     return ["src", "early-side", "side", "past", "kept", "other"];
+  },
+  async stay() {
+    await create("src", { title: "Fruit" });
+    await turn("src", "first apple");
+    await turn("src", "second pear");
+    console.log("ready");
+    await new Promise(() => setInterval(() => {}, 1000));
   },
   async switch() {
     await create("src");
