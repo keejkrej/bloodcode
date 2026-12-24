@@ -1,0 +1,337 @@
+/// The pull requests a thread is linked to, for agents. None of this talks to a host.
+namespace t3.tools
+
+/// A pull request with its address. Host and repository are in small letters.
+@derive(Eq, Show)
+struct Target { host: str, repository: str, number: i64, url: str }
+
+fn Target.json(t: Target) -> t3.orch.J { t3.orch.obj([("host", .Str(t.host.clone())), ("repository", .Str(t.repository.clone())), ("number", t3.orch.J.int(t.number)), ("url", .Str(t.url.clone()))]) }
+fn Target.fields(t: Target) -> Vec<(str, t3.orch.J)> { [("host", .Str(t.host.clone())), ("repository", .Str(t.repository.clone())), ("number", t3.orch.J.int(t.number))] }
+fn Target.is(t: Target, link: t3.orch.J) -> bool { t3.orch.pull_key(link) == "${t.host}/${t.repository}#${t.number}" }
+
+/// A failure with a name of its own, which programs read instead of a code.
+fn named(tag: str, message: str) -> Failure { Failure { code: "", message: message.clone(), tag: tag.clone() } }
+
+fn no_address() -> Failure { named("PullRequestUrlInvalidError", "This is not a recognised pull request URL. For other HTTP(S) URLs, also pass repository and number.") }
+
+/// Host and path of a web address, the host in small letters and without port.
+fn web_parts(url: str) -> Option<(str, Vec<str>)> {
+    let scheme = std.text.ascii_lower_str(url[0..url.floor_char_boundary(8)].clone())
+    let rest = if scheme.starts_with("https://") { url[8..].clone() } else if scheme.starts_with("http://") { url[7..].clone() } else { return .None }
+    let end = rest.len()
+    for mark in ["?", "#"] { if (try rest.find(mark)) is .Ok(i) && i < end { end = i } }
+    let parts = std.text.split(rest[0..end].clone(), "/")
+    let place = std.text.split(parts[0], "@")
+    let host = std.text.split(std.text.ascii_lower_str(place[place.len() - 1]), ":")[0].clone()
+    if host.is_empty() || host.contains(" ") { return .None }
+    .Some((host, parts[1..].to_vec().filter({ p => !p.is_empty() })))
+}
+
+/// The host whose pull requests have addresses like this one's, for the public hosts.
+fn public_kind(host: str) -> str {
+    match host { "github.com" => "github", "gitlab.com" => "gitlab", "bitbucket.org" => "bitbucket", "codeberg.org" => "forgejo", _ => "" }
+}
+
+/// Reads the address of a pull request on GitHub, GitLab, Bitbucket or Forgejo.
+priv fn parse_address(url: str) -> Option<Target> {
+    let (host, parts) = web_parts(url)?
+    for i in 1..parts.len() {
+        let word = if parts[i] == "-" && i + 1 < parts.len() { "-/${parts[i + 1]}" } else { parts[i].clone() }
+        let fits = match word { "pull" => i == 2, "-/merge_requests" => i >= 2, "pull-requests" => i == 2, "pulls" => i == 2 && host != "github.com", _ => false }
+        if !fits { continue }
+        let at = if word.starts_with("-/") { i + 2 } else { i + 1 }
+        if at >= parts.len() { return .None }
+        let number: Option<i64> = try std.text.parse_i64(parts[at])
+        let n = number?
+        if n <= 0 { return .None }
+        return .Some(Target { host, repository: std.text.ascii_lower_str(std.text.join(parts[0..i].to_vec(), "/")), number: n, url: url.clone() })
+    }
+    .None
+}
+
+/// Which pull request a call means. A number alone is one of the project's own repository, `home`.
+priv fn target_of(input: t3.orch.J, home: Option<t3.pulls.Forge>) -> Target fails { Failure } {
+    let home_host = if home is .Some(h) { h.host.clone() } else { "" }
+    let number = input.int_at("number")
+    if input.str_at("url") is .Some(url) {
+        if parse_address(url) is .Some(t) { return t.clone() }
+        let (host, _) = web_parts(url) ?? fail no_address()
+        let known = !public_kind(host).is_empty() || (host == home_host && (if home is .Some(h) { h.kind != "unknown" } else { false }))
+        let (Some(repository), Some(n)) = (input.str_at("repository"), number) else { fail no_address() }
+        if known { fail no_address() }
+        return Target { host, repository: std.text.ascii_lower_str(repository).trim().clone(), number: n, url }
+    }
+    let there = std.text.split(std.text.ascii_lower_str(input.str_or("host", "")), ":")[0].clone()
+    let repository = input.str_at("repository")
+    if repository is .None && (there.is_empty() || home_host.is_empty() || there == home_host) { if home is .Some(h) { repository = .Some(h.repository.clone()) } }
+    let (Some(named_repository), Some(n)) = (repository, number) else { fail named("PullRequestTargetIncompleteError", "Pass either url, or both repository and number.") }
+    let host = if there.is_empty() { home_host.clone() } else { there }
+    if host.is_empty() { fail named("PullRequestHostRequiredError", "This thread's project has no recognised remote. Pass host or url.") }
+    let repo = std.text.ascii_lower_str(named_repository).trim().clone()
+    let kind = public_kind(host)
+    if kind.is_empty() { if home is .Some(h) { kind = h.kind.clone() } }
+    let middle = match kind { "github" => "pull", "gitlab" => "-/merge_requests", "bitbucket" => "pull-requests", "forgejo" => "pulls", _ => fail named("PullRequestUrlUnavailableError", "This thread's project is on a host with no known pull request URL shape. Pass url.") }
+    let parts = std.text.split(repo, "/")
+    if parts.len() < 2 || (kind != "gitlab" && parts.len() != 2) || parts.any({ p => p.is_empty() || p.contains(" ") }) { fail named("PullRequestRepositoryInvalidError", "Pass repository as owner/repo, without the host.") }
+    Target { host: host.clone(), repository: repo.clone(), number: n, url: "https://$host/$repo/$middle/$n" }
+}
+
+const REPORT_BACK: str = "End your reply with: PR <full URL>, head <SHA>, checks and reviews <state>."
+
+/// A delegated child's report is how its parent learns of the pull request.
+fn is_child(thread: t3.orch.J) -> bool { field(thread, "lineage").is_str("relationshipToParent", "subagent") }
+
+fn seen_links(thread: t3.orch.J) -> Vec<t3.orch.J> { t3.orch.thread_links(thread).filter({ l => !l.is_str("source", "stack-dismissed") }) }
+
+/// The thread a call about links means, when the caller may change it.
+fn Desk.linking(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } { d.changeable(input.str_at("threadId") ?? d.caller.thread.clone())? }
+
+fn Desk.home_of(d: Desk, thread: t3.orch.J) -> Option<t3.pulls.Forge> needs { std.sys.Clock } { d.areas.workspace.pulls.forge_of(thread.str_or("projectId", "")) }
+
+fn Desk.link_one(d: Desk, thread: t3.orch.J, t: Target) needs { std.sys.Random } fails { Failure } {
+    let fields = t.fields()
+    fields.push(("url", .Str(t.url.clone())))
+    fields.push(("source", .Str("agent")))
+    let _ = d.command("thread.pull-request.link", d.command_id("pull-request-link", .None), thread.str_or("id", ""), fields)?
+}
+
+/// Reads the state of a linked pull request again soon. Only GitHub's are ever read.
+fn Desk.look_again(d: Desk, thread: t3.orch.J, t: Target) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    if t.host != "github.com" { return }
+    let ref = t3.orch.obj(t.fields())
+    ref.set("projectId", field(thread, "projectId"))
+    let _ = d.areas.workspace.pulls.call("pullRequests.invalidate", value_of(t3.orch.obj([("reference", ref)])), d.out)
+}
+
+fn value_of(j: t3.orch.J) -> std.json.Value { t3.provider.js.parse(j.text()) ?? .Null }
+
+fn link_pull_request(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let thread = d.linking(input)?
+    let t = target_of(input, d.home_of(thread))?
+    let already = seen_links(thread).any({ l => t.is(l) })
+    if already { d.look_again(thread, t) } else { d.link_one(thread, t)? }
+    let out = t.json()
+    out.set("alreadyLinked", .Bool(already))
+    if is_child(thread) { out.set("next", .Str(REPORT_BACK)) }
+    out
+}
+
+/// Numbers by repository, in the order in which the repositories first came.
+fn by_repository(targets: Vec<Target>) -> t3.orch.J {
+    let names: Vec<(str, str)> = []
+    for t in targets { if !names.any({ n => n.0 == t.host && n.1 == t.repository }) { names.push((t.host.clone(), t.repository.clone())) } }
+    let out: Vec<t3.orch.J> = []
+    for (host, repository) in names {
+        let numbers = targets.filter({ t => t.host == host && t.repository == repository }).map({ t => t3.orch.J.int(t.number) })
+        out.push(t3.orch.obj([("host", .Str(host.clone())), ("repository", .Str(repository.clone())), ("numbers", .Arr(numbers))]))
+    }
+    .Arr(out)
+}
+
+fn link_pull_requests(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let thread = d.linking(input)?
+    let targets: Vec<Target> = []
+    let wrong_ones: Vec<t3.orch.J> = []
+    for url in strings_at(input, "urls") {
+        match parse_address(url) {
+            .None => wrong_ones.push(.Str(url.clone()))
+            .Some(t) => if !targets.any({ o => o.host == t.host && o.repository == t.repository && o.number == t.number }) { targets.push(t.clone()) }
+        }
+    }
+    let links = seen_links(thread)
+    let fresh = targets.filter({ t => !links.any({ l => t.is(l) }) })
+    let old = targets.filter({ t => links.any({ l => t.is(l) }) })
+    for t in fresh { d.link_one(thread, t)? }
+    for t in old { d.look_again(thread, t) }
+    let out = t3.orch.obj([("linked", by_repository(fresh)), ("alreadyLinked", by_repository(old)), ("linkedCount", t3.orch.J.int(targets.len().to_i64()))])
+    if wrong_ones.len() > 0 { out.set("invalidUrls", .Arr(wrong_ones)) }
+    if is_child(thread) { out.set("next", .Str(REPORT_BACK)) }
+    out
+}
+
+fn unlink_pull_request(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let thread = d.linking(input)?
+    let t = target_of(input, d.home_of(thread))?
+    let was = seen_links(thread).any({ l => t.is(l) })
+    if was { let _ = d.command("thread.pull-request.unlink", d.command_id("pull-request-unlink", .None), thread.str_or("id", ""), t.fields())? }
+    let out = t3.orch.obj(t.fields())
+    out.set("wasLinked", .Bool(was))
+    out
+}
+
+fn unlink_pull_requests(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let thread = d.linking(input)?
+    let states = strings_at(input, "states")
+    let seen = seen_links(thread)
+    let gone = seen.filter({ l => states.contains(link_state(l)) })
+    let groups: Vec<t3.orch.J> = []
+    for l in gone {
+        let t = Target { host: std.text.ascii_lower_str(l.str_or("host", "")), repository: std.text.ascii_lower_str(l.str_or("repository", "")), number: l.int_at("number") ?? 0, url: "" }
+        let _ = d.command("thread.pull-request.unlink", d.command_id("pull-request-unlink", .None), thread.str_or("id", ""), t.fields())?
+        let state = link_state(l)
+        let at = groups.find_index({ g => g.is_str("host", t.host) && g.is_str("repository", t.repository) && g.is_str("state", state) })
+        if at is .Some(i) {
+            let numbers = members(groups[i], "numbers")
+            numbers.push(t3.orch.J.int(t.number))
+            groups[i].set("numbers", .Arr(numbers))
+        } else { groups.push(t3.orch.obj([("host", .Str(t.host.clone())), ("repository", .Str(t.repository.clone())), ("state", .Str(state)), ("numbers", .Arr([t3.orch.J.int(t.number)]))])) }
+    }
+    t3.orch.obj([("unlinked", .Arr(groups)), ("unlinkedCount", t3.orch.J.int(gone.len().to_i64())), ("remaining", t3.orch.J.int((seen.len() - gone.len()).to_i64()))])
+}
+
+/// Pull requests that build on each other, bottom first. `depths` tells how far up each one is.
+struct Chain { native: bool, layers: Vec<t3.orch.J>, depths: Vec<i64> }
+
+fn snapshot_of(l: t3.orch.J) -> t3.orch.J { field(l, "snapshot") }
+fn branch_key(l: t3.orch.J, branch: str) -> str { "${std.text.split(t3.orch.pull_key(l), "#")[0]}:$branch" }
+
+fn rank_in(order: Vec<i64>, l: t3.orch.J) -> u64 {
+    for i in 0..order.len() { if l.int_at("number") == .Some(order[i]) { return i } }
+    order.len()
+}
+
+priv fn chains_of(seen: Vec<t3.orch.J>) -> Vec<Chain> {
+    let out: Vec<Chain> = []
+    let placed: Vec<str> = []
+    for l in seen {
+        // The host's own stacks. Of what their members last said, the word that knows most of them counts.
+        if l.lacks("stack") || placed.contains(t3.orch.pull_key(l)) { continue }
+        let mine = "${branch_key(l, "")}${field(field(l, "stack"), "id").text()}"
+        let group = seen.filter({ o => !o.lacks("stack") && "${branch_key(o, "")}${field(field(o, "stack"), "id").text()}" == mine })
+        let order: Vec<i64> = []
+        let best: (u64, u64) = (0, 0)
+        for o in group {
+            let numbers: Vec<i64> = []
+            for layer in members(field(o, "stack"), "layers") { numbers.push(layer.int_at("number") ?? 0) }
+            let covers = numbers.filter({ n => group.any({ g => g.int_at("number") == .Some(n) }) }).len()
+            if order.is_empty() || covers > best.0 || (covers == best.0 && numbers.len() > best.1) { best = (covers, numbers.len()); order = numbers }
+        }
+        group.sort_by({ a, b => rank_in(order, a).cmp(rank_in(order, b)) })
+        let depths: Vec<i64> = []
+        for o in group { placed.push(t3.orch.pull_key(o)); depths.push(depths.len().to_i64()) }
+        out.push(Chain { native: true, layers: group, depths })
+    }
+    let rest = seen.filter({ l => !placed.contains(t3.orch.pull_key(l)) })
+    // Where each one's base branch is the head of another, that other is below it.
+    let below: Vec<Option<u64>> = []
+    for i in 0..rest.len() {
+        let l = rest[i].clone()
+        let under: Option<u64> = .None
+        if !l.lacks("snapshot") {
+            let wanted = branch_key(l, snapshot_of(l).str_or("baseBranch", ""))
+            let heads: Vec<u64> = []
+            for j in 0..rest.len() { if !rest[j].lacks("snapshot") && branch_key(rest[j], snapshot_of(rest[j]).str_or("headBranch", "")) == wanted { heads.push(j) } }
+            // A branch that was used again keeps its closed ones; its one open pull request counts.
+            if heads.len() > 1 { heads = heads.filter({ j => link_state(rest[j]) == "open" }) }
+            if heads.len() == 1 && heads[0] != i && !landed_before(l, rest[heads[0]]) { under = .Some(heads[0]) }
+        }
+        below.push(under)
+    }
+    let done: Vec<u64> = []
+    for i in 0..rest.len() {
+        if below[i] is .Some(_) { continue }
+        let chain = Chain { native: false, layers: [], depths: [] }
+        let next: Vec<(u64, i64)> = [(i, 0i64)]
+        while (try next.pop()) is .Ok((j, depth)) {
+            if done.contains(j) { continue }
+            done.push(j)
+            chain.layers.push(rest[j].clone())
+            chain.depths.push(depth)
+            for k in 0..rest.len() { let m = rest.len() - 1 - k; if below[m] == .Some(j) { next.push((m, depth + 1)) } }
+        }
+        if chain.layers.len() > 0 { out.push(chain) }
+    }
+    for i in 0..rest.len() { if !done.contains(i) { out.push(Chain { native: false, layers: [rest[i].clone()], depths: [0i64] }) } }
+    out
+}
+
+fn landed_before(l: t3.orch.J, under: t3.orch.J) -> bool {
+    let s = snapshot_of(l)
+    if s.is_str("state", "open") { return false }
+    let landed = t3.orch.parse_iso(s.str_at("mergedAt") ?? s.str_or("closedAt", "")) ?? return false
+    let linked = t3.orch.parse_iso(under.str_or("linkedAt", "")) ?? return false
+    landed < linked
+}
+
+const LINK_PAGE: u64 = 50
+
+/// A place in the list that stays right when links before it go away.
+fn link_place(l: t3.orch.J) -> str {
+    let number = "${l.int_at("number") ?? 0}"
+    while number.len() < 10 { number = "0$number" }
+    "${l.str_or("linkedAt", "")} ${l.str_or("host", "")} ${l.str_or("repository", "")} $number"
+}
+
+fn list_thread_pull_requests(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let _ = d.me()?
+    let id = input.str_at("threadId") ?? d.caller.thread.clone()
+    let thread = d.thread(id)?
+    if thread.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    links_page(seen_links(thread), strings_at(input, "states"), input.str_at("cursor"))
+}
+
+priv fn links_page(seen: Vec<t3.orch.J>, states: Vec<str>, cursor: Option<str>) -> t3.orch.J {
+    let chains = chains_of(seen)
+    let wanted = seen.filter({ l => (states.is_empty() || states.contains(if l.lacks("snapshot") { "open" } else { link_state(l) })) && (if cursor is .Some(c) { link_place(l) > c } else { true }) })
+    wanted.sort_by({ a, b => link_place(a).cmp(link_place(b)) })
+    let page = if wanted.len() > LINK_PAGE { wanted[0..LINK_PAGE].to_vec() } else { wanted.clone() }
+    let shown: Vec<t3.orch.J> = []
+    for l in page {
+        let s = snapshot_of(l)
+        let row = t3.orch.obj([("host", .Str(std.text.ascii_lower_str(l.str_or("host", "")))), ("repository", field(l, "repository")), ("number", field(l, "number")), ("url", field(l, "url")), ("source", field(l, "source")), ("watching", .Bool(!l.lacks("watch")))])
+        for key in ["state", "title", "headBranch", "baseBranch", "isDraft"] { row.set(key, field(s, key)) }
+        row.set("stack", .Null)
+        for c in chains {
+            if c.layers.len() < 2 { continue }
+            if c.layers.find_index({ o => t3.orch.pull_key(o) == t3.orch.pull_key(l) }) is .Some(i) {
+                row.set("stack", t3.orch.obj([("kind", .Str(if c.native { "native" } else { "derived" })), ("position", t3.orch.J.int(c.depths[i] + 1)), ("size", t3.orch.J.int(c.layers.len().to_i64()))]))
+                break
+            }
+        }
+        shown.push(row)
+    }
+    let whole: Vec<t3.orch.J> = []
+    for c in chains {
+        if !c.layers.any({ o => page.any({ l => t3.orch.pull_key(l) == t3.orch.pull_key(o) }) }) { continue }
+        whole.push(t3.orch.obj([("kind", .Str(if c.native { "native" } else { "derived" })), ("numbers", .Arr(c.layers.map({ o => field(o, "number") })))]))
+    }
+    t3.orch.obj([("pullRequests", .Arr(shown)), ("chains", .Arr(whole)), ("nextCursor", if wanted.len() > page.len() { .Str(link_place(page[page.len() - 1])) } else { .Null })])
+}
+
+priv fn target_told(input: str, home: Option<t3.pulls.Forge>) -> str {
+    let said: Result<Target, Failure> = try target_of(t3.orch.J.stored(input), home)
+    match said { .Ok(t) => "${t.host} ${t.repository} ${t.number} ${t.url}", .Err(f) => f.tag.clone() }
+}
+
+test "a pull request is named by its address, or by repository and number" {
+    let home: Option<t3.pulls.Forge> = .Some(t3.pulls.Forge { host: "github.com", repository: "Acme/App", kind: "github" })
+    // Recorded from the official server.
+    assert target_told(r#"{"url":"https://github.com/Acme/App/pull/7/files"}"#, home) == "github.com acme/app 7 https://github.com/Acme/App/pull/7/files"
+    assert target_told(r#"{"url":"https://github.com/acme/app/issues/5"}"#, home) == "PullRequestUrlInvalidError" && target_told(r#"{"url":"https://github.com/acme/app/issues/5","repository":"a/b","number":5}"#, home) == "PullRequestUrlInvalidError"
+    assert target_told(r#"{"url":"https://code.example.org/x"}"#, home) == "PullRequestUrlInvalidError" && target_told(r#"{"url":"https://code.example.org/x","repository":"A/b","number":3}"#, home) == "code.example.org a/b 3 https://code.example.org/x"
+    assert target_told(r#"{"url":"https://gitlab.com/a/b/c/-/merge_requests/4"}"#, home) == "gitlab.com a/b/c 4 https://gitlab.com/a/b/c/-/merge_requests/4"
+    assert target_told(r#"{"url":"https://bitbucket.org/a/b/pull-requests/4"}"#, home).starts_with("bitbucket.org a/b 4") && target_told(r#"{"url":"https://codeberg.org/a/b/pulls/4"}"#, home).starts_with("codeberg.org a/b 4")
+    for bad in ["x", "ftp://github.com/a/b/pull/1", "https://", "https://github.com/a/b/pull/0", "https://github.com/a/b/pull/x", "https://github.com/a/b/pull", "javascript:alert(1)"] { assert target_told("{\"url\":${quoted(bad)}}", home) == "PullRequestUrlInvalidError" }
+    assert target_told(r#"{"number":5}"#, home) == "github.com acme/app 5 https://github.com/acme/app/pull/5" && target_told("{}", home) == "PullRequestTargetIncompleteError"
+    assert target_told(r#"{"host":"gitlab.com","repository":"other/repo","number":5}"#, home).ends_with("https://gitlab.com/other/repo/-/merge_requests/5") && target_told(r#"{"host":"code.example.org","number":5}"#, home) == "PullRequestTargetIncompleteError"
+    assert target_told(r#"{"host":"code.example.org","repository":"a/b","number":5}"#, home).ends_with("https://code.example.org/a/b/pull/5") && target_told(r#"{"repository":"app","number":5}"#, home) == "PullRequestRepositoryInvalidError"
+    assert target_told(r#"{"number":5}"#, .None) == "PullRequestTargetIncompleteError" && target_told(r#"{"repository":"a/b","number":5}"#, .None) == "PullRequestHostRequiredError" && target_told(r#"{"host":"x.org","repository":"a/b","number":5}"#, .None) == "PullRequestUrlUnavailableError"
+}
+
+priv fn a_link(number: i64, head: str, base: str, more: str = "") -> t3.orch.J {
+    t3.orch.J.stored("{\"host\":\"github.com\",\"repository\":\"a/b\",\"number\":$number,\"url\":\"u$number\",\"source\":\"agent\",\"linkedAt\":\"2026-01-01T00:00:00.000Z\",\"stack\":null,\"snapshot\":{\"state\":\"open\",\"title\":\"T\",\"headBranch\":\"$head\",\"baseBranch\":\"$base\",\"isDraft\":false}$more}")
+}
+
+test "pull requests that build on each other are listed as one chain" {
+    let page = links_page([a_link(3, "c", "b"), a_link(1, "a", "main"), a_link(2, "b", "a"), a_link(9, "z", "main")], [], .None)
+    assert field(page, "chains").text() == r#"[{"kind":"derived","numbers":[1,2,3]},{"kind":"derived","numbers":[9]}]"#
+    assert field(members(page, "pullRequests")[2], "stack").text() == r#"{"kind":"derived","position":3,"size":3}"# && members(page, "pullRequests")[3].lacks("stack")
+    // Two that each build on the other must not loop.
+    assert members(links_page([a_link(1, "a", "b"), a_link(2, "b", "a")], [], .None), "chains").len() == 2
+    let many: Vec<t3.orch.J> = []
+    for i in 0..60 { many.push(a_link(i.to_i64() + 1, "h$i", "main")) }
+    let first = links_page(many, [], .None)
+    let second = links_page(many, ["open"], first.str_at("nextCursor"))
+    assert members(first, "pullRequests").len() == 50 && members(second, "pullRequests").len() == 10 && second.lacks("nextCursor")
+    assert members(links_page(many, ["merged"], .None), "pullRequests").is_empty()
+}

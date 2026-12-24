@@ -10,7 +10,8 @@ import { makeRoot, pause, startServer, until } from "../../../../tools/test-serv
 const here = dirname(fileURLToPath(import.meta.url));
 export const official = "/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/t3";
 
-export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settings = {} } = {}) {
+/** `prepare` gets the folders before the server starts and answers with what its environment needs. */
+export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settings = {}, prepare = () => ({}) } = {}) {
   const place = makeRoot();
   const work = join(place.root, "work");
   for (const name of ["", "go", "sessions", "prompts", "codex-home", "claude-home"]) mkdirSync(join(work, name), { recursive: true });
@@ -32,7 +33,8 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
     textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna" },
     ...settings,
   };
-  let server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)] });
+  const extra = prepare(place);
+  let server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)], extra });
   let step = 0;
   const lab = {
     ...place, work, git,
@@ -74,7 +76,7 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
     log: () => (existsSync(join(work, "stand-in.log")) ? readFileSync(join(work, "stand-in.log"), "utf8") : ""),
     async restart(signal = "TERM") {
       await server.stop(signal);
-      server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)] });
+      server = await startServer(binary, port, { ...place, settings: all, marks: [new RegExp(work)], extra });
     },
     /** The scheduled tasks as a client sees them. */
     async schedules() {

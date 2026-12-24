@@ -1,7 +1,7 @@
 // Writes catalog.blood: the tools as the official server lists them, but only those that work here
 // and only what they can do here.
 // usage: node catalog.gen.mjs CAPTURE.json
-// CAPTURE.json is the official answer to `tools/list`: `check/compare.mjs --tools CAPTURE.json` writes one.
+// CAPTURE.json is the official answer to `tools/list`: `check/pulls.mjs --tools CAPTURE.json` writes one.
 import { readFileSync, writeFileSync } from "node:fs";
 
 /** The tools that work here. One that does not must not be listed: an agent would rely on it. */
@@ -11,6 +11,8 @@ export const offered = [
   "t3_thread_search", "t3_thread_configure", "t3_thread_organize", "t3_pending_request", "t3_queue", "t3_thread_launch",
   "t3_project_list", "t3_project_read", "t3_project_create", "t3_project_update", "t3_project_delete",
   "schedule_task", "list_scheduled_tasks", "delete_scheduled_task", "run_scheduled_task_now",
+  "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests", "list_thread_pull_requests",
+  "pull_request_read", "pull_request_list", "pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "pull_request_merge", "ci_logs", "ci_rerun",
   "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
 ];
 
@@ -28,6 +30,10 @@ export const changes = {
     without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "delegatedFrom", "workflowRun", "workspaceStrategy.repositories"],
     words: [[" Outside a thread: `projectId` or `scratch`.", ""], ["Omit it and `attachments` for idle.", "Omit it for idle."]],
   },
+  // Stacks, private pull requests and reports on them are not there yet.
+  pull_request_read: { without: ["artifact"], choices: { "include.items": ["body", "checks", "threads", "comments", "diff"] }, words: [["threads: unresolved. artifacts: GitHub metadata.", "threads: unresolved."]] },
+  pull_request_create: { without: ["private", "stack"] },
+  pull_request_merge: { without: ["stack"] },
   t3_project_create: { needs: ["workspaceRoot"], words: [[/ No `workspaceRoot`: makes .*$/, ""]] },
   t3_environment_read: { words: [["identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`.", "identity and preferences."]] },
 };
@@ -44,7 +50,7 @@ export function changed(tool) {
     if (!schema.properties[name] || schema.required?.includes(name)) throw new Error(`${tool.name} cannot go without ${path}`);
     delete schema.properties[name];
   }
-  for (const [path, left] of Object.entries(change.choices ?? {})) path.split(".").reduce((at, part) => at.properties[part], next.inputSchema).enum = left;
+  for (const [path, left] of Object.entries(change.choices ?? {})) path.split(".").reduce((at, part) => (part === "items" ? at.items : at.properties[part]), next.inputSchema).enum = left;
   if (change.needs) next.inputSchema.required = [...(next.inputSchema.required ?? []), ...change.needs];
   for (const [from, to] of change.words ?? []) {
     let done = false;
