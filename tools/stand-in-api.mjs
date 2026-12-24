@@ -126,9 +126,21 @@ function answerOne(folder, method, where, body, accept) {
     if (method === "GET" && /^actions\/jobs\/\d+$/.test(rest)) answer(200, { id: Number(rest.slice(13)), run_id: 900 });
     if (method === "GET" && rest.startsWith("actions/runs/900/jobs")) answer(200, { total_count: 3, jobs: [{ id: 11, conclusion: "failure" }, { id: 12, conclusion: "failure" }, { id: 13, conclusion: "success" }] });
     if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(rest)) answer(200, "one\ntwo\nthree\n");
-    // `patch` of a pull request in the state is its whole diff.
-    const patch = method === "GET" && accept.includes("application/vnd.github.diff") && find(id, rest.match(/^pulls\/(\d+)$/)?.[1])?.patch;
-    if (patch) answer(200, patch);
+    // A verified diff reads the two commits by number, then compares them by exact SHA.
+    // Older clients request the patch itself by number.
+    if (method === "GET") {
+      const diff = accept.includes("application/vnd.github.diff");
+      const number = rest.match(/^pulls\/(\d+)$/)?.[1];
+      const pair = diff && rest.match(/^compare\/([a-f0-9]{7,64}\.\.\.[a-f0-9]{7,64})$/i)?.[1];
+      if (number || pair) {
+        const revisions = (p) => `${p.baseRefOid}...${p.headRefOid}`;
+        const pull = number ? find(id, number) : state.pulls.find((p) => p.repository === id && revisions(p) === pair);
+        if (!pull) answer(404, { message: "Not Found" });
+        if (!diff) answer(200, { base: { ref: pull.baseRefName, sha: pull.baseRefOid }, head: { ref: pull.headRefName, sha: pull.headRefOid }, changed_files: pull.changedFiles });
+        if (typeof pull.patch !== "string" || (pull.patchFor !== undefined && pull.patchFor !== revisions(pull))) answer(404, { message: "No patch for these revisions" });
+        answer(200, pull.patch);
+      }
+    }
     if (method === "GET" && /^stacks(\/\d+$|\?pull_request=)/.test(rest)) {
       const [, by, number] = rest.match(/^stacks(\/|\?pull_request=)(\d+)/);
       const one = (state.stacks ?? []).find((x) => x.repository === id && (by === "/" ? x.number === Number(number) : x.pulls.includes(Number(number))));

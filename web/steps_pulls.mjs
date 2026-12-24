@@ -6,6 +6,14 @@ import { mkdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { aPull, standIns } from "../tools/stand-ins.mjs"
 
+// Keep the patch tied to the commits it came from even when a step moves the branch.
+export function pullFive(baseRefOid, headRefOid, patch) {
+  return aPull(5, {
+    title: "Teach it five", body: "It counts to **five** now.\n\n<!-- a note to the author -->\n[Why](https://github.com/acme/app/issues/4)",
+    baseRefOid, headRefOid, patch, patchFor: `${baseRefOid}...${headRefOid}`,
+  })
+}
+
 export function prepare({ root, home, agent }) {
   const base = join(root, "stand-ins")
   mkdirSync(base)
@@ -18,7 +26,7 @@ export function prepare({ root, home, agent }) {
   execFileSync("/usr/bin/git", ["clone", "-q", at("acme.git"), app], { stdio: "ignore" })
   git(app, "remote", "set-url", "origin", "https://github.com/acme/app.git")
   const commit = (name, text, message) => { writeFileSync(join(app, name), text); git(app, "add", "-A"); git(app, "commit", "-q", "-m", message); return git(app, "rev-parse", "HEAD") }
-  commit("a.txt", "one\n", "Start here")
+  const baseRefOid = commit("a.txt", "one\n", "Start here")
   git(app, "push", "-q", "-u", "origin", "HEAD:main")
   git(app, "remote", "set-head", "origin", "main")
   git(app, "checkout", "-q", "--detach")
@@ -28,14 +36,14 @@ export function prepare({ root, home, agent }) {
   writeFileSync(stateFile, JSON.stringify({
     fail: null, subjects: {},
     repositories: { "acme/app": { viewerPermission: "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false } },
-    pulls: [aPull(5, { title: "Teach it five", body: "It counts to **five** now.\n\n<!-- a note to the author -->\n[Why](https://github.com/acme/app/issues/4)", headRefOid: head, patch: `${git(app, "show", "--format=", head)}\n` })],
+    pulls: [pullFive(baseRefOid, head, `${git(app, "show", "--format=", head)}\n`)],
   }))
   const kept = Object.fromEntries(["USER", "LOGNAME", "LANG", "LC_ALL"].filter((n) => process.env[n]).map((n) => [n, process.env[n]]))
   return {
     repo: app,
     env: { ...kept, T3CODE_HOME: home, BLOODCODE_HOME: home, DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", ...extra },
     settings: { textGenerationModelSelection: { instanceId: "codex", model: "stand-in" }, providerInstances: { codex: { driver: "codex", enabled: true }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: claude } } } },
-    more: { requests, git, change, head },
+    more: { requests, git, change, baseRefOid, head },
   }
 }
 
@@ -66,6 +74,9 @@ export default async (t) => {
   await shot("page")
   await press("Show changes", "button")
   say(await reads(/five\.txt/, 20000), "its changes show in the diff panel")
+  const calls = requests().map((r) => r.name)
+  const read = calls.indexOf("GET repos/acme/app/pulls/5")
+  say(read >= 0 && calls.indexOf(`GET repos/acme/app/compare/${t.baseRefOid}...${t.head}`, read + 1) > read && requests().every((r) => !r.unknown), "the diff compares the exact base and head after checking both revisions")
   await shot("changes")
   await press("Close diff"); await wait("Back to the list")
   await press("Back to the list", "button")
