@@ -5,6 +5,8 @@ namespace t3.cli
 struct Fake {
     asked: Vec<str> = []
     agent: str = ""
+    /// When set, check the file before a fake manager would open it for append.
+    boot_log: str = ""
     /// Answers by the start of a command line: the exit code and what it prints.
     answers: Vec<(str, u8, str)> = []
 }
@@ -18,6 +20,10 @@ layer FakeManager(fake: std.sync.Shared<std.sync.Mutex<Fake>>): std.sys.Process 
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         let program = std.text.replace(t3.platform.file_name(cmd.program) ?? "", ".exe", "")
         let line = "$program ${std.text.join(cmd.args, " ")}"
+        if line.starts_with("systemctl --user restart ") || program == "systemd-run" {
+            let path = std.sync.Shared.with_mutex(fake, |mut f| -> str { f.boot_log.clone() })
+            if !path.is_empty() { assert t3.platform.has_mode(path, 0o600)? }
+        }
         let loaded = ""
         if program == "launchctl" && cmd.args.len() == 3 && cmd.args[0] == "bootstrap" && cmd.args[2].ends_with(PLIST_FILE) {
             let file = std.sys.Fs.read_text(cmd.args[2]) ?? ""
@@ -77,7 +83,8 @@ fn fake_host(root: str, mac: bool) -> Host {
 
 fn fake_build(root: str, number: str) -> Build needs { TaskHost, std.sys.Fs } fails { std.sys.IoError } {
     let dir = t3.platform.join(root, "build-$number")
-    std.sys.Fs.make_dir_all("$dir/client/assets")?
+    // Model a private source package even when the installing shell uses umask 0002.
+    for folder in [dir.clone(), "$dir/client", "$dir/client/assets"] { wire.private_dir(folder)? }
     let binary = t3.platform.join(dir, t3.platform.program_name(wire.COMMAND))
     let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(binary), .Truncate, 0o700)?
     defer std.sys.Fs.close_quiet(move fd)
@@ -272,20 +279,40 @@ test "install, restart and uninstall on systemd" {
         defer std.sync.Shared.release_mutex(move fake)
         provide { std.sys.Process.Test } { provide { FakeManager(fake), NoTasks } {
             let h = fake_host(root, false)
+            std.sync.Shared.with_mutex(fake, |mut f| { f.boot_log = h.log_path() })
             let one = fake_build(root, "one")?
             assert h.install(one, false)? is .Installed
+            assert t3.platform.has_mode(h.log_path(), 0o600)? && std.sys.Fs.read_text(h.log_path())? == ""
+            let complete = t3.platform.join(t3.platform.join(versions_dir(h.base), one.version), BUILD_DONE)
+            let receipt = t3.platform.join(launcher_dir(h.base), BUILD_DONE)
+            for path in [complete, receipt] {
+                wire.check_file_owner(path)?
+                assert (std.sys.Fs.lstat(path)?.mode & 0o022) == 0
+            }
+            wire.check_ownership(h.base)?
             let start: Vec<str> = ["systemctl --user daemon-reload", "systemctl --user enable bloodcode.service", "systemctl --user reset-failed bloodcode.service", "systemctl --user restart bloodcode.service"]
             assert changes(fake) == start
             bad_selections(h, one)?
             assert changes(fake).is_empty()
             assert std.sys.Fs.read_text(h.unit_path)?.contains("ExecStart=\"${h.base}/runtime/launcher-blood/bloodcode\" __service-launcher\n")
             assert h.status(.Some(one.version.clone())).current
+            std.sys.Fs.remove(h.log_path())?
+            std.sys.Fs.symlink("$root/missing", h.log_path())?
+            assert (try h.install(one, false)).is_err() && (try h.restart()).is_err()
+            assert changes(fake).is_empty() && !std.sys.Fs.exists("$root/missing")?
+            std.sys.Fs.remove(h.log_path())?
+            assert h.install(one, false)? is .Same && t3.platform.has_mode(h.log_path(), 0o600)?
             answer(fake, "systemctl --user is-active", 3, "")
             assert h.status(.Some(one.version.clone())).problems == ["service-stopped"]
             let _ = asked(fake)
             h.inside = true
+            std.sys.Fs.remove(h.log_path())?
             assert h.restart()? is .Queued
             assert changes(fake).contains("systemctl --user restart --no-block bloodcode.service")
+            std.sys.Fs.remove(h.log_path())?
+            assert h.install(fake_build(root, "two")?, false)? is .Queued
+            let handoff = changes(fake)
+            assert handoff.len() == 1 && handoff[0].starts_with("systemd-run --user --collect --quiet --property=UMask=0077 --property=StandardOutput=append:${h.log_path()} --property=StandardError=append:${h.log_path()} ")
             h.inside = false
             h.uninstall()?
             assert changes(fake) == ["systemctl --user disable --now bloodcode.service", "systemctl --user daemon-reload"]
@@ -296,6 +323,94 @@ test "install, restart and uninstall on systemd" {
             assert changes(fake) == ["loginctl enable-linger --no-ask-password 501"] && !std.sys.Fs.exists(h.unit_path)?
             h.base = "$root/it's"
             assert message_of(try h.install(one, false)).starts_with("systemd cannot run Bloodcode from ")
+        } }
+    }
+}
+
+@tag("unix")
+test "systemd boot log creation keeps safe files and refuses links and shared writes" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("boot-log")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let h = fake_host(root, false)
+        let path = h.log_path()
+        t3.config.prepare_home(wire.Paths.under(h.base))?
+        h.prepare_log()?
+        assert t3.platform.has_mode(path, 0o600)?
+        let fd = std.sys.Fs.open(path, .WriteOnly)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str("keep\n"))?
+        std.os.fchmod(fd.borrow().raw_fd(), 0o640)?
+        h.prepare_log()?
+        assert t3.platform.has_mode(path, 0o640)? && std.sys.Fs.read_text(path)? == "keep\n"
+        assert std.sys.Fs.lstat(path)?.file_id() == std.sys.Fs.stat_fd(fd)?.file_id()
+        std.os.fchmod(fd.borrow().raw_fd(), 0o664)?
+        assert (try h.prepare_log()).is_err() && t3.platform.has_mode(path, 0o664)?
+        assert (try wire.check_ownership(h.base)).is_err()
+        std.os.fchmod(fd.borrow().raw_fd(), 0o600)?
+        let saved = "$root/saved"
+        std.sys.Fs.rename(path, saved)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(saved), std.path.OsPath.from_str(path))?
+        assert (try h.prepare_log()).is_err()
+        std.sys.Fs.remove(path)?
+        for target in [saved.clone(), "$root/missing"] {
+            std.sys.Fs.symlink(target, path)?
+            assert (try h.prepare_log()).is_err()
+            std.sys.Fs.remove(path)?
+        }
+        std.sys.Fs.rename(h.logs_dir, "$root/logs")?
+        std.sys.Fs.symlink("$root/logs", h.logs_dir)?
+        assert (try h.prepare_log()).is_err() && !std.sys.Fs.exists("$root/logs/boot-service.log")?
+        assert std.sys.Fs.read_text(saved)? == "keep\n" && !std.sys.Fs.exists("$root/missing")?
+    } }
+}
+
+@tag("unix")
+test "only the exact previous systemd unit is eligible for upgrade" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("old-systemd")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake { answers: [("loginctl show-user", 0, "yes\n"), ("systemctl --user is-enabled", 0, "enabled\n")] })
+        defer std.sync.Shared.release_mutex(move fake)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), NoTasks } {
+            let h = fake_host(root, false)
+            let b = fake_build(root, "first")?
+            let show = "systemctl --user show "
+            answer(fake, show, 0, "LoadState=not-found\nDropInPaths=/custom.conf\n")
+            assert (try h.install(b, false)).is_err() && changes(fake).is_empty()
+            answer(fake, show, 0, "LoadState=not-found\n")
+            assert h.install(b, false)? is .Installed
+            let unit = std.sys.Fs.read_text(h.unit_path)?
+            let previous = std.text.replace(unit, "\nUMask=0077\n", "\n")
+            let entry = launcher_entry(h.base)
+            let loaded = "LoadState=loaded\nFragmentPath=${h.unit_path}\nDropInPaths=\nNeedDaemonReload=no\nExecStart={ path=$entry ; argv[]=$entry $LAUNCHER_COMMAND ; status=0/0 }\n"
+            let _ = asked(fake)
+            answer(fake, show, 0, loaded)
+            for edited in [std.text.replace(unit, "UMask=0077", "UMask=0002"), "$previous\n[Service]\nRestart=no\n"] {
+                t3.config.write_atomic(h.unit_path, edited)?
+                assert h.status(.None).foreign && (try h.install(b, false)).is_err()
+                assert changes(fake).is_empty() && std.sys.Fs.read_text(h.unit_path)? == edited
+            }
+            t3.config.write_atomic(h.unit_path, previous)?
+            answer(fake, show, 0, std.text.replace(loaded, "DropInPaths=", "DropInPaths=/custom.conf"))
+            assert h.status(.None).foreign && (try h.install(b, false)).is_err() && changes(fake).is_empty()
+            answer(fake, show, 0, loaded)
+            let old = h.status(.Some(b.version.clone()))
+            assert old.installed && !old.foreign && !old.current
+            assert message_of(try h.restart()).contains("service install") && changes(fake).is_empty()
+            std.sys.write_text(h.log_path(), "old log\n")?
+            assert h.install(b, false)? is .Updated
+            assert std.sys.Fs.read_text(h.unit_path)? == unit && h.status(.Some(b.version.clone())).current
+            assert std.sys.Fs.read_text(h.log_path())? == "old log\n"
+            wire.check_ownership(h.base)?
+            let _ = asked(fake)
+            std.sys.Fs.remove(h.log_path())?
+            provide { std.sys.Stdio.Null } {
+                assert service_command(h, args_of("service restart")?)? == 0
+            }
+            let restart = changes(fake)
+            assert restart.len() == 5 && restart[0] == "systemctl --user stop bloodcode.service" && restart[4] == "systemctl --user restart bloodcode.service"
+            assert t3.platform.has_mode(h.log_path(), 0o600)?
         } }
     }
 }

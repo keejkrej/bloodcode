@@ -52,6 +52,19 @@ On Unix the state, secrets and service runtime directories are created with mode
 key, registration file, service state and generated `service.env` use mode 0600. A Windows install
 relies on the user profile's access controls. Service files contain no relay credential.
 
+On Linux, Bloodcode creates a missing `userdata/logs/boot-service.log` with mode 0600 before
+systemd opens it for append. The service and its temporary update job use `UMask=0077`.
+Run `bloodcode service install` to upgrade a previous unmodified unit before restarting it.
+Existing logs keep their contents and permissions.
+
+With an older unit and a user manager using umask 0002, systemd could create the log with mode
+0664, causing the installer and CLI to refuse the home. For the default home, check the file
+with `stat -c '%F %u %a %h' -- "$HOME/.bloodcode/userdata/logs/boot-service.log"`.
+Only if the log is the sole problem, its directories are safe and unlinked, and it is a regular
+file owned by your user ID (`id -u`) with mode 0664 and one link, run
+`chmod 0600 -- "$HOME/.bloodcode/userdata/logs/boot-service.log"` as that user.
+Then install the updated build and run `bloodcode service install`. Leave other files untouched.
+
 The CLI checks both the registration on disk and the command loaded by the user's service
 manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
 drop-in alone. A restart queued from inside the macOS service repeats those checks when it runs.
