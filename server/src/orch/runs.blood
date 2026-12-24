@@ -2,28 +2,35 @@
 namespace t3.orch
 
 /// Text a provider is still writing. The database gets it in steps, not letter by letter.
-struct Stream { thread: str, run: str, item: str, reasoning: bool, text: str, stored: u64, due: i64, started: str }
+struct Stream { thread: str, run: str, item: str, reasoning: bool, text: str, stored: u64, due: i64, started: str, whole: bool = false, at: i64 = 0, idle: i64 = 0 }
 
 /// Every text being written, by run and item.
 pub struct Streams {
     priv open: Map<str, Stream> = Map.new()
     /// The run that is being ended without its agent's word.
     priv forced: str = ""
+    /// The user's settings, for how much of an answer shows before it is finished.
+    priv settings: J = .Null
 }
 
 pub fn Streams.new() -> Streams { Streams {} }
-
-/// How long text may wait before it is stored and shown.
-const TEXT_WAIT_MS: i64 = 400
 
 /// When the next text is due.
 pub fn Streams.due(s: Streams) -> Option<i64> {
     let first: Option<i64> = .None
     for key in s.open.keys() {
         let .Some(t) = s.open.lookup(key) else { continue }
-        if t.text.len() > t.stored && (first.is_none() || t.due < (first ?? 0)) { first = .Some(t.due) }
+        if !t.whole && t.text.len() > t.stored && (first.is_none() || t.due < (first ?? 0)) { first = .Some(t.due) }
     }
     first
+}
+
+/// Nothing waits for its end any more, for the server is about to stop.
+fn Streams.hold_none(mut s: Streams) { for key in s.open.keys() { if s.open.lookup(key) is .Some(w) { let next = w.clone(); next.whole = false; s.open.insert(key.clone(), next) } } }
+
+/// Whether one of the events begins a text.
+fn Streams.is_new(s: Streams, events: Vec<t3.core.ProviderEvent>) -> bool {
+    events.any(|e| match e.kind { .TextDelta { item_id, .. } | .ReasoningDelta { item_id, .. } => !s.open.contains(stream_key(e.run_id, item_id)), _ => false })
 }
 
 fn is_over(status: str) -> bool { status is "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back" }
@@ -152,18 +159,28 @@ fn write_text(db: sqlite.Db, mut tx: Tx, t: Turn, item: str, reasoning: bool, te
 
 fn stream_key(run: str, item: str) -> str { "$run\n$item" }
 
-/// Stores the texts that are due, or every text when `all`.
+/// Stores what is finished of the texts that are due, all of one that has waited too long, and every
+/// text when `all`. Those that show only as a whole wait for their end.
 pub fn store_text(db: sqlite.Db, mut tx: Tx, mut s: Streams, all: bool) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     for key in s.open.keys() {
         let .Some(w) = s.open.lookup(key) else { continue }
-        if w.text.len() == w.stored || (!all && w.due > tx.ms) { continue }
+        if w.whole || w.text.len() == w.stored || (!all && w.due > tx.ms) { continue }
+        let upto = if all || w.idle <= tx.ms { w.text.len() } else { finished_to(w.text) }
+        if upto <= w.stored {
+            let later = w.clone()
+            later.due = std.num.min(w.idle, tx.ms + TEXT_LOOK_MS)
+            s.open.insert(key.clone(), later)
+            continue
+        }
         let .Some(t) = turn_of(db, w.thread, w.run)? else {
             s.open.remove(key)
             continue
         }
-        write_text(db, mut tx, t, w.item, w.reasoning, w.text, w.started, "running")?
+        write_text(db, mut tx, t, w.item, w.reasoning, w.text[0..upto].clone(), w.started, "running")?
         let next = w.clone()
-        next.stored = next.text.len()
+        next.stored = upto
+        next.at = tx.ms
+        next.due = std.num.min(tx.ms + TEXT_WAIT_MS, w.idle)
         s.open.insert(key.clone(), next)
     }
 }
@@ -180,8 +197,11 @@ fn close_text(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str) n
 
 fn add_text(mut s: Streams, tx: Tx, t: Turn, item: str, reasoning: bool, text: str) {
     let key = stream_key(t.run_id, item)
-    let w = s.open.lookup(key) ?? Stream { thread: t.id.clone(), run: t.run_id.clone(), item: item.clone(), reasoning, text: "", stored: 0, due: 0, started: tx.now.clone() }
-    if w.stored == w.text.len() { w.due = tx.ms + TEXT_WAIT_MS }
+    let w = s.open.lookup(key) ?? Stream { thread: t.id.clone(), run: t.run_id.clone(), item: item.clone(), reasoning, text: "", stored: 0, due: 0, started: tx.now.clone(), whole: waits_for_all(s.settings, t.thread.str_or("projectId", "")) }
+    let ready = std.num.max(w.at + TEXT_WAIT_MS, tx.ms)
+    if w.stored == w.text.len() { w.due = ready } else { w.due = std.num.min(w.due, ready) }
+    // Thoughts may never pause, so theirs is counted from the first word that waits.
+    if !reasoning || w.stored == w.text.len() { w.idle = tx.ms + TEXT_IDLE_MS }
     w.text.push(text)
     s.open.insert(key, w)
 }
