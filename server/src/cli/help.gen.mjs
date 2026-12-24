@@ -8,7 +8,8 @@ import { promisify } from "node:util";
 
 const t3 = process.argv[2];
 const commands = [
-  "", "serve", "start", "pair", "status", "doctor",
+  "", "serve", "start", "pair", "status", "doctor", "up", "update",
+  "service", "service install", "service restart", "service uninstall", "service status", "service protect", "service update",
   "auth", "auth pairing", "auth pairing create", "auth pairing list", "auth pairing revoke",
   "auth session", "auth session issue", "auth session list", "auth session revoke",
   "auth connect-device", "auth connect-device list", "auth connect-device approve", "auth connect-device revoke",

@@ -1,0 +1,155 @@
+/// What `--lan` opens and what it keeps shut: which addresses count as this machine's own
+/// networks, which one other devices should use, and a gate that closes every other connection.
+namespace t3.cli
+
+fn octets(ip: u32) -> (u32, u32) { (ip >> 24, (ip >> 16) & 0xff) }
+
+/// Loopback, home and office networks, and the shared range tailnets use. Not link-local.
+fn is_private(ip: u32) -> bool {
+    let (a, b) = octets(ip)
+    a == 0 || a == 10 || a == 127 || (a == 100 && b >= 64 && b <= 127) || (a == 172 && b >= 16 && b <= 31)
+        || (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19))
+}
+
+/// Proxies and VPNs use this range for made-up addresses that no other device can reach.
+fn is_made_up(ip: u32) -> bool { let (a, b) = octets(ip); a == 198 && (b == 18 || b == 19) }
+
+/// Shared address space, as a tailnet has: fewer devices reach it than a home network's address.
+fn is_shared(ip: u32) -> bool { let (a, b) = octets(ip); a == 100 && b >= 64 && b <= 127 }
+
+fn is_internal(ip: u32) -> bool { let (a, b) = octets(ip); a == 127 || (a == 169 && b == 254) }
+
+/// One address of this machine and the interface that has it, or `""` when that is not known.
+@derive(Eq, Show)
+struct Address { name: str, ip: u32 }
+
+/// Interfaces that only containers and virtual machines on this machine reach.
+fn is_virtual(name: str, linux: bool) -> bool {
+    for start in ["docker", "veth", "virbr", "vmnet", "vboxnet", "vEthernet", "podman", "cni", "flannel", "cali", "tunl", "kube-ipvs", "lxcbr", "lxdbr"] {
+        if name.starts_with(start) { return true }
+    }
+    if linux && (name.starts_with("ve-") || name.starts_with("vb-") || name.starts_with("vz-")) { return true }
+    // Docker's bridges are `br-` and twelve hex digits; macOS numbers its own from bridge100.
+    let docker = name.starts_with("br-") && name.len() == 15 && all_hex(name[3u64..])
+    docker || (name.starts_with("bridge") && name.len() >= 9 && name[6u64..7] != "0" && all_digits(name[6u64..9]))
+}
+
+fn all_digits(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if c < 48 || c > 57 { return false } }
+    text != ""
+}
+
+fn all_hex(text: str) -> bool {
+    for c in std.bytes.of_str(text) { if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+fn parse_ip(text: str) -> Option<u32> {
+    let ip: Option<std.sys.Ipv4Addr> = try std.sys.Ipv4Addr.parse(text)
+    match ip { .Some(found) => .Some(found.bits()), .None => .None }
+}
+
+/// Reads `ifconfig` on macOS.
+fn read_ifconfig(text: str) -> Vec<Address> {
+    let out: Vec<Address> = []
+    let name = ""
+    for line in std.text.split(text, "\n") {
+        let w = words(std.text.replace(line, "\t", " "))
+        if w.len() == 0 { continue }
+        if !line.starts_with("\t") && !line.starts_with(" ") { name = std.text.split(w[0], ":")[0].clone(); continue }
+        if w[0] == "inet" && w.len() > 1 && parse_ip(w[1]) is .Some(ip) { out.push(Address { name: name.clone(), ip }) }
+    }
+    out
+}
+
+/// Reads `ip -o -4 addr show` on Linux: `2: eth0    inet 192.168.1.2/24 …`.
+fn read_ip_addr(text: str) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for line in std.text.split(text, "\n") {
+        let w = words(line)
+        if w.len() < 4 || w[2] != "inet" { continue }
+        if parse_ip(std.text.split(w[3], "/")[0]) is .Some(ip) { out.push(Address { name: std.text.split(w[1], "@")[0].clone(), ip }) }
+    }
+    out
+}
+
+/// This machine's IPv4 addresses with their interfaces, or without when the tool is missing.
+fn addresses() -> Vec<Address> needs { std.sys.Net, std.sys.Process } {
+    let named = if std.os.target() is .MacOs { read_ifconfig(output_of("/sbin/ifconfig", []) ?? "") }
+        else { read_ip_addr(output_of("ip", ["-o", "-4", "addr", "show"]) ?? "") }
+    if named.len() > 0 { return named }
+    let plain: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
+    let out: Vec<Address> = []
+    for ip in plain ?? [] { out.push(Address { name: "", ip: ip.bits() }) }
+    out
+}
+
+/// The address to hand to other devices. With `lan`, only a private one of a real network.
+fn best_address(all: Vec<Address>, lan: bool, linux: bool) -> Option<u32> {
+    let usable: Vec<u32> = []
+    let last: Vec<u32> = []
+    for a in all {
+        if is_internal(a.ip) || (lan && (!is_private(a.ip) || is_virtual(a.name, linux))) { continue }
+        // An isolated bridge can be listed before the network card.
+        if lan && a.name.starts_with("br-") { last.push(a.ip) } else { usable.push(a.ip) }
+    }
+    for ip in last { usable.push(ip) }
+    if usable.any({ ip => !is_made_up(ip) }) { usable.retain(|ip| !is_made_up(ip)) }
+    if lan { for ip in usable { if !is_shared(ip) { return .Some(ip) } } }
+    if usable.len() > 0 { .Some(usable[0]) } else { .None }
+}
+
+/// How many connections were turned away since the last line about one, and when that was.
+pub struct Turned { count: u64 = 0, said: Option<u64> = .None }
+
+const SAY_EVERY_NS: u64 = 60 * SECOND_NS
+
+/// Whether both ends of a connection are on private networks. The local end counts too: a router
+/// or a cloud machine hands public clients to a private address.
+fn both_private(fd: std.os.Fd) -> (bool, str) needs { std.os.Libc } {
+    let remote: Option<u32> = try std.os.peer_addr(fd)
+    let local: Option<u32> = try own_addr(fd)
+    let ok = match (remote, local) { (.Some(r), .Some(l)) => is_private(r) && is_private(l), _ => false }
+    let shown = if remote is .Some(r) { std.sys.Ipv4Addr.from_bits(r).text() } else { "an unknown address" }
+    (ok, shown)
+}
+
+/// The IPv4 address of this machine that a connection came in on.
+fn own_addr(fd: std.os.Fd) -> u32 needs { std.os.Libc } fails { std.os.Errno } {
+    let sin = std.os.SockAddrIn { len: 0, family: 0, port: 0, addr: 0, zero: [0; 120] }
+    let len = std.os.SockLen { len: 128 }
+    std.os.Libc.getsockname(fd.borrow().raw_fd(), mut sin, mut len)?
+    match std.os.sockaddr_decode(sin, len.len)? {
+        .V4 { ip, .. } => ip.bits()
+        .V6 { .. } => fail std.os.Errno { code: std.os.EAFNOSUPPORT }
+    }
+}
+
+/// The network of a `--lan` server: it listens everywhere and closes what is not private.
+/// With `gated` false every connection passes.
+pub layer PrivateNet(turned: std.sync.Shared<std.sync.Mutex<Turned>>, gated: bool): std.sys.Net needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+    fn accept_nonblocking(listener: std.os.Fd) -> std.os.Fd fails { std.sys.IoError } {
+        while true {
+            let fd = std.sys.Net.accept_nonblocking(listener)?
+            if !gated { return move fd }
+            let (ok, who) = both_private(fd)
+            if ok { return move fd }
+            std.sys.Net.close_quiet(move fd)
+            note_turned(turned, who)
+        }
+        fail std.sys.io(.Invalid, "accept")
+    }
+    fn native_fd(fd: std.os.Fd) -> Option<std.sys.NativeSocketFd> { if gated { .None } else { std.sys.Net.native_fd(fd) } }
+    ..
+}
+
+/// Says that a connection was closed: the first at once, then one line a minute with a count.
+fn note_turned(turned: std.sync.Shared<std.sync.Mutex<Turned>>, who: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let more = std.sync.Shared.with_mutex(turned, |mut t| -> Option<u64> {
+        if t.said is .Some(at) && now < at + SAY_EVERY_NS { t.count += 1; return .None }
+        t.said = .Some(now)
+        .Some(std.mem.replace(mut t.count, 0))
+    })
+    if more is .Some(n) { log("warning: closed a connection outside the private network, from $who${if n > 0 { ", and $n more before it" } else { "" }}") }
+}
