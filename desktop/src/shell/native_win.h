@@ -12,6 +12,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 bool t3_shell_is_quiet(void);   // a window check runs
 bool t3_shell_is_unseen(void);  // and nobody may see it
 void t3_shell_wake(int32_t why);
+void t3_shell_sign_link(wchar_t *link, size_t cap); // adds which app shows it
 bool t3_win_key(uint64_t host, UINT msg, WPARAM wp, LPARAM lp);
 // The window (HWND), or NULL while there is none.
 void *t3_win_window(void);
@@ -22,6 +23,7 @@ bool t3_preview_test_press(float x, float y);
 bool t3_preview_test_key(uint32_t ch, uint32_t mods);
 void t3_shell_hint(HWND win, const wchar_t *text);
 bool t3_shell_hinting(void);
+void t3_win_quit_key(bool again);
 
 // UTF-8 to UTF-16 and back. The caller frees; NULL for text that is empty, damaged or too long.
 wchar_t *t3_wide(const uint8_t *at, uint64_t len);

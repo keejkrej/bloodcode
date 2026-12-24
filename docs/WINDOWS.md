@@ -216,7 +216,9 @@ Each of the first two is refused with a message.
 - `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
   controls 6). It takes the place of the resource that Blood makes, so there is only one manifest.
 - `native_console_win.c` lets the windowed program write to the console it was started from, for `--headless-render`,
-  `--states` and the like.
+  `--states` and the checks. The app itself takes no part in that console, so that Ctrl+C there or closing it does not end it.
+- A notification's link ends in `?app=` and the name of the app that showed it, which comes from its Bloodcode home. A
+  click starts a new process without that app's options; it hands the link to the window with that name.
 
 A branch `try/NAME` runs it on Windows, see [Trying the Windows app from a Mac](DISTRIBUTION.md#trying-the-windows-app-from-a-mac).
 
@@ -235,7 +237,7 @@ Ctrl+letter goes to the shell, except the window's own shortcuts there, Ctrl+C w
 
 `bloodcode service install`, `status`, `restart`, `uninstall` and `bloodcode up` work through a task of the Task Scheduler,
 as the original does it (`cloud/bootService.ts`, `serviceLauncher.ts`). On the Windows Server 2025 runner the installer's check registers
-it, joins it with the app, updates it and removes it. **Nobody has seen it start at a sign-in, restart after a
+it, joins it with the app, updates it from a build with another digest and removes it. **Nobody has seen it start at a sign-in, restart after a
 crash, or run on Windows 10 or 11.** Unit tests play the Task Scheduler.
 
 Bloodcode registers `bloodcode-USERDOMAIN-USERNAME` and leaves T3 Code's `t3code-USERDOMAIN-USERNAME`

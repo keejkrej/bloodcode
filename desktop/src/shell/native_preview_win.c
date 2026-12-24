@@ -16,8 +16,9 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 bool t3_shell_is_quiet(void);
 void t3_shell_wake(int32_t why);
 void *t3_win_window(void);
+void t3_win_quit_key(bool again);
 
-enum { EV_KEY = 7, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4 };
+enum { EV_KEY = 7, EV_WAKE_PREVIEW = 7013, MOD_CMD = 1, MOD_SHIFT_KEY = 2, MOD_OPT = 4, MOD_REPEAT = 16 };
 enum { NOT_SHOWN = -9002, CRASHED = -9003, NO_BROWSER = -9004 };
 // How long after an agent's work a dialog waits for its answer, how long after its click a file
 // picker is taken for its own, when either is given up, and how long a page out of sight stays awake.
@@ -50,7 +51,7 @@ typedef struct Page {
     uint64_t dirty;
     bool shown, loading, keys, give, clearing, catches;
     int progress;
-    char *failed, *net;
+    char *failed, *net, *going;
     const char *why;
     int code;
     // Seconds of `now_s`: until when an agent works on it out of the user's sight; when an agent last did
@@ -544,6 +545,9 @@ static void heard_start(Ear *e, void *a, void *b) {
         if (p && url) refuse(p, url, strcspn(url, ":"));
     } else {
         p->nav = nav;
+        free(p->going);
+        p->going = url;
+        url = NULL;
         free(p->failed);
         free(p->net);
         p->failed = p->net = NULL;
@@ -638,12 +642,7 @@ static void heard_end(Ear *e, void *a, void *b) {
     const char *why;
     int code = code_of(status, &why);
     if (code == -1) code = net_code(p->net);
-    LPWSTR at = NULL;
-    ICoreWebView2_get_Source(p->view, &at);
-    char *url = narrow(at);
-    CoTaskMemFree(at);
-    fail(p, p->wanted ? p->wanted : url, code, why);
-    free(url);
+    fail(p, p->going, code, why);
 }
 static void heard_popup(Ear *e, void *a, void *b) {
     (void)a;
@@ -743,7 +742,9 @@ static void heard_key(Ear *e, void *a, void *b) {
     if (c >= 'A' && c <= 'Z') c += 32;
     if (c <= ' ' || c >= 0x7f || (!alt && c < 0x80 && strchr("cxvazy", (int)c))) return;
     ICoreWebView2AcceleratorKeyPressedEventArgs_put_Handled(what, TRUE);
-    PostMessageW(g_hub, WM_CHORD, MOD_CMD | (shift ? MOD_SHIFT_KEY : 0) | (alt ? MOD_OPT : 0), (LPARAM)c);
+    COREWEBVIEW2_PHYSICAL_KEY_STATUS how = {0};
+    ICoreWebView2AcceleratorKeyPressedEventArgs_get_PhysicalKeyStatus(what, &how);
+    PostMessageW(g_hub, WM_CHORD, MOD_CMD | (shift ? MOD_SHIFT_KEY : 0) | (alt ? MOD_OPT : 0) | (how.WasKeyDown ? MOD_REPEAT : 0), (LPARAM)c);
 }
 
 // ---- opening and closing
@@ -767,6 +768,7 @@ static void drop(Page *p) {
     free(p->wanted);
     free(p->failed);
     free(p->net);
+    free(p->going);
     free(p->chosen);
     free(p);
 }
@@ -938,6 +940,8 @@ static void drag_step(void);
 static void film_frame(Page *p);
 static LRESULT CALLBACK hub_proc(HWND win, UINT msg, WPARAM w, LPARAM l) {
     if (msg == WM_NEWS) { g_waking = false; t3_shell_wake(EV_WAKE_PREVIEW); return 0; }
+    // The page keeps the keyboard, so a second press comes the same way.
+    if (msg == WM_CHORD && l == 'q' && (w & ~(WPARAM)MOD_REPEAT) == MOD_CMD) { t3_win_quit_key(w & MOD_REPEAT); return 0; }
     if (msg == WM_CHORD) { g_played = 0; SetFocus(window()); blood_ui_post_event(g_host, EV_KEY, w, l, 0); SetTimer(win, T_LENT, 150, NULL); return 0; }
     if (msg == WM_BOX) { box_done((Box *)l); return 0; }
     if (msg == WM_TIMER) {

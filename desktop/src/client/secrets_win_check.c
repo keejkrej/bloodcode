@@ -50,6 +50,21 @@ int main(int n, char **args) {
     fclose(f);
     restart();
     check("a damaged file is an error and stays as it is", load(a, "env-2") < 0 && save(a, "env-9", "x") < 0 && file(path, after, sizeof after) == 6);
+    // The key's name is at 24 in what DPAPI seals. No user here has one with another name.
+    DeleteFileA(path);
+    restart();
+    save(a, "env-2", "two");
+    size = file(path, raw, sizeof raw);
+    for (int i = 24; i < 40; i++) raw[i] ^= 0x5A;
+    f = fopen(path, "wb");
+    fwrite(raw, 1, size, f);
+    fclose(f);
+    restart();
+    int64_t reads = load(a, "env-2");
+    int32_t writes = save(a, "env-9", "x");
+    printf("     sealed with another key: %lld and %d\n", (long long)reads, writes);
+    check("one that another key sealed says so, however it is asked", reads == (int32_t)NTE_BAD_KEY_STATE && writes == (int32_t)NTE_BAD_KEY_STATE);
+    check("plain errors are the same both ways", told(ERROR_ACCESS_DENIED) == -5 && told(0) == 0);
     DeleteFileA(path);
     check("and once it is gone sessions are kept again", load(a, "env-2") == 0 && save(a, "env-2", "two") == 0);
     check("the last one forgotten takes the file with it", save(a, "env-2", "") == 0 && GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);

@@ -35,21 +35,55 @@ if ($LASTEXITCODE) { Say 'the check of stored sessions builds' $false } else {
   & $check $folder
   Say 'sessions are sealed for the user' ($LASTEXITCODE -eq 0)
 }
-Remove-Item "$Out\secrets-check.*" -ErrorAction SilentlyContinue
+& clang -std=c23 -Wall -Wextra (Join-Path $PSScriptRoot '..\..\..\desktop\src\shell\native_win_place_check.c') -o "$Out\place-check.exe" 2>&1 | ForEach-Object { "$_" }
+if ($LASTEXITCODE) { Say 'the check of places builds' $false } else { & "$Out\place-check.exe"; Say 'the window finds its screen among several scales' ($LASTEXITCODE -eq 0) }
+Remove-Item "$Out\secrets-check.*", "$Out\place-check.*" -ErrorAction SilentlyContinue
 
 # ---- The app's own check in a window that is seen, with the demo's data
 $shots = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'self-test')).FullName
-Save-Screen "$shots\drop.png" # The file it lets go over the window.
+# The file it lets go over the window, orange so that swapped colors are seen.
+$sheet = [Drawing.Bitmap]::new(300, 200)
+$ink = [Drawing.Graphics]::FromImage($sheet)
+$ink.Clear([Drawing.Color]::FromArgb(240, 120, 20))
+$ink.Dispose()
+$sheet.Save("$shots\drop.png", [Drawing.Imaging.ImageFormat]::Png)
+$sheet.Dispose()
+# While the check runs, a file comes from another program by the mouse alone, through Windows' own drag and drop.
+Copy-Item "$shots\drop.png" "$shots\dragged.png"
+$drag = Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList "-NoProfile -STA -File `"$PSScriptRoot\lib\drag.ps1`" -File `"$shots\dragged.png`" -Told `"$Out\drag.txt`"" -PassThru -RedirectStandardError "$Out\drag.log" -RedirectStandardOutput "$Out\drag.out"
+Wait-For 'window to drag from' { Test-Path -LiteralPath "$Out\drag.txt.ready" } 60 $drag | Out-Null
 $env:BLOODCODE_TEST_SEEN = '1'
 $p = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$shots`"", '--base-dir', "`"$Out\home\self-test`"" -PassThru -RedirectStandardOutput "$Out\self-test.out" -RedirectStandardError "$Out\self-test.log"
 $null = $p.Handle
-for ($i = 1; $i -le 60 -and -not $p.HasExited; $i++) { Start-Sleep -Milliseconds 800; if ($i -le 16) { try { Save-Screen ("$shots\screen-{0:d2}.png" -f $i) } catch { Write-Output "no picture: $_" } } }
+function Read-Log { try { $f = [IO.File]::Open("$Out\self-test.log", 'Open', 'Read', 'ReadWrite'); $r = [IO.StreamReader]::new($f); $r.ReadToEnd(); $r.Dispose() } catch { '' } }
+$dragged = $false
+for ($i = 1; $i -le 300 -and -not $p.HasExited; $i++) {
+  Start-Sleep -Milliseconds 160
+  if ($i % 5 -eq 0 -and $i -le 80) { try { Save-Screen ("$shots\screen-{0:d2}.png" -f ($i / 5)) } catch { Write-Output "no picture: $_" } }
+  if (-not $dragged -and (Read-Log) -match 'orange, as it is') {
+    $dragged = $true
+    $to = Get-Windows $p | Where-Object { $_.Class -eq 'BloodUiWindowClass' } | Select-Object -First 1
+    $user32::SetCursorPos(30, 30) | Out-Null
+    $user32::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    # Each step is a real move, or Windows would not ask the windows on the way.
+    for ($s = 1; $s -le 10; $s++) { Start-Sleep -Milliseconds 40; $user32::SetCursorPos(30 + [int](($to.X + $to.W / 2 - 30) * $s / 10), 30 + [int](($to.Y + $to.H / 2 - 30) * $s / 10)) | Out-Null; $user32::mouse_event(1, 1, 0, 0, [IntPtr]::Zero) }
+    Start-Sleep -Milliseconds 80
+    Save-Screen "$shots\drag.png"
+    $user32::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
+    Start-Sleep -Milliseconds 300
+    Save-Screen "$shots\dragged-in.png"
+  }
+}
 $env:BLOODCODE_TEST_SEEN = $null
 if (-not $p.HasExited) { $p.Kill(); Say 'the self-test ends' $false }
 $p.WaitForExit()
 $told = @(Get-Content -LiteralPath "$Out\self-test.log")
 $told | Write-Output
-Say "the self-test: $(@($told -match '^ok ').Count) points" ($p.ExitCode -eq 0 -and @($told -match '^ok ').Count -ge 18 -and -not ($told -match '^FAIL'))
+if (-not $drag.WaitForExit(3000)) { $drag.Kill() }
+Get-Content -LiteralPath "$Out\drag.log" -ErrorAction SilentlyContinue
+$took = "$(Get-Content -LiteralPath "$Out\drag.txt" -ErrorAction SilentlyContinue)"
+Say "a file dragged in from another program with the mouse is taken: $took" ($took -eq 'Copy')
+Say "the self-test: $(@($told -match '^ok ').Count) points" ($p.ExitCode -eq 0 -and @($told -match '^ok ').Count -ge 19 -and -not ($told -match '^FAIL'))
 
 # On a computer in use it must not come into view.
 $quiet = (New-Item -ItemType Directory -Force -Path (Join-Path $Out 'home\unseen')).FullName
@@ -60,7 +94,7 @@ Save-Screen "$Out\0-unseen.png"
 if (-not $p.WaitForExit(60000)) { $p.Kill() }
 $told = @(Get-Content -LiteralPath "$Out\unseen.log")
 $told | Select-Object -First 3
-Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok the window is out of sight'))
+Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok +the window is out of sight'))
 
 # ---- The real window with its server
 $env:BLOODCODE_HOME = "$Out\home\real"
@@ -101,6 +135,7 @@ function Send-Key([byte[]]$Keys) {
   foreach ($k in $Keys) { $user32::keybd_event($k, 0, 2, [IntPtr]::Zero) }
   Start-Sleep -Milliseconds 900
 }
+function Test-Menu { [bool](Get-Windows $app | Where-Object { $_.Class -eq '#32768' }) }
 function Get-Inside($Handle) { $r = [BloodcodeTry.Shell+Edges]::new(); $user32::GetClientRect($Handle, [ref]$r) | Out-Null; $k = $user32::GetDpiForWindow($Handle) / 96.0; [pscustomobject]@{ W = $r.Right / $k; H = $r.Bottom / $k } }
 
 $app = $null
@@ -143,9 +178,18 @@ try {
   Start-Sleep -Milliseconds 700
   $after = Get-Main $app
   Say "dragging the bar moves it by $($after.X - $before.X), $($after.Y - $before.Y)" ($after.X -lt $before.X -and $after.Y -gt $before.Y -and $after.W -eq $before.W)
+  # Alt+3 answers a question, Alt+Up edits a queued message, Alt+B is for the shell, and F10 for its programs.
+  foreach ($chord in (0x12, 0x33), (0x12, 0x26), (0x12, 0x42), (, 0x79)) {
+    Send-Key $chord
+    $open = Test-Menu
+    Say "no menu after the keys $chord" (-not $open)
+    if ($open) { Send-Key 0x1B }
+  }
   Send-Key 0x12
   Save-Screen "$Out\5-menu.png"
+  Say 'Alt alone opens the menu' (Test-Menu)
   Send-Key 0x1B
+  Say 'and Escape closes it' (-not (Test-Menu))
   Send-Key 0x7A
   Save-Screen "$Out\6-full-screen.png"
   $full = Get-Inside $h
@@ -182,8 +226,11 @@ try {
 
   # Its place and size after a restart.
   $before = Get-Main $app
-  Stop-App $app
-  Say 'its X ends the app' ($app.ExitCode -eq 0)
+  $user32::ShowWindow($h, 5) | Out-Null
+  [BloodcodeTry.Win]::SetForegroundWindow($h) | Out-Null
+  Move-Mouse $h ((Get-Inside $h).W - 23) 26
+  Send-Click
+  Say 'a click on its X ends the app' ($app.WaitForExit(30000) -and $app.ExitCode -eq 0)
   $app = Start-Real '--port', '48731'
   $again = Wait-For 'window' { Get-Main $app } 60 $app
   Start-Sleep -Seconds 3
@@ -196,6 +243,19 @@ try {
   Wait-For 'window' { Get-Main $app } 60 $app | Out-Null
   Start-Sleep -Seconds 3
   Say 'maximized, it opens maximized' $user32::IsZoomed((Get-Main $app).Handle)
+  Stop-App $app
+
+  # A link whose writer got options in beside it. The port is then the usual one too.
+  $app = Start-Real '"bloodcode://threads/nowhere/t-1"', '--self-test', '""'
+  $h = (Wait-For 'window' { Get-Main $app } 60 $app).Handle
+  Start-Sleep -Seconds 3
+  $cloaked = -1
+  $user32::DwmGetWindowAttribute($h, 14, [ref]$cloaked, 4) | Out-Null
+  $user32::ShowWindow($h, 6) | Out-Null
+  $second = Start-Real @('--port', '48731')
+  $ended = $second.WaitForExit(15000)
+  Start-Sleep -Seconds 1
+  Say 'options beside a link do not hide the app' ($cloaked -eq 0 -and $ended -and -not $user32::IsIconic($h))
   Stop-App $app
 } finally {
   Get-Content -LiteralPath "$Out\app.err" -Tail 30 -ErrorAction SilentlyContinue

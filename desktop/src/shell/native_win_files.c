@@ -5,6 +5,7 @@
 #include <math.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wincodec.h>
@@ -86,11 +87,16 @@ static IDropTargetVtbl DROP_CALLS = { drop_query, drop_ref, drop_ref, drop_enter
 static IDropTarget g_target = { &DROP_CALLS };
 
 // The toolkit has COM on this thread but not the part of it that drags need.
-void t3_shell_take_drops(HWND win) { if (SUCCEEDED(OleInitialize(NULL))) RegisterDragDrop(win, &g_target); }
+static HRESULT g_taking = E_FAIL;
+void t3_shell_take_drops(HWND win) {
+    g_taking = OleInitialize(NULL);
+    if (SUCCEEDED(g_taking)) g_taking = RegisterDragDrop(win, &g_target);
+    if (FAILED(g_taking)) fprintf(stderr, "t3desktop: files cannot be dropped on the window (0x%08lx)\n", (unsigned long)g_taking);
+}
 
 // Goes through what a drag from Explorer would call, with Explorer's own object for the file.
 int32_t t3_shell_test_drop(const uint8_t *path, uint64_t len, uint32_t step) {
-    wchar_t *wide = t3_wide(path, len);
+    wchar_t *wide = SUCCEEDED(g_taking) ? t3_wide(path, len) : NULL;
     if (!wide) return 0;
     for (wchar_t *c = wide; *c; c++) if (*c == L'/') *c = L'\\';
     IShellItem *item = NULL;
@@ -160,8 +166,9 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     if (w == 0 || h == 0 || (double)w * h > 150e6) goto done;
     UINT turn = turn_of(frame);
     if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &plain)) || FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &small)) || FAILED(IWICImagingFactory_CreateBitmapFlipRotator(wic, &up))) goto done;
-    // Premultiplied while it is scaled, or see-through parts would color the edges.
-    if (FAILED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
+    // Premultiplied while it is scaled, or see-through parts would color the edges. Blue first, for the scaler gives
+    // that whatever it takes.
+    if (FAILED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
     // The short side fills the square. A very long strip is a little blurred instead of huge.
     double k = (double)side / (w < h ? w : h), longest = (w > h ? w : h) * k;
     UINT sw = (UINT)fmax(1.0, ceil(w * k)), sh = (UINT)fmax(1.0, ceil(h * k));
@@ -175,10 +182,13 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     if (sw < side || sh < side) goto done;
     WICRect middle = { (INT)(sw - side) / 2, (INT)(sh - side) / 2, (INT)side, (INT)side };
     if (FAILED(IWICBitmapFlipRotator_CopyPixels(up, &middle, side * 4, side * side * 4, out))) goto done;
-    // The renderer wants straight alpha.
+    // The renderer wants red first and straight alpha.
     for (uint32_t y = 0; y < side; y++) for (uint32_t x = 0; x < side; x++) {
         uint8_t *p = out + ((size_t)y * side + x) * 4;
         uint32_t a = p[3];
+        uint8_t blue = p[0];
+        p[0] = p[2];
+        p[2] = blue;
         if (a != 0 && a != 255) for (int c = 0; c < 3; c++) { uint32_t v = (p[c] * 255u + a / 2) / a; p[c] = (uint8_t)(v > 255 ? 255 : v); }
         p[3] = (uint8_t)(a * inside(x, y, side, side, (float)side / 11.2f) / 255);
     }
