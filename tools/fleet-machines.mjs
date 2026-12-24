@@ -36,10 +36,16 @@ export function startProbe(probe, program, home, port, steps, cwd, env) {
   return child;
 }
 
-export function fleet(root) {
+export function fleet(root, observe) {
   const agent = path.resolve(import.meta.dirname, "../desktop/src/shell/stand_in_claude.mjs");
   if (!fs.existsSync(agent)) throw new Error("the stand-in is missing");
   const children = new Set();
+  // Observe only the checks that ask for a descendant audit. Each restart has its own handle.
+  const register = (child) => {
+    children.add(child);
+    child.once("exit", () => children.delete(child));
+    return observe?.(child);
+  };
   process.once("exit", () => children.forEach((c) => c.kill("SIGKILL")));
 
   const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR"];
@@ -63,13 +69,20 @@ export function fleet(root) {
   function machine(name, binary, port, more, env) {
     const home = homeOf(name, more);
     const m = { home, port, url: `http://127.0.0.1:${port}` };
+    let observer;
     m.start = async () => {
       m.child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home, "--no-browser"], { cwd: root, env: { ...environment(home), ...env }, stdio: "ignore" });
-      children.add(m.child);
-      m.gone = new Promise((done) => m.child.on("exit", () => { children.delete(m.child); done(); }));
+      observer = register(m.child);
+      m.gone = new Promise((done) => m.child.once("exit", done));
       if (!(await until(() => fetch(`${m.url}/.well-known/t3/environment`).then((r) => r.ok, () => false)))) throw new Error(`${name} did not start`);
     };
-    m.stop = async (signal = "SIGTERM") => { m.child.kill(signal); await Promise.race([m.gone, pause(10000)]); };
+    m.stop = async (signal = "SIGTERM") => {
+      try { observer?.remember(); }
+      finally {
+        m.child.kill(signal);
+        await Promise.race([m.gone, pause(10000)]);
+      }
+    };
     m.code = async () => {
       // The official server answers before it has let go of its new database.
       const out = await until(() => { try { return execFileSync(binary, ["auth", "pairing", "create", "--base-dir", home, "--json"], { env: environment(home), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return pause(400); } }, 15000);
@@ -247,5 +260,5 @@ export function fleet(root) {
     line.close = () => { line.cut(); line.server.close(); };
     return line;
   }
-  return { slow, agent, children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
+  return { slow, agent, children, register, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
 }

@@ -11,7 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { fleet, startProbe } from "./fleet-machines.mjs";
 import { relay } from "./stand-in-relay.mjs";
-import { check, finish, pause, running, startServer, until } from "./test-server.mjs";
+import { check, finish, pause, running, startServer, trackChild, until } from "./test-server.mjs";
 import { linkCode } from "../server/src/tools/check/far.mjs";
 
 const [probe, ours, official, first, part, pair = "official-official"] = process.argv.slice(2);
@@ -19,12 +19,14 @@ const [probe, ours, official, first, part, pair = "official-official"] = process
 const [via, to] = pair.split("-").map((n) => (n === "ours" ? ours : official));
 const base = Number(first);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${part}-`)));
-const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap, slow } = fleet(root);
+const { register, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap, slow } = fleet(root, trackChild);
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
 function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
   const child = startProbe(probe, ours, home, port, steps, root, { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) });
-  children.add(child);
+  const observer = register(child);
+  // A short probe can close before the periodic sample. Its first progress follows client startup.
+  child.stderr.once("data", () => observer.remember());
   const run = { lines: [], child };
   let rest = "";
   child.stderr.setEncoding("utf8").on("data", (d) => {
@@ -32,7 +34,7 @@ function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
     rest = parts.pop();
     for (const l of parts) { run.lines.push(l); for (const [mark, act] of Object.entries(on)) if (l.endsWith(`> ${mark}`)) act(); }
   });
-  run.done = new Promise((done) => child.on("exit", (code) => { children.delete(child); run.code = code; done(run); }));
+  run.done = new Promise((done) => child.on("exit", (code) => { run.code = code; done(run); }));
   return run;
 }
 const machines = (run) => run.lines.filter((l) => l.startsWith("  machine "));
@@ -534,7 +536,8 @@ for await (const line of createInterface({ input: process.stdin })) {
 };
 
 await parts[part]();
-const left = await until(() => (running(new RegExp(root)).length === 0 ? "none" : undefined), 6000);
-check("nothing is left running", left === "none", running(new RegExp(root)).map((p) => p.command.slice(0, 120)));
+// Every registered root belongs to this run. A backend can have a relative home or no path in argv.
+const remaining = () => running(/.*/).map((p) => p.pid);
+check("nothing is left running", await until(() => remaining().length === 0, 6000), remaining());
 if (process.env.KEEP) console.log(`left to look at: ${root}`);
 finish(process.env.KEEP ? path.join(root, "nothing") : root);
