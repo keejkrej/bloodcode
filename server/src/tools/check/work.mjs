@@ -11,6 +11,8 @@ const lab = await openLab(binary, port);
 const texts = (p) => p.messages.map((m) => m.text);
 /** What a thread's agent was told by the server, since clients only get the rows about it. */
 const told = (id, what) => lab.prompts().filter((p) => p.thread === id && !p.prompt.startsWith("HOLD") && p.prompt.includes(what));
+/** How a thread's agent was told that a task is over: Claude gets the result, Codex where to read it. */
+const brought = (id, task) => told(id, "Delegated task").filter((p) => !p.prompt.includes(" question") && (p.prompt.includes(task.taskId) || p.prompt.includes(`in child thread ${task.childThreadId}`)));
 /** The tools of an agent whose turn goes on until `go(hold)`. */
 const again = async (id, hold) => {
   const before = (await lab.read(id)).runs.length;
@@ -38,9 +40,11 @@ async function questionAndAnswer(kind, childKind) {
   check(`${kind}: the child reads the answer`, texts(child).some((t) => /answered: .*Blue/.test(t)), JSON.stringify(texts(child)));
   check(`${kind}: the answer names who gave it`, child.turnItems.some((i) => i.type === "user_input_request" && i.answeredBy?.threadId === id));
   lab.go(`answer-${kind}`);
-  await lab.settled(id, (p) => told(id, "[completed]").length === 1 && done(p));
-  check(`${kind}: the result comes back once`, told(id, "Blue").length === 1, JSON.stringify(told(id, "Blue")));
+  await lab.settled(id, (p) => brought(id, task).length === 1 && done(p));
   const later = mcp((await lab.given(id)).servers["t3-code"]);
+  const result = kind === "codex" ? JSON.stringify(await (await again(id, `read-${kind}`)).call("task_status", { taskId: task.taskId })) : brought(id, task)[0].prompt;
+  lab.go(`read-${kind}`);
+  check(`${kind}: the result comes back once`, result.includes("Blue"), result.slice(0, 300));
   check(`${kind}: a finished parent may still look`, (await later.call("t3_thread_read", { threadId: task.childThreadId })).thread?.status === "completed");
 }
 
@@ -58,20 +62,23 @@ async function restart() {
 async function afterRestart({ works, asks, over, old }) {
   lab.go("end-boss");
   lab.go("long");
-  const boss = await lab.settled("boss", (p) => told("boss", "quick done").length > 0 && [works, asks, over].every((t) => p.subagents.find((s) => s.id === t.taskId).status !== "running") && done(p), 25000);
-  check("a result from before the restart arrives once", told("boss", "quick done").length === 1, JSON.stringify(told("boss", "")));
-  for (const [name, t] of [["the running task", works], ["the asking task", asks]]) {
-    const kept = boss.subagents.find((s) => s.id === t.taskId);
-    check(`${name} is not left open`, ["completed", "interrupted", "failed", "cancelled"].includes(kept.status), kept.status);
-    check(`${name} is told of once`, told("boss", `in child thread ${t.childThreadId}`).length === 1, JSON.stringify(told("boss", "")));
-  }
+  const boss = await lab.settled("boss", (p) => brought("boss", over).length > 0 && [works, over].every((t) => p.subagents.find((s) => s.id === t.taskId).status !== "running") && done(p), 25000);
+  check("a result from before the restart arrives once", brought("boss", over).length === 1, JSON.stringify(told("boss", "")));
+  const kept = (p, t) => p.subagents.find((s) => s.id === t.taskId).status;
+  check("the running task went on and came to its end", kept(boss, works) === "completed" && brought("boss", works).length === 1, `${kept(boss, works)} ${JSON.stringify(told("boss", ""))}`);
+  check("the asking task still waits for its answer", kept(boss, asks) === "running" && brought("boss", asks).length === 0, kept(boss, asks));
   check("a credential from before the restart is worth nothing", (await old.raw({ jsonrpc: "2.0", id: 1, method: "ping" })).status === 401);
   const agent = await again("boss", "boss-2");
   const seen = await agent.call("task_status", { taskId: works.taskId });
   check("the parent knows its tasks after the restart", seen.workState === "result_available", JSON.stringify(seen).slice(0, 300));
   const next = await agent.call("delegate_task", { task: "SAY after", mode: "wait" });
   check("and gives out new ones", next.summary === "after" && next.status === "completed", JSON.stringify(next).slice(0, 300));
+  const [requestId] = (await agent.call("t3_pending_request", { action: "list", threadId: asks.childThreadId })).requestIds;
+  const { questions } = await agent.call("t3_pending_request", { action: "read", threadId: asks.childThreadId, requestId });
+  await agent.call("t3_pending_request", { action: "respond", threadId: asks.childThreadId, requestId, answers: { [questions[0].id]: "Two" } });
   lab.go("boss-2");
+  const at_last = await lab.settled("boss", (p) => brought("boss", asks).length === 1 && done(p));
+  check("the answer after the restart ends the asking task", kept(at_last, asks) === "completed", kept(at_last, asks));
 }
 
 async function stopping() {
