@@ -29,9 +29,13 @@ fn checked_out(folder: str) -> J needs { std.sys.Fs } {
     if head.starts_with("ref: refs/heads/") { .Str(head[16..head.len()].clone()) } else { .Null }
 }
 
-fn launch_failure(c: J, message: str, inner: J, taken: bool) -> Outcome {
-    let e = obj([("_tag", .Str("OrchestrationV2ThreadLaunchError")), ("commandId", c.copy_at("commandId") ?? .Null), ("projectId", c.copy_at("projectId") ?? .Null),
+fn launch_error(c: J, message: str, inner: J) -> J {
+    obj([("_tag", .Str("OrchestrationV2ThreadLaunchError")), ("commandId", c.copy_at("commandId") ?? .Null), ("projectId", c.copy_at("projectId") ?? .Null),
         ("message", .Str(message.clone())), ("cause", inner.clone())])
+}
+
+fn launch_failure(c: J, message: str, inner: J, taken: bool) -> Outcome {
+    let e = launch_error(c, message, inner)
     if taken { e.set("threadIdTaken", .Bool(true)) }
     Outcome { reply: .Fail(e.text()), tx: Tx.new(c.str_or("commandId", ""), 0) }
 }
@@ -54,6 +58,70 @@ fn is_empty_thread(db: sqlite.Db, id: str, project: str) -> bool needs { sqlite.
         && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? LIMIT 1", [.Text(id.clone())])?
 }
 
+fn turn_away(name: str, message: str) -> Refusal { .Named { name: name.clone(), message: message.clone() } }
+
+/// Settles where a launch works and refuses a new worktree that cannot be made, before anything is
+/// stored. It asks Git, so it runs on the caller's thread. Returns the call for the engine.
+fn check_launch(db: sqlite.Db, git: t3.vcs.Git, call: J) -> Result<J, J> needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let c = call.clone()
+    let strategy = c.copy_at("workspaceStrategy") ?? J.Null
+    if !strategy.is_str("type", "worktree") { return .Ok(c) }
+    let (name, message) = try {
+        c.set("workspaceStrategy", check_worktree(db, git, c, strategy)?)
+        return .Ok(c)
+    } catch {
+        Refusal.Named { name, message } => (name.clone(), message.clone())
+        ReadError.Store { message } => ("ThreadLaunchError", message.clone())
+        _ => ("ThreadLaunchError", "Failed to launch thread")
+    }
+    .Err(launch_error(c, message, obj([("name", .Str(name)), ("message", .Str(message.clone()))])))
+}
+
+fn check_worktree(db: sqlite.Db, git: t3.vcs.Git, c: J, asked: J) -> J needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { ReadError, Refusal } {
+    let project = read_project(db, c.str_or("projectId", ""))? ?? J.Null
+    // The engine says what is wrong with such a project.
+    if project.is_null() || !project.lacks("deletedAt") { return asked.clone() }
+    if asked.len_at("repositories") > 0 { fail turn_away("TaskFolderError", "This server cannot make one worktree of several repositories yet.") }
+    let title = project.str_or("title", "")
+    let root = project.str_or("workspaceRoot", "")
+    let inside = git.run(git_ask("CheckpointStore.isGitRepository", root, ["rev-parse", "--is-inside-work-tree"], 30))
+    if !inside.ok() {
+        if inside.err.contains("not a git repository") { return obj([("type", .Str("root"))]) }
+        fail turn_away("ThreadLaunchRepositoryUnusableError", "Git cannot use the repository of project \"$title\" ($root), so it cannot get a worktree. Check the repository's Git configuration, such as a core.worktree that points outside the project folder.")
+    }
+    let command = c.str_or("commandId", "")
+    let done = read_receipt(db, if c.is_true("reuseExistingThread") { "$command:initial-message" } else { command.clone() }, false)?
+    let first = read_receipt(db, command, false)?
+    let strategy = asked.clone()
+    strategy.remove("plainProjectBaseRef")
+    if strategy.lacks("baseRef") {
+        if !(done is .Some(r) && r.accepted) { fail turn_away("ThreadLaunchBaseRefRequiredError", "Select a base branch before sending in New worktree mode.") }
+        strategy.set("baseRef", .Str("HEAD"))
+    }
+    if first is .Some(r) && r.accepted { return strategy }
+    let base = strategy.str_or("baseRef", "")
+    if !starts_there(git, root, base) && !starts_later(git, root, base, strategy.is_true("startFromOrigin")) { fail turn_away("ThreadLaunchBaseRefError", no_base(project, base)) }
+    if strategy.str_at("branch") is .Some(branch) {
+        let have = local_branches(git, root)
+        if have.contains(branch) { fail turn_away("ThreadLaunchBranchExistsError", "Branch \"$branch\" already exists in project \"$title\".") }
+        if !is_temporary(branch) { for other in have { if other.starts_with("$branch/") || branch.starts_with("$other/") {
+            fail turn_away("ThreadLaunchBranchConflictError", "Branch \"$branch\" cannot be created in project \"$title\": branch \"$other\" exists.")
+        } } }
+    }
+    strategy
+}
+
+/// Whether a base that names no commit here can still be found when the worktree is made.
+fn starts_later(git: t3.vcs.Git, root: str, base: str, from_origin: bool) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if from_origin { if base_remote(git, root, base) is .Some((remote, branch)) {
+        match (try fetch_base(git, root, remote, branch, || false)) {
+            .Ok(.Some(_)) | .Err(_) => return true
+            .Ok(.None) => {}
+        }
+    } }
+    git.run(git_ask("GitVcsDriver.hasRefNamed", root, ["show-ref", "--quiet", "--", base.clone()], 30)).ok() || commit_of(git, root, "HEAD").is_none()
+}
+
 /// `orchestration.launchThread`.
 pub fn launch_thread(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
     try { launch(db, setup, c, ms)? } catch { e => failed_step(c, "read-receipt", reason("$e"), false) }
@@ -66,9 +134,6 @@ fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.
     if project.is_null() || !project.lacks("deletedAt") { return failed_step(c, "resolve-project", reason("Project not found."), false) }
     let strategy = c.copy_at("workspaceStrategy") ?? J.Null
     let kind = strategy.str_or("type", "root")
-    if kind == "worktree" {
-        return launch_failure(c, "This server cannot create a new worktree for a thread yet. Choose the current checkout or an existing worktree.", .Null, false)
-    }
     let reuse = c.is_true("reuseExistingThread")
     let given = c.str_at("threadId")
     if reuse && given.is_none() { return failed_step(c, "update-thread", reason("Reusing an existing thread requires a thread id."), false) }
@@ -80,6 +145,8 @@ fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.
         let message = m.clone()
         message.default("messageId", .Str(uuid7(ms)?))
         message.set("threadId", .Str(id.clone()))
+        if c.is_true("generateTitle") { message.set("titleSeed", c.copy_at("title") ?? .Null) }
+        message.set("dispatchMode", obj([("type", .Str("defer_start")), ("workspaceStrategy", strategy.clone())]))
         first = message.clone()
         if !known {
             let claimed = try { claim_attachments(setup.attachments, message)? } catch {
@@ -101,7 +168,7 @@ fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.
             return failed_step(c, "update-thread", reason("Only an empty active thread in the target project can change workspace during launch."), false)
         }
         next = obj([("type", .Str("thread.metadata.update")), ("commandId", .Str(command.clone())), ("threadId", .Str(id.clone())),
-            ("branch", branch.clone()), ("worktreePath", strategy.copy_at("worktreePath") ?? .Null)])
+            ("expectedEmpty", .Bool(true))])
     } else if !first.is_null() { next.set("initialMessage", first.clone()) }
     let (claim, tx) = run_command(db, setup, next, ms)
     let sequence = match claim {
@@ -112,7 +179,9 @@ fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.
         .Ok(n) => n
     }
     let resumed = known
-    if reuse && !first.is_null() {
+    // The first try may have come without a message.
+    let late = known && !first.is_null() && (read_receipt(db, "$command:initial-message", false)? is .Some(_) || latest_executed(db, id)?.is_none())
+    if (reuse || late) && !first.is_null() {
         let send = first.clone()
         send.set("type", .Str("message.dispatch"))
         send.set("commandId", .Str("$command:initial-message"))
@@ -130,7 +199,22 @@ fn launch(db: sqlite.Db, setup: Setup, c: J, ms: i64) -> Outcome needs { sqlite.
             .Ok(n) => { sequence = n }
         }
     }
-    let answer = obj([("threadId", .Str(id.clone())), ("projection", read_projection(db, id, false)?), ("resumed", .Bool(resumed))])
+    let run = if first.is_null() { J.Null } else { record(db, "runs", id, "ordinal = 1", [])? ?? J.Null }
+    if run.is_str("status", "preparing") {
+        // A repeat goes on with what was asked for first, not with what it says itself.
+        let accepted = if known { run.copy_at("workspacePreparation") ?? strategy.clone() } else { strategy.clone() }
+        let thread = read_thread(db, id)? ?? J.Null
+        if known && accepted.is_str("type", "root") && !thread.lacks("worktreePath") {
+            accepted = obj([("type", .Str("existing_worktree")), ("worktreePath", thread.copy_at("worktreePath") ?? .Null)])
+        }
+        tx.preparations.push(Preparation { command: command.clone(), thread: id.clone(), run: run.str_or("id", ""), strategy: accepted })
+    } else if first.is_null() && !known {
+        tx.preparations.push(Preparation { command: command.clone(), thread: id.clone(), run: "", strategy: strategy.clone() })
+    } else if first.is_null() && kind == "worktree" && (read_thread(db, id)? ?? J.Null).lacks("worktreePath") {
+        // Nothing else brings back a worktree whose making was cut short. The first try's steps have their receipts.
+        tx.preparations.push(Preparation { command: "$command:resume:${uuid4()?}", thread: id.clone(), run: "", strategy: strategy.clone(), alone: true })
+    }
+    let answer = obj([("threadId", .Str(id.clone())), ("projection", read_projection(db, id, .Whole)?.0), ("resumed", .Bool(resumed))])
     if !first.is_null() { answer.set("sequence", J.int(sequence)) }
     Outcome { reply: .Value(answer.text()), tx }
 }

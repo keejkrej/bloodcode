@@ -1,0 +1,347 @@
+/// "Edit from here": takes a thread back to how it was after an earlier run, or to its start, and
+/// with it the files if nobody else works in their folder.
+namespace t3.orch
+
+const SHARED: str = "File restore requires an isolated worktree. This workspace may contain changes from another thread or a side chat. Rewind the conversation without restoring files instead, or delete side chats you no longer need."
+const LOCKED: str = "Git's index is locked. Wait for other Git operations to finish, then try again."
+const NOT_REWOUND: str = "The provider could not roll back this conversation. Try again; if it keeps failing, check the provider and server logs."
+
+/// A place in a thread that can be gone back to.
+struct Target { thread: J, owner: J, checkpoint: J, scope: J, ordinal: i64, turn: J, runs: Vec<J> }
+
+/// Turns the thread's conversation still holds.
+fn kept_turns(db: sqlite.Db, id: str, owner: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
+        LEFT JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = turn.run_attempt_id
+        LEFT JOIN orchestration_v2_projection_runs AS run ON run.run_id = attempt.run_id
+        WHERE turn.thread_id = ?1 AND turn.provider_thread_id = ?2 AND COALESCE(run.status, '') <> 'rolled_back' LIMIT 1
+        """, [.Text(id.clone()), .Text(owner.clone())])?
+}
+
+/// Where the provider's own conversation has to end for a target after a run.
+fn mark_of(turn: J) -> Option<str> {
+    let .Some(ref_) = turn.get("nativeTurnRef") else { return .None }
+    let .Some(id) = ref_.str_at("nativeId") else { return .None }
+    // Without a mark from the provider this is only the attempt's name.
+    if id.starts_with("turn:") { .None } else { .Some(id) }
+}
+
+/// Finds the target, or says why the thread cannot go there. Changes nothing.
+fn rewind_target(db: sqlite.Db, id: str, checkpoint_id: str, scope_id: str, files: bool) -> Target
+    needs { sqlite.Raw, std.sys.Fs } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    if !thread.lacks("archivedAt") { refuse("Thread $id is archived.")? }
+    let owner = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(thread.str_or("activeProviderThreadId", ""))])? ?? J.Null
+    if owner.is_null() { refuse("No active provider thread exists for rollback.")? }
+    let owner_id = owner.str_or("id", "")
+    if owner.lacks("providerSessionId") { refuse("Provider thread $owner_id has no provider session.")? }
+    let driver = owner.str_or("driver", "")
+    if driver != "claudeAgent" && driver != "codex" { fail Refusal.Unsupported { message: "This server cannot rewind a $driver conversation yet." } }
+    let checkpoint = record(db, "checkpoints", id, "checkpoint_id = ?2", [.Text(checkpoint_id.clone())])? ?? J.Null
+    if checkpoint.is_null() { refuse("Checkpoint $checkpoint_id was not found.")? }
+    let within_scope = checkpoint.int_at("ordinalWithinScope") ?? 0
+    let ordinal = checkpoint.int_at("appRunOrdinal") ?? within_scope
+    if checkpoint.lacks("appRunOrdinal") && checkpoint.lacks("runId") && within_scope > 0 {
+        if files { refuse("The preceding run has no file checkpoint. Rewind the conversation and keep file changes.")? }
+        refuse("The provider conversation cannot be restored to the start of this handoff.")?
+    }
+    let status = checkpoint.str_or("status", "")
+    if status != "ready" && (files || !(status is "error" | "missing")) { refuse("Checkpoint $checkpoint_id is $status and cannot be restored.")? }
+    let owned = checkpoint.str_or("scopeId", "")
+    let scope = scope_of(db, id, owned)? ?? J.Null
+    if scope.is_null() { refuse("Checkpoint scope $owned was not found.")? }
+    if owned != scope_id { refuse("Checkpoint $checkpoint_id belongs to scope $owned, not $scope_id.")? }
+    if scope.str_at("repositoryPath") is .Some(_) { refuse("Checkpoint $checkpoint_id belongs to a tracked repository; roll back to the thread's own checkpoint instead.")? }
+    if files {
+        if !is_isolated(db, thread, scope)? { refuse(SHARED)? }
+        check_folder(db, id, scope)?
+    }
+    let turn = J.Null
+    let runs = records(db, "runs", id, "ordinal > ?2 AND status IN ('completed', 'interrupted', 'failed', 'cancelled')", [.Int(ordinal)])?
+    if ordinal > 0 {
+        let run = record(db, "runs", id, "ordinal = ?2", [.Int(ordinal)])? ?? J.Null
+        turn = record(db, "provider_turns", id, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+        if run.is_null() || run.is_str("status", "rolled_back") || turn.is_null() {
+            refuse("Cannot roll back to checkpoint $checkpoint_id: its provider turn is unavailable.")?
+        }
+        if !turn.is_str("providerThreadId", owner_id) {
+            refuse("Cannot roll back provider thread $owner_id to checkpoint $checkpoint_id: target provider turn ${turn.str_or("id", "")} belongs to provider thread ${turn.str_or("providerThreadId", "")}.")?
+        }
+        if runs.len() > 0 && mark_of(turn) is .None {
+            // Such as a Claude turn that ended before the assistant said anything.
+            fail Refusal.Unsupported { message: "The provider did not say where its conversation stood after this message, so it cannot go back to it. Choose another message." }
+        }
+    }
+    Target { thread, owner, checkpoint, scope, ordinal, turn, runs }
+}
+
+/// What this server does not put back yet. Restoring only a part would be worse than nothing.
+fn check_folder(db: sqlite.Db, id: str, scope: J) needs { sqlite.Raw, std.sys.Fs } fails { ReadError, Refusal } {
+    let cwd = scope.str_or("cwd", "")
+    let real = real_folder(cwd)
+    if !exists("$cwd/.git") { fail Refusal.Unsupported { message: "The worktree $cwd is gone, and this server cannot make it again yet. Rewind the conversation without restoring files instead." } }
+    if exists("$cwd/.gitmodules") { fail Refusal.Unsupported { message: "This server cannot restore the files of a repository with submodules yet. Rewind the conversation without restoring files instead." } }
+    let parts = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_checkpoint_scopes WHERE thread_id = ? AND json_extract(payload_json, '$$.repositoryPath') IS NOT NULL", [.Text(id.clone())])?
+    for r in rows(db, "SELECT root, real_root FROM task_folders", [])? { if within(r[0].text(), cwd) || within(r[1].text(), real) { parts = true } }
+    if parts { fail Refusal.Unsupported { message: "This server cannot restore the files of a thread with several repositories yet. Rewind the conversation without restoring files instead." } }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).ok() is .Some(_) }
+
+fn is_stopped(status: str) -> bool { status is "completed" | "interrupted" | "cancelled" }
+
+/// Every thread `id` belongs to as a subagent, up to `top`; nothing when it does not lead there.
+fn agents_above(parents: Map<str, str>, id: str, top: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let at = id.clone()
+    while parents.lookup(at) is .Some(up) {
+        if out.contains(up) { return .None }
+        out.push(up.clone())
+        if up == top { return .Some(out) }
+        at = up.clone()
+    }
+    .None
+}
+
+/// A thread in the same worktree that no longer changes anything there: a side chat that only
+/// talked, or a subagent that has ended with everything it ran.
+fn is_harmless(db: sqlite.Db, id: str, above: Option<Vec<str>>) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let found = read_shells_of(db, [id.clone()])?
+    let .Some(shell) = found.get_view(0) else { return false }
+    let idle = shell.lacks("activeRunId")
+    if is_side_chat(shell) && idle {
+        if !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND type IN ('command_execution', 'file_change', 'dynamic_tool') LIMIT 1", [.Text(id.clone())])? { return true }
+    }
+    let .Some(ancestors) = above else { return false }
+    let lineage = shell.copy_at("lineage") ?? J.Null
+    let native = lineage.is_str("relationshipToParent", "subagent") && shell.is_str("creationSource", "provider")
+    let status = shell.str_or("status", "")
+    let runs = has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? LIMIT 1", [.Text(id.clone())])?
+    let live = !shell.lacks("activityRunStatus") || status is "queued" | "preparing" | "starting" | "running" | "waiting" || !shell.lacks("pendingRuntimeRequest") || shell.len_at("pendingBackgroundTasks") > 0
+    if !(is_stopped(status) || (native && status == "idle" && !runs)) || !idle || live { return false }
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND $LIVE_RUN LIMIT 1", [.Text(id.clone())])? { return false }
+    let origin = shell.copy_at("forkedFrom") ?? J.Null
+    if !origin.is_str("type", "node") { return false }
+    let task = record(db, "subagents", lineage.str_or("parentThreadId", ""), "subagent_id = ?2", [.Text(origin.str_or("nodeId", ""))])? ?? J.Null
+    if !task.is_str("childThreadId", id) || !is_stopped(task.str_or("status", "")) || !task.is_str("origin", if native { "provider_native" } else { "app_owned" }) { return false }
+    if !native && task.is_str("status", "completed") { return true }
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_turn_items WHERE thread_id = ? AND type IN ('command_execution', 'file_change', 'dynamic_tool', 'subagent') AND $OPEN LIMIT 1", [.Text(id.clone())])? { return false }
+    for p in records(db, "provider_threads", id, "1 = 1", [])? { if p.is_str("status", "active") || p.len_at("pendingBackgroundTasks") > 0 { return false } }
+    // A provider can keep a child's commands on the session of a thread above it.
+    for up in ancestors { for p in records(db, "provider_threads", up, "1 = 1", [])? {
+        if p.is_str("providerInstanceId", task.str_or("providerInstanceId", "")) && p.len_at("pendingBackgroundTasks") > 0 { return false }
+    } }
+    true
+}
+
+/// Whether restoring the thread's folder can only touch the thread's own work: it has a worktree
+/// that no other thread, project or live session is in, above or below.
+fn is_isolated(db: sqlite.Db, thread: J, scope: J) -> bool needs { sqlite.Raw, std.sys.Fs } fails { ReadError } {
+    let .Some(worktree) = thread.str_at("worktreePath") else { return false }
+    let folder = real_folder(scope.str_or("cwd", ""))
+    if folder != real_folder(worktree) { return false }
+    let id = thread.str_or("id", "")
+    let others = rows(db, """
+        SELECT thread_id, project_id, json_extract(payload_json, '$$.worktreePath'), json_extract(payload_json, '$$.lineage.parentThreadId'),
+          json_extract(payload_json, '$$.lineage.relationshipToParent')
+        FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL
+        """, [])?
+    let parents: Map<str, str> = Map.new()
+    for r in others { if r[4].opt_text() == .Some("subagent") && r[3].opt_text() is .Some(up) { parents.insert(r[0].text(), up) } }
+    let used: Map<str, Vec<str>> = Map.new()
+    for r in rows(db, """
+        SELECT thread_id, json_extract(payload_json, '$$.cwd') FROM orchestration_v2_projection_checkpoint_scopes
+        UNION SELECT binding.thread_id, json_extract(session.payload_json, '$$.cwd')
+        FROM orchestration_v2_projection_provider_sessions AS session
+        JOIN orchestration_v2_projection_provider_session_bindings AS binding ON binding.provider_session_id = session.provider_session_id
+        WHERE session.status <> 'stopped' AND json_extract(session.payload_json, '$$.capabilities.sessions.supportsMultipleProviderThreadsPerSession') = 0
+        """, [])? {
+        let list = used.lookup(r[0].text()) ?? []
+        if r[1].opt_text() is .Some(cwd) { list.push(cwd) }
+        used.insert(r[0].text(), list)
+    }
+    let checked: Map<str, bool> = Map.new()
+    for r in others {
+        let other = r[0].text()
+        if other == id { continue }
+        let place = r[2].opt_text()
+        if (place ?? "") == worktree && is_harmless(db, other, agents_above(parents, other, id))? { continue }
+        let paths = used.lookup(other) ?? []
+        if place is .Some(path) { paths.push(path) } else {
+            let root = rows(db, "SELECT workspace_root FROM projection_projects WHERE project_id = ?", [.Text(r[1].text())])?
+            if root.len() == 0 { return false }
+            paths.push(root[0][0].text())
+        }
+        for path in paths {
+            if checked.contains(path) { continue }
+            checked.insert(path.clone(), true)
+            if overlap(folder, real_folder(path)) { return false }
+        }
+    }
+    true
+}
+
+/// `checkpoint.rollback`: checks everything and notes the rewind. The files and records change once
+/// earlier work in the folder is done.
+fn ask_rewind(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError, Refusal } {
+    let files = !(c.get("restoreFiles") is .Some(.Bool(false)))
+    let t = rewind_target(db, id, c.str_or("checkpointId", ""), c.str_or("scopeId", ""), files)?
+    let thread = t.thread.clone()
+    thread.set("rollbackRequestId", .Str(tx.command.clone()))
+    clear(mut thread, ["rollbackFailure", "rollbackUnrestored"])
+    thread.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, id, "thread.metadata-updated", instance_of(thread), move thread)?
+    let model = t.thread.copy_at("modelSelection") ?? J.Null
+    let checkpoint = t.checkpoint.str_or("id", "")
+    let scope = t.scope.str_or("id", "")
+    emit(db, mut tx, id, "checkpoint.rollback-requested", About { instance: model.str_or("instanceId", "") },
+        obj([("scopeId", .Str(scope.clone())), ("checkpointId", .Str(checkpoint.clone())), ("requestedAt", .Str(tx.now.clone()))]))?
+    let owner = t.owner.str_or("id", "")
+    let request = obj([("type", .Str("provider-thread.rollback"))])
+    if c.copy_at("restoreFiles") is .Some(v) { request.set("restoreFiles", v) }
+    request.set("providerThreadId", .Str(owner.clone()))
+    request.set("checkpointId", .Str(checkpoint.clone()))
+    request.set("scopeId", .Str(scope.clone()))
+    let effect = "effect:${tx.command}:provider-thread.rollback:$owner:$checkpoint"
+    let _ = owe_effect(db, tx, id, tx.command, effect, request)?
+    tx.chores.push(.Turn(Rewind { thread: id.clone(), request: tx.command.clone(), effect, owner, checkpoint, scope, cwd: t.scope.str_or("cwd", ""), files }))
+}
+
+/// Checks a rewind once more, right before it happens.
+fn recheck(db: sqlite.Db, r: Rewind) -> Target needs { sqlite.Raw, std.sys.Fs } fails { ReadError, Refusal } {
+    let t = rewind_target(db, r.thread, r.checkpoint, r.scope, r.files)?
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('running', 'waiting') LIMIT 1", [.Text(r.thread.clone())])? {
+        refuse("The thread has a running turn.")?
+    }
+    let model = t.thread.copy_at("modelSelection") ?? J.Null
+    if !t.owner.is_str("id", r.owner) || !t.owner.is_str("providerInstanceId", model.str_or("instanceId", "")) { refuse("The thread uses another provider by now.")? }
+    t
+}
+
+fn words(e: Refusal) -> str {
+    match e {
+        .Reason { message } | .Unsupported { message } => message.clone()
+        .Named { message, .. } | .Project { message, .. } => message.clone()
+    }
+}
+
+/// The next step of a rewind whose turn has come: its files, or nothing when it is refused by now.
+/// The second value tells what to do when no files have to change.
+fn may_rewind(db: sqlite.Db, r: Rewind) -> Result<Option<Chore>, str> needs { sqlite.Raw, std.sys.Fs } {
+    let t = recheck(db, r) catch {
+        ReadError.NotFound { .. } => return .Err("The thread is gone.")
+        ReadError.Store { message } => return .Err(message.clone())
+        e => return .Err(words(e))
+    }
+    // Like the original, only a conversation that has something to lose is asked.
+    let native = (t.owner.copy_at("nativeThreadRef") ?? J.Null).str_at("nativeId")
+    let codex: Option<(str, str)> = if t.owner.is_str("driver", "codex") && t.runs.len() > 0 && native is .Some(id) { .Some((t.owner.str_or("providerInstanceId", ""), id)) } else { .None }
+    if !r.files && codex is .None { return .Ok(.None) }
+    .Ok(.Some(.Restore { rewind: r.clone(), name: t.checkpoint.str_or("ref", ""), aside: aside_ref(r.scope), codex }))
+}
+
+/// Stores that the thread is back where it was. Also returns the snapshots nobody can return to.
+fn finish_rewind(db: sqlite.Db, r: Rewind, ms: i64) -> (Tx, Result<Vec<str>, str>) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let tx = Tx.new("", ms)
+    let why = try {
+        begin(db)?
+        let stale = store_rewind(db, mut tx, r)?
+        settle_effect(db, tx, r.effect, "succeeded", "")?
+        mark_projected(db, tx)?
+        commit(db)?
+        return (tx, .Ok(stale))
+    } catch {
+        ReadError.NotFound { .. } => "The thread is gone."
+        ReadError.Store { message } => message.clone()
+        e => words(e)
+    }
+    rollback(db)
+    (Tx.new("", ms), .Err(why))
+}
+
+fn store_rewind(db: sqlite.Db, mut tx: Tx, r: Rewind) -> Vec<str> needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError, Refusal } {
+    let id = r.thread.clone()
+    let t = recheck(db, Rewind { files: false, ..r.clone() })?
+    let at: J = .Str(tx.now.clone())
+    let about = About { driver: t.owner.str_or("driver", ""), instance: t.owner.str_or("providerInstanceId", "") }
+    let owner = t.owner.clone()
+    let begun = !owner.lacks("nativeThreadRef") || kept_turns(db, id, r.owner)?
+    if t.runs.len() > 0 && begun {
+        // The process still remembers what is dropped now, so the next message gets a new one.
+        for s in live_sessions(db, id, false)? {
+            let ended = s.clone()
+            ended.set("status", .Str("stopped"))
+            ended.set("updatedAt", at.clone())
+            ended.set("lastError", .Null)
+            emit(db, mut tx, id, "provider-session.updated", about, move ended)?
+        }
+        tx.provider.push(.Stop { thread_id: id.clone() })
+        if t.ordinal == 0 {
+            clear(mut owner, ["nativeThreadRef", "nativeConversationHeadRef", "nativeMetadata", "firstRunOrdinal"])
+        } else { owner.set("nativeConversationHeadRef", t.turn.copy_at("nativeTurnRef") ?? .Null) }
+        owner.set("status", .Str("idle"))
+    }
+    owner.set("contextUsage", .Null)
+    owner.set("lastRunOrdinal", if t.ordinal == 0 { J.Null } else { J.int(t.ordinal) })
+    owner.set("updatedAt", at.clone())
+    emit(db, mut tx, id, "provider-thread.updated", about, move owner)?
+    for run in t.runs {
+        for h in records(db, "context_handoffs", id, """
+            to_provider_thread_id = ?2 AND json_extract(payload_json, '$$.delivery.status') = 'inline' AND COALESCE(json_extract(payload_json, '$$.delivery.runId'), target_run_id) = ?3
+            """, [.Text(r.owner.clone()), .Text(run.str_or("id", ""))])? {
+            let undone = h.clone()
+            undone.remove("delivery")
+            undone.set("updatedAt", at.clone())
+            emit(db, mut tx, id, "context-handoff.updated", About { instance: about.instance.clone() }, move undone)?
+        }
+    }
+    let gone: Vec<str> = []
+    for c in records(db, "checkpoints", id, "status <> 'stale' AND scope_id = ?2 AND COALESCE(app_run_ordinal, ordinal_within_scope) > ?3", [.Text(r.scope.clone()), .Int(t.ordinal)])? {
+        if !c.is_str("status", "missing") { gone.push(c.str_or("ref", "")) }
+        let stale = c.clone()
+        stale.set("status", .Str("stale"))
+        emit(db, mut tx, id, "checkpoint.captured", About { run: c.str_or("runId", ""), node: c.str_or("nodeId", ""), instance: about.instance.clone() }, move stale)?
+    }
+    for run in t.runs {
+        for p in records(db, "plans", id, "run_id = ?2 AND status <> 'superseded'", [.Text(run.str_or("id", ""))])? {
+            let old = p.clone()
+            old.set("status", .Str("superseded"))
+            emit(db, mut tx, id, "plan.updated", About { run: p.str_or("runId", ""), node: p.str_or("nodeId", ""), instance: about.instance.clone() }, move old)?
+        }
+    }
+    for run in t.runs {
+        let back = run.clone()
+        back.set("status", .Str("rolled_back"))
+        back.set("completedAt", at.clone())
+        emit(db, mut tx, id, "run.updated", about_run(run, run.str_or("rootNodeId", "")), move back)?
+        for n in records(db, "nodes", id, "node_id = ?2", [.Text(run.str_or("rootNodeId", ""))])? {
+            let node = n.clone()
+            node.set("status", .Str("rolled_back"))
+            node.set("completedAt", at.clone())
+            emit(db, mut tx, id, "node.updated", about_run(run, n.str_or("id", "")), move node)?
+        }
+    }
+    gone
+}
+
+/// Tells the thread that its rewind did not happen.
+fn fail_rewind(db: sqlite.Db, r: Rewind, locked: bool, why: str, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } {
+    let tx = Tx.new("${r.request}:rollback-failed", ms)
+    let done = try {
+        begin(db)?
+        settle_effect(db, tx, r.effect, "failed", why)?
+        let thread = read_thread(db, r.thread)? ?? J.Null
+        if thread.lacks("deletedAt") && thread.is_str("rollbackRequestId", r.request) {
+            thread.set("rollbackFailure", obj([("requestId", .Str(r.request.clone())), ("message", .Str(if locked { LOCKED } else { NOT_REWOUND }))]))
+            thread.set("updatedAt", .Str(tx.now.clone()))
+            emit(db, mut tx, r.thread, "thread.metadata-updated", instance_of(thread), move thread)?
+            write_receipt(db, tx.command, "checkpoint.rollback.fail", false, r.thread, tx.now, tx.last(), .None)?
+        }
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Ok(_) { return tx }
+    rollback(db)
+    Tx.new("", ms)
+}

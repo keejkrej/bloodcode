@@ -1,0 +1,194 @@
+/// Runs that wait until their folder is ready. A launch creates its run as `preparing`; what makes
+/// the folder ready then reports with the commands here, which only this server itself may send.
+namespace t3.orch
+
+const PREPARING: str = "Preparing workspace"
+
+/// A folder to make ready for a thread. `reuse` keeps the worktree the thread already has; `alone`
+/// is a repeated launch without a message, which has nothing to do when another is at it.
+pub struct Preparation { command: str, thread: str, run: str, strategy: J, reuse: bool = false, alone: bool = false }
+
+/// Whether messages must wait until the folder is there.
+fn Preparation.holds(p: Preparation) -> bool { p.strategy.is_str("type", "worktree") }
+
+/// Whether a command belongs to the steps of a launch, which no client may take.
+fn is_internal(c: J) -> bool {
+    if c.str_or("type", "") is "prepared-run.progress" | "prepared-run.release" | "prepared-run.fail" | "thread.title.regeneration.complete" { return true }
+    for m in [c.copy_at("dispatchMode"), (c.copy_at("initialMessage") ?? J.Null).copy_at("dispatchMode")] {
+        if m is .Some(mode) { if mode.is_str("type", "defer_start") { return true } }
+    }
+    false
+}
+
+/// The row in the transcript that shows how the folder is coming along.
+fn preparation_item(run: J, provider_thread: J, now: str) -> J {
+    let at: J = .Str(now.clone())
+    obj([("id", .Str(preparation_id(run, provider_thread, "workspace-preparation"))), ("threadId", run.copy_at("threadId") ?? .Null), ("runId", run.copy_at("id") ?? .Null),
+        ("nodeId", run.copy_at("rootNodeId") ?? .Null), ("providerThreadId", run.copy_at("providerThreadId") ?? .Null), ("providerTurnId", .Null), ("nativeItemRef", .Null), ("parentItemId", .Null),
+        ("ordinal", J.int(0)), ("status", .Str("running")), ("title", .Str(PREPARING)), ("startedAt", at.clone()), ("completedAt", .Null), ("updatedAt", at),
+        ("type", .Str("command_execution")), ("input", .Str(PREPARING))])
+}
+
+fn preparation_id(run: J, provider_thread: J, what: str) -> str { provided_id("turn-item", provider_thread.str_or("driver", ""), "$what:${run.str_or("id", "")}") }
+
+/// A run that waits for its folder, or did so in vain, with its records.
+struct Prepared { run: J, attempt: J, node: J, owner: J, item: J }
+
+fn prepared(db: sqlite.Db, id: str, name: str, statuses: Vec<str>) -> Option<Prepared> needs { sqlite.Raw } fails { ReadError } {
+    let .Some(run) = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? else { return .None }
+    if !statuses.contains(run.str_or("status", "")) { return .None }
+    let .Some(attempt) = record(db, "run_attempts", id, "attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? else { return .None }
+    let .Some(node) = record(db, "nodes", id, "node_id = ?2", [.Text(run.str_or("rootNodeId", ""))])? else { return .None }
+    let .Some(owner) = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? else { return .None }
+    let .Some(item) = record(db, "turn_items", id, "turn_item_id = ?2", [.Text(preparation_id(run, owner, "workspace-preparation"))])? else { return .None }
+    .Some(Prepared { run, attempt, node, owner, item })
+}
+
+fn waiting_run(db: sqlite.Db, c: J, id: str) -> Prepared needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let _ = live_thread(db, id)?
+    prepared(db, id, c.str_or("runId", ""), ["preparing"])? ?? fail Refusal.Reason { message: "Run ${c.str_or("runId", "")} is not awaiting workspace preparation." }
+}
+
+fn with(record: J, changes: Vec<(str, J)>) -> J {
+    let next = record.clone()
+    for (key, value) in changes { next.set(key, value.clone()) }
+    next
+}
+
+/// `prepared-run.progress`.
+fn show_progress(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let p = waiting_run(db, c, id)?
+    let title = if c.is_str("phase", "worktree") { "Preparing worktree" } else { "Starting setup script" }
+    emit(db, mut tx, id, "turn-item.updated", about_run(p.run, p.run.str_or("rootNodeId", "")), with(p.item, [("title", .Str(title)), ("updatedAt", .Str(tx.now.clone()))]))?
+}
+
+/// `prepared-run.release`: the folder is ready, so the run starts.
+fn release_run(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let p = waiting_run(db, c, id)?
+    let thread = live_thread(db, id)?
+    let about = about_run(p.run, p.run.str_or("rootNodeId", ""))
+    let at: J = .Str(tx.now.clone())
+    emit(db, mut tx, id, "checkpoint-scope.created", about, root_scope(db, thread, p.run, tx.now)?)?
+    emit(db, mut tx, id, "node.updated", about, with(p.node, [("checkpointScopeId", .Str(root_scope_id(id)))]))?
+    emit(db, mut tx, id, "turn-item.updated", about, with(p.item, [("status", .Str("completed")), ("title", .Str("Workspace ready")), ("output", .Str("Workspace preparation completed.")),
+        ("exitCode", J.int(0)), ("completedAt", at.clone()), ("updatedAt", at)]))?
+    let run = with(p.run, [("status", .Str("starting"))])
+    emit(db, mut tx, id, "run.updated", about, run.clone())?
+    let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+    announce_start(db, setup, mut tx, thread, run, p.owner, message)?
+}
+
+/// `prepared-run.fail`.
+fn fail_preparation(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let p = waiting_run(db, c, id)?
+    let about = about_run(p.run, p.run.str_or("rootNodeId", ""))
+    let at: J = .Str(tx.now.clone())
+    let over: Vec<(str, J)> = [("status", J.Str("failed")), ("completedAt", at.clone())]
+    emit(db, mut tx, id, "run-attempt.updated", about, with(p.attempt, over))?
+    emit(db, mut tx, id, "node.updated", about, with(p.node, over))?
+    let failed = "Workspace preparation failed"
+    let why = c.str_or("message", failed)
+    emit(db, mut tx, id, "turn-item.updated", about, with(p.item, [("status", .Str("failed")), ("title", .Str(failed.clone())), ("output", .Str(why.clone())), ("exitCode", J.int(1)),
+        ("completedAt", at.clone()), ("updatedAt", at.clone())]))?
+    let error = with(p.item, [("id", .Str(preparation_id(p.run, p.owner, "workspace-preparation-failure"))), ("ordinal", J.int(0)), ("status", .Str("failed")), ("title", .Str(failed)),
+        ("startedAt", at.clone()), ("completedAt", at.clone()), ("updatedAt", at.clone()), ("type", .Str("error"))])
+    error.remove("input")
+    error.set("failure", obj([("class", .Str("validation_error")), ("message", .Str(why)), ("code", .Str("workspace_preparation_failed")), ("retryable", .Bool(false))]))
+    emit(db, mut tx, id, "turn-item.updated", about, error)?
+    emit(db, mut tx, id, "run.updated", about, with(p.run, over))?
+}
+
+/// Ends the transcript row of a run that is stopped or cancelled while it waits for its folder.
+fn end_preparation(db: sqlite.Db, mut tx: Tx, id: str, run: J, status: str, output: Option<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(p) = prepared(db, id, run.str_or("id", ""), ["preparing", "cancelled"])? else { return }
+    let at: J = .Str(tx.now.clone())
+    let item = with(p.item, [("status", .Str(status.clone())), ("title", .Str("Workspace preparation $status")), ("completedAt", at.clone()), ("updatedAt", at)])
+    if output is .Some(words) { item.set("output", .Str(words.clone())) }
+    emit(db, mut tx, id, "turn-item.updated", about_run(p.run, p.run.str_or("rootNodeId", "")), item)?
+}
+
+/// `prepared-run.retry`: the same run waits for its folder once more.
+fn retry_preparation(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let name = c.str_or("runId", "")
+    let nothing = "Run $name has no workspace preparation to retry."
+    let .Some(p) = prepared(db, id, name, ["failed", "interrupted"])? else { refuse(nothing)?; return }
+    let stopped = p.run.is_str("status", "interrupted")
+    let strategy = p.run.copy_at("workspacePreparation") ?? J.Null
+    let stale: Vec<J> = []
+    let failed = false
+    for item in records(db, "turn_items", id, "run_id = ?2 AND type IN ('error', 'run_interrupt_request', 'run_interrupt_result')", [.Text(name.clone())])? {
+        let ours = item.path("failure", "code") is .Some(.Str(code)) && code == "workspace_preparation_failed" && item.is_str("status", "failed")
+        if ours { failed = true }
+        if ours || (stopped && !item.is_str("type", "error")) { stale.push(item.clone()) }
+    }
+    let can = if stopped { strategy.is_str("type", "worktree") && p.run.lacks("startedAt") && p.item.is_str("status", "interrupted") } else { failed && !strategy.is_null() }
+    if !can || !thread.lacks("archivedAt") { refuse(nothing)? }
+    if active_run(db, id)? is .Some(_) { refuse("Another run is active on this thread.")? }
+    // Messages held back by the failure follow the run again, unless a later run holds them.
+    let owns_queue = if latest_executed(db, id)? is .Some(latest) { latest.is_str("id", name) } else { false }
+    let about = about_run(p.run, p.run.str_or("rootNodeId", ""))
+    let at: J = .Str(tx.now.clone())
+    for item in stale { emit(db, mut tx, id, "turn-item.updated", about, with(item, [("status", .Str("cancelled")), ("updatedAt", at.clone())]))? }
+    let item = with(p.item, [("status", .Str("running")), ("title", .Str(PREPARING)), ("completedAt", .Null), ("updatedAt", at)])
+    for key in ["output", "exitCode"] { item.remove(key) }
+    emit(db, mut tx, id, "turn-item.updated", about, item)?
+    let open: Vec<(str, J)> = [("status", J.Str("pending")), ("completedAt", J.Null)]
+    emit(db, mut tx, id, "run-attempt.updated", about, with(p.attempt, open))?
+    emit(db, mut tx, id, "node.updated", about, with(p.node, open))?
+    emit(db, mut tx, id, "run.updated", about, with(p.run, [("status", .Str("preparing")), ("completedAt", .Null)]))?
+    if owns_queue {
+        for q in records(db, "runs", id, "status = 'queued'", [])? {
+            if q.is_true("queueHeld") { emit(db, mut tx, id, "run.updated", about_run(q, ""), with(q, [("queueHeld", .Bool(false))]))? }
+        }
+    }
+    tx.preparations.push(Preparation { command: tx.command.clone(), thread: id.clone(), run: name, strategy, reuse: true })
+}
+
+/// Notes in the transcript that a worktree's branch keeps its first name.
+fn note_branch(db: sqlite.Db, c: J, ms: i64) -> Tx needs { sqlite.Raw, std.sys.Random } {
+    let id = c.str_or("threadId", "")
+    let run = c.str_or("runId", "")
+    let tx = Tx.new("", ms)
+    let done = try {
+        begin(db)?
+        let item = signal_item(obj([("id", .Str(run.clone())), ("threadId", .Str(id.clone()))]), "branch-rename", "system_notice", "completed", "Branch not renamed", c.str_or("message", ""), .Null, .Null, tx.now)
+        emit(db, mut tx, id, "turn-item.updated", About { run }, item)?
+        mark_projected(db, tx)?
+        commit(db)?
+    }
+    if done is .Ok(_) { return tx }
+    rollback(db)
+    Tx.new("", ms)
+}
+
+/// Whether a run waited for a worktree that was never made. What follows must not run in the
+/// project's own folder instead.
+fn lacks_worktree(db: sqlite.Db, thread: J, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    if !thread.lacks("worktreePath") { return false }
+    if latest_executed(db, id)? is .Some(run) { never_placed(run) } else { false }
+}
+
+/// The run that is at work, or else the one that ended last. One cancelled before it began does not count.
+fn latest_executed(db: sqlite.Db, id: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let found = parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status <> 'queued'
+          AND NOT (status = 'cancelled' AND json_extract(payload_json, '$$.startedAt') IS NULL)
+        ORDER BY completed_at IS NULL DESC, completed_at DESC, ordinal DESC LIMIT 1
+        """, [.Text(id.clone())])?
+    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+}
+
+fn never_placed(run: J) -> bool {
+    (run.is_str("status", "failed") || run.is_str("status", "interrupted")) && run.lacks("startedAt") && asks_worktree(run)
+}
+
+fn asks_worktree(run: J) -> bool { run.path("workspacePreparation", "type") is .Some(.Str(kind)) && kind == "worktree" }
+
+/// Whether any run of the thread still misses its worktree, so that nothing in the queue may start.
+fn worktree_unmade(db: sqlite.Db, thread: J, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    thread.lacks("worktreePath") && has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('failed', 'interrupted')
+          AND json_extract(payload_json, '$$.workspacePreparation.type') = 'worktree' AND json_extract(payload_json, '$$.startedAt') IS NULL
+        """, [.Text(id.clone())])?
+}

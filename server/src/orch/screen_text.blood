@@ -1,0 +1,598 @@
+/// What a command's output looks like on a terminal, as text: progress bars that redraw a line keep
+/// their last state, and of all escapes only styles remain. The last 64 lines can still be reached
+/// by the cursor, as in the original.
+namespace t3.orch
+
+/// Kept of a command's output, in UTF-16 units, as clients count.
+const OUTPUT_TAIL: u64 = 65536
+const LIVE_LINES: u64 = 64
+const MAX_COLUMN: u64 = 131072
+const TAB: u64 = 8
+
+/// One column: a character with its marks, the empty half of a wide one, or nothing.
+struct Cell { ch: u32, marks: str, pen: u64 }
+
+const BLANK: u32 = 32
+const WIDE_REST: u32 = 0
+
+struct Screen {
+    settled: std.text.Builder
+    lines: Vec<Vec<Cell>>
+    row: u64 = 0
+    col: u64 = 0
+    pen: u64 = 0
+    /// Where the cursor was saved, and the pen if that was saved too.
+    saved: Option<(u64, u64, Option<u64>)> = .None
+    /// Known styles; the first is none.
+    pens: Vec<str>
+    known: Map<str, u64>
+    cut: bool = false
+}
+
+pub struct ScreenText { pub text: str, pub truncated: bool }
+
+/// The visible text of a command's output, at most its last part.
+pub fn screen_text(output: str) -> ScreenText {
+    let source = output.clone()
+    let cut = false
+    let units = utf16_len(output)
+    if units > OUTPUT_TAIL * 4 {
+        cut = true
+        source = last_units(output, units, OUTPUT_TAIL * 4)
+        // From a line's start, so that no escape is split.
+        if (try std.text.find(source, "\n")).ok() is .Some(at) {
+            let rest = source[at + 1..source.len()].clone()
+            if utf16_len(rest) >= OUTPUT_TAIL { source = rest }
+        }
+    }
+    let shown = tail_of(if is_plain_text(source) { plain_lines(source) } else { redrawn(source, mut cut) })
+    ScreenText { text: shown.text, truncated: shown.truncated || cut }
+}
+
+fn utf16_len(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        // Every character counts once, and those beyond the first plane twice.
+        if b < 128 || b >= 192 { n += if b >= 240 { 2 } else { 1 } }
+    }
+    n
+}
+
+/// The last `keep` of `units` UTF-16 units, or one less when that would split a character.
+fn last_units(s: str, units: u64, keep: u64) -> str {
+    let skip = units - keep
+    let at: u64 = 0
+    while skip > 0 && at < s.len() {
+        let d = std.text.decode_char(s, at)
+        skip -= std.num.min(skip, if d.len == 4 { 2 } else { 1 })
+        at += d.len
+    }
+    s[at..s.len()].clone()
+}
+
+/// Whether the text has no control but tabs and line ends.
+fn is_plain_text(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 127 || (b < 32 && b != 9 && b != 10 && !(b == 13 && i + 1 < s.len() && s.byte(i + 1) == 10)) { return false }
+        if b == 194 && i + 1 < s.len() && s.byte(i + 1) < 160 { return false }
+    }
+    true
+}
+
+fn plain_lines(s: str) -> str {
+    if !s.contains("\t") && !s.contains("\r") { return s.clone() }
+    let out = std.text.Builder.new()
+    let first = true
+    for line in s.split("\n") {
+        if !first { out.push_str("\n") }
+        first = false
+        let body = if line.ends_with("\r") { line[0..line.len() - 1].clone() } else { line.clone() }
+        if !body.contains("\t") {
+            out.push_str(body)
+            continue
+        }
+        let col: u64 = 0
+        let filled: u64 = 0
+        for c in std.text.chars(body) {
+            if c == 9 {
+                col += TAB - col % TAB
+                continue
+            }
+            while filled < col {
+                out.push_str(" ")
+                filled += 1
+            }
+            out.push_char(c)
+            col += width_of(c)
+            filled = col
+        }
+    }
+    out.to_str()
+}
+
+/// How many columns a character takes.
+fn width_of(c: u32) -> u64 {
+    if c < 0x300 { return 1 }
+    if c <= 0x36f || (c >= 0x200b && c <= 0x200f) || (c >= 0x20d0 && c <= 0x20ff) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff || (c >= 0xe0000 && c <= 0xe0fff) { return 0 }
+    let wide = (c >= 0x1100 && c <= 0x115f) || (c >= 0x2e80 && c <= 0xa4cf && c != 0x303f) || (c >= 0xac00 && c <= 0xd7a3) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xfe30 && c <= 0xfe6f) || (c >= 0xff00 && c <= 0xff60) || (c >= 0xffe0 && c <= 0xffe6) || (c >= 0x1f300 && c <= 0x1f64f) || (c >= 0x1f680 && c <= 0x1f6ff)
+        || (c >= 0x1f900 && c <= 0x1f9ff) || (c >= 0x20000 && c <= 0x3fffd)
+    if wide { 2 } else { 1 }
+}
+
+fn redrawn(source: str, mut cut: bool) -> str {
+    let known: Map<str, u64> = Map.new()
+    known.insert("", 0)
+    let s = Screen { settled: std.text.Builder.new(), lines: [[]], pens: [""], known }
+    let at: u64 = 0
+    while at < source.len() {
+        let b = source.byte(at)
+        if b == 27 {
+            at = s.escape(source, at)
+            continue
+        }
+        let d = std.text.decode_char(source, at)
+        at += d.len
+        if s.move_by(d.c) { continue }
+        // The one-character forms of escapes.
+        match d.c {
+            0x85 => s.newline()
+            0x84 => s.step_down()
+            0x8d => s.step_up()
+            0x90 | 0x98 | 0x9b | 0x9d | 0x9e | 0x9f => { at = s.sequence(source, at, source.byte(at - 1) - 64) }
+            _ => { if d.c >= 32 && d.c != 127 && !(d.c >= 128 && d.c < 160) { s.put(d.c) } }
+        }
+    }
+    if s.cut { cut = true }
+    for i in 0..s.lines.len() {
+        if i > 0 { s.settled.push_str("\n") }
+        let line = styled(s.lines[i], s.pens)
+        s.settled.push_str(line)
+    }
+    s.settled.to_str()
+}
+
+fn pen_code(pen: str) -> str { if pen.len() == 0 { "\x1b[0m" } else { "\x1b[0;${pen}m" } }
+
+/// A line with its styles, which end with it.
+fn styled(line: Vec<Cell>, pens: Vec<str>) -> str {
+    let out = std.text.Builder.new()
+    let pen: u64 = 0
+    for c in line {
+        if c.pen != pen {
+            out.push_str(pen_code(pens[c.pen]))
+            pen = c.pen
+        }
+        if c.ch == WIDE_REST { continue }
+        if std.text.Char.check(c.ch) is .Some(shown) { out.push_char(shown) }
+        if c.marks.len() > 0 { out.push_str(c.marks) }
+    }
+    if pen != 0 { out.push_str("\x1b[0m") }
+    out.to_str()
+}
+
+fn Screen.newline(mut s: Screen) {
+    s.row += 1
+    s.col = 0
+    if s.row >= s.lines.len() { s.lines.push([]) }
+    while s.lines.len() > LIVE_LINES {
+        let line = styled(s.lines[0], s.pens)
+        s.settled.push_str(line)
+        s.settled.push_str("\n")
+        let _ = try s.lines.remove(0)
+        if s.row > 0 { s.row -= 1 }
+        if s.saved is .Some((row, col, pen)) { if row > 0 { s.saved = .Some((row - 1, col, pen)) } }
+    }
+}
+
+fn Screen.go(mut s: Screen, row: u64, col: u64) {
+    s.row = std.num.min(LIVE_LINES - 1, row)
+    while s.lines.len() <= s.row { s.lines.push([]) }
+    s.col = std.num.min(MAX_COLUMN, col)
+}
+
+fn Screen.put(mut s: Screen, c: u32) {
+    let width = width_of(c)
+    let row = s.row
+    if width == 0 {
+        // A mark belongs to the character before it.
+        let at = s.col
+        while at > 0 && at <= s.lines[row].len() && s.lines[row][at - 1].ch == WIDE_REST { at -= 1 }
+        if at > 0 && at <= s.lines[row].len() && c >= 0x300 { if c < 0xd800 || (c > 0xdfff && c < 0x110000) {
+            let marks = s.lines[row][at - 1].marks.clone()
+            marks.push(std.text.from_scalar(c))
+            s.lines[row][at - 1].marks = marks
+        } }
+        return
+    }
+    while s.lines[row].len() < s.col { s.lines[row].push(Cell { ch: BLANK, marks: "", pen: 0 }) }
+    s.clear_halves(s.col)
+    s.clear_halves(s.col + width)
+    for i in 0..width {
+        let cell = Cell { ch: if i == 0 { c } else { WIDE_REST }, marks: "", pen: s.pen }
+        if s.col < s.lines[row].len() { s.lines[row][s.col] = cell } else { s.lines[row].push(cell) }
+        s.col += 1
+    }
+}
+
+/// Writing over one half of a wide character leaves its other half empty.
+fn Screen.clear_halves(mut s: Screen, col: u64) {
+    let row = s.row
+    if col == 0 || col >= s.lines[row].len() || s.lines[row][col].ch != WIDE_REST { return }
+    s.lines[row][col].ch = BLANK
+    s.lines[row][col - 1].ch = BLANK
+    s.lines[row][col - 1].marks = ""
+}
+
+/// Applies a control character that moves the cursor or does nothing. False for any other.
+fn Screen.move_by(mut s: Screen, c: u32) -> bool {
+    match c {
+        10 | 11 | 12 => s.newline()
+        13 => { s.col = 0 }
+        8 => { if s.col > 0 { s.col -= 1 } }
+        9 => { s.col = std.num.min(MAX_COLUMN, (s.col / TAB + 1) * TAB) }
+        0 | 7 => {}
+        _ => return false
+    }
+    true
+}
+
+fn Screen.step_down(mut s: Screen) {
+    let col = s.col
+    s.newline()
+    s.col = col
+}
+
+fn Screen.step_up(mut s: Screen) {
+    if s.row > 0 { s.row -= 1 } else {
+        let _ = try s.lines.insert(0, [])
+        if s.lines.len() > LIVE_LINES || s.lines[s.lines.len() - 1].len() == 0 { let _ = try s.lines.pop() }
+    }
+}
+
+/// Applies the escape at `at` and answers where the text goes on.
+fn Screen.escape(mut s: Screen, source: str, at: u64) -> u64 {
+    let i = at + 1
+    // A terminal obeys a control character inside an escape at once.
+    while i < source.len() && s.move_by(source.byte(i).to_u32()) { i += 1 }
+    if i >= source.len() { return i }
+    let kind = source.byte(i)
+    if kind == 27 { return i }
+    s.sequence(source, i + std.text.decode_char(source, i).len, kind)
+}
+
+/// Applies an escape whose first character is `kind` and goes on at `i`.
+fn Screen.sequence(mut s: Screen, source: str, move i: u64, kind: u8) -> u64 {
+    if kind == '[' {
+        let params = std.text.Builder.new()
+        while i < source.len() {
+            let b = source.byte(i)
+            if b == 27 { return i }
+            let d = std.text.decode_char(source, i)
+            i += d.len
+            // These, and any letter that has no place here, end it without effect.
+            if b == 24 || b == 26 || b >= 128 { return i }
+            if b >= 64 && b != 127 {
+                s.control(params.to_str(), b)
+                return i
+            }
+            if !s.move_by(d.c) { params.push_str(source[i - 1..i]) }
+        }
+        return i
+    }
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        // A title or another string for the terminal, up to its end or the end of the line.
+        while i < source.len() {
+            let b = source.byte(i)
+            if b == 10 { return i }
+            if (b == 7 && kind == ']') || b == 24 || b == 26 { return i + 1 }
+            if b == 27 { return if i + 1 < source.len() && source.byte(i + 1) == 92 { i + 2 } else { i } }
+            let d = std.text.decode_char(source, i)
+            i += d.len
+            if d.c == 0x9c { return i }
+        }
+        return i
+    }
+    if kind >= 32 && kind < 48 {
+        while i < source.len() && (source.byte(i) == 0 || (source.byte(i) >= 32 && source.byte(i) < 48)) { i += 1 }
+        return if i < source.len() && source.byte(i) >= 48 && source.byte(i) < 127 { i + 1 } else { i }
+    }
+    match kind {
+        'c' => {
+            s.wipe()
+            s.pen = 0
+            s.saved = .None
+        }
+        '7' => { s.saved = .Some((s.row, s.col, .Some(s.pen))) }
+        '8' => s.restore()
+        'M' => s.step_up()
+        'E' => s.newline()
+        'D' => s.step_down()
+        _ => {}
+    }
+    i
+}
+
+fn Screen.restore(mut s: Screen) {
+    let .Some((row, col, pen)) = s.saved else { return }
+    s.go(row, col)
+    if pen is .Some(p) { s.pen = p }
+}
+
+fn Screen.wipe(mut s: Screen) {
+    if s.settled.len() > 0 { s.cut = true }
+    s.settled = std.text.Builder.new()
+    s.lines = [[]]
+    s.row = 0
+    s.col = 0
+}
+
+fn back(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
+fn number(s: str) -> u64 { std.num.min(std.num.parse_u64(s) ?? if s.len() > 9 { 999999999 } else { 0 }, 999999999) }
+
+fn Screen.control(mut s: Screen, params: str, last: u8) {
+    for i in 0..params.len() {
+        let b = params.byte(i)
+        // A private mode, such as hiding the cursor, changes no text.
+        if !((b >= '0' && b <= '9') || b == ';' || (b == ':' && last == 'm')) { return }
+    }
+    if last == 'm' {
+        s.style(params)
+        return
+    }
+    let numbers: Vec<u64> = []
+    if params.len() > 0 { for p in params.split(";") { numbers.push(number(p)) } }
+    let first = if numbers.len() > 0 { numbers[0] } else { 0u64 }
+    let count = std.num.max(1u64, first)
+    let row = s.row
+    let len = s.lines[row].len()
+    match last {
+        'A' => s.go(back(row, count), s.col)
+        'B' | 'e' => s.go(row + count, s.col)
+        'C' | 'a' => s.go(row, s.col + count)
+        'D' => s.go(row, back(s.col, count))
+        'E' => s.go(row + count, 0)
+        'F' => s.go(back(row, count), 0)
+        'G' | '`' => s.go(row, count - 1)
+        'd' => s.go(count - 1, s.col)
+        'H' | 'f' => s.go(count - 1, if numbers.len() > 1 { back(numbers[1], 1) } else { 0 })
+        'I' => s.go(row, (s.col / TAB + count) * TAB)
+        'Z' => s.go(row, back((s.col + TAB - 1) / TAB, count) * TAB)
+        's' => { s.saved = .Some((s.row, s.col, .None)) }
+        'u' => { if s.saved is .Some((row, col, _)) { s.go(row, col) } }
+        'K' => s.erase_line(first)
+        'X' => {
+            s.clear_halves(s.col)
+            s.clear_halves(s.col + count)
+            for i in s.col..std.num.max(s.col, std.num.min(len, s.col + count)) { s.lines[row][i] = Cell { ch: BLANK, marks: "", pen: 0 } }
+        }
+        'P' => {
+            s.clear_halves(s.col)
+            s.clear_halves(s.col + count)
+            let rest = s.lines[row][std.num.min(len, s.col + count)..len].to_vec()
+            s.lines[row].truncate(std.num.min(len, s.col))
+            s.lines[row].append_cloned(rest)
+        }
+        '@' => if s.col < len {
+            s.clear_halves(s.col)
+            let rest = s.lines[row][s.col..len].to_vec()
+            s.lines[row].truncate(s.col)
+            for _ in 0..std.num.min(count, OUTPUT_TAIL) { s.lines[row].push(Cell { ch: BLANK, marks: "", pen: s.pen }) }
+            s.lines[row].append_cloned(rest)
+        }
+        'b' => if s.col > 0 && s.col <= len {
+            let c = s.lines[row][s.col - 1].ch
+            if c == WIDE_REST && s.col > 1 { c = s.lines[row][s.col - 2].ch }
+            for _ in 0..std.num.min(count, OUTPUT_TAIL) { s.put(c) }
+        }
+        'J' => match first {
+            0 => {
+                s.erase_line(0)
+                s.lines.truncate(row + 1)
+            }
+            1 => {
+                for i in 0..row { s.lines[i] = [] }
+                s.erase_line(1)
+            }
+            2 => {
+                s.lines = [[]]
+                s.row = 0
+                s.col = 0
+            }
+            3 => {
+                if s.settled.len() > 0 { s.cut = true }
+                s.settled = std.text.Builder.new()
+            }
+            _ => {}
+        }
+        'M' => {
+            let gone = std.num.min(count, s.lines.len() - row)
+            for _ in 0..gone {
+                let _ = try s.lines.remove(row)
+                s.lines.push([])
+            }
+            s.col = 0
+        }
+        'L' => {
+            for _ in 0..std.num.min(count, LIVE_LINES) { let _ = try s.lines.insert(row, []) }
+            s.lines.truncate(LIVE_LINES)
+            s.col = 0
+        }
+        'S' | 'T' => if numbers.len() < 2 {
+            let col = s.col
+            for _ in 0..std.num.min(count, LIVE_LINES) { if last == 'T' { let _ = try s.lines.insert(0, []) } else if s.lines.len() > 0 { let _ = try s.lines.remove(0) } }
+            s.lines.truncate(LIVE_LINES)
+            while s.lines.len() > row + 1 && s.lines[s.lines.len() - 1].len() == 0 { let _ = try s.lines.pop() }
+            s.go(row, col)
+        }
+        _ => {}
+    }
+}
+
+/// Empties the line from the cursor on (0), up to it (1) or whole (2).
+fn Screen.erase_line(mut s: Screen, how: u64) {
+    let row = s.row
+    match how {
+        0 => {
+            s.clear_halves(s.col)
+            s.lines[row].truncate(std.num.min(s.lines[row].len(), s.col))
+        }
+        1 => {
+            s.clear_halves(s.col + 1)
+            for i in 0..std.num.min(s.col + 1, s.lines[row].len()) { s.lines[row][i] = Cell { ch: BLANK, marks: "", pen: 0 } }
+        }
+        2 => { s.lines[row] = [] }
+        _ => {}
+    }
+}
+
+/// Changes the style of what is written next.
+fn Screen.style(mut s: Screen, params: str) {
+    let on: Vec<(u64, bool)> = [(1, false), (2, false), (3, false), (4, false), (7, false), (9, false)]
+    let fg = ""
+    let bg = ""
+    let codes: Vec<u64> = []
+    for p in s.pens[s.pen].split(";") { if p.len() > 0 { codes.push(number(p)) } }
+    codes.append_cloned(style_codes(params))
+    let i: u64 = 0
+    while i < codes.len() {
+        let c = codes[i]
+        i += 1
+        if c == 0 {
+            for k in 0..on.len() { on[k] = (on[k].0, false) }
+            fg = ""
+            bg = ""
+        } else if c == 38 || c == 48 || c == 58 {
+            let mode = if i < codes.len() { codes[i] } else { 0u64 }
+            let color = ""
+            if mode == 5 {
+                if i + 1 < codes.len() && codes[i + 1] < 256 { color = "$c;5;${codes[i + 1]}" }
+                i += 2
+            } else if mode == 2 {
+                if i + 3 < codes.len() { color = "$c;2;${codes[i + 1] % 256};${codes[i + 2] % 256};${codes[i + 3] % 256}" }
+                i += 4
+            } else { i += 1 }
+            if color.len() > 0 && c == 38 { fg = color } else if color.len() > 0 && c == 48 { bg = color }
+        } else if (c >= 30 && c <= 37) || (c >= 90 && c <= 97) { fg = "$c" } else if (c >= 40 && c <= 47) || (c >= 100 && c <= 107) { bg = "$c" } else if c == 39 { fg = "" } else if c == 49 { bg = "" } else {
+            for k in 0..on.len() {
+                let (code, _) = on[k]
+                if c == code { on[k] = (code, true) }
+                // 22 ends bold and faint; the others end what is 20 below them.
+                if c == code + 20 && code > 2 { on[k] = (code, false) }
+                if c == 22 && code < 3 { on[k] = (code, false) }
+            }
+        }
+    }
+    let parts: Vec<str> = []
+    for (code, yes) in on { if yes { parts.push("$code") } }
+    if fg.len() > 0 { parts.push(fg) }
+    if bg.len() > 0 { parts.push(bg) }
+    let pen = std.text.join(parts, ";")
+    if s.known.lookup(pen) is .Some(old) { s.pen = old } else {
+        s.pen = s.pens.len()
+        s.known.insert(pen.clone(), s.pen)
+        s.pens.push(pen)
+    }
+}
+
+/// The style codes of an escape, with colours that use colons written the older way.
+fn style_codes(params: str) -> Vec<u64> {
+    if params.len() == 0 { return [0] }
+    let out: Vec<u64> = []
+    // How many of the next codes belong to a colour.
+    let values: u64 = 0
+    let mode = false
+    for part in params.split(";") {
+        let sub: Vec<u64> = []
+        for p in part.split(":") { sub.push(number(p)) }
+        let head = sub[0]
+        if values > 0 {
+            out.push(head)
+            values -= 1
+            continue
+        }
+        if mode {
+            mode = false
+            if sub.len() == 1 {
+                out.push(head)
+                values = if head == 5 { 1 } else if head == 2 { 3 } else { 0 }
+                continue
+            }
+            if head == 2 && sub.len() >= 5 { let _ = try sub.remove(1) }
+            sub.truncate(std.num.min(sub.len(), if head == 5 { 2 } else if head == 2 { 4 } else { 1 }))
+            out.append_cloned(sub)
+            continue
+        }
+        let color = head == 38 || head == 48 || head == 58
+        if sub.len() == 1 {
+            out.push(head)
+            mode = color
+            continue
+        }
+        if !color {
+            out.push(if head == 4 && sub[1] == 0 { 24 } else { head })
+            continue
+        }
+        if sub[1] == 2 && sub.len() >= 6 { let _ = try sub.remove(2) }
+        sub.truncate(std.num.min(sub.len(), if sub[1] == 5 { 3 } else if sub[1] == 2 { 5 } else { 2 }))
+        out.append_cloned(sub)
+    }
+    out
+}
+
+/// The end of a long text, from the start of a line if one is near.
+fn tail_of(move text: str) -> ScreenText {
+    let units = utf16_len(text)
+    if units <= OUTPUT_TAIL { return ScreenText { text, truncated: false } }
+    let kept = last_units(text, units, OUTPUT_TAIL)
+    let start = text.len() - kept.len()
+    if start > 0 && text.byte(start - 1) == 10 { return ScreenText { text: kept, truncated: true } }
+    if (try std.text.find(kept, "\n")).ok() is .Some(at) {
+        if utf16_len(kept[0..at]) < OUTPUT_TAIL / 4 { return ScreenText { text: kept[at + 1..kept.len()].clone(), truncated: true } }
+    }
+    // Inside one long line: with the style that is on there, and no split escape.
+    let from = start
+    while from > 0 && text.byte(from - 1) != 10 { from -= 1 }
+    let style = ""
+    let at = from
+    while at < start {
+        if text.byte(at) == 27 {
+            let end = at
+            while end < text.len() && text.byte(end) != 'm' { end += 1 }
+            end = std.num.min(text.len(), end + 1)
+            style = text[at..end].clone()
+            at = end
+        } else { at += 1 }
+    }
+    if style == "\x1b[0m" { style = "" }
+    ScreenText { text: "$style${text[std.num.max(at, start)..text.len()]}", truncated: true }
+}
+
+test "output is what a terminal shows of it" {
+    assert screen_text("one\ntwo\n").text == "one\ntwo\n"
+    assert screen_text("a\tb\r\nc").text == "a       b\nc"
+    assert screen_text("10%\r50%\r100%\ndone").text == "100%\ndone"
+    assert screen_text("abc\x1b[2D\x1b[Kz").text == "az"
+    assert screen_text("\x1b]0;title\x07x\x1b[?25l").text == "x"
+    assert screen_text("one\ntwo\x1b[1A\rONE").text == "ONE\ntwo"
+    assert screen_text("ab\x08c").text == "ac"
+}
+
+test "styles stay, end with their line and are written one way" {
+    assert screen_text("\x1b[31mred\nplain").text == "\x1b[0;31mred\x1b[0m\n\x1b[0;31mplain\x1b[0m"
+    assert screen_text("\x1b[1m\x1b[38;5;9mx\x1b[22my\x1b[mz").text == "\x1b[0;1;38;5;9mx\x1b[0;38;5;9my\x1b[0mz"
+    assert screen_text("\x1b[38:2::1:2:3mx").text == "\x1b[0;38;2;1;2;3mx\x1b[0m"
+}
+
+test "of long output the end is kept, from the start of a line" {
+    let long = ""
+    for i in 0..20000u64 { long.push("line $i\n") }
+    let shown = screen_text(long)
+    assert shown.truncated && shown.text.starts_with("line ") && shown.text.ends_with("line 19999\n")
+    assert utf16_len(shown.text) <= OUTPUT_TAIL && utf16_len(shown.text) > OUTPUT_TAIL - 20
+    let colored = screen_text("\x1b[31m$long")
+    assert colored.truncated && colored.text.ends_with("line 19999\x1b[0m\n")
+    assert !screen_text("short").truncated
+}

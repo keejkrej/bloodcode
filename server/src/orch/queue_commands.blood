@@ -1,0 +1,348 @@
+/// What a user does with messages that wait for their turn: change them, order them, send one now
+/// or add one to the running turn.
+namespace t3.orch
+
+/// A waiting run with its message. An automatic one tells the agent how work it started has ended.
+struct Waiting { run: J, message: J, automatic: bool }
+
+fn Waiting.id(w: Waiting) -> str { w.run.str_or("id", "") }
+fn Waiting.place(w: Waiting) -> i64 { w.run.int_at("queuePosition") ?? w.run.int_at("ordinal") ?? 0 }
+
+/// Which of three queues a message waits in. Places only compare within one.
+fn lane_of(message: J) -> u64 { if !message.lacks("delegatedCompletion") { 0 } else if !message.lacks("notification") { 1 } else { 2 } }
+
+/// The thread's waiting runs as they will be delivered: each lane in its own order, and the lanes
+/// together by when each was asked for.
+fn waiting_runs(db: sqlite.Db, id: str) -> Vec<Waiting> needs { sqlite.Raw } fails { ReadError } {
+    let found: Vec<Waiting> = []
+    for run in records(db, "runs", id, "status = 'queued'", [])? {
+        let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+        found.push(Waiting { run: run.clone(), automatic: lane_of(message) < 2, message })
+    }
+    in_delivery_order(found)
+}
+
+fn in_delivery_order(found: Vec<Waiting>) -> Vec<Waiting> {
+    let out: Vec<Waiting> = []
+    let left = found.clone()
+    while left.len() > 0 {
+        let first: Option<u64> = .None
+        for lane in 0..3u64 {
+            // The front of this lane.
+            let front: Option<u64> = .None
+            for i in 0..left.len() {
+                if lane_of(left[i].message) != lane { continue }
+                let better = if front is .Some(f) { left[i].place() < left[f].place() || (left[i].place() == left[f].place() && (left[i].run.int_at("ordinal") ?? 0) < (left[f].run.int_at("ordinal") ?? 0)) } else { true }
+                if better { front = .Some(i) }
+            }
+            let .Some(i) = front else { continue }
+            let sooner = if first is .Some(f) { left[i].run.str_or("requestedAt", "") < left[f].run.str_or("requestedAt", "") } else { true }
+            if sooner { first = .Some(i) }
+        }
+        let .Some(i) = first else { break }
+        out.push(left[i].clone())
+        let _ = try left.remove(i)
+    }
+    out
+}
+
+/// The model a waiting message will use.
+fn waiting_model(thread: J, w: Waiting) -> J {
+    let follows = w.message.is_true("followsThreadSelection") || !w.message.lacks("delegatedCompletion")
+    (if follows { thread.copy_at("modelSelection") } else { w.run.copy_at("modelSelection") }) ?? .Null
+}
+
+/// The thread, also when it is deleted.
+fn any_thread(db: sqlite.Db, id: str) -> J needs { sqlite.Raw } fails { ReadError } {
+    let .Some(thread) = read_thread(db, id)? else { fail ReadError.NotFound { thread_id: id.clone() } }
+    thread
+}
+
+fn find_waiting(all: Vec<Waiting>, run: str) -> Option<Waiting> {
+    for w in all { if w.id() == run { return .Some(w.clone()) } }
+    .None
+}
+
+/// Writes a new place for a run, unless it is there already.
+fn place_run(db: sqlite.Db, mut tx: Tx, id: str, run: J, place: i64) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    if run.int_at("queuePosition") is .Some(now) { if now == place { return } }
+    let moved = run.clone()
+    moved.set("queuePosition", J.int(place))
+    emit(db, mut tx, id, "run.updated", about_run(run, run.str_or("rootNodeId", "")), move moved)?
+}
+
+/// `queued-run.reorder`.
+pub fn reorder_queued(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let _ = any_thread(db, id)?
+    let all = waiting_runs(db, id)?
+    let name = c.str_or("runId", "")
+    let .Some(moving) = find_waiting(all, name) else { return refuse("Run $name is not queued.")? }
+    if moving.automatic { refuse("Automatic completion deliveries cannot be reordered.")? }
+    let target = c.str_at("beforeRunId")
+    let next: Vec<Waiting> = []
+    for w in all { if w.automatic {
+        if target is .Some(t) { if w.id() == t { refuse("Queued messages cannot be reordered ahead of automatic completion delivery.")? } }
+        next.push(w.clone())
+    } }
+    let placed = false
+    for w in all {
+        if w.automatic || w.id() == name { continue }
+        if target is .Some(t) { if w.id() == t {
+            next.push(moving.clone())
+            placed = true
+        } }
+        next.push(w.clone())
+    }
+    if !placed {
+        if target is .Some(t) { refuse("Queue target $t is not queued.")? }
+        next.push(moving)
+    }
+    for i in 0..next.len() { place_run(db, mut tx, id, next[i].run, i.to_i64() + 1)? }
+}
+
+/// A message or its row in the transcript, with what an edit says.
+fn rewritten(old: J, edit: J, now: str) -> J {
+    let new = old.clone()
+    for key in ["text", "attachments", "context"] { if edit.copy_at(key) is .Some(v) { new.set(key, v) } }
+    new.set("updatedAt", .Str(now.clone()))
+    new
+}
+
+/// `queued-run.edit`. Files the message no longer names are returned through `tx.dropped`.
+pub fn edit_queued(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let name = c.str_or("runId", "")
+    let text = c.str_or("text", "")
+    if text.trim().len() == 0 { refuse("Queued run $name cannot be edited to an empty message.")? }
+    let _ = any_thread(db, id)?
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? J.Null
+    if !run.is_str("status", "queued") { refuse("Run $name is not queued.")? }
+    let said = run.str_or("userMessageId", "")
+    let message = record(db, "messages", id, "message_id = ?2", [.Text(said.clone())])? ?? J.Null
+    if message.is_null() { refuse("Queued run $name has no user message.")? }
+    if lane_of(message) < 2 { refuse("Automatic completion deliveries cannot be edited.")? }
+    if message.path("context", "guest") is .Some(_) { refuse("A guest's message cannot be edited. Cancel it instead.")? }
+    let files = c.copy_at("attachments") ?? message.copy_at("attachments") ?? J.Arr([])
+    let about = about_run(run, run.str_or("rootNodeId", ""))
+    let next = run.clone()
+    let changed = false
+    if c.copy_at("modelSelection") is .Some(model) {
+        next.set("providerInstanceId", model.copy_at("instanceId") ?? .Null)
+        next.set("modelSelection", model)
+        changed = true
+    }
+    if next.has("steerWhenReadyRunId") && is_command(text, files) {
+        next.remove("steerWhenReadyRunId")
+        changed = true
+    }
+    if changed { emit(db, mut tx, id, "run.updated", about_run(next, run.str_or("rootNodeId", "")), move next)? }
+    let written = rewritten(message, c, tx.now)
+    let shown: Vec<J> = []
+    for item in records(db, "turn_items", id, "type = 'user_message' AND run_id = ?2", [.Text(name.clone())])? { if item.is_str("messageId", said) { shown.push(rewritten(item, c, tx.now)) } }
+    if c.has("modelSelection") { written.remove("followsThreadSelection") }
+    emit(db, mut tx, id, "message.updated", about, move written)?
+    for item in shown { emit(db, mut tx, id, "turn-item.updated", about, item.clone())? }
+    if message.get("attachments") is .Some(.Arr(old)) {
+        for a in old {
+            let kept = false
+            if files is .Arr(list) { for f in list { if f.is_str("id", a.str_or("id", "")) { kept = true } } }
+            if !kept { tx.dropped.push(a.clone()) }
+        }
+    }
+    if tx.dropped.len() > 0 {
+        let ids: Vec<J> = []
+        for a in tx.dropped { ids.push(a.copy_at("id") ?? .Null) }
+        record_effect(db, tx, id, "effect:${tx.command}:attachment.cleanup",
+            obj([("type", .Str("attachment.cleanup")), ("attachmentIds", .Arr(ids)), ("skipReferenced", .Bool(true))]))?
+    }
+}
+
+/// Removes files that no message names anymore.
+pub fn remove_dropped(db: sqlite.Db, dir: str, files: Vec<J>) needs { sqlite.Raw, std.sys.Fs } {
+    for a in files {
+        let id = a.str_or("id", "")
+        // The id of an upload is part of a file's name, so nothing else may stand in it.
+        if id.len() == 0 || id.contains("/") || id.contains("..") { continue }
+        let used = try has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE role = 'user' AND instr(payload_json, ?) > 0 LIMIT 1", [.Text(id)])
+        if used is .Ok(false) { let _ = try std.sys.Fs.remove(attachment_path(dir, a)) }
+    }
+}
+
+/// `queued-run.start` and `queue.resume`: the queue goes on, with the chosen message first. The run
+/// itself starts afterwards, in a transaction of its own.
+pub fn resume_queue(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = any_thread(db, id)?
+    if !thread.lacks("deletedAt") || !thread.lacks("archivedAt") { refuse("Thread $id is not active.")? }
+    let all = waiting_runs(db, id)?
+    let chosen: Option<Waiting> = .None
+    if c.is_str("type", "queued-run.start") {
+        chosen = find_waiting(all, c.str_or("runId", ""))
+        let fits = if chosen is .Some(w) { !w.automatic && !w.message.is_null() } else { false }
+        if !fits || active_run(db, id)?.is_some() { refuse("A queued user message can only be sent now while the thread is stopped.")? }
+    }
+    let next: Option<Waiting> = if chosen.is_some() { chosen.clone() } else if all.len() > 0 { .Some(all[0].clone()) } else { .None }
+    let instance = if next is .Some(w) { waiting_model(thread, w).str_or("instanceId", "") } else { thread.str_or("providerInstanceId", "") }
+    if usage_limited(db, id, instance)? { refuse("Continue the limited thread before resuming its queue.")? }
+    if worktree_unmade(db, thread, id)? { refuse("Retry worktree setup or choose a workspace before resuming the queue.")? }
+    let order: Vec<str> = []
+    if chosen is .Some(w) {
+        order.push(w.id())
+        for other in all { if !other.automatic && other.id() != w.id() { order.push(other.id()) } }
+    }
+    for run in records(db, "runs", id, "status = 'queued'", [])? {
+        let freed = run.clone()
+        freed.set("queueHeld", .Bool(false))
+        for i in 0..order.len() { if order[i] == run.str_or("id", "") { freed.set("queuePosition", J.int(i.to_i64() + 1)) } }
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), move freed)?
+    }
+    if all.len() == 0 { emit(db, mut tx, id, "thread.metadata-updated", About {}, move thread)? }
+}
+
+/// Whether the thread's last turn was cut short by a usage limit of this provider.
+fn usage_limited(db: sqlite.Db, id: str, instance: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let done = records(db, "runs", id, "status <> 'queued'", [])?
+    if done.len() == 0 { return false }
+    let last = done[done.len() - 1].clone()
+    if !last.is_str("status", "failed") || !last.is_str("providerInstanceId", instance) { return false }
+    for item in records(db, "turn_items", id, "run_id = ?2 AND type = 'error' AND status = 'failed'", [.Text(last.str_or("id", ""))])? {
+        if item.path("failure", "class") is .Some(.Str(class)) { if class == "usage_limit" { return true } }
+    }
+    false
+}
+
+/// Puts a run first and the others behind it, in their order.
+fn put_first(db: sqlite.Db, mut tx: Tx, id: str, first: Waiting, all: Vec<Waiting>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let moved = first.run.clone()
+    moved.set("queuePosition", J.int(1))
+    emit(db, mut tx, id, "run.updated", about_run(moved, first.run.str_or("rootNodeId", "")), move moved)?
+    let place: i64 = 2
+    for w in all {
+        if w.automatic || w.id() == first.id() { continue }
+        place_run(db, mut tx, id, w.run, place)?
+        place += 1
+    }
+}
+
+const AS_IS: str = "The current turn can't take this message as is, so it stays queued."
+
+/// Ends a waiting run that will not start.
+fn drop_waiting(db: sqlite.Db, mut tx: Tx, id: str, run: J, attempt: J, node: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let about = about_run(run, run.str_or("rootNodeId", ""))
+    let gone = run.clone()
+    gone.set("status", .Str("cancelled"))
+    gone.set("queuePosition", .Null)
+    gone.set("completedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, id, "run.updated", about, move gone)?
+    for (kind, old) in [("run-attempt.updated", attempt.clone()), ("node.updated", node.clone())] {
+        if old.is_null() { continue }
+        let ended = old.clone()
+        ended.set("status", .Str("cancelled"))
+        ended.set("completedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, kind, about, move ended)?
+    }
+}
+
+/// `queued-message.promote-to-steer`: adds a waiting message to the running turn.
+pub fn promote_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = any_thread(db, id)?
+    if !thread.lacks("deletedAt") || !thread.lacks("archivedAt") { refuse("Thread $id is not active.")? }
+    let name = c.str_or("queuedRunId", "")
+    let all = waiting_runs(db, id)?
+    let .Some(w) = find_waiting(all, name) else { return refuse("Queued run $name is not queued.")? }
+    let node = record(db, "nodes", id, "node_id = ?2", [.Text(w.run.str_or("rootNodeId", ""))])? ?? J.Null
+    let attempt = record(db, "run_attempts", id, "attempt_id = ?2", [.Text(w.run.str_or("activeAttemptId", ""))])? ?? J.Null
+    if w.message.is_null() || node.is_null() || attempt.is_null() { refuse("Queued run $name is missing message or execution state.")? }
+    if w.automatic { refuse("Automatic completion deliveries cannot be promoted to Steer.")? }
+    let wanted = c.str_or("targetRunId", "")
+    let target = record(db, "runs", id, "run_id = ?2", [.Text(wanted.clone())])? ?? J.Null
+    let running = record(db, "messages", id, "message_id = ?2", [.Text(target.str_or("userMessageId", ""))])? ?? J.Null
+    let status = target.str_or("status", "")
+    let stopping = !target.is_null() && is_stopping(db, wanted)?
+    let unattended = c.is_true("unattended")
+    if unattended && is_command(w.message.str_or("text", ""), w.message.copy_at("attachments") ?? .Null) { refuse(AS_IS)? }
+    if maintenance(running) == "/compact" {
+        if unattended { refuse(AS_IS)? }
+        put_first(db, mut tx, id, w, all)?
+        if is_active_run(status) && !stopping { stop_run(db, mut tx, id, target, .Some("Skipped compaction to send a queued message"), .Null)? }
+        return
+    }
+    if w.run.is_true("freshContext") { refuse("A message that starts a fresh session can't steer the current turn.")? }
+    if !w.run.lacks("outputSchema") { refuse("A message that asks for a result can't steer the current turn.")? }
+    if is_command(w.message.str_or("text", ""), w.message.copy_at("attachments") ?? .Null) {
+        let user: Vec<str> = []
+        for o in all { if !o.automatic { user.push(o.id()) } }
+        if user[0] == name { refuse("Commands can't be sent into a running turn; it will run next.")? }
+        return put_first(db, mut tx, id, w, all)?
+    }
+    let turn = running_turn(db, id, target.str_or("activeAttemptId", ""))?
+    if !stopping && (status == "preparing" || status == "starting" || (status == "running" && turn.is_none())) {
+        let parked = w.run.clone()
+        parked.set("steerWhenReadyRunId", .Str(wanted))
+        return emit(db, mut tx, id, "run.updated", about_run(parked, w.run.str_or("rootNodeId", "")), move parked)?
+    }
+    if target.is_null() { refuse("Target run $wanted was not found.")? }
+    match maintenance(running) {
+        "" => {}
+        _ => refuse("Wait for sign-out to finish before steering the thread.")?
+    }
+    if status != "running" { refuse("Target run $wanted is $status and cannot be steered.")? }
+    if stopping { refuse("Target run $wanted is stopping and cannot be steered.")? }
+    let model = waiting_model(thread, w)
+    if !target.is_str("providerInstanceId", model.str_or("instanceId", "")) {
+        fail Refusal.Unsupported { message: "This server cannot add a message for another provider to a running turn yet. The message stays queued." }
+    }
+    drop_waiting(db, mut tx, id, w.run, attempt, node)?
+    if !model.same(thread.copy_at("modelSelection") ?? .Null) {
+        thread.set("providerInstanceId", model.copy_at("instanceId") ?? .Null)
+        thread.set("modelSelection", model.clone())
+        thread.set("updatedAt", .Str(tx.now.clone()))
+        emit(db, mut tx, id, "thread.model-selection-updated", instance_of(thread), thread.clone())?
+    }
+    let again = w.message.clone()
+    again.set("messageId", w.message.copy_at("id") ?? .Null)
+    steer_run(db, setup, mut tx, thread, target, again, model, "promoted_queued_to_steer")?
+}
+
+/// The message when it is a command that a provider carries out by itself, which nothing can join.
+fn maintenance(message: J) -> str {
+    let words = std.text.ascii_lower_str(message.str_or("text", "").trim())
+    if message.len_at("attachments") == 0 && (words == "/compact" || words == "/logout") { words } else { "" }
+}
+
+/// Messages that waited for this run's turn to begin before they could join it, as commands.
+pub fn parked_steers(db: sqlite.Db, id: str, run: str) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<J> = []
+    let target = record(db, "runs", id, "run_id = ?2 AND status = 'running'", [.Text(run.clone())])? ?? J.Null
+    let attempt = target.str_or("activeAttemptId", "")
+    if target.is_null() || running_turn(db, id, attempt)?.is_none() { return out }
+    let found: Vec<Waiting> = []
+    for q in records(db, "runs", id, "status = 'queued'", [])? { if q.is_str("steerWhenReadyRunId", run) { found.push(Waiting { run: q.clone(), message: .Null, automatic: false }) } }
+    for w in in_delivery_order(found) {
+        let queued = w.id()
+        out.push(obj([("type", .Str("queued-message.promote-to-steer")), ("commandId", .Str("command:deferred-steer:$queued:$run:$attempt")), ("threadId", .Str(id.clone())),
+            ("queuedRunId", .Str(queued)), ("targetRunId", .Str(run.clone()))]))
+    }
+    out
+}
+
+priv fn waits(id: str, place: i64, at: str, extra: str) -> Waiting {
+    let message = J.stored("{\"id\":\"$id\"$extra}")
+    Waiting { run: J.stored("{\"id\":\"$id\",\"ordinal\":$place,\"queuePosition\":$place,\"requestedAt\":\"$at\"}"), automatic: lane_of(message) < 2, message }
+}
+
+priv fn delivered(list: Vec<Waiting>) -> str {
+    let out = ""
+    for w in in_delivery_order(list) { out = "$out${w.id()}" }
+    out
+}
+
+test "waiting messages go in their own order, and automatic ones by when they came" {
+    assert delivered([waits("b", 2, "1", ""), waits("a", 1, "2", "")]) == "ab"
+    let notice = ",\"notification\":{}"
+    assert delivered([waits("a", 1, "1", ""), waits("b", 2, "3", ""), waits("n", 9, "2", notice)]) == "anb"
+}
+
+test "a command is a slash with a name, not a path" {
+    assert is_command("/compact", .Null) && is_command(" /goal ship it", .Arr([])) && is_command("/a:b\nmore", .Null)
+    assert !is_command("/usr/bin is full", .Null) && !is_command("/", .Null) && !is_command("//x", .Null) && !is_command("say /compact", .Null)
+    assert !is_command("/compact", .Arr([.Null]))
+}

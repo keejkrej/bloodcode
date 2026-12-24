@@ -1,0 +1,172 @@
+/// What the runs of a thread changed, as patches between its checkpoints.
+namespace t3.orch
+
+/// Why there is no patch: the original's error name and its fields.
+struct NoDiff { name: str, message: str }
+
+/// Ends a patch that was cut short.
+const CUT_MARK: str = "\n\n[truncated]"
+
+/// `orchestration.getTurnDiff` and `orchestration.getFullThreadDiff`, on the caller's thread.
+fn turn_diff(db: sqlite.Db, git: t3.vcs.Git, tag: str, input: J) -> t3.core.Reply needs { sqlite.Raw, std.sys.Process, std.sys.Fs } {
+    let whole = tag == "orchestration.getFullThreadDiff"
+    let id = input.str_or("threadId", "")
+    let from = if whole { 0 } else { input.int_at("fromTurnCount") ?? 0 }
+    let to = input.int_at("toTurnCount") ?? 0
+    let quiet = !(input.get("ignoreWhitespace") is .Some(.Bool(false)))
+    let why = try {
+        let diff = if from == to { "" } else { patch_of(db, git, id, from, to, quiet)? }
+        return .Value(obj([("threadId", .Str(id.clone())), ("fromTurnCount", J.int(from)), ("toTurnCount", J.int(to)), ("diff", .Str(diff))]).text())
+    } catch {
+        NoDiff { name, message } => cause(name, message, .Null)
+        t3.vcs.Refused { json, message } => cause(J.stored(json).str_or("_tag", "Error"), message, .Null)
+        ReadError.NotFound { .. } => cause("CheckpointThreadNotFoundError", "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Thread '$id' not found.",
+            cause("OrchestratorProjectionError", "Failed to load orchestration projection for thread $id.",
+                cause("ProjectionStoreThreadNotFoundError", "No orchestration projection exists for thread $id.", .Null)))
+        ReadError.Store { message } => cause("Error", message, .Null)
+    }
+    let (name, message) = if whole { ("OrchestrationGetFullThreadDiffError", "Failed to load full thread diff") } else { ("OrchestrationGetTurnDiffError", "Failed to load turn diff") }
+    .Fail(obj([("_tag", .Str(name.clone())), ("message", .Str(message.clone())), ("cause", why)]).text())
+}
+
+fn no_ref(id: str, turn: i64) -> NoDiff {
+    NoDiff { name: "CheckpointRefUnavailableError", message: "Checkpoint unavailable for thread $id turn $turn: Checkpoint ref is unavailable for turn $turn." }
+}
+
+fn patch_of(db: sqlite.Db, git: t3.vcs.Git, id: str, from: i64, to: i64, quiet: bool) -> str
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs } fails { ReadError, NoDiff, t3.vcs.Refused } {
+    let thread = read_thread(db, id)? ?? J.Null
+    if thread.is_null() { fail ReadError.NotFound { thread_id: id.clone() } }
+    let all = records(db, "checkpoints", id, "1 = 1", [])?
+    let settled: Vec<str> = []
+    for r in rows(db, "SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('completed', 'interrupted', 'cancelled', 'failed')", [.Text(id.clone())])? {
+        settled.push(r[0].text())
+    }
+    let turns = all.filter({ c => (c.is_str("status", "ready") || c.is_str("status", "missing")) && !c.lacks("appRunOrdinal") && settled.contains(c.str_or("runId", "")) })
+    let last: i64 = 0
+    for c in turns { last = std.num.max(last, c.int_at("appRunOrdinal") ?? 0) }
+    if to > last {
+        fail NoDiff { name: "CheckpointTurnRangeUnavailableError", message: "Checkpoint unavailable for thread $id turn $to: Turn diff range exceeds current turn count: requested $to, current $last." }
+    }
+    let end = at_turn(turns, to) ?? fail no_ref(id, to)
+    let scope = scope_of(db, id, end.str_or("scopeId", ""))? ?? J.Null
+    if scope.is_null() {
+        fail NoDiff { name: "CheckpointWorkspacePathMissingError", message: "Checkpoint invariant violation in CheckpointDiffQuery.getTurnDiff: Workspace path missing for thread '$id' when computing turn diff." }
+    }
+    if end.is_str("status", "missing") { return "" }
+    let cwd = scope.str_or("cwd", "")
+    let here = scope.str_or("id", "")
+    let place = end.int_at("ordinalWithinScope") ?? 0
+    let begin: Option<str> = .None
+    let lost = false
+    if from == 0 {
+        let first = record(db, "checkpoint_scopes", id, "kind = 'root_run'", [])?
+        if first is .Some(s) {
+            let root = s.str_or("id", "")
+            let name = ordinal_ref(root, 0)
+            begin = .Some(name.clone())
+            for c in all {
+                if c.is_str("scopeId", root) && c.int_at("ordinalWithinScope") == .Some(0) && (c.is_str("status", "missing") || c.is_str("status", "error")) && !git.has_checkpoint(cwd, name) { lost = true }
+            }
+        }
+    } else {
+        // A turn is compared with what the scope held right before it, even when no message ended there.
+        if to == from + 1 { for c in all {
+            if begin.is_none() && !c.is_str("status", "stale") && c.is_str("scopeId", here) && c.int_at("ordinalWithinScope") == .Some(place - 1) { begin = usable(git, cwd, c) }
+        } }
+        if begin.is_none() { if at_turn(turns.filter({ c => c.is_str("status", "ready") }), from) is .Some(c) { begin = c.str_at("ref") } }
+        lost = begin.is_none()
+    }
+    if lost {
+        begin = .None
+        // The earliest snapshot after the wanted one that is still there.
+        let best: i64 = place
+        for c in all {
+            let at = c.int_at("ordinalWithinScope") ?? 0
+            let owner = c.str_at("runId")
+            let fits = if from == 0 { at > 0 } else { c.int_at("appRunOrdinal") == .Some(from) && owner is .Some(_) }
+            if !fits || at >= best || !c.is_str("scopeId", here) || c.is_str("status", "stale") { continue }
+            if owner is .Some(run) { if !settled.contains(run) { continue } }
+            if usable(git, cwd, c) is .Some(name) {
+                begin = .Some(name)
+                best = at
+            }
+        }
+    }
+    let start = begin ?? fail no_ref(id, from)
+    collapse(git.checkpoint_diff(cwd, start, end.str_or("ref", ""), quiet)?)
+}
+
+fn at_turn(turns: Vec<J>, turn: i64) -> Option<J> {
+    for c in turns { if c.int_at("appRunOrdinal") == .Some(turn) { return .Some(c.clone()) } }
+    .None
+}
+
+/// A checkpoint's ref when git has it.
+fn usable(git: t3.vcs.Git, cwd: str, c: J) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let name = c.str_or("ref", "")
+    if c.is_str("status", "ready") || git.has_checkpoint(cwd, name) { .Some(name) } else { .None }
+}
+
+/// Replaces the lines of binary formats that git took for text, such as a PDF's, by the one line
+/// git writes for other binary files.
+fn collapse(output: str) -> str {
+    let cut = output.ends_with(CUT_MARK)
+    let patch = if cut { output[0..output.len() - CUT_MARK.len()].clone() } else { output.clone() }
+    let lines = patch.split("\n")
+    let out = std.text.Builder.new()
+    let changed = false
+    let header = false
+    let skipping = false
+    let first = true
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        i += 1
+        if line.starts_with("diff --git ") {
+            header = true
+            skipping = false
+        } else if skipping { continue } else if header {
+            // The target of a symbolic link and the commit of a submodule are text for any name.
+            let special = line.ends_with(" 120000") || line.ends_with(" 160000")
+            if special && (line.starts_with("index ") || line.starts_with("new file mode ") || line.starts_with("deleted file mode ")) { header = false }
+            else if line.starts_with("@@") { header = false }
+            else if line.starts_with("--- ") && i < lines.len() && lines[i].starts_with("+++ ") {
+                let old = path_token(line)
+                let new = path_token(lines[i])
+                if is_binary_format(std.text.replace(if new == "/dev/null" { old.clone() } else { new.clone() }, "\"", "")) {
+                    if !first { out.push_str("\n") }
+                    out.push_str("Binary files $old and $new differ")
+                    changed = true
+                    skipping = true
+                    first = false
+                    continue
+                }
+            }
+        }
+        if !first { out.push_str("\n") }
+        out.push_str(line)
+        first = false
+    }
+    let text = std.text.Builder.finish(move out)
+    if !changed { return output.clone() }
+    if skipping && patch.ends_with("\n") { text.push("\n") }
+    if cut { text.push(CUT_MARK) }
+    text
+}
+
+fn path_token(line: str) -> str {
+    let end = if line.ends_with("\t") { line.len() - 1 } else { line.len() }
+    line[4..end].clone()
+}
+
+test "binary formats lose their lines in a patch, links keep theirs" {
+    let pdf = "diff --git a/x.pdf b/x.pdf\nnew file mode 100644\nindex 000..111\n--- /dev/null\n+++ b/x.pdf\n@@ -0,0 +1 @@\n+%PDF\n"
+    let text = "diff --git a/y.txt b/y.txt\nindex 1..2 100644\n--- a/y.txt\n+++ b/y.txt\n@@ -1 +1 @@\n-a\n+b\n"
+    let link = "diff --git a/l.png b/l.png\nnew file mode 120000\nindex 000..111\n--- /dev/null\n+++ b/l.png\n@@ -0,0 +1 @@\n+target\n"
+    let short = "diff --git a/x.pdf b/x.pdf\nnew file mode 100644\nindex 000..111\nBinary files /dev/null and b/x.pdf differ\n"
+    assert collapse("$text$link") == "$text$link"
+    assert collapse("$pdf$text") == "$short$text"
+    assert collapse("$text$pdf") == "$text$short"
+    assert collapse("$pdf$CUT_MARK") == "$short$CUT_MARK"
+}

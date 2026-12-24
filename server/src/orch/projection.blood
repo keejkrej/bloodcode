@@ -50,7 +50,9 @@ struct Item {
     kind: str
     status: str
     message_id: str
-    queued_input: bool
+    /// Of a user message: how it came in, and whether the user wrote it.
+    intent: str
+    by_user: bool
     v1_import: bool
     ordinal: i64
     body: J
@@ -71,8 +73,9 @@ fn read_items(db: sqlite.Db, thread_id: str) -> Vec<Item> needs { sqlite.Raw } f
     let sql = """
         SELECT turn_item_id, thread_id, run_id, node_id, type, status, ordinal, payload_json,
           CASE WHEN type IN ('user_message', 'assistant_message') THEN json_extract(payload_json, '$$.messageId') END,
-          type = 'user_message' AND json_extract(payload_json, '$$.inputIntent') = 'queued_turn',
-          run_id IS NULL AND json_extract(payload_json, '$$.historyOrigin') = 'v1_import'
+          CASE WHEN type = 'user_message' THEN json_extract(payload_json, '$$.inputIntent') END,
+          run_id IS NULL AND json_extract(payload_json, '$$.historyOrigin') = 'v1_import',
+          type = 'user_message' AND json_extract(payload_json, '$$.createdBy') = 'user'
         FROM orchestration_v2_projection_turn_items WHERE thread_id = ? ORDER BY ordinal ASC, turn_item_id ASC
         """
     for r in rows(db, sql, [.Text(thread_id.clone())])? {
@@ -85,7 +88,7 @@ fn read_items(db: sqlite.Db, thread_id: str) -> Vec<Item> needs { sqlite.Raw } f
         out.push(Item {
             id: r[0].text(), thread_id: r[1].text(), run_id: r[2].opt_text(), node_id: r[3].opt_text(), kind,
             status: r[5].text(), ordinal: r[6].int(), body, message_id: r[8].text(),
-            queued_input: r[9].int() == 1, v1_import: r[10].int() == 1,
+            intent: r[9].text(), v1_import: r[10].int() == 1, by_user: r[11].int() == 1,
         })
     }
     out
@@ -111,7 +114,7 @@ fn read_local(db: sqlite.Db, thread_id: str) -> Local needs { sqlite.Raw } fails
 fn shown(item: Item, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item>) -> bool {
     if item.run_id is .Some(id) {
         for r in runs {
-            if r.id == id && (r.status == "rolled_back" || (held(r) && item.queued_input)) { return false }
+            if r.id == id && (r.status == "rolled_back" || (held(r) && item.intent == "queued_turn")) { return false }
         }
     }
     if item.kind != "run_interrupt_result" { return true }
@@ -121,7 +124,20 @@ fn shown(item: Item, runs: Vec<Run>, attempts: Vec<Attempt>, items: Vec<Item>) -
     items.any({ i => i.kind == "run_interrupt_request" && i.status != "cancelled" && i.run_id == item.run_id })
 }
 
-struct Row { visibility: str, source_thread: str, source_item: str, item_thread: str, kind: str, body: J }
+struct Row {
+    visibility: str
+    source_thread: str
+    source_item: str
+    item_thread: str
+    kind: str
+    body: J
+    run_id: Option<str> = .None
+    ordinal: i64 = 0
+    message_id: str = ""
+    /// A message that asked for a turn of its own, and whether the user wrote it.
+    begins_turn: bool = false
+    by_user: bool = false
+}
 
 fn row_json(row: Row, position: u64) -> J {
     let out = J.Obj([])
@@ -137,6 +153,8 @@ fn item_row(item: Item, visibility: str) -> Row {
     Row {
         visibility: visibility.clone(), source_thread: item.thread_id.clone(), source_item: item.id.clone(),
         item_thread: item.thread_id.clone(), kind: item.kind.clone(), body: item.body.clone(),
+        run_id: item.run_id.clone(), ordinal: item.ordinal, message_id: item.message_id.clone(),
+        begins_turn: item.intent is "turn_start" | "queued_turn", by_user: item.by_user,
     }
 }
 
@@ -245,10 +263,14 @@ fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs {
     out
 }
 
-struct Placed { ordinal: i64, body: J }
+struct Placed { ordinal: i64, sent: Spoken }
+
+/// A message, and whether an opening holds it whatever it shows: a finished helper's report and a
+/// workflow's script are read from elsewhere in a client.
+struct Spoken { id: str, run_id: str, always: bool, body: J }
 
 /// Messages in the order of the turn items that show them; the rest follow by age.
-fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: Vec<Item>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: Vec<Item>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
     let first: Map<str, i64> = Map.new()
     for item in items {
         if item.message_id.len() == 0 { continue }
@@ -256,12 +278,17 @@ fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: V
         if item.ordinal < known { first.insert(item.message_id.clone(), item.ordinal) }
     }
     let placed: Vec<Placed> = []
-    let sql = "SELECT message_id, payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND KEPT ORDER BY created_at ASC, message_id ASC"
+    let sql = """
+        SELECT message_id, payload_json, COALESCE(run_id, ''),
+          json_extract(payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(payload_json, '$$.workflowScript') IS 1
+        FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND KEPT ORDER BY created_at ASC, message_id ASC
+        """
     for r in kept_rows(db, thread_id, window, "messages", sql)? {
-        placed.push(Placed { ordinal: first.lookup(r[0].text()) ?? 9007199254740991, body: .Raw(r[1].text()) })
+        let sent = Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
+        placed.push(Placed { ordinal: first.lookup(sent.id) ?? 9007199254740991, sent })
     }
     placed.sort_by_key({ p => p.ordinal })
-    placed.map({ p => p.body.clone() })
+    placed.map({ p => p.sent.clone() })
 }
 
 /// The latest event of one thread.
@@ -278,27 +305,19 @@ fn table(db: sqlite.Db, thread_id: str, window: Option<Cohort>, name: str, order
 
 fn parsed(records: Vec<J>) -> Vec<J> { records.map({ r => J.stored(r.text()) }) }
 
-/// The projection of `thread_id` in wire form. A window leaves out what no shown item refers to.
-pub fn read_projection(db: sqlite.Db, thread_id: str, windowed: bool) -> J needs { sqlite.Raw } fails { ReadError } {
+/// The projection of `thread_id` in wire form, and where what it leaves out can be read.
+pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
     let local = read_local(db, thread_id)?
-    let id: Vec<sqlite.Val> = [.Text(thread_id.clone())]
-    let window: Option<Cohort> = .None
-    let shown_ids: Vec<str> = []
-    if windowed {
-        for item in local.items {
-            if shown(item, local.runs, local.attempts, local.items) { shown_ids.push(item.id.clone()) }
-        }
-        // The newest item counts even while it is hidden, so a message still held keeps its records.
-        let named = shown_ids.clone()
-        if local.items.len() > 0 { named.push(local.items[local.items.len() - 1].id.clone()) }
-        window = .Some(cohort_of(db, thread_id, named)?)
-    }
+    let windowed = extent != .Whole
+    let near = near_items(local, extent is .Opening { .. })
+    let item_ids = (if windowed { near.items } else { local.items }).map({ i => i.id.clone() })
+    let window: Option<Cohort> = if windowed { .Some(cohort_of(db, thread_id, item_ids)?) } else { .None }
     let out = J.Obj([])
     out.set("thread", local.thread.clone())
     out.set("runs", .Arr(table(db, thread_id, window, "runs", "ordinal ASC")?))
     out.set("attempts", .Arr(table(db, thread_id, window, "run_attempts", "run_id ASC, attempt_ordinal ASC")?))
     let nodes = table(db, thread_id, window, "nodes", "COALESCE(started_at, ''), node_id ASC")?
-    for n in step_nodes(db, thread_id, if windowed { shown_ids.clone() } else { local.items.map({ i => i.id.clone() }) })? { nodes.push(n.clone()) }
+    for n in step_nodes(db, thread_id, item_ids)? { nodes.push(n.clone()) }
     out.set("nodes", .Arr(nodes))
     out.set("subagents", .Arr(table(db, thread_id, window, "subagents", "COALESCE(started_at, ''), subagent_id ASC")?))
     let sessions = kept_rows(db, thread_id, window, "provider_sessions", """
@@ -324,12 +343,10 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, windowed: bool) -> J needs
     out.set("providerThreads", .Arr(provider_threads))
     out.set("providerTurns", .Arr(table(db, thread_id, window, "provider_turns", "provider_thread_id ASC, ordinal ASC")?))
     out.set("runtimeRequests", .Arr(table(db, thread_id, window, "runtime_requests", "created_at ASC, runtime_request_id ASC")?))
-    out.set("messages", .Arr(read_messages(db, thread_id, window, local.items)?))
+    let messages = read_messages(db, thread_id, window, local.items)?
+    out.set("messages", .Arr(messages.map({ m => m.body.clone() })))
     out.set("plans", .Arr(table(db, thread_id, window, "plans", "plan_id ASC")?))
-    let items: Vec<J> = []
-    let cards = if windowed { open_cards(db, thread_id)? } else { [] }
-    for i in local.items { if !windowed || shown_ids.contains(i.id) || cards.contains(i.id) { items.push(i.body.clone()) } }
-    out.set("turnItems", .Arr(items))
+    out.set("turnItems", .Arr(local.items.map({ i => i.body.clone() })))
     out.set("checkpointScopes", .Arr(table(db, thread_id, window, "checkpoint_scopes", "ordinal_within_parent ASC, scope_id ASC")?))
     let checkpoints = parsed(table(db, thread_id, window, "checkpoints", "scope_id ASC, ordinal_within_scope ASC")?)
     for c in mut checkpoints { wire_checkpoint(mut c) }
@@ -339,12 +356,21 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, windowed: bool) -> J needs
     out.set("contextHandoffs", .Arr(handoffs))
     out.set("contextTransfers", .Arr(kept_rows(db, thread_id, window, "context_transfers",
         "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) AND KEPT ORDER BY rowid ASC")?.map({ r => J.Raw(r[0].text()) })))
-    let shown_rows = visible_rows(db, local, [])?
-    let visible: Vec<J> = []
-    for row in shown_rows { visible.push(row_json(row, visible.len())) }
-    out.set("visibleTurnItems", .Arr(visible))
+    out.set("visibleTurnItems", .Null)
     out.set("updatedAt", local.thread.copy_at("updatedAt") ?? J.Null)
-    out
+    if windowed {
+        let by_turns = extent is .Opening { .. }
+        let asked = open_cards(db, thread_id)?
+        let cards: Vec<Item> = []
+        for i in local.items { if asked.contains(i.id) { cards.push(i.clone()) } }
+        let prompt: Option<(Row, bool)> = if extent == (Extent.Opening { prompt: true }) { leading_prompt(local, near) } else { .None }
+        let rest = cut_to_window(mut out, near, near_rows(db, local, near, by_turns)?, cards, prompt, messages, thread_sequence(db, thread_id)?)
+        return (out, rest)
+    }
+    let visible: Vec<J> = []
+    for row in visible_rows(db, local, [])? { visible.push(row_json(row, visible.len())) }
+    out.set("visibleTurnItems", .Arr(visible))
+    (out, Rest {})
 }
 
 pub fn session_defaults(mut s: J) {
@@ -361,11 +387,14 @@ pub fn provider_thread_defaults(mut t: J) {
     for key in ["contextUsage", "nativeMetadata", "goal"] { t.default(key, .Null) }
 }
 
-/// The projection with the thread's sequence, as streams and HTTP send it. A deleted thread is gone.
-pub fn read_snapshot(db: sqlite.Db, thread_id: str, windowed: bool) -> (i64, J) needs { sqlite.Raw } fails { ReadError } {
-    let projection = read_projection(db, thread_id, windowed)?
+/// A thread as streams and HTTP send it.
+pub struct Snapshot { pub sequence: i64, pub projection: J, pub rest: Rest }
+
+/// The projection with the thread's sequence. A deleted thread is gone.
+pub fn read_snapshot(db: sqlite.Db, thread_id: str, extent: Extent) -> Snapshot needs { sqlite.Raw } fails { ReadError } {
+    let (projection, rest) = read_projection(db, thread_id, extent)?
     if projection.get("thread") is .Some(t) && !t.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
-    (thread_sequence(db, thread_id)?, projection)
+    Snapshot { sequence: thread_sequence(db, thread_id)?, projection, rest }
 }
 
 /// The turn items a client shows, whole instead of trimmed, for the transcript download.

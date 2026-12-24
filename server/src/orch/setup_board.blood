@@ -1,0 +1,268 @@
+/// Which threads' folders are being made ready: who works on them, who is told to stop, and what
+/// clients see of it. The engine, the workers and the request threads all look here.
+namespace t3.orch
+
+/// One folder being made ready.
+struct Work {
+    ticket: u64
+    command: str
+    thread: str
+    /// Empty for a launch without a message.
+    run: str
+    /// Messages must wait for the folder.
+    holds: bool
+    stopped: bool = false
+    /// Too late to stop.
+    fixed: bool = false
+}
+
+/// What clients see of a thread's setup, until the millisecond `until` once it has ended.
+struct Shown { thread: str, state: J, until: i64 = 0 }
+
+struct Pins {
+    closing: bool = false
+    last: u64 = 0
+    works: Vec<Work> = []
+    shown: Vec<Shown> = []
+    viewers: Vec<(t3.core.Target, str)> = []
+    /// Why a launch without a message has no worktree. No run could carry that.
+    failures: Vec<(str, str)> = []
+    /// What terminals sent to workers.
+    boxes: Vec<(u64, Vec<str>)> = []
+}
+
+pub struct Board { pins: std.sync.Shared<std.sync.Mutex<Pins>>, clients: std.sync.Sink<t3.core.Frame> }
+
+/// How long clients can still ask about a setup that has ended.
+const KEPT_MS: i64 = 30_000
+/// Connections from here on are workers of this server. A socket never gets such a number.
+const INSIDE: u64 = 0xffff_ffff_0000_0000
+const STAGES: [str; 5] = ["fetch", "checkout", "submodules", "setup-script", "agent"]
+const TAIL: u64 = 4
+
+fn Board.new(move clients: std.sync.Sink<t3.core.Frame>) -> Board { Board { pins: std.sync.Shared.new_mutex(Pins {}), clients } }
+pub fn Board.share(b: Board) -> Board { Board { pins: b.pins.share(), clients: b.clients.share() } }
+pub fn Board.release(move b: Board) {
+    let Board { pins, clients } = move b
+    pins.release_mutex()
+    clients.release()
+}
+
+/// Takes up a piece of work. None when the command is being worked on already, or when it wants to
+/// be alone on its thread and is not, or when the server ends.
+fn Board.enlist(b: Board, command: str, thread: str, run: str, holds: bool, alone: bool) -> Option<u64> {
+    b.pins.with_mutex({ mut p =>
+        if p.closing || p.works.any({ w => w.command == command || (alone && w.thread == thread) }) { .None } else {
+            p.last += 1
+            p.works.push(Work { ticket: p.last, command: command.clone(), thread: thread.clone(), run: run.clone(), holds })
+            if holds { p.failures.retain({ f => f.0 != thread }) }
+            .Some(p.last)
+        }
+    })
+}
+
+/// Whether no earlier work on the same thread is left.
+fn Board.is_first(b: Board, ticket: u64) -> bool {
+    b.pins.with_mutex({ mut p =>
+        let thread = ""
+        for w in p.works { if w.ticket == ticket { thread = w.thread.clone() } }
+        !p.works.any({ w => w.thread == thread && w.ticket < ticket })
+    })
+}
+
+fn Board.is_stopped(b: Board, ticket: u64) -> bool {
+    b.pins.with_mutex({ mut p => p.closing || p.works.any({ w => w.ticket == ticket && w.stopped }) })
+}
+
+/// Whether the work goes on: it is neither stopped nor over.
+fn Board.is_working(b: Board, ticket: u64) -> bool { b.pins.with_mutex({ mut p => !p.closing && p.works.any({ w => w.ticket == ticket && !w.stopped }) }) }
+
+/// Stops the work for runs that were stopped or cancelled.
+fn Board.stop_runs(b: Board, runs: Vec<str>) {
+    b.pins.with_mutex({ mut p => for w in mut p.works { if w.run.len() > 0 && runs.contains(w.run) { w.stopped = true } } })
+}
+
+/// From here on the user can no longer cancel the setup. False when it was stopped before.
+fn Board.fix(b: Board, ticket: u64) -> bool {
+    b.pins.with_mutex({ mut p =>
+        let kept = !p.closing
+        for w in mut p.works { if w.ticket == ticket { if w.stopped { kept = false } else { w.fixed = true } } }
+        kept
+    })
+}
+
+/// Lets messages use the folder.
+fn Board.let_go(b: Board, ticket: u64) { b.pins.with_mutex({ mut p => for w in mut p.works { if w.ticket == ticket { w.holds = false } } }) }
+fn Board.leave(b: Board, ticket: u64) { b.pins.with_mutex({ mut p => p.works.retain({ w => w.ticket != ticket }) }) }
+fn Board.is_held(b: Board, thread: str) -> bool { b.pins.with_mutex({ mut p => p.works.any({ w => w.holds && w.thread == thread }) }) }
+
+/// Stops everything, because the server ends, and waits until it has cleaned up.
+pub fn Board.close(b: Board) needs { std.sys.Clock } {
+    b.pins.with_mutex({ mut p => p.closing = true })
+    while b.pins.with_mutex({ mut p => p.works.len() > 0 }) { nap(20) }
+}
+fn Board.is_closing(b: Board) -> bool { b.pins.with_mutex({ mut p => p.closing }) }
+
+fn Board.fail_folder(b: Board, thread: str, why: str) {
+    b.pins.with_mutex({ mut p =>
+        p.failures.retain({ f => f.0 != thread })
+        p.failures.push((thread.clone(), why.clone()))
+    })
+}
+fn Board.folder_failure(b: Board, thread: str) -> Option<str> {
+    b.pins.with_mutex({ mut p =>
+        let why: Option<str> = .None
+        for f in p.failures { if f.0 == thread { why = .Some(f.1.clone()) } }
+        why
+    })
+}
+
+/// `worktreeSetup.cancel`: stops a setup and waits until it has cleaned up. False when there is
+/// none, or when its agent already starts.
+fn Board.cancel(b: Board, thread: str) -> bool needs { std.sys.Clock } {
+    let tickets = b.pins.with_mutex({ mut p =>
+        let found: Vec<u64> = []
+        let runs = p.shown.any({ s => s.thread == thread && s.until == 0 })
+        for w in mut p.works { if runs && w.thread == thread && !w.fixed {
+            w.stopped = true
+            found.push(w.ticket)
+        } }
+        found
+    })
+    for t in tickets { while b.pins.with_mutex({ mut p => p.works.any({ w => w.ticket == t }) }) { nap(20) } }
+    tickets.len() > 0
+}
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.Duration { ns: ms * 1_000_000 }) }
+
+fn stage_named(id: str) -> J {
+    obj([("id", .Str(id.clone())), ("status", .Str("pending")), ("startedAt", .Null), ("endedAt", .Null), ("percent", .Null), ("detail", .Null), ("tail", .Arr([]))])
+}
+
+/// Shows a new setup. `from` is the first of its stages.
+fn Board.begin(b: Board, thread: str, branch: J, base: J, from: str, attempt: str, now: str) {
+    let stages: Vec<J> = []
+    for id in STAGES { if stages.len() > 0 || id == from { stages.push(stage_named(id)) } }
+    let state = obj([("threadId", .Str(thread.clone())), ("phase", .Str("running")), ("startedAt", .Str(now.clone())), ("endedAt", .Null), ("branch", branch.clone()), ("baseRef", base.clone()),
+        ("worktreePath", .Null), ("setupScript", .Null), ("stages", .Arr(stages)), ("error", .Null), ("sequence", J.int(0)), ("attemptId", .Str(attempt.clone()))])
+    b.pins.with_mutex({ mut p =>
+        for s in p.shown { if s.thread == thread { state.set("sequence", J.int((s.state.int_at("sequence") ?? 0) + 1)) } }
+        p.shown.retain({ s => s.thread != thread })
+        p.shown.push(Shown { thread: thread.clone(), state: state.clone() })
+        tell(p.viewers, b.clients, thread, state)
+    })
+}
+
+fn tell(viewers: Vec<(t3.core.Target, str)>, clients: std.sync.Sink<t3.core.Frame>, thread: str, state: J) {
+    for (to, wanted) in viewers { if wanted == thread { let _ = clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${state.text()}]") }) } }
+}
+
+/// Changes what clients see of a setup that is shown.
+fn Board.change(b: Board, thread: str, edit: |mut J|) {
+    b.pins.with_mutex({ mut p =>
+        for s in mut p.shown { if s.thread == thread {
+            edit(mut s.state)
+            s.state.set("sequence", J.int((s.state.int_at("sequence") ?? 0) + 1))
+            tell(p.viewers, b.clients, thread, s.state)
+        } }
+    })
+}
+
+fn edit_stage(mut state: J, id: str, edit: |mut J|) {
+    let next: Vec<J> = []
+    if state.get("stages") is .Some(.Arr(stages)) { for s in stages {
+        let one = s.clone()
+        if one.is_str("id", id) { edit(mut one) }
+        next.push(one)
+    } }
+    state.set("stages", .Arr(next))
+}
+
+/// Moves a stage on. `detail` may be empty.
+fn Board.stage(b: Board, thread: str, id: str, status: str, detail: str, now: str) {
+    b.change(thread, { mut state => edit_stage(mut state, id, { mut s =>
+        s.set("status", .Str(status.clone()))
+        if s.lacks("startedAt") { s.set("startedAt", .Str(now.clone())) }
+        if status == "running" { s.set("endedAt", .Null) } else if s.lacks("endedAt") { s.set("endedAt", .Str(now.clone())) }
+        if detail.len() > 0 { s.set("detail", .Str(detail.clone())) }
+    }) })
+}
+
+/// Adds a line to the few that a stage shows of its output.
+fn Board.tail(b: Board, thread: str, id: str, line: str) {
+    b.change(thread, { mut state => edit_stage(mut state, id, { mut s =>
+        let kept: Vec<J> = []
+        if s.get("tail") is .Some(.Arr(old)) {
+            let from: u64 = if old.len() >= TAIL { old.len() - TAIL + 1 } else { 0 }
+            for i in from..old.len() { kept.push(old[i].clone()) }
+        }
+        kept.push(.Str(line.clone()))
+        s.set("tail", .Arr(kept))
+    }) })
+}
+
+/// Ends a setup as `done`, `cancelled` or `failed`.
+fn Board.finish(b: Board, thread: str, phase: str, error: J, ms: i64) {
+    let now = iso(ms)
+    b.change(thread, { mut state =>
+        for id in STAGES { edit_stage(mut state, id, { mut s => if s.is_str("status", "running") {
+            s.set("status", .Str(if phase == "done" { "done" } else if phase == "cancelled" { "skipped" } else { "failed" }))
+            s.set("endedAt", .Str(now.clone()))
+        } }) }
+        state.set("phase", .Str(phase.clone()))
+        state.set("endedAt", .Str(now.clone()))
+        state.set("error", error.clone())
+    })
+    b.pins.with_mutex({ mut p => for s in mut p.shown { if s.thread == thread { s.until = ms + KEPT_MS } } })
+}
+
+/// Forgets the setups that ended long ago.
+fn Board.expire(b: Board, ms: i64) {
+    b.pins.with_mutex({ mut p =>
+        let gone: Vec<str> = []
+        for s in p.shown { if s.until > 0 && s.until <= ms { gone.push(s.thread.clone()) } }
+        p.shown.retain({ s => s.until == 0 || s.until > ms })
+        for thread in gone { tell(p.viewers, b.clients, thread, .Null) }
+    })
+}
+
+/// `subscribeWorktreeSetup`: what is known now, then every change.
+fn Board.watch(b: Board, thread: str, to: t3.core.Target) {
+    b.pins.with_mutex({ mut p =>
+        p.viewers.push((to.clone(), thread.clone()))
+        let state: J = .Null
+        for s in p.shown { if s.thread == thread { state = s.state.clone() } }
+        tell([(to.clone(), thread.clone())], b.clients, thread, state)
+    })
+}
+
+/// Forgets a request, or all of a connection's when `to.request` is empty.
+fn Board.unwatch(b: Board, to: t3.core.Target) {
+    b.pins.with_mutex({ mut p => p.viewers.retain({ v => v.0.conn != to.conn || (to.request.len() > 0 && v.0.request != to.request) }) })
+}
+
+/// A number under which a worker can ask terminals, as if it were a client.
+fn Board.open_box(b: Board) -> u64 {
+    b.pins.with_mutex({ mut p =>
+        p.last += 1
+        p.boxes.push((INSIDE + p.last, []))
+        INSIDE + p.last
+    })
+}
+fn Board.close_box(b: Board, conn: u64) { b.pins.with_mutex({ mut p => p.boxes.retain({ x => x.0 != conn }) }) }
+
+/// Everything that came for a worker since it last looked.
+fn Board.empty_box(b: Board, conn: u64) -> Vec<str> {
+    b.pins.with_mutex({ mut p =>
+        let out: Vec<str> = []
+        for x in mut p.boxes { if x.0 == conn { out = std.mem.replace(mut x.1, []) } }
+        out
+    })
+}
+
+/// Takes an answer meant for a worker of this server. False for one that belongs to a client.
+pub fn Board.take(b: Board, frame: t3.core.Frame) -> bool {
+    if frame.to.conn < INSIDE { return false }
+    b.pins.with_mutex({ mut p => for x in mut p.boxes { if x.0 == frame.to.conn { x.1.push(frame.text.clone()) } } })
+    true
+}

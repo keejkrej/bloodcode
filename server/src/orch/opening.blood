@@ -1,0 +1,294 @@
+/// What a thread opens with: its newest turns, and the records that belong to them.
+namespace t3.orch
+
+/// How much of a thread an answer holds.
+@derive(Eq, Show)
+pub enum Extent {
+    Whole
+    /// The newest rows, for a client that knows no pages.
+    Newest
+    /// The newest turns. With `prompt`, a window inside one long turn starts with that turn's message.
+    Opening { prompt: bool }
+}
+
+/// Where the rest of the thread is.
+@derive(Eq, Show)
+pub struct Rest {
+    pub cursor: Option<str> = .None
+    pub more: bool = false
+    /// The highest ordinal the thread's own items have.
+    pub latest: Option<i64> = .None
+    /// Loads the rows between the leading message and the window.
+    pub gap: Option<str> = .None
+}
+
+/// One row more than a window shows proves that there are older ones.
+const NEWEST_ROWS: u64 = 77
+const NEWEST_TURN_ROWS: u64 = 502
+const PROMPT_BYTES: u64 = 262144
+
+/// The thread's own items a window is chosen from, with what they need to be read rightly.
+struct Near {
+    items: Vec<Item>
+    /// The shown ones, as rows.
+    rows: Vec<Row>
+    /// Every shown row of the thread's own, for a look past the window.
+    all: Vec<Row>
+}
+
+/// Where the rows of the newest twelve user turns begin, or of the newest 152 turns of any kind, and
+/// how many rows the newest user turn has.
+fn turn_bounds(own: Vec<Row>) -> (i64, u64) {
+    let begun: Map<str, bool> = Map.new()
+    let starts: Vec<u64> = []
+    for i in 0..own.len() {
+        let row = own[i].clone()
+        let first_input = false
+        if (row.kind is "user_message" | "notification") && row.run_id is .Some(run) {
+            first_input = !(begun.lookup(run) ?? false)
+            begun.insert(run.clone(), true)
+        }
+        if if row.kind == "notification" { first_input } else { row.begins_turn } { starts.push(i) }
+    }
+    let lowest: i64 = 0
+    let users: i64 = 0
+    let raw: i64 = 0
+    let newest: u64 = 0
+    for k in 0..starts.len() {
+        let i = starts[starts.len() - 1 - k]
+        raw += 1
+        if own[i].by_user {
+            users += 1
+            if users == 1 { for r in own { if r.ordinal >= own[i].ordinal { newest += 1 } } }
+        }
+        if users == OPEN_TURNS + 2 || raw == OPEN_RAW_TURNS + 2 { lowest = own[i].ordinal; break }
+    }
+    (lowest, newest)
+}
+
+fn near_items(local: Local, by_turns: bool) -> Near {
+    let all: Vec<Row> = []
+    for item in local.items { if shown(item, local.runs, local.attempts, local.items) { all.push(item_row(item, "local")) } }
+    let (lowest, newest): (i64, u64) = if by_turns { turn_bounds(all) } else { (0, 0) }
+    let most = if newest >= 1 && newest <= NEWEST_TURN_ROWS - 2 { NEWEST_TURN_ROWS } else { NEWEST_ROWS }
+    let kept: Map<str, bool> = Map.new()
+    let stopped: Vec<str> = []
+    let count: u64 = 0
+    for k in 0..all.len() {
+        let row = all[all.len() - 1 - k].clone()
+        if count == most || row.ordinal < lowest { break }
+        count += 1
+        kept.insert(row.source_item.clone(), true)
+        if row.kind == "run_interrupt_result" && row.run_id is .Some(run) { stopped.push(run.clone()) }
+    }
+    let items: Vec<Item> = []
+    for i in 0..local.items.len() {
+        let item = local.items[i].clone()
+        let asked = item.kind == "run_interrupt_request" && item.status != "cancelled" && (if item.run_id is .Some(run) { stopped.contains(run) } else { false })
+        // The newest item counts even while it is hidden, so a message still held keeps its records.
+        if asked || i == local.items.len() - 1 || (kept.lookup(item.id) ?? false) { items.push(item) }
+    }
+    let shown_rows: Vec<Row> = []
+    for item in items { if shown(item, local.runs, local.attempts, local.items) { shown_rows.push(item_row(item, "local")) } }
+    Near { items, rows: shown_rows, all }
+}
+
+/// The rows a window is chosen from: the thread's own, after those it inherited if they matter.
+fn near_rows(db: sqlite.Db, local: Local, near: Near, by_turns: bool) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
+    if fork_source(local.thread) is .None { return near.rows.clone() }
+    let user_turns = near.rows.any({ r => begins_user_turn(r) })
+    if by_turns && !user_turns && near.items.len() >= NEWEST_ROWS { return near.rows.clone() }
+    if by_turns && user_turns && near.rows.len() > NEWEST_TURN_ROWS - 2 { return near.rows.clone() }
+    let out: Vec<Row> = []
+    let inherited: Map<str, u64> = Map.new()
+    let above = visible_rows(db, local, [])?
+    for row in above { if row.visibility != "synthetic" { inherited.insert(row.source_thread.clone(), (inherited.lookup(row.source_thread) ?? 0) + 1) } }
+    for row in above {
+        if row.visibility == "local" { continue }
+        // Without turns to go by, each thread gives its newest rows. The marker of a fork is not one.
+        let left = inherited.lookup(row.source_thread) ?? 0
+        if row.visibility == "synthetic" || by_turns || left <= NEWEST_ROWS { out.push(row.clone()) }
+        if row.visibility != "synthetic" { inherited.insert(row.source_thread.clone(), left - 1) }
+    }
+    for row in near.rows { out.push(row.clone()) }
+    out
+}
+
+/// The message that began the turn a window is inside of, and whether anything came before it.
+fn leading_prompt(local: Local, near: Near) -> Option<(Row, bool)> {
+    if near.rows.len() == 0 || !(fork_source(local.thread) is .None) || near.rows.any({ r => begins_user_turn(r) }) { return .None }
+    let first = near.rows[0].ordinal
+    let found: Option<u64> = .None
+    let begun: Vec<str> = []
+    let interrupted = false
+    for i in 0..near.all.len() {
+        let row = near.all[i].clone()
+        if row.ordinal > first { break }
+        let first_input = false
+        if (row.kind is "user_message" | "notification") && row.run_id is .Some(run) && !begun.contains(run) {
+            first_input = true
+            begun.push(run.clone())
+        }
+        if row.kind == "user_message" && row.begins_turn {
+            if row.ordinal < first { found = .Some(i); interrupted = false } else { interrupted = true }
+        } else if row.kind == "notification" && first_input { interrupted = true }
+    }
+    let .Some(at) = found else { return .None }
+    let prompt = near.all[at].clone()
+    if interrupted || !prompt.by_user || prompt.body.text().len() > PROMPT_BYTES { return .None }
+    .Some((prompt, at > 0))
+}
+
+/// What a row adds to an opening. The thread's own items are sent twice, as rows and as items.
+fn opening_cost(row: Row, position: u64) -> i64 {
+    let own = if row.visibility == "local" { row.body.text().len() } else { 0 }
+    (row_json(row, position).text().len() + own).to_i64()
+}
+
+struct Window { rows: Vec<Row>, rest: Rest }
+
+/// Chooses the rows an opening shows. `room` is what the records around them leave.
+fn choose_window(rows: Vec<Row>, room: i64, prompt: Option<(Row, bool)>, sequence: i64) -> Window {
+    let costs: Vec<i64> = []
+    for i in 0..rows.len() { costs.push(opening_cost(rows[i], i)) }
+    let none = Before { runs: [] }
+    let picked = pick(rows, rows.len(), opening_policy(room), costs, none)
+    let lead: Option<(Row, bool)> = .None
+    if prompt is .Some((row, earlier)) {
+        let share = opening_cost(row, 0)
+        let smaller = pick(rows, rows.len(), opening_policy(if room > share { room - share } else { 0 }), costs, none)
+        let used = share
+        for i in smaller.first..rows.len() { used += costs[i] }
+        let run: Option<str> = .None
+        for i in smaller.first..rows.len() { if rows[i].run_id is .Some(r) { run = .Some(r.clone()); break } }
+        if used <= room {
+            picked = smaller
+            if smaller.first < rows.len() && row.ordinal < rows[smaller.first].ordinal && run == row.run_id { lead = .Some((row.clone(), earlier)) }
+        }
+    }
+    let shown_rows: Vec<Row> = []
+    if lead is .Some((row, _)) { shown_rows.push(row.clone()) }
+    for i in picked.first..rows.len() { shown_rows.push(rows[i].clone()) }
+    let cursor: Option<str> = if picked.more { .Some(row_place(sequence, rows[picked.first], picked.first)) } else { .None }
+    let rest = Rest { cursor: cursor.clone(), more: picked.more }
+    if lead is .Some((row, earlier)) {
+        rest.cursor = if earlier { .Some(row_place(sequence, row, 0)) } else { .None }
+        rest.more = earlier
+        rest.gap = .Some(cursor ?? row_place(sequence, rows[picked.first], 0))
+    }
+    Window { rows: shown_rows, rest }
+}
+
+fn total_bytes(list: Vec<J>) -> i64 {
+    let out: i64 = 0
+    for j in list { out += j.text().len().to_i64() }
+    out
+}
+
+/// Plans and handoffs whose text a shown item repeats go without it. Those that nothing shows go.
+struct Kept { all: Vec<J>, active: Vec<J> }
+
+fn kept_plans(plans: Vec<J>, runs: Vec<J>, named: Vec<str>) -> Kept {
+    let ordinals: Map<str, i64> = Map.new()
+    for r in runs { ordinals.insert(r.str_or("id", ""), r.int_at("ordinal") ?? 0) }
+    let todo = ""
+    let newest: i64 = -1
+    for p in plans {
+        if !p.is_str("kind", "todo_list") || p.is_str("status", "superseded") { continue }
+        let at = ordinals.lookup(p.str_or("runId", "")) ?? -1
+        if at >= 0 && at >= newest { todo = p.str_or("id", ""); newest = at }
+    }
+    let out = Kept { all: [], active: [] }
+    for p in plans {
+        let id = p.str_or("id", "")
+        if p.is_str("status", "active") || id == todo { out.all.push(p.clone()); out.active.push(p.clone()); continue }
+        if !named.contains(id) { continue }
+        let short = p.clone()
+        if p.is_str("kind", "proposed_plan") { short.set("markdown", .Str("")) } else { short.set("explanation", .Null) }
+        short.set("detailInTurnItem", .Bool(true))
+        out.all.push(short)
+    }
+    out
+}
+
+fn kept_handoffs(handoffs: Vec<J>, named: Vec<str>) -> Kept {
+    let out = Kept { all: [], active: [] }
+    for h in handoffs {
+        if h.str_or("status", "") is "pending" | "ready" { out.all.push(h.clone()); out.active.push(h.clone()); continue }
+        if !named.contains(h.str_or("id", "")) { continue }
+        let short = h.clone()
+        short.set("summaryText", .Str(""))
+        short.set("detailInTurnItem", .Bool(true))
+        out.all.push(short)
+    }
+    out
+}
+
+/// Cuts `out`, a projection with all records around `near`, to what an opening may hold.
+fn cut_to_window(mut out: J, near: Near, rows: Vec<Row>, cards: Vec<Item>, prompt: Option<(Row, bool)>, messages: Vec<Spoken>, sequence: i64) -> Rest {
+    let plans = members(out, "plans")
+    let handoffs = members(out, "contextHandoffs")
+    let runs = members(out, "runs")
+    let active_plans = kept_plans(plans, runs, []).active
+    let active_handoffs = kept_handoffs(handoffs, []).active
+    // Requests keep their card however old it is: a client reads the question from it.
+    let needed: Vec<Item> = []
+    for item in near.items { if item.kind == "run_interrupt_request" || cards.any({ c => c.id == item.id }) { needed.push(item.clone()) } }
+    for item in cards { if !needed.any({ n => n.id == item.id }) { needed.push(item.clone()) } }
+    needed.sort_by({ a, b => if a.ordinal != b.ordinal { if a.ordinal < b.ordinal { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } })
+    let reserve = total_bytes(needed.map({ n => n.body.clone() }))
+    out.set("plans", .Arr(active_plans))
+    out.set("contextHandoffs", .Arr(active_handoffs))
+    for key in ["messages", "turnItems", "visibleTurnItems"] { out.set(key, .Arr([])) }
+    let around = out.text().len().to_i64()
+    let half = if OPEN_BYTES / 2 > reserve { OPEN_BYTES / 2 - reserve } else { 0 }
+    let left = OPEN_BYTES - reserve - around - 1024
+    let window = choose_window(rows, if left > half { left } else { half }, prompt, sequence)
+    let items: Vec<Row> = []
+    for row in window.rows { if row.visibility == "local" { items.push(row.clone()) } }
+    for n in needed { if !items.any({ i => i.source_item == n.id }) { items.push(item_row(n, "local")) } }
+    let named_plans: Vec<str> = []
+    let named_handoffs: Vec<str> = []
+    let named_messages: Map<str, bool> = Map.new()
+    for row in items {
+        if row.kind is "proposed_plan" | "todo_list" { named_plans.push(J.stored(row.body.text()).str_or("planId", "")) }
+        if row.kind == "handoff" { named_handoffs.push(J.stored(row.body.text()).str_or("contextHandoffId", "")) }
+        if row.message_id != "" { named_messages.insert(row.message_id.clone(), true) }
+    }
+    out.set("plans", .Arr(kept_plans(plans, runs, named_plans).all))
+    out.set("contextHandoffs", .Arr(kept_handoffs(handoffs, named_handoffs).all))
+    let live: Map<str, bool> = Map.new()
+    let newest: Option<J> = .None
+    for run in runs {
+        if run.str_or("status", "") is "queued" | "preparing" | "starting" | "running" | "waiting" {
+            live.insert(run.str_or("id", ""), true)
+            named_messages.insert(run.str_or("userMessageId", ""), true)
+        }
+        let later = if newest is .Some(n) { (run.int_at("ordinal") ?? 0) > (n.int_at("ordinal") ?? 0) } else { true }
+        if later { newest = .Some(run.clone()) }
+    }
+    if newest is .Some(run) {
+        live.insert(run.str_or("id", ""), true)
+        named_messages.insert(run.str_or("userMessageId", ""), true)
+    }
+    let kept_messages: Vec<J> = []
+    for m in messages {
+        if m.always || (named_messages.lookup(m.id) ?? false) || (live.lookup(m.run_id) ?? false) { kept_messages.push(m.body.clone()) }
+    }
+    out.set("messages", .Arr(kept_messages))
+    out.set("turnItems", .Arr(items.map({ i => i.body.clone() })))
+    let visible: Vec<J> = []
+    for row in window.rows { visible.push(row_json(row, visible.len())) }
+    out.set("visibleTurnItems", .Arr(visible))
+    let rest = window.rest.clone()
+    for item in near.items { if item.ordinal > (rest.latest ?? -1) { rest.latest = .Some(item.ordinal) } }
+    for item in cards { if item.ordinal > (rest.latest ?? -1) { rest.latest = .Some(item.ordinal) } }
+    rest
+}
+
+/// The parsed records in the list at `key`.
+fn members(j: J, key: str) -> Vec<J> {
+    let .Some(list) = j.copy_at(key) else { return [] }
+    let .Arr(records) = list else { return [] }
+    parsed(records)
+}

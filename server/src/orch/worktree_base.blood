@@ -1,0 +1,173 @@
+/// What a new worktree starts from, and names for its branch.
+namespace t3.orch
+
+fn git_ask(op: str, cwd: str, args: Vec<str>, seconds: u64) -> t3.vcs.Ask { t3.vcs.Ask { op: op.clone(), cwd: cwd.clone(), args: args.clone(), seconds } }
+
+fn commit_of(g: t3.vcs.Git, cwd: str, name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    // `git worktree add` reads `-` as the previous checkout.
+    let spec = if name == "-" { "@{-1}" } else { name.clone() }
+    g.word(cwd, ["rev-parse", "--verify", "--quiet", "--end-of-options", "$spec^{commit}"])
+}
+
+/// `:/text` looks for a commit and can be asked for nothing else.
+fn starts_there(g: t3.vcs.Git, cwd: str, base: str) -> bool needs { std.sys.Process, std.sys.Fs } { base.starts_with(":") || commit_of(g, cwd, base) is .Some(_) }
+
+fn local_branches(g: t3.vcs.Git, cwd: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    let out: Vec<str> = []
+    let r = g.run(git_ask("GitVcsDriver.listLocalBranchNames", cwd, ["for-each-ref", "--format=%(refname:strip=2)", "refs/heads/"], 30))
+    if r.ok() { for line in r.out.split("\n") { if line.len() > 0 { out.push(line.clone()) } } }
+    out
+}
+
+fn is_branch_name(name: str) -> bool {
+    if name == "HEAD" || name.starts_with("-") || name.contains("..") || name.contains("@{") { return false }
+    for b in std.bytes.of_str(name) { if b <= ' ' || b == 127 || b == '~' || b == '^' || b == ':' || b == '?' || b == '*' || b == '[' || b == '\\' { return false } }
+    true
+}
+
+/// The remote and the branch there that a base follows, if it follows one.
+fn base_remote(g: t3.vcs.Git, cwd: str, base: str) -> Option<(str, str)> needs { std.sys.Process, std.sys.Fs } {
+    let remotes = t3.vcs.remote_names(g, cwd)
+    let found: Option<(str, str)> = .None
+    let local = false
+    let listed = g.run(git_ask("GitVcsDriver.resolveWorktreeBaseRemote", cwd, ["for-each-ref", "--format=%(refname)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads/$base"], 30))
+    for line in listed.out.split("\n") {
+        let parts = line.split("\t")
+        if parts.len() < 3 || parts[0] != "refs/heads/$base" { continue }
+        local = true
+        if remotes.contains(parts[1]) && parts[2].starts_with("refs/heads/") { found = .Some((parts[1].clone(), parts[2][11..parts[2].len()].clone())) }
+    }
+    if !local {
+        let longest: u64 = 0
+        for r in remotes { if base.starts_with("$r/") && r.len() > longest {
+            longest = r.len()
+            found = .Some((r.clone(), base[r.len() + 1..base.len()].clone()))
+        } }
+    }
+    let (remote, branch) = found ?? ("origin", base.clone())
+    if remotes.contains(remote) && is_branch_name(branch) { .Some((remote, branch)) } else { .None }
+}
+
+/// Where a worktree starts, and the name of its base in Git's settings.
+struct Base { start: str, name: str }
+
+/// Fetches one branch. None when the remote no longer has it.
+fn fetch_base(g: t3.vcs.Git, cwd: str, remote: str, branch: str, stop: || -> bool) -> Option<Base> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    let full = "refs/remotes/$remote/$branch"
+    let ask = git_ask("GitVcsDriver.fetchRemote", cwd, ["fetch", "--quiet", "--no-tags", "--", remote.clone(), "+refs/heads/$branch:$full"], 120)
+    let r = g.run_unless(ask, || stop())
+    if !r.ok() {
+        // The name may still be known here from before; it says nothing any more.
+        if r.err.contains("couldn't find remote ref") { return .None }
+        fail t3.vcs.failure(ask, r, "git fetch failed")
+    }
+    let .Some(sha) = commit_of(g, cwd, full) else { return .None }
+    .Some(Base { start: sha, name: full })
+}
+
+/// A base for a launch whose own is gone: the remote's default branch, then what is checked out.
+fn other_base(g: t3.vcs.Git, cwd: str, remote: Option<str>) -> Option<Base> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if remote is .Some(r) {
+        let prefix = "refs/remotes/$r/"
+        let head = g.word(cwd, ["rev-parse", "--verify", "--quiet", "--symbolic-full-name", "${prefix}HEAD"]) ?? ""
+        if head.starts_with(prefix) && head != "${prefix}HEAD" {
+            match (try fetch_base(g, cwd, r, head[prefix.len()..head.len()].clone(), || false)) {
+                .Ok(.Some(b)) => return .Some(b.clone())
+                .Ok(.None) => {}
+                .Err(_) => if commit_of(g, cwd, head) is .Some(_) { return .Some(Base { start: head.clone(), name: head }) }
+            }
+        }
+    }
+    if g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) is .Some(branch) { return .Some(Base { start: branch.clone(), name: branch }) }
+    if commit_of(g, cwd, "HEAD") is .Some(_) { .Some(Base { start: "HEAD", name: "HEAD" }) } else { .None }
+}
+
+fn is_hex(s: str) -> bool {
+    for b in std.bytes.of_str(s) { if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    s.len() > 0
+}
+
+/// Whether a branch has a name T3 Code made up, to be replaced by one that says something.
+fn is_temporary(branch: str) -> bool {
+    let b = std.text.ascii_lower_str(branch.trim())
+    for prefix in ["t3/", "t3-", "t3code/", "t3code-"] { if b.starts_with(prefix) && b.len() == prefix.len() + 8 && is_hex(b[prefix.len()..b.len()]) { return true } }
+    // An older version put a whole UUID there.
+    if !b.starts_with("t3code/") || b.len() != 43 { return false }
+    let id = b[7..b.len()].clone()
+    is_hex(std.text.replace(id, "-", ""))
+}
+
+/// The wanted name, or the nearest one that no branch uses or blocks. Git may keep branches as
+/// files, so names that differ only in case, or that lie inside one another, clash too.
+fn free_branch(branches: Vec<str>, wanted: str) -> str {
+    let taken: Vec<str> = []
+    for b in branches { taken.push(std.text.lower(b)) }
+    let low = std.text.lower(wanted)
+    let name = if taken.any({ t => low.starts_with("$t/") }) { std.text.replace(wanted, "/", "-") } else { wanted.clone() }
+    let next = name.clone()
+    let n: u64 = 0
+    loop {
+        let l = std.text.lower(next)
+        if !taken.any({ t => t == l || t.starts_with("$l/") }) { return next }
+        n += 1
+        next = "$name-$n"
+    }
+}
+
+/// Renames a branch that is checked out at `cwd` and says what it is called now.
+fn rename_branch(g: t3.vcs.Git, cwd: str, old: str, wanted: str) -> str needs { std.sys.Process, std.sys.Fs } fails { t3.vcs.Refused } {
+    if old == wanted { return wanted.clone() }
+    let name = free_branch(local_branches(g, cwd), wanted)
+    let ask = git_ask("GitVcsDriver.renameBranch", cwd, ["branch", "-m", "--", old.clone(), name.clone()], 10)
+    let r = g.run(ask)
+    // Git can move the branch and then fail to rewrite its settings.
+    if !r.ok() { let now = local_branches(g, cwd); if now.contains(old) || !now.contains(name) { fail t3.vcs.failure(ask, r, "git branch rename failed") } }
+    name
+}
+
+test "names that clash are avoided" {
+    let have: Vec<str> = ["main", "T3/reply", "t3/reply-1", "x", "deep/er/one"]
+    assert free_branch(have, "t3/reply") == "t3/reply-2"
+    assert free_branch(have, "t3/other") == "t3/other"
+    assert free_branch(have, "x/y") == "x-y"
+    assert free_branch(have, "deep/er") == "deep/er-1"
+    assert is_temporary("t3/0a1b2c3d") && is_temporary("t3code/01234567-89ab-4cde-8f01-23456789abcd")
+    assert !is_temporary("t3/0a1b2c3") && !is_temporary("t3/reply-ok") && !is_temporary("mine")
+    assert is_branch_name("a/b") && !is_branch_name("HEAD~1") && !is_branch_name("@{-1}") && !is_branch_name("-x") && !is_branch_name("a b")
+}
+
+priv fn git_in(g: t3.vcs.Git, cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let all: Vec<str> = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+    all.append_cloned(args)
+    g.run(git_ask("test", cwd, all, 30)).out.trim().clone()
+}
+
+test "a base follows its remote, and has another when it is gone" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = std.sys.Fs.resolve(dir.path())?
+        let g = t3.vcs.new_git("$at/home", t3.provider.read_surroundings())
+        let repo = "$at/repo"
+        for d in ["$at/repo", "$at/up"] { std.sys.Fs.make_dir_all(d)? }
+        let _ = git_in(g, "$at/up", ["init", "-q", "--bare", "-b", "main"])
+        let _ = git_in(g, repo, ["init", "-q", "-b", "main"])
+        assert !starts_there(g, repo, "main") && other_base(g, repo, .None) is .Some(_)
+        let _ = git_in(g, repo, ["commit", "-q", "--allow-empty", "-m", "one"])
+        let _ = git_in(g, repo, ["remote", "add", "origin", "$at/up"])
+        let _ = git_in(g, repo, ["push", "-q", "-u", "origin", "main"])
+        assert base_remote(g, repo, "main") == .Some(("origin", "main"))
+        assert base_remote(g, repo, "origin/feature") == .Some(("origin", "feature"))
+        assert base_remote(g, repo, "HEAD~1").is_none() && base_remote(g, repo, "--force").is_none()
+        let _ = git_in(g, repo, ["branch", "local"])
+        assert base_remote(g, repo, "local") == .Some(("origin", "local"))
+        assert fetch_base(g, repo, "origin", "local", || false)? is .None
+        let .Some(b) = fetch_base(g, repo, "origin", "main", || false)? else { assert false; return }
+        assert b.name == "refs/remotes/origin/main" && b.start.len() == 40
+        let _ = git_in(g, repo, ["remote", "set-head", "origin", "main"])
+        let .Some(o) = other_base(g, repo, .Some("origin")) else { assert false; return }
+        assert o.name == "refs/remotes/origin/main"
+        assert rename_branch(g, repo, "local", "main")? == "main-1"
+        assert local_branches(g, repo) == ["main", "main-1"]
+    }
+}

@@ -1,0 +1,455 @@
+/// Makes a thread's folder ready, away from the engine: a new worktree and its branch, the
+/// project's setup script, a better name for the branch. Each launch has a thread of its own here,
+/// which tells the engine about every step by command. What a launch made and the thread cannot
+/// use is removed again; nothing that was there before ever is.
+namespace t3.orch
+
+/// Work that may take long and that the engine must not wait for.
+pub enum Errand { Prepare { ticket: u64, what: Preparation }, Title(Naming) }
+
+/// Titles made at once, at most.
+const TITLE_HANDS: u64 = 3
+
+/// What a worker needs.
+struct Bench { door: Orchestration, w: t3.provider.Workspace, home: str, shell: str }
+
+/// Runs errands until the channel closes, each on its own thread. `around` is what programs start with.
+pub fn run_errands(door: Orchestration, w: t3.provider.Workspace, home: str, around: t3.provider.Surroundings, errands: std.sync.Channel<Errand>)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let shell = ""
+    for (name, value) in around.vars { if name == "SHELL" { shell = value.clone() } }
+    let k = Bench { door: door.share(), w: w.share(), home: home.clone(), shell }
+    // A fork cannot own a value of the loop that starts it, so each worker takes its errand from here.
+    let handed: std.sync.Channel<Errand> = std.sync.Channel.unbounded()
+    let hand = handed.sink()
+    let titles: std.sync.Channel<Naming> = std.sync.Channel.unbounded()
+    let wishes = titles.sink()
+    scope {
+        let workers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..TITLE_HANDS { workers.push_linear(fork { run_titles(k, titles) }) }
+        let open = true
+        while open {
+            match errands.recv_timeout(1_000_000_000) {
+                .Ok(.Title(n)) => { let _ = wishes.send(n.clone()) }
+                .Ok(e) => {
+                    let _ = hand.send(e.clone())
+                    workers.push_linear(fork { if (try handed.recv()) is .Ok(mine) { run_errand(k, mine) } })
+                }
+                .Err(.Timeout) => {}
+                .Err(.Closed) => { open = false }
+            }
+            k.door.board.expire(now_ms())
+        }
+        titles.close()
+        for t in move workers { t.join_ok() }
+    }
+    wishes.release()
+    titles.release()
+    hand.release()
+    handed.release()
+    let Bench { door: own_door, w: own_workspace, .. } = move k
+    Orchestration.release(move own_door)
+    t3.provider.Workspace.release(move own_workspace)
+}
+
+fn run_errand(k: Bench, e: Errand) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    if e is .Prepare { ticket, what } { prepare(k, ticket, what) }
+}
+
+/// Why a folder does not get ready.
+enum Halt { Stopped, Failed { step: str, why: str } }
+
+/// What there is so far.
+struct Site {
+    thread: J
+    project: J
+    message: J
+    strategy: J
+    /// The base of the worktree that is used again.
+    reused: J = .Null
+    /// Whether clients see a setup.
+    tracked: bool = false
+    folder: Option<str> = .None
+    branch: Option<str> = .None
+    /// The worktree this launch made, and nobody else.
+    made: Option<str> = .None
+    recorded: bool = false
+    released: bool = false
+    terminal: Option<str> = .None
+    /// Whether the branch still gets a better name.
+    unnamed: bool = false
+}
+
+/// The name a branch got from the message, or why it has none.
+enum Named { Name(str), No(str) }
+
+fn root_of(s: Site) -> str { s.project.str_or("workspaceRoot", "") }
+
+/// Opens a connection for one look at the database.
+fn with_db<R>(door: Orchestration, look: |sqlite.Db| -> Result<R, ReadError>) -> R needs { sqlite.Raw } fails { ReadError } {
+    let db = sqlite.Db.open(door.path, .ReadWrite) catch { e => fail ReadError.Store { message: e.message.clone() } }
+    patient(db)
+    let seen = look(db)
+    sqlite.Db.close(move db)
+    match (move seen) { .Ok(r) => r, .Err(e) => { fail e } }
+}
+
+/// Reads what the launch is about. None when its run no longer waits.
+fn survey(k: Bench, p: Preparation) -> Option<Site> needs { sqlite.Raw } fails { ReadError } {
+    with_db(k.door, { db => try {
+        let thread = read_thread(db, p.thread)? ?? J.Null
+        let project = read_project(db, thread.str_or("projectId", ""))? ?? J.Null
+        let run = if p.run.len() > 0 { record(db, "runs", p.thread, "run_id = ?2", [.Text(p.run.clone())])? ?? J.Null } else { J.Null }
+        if (p.run.len() > 0 && !run.is_str("status", "preparing")) || (p.alone && !thread.lacks("worktreePath")) { .None } else {
+            let message = record(db, "messages", p.thread, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+            let s = Site { thread, project, message, strategy: p.strategy.clone() }
+            if p.reuse && s.strategy.is_str("type", "worktree") && !s.thread.lacks("worktreePath") && !s.thread.lacks("branch") {
+                s.reused = s.strategy.copy_at("baseRef") ?? .Null
+                s.strategy = obj([("type", .Str("existing_worktree")), ("worktreePath", s.thread.copy_at("worktreePath") ?? .Null), ("branch", s.thread.copy_at("branch") ?? .Null)])
+            }
+            .Some(s)
+        }
+    } })?
+}
+
+/// Sends the engine one step of a launch.
+fn Bench.tell(k: Bench, step: str, c: J) fails { Halt } {
+    let why = match k.door.ask(INSIDER, c.text()) {
+        // The engine is only slow: the command is in its queue.
+        .Value(_) | .Unknown => return
+        .Fail(e) => J.stored(e).str_or("message", "The step was refused.")
+        .Defect(e) => e.clone()
+        .Streaming => return
+    }
+    fail Halt.Failed { step: step.clone(), why }
+}
+
+fn step(p: Preparation, name: str, kind: str, more: Vec<(str, J)>) -> J {
+    let c = obj([("type", .Str(kind.clone())), ("commandId", .Str("${p.command}:$name")), ("threadId", .Str(p.thread.clone()))])
+    if kind.starts_with("prepared-run.") { c.set("runId", .Str(p.run.clone())) }
+    with(c, more)
+}
+
+fn Bench.go_on(k: Bench, ticket: u64) fails { Halt } { if k.door.board.is_stopped(ticket) { fail Halt.Stopped } }
+
+fn prepare(k: Bench, ticket: u64, p: Preparation) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } {
+    let b = k.door.board
+    while !b.is_first(ticket) { nap(20) }
+    let found = try survey(k, p)
+    if found is .Ok(.Some(first)) {
+        let s = first.clone()
+        let names: std.sync.Channel<Named> = std.sync.Channel.unbounded()
+        let namers = names.sink()
+        s.tracked = s.strategy.is_str("type", "worktree") || !s.reused.is_null()
+        s.unnamed = s.reused.is_null() && !s.message.is_null() && wants_name(s.strategy)
+        let naming = s.unnamed
+        scope {
+            // The agent waits for this name, so asking for it overlaps everything else.
+            let namer = fork { if naming { let _ = namers.send(name_for(k, ticket, first)) } }
+            let done = try { make_ready(k, ticket, p, mut s, names)? }
+            settle(k, ticket, p, mut s, done)
+            namer.join_ok()
+        }
+        namers.release()
+        names.release()
+        return
+    }
+    if found is .Err(e) { if p.run.len() > 0 { fail_run(k, p, "Workspace preparation failed: $e") } }
+    depart(k, ticket, p)
+}
+
+/// The launch is over for the engine and for whoever waits for the folder.
+fn depart(k: Bench, ticket: u64, p: Preparation) {
+    k.door.board.leave(ticket)
+    let _ = k.door.mail.send(.Freed { thread: p.thread.clone() })
+}
+
+/// Whether the message should name the branch: one with a made-up name is only a stand-in.
+fn wants_name(strategy: J) -> bool {
+    if strategy.str_at("branch") is .Some(b) { return !strategy.is_str("type", "root") && is_temporary(b) }
+    strategy.is_str("type", "worktree")
+}
+
+/// A title somebody chose for the work names the branch by itself; otherwise a small model does.
+fn name_for(k: Bench, ticket: u64, s: Site) -> Named needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
+    let project = s.thread.str_or("projectId", "")
+    let title = s.thread.str_or("title", "")
+    let text = s.message.str_or("text", "")
+    let namer = k.w.namer()
+    let bare = if title.ends_with("...") { title[0..title.len() - 3].clone() } else { title.clone() }
+    let chosen = s.thread.is_true("titleRenamed") || (s.thread.path("lineage", "relationshipToParent") is .Some(.Str(r)) && r == "subagent")
+    // One that only repeats the start of the message was not chosen.
+    if chosen && !text.trim().starts_with(bare) { if namer.branch_from_title(project, title) is .Some(name) { return .Name(name) } }
+    let ask = t3.provider.NameAsk { project_id: project, project_title: s.project.str_or("title", ""), cwd: s.strategy.str_or("worktreePath", root_of(s)), message: text,
+        attachments: (s.message.copy_at("attachments") ?? J.Arr([])).text() }
+    match (try namer.branch_unless(ask, || !k.door.board.is_working(ticket))) {
+        .Ok(name) => .Name(name.clone())
+        .Err(e) => .No("Text generation failed in ${e.operation}: ${e.detail}")
+    }
+}
+
+/// The stand-in name of a new branch, with the prefix the settings ask for.
+fn stand_in(k: Bench, s: Site, settings: J) -> str needs { std.sys.Fs, std.sys.Random } fails { Halt } {
+    let id = uuid4() catch { e => fail Halt.Failed { step: "provision worktree", why: "$e" } }
+    let hex = id[0..8].clone()
+    let project = s.thread.str_or("projectId", "")
+    let mode = settings.str_or("branchNamingMode", "static")
+    if settings.get("projectSettingsOverrides") is .Some(all) { if all.path(project, "branchNamingMode") is .Some(.Str(own)) { mode = own.clone() } }
+    if mode == "custom" { return hex }
+    // A name made of letters only, so that the namer keeps all of it.
+    if mode == "static" { if k.w.namer().branch_from_title(project, "x$hex") is .Some(name) && name.ends_with("x$hex") { return "${name[0..name.len() - 9]}$hex" } }
+    "t3/$hex"
+}
+
+fn make_ready(k: Bench, ticket: u64, p: Preparation, mut s: Site, names: std.sync.Channel<Named>)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Halt } {
+    let b = k.door.board
+    let settings = J.stored(small_text(wire.Paths.under(k.home).settings))
+    if s.project.is_null() || !s.project.lacks("deletedAt") { fail Halt.Failed { step: "resolve project", why: "Project no longer exists." } }
+    let attempt = (try uuid4()).ok() ?? ""
+    s.branch = s.strategy.str_at("branch")
+    if s.strategy.is_str("type", "worktree") {
+        b.begin(p.thread, J.opt(s.branch), s.strategy.copy_at("baseRef") ?? .Null, "fetch", attempt, iso(now_ms()))
+        make_worktree(k, ticket, p, mut s, settings)?
+    } else {
+        s.folder = s.strategy.str_at("worktreePath")
+        if !s.reused.is_null() { b.begin(p.thread, J.opt(s.branch), s.reused, "setup-script", attempt, iso(now_ms())) }
+    }
+    k.go_on(ticket)?
+    if s.reused.is_null() {
+        let shown = s.branch.clone()
+        if shown is .None { shown = checked_out(if s.folder is .Some(f) { f.clone() } else { root_of(s) }).text_of() }
+        k.tell("update thread", step(p, "workspace", "thread.metadata.update", [("branch", J.opt(shown)), ("worktreePath", J.opt(s.folder))]))?
+    }
+    s.recorded = true
+    if p.run.len() > 0 && s.folder is .Some(_) { k.tell("update thread", step(p, "progress:setup", "prepared-run.progress", [("phase", .Str("setup"))]))? }
+    b.stage(p.thread, "setup-script", "running", "", iso(now_ms()))
+    let script: Option<Script> = if s.folder is .Some(_) && may_run_project_code(k, s) { script_of(settings, s.project) } else { .None }
+    let watched: Option<Watched> = .None
+    if script is .Some(sc) && s.folder is .Some(folder) {
+        let w = open_script(b, k.w.terminals, k.shell, sc, p.thread, root_of(s), folder, now_ms()) catch { e => fail Halt.Failed { step: "run setup script", why: "$e" } }
+        s.terminal = .Some(w.terminal.clone())
+        b.change(p.thread, { mut state => state.set("setupScript", obj([("name", .Str(sc.name.clone())), ("command", .Str(sc.command.clone())), ("terminalId", .Str(w.terminal.clone()))])) })
+        if sc.waits {
+            let ended = try { follow_script(k, ticket, p, mut s, w, names, true)? }
+            end_watch(b, k.w.terminals, w)
+            ended?
+        } else { watched = .Some(w) }
+    } else { b.stage(p.thread, "setup-script", "skipped", "", iso(now_ms())) }
+    let started = try {
+        // The agent must start on the branch name the thread will show.
+        while s.unnamed {
+            k.go_on(ticket)?
+            give_name(k, p, mut s, names)
+            if s.unnamed { nap(20) }
+        }
+        if !b.fix(ticket) { fail Halt.Stopped }
+        b.stage(p.thread, "agent", "running", "", iso(now_ms()))
+        if p.run.len() > 0 {
+            let freed = try { k.tell("release run", step(p, "release", "prepared-run.release", []))? }
+            // A run that was stopped just now is no failure.
+            k.go_on(ticket)?
+            freed?
+        }
+        s.released = true
+        b.let_go(ticket)
+        let _ = k.door.mail.send(.Freed { thread: p.thread.clone() })
+        b.stage(p.thread, "agent", "done", "", iso(now_ms()))
+        if watched is .Some(w) { follow_script(k, ticket, p, mut s, w, names, false)? }
+    }
+    if watched is .Some(w) { end_watch(b, k.w.terminals, w) }
+    started?
+}
+
+fn J.text_of(j: J) -> Option<str> { if j is .Str(s) { .Some(s.clone()) } else { .None } }
+
+/// The project's own code runs for the user. For an agent it runs only when that agent may do anything
+/// anyway, and never for a thread that came in by a link.
+fn may_run_project_code(k: Bench, s: Site) -> bool needs { sqlite.Raw } {
+    if !s.thread.lacks("linkOrigin") { return false }
+    let from = if s.message.is_null() { s.thread.clone() } else { s.message.clone() }
+    if !from.is_str("createdBy", "agent") { return true }
+    let asker = from.str_or("senderThreadId", s.thread.str_or("id", ""))
+    let found = try with_db(k.door, { db => try { read_thread(db, asker)? ?? J.Null } })
+    if found is .Ok(t) { t.is_str("runtimeMode", "full-access") && t.lacks("deletedAt") } else { false }
+}
+
+fn no_worktree(why: str) -> Halt { .Failed { step: "provision worktree", why: why.clone() } }
+
+fn make_worktree(k: Bench, ticket: u64, p: Preparation, mut s: Site, settings: J)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Halt } {
+    let b = k.door.board
+    let g = k.w.repos.git
+    let root = root_of(s)
+    if p.run.len() > 0 { k.tell("update thread", step(p, "progress:worktree", "prepared-run.progress", [("phase", .Str("worktree"))]))? }
+    let wanted = s.strategy.str_or("baseRef", "HEAD")
+    let base = Base { start: wanted.clone(), name: wanted.clone() }
+    let from: Option<(str, str)> = if s.strategy.is_true("startFromOrigin") { base_remote(g, root, wanted) } else { .None }
+    b.stage(p.thread, "fetch", if from is .Some(_) { "running" } else { "skipped" }, "", iso(now_ms()))
+    let fetched = false
+    if from is .Some((remote, branch)) {
+        let latest = fetch_base(g, root, remote, branch, || b.is_stopped(ticket)) catch { e => {
+            k.go_on(ticket)?
+            fail no_worktree(e.message)
+        } }
+        if latest is .Some(latest) {
+            base = Base { start: latest.start.clone(), name: latest.name.clone() }
+            fetched = true
+        }
+        b.stage(p.thread, "fetch", "done", "", iso(now_ms()))
+    }
+    if !fetched && !starts_there(g, root, base.start) {
+        let remote: Option<str> = if from is .Some((name, _)) { .Some(name.clone()) } else { t3.vcs.primary_remote(t3.vcs.remote_names(g, root)) }
+        let known = "refs/remotes/${remote ?? ""}/$wanted"
+        // The remote may have the branch although nobody has it here.
+        let other: Option<Base> = if from.is_none() && commit_of(g, root, known) is .Some(_) { .Some(Base { start: known.clone(), name: known }) } else { other_base(g, root, remote) }
+        let .Some(found) = other else { fail no_worktree(no_base(s.project, wanted)) }
+        base = Base { start: found.start.clone(), name: found.name.clone() }
+        b.change(p.thread, { mut state => state.set("baseRef", .Str(found.name.clone())) })
+    }
+    let named = s.branch.clone()
+    let branch = if named is .Some(b) { b.clone() } else { stand_in(k, s, settings)? }
+    // A branch named like the first part of another blocks it.
+    if s.branch.is_none() || is_temporary(branch) {
+        if local_branches(g, root).any({ x => branch.starts_with("$x/") }) { branch = std.text.replace(branch, "/", "-") }
+    }
+    b.stage(p.thread, "checkout", "running", "", iso(now_ms()))
+    k.go_on(ticket)?
+    let made = J.stored(g.create_worktree_unless(root, base.start, .Some(branch.clone()), .Some(base.name.clone()), .None, || b.is_stopped(ticket)) catch { e => {
+        k.go_on(ticket)?
+        fail no_worktree(e.message)
+    } })
+    let .Some(.Str(path)) = made.path("worktree", "path") else { fail no_worktree("git did not say where the worktree is.") }
+    let folder = path.clone()
+    s.made = .Some(folder.clone())
+    s.folder = .Some(folder.clone())
+    s.branch = .Some(branch.clone())
+    let nested = (try std.sys.Fs.exists("$folder/.gitmodules")).ok() ?? false
+    b.change(p.thread, { mut state =>
+        state.set("worktreePath", .Str(folder.clone()))
+        state.set("branch", .Str(branch.clone()))
+        edit_stage(mut state, "checkout", { mut x => x.set("percent", J.int(100)) })
+        if !nested { edit_stage(mut state, "submodules", { mut x =>
+            x.set("status", .Str("skipped"))
+            x.set("detail", .Str("none"))
+        }) }
+    })
+    b.stage(p.thread, "checkout", "done", "", iso(now_ms()))
+    if nested { b.stage(p.thread, "submodules", "done", "", iso(now_ms())) }
+}
+
+fn no_base(project: J, base: str) -> str { "Base ref \"$base\" does not resolve to a commit in project \"${project.str_or("title", "")}\" (${project.str_or("workspaceRoot", "")})." }
+
+/// Follows the script to its end. The branch may get its name meanwhile.
+fn follow_script(k: Bench, ticket: u64, p: Preparation, mut s: Site, opened: Watched, names: std.sync.Channel<Named>, strict: bool)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Halt } {
+    let b = k.door.board
+    let w = opened.clone()
+    loop {
+        k.go_on(ticket)?
+        if s.unnamed && s.recorded { give_name(k, p, mut s, names) }
+        for line in w.look(b, k.w.terminals, now_ms()) { b.tail(p.thread, "setup-script", line) }
+        let code = w.code
+        if w.gone || code is .Some(_) {
+            // The composer may have looked at the worktree before the script put skills there.
+            if s.folder is .Some(folder) { k.w.registry.rescan(s.thread.str_or("providerInstanceId", ""), folder) }
+            let said = if code is .Some(n) { "$n" } else { "no exit code" }
+            b.stage(p.thread, "setup-script", if code == .Some(0) { "done" } else { "failed" }, "exited with $said", iso(now_ms()))
+            if code != .Some(0) && strict { fail Halt.Failed { step: "run setup script", why: "Setup script exited with $said." } }
+            return
+        }
+        nap(40)
+    }
+}
+
+/// Gives the branch its name if one has come. A failure is only noted: the branch then keeps the old one.
+fn give_name(k: Bench, p: Preparation, mut s: Site, names: std.sync.Channel<Named>) needs { sqlite.Raw, std.sys.Process, std.sys.Fs } {
+    let .Ok(came) = names.try_recv() else { return }
+    s.unnamed = false
+    let .Some(old) = s.branch.clone() else { return }
+    let .Some(folder) = s.folder.clone() else { return }
+    let why = match came {
+        .No(words) => words.clone()
+        .Name(name) => match (try rename_branch(k.w.repos.git, folder, old, name)) {
+            .Err(e) => e.message.clone()
+            .Ok(now) => {
+                s.branch = .Some(now.clone())
+                let told = [("branch", J.Str(now.clone())), ("expectedBranch", J.Str(old.clone())), ("expectedWorktreePath", J.Str(folder.clone()))]
+                let _ = try k.tell("", with(step(p, "branch-rename", "thread.metadata.update", [("worktreePath", .Str(folder.clone()))]), told.to_vec()))
+                for other in sharers(k, folder, p.thread, .Some(old)) {
+                    let next = with(step(p, "branch-rename:$other", "thread.metadata.update", []), told.to_vec())
+                    next.set("threadId", .Str(other.clone()))
+                    let _ = try k.tell("", next)
+                }
+                return
+            }
+        }
+    }
+    if p.run.len() == 0 { return }
+    let _ = k.door.ask(NOTE, obj([("threadId", .Str(p.thread.clone())), ("runId", .Str(p.run.clone())), ("message", .Str("Could not rename the worktree branch, so it stays $old. $why"))]).text())
+}
+
+/// Other threads that work in a folder, on a certain branch if one is given.
+fn sharers(k: Bench, folder: str, owner: str, branch: Option<str>) -> Vec<str> needs { sqlite.Raw, std.sys.Fs } {
+    let place = real_folder(folder)
+    let found = try with_db(k.door, { db => try { parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND thread_id <> ? AND json_extract(payload_json, '$$.worktreePath') IS NOT NULL
+        """, [.Text(owner.clone())])? } })
+    let out: Vec<str> = []
+    if found is .Ok(threads) { for t in threads {
+        if branch is .Some(b) { if !t.is_str("branch", b) { continue } }
+        if within(place, real_folder(t.str_or("worktreePath", ""))) { out.push(t.str_or("id", "")) }
+    } }
+    out
+}
+
+/// Ends a run whose folder does not come. A full disk refuses this too, and nothing else ends such
+/// a run, so it is tried until it works.
+fn fail_run(k: Bench, p: Preparation, why: str) needs { sqlite.Raw, std.sys.Clock } {
+    let pause: i64 = 1000
+    while (try k.tell("", step(p, "fail", "prepared-run.fail", [("message", .Str(why.clone()))]))) is .Err(_) {
+        let run = try with_db(k.door, { db => try { record(db, "runs", p.thread, "run_id = ?2", [.Text(p.run.clone())])? ?? J.Null } })
+        if run is .Ok(r) && !r.is_str("status", "preparing") { return }
+        for _ in 0..pause / 100 { if k.door.board.is_closing() { return } else { nap(100) } }
+        pause = std.num.min(pause * 2, 30000)
+    }
+}
+
+/// Ends a launch: tells clients, removes what nobody can use, and lets the run fail if it still waits.
+fn settle(k: Bench, ticket: u64, p: Preparation, mut s: Site, done: Result<(), Halt>) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let b = k.door.board
+    let halt = match done {
+        .Ok(_) => {
+            b.finish(p.thread, "done", .Null, now_ms())
+            depart(k, ticket, p)
+            return
+        }
+        .Err(h) => h
+    }
+    let stopped = halt is .Stopped
+    let why = match halt { .Stopped => "Workspace preparation failed: Worktree setup cancelled.", .Failed { step, why } => "Workspace preparation failed during $step: $why" }
+    b.finish(p.thread, if stopped { "cancelled" } else { "failed" }, if stopped { .Null } else { J.Str(why.clone()) }, now_ms())
+    if stopped && s.terminal is .Some(id) {
+        let close = obj([("threadId", .Str(p.thread.clone())), ("terminalId", .Str(id.clone())), ("deleteHistory", .Bool(true))])
+        let _ = t3.terminal.handle(k.w.terminals, "terminal.close", close.text(), t3.core.Target { conn: INSIDE, request: "close" })
+    }
+    if s.made is .Some(path) && ((stopped && !s.released) || !s.recorded) && sharers(k, path, p.thread, .None).len() == 0 {
+        let g = k.w.repos.git
+        match (try g.remove_worktree(root_of(s), path, true)) {
+            .Err(e) => std.sys.Stdio.eprintln("orchestration: an unused worktree could not be removed: ${e.message}")
+            .Ok(_) => {
+                if s.branch is .Some(name) { let _ = g.run(git_ask("GitVcsDriver.deleteLocalBranch", root_of(s), ["branch", "-D", "--", name.clone()], 10)) }
+                let _ = try k.tell("", step(p, "cancel-workspace", "thread.metadata.update",
+                    [("expectedWorktreePath", if s.recorded { .Str(path.clone()) } else { .Null }), ("worktreePath", .Null), ("branch", .Null)]))
+            }
+        }
+    }
+    if p.run.len() > 0 {
+        // The next server finds a run that still waits, and marks it so that it can be tried again.
+        if !b.is_closing() { fail_run(k, p, why) }
+    } else {
+        std.sys.Stdio.eprintln("orchestration: a thread's folder did not get ready: $why")
+        if s.tracked && !stopped { b.fail_folder(p.thread, why) }
+    }
+    depart(k, ticket, p)
+}
