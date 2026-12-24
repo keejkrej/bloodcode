@@ -1,0 +1,121 @@
+// GitHub's API as far as the checks need it, answered from a file. It never opens a connection.
+// Every request is written to a log, and one it does not know is refused and marked there, so that a
+// check can fail on it. The folder holds `state.json` and `requests.ndjson`.
+import fs from "node:fs";
+import path from "node:path";
+
+class Answer { constructor(status, value) { this.status = status; this.text = value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value); } }
+
+export const headers = () => ({ "Content-Type": "application/json", "X-Ratelimit-Limit": "5000", "X-Ratelimit-Remaining": "4900", "X-Ratelimit-Reset": String(Math.floor(Date.now() / 1000) + 3000) });
+
+/** Answers one request as `{status, text}`. `where` is a path without its leading slash. */
+export function respond(folder, method, where, body) {
+  try { answerOne(folder, method, where, body); } catch (e) { if (e instanceof Answer) return e; throw e; }
+}
+
+function answerOne(folder, method, where, body) {
+  const file = path.join(folder, "state.json");
+  const state = JSON.parse(fs.readFileSync(file, "utf8"));
+  function save() {
+    fs.writeFileSync(`${file}.${process.pid}`, JSON.stringify(state));
+    fs.renameSync(`${file}.${process.pid}`, file);
+  }
+  const note = (entry) => fs.appendFileSync(path.join(folder, "requests.ndjson"), `${JSON.stringify(entry)}\n`);
+  // Ends the request, wherever it stands.
+  const answer = (status, value) => { throw new Answer(status, value); };
+  const find = (repository, number) => state.pulls.find((p) => p.repository === repository && p.number === Number(number));
+  const known = (owner, name) => (state.repositories[`${owner}/${name}`] ? { nameWithOwner: `${owner}/${name}`, ...state.repositories[`${owner}/${name}`] } : null);
+  const totals = (nodes, key) => Object.entries(Object.groupBy(nodes, (n) => n[key] ?? n.status)).map(([state, all]) => ({ state, count: all.length }));
+  const counted = (commits) => ({ nodes: commits.nodes.map(({ commit: { statusCheckRollup: { state, contexts } } }) => ({ commit: { statusCheckRollup: { state, contexts: { ...contexts, checkRunCountsByState: totals(contexts.nodes, "conclusion"), statusContextCountsByState: [] } } } })) });
+  const list = (nodes = []) => ({ totalCount: nodes.length, nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  /** The pull request under the names that all queries use together. */
+  const shown = (p) => ({ __typename: "PullRequest", ...p, commits: counted(p.commits), comments: list(p.comments), reviews: list(p.reviews), reviewThreads: list(), mergeQueueRemovals: { filteredCount: 0, nodes: [] }, repository: undefined, compare: undefined, baseRef: { refUpdateRule: null, compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } }, headRef: p.headGone ? null : { id: `REF_${p.number}`, target: { oid: p.headRefOid } }, stack: null });
+
+  if (where === "graphql") {
+    const { query, variables: v } = body;
+    const [, kind, name] = query.match(/^\s*(query|mutation)\s+(\w+)/) ?? [];
+    const writes = kind === "mutation";
+    note({ kind, name, variables: v, writes });
+    if (state.fail === name) answer(502, { message: "Bad gateway" });
+    if (writes) {
+      const [, field] = query.match(/\)\s*\{\s*(?:\w+:)?(\w+)\(/) ?? [];
+      const known = ["AddComment", "UpdatePullRequest", "UpdateIssueComment", "UpdateReviewComment", "AddPullRequestReviewThreadReply", "AddReviewThreadReply", "ResolveReviewThread", "UnresolveReviewThread", "AddReaction", "RemoveReaction", "SetFilesViewed", "RevertPullRequest", "MarkPullRequestReadyForReview", "ConvertPullRequestToDraft", "ClosePullRequest", "ReopenPullRequest", "UpdatePullRequestBranch", "EnqueuePullRequest", "DequeuePullRequest", "MergePullRequest", "EnablePullRequestAutoMerge", "DisablePullRequestAutoMerge", "DeletePullRequestBranch"];
+      if (!known.includes(name)) { note({ unknown: `mutation ${name}` }); answer(500, { message: "unknown to the stand-in" }); }
+      const p = state.pulls.find((x) => x.id === (v.pullRequestId ?? v.input?.pullRequestId));
+      const change = {
+        MarkPullRequestReadyForReview: { isDraft: false }, ConvertPullRequestToDraft: { isDraft: true }, ClosePullRequest: { state: "CLOSED", closedAt: "2026-01-03T00:00:00Z" }, ReopenPullRequest: { state: "OPEN", closedAt: null },
+        MergePullRequest: { state: "MERGED", mergedAt: "2026-01-04T00:00:00Z", closedAt: "2026-01-04T00:00:00Z" }, EnablePullRequestAutoMerge: { autoMergeRequest: { mergeMethod: v.input?.mergeMethod, enabledAt: "2026-01-03T00:00:00Z" } }, DisablePullRequestAutoMerge: { autoMergeRequest: null },
+        UpdatePullRequestBranch: { behindBy: 0 }, UpdatePullRequest: { ...(v.title && { title: v.title }), ...(v.body !== undefined && { body: v.body }) },
+      }[name];
+      if (p && change) { Object.assign(p, change); save(); }
+      // GitHub refuses the whole order when a branch is not where the order says.
+      if (name === "DeletePullRequestBranch") {
+        const { heads } = state.branches[v.input.repositoryId];
+        for (const u of v.input.refUpdates) if (heads[u.name] !== u.beforeOid) answer(200, { data: { updateRefs: null }, errors: [{ type: "UNPROCESSABLE", path: ["updateRefs"], message: "The branch moved." }] });
+        for (const u of v.input.refUpdates) delete heads[u.name];
+        save();
+        answer(200, { data: { updateRefs: { clientMutationId: null } } });
+      }
+      if (name === "RevertPullRequest") answer(200, { data: { revertPullRequest: { revertPullRequest: { id: "PR_reverting" } } } });
+      answer(200, { data: { [field]: { clientMutationId: null, pullRequest: p ? shown(p) : null } } });
+    }
+    if (name === "Many") {
+      const data = {};
+      for (const [, i, field] of query.matchAll(/a(\d+):repository\(owner:\$owner\d+,name:\$name\d+\)\{(\w+)/g)) {
+        const repository = known(v[`owner${i}`], v[`name${i}`]);
+        const all = state.pulls.filter((p) => p.repository === repository?.nameWithOwner);
+        data[`a${i}`] = repository && { ...repository, pullRequests: { nodes: all.filter((p) => p.headRefName === v[`head${i}`]).map(shown) }, pullRequest: field === "pullRequest" ? all.filter((p) => p.number === v[`number${i}`]).map(shown)[0] ?? null : undefined };
+      }
+      answer(200, { data });
+    }
+    const repository = v.owner ? known(v.owner, v.name) : undefined;
+    if (v.owner && !repository) answer(200, { data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: `Could not resolve to a Repository with the name '${v.owner}/${v.name}'.` }] });
+    const all = repository ? state.pulls.filter((p) => p.repository === repository.nameWithOwner) : [];
+    const pull = v.number ? all.find((p) => p.number === v.number) : undefined;
+    const node = v.subjectId ? { id: v.subjectId, ...state.subjects[v.subjectId] } : v.repositoryId && state.branches[v.repositoryId] ? { __typename: "Repository", ref: state.branches[v.repositoryId].heads[v.ref] ? { target: { __typename: "Commit", oid: state.branches[v.repositoryId].heads[v.ref] } } : null, defaultBranchRef: state.branches[v.repositoryId].usual && { name: state.branches[v.repositoryId].usual } } : null;
+    answer(200, { data: {
+      viewer: { login: "stand-in", databaseId: 1 }, node,
+      repository: repository && { ...repository, pullRequest: pull ? shown(pull) : null, pullRequests: { nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
+    } });
+  }
+
+  const writes = method !== "GET";
+  note({ kind: "rest", name: `${method} ${where}`, variables: body, writes });
+  if (state.fail === `${method} ${where}`) answer(502, { message: "Bad gateway" });
+  if (method === "GET" && where === "user") answer(200, { id: 1, login: "stand-in" });
+  const [, owner, name, rest = ""] = where.match(/^repos\/([^/?]+)\/([^/?]+)\/?(.*)$/) ?? [];
+  const repository = owner && known(owner, name);
+  if (repository) {
+    const id = `${owner}/${name}`;
+    if (method === "GET" && rest === "") answer(200, { id: 10, full_name: id, default_branch: "main", html_url: `https://github.com/${id}`, permissions: { push: true } });
+    if (method === "GET" && /^actions\/jobs\/\d+$/.test(rest)) answer(200, { id: Number(rest.slice(13)), run_id: 900 });
+    if (method === "GET" && rest.startsWith("actions/runs/900/jobs")) answer(200, { total_count: 3, jobs: [{ id: 11, conclusion: "failure" }, { id: 12, conclusion: "failure" }, { id: 13, conclusion: "success" }] });
+    if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(rest)) answer(200, "one\ntwo\nthree\n");
+    if (method === "GET" && rest.startsWith("actions/runs?")) {
+      const ask = new URLSearchParams(rest.slice(13));
+      const runs = (state.runs ?? []).filter((r) => r.repository === id && r.head_sha === ask.get("head_sha") && (!ask.get("branch") || r.head_branch === ask.get("branch")) && (!ask.get("status") || [r.status, r.conclusion].includes(ask.get("status"))));
+      answer(200, { total_count: runs.length, workflow_runs: ask.get("page") > 1 ? [] : runs });
+    }
+    if (method === "POST" && /^actions\/runs\/\d+\/approve$/.test(rest)) {
+      state.runs = state.runs.filter((r) => r.id !== Number(rest.split("/")[2]));
+      // What somebody else does in the meantime.
+      if (state.meanwhile) { Object.assign(state.pulls.find((p) => p.number === state.meanwhile.number), state.meanwhile); delete state.meanwhile; }
+      save();
+      answer(201, {});
+    }
+    if (method === "POST" && rest === "pulls") {
+      const [from, head] = body.head.includes(":") ? body.head.split(":") : [owner, body.head];
+      const number = Math.max(...state.pulls.map((p) => p.number)) + 1;
+      const pull = { ...state.pulls[0], repository: id, id: `PR_${number}`, number, title: body.title, body: body.body, isDraft: body.draft === true, url: `https://github.com/${id}/pull/${number}`, state: "OPEN", baseRefName: body.base, headRefName: head, isCrossRepository: from !== owner, headRepository: { id: "R_1", name, nameWithOwner: `${from}/${name}`, viewerPermission: "WRITE" }, headRepositoryOwner: { __typename: "User", login: from } };
+      state.pulls.push(pull);
+      save();
+      answer(201, { number, html_url: pull.url, title: pull.title, draft: pull.isDraft, state: "open", base: { ref: pull.baseRefName }, head: { ref: pull.headRefName } });
+    }
+    if (method === "POST" && /^pulls\/\d+\/(reviews|requested_reviewers)$/.test(rest)) answer(201, { id: 1 });
+    if (method === "DELETE" && /^pulls\/\d+\/requested_reviewers$/.test(rest)) answer(200, { id: 1 });
+    if ((method === "POST" || method === "DELETE") && /^issues\/\d+\/labels/.test(rest) && find(id, rest.split("/")[1])) answer(200, []);
+    if (method === "POST" && /^actions\/(runs\/\d+\/rerun-failed-jobs|jobs\/\d+\/rerun)$/.test(rest)) answer(201, {});
+  }
+  note({ unknown: `${method} ${where}` });
+  answer(500, { message: "unknown to the stand-in" });
+}
