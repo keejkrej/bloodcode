@@ -28,6 +28,8 @@ foreach ($check in Get-ChildItem -LiteralPath $PSScriptRoot -Filter '*.ps1' | So
     if (-not $why) { $why = 'left running: ' + (($left | ForEach-Object { $_.Name }) -join ', ') }
     $left | Stop-Process -Force -ErrorAction SilentlyContinue
   }
+  # Windows puts folders into a user's folder that nobody may list, and an upload of the results would stop there.
+  foreach ($made in 'user', 'home') { if (Test-Path -LiteralPath "$folder\$made") { & cmd.exe /d /c "rd /s /q `"$folder\$made`"" 2>&1 | Out-Null } }
   Get-Content -LiteralPath $log
   if ((Get-Item -LiteralPath "$log.err").Length) { Get-Content -LiteralPath "$log.err" } else { Remove-Item -LiteralPath "$log.err" }
   Write-Output '::endgroup::'

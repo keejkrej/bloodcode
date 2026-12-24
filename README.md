@@ -102,6 +102,10 @@ For a local trial, run `out/Bloodcode.app/Contents/MacOS/Bloodcode` from that sh
 temporary home. Finder may open the app with your regular home. See the
 [Mac packaging guide](docs/DISTRIBUTION.md) for local verification and builds with a preset relay.
 
+The Windows app is built on a Mac too, with `tools/platforms/package.sh windows-x64` and
+`tools/platforms/setup/build.sh`, which makes the installer. The
+[distribution guide](docs/DISTRIBUTION.md#builds-on-github) describes the finished downloads and what the installer does.
+
 ### Linux and Windows servers
 
 | Target | Build from the repository root | Check on the target |
