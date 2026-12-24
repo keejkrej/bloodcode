@@ -30,8 +30,8 @@ export function standIns(root) {
       let body = "";
       q.on("data", (d) => (body += d));
       q.on("end", () => {
-        const { status, text } = respond(at("state"), q.method, q.url.slice(1), body ? JSON.parse(body) : undefined);
-        r.writeHead(status, headers()).end(text);
+        const { status, text, headers: more } = respond(at("state"), q.method, q.url.slice(1), body ? JSON.parse(body) : undefined, q.headers.accept);
+        r.writeHead(status, { ...headers(), ...more }).end(text);
       });
     });
     await new Promise((done) => server.listen(extra.T3_STAND_IN_SOCKET, done));

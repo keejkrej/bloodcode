@@ -4,16 +4,16 @@
 import fs from "node:fs";
 import path from "node:path";
 
-class Answer { constructor(status, value) { this.status = status; this.text = value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value); } }
+class Answer { constructor(status, value, more = {}) { this.status = status; this.headers = more; this.text = value === undefined ? "" : typeof value === "string" ? value : JSON.stringify(value); } }
 
 export const headers = () => ({ "Content-Type": "application/json", "X-Ratelimit-Limit": "5000", "X-Ratelimit-Remaining": "4900", "X-Ratelimit-Reset": String(Math.floor(Date.now() / 1000) + 3000) });
 
-/** Answers one request as `{status, text}`. `where` is a path without its leading slash. */
-export function respond(folder, method, where, body) {
-  try { answerOne(folder, method, where, body); } catch (e) { if (e instanceof Answer) return e; throw e; }
+/** Answers one request as `{status, text, headers}`. `where` is a path without its leading slash. */
+export function respond(folder, method, where, body, accept = "") {
+  try { answerOne(folder, method, where, body, accept); } catch (e) { if (e instanceof Answer) return e; throw e; }
 }
 
-function answerOne(folder, method, where, body) {
+function answerOne(folder, method, where, body, accept) {
   const file = path.join(folder, "state.json");
   const state = JSON.parse(fs.readFileSync(file, "utf8"));
   function save() {
@@ -22,7 +22,7 @@ function answerOne(folder, method, where, body) {
   }
   const note = (entry) => fs.appendFileSync(path.join(folder, "requests.ndjson"), `${JSON.stringify(entry)}\n`);
   // Ends the request, wherever it stands.
-  const answer = (status, value) => { throw new Answer(status, value); };
+  const answer = (status, value, more) => { throw new Answer(status, value, more); };
   const find = (repository, number) => state.pulls.find((p) => p.repository === repository && p.number === Number(number));
   const known = (owner, name) => (state.repositories[`${owner}/${name}`] ? { nameWithOwner: `${owner}/${name}`, ...state.repositories[`${owner}/${name}`] } : null);
   const totals = (nodes, key) => Object.entries(Object.groupBy(nodes, (n) => n[key] ?? n.status)).map(([state, all]) => ({ state, count: all.length }));
@@ -52,8 +52,9 @@ function answerOne(folder, method, where, body) {
     if (state.fail === name) answer(502, { message: "Bad gateway" });
     if (writes) {
       const [, field] = query.match(/\)\s*\{\s*(?:\w+:)?(\w+)\(/) ?? [];
-      const known = ["AddComment", "UpdatePullRequest", "UpdateIssueComment", "UpdateReviewComment", "AddPullRequestReviewThreadReply", "AddReviewThreadReply", "ResolveReviewThread", "UnresolveReviewThread", "SetIssueStatus", "AddReaction", "RemoveReaction", "SetFilesViewed", "RevertPullRequest", "MarkPullRequestReadyForReview", "ConvertPullRequestToDraft", "ClosePullRequest", "ReopenPullRequest", "UpdatePullRequestBranch", "EnqueuePullRequest", "DequeuePullRequest", "MergePullRequest", "EnablePullRequestAutoMerge", "DisablePullRequestAutoMerge", "DeletePullRequestBranch"];
+      const known = ["AddComment", "UpdatePullRequest", "UpdateIssueComment", "UpdateReviewComment", "AddPullRequestReviewThreadReply", "AddReviewThreadReply", "ResolveReviewThread", "UnresolveReviewThread", "SetIssueStatus", "AddReaction", "RemoveReaction", "SetFilesViewed", "RevertPullRequest", "MarkPullRequestReadyForReview", "ConvertPullRequestToDraft", "ClosePullRequest", "ReopenPullRequest", "UpdatePullRequestBranch", "EnqueuePullRequest", "DequeuePullRequest", "MergePullRequest", "EnablePullRequestAutoMerge", "DisablePullRequestAutoMerge", "DisableStackAutoMerge", "DeletePullRequestBranch"];
       if (!known.includes(name)) { note({ unknown: `mutation ${name}` }); answer(500, { message: "unknown to the stand-in" }); }
+      if (name === "EnablePullRequestAutoMerge" && state.mergeable) answer(200, { data: { enablePullRequestAutoMerge: null }, errors: [{ type: "UNPROCESSABLE", path: ["enablePullRequestAutoMerge"], message: "Pull request Pull request is already mergeable" }] });
       const p = state.pulls.find((x) => x.id === (v.pullRequestId ?? v.input?.pullRequestId));
       const change = {
         MarkPullRequestReadyForReview: { isDraft: false }, ConvertPullRequestToDraft: { isDraft: true }, ClosePullRequest: { state: "CLOSED", closedAt: "2026-01-03T00:00:00Z" }, ReopenPullRequest: { state: "OPEN", closedAt: null },
@@ -86,6 +87,13 @@ function answerOne(folder, method, where, body) {
       }
       answer(200, { data });
     }
+    // The official server's way to ask the same of several at once.
+    const same = [...query.matchAll(/_(\d+)_repository:/g)].map(([, i]) => i);
+    if (same.length) answer(200, { data: Object.fromEntries(same.map((i) => {
+      const repository = known(v[`_${i}_owner`], v[`_${i}_name`]);
+      const p = find(repository?.nameWithOwner, v[`_${i}_number`]);
+      return [`_${i}_repository`, repository && { ...repository, pullRequest: p ? shown(p) : null }];
+    })) });
     const repository = v.owner ? known(v.owner, v.name) : undefined;
     if (v.owner && !repository) answer(200, { data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: `Could not resolve to a Repository with the name '${v.owner}/${v.name}'.` }] });
     const all = repository ? state.pulls.filter((p) => p.repository === repository.nameWithOwner) : [];
@@ -102,7 +110,7 @@ function answerOne(folder, method, where, body) {
     const node = v.commentId ? (owner ? { __typename: "IssueComment", issue: { id: owner.id } } : null) : v.subjectId ? { id: v.subjectId, ...state.subjects[v.subjectId] } : v.repositoryId && state.branches[v.repositoryId] ? { __typename: "Repository", ref: state.branches[v.repositoryId].heads[v.ref] ? { target: { __typename: "Commit", oid: state.branches[v.repositoryId].heads[v.ref] } } : null, defaultBranchRef: state.branches[v.repositoryId].usual && { name: state.branches[v.repositoryId].usual } } : null;
     answer(200, { data: {
       viewer: { login: "stand-in", databaseId: 1 }, node,
-      repository: repository && { ...repository, issue: found, issueTemplates: repository.issueTemplates ?? [], templateDirectory: repository.templateDirectory ?? null, pullRequest: pull ? shown(pull) : null, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
+      repository: repository && { ...repository, ref: { refUpdateRule: null, rules: { nodes: state.rules ?? [], pageInfo: { hasNextPage: false, endCursor: null } } }, issue: found, issueTemplates: repository.issueTemplates ?? [], templateDirectory: repository.templateDirectory ?? null, pullRequest: pull ? shown(pull) : null, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
     } });
   }
 
@@ -118,6 +126,27 @@ function answerOne(folder, method, where, body) {
     if (method === "GET" && /^actions\/jobs\/\d+$/.test(rest)) answer(200, { id: Number(rest.slice(13)), run_id: 900 });
     if (method === "GET" && rest.startsWith("actions/runs/900/jobs")) answer(200, { total_count: 3, jobs: [{ id: 11, conclusion: "failure" }, { id: 12, conclusion: "failure" }, { id: 13, conclusion: "success" }] });
     if (method === "GET" && /^actions\/jobs\/\d+\/logs$/.test(rest)) answer(200, "one\ntwo\nthree\n");
+    // `patch` of a pull request in the state is its whole diff.
+    const patch = method === "GET" && accept.includes("application/vnd.github.diff") && find(id, rest.match(/^pulls\/(\d+)$/)?.[1])?.patch;
+    if (patch) answer(200, patch);
+    if (method === "GET" && rest.startsWith("stacks?pull_request=")) {
+      const number = Number(rest.slice(20));
+      const one = (state.stacks ?? []).find((x) => x.repository === id && x.pulls.includes(number));
+      const layer = (p) => ({ number: p.number, title: p.title, draft: p.isDraft, state: p.state === "OPEN" ? "open" : "closed", merged_at: p.mergedAt, head: { ref: p.headRefName, sha: p.headRefOid } });
+      answer(200, one ? [{ id: 70 + one.number, number: one.number, url: `https://api.github.com/repos/${id}/stacks/${one.number}`, html_url: `https://github.com/${id}/stacks/${one.number}`, base: { ref: one.base }, pull_requests: one.pulls.map((n) => layer(find(id, n))) }] : []);
+    }
+    // `merges` in the state is how a merge goes on: the answer to the order, and then to each question.
+    if (/^pulls\/\d+\/merge-async(\/|$)/.test(rest) && (method === "PUT" || method === "GET")) {
+      const status = state.merges.shift();
+      save();
+      answer(method === "PUT" ? 202 : 200, { status, details: { uuid: "a/b", message: `It is ${status}.` } });
+    }
+    const [, reported, page] = (method === "GET" && rest.match(/^pulls\/(\d+)\/artifacts\?per_page=5&page=(\d+)/)) || [];
+    if (reported) {
+      const sha = new URLSearchParams(rest.split("?")[1]).get("commit_oid");
+      const all = (state.artifacts ?? []).filter((a) => a.pull === Number(reported) && (!sha || a.commit_oid === sha)).map(({ pull, ...a }) => a);
+      answer(200, all.slice(5 * (page - 1), 5 * page), all.length > 5 * page ? { Link: `<https://api.github.com/x?page=${Number(page) + 1}>; rel="next"` } : {});
+    }
     if (method === "GET" && rest.startsWith("actions/runs?")) {
       const ask = new URLSearchParams(rest.slice(13));
       const runs = (state.runs ?? []).filter((r) => r.repository === id && r.head_sha === ask.get("head_sha") && (!ask.get("branch") || r.head_branch === ask.get("branch")) && (!ask.get("status") || [r.status, r.conclusion].includes(ask.get("status"))));

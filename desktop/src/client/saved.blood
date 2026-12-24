@@ -1,0 +1,224 @@
+/// The machines this app knows, and the sessions it has with them. The list is a file; the
+/// sessions are in the Keychain on macOS, and in files only the user can read elsewhere.
+namespace t3desktop.client
+
+/// One machine as it is written down. `id` is what its server calls itself.
+@derive(Eq, Show)
+pub struct Saved {
+    pub id: str
+    /// The user's own name and icon for it, for a server that cannot keep them itself.
+    pub alias: str = ""
+    pub face: str = ""
+    /// What it said last.
+    pub name: str = ""
+    pub icon: str = ""
+    pub os: str = ""
+    pub version: str = ""
+    pub urls: Vec<str> = []
+    /// The address that worked last.
+    pub last: str = ""
+    /// The session was made over an encrypted connection, so it never goes out over a plain one.
+    pub sealed: bool = false
+}
+
+/// `local` is this computer's own server.
+@derive(Eq, Show)
+pub struct Roster { pub local: Option<Saved> = .None, pub machines: Vec<Saved> = [] }
+
+fn saved_json(s: Saved) -> str {
+    let urls: Vec<str> = []
+    for u in s.urls { urls.push(quoted(u)) }
+    let out = "{\"id\":${quoted(s.id)},\"alias\":${quoted(s.alias)},\"face\":${quoted(s.face)},\"name\":${quoted(s.name)},\"icon\":${quoted(s.icon)},\"os\":${quoted(s.os)}"
+    out.push(",\"version\":${quoted(s.version)},\"urls\":[${std.text.join(urls, ",")}],\"last\":${quoted(s.last)},\"sealed\":${s.sealed}}")
+    out
+}
+
+fn read_saved(c: std.json.Cursor) -> Saved fails { std.json.Bad } {
+    let s = Saved {
+        id: text(c, "id")?, alias: text(c, "alias")?, face: text(c, "face")?, name: text(c, "name")?, icon: text(c, "icon")?, os: text(c, "os")?
+        version: text(c, "version")?, last: text(c, "last")?, sealed: c.bool_or("sealed", false)?
+    }
+    if c.opt_field("urls")? is .Some(list) {
+        let items = list
+        while items.next_elem()? is .Some(u) {
+            let url = u.as_str()?
+            // Only what `Origin.parse` allows is ever dialed, whatever the file says.
+            let ok = try { Origin.parse(url)?.url() == url } catch { _ => false }
+            if ok { s.urls.push(url) }
+        }
+    }
+    s
+}
+
+pub fn Roster.text(c: Roster) -> str {
+    let list: Vec<str> = []
+    for m in c.machines { list.push(saved_json(m)) }
+    let local = if c.local is .Some(s) { ",\"local\":${saved_json(s)}" } else { "" }
+    "{\"version\":1$local,\"machines\":[${std.text.join(list, ",")}]}"
+}
+
+/// A damaged file loses only what cannot be read.
+pub fn Roster.read(raw: str) -> Roster {
+    let out = Roster {}
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        if c.opt_field("local")? is .Some(l) { let s = read_saved(l)?; if id_ok(s.id) { out.local = .Some(s) } }
+        if c.opt_field("machines")? is .Some(list) {
+            let items = list
+            while items.next_elem()? is .Some(m) {
+                let s = read_saved(m)?
+                if id_ok(s.id) && s.urls.len() > 0 && out.machines.find_index(|x| x.id == s.id) is .None { out.machines.push(s) }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    out
+}
+
+fn roster_file(paths: wire.Paths) -> str { std.path.join(paths.state_dir, "native-client-machines.json") }
+
+fn write_private(file: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = std.sys.AtomicFile.create(file, 0o600)?
+    try { out.write_all(std.bytes.of_str(body))? } catch { e => { out.abort(); fail e } }
+    out.commit()?
+}
+
+pub fn load_roster(paths: wire.Paths) -> Roster needs { std.sys.Fs } {
+    Roster.read(std.sys.Fs.read_text(roster_file(paths)) ?? return Roster {})
+}
+
+pub fn save_roster(paths: wire.Paths, c: Roster) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.state_dir)?
+    write_private(roster_file(paths), c.text())?
+}
+
+/// The user's Keychain. Its library binding in `ui.desktop` may not be called from a thread.
+pub shareable extern service SecretSys {
+    /// Copies the secret and returns its length, 0 when there is none.
+    fn copy(account: [u8], mut out: [u8]) -> u64 = "t3_shell_secret_read"
+    fn write(account: [u8], secret: [u8]) -> i32 = "t3_shell_secret_write"
+    fn delete(account: [u8]) -> i32 = "t3_shell_secret_delete"
+}
+
+pub shareable service Secrets {
+    fn read(account: str) -> Option<str>
+    fn write(account: str, secret: str) -> bool
+    fn delete(account: str)
+}
+
+pub layer Secrets.Keychain: Secrets needs { SecretSys } {
+    fn read(account: str) -> Option<str> {
+        let room: Vec<u8> = Vec.filled(8192, 0u8)
+        let n = SecretSys.copy(account, mut room)
+        if n == 0 { return .None }
+        .Some(std.text.from_utf8(room[..n].to_vec()) ?? return .None)
+    }
+    fn write(account: str, secret: str) -> bool { SecretSys.write(account, secret) != 0 }
+    fn delete(account: str) { let _ = SecretSys.delete(account) }
+}
+
+/// No Keychain at all, for a program that has no business with it.
+pub layer Secrets.Nowhere: Secrets {
+    fn read(_account: str) -> Option<str> { .None }
+    fn write(_account: str, _secret: str) -> bool { false }
+    fn delete(_account: str) {}
+}
+
+/// Where sessions are kept. Checks use `Files`, so that they never meet the user's Keychain.
+@derive(Copy, Eq, Show)
+pub enum Vault { Keychain, Files }
+
+fn vault_file(paths: wire.Paths, id: str) -> str { std.path.join(std.path.join(paths.state_dir, "native-client-sessions"), id) }
+
+/// Two T3 homes may each have a session with the same machine.
+fn account(paths: wire.Paths, id: str) -> str { "$id ${paths.state_dir}" }
+
+pub fn Vault.load(v: Vault, paths: wire.Paths, id: str) -> Option<Credential> needs { std.sys.Fs, Secrets } {
+    if !id_ok(id) { return .None }
+    match v {
+        .Files => Credential.read(std.sys.Fs.read_text(vault_file(paths, id)) ?? return .None)
+        .Keychain => Credential.read(Secrets.read(account(paths, id)) ?? return .None)
+    }
+}
+
+/// False when it could not be kept: the machine then asks to sign in again after a restart.
+pub fn Vault.save(v: Vault, paths: wire.Paths, id: str, c: Credential) -> bool needs { std.sys.Fs, Secrets } {
+    if !id_ok(id) { return false }
+    let body = c.text()
+    match v {
+        .Files => try { std.sys.Fs.make_dir_all(std.path.join(paths.state_dir, "native-client-sessions"))?; write_private(vault_file(paths, id), body)?; true } catch { _ => false }
+        .Keychain => Secrets.write(account(paths, id), body)
+    }
+}
+
+pub fn Vault.forget(v: Vault, paths: wire.Paths, id: str) needs { std.sys.Fs, Secrets } {
+    if !id_ok(id) { return }
+    match v {
+        .Files => { let _ = try { std.sys.Fs.remove(vault_file(paths, id))?; true } catch { _ => false } }
+        .Keychain => Secrets.delete(account(paths, id))
+    }
+}
+
+fn nearness(url: str) -> u64 { let o = Origin.parse(url) ?? return 9; match o.reach() { .Computer => 0, .Network => 1, .Tailnet => 2, .Internet => 3 } }
+
+/// Whether the session may go out on this address.
+pub fn Saved.may_use(s: Saved, url: str) -> bool { !s.sealed || url.starts_with("https://") }
+
+/// The nearest first.
+pub fn Saved.sorted(s: Saved) -> Vec<str> {
+    let out = s.urls.clone()
+    out.sort_by { x, y => let (l, r) = (nearness(x), nearness(y)); if l < r { .Less } else if l > r { .Greater } else { .Equal } }
+    out
+}
+
+/// The addresses to try, in order: the one that worked last, then the nearest.
+pub fn Saved.plan(s: Saved) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.urls.contains(s.last) && s.may_use(s.last) { out.push(s.last.clone()) }
+    for u in s.sorted() { if u != s.last && s.may_use(u) { out.push(u.clone()) } }
+    out
+}
+
+/// The addresses nearer than the one in use, to move to once they answer.
+pub fn Saved.nearer(s: Saved, using: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in s.sorted() { if nearness(u) < nearness(using) && s.may_use(u) { out.push(u.clone()) } }
+    out
+}
+
+test "the last address that worked is tried first, then the nearest" {
+    let s = Saved { id: "a", urls: ["https://a.example", "http://192.168.1.2:3773", "https://a.b.ts.net"], last: "https://a.b.ts.net" }
+    assert s.plan() == ["https://a.b.ts.net", "http://192.168.1.2:3773", "https://a.example"]
+    assert s.nearer("https://a.example") == ["http://192.168.1.2:3773", "https://a.b.ts.net"]
+    assert s.nearer("http://192.168.1.2:3773").len() == 0
+}
+
+test "a session made over an encrypted connection never goes out over a plain one" {
+    let s = Saved { id: "a", urls: ["http://192.168.1.2:3773", "https://a.example"], last: "http://192.168.1.2:3773", sealed: true }
+    assert s.plan() == ["https://a.example"] && s.nearer("https://a.example").len() == 0
+}
+
+test "the list survives being written, and drops what must not be dialed" {
+    let m = Saved { id: "env-1", alias: "My \"box\"", face: "laptop", name: "box", icon: "server", os: "linux", version: "1", urls: ["https://a.example"], last: "https://a.example", sealed: true }
+    let c = Roster { local: .Some(Saved { id: "env-0", name: "here" }), machines: [m.clone()] }
+    assert Roster.read(c.text()) == c
+    assert Roster.read("{") == Roster {}
+    let raw = "{\"machines\":[{\"id\":\"a/b\",\"urls\":[\"https://a.example\"]},{\"id\":\"c\",\"urls\":[\"http://a.example\",\"https://user@x\"]},{\"id\":\"d\",\"urls\":[\"http://a.example\",\"https://d.example\"]},{\"id\":\"d\",\"urls\":[\"https://e.example\"]}]}"
+    let got = Roster.read(raw)
+    assert got.machines.len() == 1 && got.machines[0].id == "d" && got.machines[0].urls == ["https://d.example"]
+}
+
+test "sessions in files are private, and gone when forgotten" {
+    provide { std.sys.Host, Secrets.Nowhere } {
+        let dir = std.test.TempDir.with_prefix("vault")?
+        defer dir.close_quiet()
+        let paths = wire.Paths.under(dir.path())
+        assert Vault.Files.load(paths, "env-1") is .None
+        assert Vault.Files.save(paths, "env-1", .Bearer("abc"))
+        assert Vault.Files.load(paths, "env-1") is .Some(.Bearer("abc"))
+        assert std.sys.Fs.lstat(vault_file(paths, "env-1"))?.mode & 0o777 == 0o600
+        assert !Vault.Files.save(paths, "../x", .Bearer("abc"))
+        Vault.Files.forget(paths, "env-1")
+        assert Vault.Files.load(paths, "env-1") is .None
+    }
+}

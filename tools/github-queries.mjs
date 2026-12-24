@@ -6,9 +6,9 @@ import path from "node:path";
 const root = process.argv[2];
 if (!root) throw new Error("usage: node tools/github-queries.mjs T3CODE_CHECKOUT");
 const folder = path.join(root, "packages/source-control-github/src/server");
-const files = ["pullRequestReads", "pullRequestListings", "pullRequestBatches", "pullRequestReviews", "pullRequestMutations", "sourceControlProvider", "issues"];
+const files = ["pullRequestReads", "pullRequestListings", "pullRequestBatches", "pullRequestReviews", "pullRequestMutations", "sourceControlProvider", "stackActions", "issues"];
 // Bodies that several aliases of one request repeat, each with variables of its own.
-const batched = ["PullRequestSummaryWithStacks", "PullRequestStats", "PullRequestsByHead", "PullRequestWatchFingerprint", "IssueSearch", "IssueSearchWithStatus"];
+const batched = ["PullRequestSummaryWithStacks", "PullRequestStats", "PullRequestsByHead", "PullRequestWatchFingerprint", "PullRequestBranchAccess", "IssueSearch", "IssueSearchWithStatus"];
 
 const parts = new Map();
 for (const file of files) {

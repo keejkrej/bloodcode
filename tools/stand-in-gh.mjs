@@ -25,6 +25,8 @@ if (args[0] !== "api" || after("--hostname") !== "github.com" || !args.includes(
 }
 const input = args.includes("--input") ? fs.readFileSync(0, "utf8") : "";
 const where = args.includes("graphql") ? "graphql" : args[args.indexOf("--method") + 2];
-const { status, text } = respond(folder, args.includes("graphql") ? "POST" : after("--method") ?? "GET", where, input ? JSON.parse(input) : undefined);
-process.stdout.write(`HTTP/2.0 ${status} Stand-In\r\n${Object.entries(headers()).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n${text}`);
-process.exit(status < 300 ? 0 : 1);
+const accept = args.find((a) => a.startsWith("Accept: ")) ?? "";
+const { status, text, headers: more } = respond(folder, args.includes("graphql") ? "POST" : after("--method") ?? "GET", where, input ? JSON.parse(input) : undefined, accept);
+process.stdout.write(`HTTP/2.0 ${status} Stand-In\r\n${Object.entries({ ...headers(), ...more }).map(([k, v]) => `${k}: ${v}\r\n`).join("")}\r\n${text}`);
+// Not `exit`, which would cut a long answer off.
+process.exitCode = status < 300 ? 0 : 1;
