@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { twoColours } from "./test-server.mjs";
+import { boundedCall, twoColours } from "./test-server.mjs";
 import { exportLongDb, threadId } from "./long-database.mjs";
 
 export { threadId };
@@ -37,6 +37,25 @@ export function longHome(root, generating = false) {
   const providerInstances = { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: claude } } };
   const settings = { defaultRuntimeMode: "full-access", defaultThreadEnvMode: "local", environmentName: "Studio", providerInstances };
   return { root, repo, work, home, files, settings, extra };
+}
+
+// The socket can answer while the startup check still lists the stand-in as uninstalled.
+// A non-forced refresh waits for that check without starting another one.
+export async function readyLongProvider(server, work) {
+  const request = async (tag) => (await boundedCall(server.stream(tag, {}), 40000)).value;
+  const standIn = (snapshot) => {
+    const active = snapshot?.providers?.filter((p) => p.enabled !== false) ?? [];
+    const [p] = active;
+    assert(active.length === 1 && p.enabled === true && p.instanceId === "claudeAgent" && p.driver === "claudeAgent",
+      "expected only the long-thread stand-in to be enabled");
+    return p;
+  };
+  const config = await request("server.getConfig");
+  standIn(config);
+  assert(config.settings?.providerInstances?.claudeAgent?.config?.binaryPath === path.join(work, "claude"),
+    "expected the configured long-thread stand-in path");
+  const p = standIn(await request("server.refreshProviders"));
+  assert(p.installed === true && p.status === "ready" && p.version === "2.1.310", "the long-thread stand-in did not become ready");
 }
 
 // Export the synthetic records, redirect its one project to a fresh repository, and

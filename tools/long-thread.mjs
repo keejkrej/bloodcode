@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { longHome, threadId } from "./long-home.mjs";
+import { longHome, readyLongProvider, threadId } from "./long-home.mjs";
 import { exportLongDb, longImage } from "./long-database.mjs";
 import { finish, pause, startServer, until } from "./test-server.mjs";
 
@@ -35,6 +35,7 @@ try {
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
 
 async function makeThread() {
+  await readyLongProvider(server, work);
   const id = (() => { let n = 0; return () => `long-${++n}`; })();
   const order = async (command) => { const got = await server.call("orchestration.dispatchCommand", { commandId: id(), ...command }); if (got._tag !== "Success") throw new Error(JSON.stringify(got).slice(0, 600)); return got.value; };
   assert.equal((await server.call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Rewrite", workspaceRoot: repo }))._tag, "Success");

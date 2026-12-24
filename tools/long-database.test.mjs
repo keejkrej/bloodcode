@@ -6,6 +6,43 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { exportLongDb, longImage, threadId } from "./long-database.mjs";
+import { readyLongProvider } from "./long-home.mjs";
+
+const work = "work", binaryPath = path.join(work, "claude");
+const checking = { instanceId: "claudeAgent", driver: "claudeAgent", enabled: true, installed: false, status: "warning" };
+const ready = { ...checking, installed: true, status: "ready", version: "2.1.310" };
+function providerServer(refresh, binary = binaryPath, providers = [checking]) {
+  const settings = { providerInstances: { claudeAgent: { config: { binaryPath: binary } } } };
+  const calls = [];
+  return { calls, stream(tag, payload) {
+    calls.push([tag, payload]);
+    const value = tag === "server.getConfig" ? { settings, providers } : refresh;
+    return { tag, ended: Promise.resolve(value).then((value) => ({ _tag: "Success", value })) };
+  } };
+}
+
+test("the first delegation waits for the startup probe of the configured stand-in", async () => {
+  const probe = Promise.withResolvers();
+  const server = providerServer(probe.promise);
+  let done = false;
+  const waiting = readyLongProvider(server, work).then(() => { done = true; });
+  await new Promise(setImmediate);
+  const startedEarly = done;
+  probe.resolve({ providers: [ready] });
+  await waiting;
+  assert.deepEqual(server.calls, [["server.getConfig", {}], ["server.refreshProviders", {}]]);
+  assert.equal(startedEarly, false);
+});
+
+test("long-thread rejects unexpected providers before refresh and requires a ready stand-in afterwards", async () => {
+  for (const server of [providerServer(null, "another"), providerServer(null, binaryPath, [checking, { enabled: true }])]) {
+    await assert.rejects(readyLongProvider(server, work), /expected .*stand-in/);
+    assert.deepEqual(server.calls, [["server.getConfig", {}]]);
+  }
+  for (const p of [checking, { ...ready, version: "other" }, { ...ready, installed: false }, { ...ready, status: "error" }]) {
+    await assert.rejects(readyLongProvider(providerServer({ providers: [p] }), work), /stand-in did not become ready/);
+  }
+});
 
 test("a synthetic export has no sessions, grants, arbitrary attachments or source scripts", (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "long-export-")));
