@@ -157,11 +157,14 @@ static DWORD keep(void) {
     return st;
 }
 
+// A negative number for Windows' error. DPAPI's own, such as NTE_BAD_KEY_STATE, are negative already.
+static int32_t told(DWORD st) { return st & 0x80000000 ? (int32_t)st : -(int32_t)st; }
+
 // The length of the session with machine `id`, 0 when there is none, or Windows' error as a negative number.
 int64_t t3_shell_secret_read(const uint8_t *store, uint64_t store_len, const uint8_t *id, uint64_t id_len, int32_t ask_again, uint8_t *out, uint64_t cap) {
     (void)ask_again;
     AcquireSRWLockExclusive(&gate);
-    int64_t n = -(int64_t)open_store(store, store_len);
+    int64_t n = told(open_store(store, store_len));
     int i = n == 0 ? find(id, id_len) : -1;
     if (i >= 0 && held[i].len > cap) n = -ERROR_INSUFFICIENT_BUFFER;
     else if (i >= 0) { memcpy(out, held[i].what, held[i].len); n = held[i].len; }
@@ -186,5 +189,5 @@ int32_t t3_shell_secret_write(const uint8_t *store, uint64_t store_len, const ui
         if (st) while (count) forget(count - 1);
     }
     ReleaseSRWLockExclusive(&gate);
-    return -(int32_t)st;
+    return told(st);
 }
