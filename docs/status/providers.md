@@ -20,6 +20,8 @@ fresh test homes. Linux was not tried.
 | Written commit messages, and titles and bodies of pull requests | A stand-in for the CLIs that write them. When the text cannot be written, the action fails before it changes anything. |
 | Skills named in a message, and plain words around them | 40,008 made-up messages gave the same prompt parts as the original's code. |
 | A Claude model's options | A model runs with its own usual effort when none is chosen, and gets no option that it does not have. 2,560 choices equal the original's. |
+| Idle agents | A session without a turn closes after 30 minutes, but not while it has work that would end with it: a command or subagent in the background, a wake-up or a scheduled prompt of Claude's, or a program it started that listens on a port. That last one is looked at again each minute. A stand-in process with a short limit stayed exactly as long as its background command and its server ran; the messages are those the real Claude 2.1.357 sent. |
+| What a turn used (`turnTokenUsage`) | Models, tokens of turns with added messages, and what subagents used beside it. 400 made-up Claude turns give the same as the original's function. Codex's models follow its settings and reroutes, in tests. |
 | Codex replaced by another version while a session runs | Seen with a copy of the real program: the session says so and the next turn starts a new one. |
 | Stop, with agents that an agent started | They stop too. Replays and stand-ins only. |
 | Going back also puts the Git index back | Tests on local repositories, and orchestration's check against the official server's record. |
@@ -68,6 +70,11 @@ more places are for refreshing what was answered from memory, so nothing a perso
 `pullRequests.*` and `issues.*`. `check_logs`, `rerun_checks`, `diff`, `check_out`, `create_pull_request` and
 `set_watching` are there for the agent tools. All of them may wait for GitHub.
 
+**`pullRequests.rerunChecks` is ours**, not the original's. It takes `projectId`, `host`, `repository`, `number` and
+optionally `check`, a name; without it every failed check starts again. It answers `[{name, rerun, detail}]` and
+needs the scope of `pullRequests.runAction`. `capabilities.rerunChecks` in `pullRequests.detail` is true for who may
+write to the repository, and otherwise absent.
+
 ## Running the checks
 
 ```
@@ -114,6 +121,24 @@ prints faster, the middle is left out. There is no extra thread or process, and 
 read. Following ends with the command's result, the turn, the session or the server, after one last read. The
 layout is Claude Code's own and may change; then only the live output is missing.
 
+## One Codex process for each thread
+
+The official server runs all threads of an instance in one `codex app-server`; ours starts one for each. Measured
+on 2026-12-24 with Codex's real program, new threads and no turn (private memory, from `top`):
+
+| 20 threads | Codex | A small MCP server from the user's settings |
+| --- | --- | --- |
+| one process | 55 to 75 MB | 20 processes, 260 MB |
+| 20 processes | about 505 MB | 20 processes, 260 MB |
+
+So sharing saves about 430 MB, or 22 MB for each open thread. MCP servers cost the same, because Codex starts them
+for each thread anyway. Twenty processes were ready within half a second.
+
+It is not worth building now. An own process keeps a crash, a stop that hangs, a changed setting and the thread's
+own credential away from other threads. Twenty sessions are also open only when twenty threads were used within the
+last 30 minutes. The official server closes an idle session that can be resumed after 2 minutes; doing the same
+would save most of this memory with a change of one number. Not measured: threads with a long history.
+
 ## Different on purpose
 
 - `projects.readFile` refuses paths and links that lead out of the workspace. The original reads any file on the machine, so opening a file outside the project from a chat link fails here.
@@ -138,6 +163,7 @@ Providers:
 - Skills: a deleted worktree is not replaced by its project's folder, plugin names are compared without Unicode normalization, plugins named in Claude's `--settings` argument count for skills but not for commands, and the folder list is not sent along with the server's config.
 - Names: no context from a linked GitHub issue, no new title on request or for a fork, and no other provider when usage limits are reached. The guard does not watch the CLIs that make names; after a SIGKILL of the server they end by themselves.
 - A title given inside Claude with `/rename` does not become the thread's title. A command that Claude starts in the background has no live output, as in the original. Commands of its subagents are not shown at all, so they have none either.
+- On Windows, and on a Linux without `ps` and `lsof`, a server that an agent started does not keep its idle session open. A background command does.
 - Usage limits refresh only when providers are checked again, not after each turn.
 
 Git:
@@ -180,5 +206,6 @@ Files:
 - Private repositories, accounts with single sign-on, and a real rate limit.
 - A review guide by a real model, and the push of a rebased stack with the real sign-in of `gh`. The way that sign-in reaches Git was tried with a made-up `gh` and a local server.
 - Once, on a busy machine, the web client waited more than 20 seconds for a pull request. It never happened again, so the cause is not known. Since then every call has a time limit and refreshes have places of their own.
+- Once in seven runs, `tools/workspace-check.mjs` waited over two minutes for Claude's skills in one folder. The cause is not known, and it did not happen in 25 more runs. The server had no child, used no processor time and ended normally, so it was not a CLI or a file that hung. Ruled out: a message lost in the queues of the standard library (1.4 million round trips), or between socket and scan (7,200 requests with quick stand-ins, 800 with answers of 1.8 MB), a stray close of a descriptor (every `close` of four runs was watched), and a hanging `ps` in the check (3,500 calls under load). What remains is a socket that closed without the check noticing. The check now fails when its socket closes, and after 90 seconds says whether the server still answers, lists its children and saves a sample of its threads.
 - A fork with a real model. Both programs were real, the model was not.
 - Linux, and projects with very many files.
