@@ -44,6 +44,8 @@ const main = Effect.gen(function* () {
     signInFails: 0,
     relayStatus: 0,
     redirect: "",
+    // Takes requests and never answers.
+    hang: false,
     devicePending: 0,
     logHosts: false,
     // Changes members of the relay's own answers on paths that contain `on`.
@@ -227,6 +229,7 @@ const main = Effect.gen(function* () {
   const relay = NodeHttps.createServer(tls, async (request, response) => {
     const body = await readBody(request);
     const path = (request.url ?? "/").split("?")[0]!;
+    if (bend.hang) return log({ to: "relay", method: request.method, path, hangs: true });
     if (bend.redirect) {
       log({ to: "relay", method: request.method, path, status: 302 });
       response.writeHead(302, { location: bend.redirect });
