@@ -3,10 +3,11 @@ import { spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { check, finish, relay, root, start, stop, until } from "../../../relay/check/stand.mjs";
+import { check, finish, relay, root, signInService, start, stop, until } from "../../../relay/check/stand.mjs";
 
-const [binary, hub] = process.argv.slice(2).map((file) => fs.realpathSync(file));
-if (!binary || !hub) throw new Error("Usage: node server/src/way/check.mjs BLOODCODE RELAY");
+const withFeed = process.argv.includes("--feed");
+const [binary, hub] = process.argv.slice(2, 4).map((file) => fs.realpathSync(file));
+if (!binary || !hub) throw new Error("Usage: node server/src/way/check.mjs BLOODCODE RELAY [--feed]");
 const home = path.join(root, "owner");
 const base = path.join(home, ".bloodcode");
 const official = path.join(root, "separate");
@@ -45,7 +46,7 @@ async function serve() {
   return { child, origin: ready };
 }
 
-check("the old hosted sign-in is unavailable", run("connect", "status").status !== 0 && run("up", "--connect").status !== 0);
+check("the old hosted sign-in is unavailable", run("connect", "status").status !== 0 && !run("up", "--help").stdout.includes("--connect"));
 const prepared = json("prepare").key;
 const seed = fs.readFileSync(keyFile);
 check("prepare returns a stable public identity, keeping the seed private",
@@ -53,12 +54,17 @@ check("prepare returns a stable public identity, keeping the seed private",
   && seed.toString("hex") !== prepared && (process.platform === "win32" || (fs.statSync(keyFile).mode & 0o077) === 0));
 check("prepare does not initialize a server", !["settings.json", "statev2.sqlite", "environment-id"].some((n) => fs.existsSync(path.join(state, n))));
 check("relay administration requires a live local server", run("relay", "status").status !== 0);
-const r = await relay(hub, null, { key: key(), env: {
+const app = withFeed ? await signInService() : null;
+const r = await relay(hub, app, { key: app ? undefined : key(), env: {
   RELAY_SESSION_SECRET: key(), RELAY_MACHINES: JSON.stringify([{ name: "Office", key: prepared }]),
 } });
 if (r.origin !== "http://connect.localhost:" + r.port) throw new Error("Expected loopback relay");
 let server = await serve();
 check("a new server has no relay", json("status").state === "off");
+const pending = run("auth", "pairing", "list", "--json");
+check("unattended startup neither prints nor creates a pairing credential",
+  pending.status === 0 && JSON.parse(pending.stdout).length === 0
+  && !/token:|token=|pairing ?url:|app link:/i.test(server.child.said));
 const readOnly = run("auth", "session", "issue", "--scope", "relay:read", "--token-only");
 if (readOnly.status !== 0 || !readOnly.stdout.trim()) throw new Error("Could not issue a read-only test session");
 const headers = { authorization: "Bearer " + readOnly.stdout.trim(), "content-type": "application/json" };
@@ -76,6 +82,10 @@ check("an unregistered key is refused without an interactive fallback",
 await stop(other.child);
 const joined = json("join", r.origin, "--name", "Office");
 check("the server attaches to its registered relay", joined.state === "online" && joined.relay === r.origin && joined.name === "Office");
+if (withFeed) {
+  const { activity } = await import("./activity.mjs");
+  await activity(r, path.join(state, "statev2.sqlite"));
+}
 const disk = fs.readFileSync(linkFile, "utf8");
 check("status, pinned link and output contain no secret key", ![disk, JSON.stringify(joined), server.child.said].some((s) => s.includes(seed.toString("hex"))) && JSON.parse(disk).link.seed === "");
 await stop(server.child);
