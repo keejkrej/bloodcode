@@ -3,15 +3,17 @@ namespace t3.orch
 // Keep every step at the same instant, including a stop and the retry that follows it.
 priv const SETUP_MS: i64 = 1800000000000
 
-priv fn launch_setup(db: sqlite.Db, folder: str) -> Preparation needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
+priv fn launch_setup(db: sqlite.Db, folder: str, initial: bool = true) -> Preparation needs { sqlite.Raw, std.sys.Random, std.sys.Fs } fails { ReadError } {
     let project = J.stored(r#"{"type":"project.create","commandId":"project","projectId":"p","title":"p"}"#)
     project.set("workspaceRoot", .Str(folder.clone()))
     let _ = mutate_project(db, Setup {}, project, SETUP_MS)
-    let launch = launch_thread(db, Setup {}, J.stored(r#"{
+    let request = J.stored(r#"{
         "commandId":"launch","projectId":"p","threadId":"t","title":"Setup","runtimeMode":"approval-required",
         "modelSelection":{"instanceId":"codex","model":"original"},"workspaceStrategy":{"type":"worktree","baseRef":"main"},
         "initialMessage":{"messageId":"first","text":"start","attachments":[]}
-    }"#), SETUP_MS)
+    }"#)
+    if !initial { request.remove("initialMessage") }
+    let launch = launch_thread(db, Setup {}, request, SETUP_MS)
     if launch.reply is .Fail(e) { fail ReadError.Store { message: e.clone() } }
     assert launch.tx.provider.is_empty() && launch.tx.preparations.len() == 1
     launch.tx.preparations[0].clone()
@@ -28,6 +30,77 @@ priv fn retry_setup(db: sqlite.Db, old: Preparation) -> Preparation needs { sqli
         ("threadId", .Str(old.thread.clone())), ("runId", .Str(old.run.clone()))]))?
     assert tx.provider.is_empty() && tx.preparations.len() == 1 && tx.preparations[0].run == old.run
     tx.preparations[0].clone()
+}
+
+test "cancelled checkout rejects a message waiting for a worktree without an initial run" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("cancel-checkout")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        std.sys.Fs.write_atomic(paths.settings, r#"{"providers":{"codex":{"enabled":false},"claudeAgent":{"enabled":false}}}"#)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        // The engine handles the parked call and Freed normally. No provider or checkout worker runs.
+        let mail = std.sync.Channel.unbounded<Mail>()
+        defer std.sync.Channel.release(move mail)
+        let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+        defer std.sync.Channel.release(move frames)
+        let commands = std.sync.Channel.unbounded<t3.core.ProviderCommand>()
+        defer std.sync.Channel.release(move commands)
+        let chores = std.sync.Channel.unbounded<Job>()
+        defer std.sync.Channel.release(move chores)
+        let errands = std.sync.Channel.unbounded<Errand>()
+        defer std.sync.Channel.release(move errands)
+        let wiring = t3.provider.Wiring.open()?
+        defer t3.provider.Wiring.release(move wiring)
+        let around = t3.provider.Surroundings { vars: [], user_home: paths.base_dir.clone(), path: "" }
+        let k = Bench { door: Orchestration.open(paths.db, paths.settings, mail, frames)?, home: paths.base_dir.clone(), shell: "", vars: [],
+            w: t3.provider.Workspace.new(wiring, paths.base_dir, paths.base_dir, paths.db, around, .None) }
+        defer {
+            let Bench { door, w, .. } = move k
+            Orchestration.release(move door)
+            t3.provider.Workspace.release(move w)
+        }
+        let ways = Ways { clients: frames.sink(), providers: commands.sink(), chores: chores.sink(), errands: errands.sink(), board: k.door.board.share() }
+        defer Ways.release(move ways)
+        let p = launch_setup(db, paths.base_dir, false)?
+        assert p.run.is_empty() && p.holds()
+        let ticket = ways.board.enlist(p.command, p.thread, p.run, p.holds(), p.alone) ?? 0
+        let .Some(site) = survey(k, p)? else { assert false; return }
+        site.tracked = true
+        ways.board.begin(p.thread, .Null, .Str("main"), "checkout", "attempt", iso(SETUP_MS))
+        let send = J.stored(r#"{"type":"message.dispatch","commandId":"send","threadId":"t","messageId":"m","text":"go",
+            "attachments":[],"createdBy":"user","creationSource":"web","dispatchMode":{"type":"queue_after_active"}}"#)
+        assert ticket > 0 && gate_of(db, ways.board, send) is .Wait
+        scope {
+            let engine = fork { (try run_orchestration(k.door, Setup {}, mail, ways)) is .Ok(_) }
+            let _ = k.door.mail.send(.Call { tag: "orchestration.dispatchCommand", payload: send.text(), to: t3.core.Target { conn: 1, request: "waiting" } })
+            // A synchronous command behind the call confirms it reached the engine before cancellation.
+            let seen = k.door.ask(INSIDER, r#"{"type":"thread.visit","commandId":"seen","threadId":"t","visitedAt":"2026-01-01T00:00:00.000Z"}"#)
+            let waiting = frames.try_recv() is .Err(_)
+            settle(k, ticket, p, mut site, .Err(.Stopped))
+            k.door.stop()
+            let ok = engine.join_ok()
+            assert ok && seen is .Value(_) && waiting
+        }
+        assert frames.try_recv() is .Ok(frame) && frame.to.request == "waiting" && frame.text.contains("Worktree setup cancelled")
+        assert commands.try_recv() is .Err(_) && chores.try_recv() is .Err(_) && records(db, "runs", "t", "1", [])?.is_empty()
+        ways.board.watch("t", t3.core.Target { conn: 1, request: "state" })
+        assert frames.try_recv() is .Ok(state) && state.text.contains(r#""phase":"cancelled""#) && state.text.contains(r#""error":null"#)
+        // Resuming the empty launch allows the message only in the new worktree.
+        let next = launch_setup(db, paths.base_dir, false)?
+        let again = ways.board.enlist(next.command, next.thread, next.run, next.holds(), next.alone) ?? 0
+        assert again > ticket && ways.board.folder_failure("t").is_none() && gate_of(db, ways.board, send) is .Wait
+        let folder = t3.platform.join(paths.base_dir, "checkout")
+        std.sys.Fs.make_dir_all(folder)?
+        let _ = setup_command(db, step(next, "workspace", "thread.metadata.update", [("worktreePath", .Str(folder.clone())), ("branch", .Str("topic"))]))?
+        ways.board.let_go(again)
+        ways.board.leave(again)
+        assert gate_of(db, ways.board, send) is .Open
+        let tx = setup_command(db, send)?
+        assert tx.provider.len() == 1 && (if tx.provider[0] is .StartTurn(turn) { turn.cwd == folder && turn.runtime_mode == "approval-required" } else { false })
+    }
 }
 
 test "workspace retry rejects progress, release and failure from stopped preparations" {
