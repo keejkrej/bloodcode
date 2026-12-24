@@ -35,6 +35,15 @@ try {
   blocked(["relay", "prepare", "--base-dir", ambiguous]);
   blocked(["serve"], ambiguous);
   assert.equal(existsSync(join(root, ".t3")), false);
+  // In the opposite direction, a lexical creator would write under our T3 test home.
+  const exit = join(user, "redirect");
+  const away = join(root, "away");
+  mkdirSync(away, { mode: 0o700 });
+  link(away, exit);
+  const intoT3 = [exit, "..", ".t3", "new"].join(sep);
+  blocked(["relay", "prepare", "--base-dir", intoT3]);
+  blocked(["__service-launcher"], intoT3);
+  assert.equal(existsSync(join(root, ".t3")), false);
   assert.deepEqual(readdirSync(theirs), ["userdata"]);
   link(theirs, ours);
   for (const command of [["serve"], ["status"], ["doctor"], ["pair"], ["relay", "prepare"]]) blocked(command);
@@ -47,10 +56,15 @@ try {
   unlinkSync(state);
   mkdirSync(join(state, "secrets"), { recursive: true, mode: 0o700 });
   mkdirSync(join(state, "logs"), { mode: 0o700 });
+  const terminals = join(state, "logs", "terminals");
+  link(data, terminals);
+  blocked(["relay", "prepare"]);
+  unlinkSync(terminals);
+  mkdirSync(terminals, { mode: 0o700 });
   const runtime = join(ours, "runtime");
   mkdirSync(runtime, { mode: 0o700 });
   if (process.platform !== "win32") {
-    for (const dir of [ours, state, join(state, "secrets"), runtime]) {
+    for (const dir of [ours, state, join(state, "secrets"), terminals, runtime]) {
       for (const mode of [0o720, 0o702]) {
         chmodSync(dir, mode);
         blocked(["relay", "prepare"]);
@@ -65,7 +79,7 @@ try {
     "statev2.sqlite", "statev2.sqlite-wal", "statev2.sqlite-shm", "statev2.sqlite-journal",
     "server-owner.sqlite", "secrets/server-signing-key.bin", "../runtime/.restart-pending",
     "secrets/bloodcode-machine-key.bin", "secrets/bloodcode-relay-link.bin",
-    "logs/boot-service.log", "logs/boot-service.log.1",
+    "logs/boot-service.log", "logs/boot-service.log.1", "logs/terminals/terminal_test.log", "logs/terminals/terminal_test.LOG",
   ]) {
     const path = join(state, file);
     if (process.platform === "win32") link(data, path);
@@ -76,14 +90,16 @@ try {
     unlinkSync(path);
     linkSync(outside, path);
     blocked(["relay", "prepare"]);
-    blocked(["__service-launcher"]);
+    blocked(["__service-launcher"], ours);
     assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
     unlinkSync(path);
   }
-  const dynamic = join(state, "secrets", "synthetic-provider.bin");
-  linkSync(outside, dynamic);
-  blocked(["relay", "prepare"]);
-  unlinkSync(dynamic);
+  for (const suffix of ["bin", "BIN", "Bin"]) {
+    const dynamic = join(state, "secrets", "synthetic-provider." + suffix);
+    linkSync(outside, dynamic);
+    blocked(["relay", "prepare"]);
+    unlinkSync(dynamic);
+  }
   rmSync(ours, { recursive: true });
   const result = run(["relay", "prepare", "--json"]);
   assert.equal(result.status, 0, "preparation in a linked user folder failed");

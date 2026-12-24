@@ -12,7 +12,12 @@ dest="$base/bin"
 marker='.bloodcode-server-v1'
 [ ! -L "$base" ] && [ ! -L "$dest" ] || fail "refusing a linked installation directory"
 if [ ! -d "$base" ]; then mkdir -m 700 "$base"; fi
-[ -O "$base" ] || fail "the home belongs to another user"
+for dir in "$base" "$dest" "$base/runtime" "$base/userdata" "$base/userdata/secrets"; do
+  [ -e "$dir" ] || [ -L "$dir" ] || continue
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || fail "expected an unlinked, user-owned Bloodcode directory"
+  shared=$(find "$dir" -prune \( -perm -020 -o -perm -002 \) -print)
+  [ -z "$shared" ] || fail "refusing shared write access to Bloodcode directories"
+done
 [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -d "$payload" ] && [ ! -L "$payload" ] || fail "incomplete archive"
 [ -z "$(find "$payload" ! -type d ! -type f -print)" ] || fail "unexpected links or special files in the package"
 if command -v sha256sum >/dev/null; then hash() { sha256sum <"$1"; }

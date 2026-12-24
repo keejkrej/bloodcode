@@ -153,10 +153,22 @@ try {
   const stopped = new Promise((done) => again.on("exit", (code) => (mine.delete(again), done(code))));
   check("Bloodcode reopens without T3 Code", (await until(() => about(OURS)))?.environmentId === own.environmentId);
   check("later edits survive a restart", read("settings.json").defaultAppearance === "light");
-  const run = (...words) => { const r = spawnSync(ours, words, { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 }); return `${r.stdout}${r.stderr}`; };
-  const spoken = run("status") + run("doctor");
-  check("`status` and `doctor` do not speak of T3 Code's home", !spoken.includes(theirs) && spoken.includes("Nothing to repair"), spoken);
-  run("pair", "--json"); run("auth", "session", "list"); run("project", "add", join(work, "nothing"));
+  // Keep command output private. A failure report must never print the pairing URL
+  // or a session credential, and a spawn error or timeout is not a CLI refusal.
+  const run = (words, refusal) => {
+    const r = spawnSync(ours, words, { cwd: repo, env: env2, encoding: "utf8", timeout: 20000 });
+    const expected = refusal ? 1 : 0;
+    if (r.error || r.signal || r.status !== expected || (refusal && !r.stderr.includes(refusal))) {
+      throw new Error(`unexpected result from ${words[0]} (expected exit ${expected}, got ${r.error?.code ?? r.signal ?? r.status})`);
+    }
+    return r.stdout + r.stderr;
+  };
+  const spoken = run(["status"]) + run(["doctor"]);
+  check("`status` and `doctor` do not speak of T3 Code's home", !spoken.includes(theirs) && spoken.includes("Nothing to repair"));
+  run(["pair", "--json"], "Unrecognized flag: --json");
+  check("pair produces a local link", run(["pair"]).includes("App link: bloodcode://"));
+  run(["auth", "session", "list"]);
+  run(["project", "add", join(work, "nothing")], "Workspace root does not exist:");
   again.kill("SIGTERM");
   check("Bloodcode ends when asked", (await Promise.race([stopped, sleep(25000)])) === 0 && await isFree(OURS));
   check("closed, T3 Code's home has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
