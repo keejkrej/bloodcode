@@ -15,12 +15,15 @@ class Trouble extends Error { constructor(why, refused = false) { super(why); th
 // ---- keeping them
 
 const wait = (r) => new Promise((ok, no) => { r.onsuccess = () => ok(r.result); r.onerror = () => no(r.error) })
-let base = null
-/** The browser's database; it is the only place that can hold a key without showing it. */
-async function sessions(mode) {
-  base ??= (() => { const r = indexedDB.open("t3code-machines", 1); r.onupgradeneeded = () => r.result.createObjectStore("sessions"); return wait(r) })()
-  try { return (await base).transaction("sessions", mode).objectStore("sessions") } catch (e) { base = null; throw e }
+const bases = {}
+/** A store in the browser's database, which is the only place that can hold a key without showing it.
+    Each has a database of its own: a new store in a shared one would wait for every older tab to close. */
+async function store(base, name, mode) {
+  bases[base] ??= (() => { const r = indexedDB.open(base, 1); r.onupgradeneeded = () => r.result.createObjectStore(name); return wait(r) })()
+  try { return (await bases[base]).transaction(name, mode).objectStore(name) } catch (e) { delete bases[base]; throw e }
 }
+const sessions = (mode) => store("t3code-machines", "sessions", mode)
+const threads = (mode) => store("t3code-threads", "threads", mode)
 async function load(id) {
   const tab = sessionStorage.getItem(TAB + id)
   if (tab) return { token: tab }
@@ -28,8 +31,20 @@ async function load(id) {
 }
 export async function forget(id) {
   sessionStorage.removeItem(TAB + id)
-  try { await wait((await sessions("readwrite")).delete(id)) } catch {}
+  for (const kept of [sessions, threads]) try { await wait((await kept("readwrite")).delete(id)) } catch {}
 }
+
+/** Keeps the names of a machine's threads for as long as the browser keeps its session. One for this
+    tab only leaves nothing behind, and another tab may be taking the machine off its list just now. */
+export async function keepThreads(id, text) {
+  const stays = async () => (await wait((await sessions("readonly")).count(id))) > 0
+  try {
+    if (!await stays()) return
+    await wait((await threads("readwrite")).put(text, id))
+    if (!await stays()) await wait((await threads("readwrite")).delete(id))
+  } catch {}
+}
+export const threadsOf = async (id) => (await wait((await threads("readonly")).get(id))) ?? ""
 
 // ---- asking
 
@@ -99,8 +114,8 @@ export async function enlist(url, id, code, bound) {
   try {
     got = await trade(url, { subject_token: code, subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", client_label: "T3 Code in a browser", client_device_type: "unknown" }, s)
   } catch (e) { throw e.refused ? new Trouble("The machine did not accept this code. Codes work once and end after a few minutes: make a new one there.", true) : e }
+  if (got.key) try { await wait((await sessions("readwrite")).put(got, id)); sessionStorage.removeItem(TAB + id); return } catch { throw new Trouble("This browser does not let the page keep a session, so the machine cannot be added.") }
   await forget(id)
-  if (got.key) try { await wait((await sessions("readwrite")).put(got, id)); return } catch { throw new Trouble("This browser does not let the page keep a session, so the machine cannot be added.") }
   sessionStorage.setItem(TAB + id, got.token)
 }
 
