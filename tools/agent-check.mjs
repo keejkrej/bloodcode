@@ -2,7 +2,8 @@
 //
 //   node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 //
-// Steps: command decline stop resume steer question image live-output. The last one also gives the
+// Steps: command decline stop resume steer question image live-output tools. In `tools` the agent may
+// call one of T3 Code's own tools, which only reads, and nothing else. `live-output` also gives the
 // thread a new title meanwhile, and looks for it in the provider's own record. Without a list the first four run, one short turn each
 // on a cheap model. The home and the repository are temporary. The providers keep a transcript of
 // each conversation as they always do.
@@ -82,6 +83,8 @@ const isFor = (item, command) => {
   const [line, ...rest] = (item.prompt ?? "").split("\n");
   return bare(line) === command && rest.every((l) => l === `cwd ${place.repo}`);
 };
+/** Whether an item is a call of this tool of T3 Code's own server. */
+const isTool = (item, tool) => new RegExp(`^(mcp__t3-code__|t3-code\\.)${tool}$`).test(item.toolName ?? "");
 const talk = new Set(["user_message", "assistant_message", "reasoning", "approval_request", "checkpoint", "system_notice", "error", "run_interrupt_request", "run_interrupt_result"]);
 const over = ["completed", "failed", "interrupted", "cancelled"];
 let ids = 0;
@@ -98,7 +101,7 @@ const message = (threadId, name, text, dispatchMode, attachments = []) => {
  * Sends a message and follows the turn to its end. `command` is the only one that may be asked for,
  * and `decision` its answer. `answer` replies to a question. `during` sees each state.
  */
-async function turn(name, text, { threadId = name, command, decision = "decline", answer, attachments, during } = {}) {
+async function turn(name, text, { threadId = name, command, tool, decision = "decline", answer, attachments, during } = {}) {
   const read = async () => (await server.call("orchestration.getThreadProjection", { threadId })).value;
   const before = new Set((await read()).runs.map((run) => run.id));
   const from = Date.now();
@@ -132,6 +135,8 @@ async function turn(name, text, { threadId = name, command, decision = "decline"
       } else if (isFor(item, command)) {
         // Codex asks twice: its sandbox stops the approved command, and it asks to run it without one.
         await send({ ...reply, decision: ++asked <= 2 ? decision : "decline" });
+      } else if (tool && item.type === "approval_request" && item.requestKind !== "command" && item.requestKind !== "file-change" && /t3-code/.test(item.prompt ?? "") && new RegExp(`\\b${tool}\\b`).test(item.prompt ?? "")) {
+        await send({ ...reply, decision: ++asked <= 1 ? "accept" : "decline" });
       } else {
         if (item.type === "approval_request") await send({ ...reply, decision: "decline" });
         await wander(`it asked for ${item.requestKind ?? item.type}: ${JSON.stringify(item.prompt ?? "").slice(0, 200)}`);
@@ -140,7 +145,9 @@ async function turn(name, text, { threadId = name, command, decision = "decline"
     for (const item of items) {
       if (talk.has(item.type) || (item.type === "user_input_request" && answer)) continue;
       if (item.type === "command_execution" && command && bare(item.input) === command) continue;
-      await wander(`it used ${item.type}: ${JSON.stringify(item.input ?? item.title ?? "").slice(0, 200)}`);
+      // Claude Code first looks up what a tool takes.
+      if (tool && item.type === "dynamic_tool" && (isTool(item, tool) || /^(ToolSearch|tool_search)$/.test(item.toolName))) continue;
+      await wander(`it used ${item.type} ${item.toolName ?? ""}: ${JSON.stringify(item.input ?? item.title ?? "").slice(0, 200)}`);
     }
     if (!elsewhere) await during?.(run, state);
     return !busy && over.includes(run.status) && fresh.every((r) => over.includes(r.status));
@@ -263,6 +270,16 @@ const parts = {
     check(`${name}: its end shows all of it`, last?.running === false && /line 1[^]*line 6/.test(last.text), last);
     check(`${name}: the provider has the new title`, renamed?._tag === "Success" && (await until(() => titleOf(name, native) === title, 5000)), { native, renamed, title: titleOf(name, native) });
   },
+  /** The agent finds T3 Code's own tools, and one of them answers. */
+  async tools(name) {
+    const id = `${name}-tools`;
+    await thread(id, name);
+    const seen = await turn(name, "Call the tool t3_project_list of the MCP server t3-code once, with no arguments, and then say the title of the one project it lists. If you do not see it at once, it is among your deferred or code mode tools under that exact name. Call no other tool, run no command, and look at no notes or files.", { threadId: id, tool: "t3_project_list" });
+    // The project's title is nowhere in the prompt, so only the tool can have told it.
+    const calls = seen.items?.filter((item) => isTool(item, "t3_project_list")) ?? [];
+    const what = `${name}: it calls one of T3 Code's own tools`;
+    if (usable(what, seen, calls.length > 0)) check(what, seen.status === "completed" && calls.some((c) => c.status === "completed") && /\bCheck\b/.test(seen.said), seen);
+  },
   /** A question of the agent waits for an answer, and the agent gets it. */
   async question(name) {
     const id = `${name}-question`;
@@ -285,7 +302,7 @@ const parts = {
     check(what, seen.status === "completed" && drink.test(last) && !other.test(last), { picked, last, ...seen });
   },
 };
-for (const step of ["command", "decline", "stop", "steer", "image", "question", "live-output"]) {
+for (const step of ["command", "decline", "stop", "steer", "image", "question", "live-output", "tools"]) {
   if (steps.has(step)) await Promise.all(names.map((name) => parts[step](name)));
 }
 
