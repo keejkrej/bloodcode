@@ -175,3 +175,46 @@ export async function approve(browser, r, code, answer = "yes") {
   return { seen, done };
 }
 export const online = (connector) => until(() => connector.child.said.match(/Online at (\S+)/)?.[1]);
+
+/** Starts a server that works on a fresh home and never on the user's. */
+export async function server(program, home, { client } = {}) {
+  const port = await freePort();
+  fs.mkdirSync(home, { recursive: true });
+  const child = start(program, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser"], { T3CODE_HOME: home, ...(client && { T3CODE_CLIENT_DIR: client }) });
+  if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(() => true, () => false), 40000))) throw new Error(`the t3 server did not start: ${child.said}`);
+  return { child, port, home };
+}
+
+/** A Chrome without a window, with its own profile, that can reach nothing but this machine. */
+export async function chrome() {
+  const port = await freePort();
+  const child = start("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+    "--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${path.join(root, "chrome")}`, "--no-first-run", "--no-default-browser-check", "--use-mock-keychain", "--password-store=basic",
+    "--disable-background-networking", "--disable-component-update", "--disable-sync", "--mute-audio", "--window-size=1280,900", "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE localhost , EXCLUDE *.localhost , EXCLUDE 127.0.0.1", "about:blank",
+  ]);
+  if (!(await until(() => fetch(`http://127.0.0.1:${port}/json/version`).then((r) => r.ok, () => false), 30000))) throw new Error("Chrome did not start");
+  const tab = async () => {
+    const info = await (await fetch(`http://127.0.0.1:${port}/json/new?about:blank`, { method: "PUT" })).json();
+    const socket = new WebSocket(info.webSocketDebuggerUrl);
+    await new Promise((ok, no) => { socket.onopen = ok; socket.onerror = no; });
+    const waiting = new Map();
+    const t = { log: [], asked: [], violations: [] };
+    let ids = 0;
+    socket.onmessage = ({ data }) => {
+      const m = JSON.parse(data);
+      if (m.id) return waiting.get(m.id)?.(m);
+      if (m.method === "Network.requestWillBeSent") t.asked.push(m.params.request.url);
+      if (m.method === "Runtime.consoleAPICalled" || m.method === "Log.entryAdded") t.log.push(m.params.entry?.text ?? m.params.args.map((a) => a.value ?? a.description).join(" "));
+    };
+    t.send = (method, params = {}) => new Promise((done, no) => { const id = ++ids; waiting.set(id, (m) => (m.error ? no(new Error(`${method}: ${m.error.message}`)) : done(m.result))); socket.send(JSON.stringify({ id, method, params })); });
+    t.run = async (code) => { const r = await t.send("Runtime.evaluate", { expression: code, awaitPromise: true, returnByValue: true, userGesture: true }); if (r.exceptionDetails) throw new Error(r.exceptionDetails.exception?.description ?? r.exceptionDetails.text); return r.result.value; };
+    t.go = async (url) => { await t.send("Page.navigate", { url }); };
+    t.text = () => t.run("document.body ? document.body.innerText : ''").catch(() => "");
+    t.sees = (what, ms = 20000) => until(async () => { const x = await t.text(); return (what instanceof RegExp ? what.test(x) : x.includes(what)) && x; }, ms);
+    t.click = (what) => t.run(`(() => { const all = [...document.querySelectorAll("button, a, [role=button]")].filter((e) => e.offsetParent !== null && e.innerText.trim() === ${JSON.stringify(what)}); if (!all[0]) return false; all[0].click(); return true; })()`);
+    t.picture = async (file) => fs.writeFileSync(file, Buffer.from((await t.send("Page.captureScreenshot", { format: "png" })).data, "base64"));
+    for (const d of ["Page", "Network", "Runtime", "Log"]) await t.send(`${d}.enable`);
+    return t;
+  };
+  return { child, tab };
+}
