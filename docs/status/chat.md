@@ -58,6 +58,7 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | --- | --- |
 | New thread with the caret in the composer, typing, model menu by keyboard, send, answer, idle again | Real window, official server, Claude Haiku |
 | Supervised mode: approval card, Approve clicked, the command ran and wrote its file | Real window, official server |
+| After reconnect, pending requests outside the visible history page appear once at the live end. Loading their page puts them back in order. A lost approval reply leaves the restored request actionable. | Bounded thread snapshots, pagination, resolution events and a headless click after reconnect |
 | Timeline: grouped work, folding, "Scroll to end", older pages keep the visible entry in place | Tests and PNGs |
 | Streaming: one answer arrived in 7 pieces, from 272 to 1,987 characters | Real window, official server |
 | Staying at the end, not moving when scrolled up | Tests, `--measure` |
