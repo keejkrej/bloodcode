@@ -185,15 +185,33 @@ export function fleet(root) {
     // One line for all: what is sent waits until everything before it has gone through.
     const pass = (way, from, to) => {
       let held = 0;
+      // Node can fire independent timers out of order after an event-loop stall.
+      // Preserve the TCP byte order, including EOF, with one timer per direction.
+      const pending = [];
+      const flush = () => {
+        while (pending.length) {
+          const { due, data } = pending[0], left = due - performance.now();
+          if (left > 0) { setTimeout(flush, Math.ceil(left)); return; }
+          pending.shift();
+          if (!data) { if (!to.destroyed) to.end(); return; }
+          held -= data.length;
+          if (held <= 262144) from.resume();
+          if (!to.destroyed && !to.twin.silent) to.write(data);
+        }
+      };
+      const enqueue = (data) => {
+        pending.push({ due: free[way] + ms, data });
+        if (pending.length === 1) flush();
+      };
       from.on("data", (d) => {
         const now = performance.now(), start = Math.max(now, free[way]);
         free[way] = start + d.length / perMs;
         if (way === "down") line.bytes += d.length;
         held += d.length;
         if (held > 262144) from.pause();
-        setTimeout(() => { held -= d.length; if (held <= 262144) from.resume(); if (!to.destroyed && !to.twin.silent) to.write(d); }, free[way] + ms - now);
+        enqueue(d);
       });
-      from.on("end", () => setTimeout(() => to.end(), Math.max(0, free[way] + ms - performance.now()) + 1));
+      from.on("end", () => enqueue(null));
     };
     line.server = net.createServer((from) => {
       const to = net.connect(port, "127.0.0.1");
