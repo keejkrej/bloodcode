@@ -6,14 +6,13 @@ Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. Wh
 
 ## Leave the T3 Code in use alone
 
-- It lives in `%USERPROFILE%\.t3`, which is also where our `t3.exe` goes when nothing says otherwise.
-  Set `$env:T3CODE_HOME` to a new folder in every shell, and also pass `--base-dir` and `--port`.
+- It lives in `%USERPROFILE%\.t3`, and ours in `%USERPROFILE%\.bloodcode`.
+  For a trial set `$env:BLOODCODE_HOME` to a new folder in every shell, and also pass `--base-dir` and `--port`.
 - Never use port 3773, never stop a process you did not start, and never end one by its name.
 - Do not touch its scheduled task `t3code-DOMAIN-USER` (`schtasks /query` only) or `%USERPROFILE%\.t3\userdata`.
 - Listening on all addresses (`--lan`, `--host 0.0.0.0`) makes the firewall ask the person at the
   machine. Ask that person first.
-- `t3 service install`, `t3 up` and `t3 connect` now register a scheduled task where there is none. Where the original's
-  is, they refuse. Run them only after the user's yes, or under a check's name (see "The background service").
+- `bloodcode service install` and `bloodcode up` register a scheduled task of our own, `bloodcode-DOMAIN-USER`. Run them only after the user's yes, or under a check's name (see "The background service").
 - The other rules in `docs/PLAN.md` hold too.
 
 ## First run: with what a Mac built
@@ -27,14 +26,14 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
    tools/platforms/windows-bundle.sh          # makes out/windows-bundle, about 100 MB
    ```
 
-2. Copy that folder as a whole to a new folder on the Windows machine, such as `D:\t3-try`. It holds:
+2. Copy that folder as a whole to a new folder on the Windows machine, such as `D:\bloodcode-try`. It holds:
 
    | | |
    | --- | --- |
-   | `t3.exe` | The server, from `tools/platforms/build.sh windows-x64`. It needs no other file to start. |
-   | `client\` | Our web client, from `web/build`. The server looks for it beside `t3.exe`. |
+   | `bloodcode.exe` | The server, from `tools/platforms/build.sh windows-x64`. It needs no other file to start. |
+   | `client\` | Our web client, from `web/build`. The server looks for it beside `bloodcode.exe`. |
    | `tools\test-server.mjs`, `tools\workspace-check.mjs`, `tools\platforms\*` | The check. The scripts find each other by these places. |
-   | `node\node.exe` | Node 24, only for the check. T3 Code itself does not use it. |
+   | `node\node.exe` | Node 24, only for the check. Bloodcode does not use it. |
    | `WINDOWS.md`, `COMMIT.txt` | This page, and the commit all of it was built from. |
 
    There is no installer and nothing to undo: to be rid of it, delete the folder.
@@ -42,14 +41,14 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
 3. In that folder on Windows:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\t3.exe
+   powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\bloodcode.exe
    ```
 
    With `--without-service` at the end it leaves out all of the service, for a user who has not agreed to that.
 
 4. Then go through the list under "What was tried" by hand.
 
-To try a change, edit it in a checkout, build `t3.exe` on the Mac again and copy that one file. Stop the
+To try a change, edit it in a checkout, build `bloodcode.exe` on the Mac again and copy that one file. Stop the
 server first: Windows does not replace a program that runs.
 
 ## What the check does
@@ -82,9 +81,9 @@ because of the firewall's question, and in step 17 a second drive, which the mac
 
 | | What | Where | What to look for |
 | --- | --- | --- | --- |
-| 1 | `t3.exe --version`, `--help` | build scripts | Starts without a missing DLL. |
-| 2 | `t3 serve --port 3999 --base-dir D:\x\home`, a second one on the same home | `config/files.blood` | Home created, exit code 78 for the second, `server-runtime.json` with the right pid. |
-| 3 | `t3 pair`, `auth session issue`, the web client, `/ws` | `cli`, `http` | Sockets. Its loop waits with `WSAPoll`. |
+| 1 | `bloodcode.exe --version`, `--help` | build scripts | Starts without a missing DLL. |
+| 2 | `bloodcode serve --port 3999 --base-dir D:\x\home`, a second one on the same home | `config/files.blood` | Home created, exit code 78 for the second, `server-runtime.json` with the right pid. |
+| 3 | `bloodcode pair`, `auth session issue`, the web client, `/ws` | `cli`, `http` | Sockets. Its loop waits with `WSAPoll`. |
 | 4 | Ctrl+C, then ending it with the Task Manager | `cli/serve.blood` | It stops within seconds; no `git`, `node` or shell is left in either case. A job object must see to that. |
 | 5 | A Git project: status, diff, worktrees, checkpoints | `vcs`, `platform/programs.blood` | Paths shown with the right slashes. Git's real `git.exe` is started, not its launcher. |
 | 6 | Files: list, read, write, search, pictures | `files` | Nothing outside the project, no `.git`, no hidden stream, no credentials through short names (`PROGRA~1`). |
@@ -93,7 +92,7 @@ because of the firewall's question, and in step 17 a second drive, which the mac
 | 9 | Terminals: PowerShell 7, Windows PowerShell, `cmd` | `terminal` | Typing, colours, resizing, closing, the name of the running program, idle processor load. ConPTY has no handle to wait on, so the server asks every 8 ms while something is written and every 40 ms otherwise. |
 | 10 | A setup script for new worktrees | `orch/setup_script.blood` | Its exit code arrives, also with `exit 3`, quotes and several lines. |
 | 11 | `--lan` (firewall, see above) | `cli/lan.blood`, `platform/windows.blood` | The address and adapter name; a caller from outside private networks is closed at once. |
-| 12 | `t3 up`, `t3 status`, `t3 project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. Tried before `t3 up` could register the service. |
+| 12 | `bloodcode up`, `bloodcode status`, `bloodcode project add D:\...` | `cli` | Suggested commands can be pasted into PowerShell. Tried before `bloodcode up` could register the service. |
 | 13 | Scheduled tasks: next run, a gate script, the time zone shown | `orch/schedule.blood`, `platform/windows_path.blood` | Gate scripts run in `cmd.exe`, as the original's do. The zone's name comes from `icu.dll`; without it `UTC` is shown, though times stay right. |
 | 14 | An older home is brought up to date | `store/upgrade.blood` | Only on a home made for this, never on a copy of the user's. The backup beside the database, and its size. |
 | 15 | An agent uses T3's own tools: starts a thread, asks for a browser | `tools`, `provider/session.blood` | Codex and Claude Code reach the server's `/mcp` address with their token. |
@@ -105,7 +104,7 @@ What that machine settled, for itself at least:
 - Ctrl+C reaches the server also when its parent had it turned off.
 - Programs that the server starts get no console window, and none shares the server's console.
 - The server answers 1.1 to 1.5 seconds after its start, with `PATH` read through PowerShell.
-- Neither Defender nor SmartScreen objected to the unsigned `t3.exe`. It was unpacked from an archive that no
+- Neither Defender nor SmartScreen objected to the unsigned `bloodcode.exe`. It was unpacked from an archive that no
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
 - A real Claude Code turn asked for its command, ran it once approved and answered.
@@ -135,7 +134,7 @@ winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wa
 Then, in the checkout:
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\build.ps1      # out\windows-x64\t3.exe
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\build.ps1      # out\windows-x64\bloodcode.exe
 ```
 
 It fetches Blood 0.0.21 (118 MB), SQLite's source and, if there is no Node 22, Node, all pinned, into
@@ -158,7 +157,7 @@ $env:BLOOD_PKG_CACHE = "$c\packages-0.0.21"; $env:BLOOD_TOOLCHAIN = 'local'; $en
 cd out\windows-src; blood check server
 ```
 
-`t3.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
+`bloodcode.exe` from the Mac is linked with mingw-w64's libraries instead of Microsoft's, so a fault seen in only
 one of the two builds points at the build.
 
 Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A shorter start is
@@ -171,7 +170,7 @@ settings, and the parts about links are left out for a user who may not make lin
 `PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
 
 31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
-signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:
+signals, `launchd` or `systemd`. What covers the same on Windows, with the built `bloodcode.exe`:
 
 | Left out | On Windows |
 | --- | --- |
@@ -195,21 +194,20 @@ Each of the first two is refused with a message.
 
 ## The background service
 
-`t3 service install`, `status`, `restart`, `uninstall` and `t3 up` work through a task of the Task Scheduler,
+`bloodcode service install`, `status`, `restart`, `uninstall` and `bloodcode up` work through a task of the Task Scheduler,
 as the original does it (`cloud/bootService.ts`, `serviceLauncher.ts`). **None of this has run on Windows.** Unit
 tests play the Task Scheduler, and the launcher ran for real on a Mac with the task's arguments.
 
-**The user's own service has the same name.** A Windows account has one task, `t3code-USERDOMAIN-USERNAME`, for the
-original and for ours. Ours writes `T3 Code server (bloodcode ID)` into the description, where `ID` stands
-for the T3 home. Before every command that changes something it reads the task again, and goes on only when it finds that
-mark or no task at all. A task without the mark, a file without it, or a Task Scheduler that does not answer clearly
-stops it. To replace the original's service, the user removes it with the T3 Code that installed it.
+Bloodcode registers `bloodcode-USERDOMAIN-USERNAME` and leaves T3 Code's `t3code-USERDOMAIN-USERNAME`
+alone. The task description contains `Bloodcode server (bloodcode ID)`, where `ID` identifies this Bloodcode home.
+Before changing an existing task, Bloodcode checks the ownership mark. A missing mark or an ambiguous answer
+from the Task Scheduler stops the operation.
 
 **The trial.** Only after the user has said yes to a scheduled task for about two minutes:
 
 ```powershell
 $node = powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\node.ps1
-& $node tools\platforms\service-check.mjs .\t3.exe 24611 --register-a-task
+& $node tools\platforms\service-check.mjs .\bloodcode.exe 24611 --register-a-task
 ```
 
 It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end.
@@ -256,18 +254,18 @@ Get-ScheduledTask -TaskPath '\' | Where-Object TaskName -Match '^bloodcode-check
 Its launcher then sees that its console is gone and stops the check's server, within about 15 seconds. `Look` shows
 whether both are gone. What stays is one temporary folder.
 
-`t3` takes that name only when both the variable `T3CODE_CHECK_TASK` and the file `check-task` in the T3 home hold the
+`bloodcode` takes that name only when both the variable `BLOODCODE_CHECK_TASK` and the file `check-task` in the Bloodcode home hold the
 same twelve letters. With only one of them every service command fails; it never goes on with the real name.
-The usual home `%USERPROFILE%\.t3` cannot be a check's.
+The usual home `%USERPROFILE%\.bloodcode` cannot be a check's.
 
 **The task**, in `cli/tasks.blood`, is the original's but for the description:
 
-- The file is `%LOCALAPPDATA%\t3code\t3code-task.xml`, UTF-16LE with a byte order mark. Without `LOCALAPPDATA` or a
+- The file is `%LOCALAPPDATA%\bloodcode\bloodcode-task.xml`, UTF-16LE with a byte order mark. Without `LOCALAPPDATA` or a
   user name there is no service.
 - It starts when the user signs in, and every minute if it does not run. The second is the restart: `conhost`
   always reports success, so restarting on failure would never happen.
 - It runs as that user without more rights, and only while the user is signed in.
-- It starts `conhost.exe --headless "VERSION\t3.exe" "__service-launcher" "--base-dir" "HOME" "--log-file" "LOG" "--service-unit" "t3code-task.xml"`.
+- It starts `conhost.exe --headless "VERSION\bloodcode.exe" "__service-launcher" "--base-dir" "HOME" "--log-file" "LOG" "--service-unit" "bloodcode-task.xml"`.
   `--headless` keeps a window away.
 - The Task Scheduler puts values in place of `%NAME%` and `$(NAME)`, so an install with these in a path is refused.
 
@@ -292,4 +290,4 @@ order (otherwise the server is ended at once, as by the Task Manager), whether `
 missing task, and how names with umlauts come back from `schtasks`.
 
 Unlike the original: its locks for choosing a version and for "serving" are not taken, and there is no install
-without starting. `t3 service stop` does not exist there, so it does not here.
+without starting. `bloodcode service stop` does not exist there, so it does not here.

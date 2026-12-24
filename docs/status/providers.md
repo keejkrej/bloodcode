@@ -168,7 +168,7 @@ the provider has not named it yet. The original goes by the provider, so there i
 
 - `projects.readFile` refuses paths and links that lead out of the workspace. The original reads any file on the machine, so opening a file outside the project from a chat link fails here.
 - Listings leave out links that lead outside.
-- Terminals keep `T3CODE_HOME` when the server was given one, so a `t3` started in them never reaches `~/.t3` by accident. The original removes every `T3CODE_*` variable.
+- Terminals and agents get `BLOODCODE_HOME` and `BLOODCODE_THREAD_ID`, and keep the `T3CODE_*` variables the user has. The original removes every `T3CODE_*` variable.
 - Creating a pull request is refused before the commit. The original fails afterwards when it cannot.
 
 ## Missing

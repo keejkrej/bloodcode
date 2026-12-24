@@ -1,6 +1,6 @@
-// Builds the `t3` server on a Windows x64 machine. Start it with build.ps1, which finds Node.
+// Builds the `bloodcode` server on a Windows x64 machine. Start it with build.ps1, which finds Node.
 //
-//   build.ps1 [OUT_FILE]          default: out\windows-x64\t3.exe
+//   build.ps1 [OUT_FILE]          default: out\windows-x64\bloodcode.exe
 //   $env:BLOODCODE_TEST = "server/src/platform wire"; build.ps1     runs the tests of these folders instead
 //
 // It fetches the first Blood that exists for Windows, and SQLite's source, each pinned by its SHA-256,
@@ -11,7 +11,7 @@
 // packages, out/windows-src, with a workspace and lock file of its own. Change code in the checkout,
 // not in that copy: every build makes it again.
 //
-// On an Apple silicon Mac it builds a `t3` for that Mac in the same way, which is how it was tried.
+// On an Apple silicon Mac it builds a `bloodcode` for that Mac in the same way, which is how it was tried.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -32,7 +32,7 @@ const kind = kinds[`${process.platform}-${process.arch}`] ?? stop(`cannot build 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const windows = process.platform === "win32";
-const out = path.resolve(process.argv[2] ?? path.join(root, "out", windows ? "windows-x64/t3.exe" : "windows-try/t3"));
+const out = path.resolve(process.argv[2] ?? path.join(root, "out", windows ? "windows-x64/bloodcode.exe" : "windows-try/bloodcode"));
 const cache = process.env.BLOODCODE_CACHE ?? (windows ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData/Local"), "bloodcode") : path.join(os.homedir(), ".cache/bloodcode"));
 const downloads = path.join(cache, "downloads");
 fs.mkdirSync(downloads, { recursive: true });

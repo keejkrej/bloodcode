@@ -1,7 +1,7 @@
 #!/bin/sh
 # Makes the folder to copy to a Windows machine for a first run that needs nothing installed there but Git.
 # usage: windows-bundle.sh [OUT_DIR]          default: out/windows-bundle
-# It holds t3.exe, our web client, the check scripts, a pinned Node for them and docs/WINDOWS.md.
+# It holds bloodcode.exe, our web client, the check scripts, a pinned Node for them and docs/WINDOWS.md.
 # Needs what build.sh and web/build need. Copy the folder as a whole; the scripts find each other by their places.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
@@ -13,7 +13,7 @@ rm -rf "$out"
 mkdir -p "$out/tools/platforms" "$out/node"
 : > "$out/.t3-windows-bundle"
 out=$(cd "$out" && pwd)
-"$here/build.sh" windows-x64 "$out/t3.exe"
+"$here/build.sh" windows-x64 "$out/bloodcode.exe"
 "$root/web/build" "$out/client"
 cp "$root/tools/test-server.mjs" "$root/tools/workspace-check.mjs" "$out/tools/"
 for f in check.ps1 node.ps1 ctrl-c.ps1 own-shell.ps1 check.mjs service-check.mjs stand-in.mjs; do cp "$here/$f" "$out/tools/platforms/"; done
