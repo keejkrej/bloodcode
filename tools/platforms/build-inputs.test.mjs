@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
-import { copyPackage, replaceSource } from "./build-inputs.mjs";
+import { cacheDirectory, cachedFile, copyPackage, replaceSource, verifiedInputs } from "./build-inputs.mjs";
 
 test("workspace changes stay in the copy and linked build inputs are refused", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "bloodcode-build-"));
@@ -27,4 +27,47 @@ test("workspace changes stay in the copy and linked build inputs are refused", (
   assert.throws(() => replaceSource(out, name, "wrong"), /linked or special/);
   assert.throws(() => copyPackage(out, path.join(dir, "other"), "vendor/httpd"), /linked or special/);
   assert.equal(fs.readFileSync(file, "utf8"), "source");
+});
+
+test("only complete, unchanged and unlinked native build inputs can be reused", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "bloodcode-inputs-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const cache = path.join(root, "cache");
+  const source = path.join(root, "original");
+  fs.writeFileSync(source, "original");
+  let builds = 0;
+  const build = (dir) => {
+    builds++;
+    fs.mkdirSync(path.join(dir, "lib"));
+    fs.writeFileSync(path.join(dir, "lib", "ssl.lib"), "library");
+    fs.writeFileSync(path.join(dir, "optional"), "untouched");
+  };
+  const prepare = (name, make = build) => verifiedInputs(cache, name, "a".repeat(64), ["lib/ssl.lib"], make);
+  const ok = prepare("clean");
+  assert.equal(prepare("clean"), ok);
+  assert.equal(builds, 1, "an intact cache should be a hit");
+  assert.throws(() => prepare("partial", () => {}), /ENOENT/);
+  assert.equal(fs.readdirSync(cache).length, 1, "an incomplete tree was published");
+  const missing = prepare("missing");
+  fs.rmSync(path.join(missing, "lib/ssl.lib"));
+  assert.throws(() => prepare("missing"), /ENOENT/);
+  const altered = prepare("altered");
+  fs.writeFileSync(path.join(altered, "optional"), "CHANGED!!");
+  assert.throws(() => prepare("altered"), /changed cache/);
+  const linked = prepare("linked");
+  const marker = path.join(linked, ".bloodcode-inputs-v1");
+  fs.rmSync(marker);
+  assert.throws(() => prepare("linked"), /incomplete/);
+  fs.linkSync(source, marker);
+  assert.throws(() => prepare("linked"), /linked or special/);
+  assert.throws(() => cachedFile(source), /linked or special/);
+  const nested = prepare("nested");
+  fs.rmSync(path.join(nested, "lib"), { recursive: true });
+  const dirLink = (target, link) => fs.symlinkSync(target, link, process.platform === "win32" ? "junction" : "dir");
+  dirLink(root, path.join(nested, "lib"));
+  assert.throws(() => prepare("nested"), /linked or special/);
+  const alias = path.join(root, "alias");
+  dirLink(cache, alias);
+  assert.throws(() => cacheDirectory(alias), /linked or invalid/);
+  assert.equal(fs.readFileSync(source, "utf8"), "original");
 });
