@@ -1,0 +1,165 @@
+/// The connection as a host sees it: frames and answers go in, frames and jobs come out.
+namespace t3desktop.client
+
+const S: u64 = 1_000_000_000
+
+fn finished(id: str, value: str) -> str { "{\"_tag\":\"Exit\",\"requestId\":\"$id\",\"exit\":{\"_tag\":\"Success\",\"value\":$value}}" }
+
+/// The id of the last request called `tag` in `frames`.
+fn id_of(frames: Vec<str>, tag: str) -> str {
+    let id = ""
+    for f in frames {
+        if !f.contains("\"tag\":\"$tag\"") { continue }
+        id = try { member(f, "id")? } catch { std.json.Bad { .. } => "" }
+    }
+    id
+}
+
+/// Connected at `now` with one project and one finished thread.
+fn connected(mut l: Link, now: u64) needs { std.sys.Clock, std.sys.Random } {
+    l.connecting(now)
+    assert l.data.connection is .Connecting && l.wants_socket_at_ns is .None
+    l.opened(now)
+    let first = l.take_frames()
+    assert first.len() == 3
+    assert l.received(wire.rpc.chunk(id_of(first, "subscribeServerConfig"), CONFIG), now)
+    assert l.received(wire.rpc.chunk(id_of(first, "orchestration.subscribeShell"), SHELL_START), now)
+    assert l.received(wire.rpc.chunk(id_of(first, "orchestration.subscribeShell"), SHELL_TURN), now)
+    assert l.tick(now + PUBLISH_NS) && l.data.connection is .Online && l.data.threads.len() == 1
+    let _ = l.take_frames()
+}
+
+test "a lost socket is opened again sooner than one that cannot be opened" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        assert l.wants_socket_at_ns == .Some(0)
+        connected(mut l, S)
+        l.closed(100 * S, .Lost)
+        let at = l.wants_socket_at_ns ?? 0
+        assert l.data.connection is .Connecting && at >= 100 * S + S / 8 && at <= 100 * S + S / 4
+        l.connecting(at)
+        l.closed(at, .Failed("No answer."))
+        let next = l.wants_socket_at_ns ?? 0
+        assert next >= at + 2 * S && next <= at + 4 * S && l.data.connection == .Offline { reason: "No answer." }
+        // The user or the network can shorten the wait, and a refusal waits for the user.
+        l.try_now(at + S)
+        assert l.wants_socket_at_ns == .Some(at + S)
+        l.closed(at + S, .Refused("Pair again."))
+        l.try_now(at + 2 * S)
+        assert l.wants_socket_at_ns is .None
+        l.act(.Reconnect, at + 3 * S)
+        assert l.wants_socket_at_ns == .Some(at + 3 * S)
+    }
+}
+
+test "reconnecting drops an open socket and opens one at once" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        l.act(.Reconnect, 2 * S)
+        assert !l.tick(2 * S)
+        l.closed(2 * S, .Lost)
+        assert l.wants_socket_at_ns == .Some(2 * S)
+        // The list goes on where it stopped.
+        l.store.shell_log = "log"
+        l.connecting(2 * S)
+        l.opened(2 * S)
+        assert l.take_frames()[1].contains("\"afterSequence\":44,\"eventLogId\":\"log\"")
+    }
+}
+
+test "a silent socket is given up, sooner after coming back from the background" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        let _ = l.tick(2 * S)
+        assert l.next_ns > 2 * S && l.next_ns <= S + PUBLISH_NS + PING_IDLE_NS
+        l.try_now(2 * S)
+        assert l.tick(2 * S) && l.take_frames() == [wire.rpc.ping()]
+        assert l.received(wire.rpc.pong(), 3 * S) && l.tick(3 * S)
+        l.try_now(4 * S)
+        assert !l.tick(4 * S + PONG_WAIT_NS)
+    }
+}
+
+test "a file goes up as a job before its message is sent" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        l.file("picked:1", "a.png", 3)
+        l.act(.Send { thread_id: "thread-1", text: "look", attachments: ["picked:1"] }, 2 * S)
+        let ask = id_of(l.take_frames(), "attachments.createUploadUrl")
+        assert l.received(finished(ask, r#"{"attachmentId":"att-1","relativeUrl":"/api/attachments/upload/x?sig=y"}"#), 2 * S)
+        let jobs = l.take_jobs()
+        assert jobs.len() == 1 && jobs[0].method == "POST" && jobs[0].file == "picked:1" && jobs[0].path == "/api/attachments/upload/x?sig=y" && !jobs[0].session
+        assert l.tick(3 * S) && id_of(l.take_frames(), DISPATCH) == ""
+        l.http_done(jobs[0].id, 200, "", 3 * S)
+        assert l.tick(3 * S)
+        let sent = l.take_frames()
+        assert sent.len() == 1 && sent[0].contains("\"id\":\"att-1\"")
+        // A second answer to the same job means nothing.
+        l.http_done(jobs[0].id, 500, "", 3 * S)
+        assert l.tick(4 * S) && l.data.error is .None
+    }
+}
+
+test "an upload cut off by a lost socket is asked for again, and its late answer is ignored" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        l.file("f", "a.txt", 3)
+        l.act(.Send { thread_id: "thread-1", text: "", attachments: ["f"] }, S)
+        let place = r#"{"attachmentId":"one","relativeUrl":"/api/attachments/upload/one"}"#
+        assert l.received(finished(id_of(l.take_frames(), "attachments.createUploadUrl"), place), S)
+        let old = l.take_jobs()[0].id
+        l.closed(2 * S, .Lost)
+        connected(mut l, 3 * S)
+        l.http_done(old, 200, "", 3 * S)
+        assert l.store.outbox.len() == 1 && l.store.outbox[0].files[0].id == ""
+    }
+}
+
+test "a refused upload says why, and an address elsewhere is not used" {
+    provide { std.sys.Host } {
+        for (place, status) in [(r#"{"attachmentId":"one","relativeUrl":"/api/attachments/upload/one"}"#, 413u16), (r#"{"attachmentId":"one","relativeUrl":"//elsewhere/x"}"#, 0u16)] {
+            let l = Link.new()
+            connected(mut l, S)
+            l.file("f", "a.txt", 3)
+            l.act(.Send { thread_id: "thread-1", text: "", attachments: ["f"] }, S)
+            assert l.received(finished(id_of(l.take_frames(), "attachments.createUploadUrl"), place), S)
+            for job in l.take_jobs() { assert status > 0; l.http_done(job.id, status, "Too large.", S) }
+            assert l.tick(2 * S) && (l.data.error ?? "").starts_with("Send failed.") && l.store.outbox.len() == 0
+        }
+    }
+}
+
+test "a picture is kept by the host and shown by its reference" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        l.act(.FetchPicture("att-1"), S)
+        assert l.received(finished(id_of(l.take_frames(), "assets.createUrl"), r#"{"relativeUrl":"/api/assets/abc"}"#), S)
+        let jobs = l.take_jobs()
+        assert jobs.len() == 1 && jobs[0].keep == .Some(("t3code-pictures", "att-1")) && jobs[0].path == "/api/assets/abc"
+        l.http_done(jobs[0].id, 200, "/tmp/att-1", S)
+        assert l.tick(2 * S) && l.data.pictures == [t3desktop.model.Picture { id: "att-1", path: "/tmp/att-1" }]
+    }
+}
+
+test "an older page is one job, however often it is asked for" {
+    provide { std.sys.Host } {
+        let l = Link.new()
+        connected(mut l, S)
+        l.store.open = .Some(Open { id: "t 1", older: .Some("cur&1") })
+        l.act(.LoadOlder("t 1"), S)
+        l.act(.LoadOlder("t 1"), S)
+        let jobs = l.take_jobs()
+        assert jobs.len() == 1 && jobs[0].session && jobs[0].path == "/api/orchestration/threads/t%201/history?cursor=cur%261"
+        l.http_done(jobs[0].id, 200, "{\"items\":[${row_json("local", item("b", 20, "r1", ""))}],\"hasMoreHistory\":false}", S)
+        assert ids(l.store) == "b"
+        l.store.open = .Some(Open { id: "t 1", older: .Some("cur") })
+        l.act(.LoadOlder("t 1"), S)
+        l.http_done(l.take_jobs()[0].id, 0, "No answer.", S)
+        assert l.store.error == .Some("Older entries could not be loaded. No answer.")
+    }
+}
