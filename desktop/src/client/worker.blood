@@ -31,6 +31,7 @@ struct Work {
     denied: bool = false
     /// The user wants to connect again, so macOS may ask again whether it lets this app in.
     asked: bool = false
+    pass_for: Option<(u64, str)> = .None
     renew_ns: u64 = 0
     /// Jobs that wait for their turn, and how many are under way.
     due: Vec<Job> = []
@@ -202,7 +203,15 @@ fn Work.open_socket(mut w: Work, origin: str, pairing: Option<str>) -> Wire
     needs { Fetch, http.HostLookup, std.sys.TlsRoots, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.sys.Process, std.tasks.Tasks, Secrets } fails { DialError }
 {
     let at = Origin.parse(origin) ?? fail .Refused { status: 0, why: "The T3 server has an odd address." }
-    if w.session is .None { if load_session(w.paths) is .Some(token) { w.session = .Some(.Bearer(token)) } }
+    if w.session is .None {
+        if w.options.vault == .Files {
+            if load_session(w.paths) is .Some(token) { w.session = .Some(.Bearer(token)) }
+        } else if pairing is .None {
+            w.session = w.options.vault.load(w.paths, ATTACHED_SESSION, w.asked) catch { s =>
+                fail .Unreachable { why: "${SHUT}${s.why()}. Reconnect to try again." }
+            }
+        }
+    }
     if w.session is .Some(c) {
         let pass: Option<str> = try { .Some(ticket(origin, c)?) } catch { DialError.Unauthorized { .. } => .None, e => fail e }
         if pass is .Some(t) { return Wire.open(at, t, c)? }
@@ -213,8 +222,18 @@ fn Work.open_socket(mut w: Work, origin: str, pairing: Option<str>) -> Wire
         .None => mint_pairing(w.options.program, w.home) ?? fail .Unreachable { why: "Could not pair with the running T3 server." }
     }
     let c = pair(origin, code, false)?
-    // Without the file we only pair again next time.
-    if c is .Bearer(token) { let _ = try { save_session(w.paths, token)?; true } catch { _ => false } }
+    // When we started the server it replaces its previous desktop session at bootstrap.
+    // On macOS that token never needs to outlive this process.
+    if w.options.vault == .Files {
+        if c is .Bearer(token) { save_session(w.paths, token) catch { std.sys.IoError { .. } => tell(w.hub, "The local session could not be saved.") } }
+    } else if pairing is .None {
+        let n = w.n
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
+            let i = h[0].slot(n) ?? return
+            h[0].slots[i].pending = .Some(VaultWrite { id: ATTACHED_SESSION, name: "This computer", c: c.clone(), fresh: false })
+            ring_raw(h[0].keeper_tx)
+        })
+    }
     let pass = ticket(origin, c)?
     w.session = .Some(c.clone())
     Wire.open(at, pass, c)?
@@ -287,12 +306,11 @@ fn Work.reach(mut w: Work) -> Trouble
         if shut.len() > 0 { w.denied = false; return .Refused("${SHUT}$shut. Reconnect to be asked again, or add the machine again with a new code.") }
         if w.asked { w.wake_shut() }
     }
-    if saved.account && !saved.has_session(w.session) {
+    if !saved.has_session(w.session) {
         w.session = .None
         w.denied = true
-        return .Refused("Waiting for your relay to connect this machine.")
+        return .Refused(if saved.account { "Waiting for your relay to connect this machine." } else { "There is no matching session for this machine here. Add it again with a new code." })
     }
-    if w.session is .None { w.denied = true; return .Refused("There is no session for this machine here. Add it again with a new code.") }
     let last = "It has no address that may be used."
     for url in saved.plan() {
         let socket = try { w.open_route(saved.id, url)? } catch { e => {
@@ -354,6 +372,7 @@ fn Work.refresh(mut w: Work, url: str) needs { Fetch, std.sys.Net, std.sys.Clock
     let current = std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(n) ?? return false
         if h[0].closing || h[0].slots[i].incoming is .Some(_) { return false }
+        h[0].slots[i].active = .Some(next.clone())
         h[0].slots[i].pending = .Some(VaultWrite { id: h[0].slots[i].saved.id.clone(), name: h[0].members[i].machine.name.clone(), c: next.clone(), fresh: false })
         ring_raw(h[0].keeper_tx)
         true
@@ -519,21 +538,25 @@ fn Work.actions(mut w: Work) needs { std.sys.Net, std.sys.Clock, std.sys.Random,
             // Machine errands come this way too, because only this thread may use the link.
             .LinkMachines { access: payload, .. } => w.link.join(payload, std.sys.Clock.now())
             .UnlinkMachines { to, .. } => w.link.part(to, std.sys.Clock.now())
-            .ConnectMachine { id, .. } => w.link.ask_pass(id, std.sys.Clock.now())
             .LookAt(_) => w.link.recount()
             _ => w.link.act(action, std.sys.Clock.now())
         }
     }
     for pass in move w.link.take_passes() {
+        let .Some((job, target)) = std.mem.replace(mut w.pass_for, .None) else { continue }
+        let via = w.n
         std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
+            if !h[0].job_current(job) || h[0].slot(via) is .None { return }
             match pass {
-                .Ok(p) => { h[0].chores.push(.Enter { pass: p.clone() }); ring_raw(h[0].keeper_tx) }
+                .Ok(p) if p.id == target => { h[0].chores.push(.Enter { job, via, pass: p.clone() }); ring_raw(h[0].keeper_tx) }
+                .Ok(_) => h[0].end_job(.Failed("The link gave a code for a different machine."))
                 .Err(why) => h[0].end_job(.Failed(why.clone()))
             }
         })
     }
     for why in w.link.take_joined() {
         std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
+            if h[0].admitting { return }
             h[0].job.state = match why { .None => .Done(""), .Some(text) => .Failed(text.clone()) }
             h[0].news()
         })
@@ -551,13 +574,21 @@ fn full_path(path: str) -> str needs { std.sys.Env } {
     if root == "~" || root.starts_with("~/") { "${std.sys.Env.var("HOME") ?? ""}${root[1..]}" } else { root }
 }
 
-fn Work.take(mut w: Work) -> Vec<t3desktop.model.Action> {
+fn Work.take(mut w: Work) -> Vec<t3desktop.model.Action> needs { std.sys.Clock } {
     let n = w.n
-    let (actions, closing) = std.sync.Shared.with_mutex<Vec<Hub>, (Vec<t3desktop.model.Action>, bool)>(w.hub, |mut h: Vec<Hub>| {
+    let (actions, closing, ask) = std.sync.Shared.with_mutex<Vec<Hub>, (Vec<t3desktop.model.Action>, bool, Option<(u64, str)>)>(w.hub, |mut h: Vec<Hub>| {
         // Removed from the list: nobody waits for it any more.
-        let i = h[0].slot(n) ?? return ([], true)
-        (std.mem.replace(mut h[0].slots[i].actions, []), h[0].closing)
+        let i = h[0].slot(n) ?? return ([], true, .None)
+        let pending = std.mem.replace(mut h[0].slots[i].pair_request, .None)
+        if pending is .Some((job, _)) && !h[0].job_current(job) { pending = .None }
+        (std.mem.replace(mut h[0].slots[i].actions, []), h[0].closing, pending)
     })
+    if ask is .Some((job, id)) {
+        w.link.cancel(.Peer(.Pass))
+        w.link.passes.clear()
+        w.pass_for = .Some((job, id.clone()))
+        w.link.ask_pass(id, std.sys.Clock.now())
+    }
     if closing { w.closing = true }
     actions
 }
@@ -624,10 +655,17 @@ fn Work.publish(mut w: Work) needs { std.sys.Net } {
     w.shown = w.link.data.rev
     w.card = machine.clone()
     let about = w.link.about()
+    let active: Option<Credential> = if machine.state is .Online { w.session.clone() } else { .None }
+    let denied = s.account && w.denied
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(w.hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(n) ?? return
         h[0].members[i].data = data.clone()
         h[0].members[i].machine = machine.clone()
+        h[0].slots[i].active = active.clone()
+        if h[0].slots[i].needs_grant != denied && h[0].slots[i].incoming is .None {
+            h[0].slots[i].needs_grant = denied
+            ring_raw(h[0].keeper_tx)
+        }
         h[0].slots[i].renames = about.renames
         h[0].slots[i].icons = about.icons
         h[0].slots[i].linkable = about.linkable

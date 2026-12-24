@@ -4,7 +4,8 @@
 # Microsoft's SDK), its start-up code, SQLite, OpenSSL and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
-openssl=$(cd "$(dirname "$0")" && pwd)/openssl.sh
+tools=$(cd "$(dirname "$0")" && pwd)
+openssl=$tools/openssl.sh
 common=mingw-w64-common_12.0.0-5_all.deb
 common_sum=97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990
 libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
@@ -16,7 +17,9 @@ debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/m
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
 root=$cache/windows-x64-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
-if [ -f "$root/ready" ]; then echo "$root"; exit 0; fi
+perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip"
+ready=$(perl "$tools/cache.pl" ready "$root")
+if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
 
 say() { echo "sysroot: $*" >&2; }
 clang=${BLOOD_CC:-}
@@ -25,7 +28,6 @@ if [ -z "$clang" ]; then for c in /opt/homebrew/opt/llvm*/bin/clang /usr/lib/llv
 ar=$(dirname "$clang")/llvm-ar
 [ -x "$ar" ] || { say "no llvm-ar beside $clang; Apple's clang cannot build for Windows"; exit 1; }
 
-mkdir -p "$cache/downloads"
 work=$(mktemp -d "$cache/.new-XXXXXX")
 trap 'rm -rf "$work"' EXIT
 fetch() { # URL FILE SHA256
@@ -120,5 +122,5 @@ exec '$clang' "\$@"
 W
 chmod +x "$work/root/bin/clang"
 touch "$work/root/ready"
-[ -d "$root" ] || mv "$work/root" "$root" 2>/dev/null || [ -f "$root/ready" ]
+perl "$tools/cache.pl" publish "$root" "$work/root"
 echo "$root"
