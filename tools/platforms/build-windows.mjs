@@ -13,7 +13,7 @@
 // not in that copy: every build makes it again.
 //
 // On an Apple silicon Mac it builds a `bloodcode` for that Mac in the same way, which is how it was tried.
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -187,6 +187,19 @@ for (const name of ["sqlite3.c", "sqlite3.h"]) fs.copyFileSync(path.join(sqlite,
 change("sqlite/package.blood", /c_sources: \["t3db\.c"\], c_flags: \[[^\]]*\], libs: \["sqlite3"\]/,
   `c_sources: ["t3db.c", "vendor/sqlite3.c"], c_flags: ["-std=c11", "-w", "-O2", "-Ivendor", ${["ENABLE_FTS5", "ENABLE_MATH_FUNCTIONS", "ENABLE_COLUMN_METADATA", "OMIT_LOAD_EXTENSION"].map((o) => `"-DSQLITE_${o}"`).join(", ")}]`);
 
+// Blood refuses inline assembly in a package's C code for Windows, also in headers, and clang's own intrin.h, which
+// windows.h includes, has some. This clang leaves that header out by its guard; wchar.h needs only what is in emmintrin.h.
+function plainClang() {
+  const said = (command, ...args) => execFileSync(command, args, { encoding: "utf8" }).trim().split(/\r?\n/)[0];
+  const [real, resources] = [process.env.BLOOD_CC ?? said("where", "clang"), said(process.env.BLOOD_CC ?? "clang", "-print-resource-dir")];
+  const own = path.join(cache, "plain-clang");
+  cacheDirectory(own);
+  const program = path.join(own, "clang.exe");
+  if (!fs.existsSync(program) || fs.statSync(program).size !== fs.statSync(real).size) fs.copyFileSync(real, program);
+  fs.writeFileSync(path.join(own, "clang.cfg"), `-resource-dir "${resources.replaceAll("\\", "/")}"\n-D__INTRIN_H\n-include emmintrin.h\n`);
+  return program;
+}
+
 fs.mkdirSync(path.dirname(out), { recursive: true });
 const env = {
   ...process.env,
@@ -195,9 +208,7 @@ const env = {
   BLOOD_PKG_CACHE: path.join(cache, `packages-${BLOOD}`),
   // Any 64-bit processor. Blood would otherwise assume AVX2.
   BLOOD_CPU: process.env.BLOOD_CPU ?? "generic",
-  // Blood refuses inline assembly in C code for Windows, also in headers. Three of clang's own have some of no use here;
-  // their include guards leave them out, as in the cross build (sysroot-windows.sh).
-  ...(windows ? { CCC_OVERRIDE_OPTIONS: "# +-D__SGXINTRIN_H +-D__PCONFIGINTRIN_H +-D__HRESETINTRIN_H" } : {}),
+  ...(windows && withDesktop ? { BLOOD_CC: plainClang() } : {}),
 };
 cacheDirectory(env.BLOOD_PKG_CACHE);
 const store = path.join(root, ".blood", "store-windows-src");
