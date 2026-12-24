@@ -148,7 +148,8 @@ pub fn read_surroundings() -> Surroundings needs { std.sys.Process, std.sys.Env,
         }
     }
     let home = std.sys.Env.var_non_empty("HOME") ?? if account is .Some(a) { a.home.clone() } else { "" }
-    Surroundings { vars, user_home: home, path: login_path(), user_id: t3.platform.user_id() }
+    let path = learn_from_shell(mut vars)
+    Surroundings { vars, user_home: home, path, user_id: t3.platform.user_id() }
 }
 
 /// Reads settings.json under T3 Code home and fills in secrets from its secret store.
@@ -170,27 +171,91 @@ pub fn load_instances(home: str, user_home: str) -> Vec<Instance> needs { std.sy
 
 fn b64(s: str) -> str { std.enc.base64_str(s, .UrlNoPad) }
 
-/// The environment a login shell would give, read once. A provider started from a desktop launcher
-/// otherwise misses everything the user's shell profile adds to PATH.
-pub fn login_path() -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+/// What a user's shell profile may set that programs started here need. mise keeps in the second
+/// what it added to PATH, and its wrappers can call themselves for ever when only PATH is passed on.
+const LEARNED: [str; 4] = ["PATH", "__MISE_DIFF", "FNM_MULTISHELL_PATH", "JAVA_HOME"]
+const LAST_MARK: str = "__T3_JAVA_HOME_END__"
+
+/// Adds what a login shell sets to `vars` and returns the PATH. A server started from a desktop
+/// launcher or as a service otherwise misses everything the user's shell profile adds.
+fn learn_from_shell(mut vars: Vec<(str, str)>) -> str needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let inherited = std.sys.Env.var_non_empty("PATH") ?? "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    for shell in t3.platform.login_shells(std.sys.Env.var_non_empty("SHELL") ?? "") {
-        let cmd = std.sys.command(shell)
-        // The script is constant and the shell is the user's own.
-        cmd.args = ["-ilc", "printf '%s' __T3_PATH_START__; printenv PATH; printf '%s' __T3_PATH_END__"]
-        cmd.stderr = .Null
-        cmd.timeout_ns = 5_000_000_000
-        let said = if (try std.sys.Process.run(cmd)).ok() is .Some(out) { marked(out.stdout) } else { "" }
-        if !said.is_empty() { return merge_paths(said, inherited) }
-    }
-    // No shell answered, so the usual places follow what this server was started with.
-    merge_paths(inherited, std.text.join(t3.platform.tool_dirs(std.sys.Env.var_non_empty("HOME") ?? ""), ":"))
+    let said = ask_login_shell()
+    // When no shell answered, the usual places follow what this server was started with.
+    let path = if said.is_empty() { merge_paths(inherited, std.text.join(t3.platform.tool_dirs(std.sys.Env.var_non_empty("HOME") ?? ""), ":")) } else { merge_paths(said[0].1, inherited) }
+    adopt(mut vars, said, path)
+    path
 }
 
-fn marked(text: str) -> str {
-    let parts = text.split("__T3_PATH_START__")
+fn adopt(mut vars: Vec<(str, str)>, said: Vec<(str, str)>, path: str) {
+    for (name, value) in said {
+        // Whoever started this server with a Java of its own meant that one.
+        if name == "PATH" || (name == "JAVA_HOME" && vars.any({ v => v.0 == name && !v.1.is_empty() })) { continue }
+        vars.retain(|v| v.0 != name)
+        vars.push((name.clone(), value.clone()))
+    }
+    vars.retain(|v| v.0 != "PATH")
+    vars.push(("PATH", path.clone()))
+}
+
+/// What the first login shell with a PATH says of [[LEARNED]], the PATH in front.
+fn ask_login_shell() -> Vec<(str, str)> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let script = ""
+    for name in LEARNED { script.push("printf '%s' __T3_${name}_START__; printenv $name; printf '%s' __T3_${name}_END__; ") }
+    let patient = false
+    for shell in t3.platform.login_shells(std.sys.Env.var_non_empty("SHELL") ?? "") {
+        // A profile can be slow only while the machine starts. One is waited for, because providers keep what is learned here.
+        for seconds in [5u64, 20] {
+            if seconds == 20 { if patient { break } else { patient = true } }
+            let (text, late) = say_in_session(shell, script, seconds * 1_000_000_000)
+            let said = learned(text)
+            if !said.is_empty() { return said }
+            if !late { break }
+        }
+    }
+    []
+}
+
+/// What a login shell prints when it runs `script`, and whether its time ran out. It gets a session of its own: one that
+/// shares the terminal this server was started from is stopped by the system as soon as it reaches for it.
+fn say_in_session(shell: str, script: str, within_ns: u64) -> (str, bool) needs { std.sys.Process } {
+    let cmd = std.sys.command(shell)
+    // The script is constant and the shell is the user's own.
+    cmd.args = ["-ilc", script.clone()]
+    cmd.timeout_ns = within_ns
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stderr = .Null
+    options.detached = true
+    let child = std.sys.spawn_io(cmd, options) catch { _ => return ("", false) }
+    let said = std.bytes.Bytes.new()
+    let late = false
+    // A program the profile left running can hold the output open, so the last mark ends it.
+    while !std.text.from_utf8_lossy(said.view_of()).contains(LAST_MARK) {
+        match (try child.read_stdout_within(mut said, within_ns)) {
+            .Ok(n) => if n == 0 { break }
+            .Err(e) => { late = e.kind is .TimedOut; break }
+        }
+    }
+    let _ = try child.wait_within(200_000_000)
+    child.abort()
+    (said.into_str_lossy(), late)
+}
+
+/// The variables in what a shell printed. Empty without a PATH.
+fn learned(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for name in LEARNED {
+        let value = marked(text, name)
+        if !value.is_empty() { out.push((name.clone(), value)) } else if name == "PATH" { return [] }
+    }
+    out
+}
+
+fn marked(text: str, name: str) -> str {
+    let parts = text.split("__T3_${name}_START__")
     if parts.len() < 2 { return "" }
-    let tail = parts[1].split("__T3_PATH_END__")
+    let tail = parts[1].split("__T3_${name}_END__")
     if tail.len() < 2 { return "" }
     let out = ""
     out.push(tail[0].trim())
@@ -269,7 +334,18 @@ test "secrets come from the store and the login PATH leads" {
         let env = instance_env(xs[2], Surroundings { vars: [("KEY", "old")], user_home: "/u", path: "/a:/b" }, "/t3")
         assert env.contains("KEY=from store") && env.contains("PATH=/a:/b") && env.contains("T3CODE_HOME=/t3") && !env.contains("KEY=old")
         assert instance_env(xs[1], Surroundings { vars: [], user_home: "/u", path: "/a" }, "/t3").contains("CLAUDE_CODE_ENTRYPOINT=t3-code") && !env.any({ e => e.starts_with("CLAUDE") })
-        assert merge_paths("/x:/y", "/y:/z::") == "/x:/y:/z" && marked("noise__T3_PATH_START__/x\n__T3_PATH_END__") == "/x"
-        assert login_path().contains("/bin") && find_binary("sh", "/nope:/bin") == .Some("/bin/sh") && find_binary("sh", "/nope") == .None
+        assert merge_paths("/x:/y", "/y:/z::") == "/x:/y:/z"
+        let said = learned("noise__T3_PATH_START__/x\n__T3_PATH_END____T3___MISE_DIFF_START__d\n__T3___MISE_DIFF_END____T3_FNM_MULTISHELL_PATH_START____T3_FNM_MULTISHELL_PATH_END____T3_JAVA_HOME_START__/j\n__T3_JAVA_HOME_END__")
+        assert said == [("PATH", "/x"), ("__MISE_DIFF", "d"), ("JAVA_HOME", "/j")] && learned("__T3_JAVA_HOME_START__/j__T3_JAVA_HOME_END__").is_empty()
+        let vars: Vec<(str, str)> = [("PATH", "/bin"), ("JAVA_HOME", "/own"), ("__MISE_DIFF", "old")]
+        adopt(mut vars, said, "/x:/bin")
+        assert vars == [("JAVA_HOME", "/own"), ("__MISE_DIFF", "d"), ("PATH", "/x:/bin")]
+        // Not held up by what a profile leaves running, and not for ever by one that hangs.
+        let (text, late) = say_in_session("/bin/sh", "sleep 9 & printf '%s' $LAST_MARK", 5_000_000_000)
+        assert text.contains(LAST_MARK) && !late && say_in_session("/bin/sh", "sleep 9", 200_000_000).1
+        // Terminals and scripts get the variables, not the path beside them.
+        let around = read_surroundings()
+        assert around.path.contains("/bin") && around.vars.contains(("PATH", around.path.clone()))
+        assert find_binary("sh", "/nope:/bin") == .Some("/bin/sh") && find_binary("sh", "/nope") == .None
     }
 }
