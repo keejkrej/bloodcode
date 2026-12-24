@@ -1,8 +1,8 @@
 # Chat pane status
 
 Code: `desktop/src/chat`, its demo in `desktop/src/chat/demo`, its place in the window in
-`desktop/src/shell/pane.blood`. Checked on 2026-12-23 against the official server
-0.1.18-nightly.20261222.6627.
+`desktop/src/shell/pane.blood`. Checked on 2026-12-24 against our own server (`out/t3`), and on
+2026-12-23 against the official one, 0.1.18-nightly.20261222.6627.
 
 ## Try it
 
@@ -15,7 +15,13 @@ blood build desktop -o out/t3desktop
 desktop/src/shell/menu_check.sh out/t3desktop T3_PROGRAM 48906 out/chat   # menus and drafts, no message sent
 desktop/src/shell/chat_check.sh out/t3desktop T3_PROGRAM 48904 out/chat   # real provider, two short turns
 desktop/src/shell/work_check.sh out/t3desktop T3_PROGRAM 48905 out/chat   # queue, steer, live output; real provider
+desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48907 out/past launch   # worktree launches, no model
+desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past     # changes, rewinds, pictures, no model
 ```
+
+Give absolute paths. The two parts of `past_check.sh` can run side by side; each takes about 25 seconds.
+In them `shell/stand_in_claude.mjs` takes the place of the `claude` program: it speaks its protocol and
+writes only the files that a message like `WRITE a.txt one` names.
 
 States: `timeline running steps scrolled others draft long files commands models modes approval answers
 question chosen several offline diff split unfolded nowrap terminal queue editing skills`.
@@ -34,6 +40,9 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 - `dock.blood` is everything below the timeline: composer, menus, approvals, questions. `editor.blood`
   is the text field, `trigger.blood` finds `@`, `/` and `$` and ranks what they offer.
 - `queue.blood` is the list of waiting messages, `keep.blood` what a draft is made of on disk.
+- `place.blood` is where a new thread will work (current checkout or new worktree, and its base branch)
+  and the card that shows the worktree being made ready.
+- `turns.blood` is "Edit from here" and what a turn changed. `pictures.blood` shows attached pictures.
 - `diffs.blood` is the diff panel, `terminal.blood` the terminal pane.
 - The shell holds one `State` for all threads; drafts, open rows and scroll places are kept per thread in it.
   `shell/drafts.blood` writes the drafts to disk.
@@ -54,6 +63,10 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | `/` offers the provider's commands and skills, `$` the skills, `@` the files of the thread's own folder | Real window, official server |
 | Drafts, and threads never sent, survive quitting with text, mentions, model and permissions | Real window, two runs of the app |
 | Typing while nothing has focus goes to the composer | Real window; tests |
+| New thread in a new worktree: base branch from a searched list, start from origin, default from `defaultThreadEnvMode`; stages with the setup script's output; Stop; Try again | Real window, our server, files looked at on disk; start from origin: tests only |
+| "Edit from here": asks first, says what is lost, conversation only or with the files. The text returns to the composer, and a draft that is there stays | Real window, our server: files right after a rewind, unchanged after a refusal and after Escape |
+| What one turn changed, and the whole thread, from the server's checkpoints, with "+N −M" | Real window, our server; without a checkpoint the list of edits is shown as before (tests) |
+| Attached pictures small in the composer and in messages; files dropped on the window | Real window, our server, dropped through the app's own drop code; not by hand |
 | Markdown: lists, tasks, tables, quotes, links, highlighted code, copy | Tests and PNGs |
 | Composer: wrapping, selection, undo, input methods, paste, attachments | Tests and PNGs |
 | Questions: one choice, several, own text | Tests and PNGs |
@@ -74,8 +87,9 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
 
 - Questions on a live server. Declining is seen only through the guard, not as a step of its own.
 - Opening a left-out diff on a live server: the guard allows no file edits.
-- `chat_check.sh` and `work_check.sh` passed before the server's menus and the drafts were added. They
-  were not run again, to keep the number of turns small; `menu_check.sh` covers what was added.
+- A rewind of a Codex thread, and one refused because of submodules, a shared folder or a running turn,
+  in a window. The refusal seen there was a locked Git index; all of them take the same way.
+- A drag from Finder by hand.
 - Dictation and input methods by hand, VoiceOver.
 
 ## Needed from other areas
@@ -88,11 +102,15 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
   text; the original's own `/secret`, `/side`, `/btw`, `/fork` and `/clear`. Skills stay plain text
   instead of chips. Models that only one folder has are ignored.
 - Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
-- "Changes in this thread" shows each edit, not the difference between checkpoints, and titles have no
-  "+N −M". A log has no "copy path" button. A subagent's long prompt and result stay cut off.
+- Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
+  project's own `t3.json` is not read.
+- Changes cover one repository. A thread cannot go back to the start of a change of provider, because
+  the server refuses it.
+- A log has no "copy path" button. A subagent's long prompt and result stay cut off.
 - Drafts of answers to questions, and of edits to waiting messages, are not kept. A new thread's draft
   keeps its provider and model but not further model options. Drafts of the official app are not taken over.
-- Attached images show as named chips, not as thumbnails. Files cannot be dropped on the window.
+- A click on a picture opens it in the user's own app; there is no large view here. SVG files show a sign
+  instead of the picture. Pictures dragged out of a browser, which are not files, are not taken.
 - Text in the diff panel cannot be selected; a file's path can be copied.
 
 ## Known limits

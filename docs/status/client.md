@@ -1,8 +1,8 @@
 # Desktop client status
 
 Code: `desktop/src/client`, `desktop/src/model`. The API for the shell is described at the top of
-`desktop/src/client/client.blood`. Checked on 2026-12-23 against the official server
-0.1.18-nightly.20261222.6627.
+`desktop/src/client/client.blood`. Checked on 2026-12-24 against our own server (`out/t3`), and on
+2026-12-23 against the official one, 0.1.18-nightly.20261222.6627.
 
 ## Try it
 
@@ -43,6 +43,11 @@ blood build t3probe.main -o probe
 | Queue (`queue.blood`) | Queue, steer, edit, remove, reorder | All of them, and the next message starting by itself |
 | Commands and skills (`menus.blood`) | `server.refreshProviders` for the thread's folder; asked again after 5 minutes | 80 commands and skills, 15 of them skills |
 | Files (`menus.blood`) | `projects.searchEntries`, one at a time, in the worktree or else the project | The file is found, best match first |
+| Worktree launches (`place.blood`) | `vcs.listRefs`, `orchestration.launchThread`, `subscribeWorktreeSetup`, `worktreeSetup.cancel`, `prepared-run.retry` | Launch, stages, stop, failure, retry |
+| Rewind (`rewind.blood`) | `checkpoint.rollback` with and without `restoreFiles` | Both, and a refusal |
+| Changes (`past.blood`) | `orchestration.getTurnDiff`, `orchestration.getFullThreadDiff` | One turn and the whole thread |
+| Title, snooze, unread (`actions.blood`) | `orchestration.dispatchCommand` | All of them |
+| Pictures (`pictures.blood`) | `assets.createUrl`, then copied to a temp folder | A sent picture comes back |
 | Approvals | | Approve; decline only through the checks' guard |
 
 `model.blood` gained for this:
@@ -55,8 +60,21 @@ blood build t3probe.main -o probe
   `EditQueued`, `RemoveQueued`, `MoveQueued`.
 - Menus: `Offer`, `Found`, `FoundFile`, `Data.offers`, `Data.offering`, `Data.found`; actions
   `ListOffers`, `FindFiles`.
+- Launches: `Place`, `Thread.place`, `Branch`, `Branches`, `Stage`, `Phase`, `Setup`, `Data.branches`,
+  `Data.setup`; actions `SetPlace`, `ListBranches`, `StopSetup`, `RetrySetup`.
+- Rewind: `RewindPoint`, `Rewound`, `Data.rewinds`, `Data.rewound`; action `Rewind`.
+- Changes: `ChangedFile`, `TurnChanges`, `TurnDiff`, `Data.turns`, `Data.last_turn`, `Data.diff`; action `ShowDiff`.
+- Thread's menu: `Thread.snoozed_until_ms`, `can_snooze`, `has_result`, `renaming`, `FOREVER_MS`; actions
+  `Retitle`, `Snooze`, `MarkUnread`.
+- Pictures: `Body.User.pictures`, `Picture`, `Data.pictures`; action `FetchPicture`.
 - Drafts: `Thread.unsent`; action `ResumeThread`. `NewThread` opens the project's unsent thread again,
   as the original does, instead of replacing it.
+
+New threads take their permissions from `defaultRuntimeMode`, or from the project's own override. When
+that cannot be read they are supervised. Until 2026-12-24 they always had full access.
+
+Two capabilities of the server are read. Without `commandOutputStreaming` there is no live output. Without
+`threadStop`, which our server does not have, a run is stopped with `run.interrupt`.
 
 ## Tested only with fixtures or by hand-made input
 
@@ -75,8 +93,7 @@ blood build t3probe.main -o probe
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
-- New threads run in the project root. There is no worktree or branch choice in `model.Action`.
-- Snooze, thread groups, goals, forks, provider sign-in, a file browser and git: not in the model
+- Thread groups, goals, forks, provider sign-in, a file browser and git: not in the model
   contract yet.
 - Terminals: an attach that failed is tried again only on reconnect, and very long pastes go in one write.
 - With several provider sessions in a thread, the last one alive is taken as the current one.
