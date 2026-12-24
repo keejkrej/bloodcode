@@ -260,6 +260,9 @@ final class Painter {
         c = null;
     }
 
+    // The Blood renderer packs IEEE binary16 directly into the byte buffer. getShort
+    // has no half-float annotation. Half.toFloat(short) does the explicit conversion.
+    @android.annotation.SuppressLint("HalfFloat")
     private static float half(int p) { return Half.toFloat(b.getShort(p)); }
 
     /** Four half floats: light, not sRGB, and already multiplied with their alpha. */

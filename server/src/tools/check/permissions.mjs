@@ -21,6 +21,25 @@ const configure = (lab, enabled, project) => {
   return lab.must("server.updateSettings", { patch: project ? { projectSettingsOverrides: { [project]: choice } } : choice });
 };
 const listed = async (caller) => (await caller.ask("tools/list")).result.tools.map((t) => t.name);
+const ownerOnly = async (caller) => {
+  const tools = await listed(caller);
+  return !tools.some((t) => /pairClient|pairLink|client[_-]pairing|pairing[_-]token/i.test(t))
+    && denied(await caller.call("peerLinks.pairClient", {}))
+    && denied(await caller.call("peerLinks.pairLink", { access: "read-only" }));
+};
+const pairing = "/api/peer-link/client-pairing";
+const pairBody = { method: "POST", body: JSON.stringify({ clientLabel: "Lab", scopes: ["orchestration:read"] }) };
+async function agentKey(server) {
+  const auth = (server.http_headers ?? server.headers).Authorization;
+  if (!auth?.startsWith("Bearer ")) throw new Error("the stand-in did not receive an agent credential");
+  const headers = { authorization: auth, "content-type": "application/json" };
+  const request = async (path, init) => {
+    const r = await fetch(new URL(path, server.url), { ...init, headers });
+    await r.body?.cancel();
+    return r.status;
+  };
+  return await request("/api/auth/websocket-ticket/rpc", { method: "POST" }) === 401 && await request(pairing, pairBody) === 401;
+}
 const read = async (url, token, init) => {
   const response = await fetch(there + url, { ...init, headers: { authorization: "Bearer " + token, ...init?.headers } });
   await response.body?.cancel();
@@ -48,7 +67,10 @@ async function projects(agent, target) {
   const made = await narrow.call("t3_thread_launch", launch);
   const arrived = await far.settled(made.threadId, (p) => p.runs.at(-1)?.status === "running");
   check("a narrow caller on a full link keeps a limited origin", arrived.thread.linkOrigin?.access === "auto-accept-edits");
-  const onBehalf = mcp((await far.given(made.threadId)).servers["t3-code"]);
+  const server = (await far.given(made.threadId)).servers["t3-code"];
+  const onBehalf = mcp(server);
+  check("even a full linked caller has no client-pairing tool", await ownerOnly(full));
+  check("a task started through a link has no client-pairing tool or credential", await ownerOnly(onBehalf) && await agentKey(server));
   const available = await listed(onBehalf);
   check("the linked task keeps ordinary delegation and loses privileged tools", available.includes("delegate_task") && !["t3_environment_link", "t3_project_create", "schedule_task", "preview_open", "pull_request_create"].some((n) => available.includes(n)));
   check("the linked task cannot invoke a hidden tool", denied(await onBehalf.call("t3_environment_links")));
@@ -60,9 +82,15 @@ async function projects(agent, target) {
   check("a local descendant inherits the link and cannot widen it", nested.linkOrigin?.sessionId === arrived.thread.linkOrigin?.sessionId && nested.runtimeMode === "auto-accept-edits" && denied(await onBehalf.call("delegate_task", { task: "SAY wide", runtimeMode: "full-access" })));
   check("one limited link cannot change another's thread", denied(await edits.call("t3_thread_update", { threadId: made.threadId, action: "rename", title: "No" })));
   check("the originating link can change its own thread", (await narrow.call("t3_thread_update", { threadId: made.threadId, action: "rename", title: "Yes" })).title === "Yes");
+  const heldWait = narrow.call("t3_thread_wait", { threadId: made.threadId, timeoutMs: 5000 });
+  const childWait = onBehalf.call("t3_thread_wait", { threadId: made.threadId, timeoutMs: 5000 });
+  await pause(250);
   check("the originating link can be revoked", await read("/oauth/mcp/revoke", "", { method: "POST", body: new URLSearchParams({ token: narrow.token }) }) === 200);
-  check("the limited task loses its tools when the link is revoked", !(await listed(onBehalf)).length && denied(await onBehalf.call("delegate_task", { task: "SAY revoked" })));
   far.go("linked");
+  const withheld = (answer) => denied(answer) && !answer.status && !answer.runId && !answer.resultRun;
+  check("a wait that ends right after revocation gives no held answer", withheld(await heldWait));
+  check("the agent's held answer is withheld too", withheld(await childWait));
+  check("the limited task loses its tools when the link is revoked", !(await listed(onBehalf)).length && denied(await onBehalf.call("delegate_task", { task: "SAY revoked" })));
   await configure(far, false, "q");
   const projects = await reader.call("t3_project_list");
   check("a project opt-out is applied to an open link before pagination", projects.projects?.length === 1 && projects.projects[0].id === "p" && !projects.nextCursor);
@@ -101,6 +129,11 @@ async function projects(agent, target) {
   check("the receiver stops link reads", await read("/api/links/thread/stream?thread=" + encodeURIComponent(made.threadId), reader.token) === 403);
   check("the receiver stops new pairing codes", await read("/api/auth/pairing-token", far.server.token, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ purpose: "peer-link", access: "read-only" }) }) === 403);
   check("the receiver stops link registration", await read("/oauth/mcp/register", "", { method: "POST", body: "{}" }) === 403);
+  check("a stranger cannot read the pairing policy", await read(pairing, "", pairBody) === 401);
+  check("the pairing route declines a browser first", await read(pairing, "", { ...pairBody, headers: { origin: there } }) === 403);
+  const forbidden = await fetch(there + pairing, { ...pairBody, headers: { authorization: "Bearer " + full.token, "content-type": "application/json" } });
+  const error = await forbidden.json();
+  check("a disabled link returns the client's pairing error shape", forbidden.status === 403 && error._tag === "EnvironmentHttpForbiddenError" && !!error.message);
   check("refused remote tasks never reached a provider", far.prompts().length === before);
   await configure(far, true);
   check("turning links back on preserves the existing grant", (await reader.call("t3_project_read", { projectId: "p" })).title === "Kitchen");
@@ -141,6 +174,7 @@ try {
   check("the pairing code is absent from the failure", !JSON.stringify(refused).includes(credential));
   const toolOverrides = { mcpServers: { db: false }, skills: { quiet: false } };
   const agent = await near.agent("parent", "codex", { toolOverrides });
+  check("a local agent has no client-pairing tool or credential", await ownerOnly(agent) && await agentKey(agent.servers["t3-code"]));
   check("a known environment id alone grants no permission", denied(await agent.call("delegate_task", { task: "SAY too early", target })));
   await pair("auto-accept-edits");
   await betweenTurns(agent, target);

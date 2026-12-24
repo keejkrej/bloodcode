@@ -5,6 +5,11 @@
 namespace t3.tools
 
 const PARCEL_LIMIT: u64 = 52_428_800
+/// Compressed size does not establish how much a worktree will write. Count each checked-out
+/// path, including every copy of a shared blob, before changing any local branch.
+const CHECKOUT_LIMIT: u64 = 268_435_456
+const CHECKOUT_FILES: u64 = 100_000
+const TREE_LIST_LIMIT: u64 = 16_777_216
 const GIT_SECONDS: u64 = 900
 /// The branches that carry the work of subagents which had a checkout of their own.
 const MOVED_BRANCHES: str = "t3code/moved/"
@@ -25,10 +30,10 @@ struct Checkout { git: t3.vcs.Git, root: str, quiet: Vec<str> }
 /// The files of a checkout as commits: the working tree, and what was staged if that differs.
 struct Shot { commit: str, staged: str, tree: str, uncommitted: bool }
 
-fn Checkout.run(c: Checkout, args: Vec<str>, env: Vec<str> = [], input: Option<str> = .None) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs } {
+fn Checkout.run(c: Checkout, args: Vec<str>, env: Vec<str> = [], input: Option<str> = .None, limit: u64 = 268_435_456) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs } {
     let all = c.quiet.clone()
     all.append_cloned(args)
-    c.git.run(t3.vcs.Ask { op: "ThreadMove", cwd: c.root.clone(), args: all, env: env.clone(), input: input.clone(), limit: 268_435_456, seconds: GIT_SECONDS })
+    c.git.run(t3.vcs.Ask { op: "ThreadMove", cwd: c.root.clone(), args: all, env: env.clone(), input: input.clone(), limit, seconds: GIT_SECONDS })
 }
 fn Checkout.ok(c: Checkout, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } { c.run(args).ok() }
 fn Checkout.word(c: Checkout, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } { let r = c.run(args); if r.ok() { t3.vcs.own(r.out.trim()) } else { "" } }
@@ -72,6 +77,35 @@ fn gitlinks(c: Checkout, tree: str) -> Vec<(str, str)> needs { std.sys.Process, 
         if halves.len() == 2 { out.push((t3.vcs.own(halves[1]), t3.vcs.own(std.text.split(halves[0], " ")[2]))) }
     }
     out
+}
+
+/// Read sizes from Git, including symlinks. A truncated or malformed listing cannot establish a
+/// bound. Gitlink rows have no size and are checked against the receiving project separately.
+fn received_tree(c: Checkout, tree: str, max_bytes: u64) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let listing = c.run(["ls-tree", "-r", "-z", "--long", "--full-tree", tree.clone()], [], .None, TREE_LIST_LIMIT)
+    if !listing.ok() || listing.cut { fail wrong("refused", "The files of the handed-off work could not be counted.") }
+    let links: Vec<(str, str)> = []
+    let remaining = max_bytes
+    let files: u64 = 0
+    let bad = wrong("refused", "The handed-off work has an unreadable file size.")
+    for row in std.text.split(listing.out, "\0") {
+        if row.is_empty() { continue }
+        files += 1
+        if files > CHECKOUT_FILES { fail wrong("refused", "The handed-off work has more than $CHECKOUT_FILES files.") }
+        let parts = std.text.splitn(row, "\t", 2)
+        if parts.len() != 2 || parts[1].is_empty() { fail bad }
+        let header = std.text.split_whitespace(parts[0])
+        if header.len() != 4 { fail bad }
+        if header[0] == "160000" && header[1] == "commit" {
+            links.push((t3.vcs.own(parts[1]), t3.vcs.own(header[2])))
+            continue
+        }
+        if header[1] != "blob" { fail bad }
+        let size = std.text.parse_u64(header[3]) ?? fail bad
+        if size > remaining { fail wrong("refused", "The handed-off work exceeds the unpacked checkout size limit.") }
+        remaining -= size
+    }
+    links
 }
 
 /// Whether anything was changed in a repository, looking only.
@@ -270,7 +304,7 @@ fn numbered(all: Vec<Extra>) -> Vec<(u64, Extra)> {
 
 /// What to unpack, and where. `trusted`: the sender may do everything here anyway, so submodules may come
 /// from wherever it says.
-struct Unpacking { root: str, worktree: str, id: str, bundle: str, branch: Option<str>, tip: str, snapshot: str, extras: Vec<(str, str)>, submodules: bool = true, trusted: bool = true }
+struct Unpacking { root: str, worktree: str, id: str, bundle: str, branch: Option<str>, tip: str, snapshot: str, extras: Vec<(str, str)>, submodules: bool = true, trusted: bool = true, max_checkout: u64 = CHECKOUT_LIMIT }
 
 /// A worktree made from a bundle, and what takes it back out: refs as (name, commit now, commit before).
 struct Unpacked { branch: Option<str>, worktree: str, root: str, refs: Vec<(str, str, str)> }
@@ -326,11 +360,14 @@ fn have_base(c: Checkout, bundle: str, branch: Option<str>) needs { std.sys.Proc
 fn sits_on(c: Checkout, commit: str, on: str) -> bool needs { std.sys.Process, std.sys.Fs } { c.word(["rev-list", "--parents", "-n", "1", commit.clone()]) == "$commit $on" }
 
 fn unpack_steps(c: Checkout, u: Unpacking, mut done: Unpacked) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let bundle_file = std.sys.Fs.stat(u.bundle) catch { _ => fail wrong("refused", "The handoff bundle is missing.") }
+    if bundle_file.kind != .File || bundle_file.len > PARCEL_LIMIT { fail wrong("refused", "The handoff requires a bundle of at most 50 MiB.") }
     have_base(c, u.bundle, u.branch)?
     let (snapshot, index, branches) = (move_ref(u.id, "snapshot"), move_ref(u.id, "index"), move_ref(u.id, "branches"))
     let has_index = !c.word(["bundle", "list-heads", u.bundle.clone(), index.clone()]).is_empty()
     // Forced: a try that was cut off may have left the ref behind.
-    let fetch: Vec<str> = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", u.bundle.clone(), "+$snapshot:$snapshot"]
+    // Keep received objects packed while checking what they would write to disk.
+    let fetch: Vec<str> = ["-c", "fetch.unpackLimit=1", "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", u.bundle.clone(), "+$snapshot:$snapshot"]
     if has_index { fetch.push("+$index:$index") }
     if !u.extras.is_empty() { fetch.push("+$branches:$branches") }
     let _ = c.must("fetch", fetch)?
@@ -343,11 +380,12 @@ fn unpack_steps(c: Checkout, u: Unpacking, mut done: Unpacked) needs { std.sys.P
         for (name, commit) in u.extras { if !sent.slice(1, sent.len()).any({ s => s == commit }) || !name.starts_with(MOVED_BRANCHES) || !c.ok(["check-ref-format", "refs/heads/$name"]) { fail wrong("refused", "The bundle does not hold the subagent work it was sent with.") } }
     }
     if u.branch is .Some(b) { if b.starts_with("-") || !c.ok(["check-ref-format", "refs/heads/$b"]) { fail wrong("refused", "The moved branch has a name that Git does not accept.") } }
-    let links = gitlinks(c, u.snapshot)?
-    let modules = !links.is_empty() && u.submodules && (u.trusted || same_modules(c, u.snapshot))
-    if !links.is_empty() && !modules {
+    let links = received_tree(c, u.snapshot, u.max_checkout)?
+    if !links.is_empty() && !u.trusted { check_module_sources(c, u.snapshot, links)? }
+    let modules = !links.is_empty() && u.submodules
+    if !links.is_empty() && !u.submodules {
         let before = gitlinks(c, u.tip)?
-        for (path, commit) in links { if !before.any({ b => b.0 == path && b.1 == commit }) { fail wrong("refused", if u.submodules { "Submodule $path was added or its URL changed, which requires a full-access link." } else { "This move changes submodule $path, but worktree submodules are set to Skip here. Enable submodules in project settings, then move again." }) } }
+        for (path, commit) in links { if !before.any({ b => b.0 == path && b.1 == commit }) { fail wrong("refused", "This move changes submodule $path, but worktree submodules are set to Skip here. Enable submodules in project settings, then move again.") } }
     }
     let moving = u.extras.clone()
     if u.branch is .Some(b) { moving.push((b.clone(), u.tip.clone())) }
@@ -381,14 +419,64 @@ fn unpack_steps(c: Checkout, u: Unpacking, mut done: Unpacked) needs { std.sys.P
     let empty = w.must("ls-tree", ["ls-tree", "-z", "--name-only", u.snapshot.clone()])?.is_empty()
     if !empty { let _ = w.must("checkout", ["checkout", "--quiet", "--no-overlay", "--ignore-skip-worktree-bits", u.snapshot.clone(), "--", "."], skip)? }
     // While the index still holds the moved commits of the submodules.
-    if modules { let _ = w.must("submodule", ["submodule", "--quiet", "update", "--init", "--recursive"], skip)? }
+    if modules {
+        // A limited link has only established permission for the top-level paths checked above.
+        let _ = w.must("submodule", ["submodule", "--quiet", "update", "--init", if u.trusted { "--recursive" } else { "--checkout" }], skip)?
+    }
     let reset: Vec<str> = if empty { ["-c", "core.sparseCheckout=false"] } else { [] }
     reset.append_cloned(["reset", "--quiet", if staged.is_empty() { u.tip.clone() } else { staged }, "--", "."])
     let _ = w.must("reset", reset, skip)?
 }
 
-/// Whether the submodules sent come from where the ones here do.
-fn same_modules(c: Checkout, snapshot: str) -> bool needs { std.sys.Process, std.sys.Fs } {
-    let here = c.word(["rev-parse", "--verify", "--quiet", "HEAD:.gitmodules"])
-    !here.is_empty() && here == c.word(["rev-parse", "--verify", "--quiet", "$snapshot:.gitmodules"])
+/// Git looks up a submodule by name, which can differ from its path.
+struct ModuleSources { names: Map<str, str> = Map.new(), urls: Map<str, str> = Map.new() }
+
+/// Read a committed .gitmodules through Git itself, or the receiving repository's own config.
+/// Neither a file named in the incoming config nor a file in a dirty checkout can add permission.
+fn module_sources(c: Checkout, tree: str) -> ModuleSources needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let args: Vec<str> = ["config", "--no-includes", "--null"]
+    if tree.is_empty() { args.push("--local") }
+    else {
+        if c.word(["rev-parse", "--quiet", "--verify", "$tree:.gitmodules"]).is_empty() { return ModuleSources {} }
+        args.push("--blob")
+        args.push("$tree:.gitmodules")
+    }
+    args.append_cloned(["--get-regexp", "^submodule\\..+\\.(path|url)$"])
+    let r = c.run(args, [], .None, 1_048_576)
+    let bad = wrong("refused", "The submodule sources could not be verified.")
+    if r.cut || (!r.ok() && !(r.code == 1 && r.out.is_empty())) { fail bad }
+    let sources = ModuleSources {}
+    for row in std.text.split(r.out, "\0") {
+        if row.is_empty() { continue }
+        let pair = std.text.splitn(row, "\n", 2)
+        if pair.len() != 2 || pair[1].is_empty() || pair[1].contains("\n") || pair[1].contains("\r") { fail bad }
+        let (key, value) = (t3.vcs.own(pair[0]), t3.vcs.own(pair[1]))
+        if key.ends_with(".path") {
+            if (try sources.names.get(value)) is .Ok(_) { fail bad }
+            sources.names.insert(value, key[0..key.len() - 5].clone())
+        } else {
+            let name = key[0..key.len() - 4].clone()
+            if (try sources.urls.get(name)) is .Ok(_) { fail bad }
+            sources.urls.insert(name, value)
+        }
+    }
+    sources
+}
+
+/// A sender's tip is part of the parcel. It cannot authorize where the receiver fetches from.
+fn check_module_sources(c: Checkout, snapshot: str, links: Vec<(str, str)>) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let incoming = module_sources(c, snapshot)?
+    let here = module_sources(c, "HEAD")?
+    let configured = module_sources(c, "")?
+    for (path, _) in links {
+        let bad = wrong("refused", "Submodule $path was added or its URL changed, which requires a full-access link.")
+        let name = incoming.names.get(path) ?? fail bad
+        let url = incoming.urls.get(name) ?? fail bad
+        let known = here.names.get(path) ?? "submodule.$path"
+        let in_head = here.urls.get(known) ?? ""
+        let local = configured.urls.get(known) ?? ""
+        if url != in_head && url != local { fail bad }
+        // A renamed section must not choose an unrelated local URL for this path.
+        if name != known && (configured.urls.get(name) ?? url) != url { fail bad }
+    }
 }

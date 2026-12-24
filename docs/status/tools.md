@@ -43,8 +43,16 @@ config files. It stands for one thread and ends with the process.
 
 ## Links between machines: what they need
 
-This is how the official server does it, read from its source. Ours does the same; the section after
-this one says how it was checked and where it differs.
+Bloodcode allows local delegation during a live provider turn. The turn must belong to the current
+run and attempt. A child keeps the thread's tool and skill restrictions. No account or machine link is
+needed for work on the same machine.
+
+Work on another machine requires an explicit one-way link. Signing in to Railway or discovering an
+environment does not grant that access. Both servers check `linkedEnvironmentsEnabled` and the
+relevant project's settings. The preference defaults to enabled, as in the desktop app. A project can
+turn linking off even when the server allows it. Turning it off pauses collection of remote results.
+Turning it back on resumes collection if the link is still valid. Removing a link ends the affected
+waits and streams. A replacement link cannot receive replies held under the previous grant.
 
 ### Credentials
 
@@ -54,7 +62,7 @@ the key allows and can take it back. Two machines that use each other have two l
 - **On the calling machine**: a row in `peer_environment_links` (address list, access, end, last
   contact, last error) and the key itself in the secret `peer-link-<32 hex digits>`. The row only
   names the secret. Linking the same machine again replaces both and revokes the old key.
-- **On the called machine**: an ordinary client session (`mcp-client`, a bearer token) for the client
+- **On the called machine** a dedicated link session (`mcp-client`, a bearer token) for the client
   `t3code-peer-link`. It lasts 30 days and is renewed while it is used. It opens `/mcp`,
   the thread readings under `/api/links/thread` and `POST /api/peer-link/client-pairing`, and nothing else:
   no WebSocket, no files, no settings page.
@@ -69,10 +77,12 @@ the key allows and can take it back. Two machines that use each other have two l
 | `approval-required`, `auto-accept-edits`, `auto` | read, operate | start threads up to that mode, and change only what the same link started |
 | `full-access` | read, operate, settings, source control | what an agent with full access may do here |
 
-The mode of the calling thread narrows this once more with every call (`T3-Mode-Limit`), and it can
-only narrow. Below full access every thread a link starts is marked with the link (`linkOrigin`), and
-so is all that comes from it. Marked work may not change the user's own threads, projects, settings or
-schedules, and may not use this machine's own links to travel on.
+The calling thread can lower the effective grant on every call (`T3-Mode-Limit`). Both servers check
+the tool and requested action against that grant. Below full access, `linkOrigin` marks the new thread
+and its descendants, including when a limited caller uses a full-access link. Marked agents stay in
+their project, cannot change the owner's threads or settings, and cannot use this machine's other links.
+The owner may pair an app or request a new link code through a full-access link. Neither operation
+is an agent tool.
 
 ### How a machine is reached
 
@@ -83,8 +93,9 @@ followed. Several addresses are tried side by side. `https` goes through the sys
 server's encryption does (see `connect.md`); without `curl` such an address does not answer. T3 Connect is only one more `https` address: the
 relay forwards the same `/mcp`, and the key is still the link's own.
 
-Both sides must say `peerLinks`, `mcpModeLimitHeader` and `linkFence` in their description, otherwise
-the official server refuses to link. A server may only say so once it really enforces both.
+Both sides must advertise `peerLinks`, `mcpModeLimitHeader` and `linkFence`. Before sending a link
+code, Bloodcode also checks for `peerLinkPairingCodes`. An address suggested for another machine
+must match the chosen environment ID and must not point back to this machine.
 
 ### When the other side is away or restarts
 
@@ -113,6 +124,12 @@ conversation goes along (at most 2,000 messages and 4 MB of text). The thread's 
 link's access. What is asked and how far it got is stored before each step, so a restart goes on from
 there and the same thread is never made twice.
 
+The receiver limits the bundle to 50 MiB and checks the snapshot before creating a worktree.
+Its files may total at most 256 MiB across 100,000 paths, counting every copy of a shared blob.
+For a limited link, a submodule's URL must match that path in the receiver's HEAD or local Git
+configuration. Only those top-level submodules are initialized. The sender's branch cannot grant
+permission to fetch from a new address.
+
 ### Files that a linked machine sent
 
 A folder can name programs: Git hooks and filters, Claude Code's `.claude/settings.json` and `.mcp.json`,
@@ -133,8 +150,7 @@ worktree for your own thread.
 
 **Still open:**
 
-- A link with full access is not limited by this: it may start programs here anyway. If the agent that asks
-  over such a link is itself below full access, hooks are off while its worktree is made, but filters run.
+- A caller with full access on a full-access link may start programs in that folder.
 - Hooks named in your own Git settings (`hook.<name>.command`) still run in your own checkouts.
 - When you push or pull in a sent folder yourself, a relative path in your `core.sshCommand` or credential
   helper would be looked up there.
@@ -149,13 +165,13 @@ Cancelling the task or removing the link stops that at once. A list of projects 
 
 ## Links between machines: what is built
 
-Each check runs the same scenario on four pairs of fresh servers on loopback (ours to ours, ours to the
-official one, the official one to ours, official to official) and compares every answer with the last
-pair. The agents are stand-ins.
+The comparison scripts use four pairs of fresh servers on loopback. The standalone checks below
+use only Bloodcode, fresh homes and local stand-ins.
 
 | Part | Check |
 | --- | --- |
 | Signing a machine in, renewing and revoking its key, and every refusal there | `blood test server/src/http`, `links.mjs` |
+| Live turns, both projects' preferences, reduced grants, dedicated link codes and held replies | `permissions.mjs` |
 | What a linked machine may do here, for each access, and the limits it cannot pass | `links.mjs`, compared with the official server |
 | Linking, unlinking, listing and naming machines, by agents, by the app and through a card | `cards.mjs`, `peers.mjs` |
 | `environmentId` on the thread, project and schedule tools | `peers.mjs` |
@@ -166,7 +182,7 @@ pair. The agents are stand-ins.
 | Addresses by `https`: certificates, IPv6, long and binary requests, a thread as it goes on | `https.mjs`, with a TLS proxy and a certificate made for it |
 | Reading a thread over a link as it goes on, and pairing an app with a linked machine | `reads.mjs` |
 
-**Where the secrets are.** The calling side keeps its key only in T3's secret store
+**Where the secrets are.** The calling side keeps its key only in Bloodcode's secret store
 (`peer-link-<32 hex digits>`, mode 0600). The called side stores a hash. No key, code or secret name is
 in an answer, an event or a log; `links.mjs`, `peers.mjs` and `cards.mjs` search for them.
 
@@ -219,6 +235,21 @@ app talking to our server about links.
 - Linux.
 
 ## Running the checks
+
+For offline checks, point `BLOODCODE` to an isolated build and run each check separately from
+`server/src/tools/check`. The two-machine checks also use the next port. The local pull-request
+fixture uses a stand-in forge and a local repository.
+
+```
+node work.mjs "$BLOODCODE" 4441
+node permissions.mjs "$BLOODCODE" 4691
+node errands.mjs "$BLOODCODE" 4621 --local
+node sent.mjs "$BLOODCODE" 4661
+node faults.mjs "$BLOODCODE" 4671
+node local-pulls.mjs "$BLOODCODE" 4481
+```
+
+For reference comparisons, set `T3_OFFICIAL` explicitly to an isolated reference binary.
 
 ```
 blood test server/src/tools
