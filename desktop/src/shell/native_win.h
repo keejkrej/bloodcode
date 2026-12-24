@@ -12,6 +12,7 @@ uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_
 bool t3_shell_is_quiet(void);   // a window check runs
 bool t3_shell_is_unseen(void);  // and nobody may see it
 void t3_shell_wake(int32_t why);
+bool t3_win_key(uint64_t host, UINT msg, WPARAM wp, LPARAM lp);
 // The window (HWND), or NULL while there is none.
 void *t3_win_window(void);
 void t3_shell_take_drops(HWND win);

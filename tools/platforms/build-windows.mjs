@@ -1,7 +1,8 @@
 // Builds the `bloodcode` server on a Windows x64 machine. Start it with build.ps1, which finds Node.
 //
 //   build.ps1 [OUT_FILE]          default: out\windows-x64\bloodcode.exe
-//   $env:BLOODCODE_TEST = "server/src/platform wire"; build.ps1     runs the tests of these folders instead
+//   $env:BLOODCODE_TEST = "server/src/platform wire"; build.ps1     runs the tests of these folders instead,
+//                                 "desktop" among them. The app itself is built on a Mac: build-desktop-windows.sh
 //
 // It fetches the first Blood that exists for Windows, plus SQLite and OpenSSL source, each pinned by its SHA-256,
 // into %LOCALAPPDATA%\bloodcode (or BLOODCODE_CACHE). Nothing is installed and PATH stays as it is.
@@ -27,6 +28,12 @@ const kinds = {
 };
 const SQLITE = "sqlite-amalgamation-3540100";
 const SQLITE_SUM = "0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9";
+
+// Blood's own terminal pane, as 0.0.21 has it, for the desktop app's tests.
+const BLOOD_COMMIT = "37743b769c9addf5c6ed0357caede6d6e8979992";
+const BLOOD_SOURCE_SUM = "2fc4eebb56b791863f6ab5007d7a7b2fa78a3f5c30d291ad7af9e81bd2e3487d";
+const tests = (process.env.BLOODCODE_TEST ?? "").split(" ").filter(Boolean);
+const withDesktop = tests.some((t) => t === "desktop" || t.startsWith("desktop/"));
 
 const stop = (why) => { console.error(`build: ${why}`); process.exit(1); };
 const kind = kinds[`${process.platform}-${process.arch}`] ?? stop(`cannot build on ${process.platform} ${process.arch}`);
@@ -104,7 +111,7 @@ const copy = path.join(sourcePath(root, "out"), "windows-src");
 fs.rmSync(copy, { recursive: true, force: true });
 // All local dependencies of the server must be in both the copy and its workspace.
 const cryptoPackages = ["relay/crypto", "transport"].filter((p) => fs.existsSync(path.join(root, p, "package.blood")));
-const members = ["vendor/httpd", "wire", "sqlite", "server", "relay/shared", ...cryptoPackages];
+const members = ["vendor/httpd", "wire", "sqlite", "server", "relay/shared", ...cryptoPackages, ...(withDesktop ? ["desktop"] : [])];
 for (const name of members) copyPackage(root, copy, name);
 fs.copyFileSync(sourcePath(root, "workspace.blood"), path.join(copy, "workspace.blood"));
 const sdk = windows ? await nativeOpenSSL() : null;
@@ -122,8 +129,40 @@ const change = (name, from, to) => {
   if (!from.test(text)) stop(`${name} is not as this script knows it: ${from}`);
   replaceSource(copy, name, text.replace(from, to));
 };
-change("workspace.blood", /members: \[[^\]]*\]\s+toolchain: "[^"]*"/, `members: ${JSON.stringify(members)}\n    toolchain: "${BLOOD}"`);
-fs.copyFileSync(path.join(here, "windows-package.lock"), path.join(copy, "package.lock"));
+/** Blood 0.0.21 refuses its own `ui.terminal`, whose package file does not hand on what `vt` needs. So this copy has
+ *  it as a package of ours, which may not keep a name that begins like Blood's. */
+async function localTerminal() {
+  const name = `blood-${BLOOD_COMMIT}`;
+  const archive = await fetched(`https://github.com/anomalyco/blood/archive/${BLOOD_COMMIT}.tar.gz`, `${name}.tar.gz`, BLOOD_SOURCE_SUM);
+  const inside = `${name}/pkg/ui/terminal`;
+  const source = path.join(verifiedInputs(cache, `${name}-terminal`, BLOOD_SOURCE_SUM, [`${inside}/package.blood`], (stage) => {
+    const tar = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe") : "tar";
+    const done = spawnSync(tar, ["-xf", archive, "-C", stage, inside], { stdio: "inherit", windowsHide: true });
+    if (done.status !== 0) throw new Error(`cannot unpack ${archive}`, { cause: done.error });
+  }), inside);
+  fs.cpSync(source, path.join(copy, "vendor/terminal"), { recursive: true, filter: (f) => !f.endsWith("_tests.blood") });
+  change("vendor/terminal/package.blood", /    deps: \[[^]*?\n    \]\n    test_deps: \[[^]*?\n    \]/, `    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.tokens", source: .Blood }
+        Dep { name: "image", source: .Blood }
+        Dep { name: "vt", source: .Blood, caps: [.Env] }
+        Dep { name: "pty", source: .Blood, allow_ffi: true }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]`);
+  change("vendor/terminal/package.blood", /caps: \[\.Clock, /, "caps: [.Clock, .Env, ");
+  change("vendor/terminal/package.blood", /\n    batches: \[[^]*\n    \]/, "");
+  change("desktop/package.blood", /name: "ui\.terminal", source: \.Blood,/, 'name: "ui.terminal",');
+  for (const dir of ["vendor/terminal", "desktop"]) {
+    for (const file of fs.readdirSync(path.join(copy, dir), { recursive: true }).filter((f) => f.endsWith(".blood"))) {
+      const at = `${dir}/${file.replaceAll("\\", "/")}`;
+      const text = fs.readFileSync(sourcePath(copy, at), "utf8");
+      if (text.includes("ui.terminal")) replaceSource(copy, at, text.replaceAll("ui.terminal", "uiterm"));
+    }
+  }
+}
+if (withDesktop) await localTerminal();
+change("workspace.blood", /members: \[[^\]]*\]\s+toolchain: "[^"]*"/, `members: ${JSON.stringify([...members, ...(withDesktop ? ["vendor/terminal"] : [])])}\n    toolchain: "${BLOOD}"`);
+fs.copyFileSync(path.join(here, withDesktop ? "windows-desktop-package.lock" : "windows-package.lock"), path.join(copy, "package.lock"));
 // Windows has no SQLite to link with, so it is compiled in.
 fs.mkdirSync(path.join(copy, "sqlite/vendor"));
 for (const name of ["sqlite3.c", "sqlite3.h"]) fs.copyFileSync(path.join(sqlite, name), path.join(copy, "sqlite/vendor", name));
@@ -158,7 +197,7 @@ if (!hash || fs.readFileSync(sourcePath(copy, dest), "utf8").includes("BLOODCODE
 const source = fs.readFileSync(sourcePath(env.BLOOD_PKG_CACHE, hash + "/" + stream), "utf8");
 replaceSource(copy, dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
 // What a tag calls "unix" needs a Unix shell, its signals or its services.
-if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" "), ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
+if (tests.length) run(["--db", store, "test", ...tests, ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
 else {
   run(["--db", store, "build", "server", "-o", out], "It needs LLVM 16 or newer (clang, lld-link) and Visual Studio's C++ build tools; see docs/WINDOWS.md.");
   console.log(out);

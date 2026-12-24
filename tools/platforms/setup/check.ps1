@@ -104,7 +104,7 @@ try {
 
 # With _?= the uninstaller runs from its own folder, so its end can be waited for.
 Run "$support\uninstall.exe" @('/S', "_?=$support")
-foreach ($path in @($bin, $link, $key, $links, $task)) { if (Test-Path -LiteralPath $path) { throw "Left behind by the uninstaller: $path" } }
+foreach ($path in @($bin, $link, $key, $links, $task, 'HKCU:\Software\Classes\AppUserModelId\Bloodcode')) { if (Test-Path -LiteralPath $path) { throw "Left behind by the uninstaller: $path" } }
 if (Get-ChildItem -LiteralPath $base -Force -Filter '.install*') { throw 'The uninstaller left a previous program behind.' }
 if (-not (Test-Path -LiteralPath (Join-Path $base 'userdata'))) { throw 'The uninstaller removed the user data.' }
 if (Test-Page) { throw 'A server still answers.' }
