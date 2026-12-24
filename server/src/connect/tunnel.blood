@@ -1,0 +1,488 @@
+/// Runs cloudflared and keeps it running, by the original's rules: when to wait before a restart,
+/// when the relay must make a new tunnel, and when to stop trying QUIC.
+namespace t3.connect
+
+const STABLE_MS: i64 = 30_000
+const FIRST_DELAY_MS: i64 = 1_000
+const LAST_DELAY_MS: i64 = 60_000
+/// A new tunnel's token takes a moment to reach the whole edge, so a few refusals mean nothing.
+const REFUSALS: i64 = 4
+const REGISTER_WITHIN_MS: i64 = 180_000
+const CHECK_EVERY_MS: i64 = 30_000
+const NOT_READY_CHECKS: i64 = 6
+const NOT_READY_MOST: i64 = 60
+const KILL_AFTER_MS: i64 = 5_000
+const FETCH_AGAIN_MS: i64 = 600_000
+const STALL_WINDOW_MS: i64 = 300_000
+const STALLS: u64 = 30
+const OUTAGES: u64 = 3
+const OUTAGE_MS: i64 = 10_000
+const FAILED_STARTS: i64 = 3
+const HTTP2_FOR_MS: i64 = 86_400_000
+const HTTP2_HINT: str = "cloud-endpoint-http2-fallback"
+const TUNNEL_LOG: str = "relay-client.ndjson"
+const TUNNEL_LOG_BYTES: u64 = 1_048_576
+
+struct Outage { start: i64, lines: Vec<str> }
+
+/// One cloudflared.
+linear struct Runner {
+    child: std.sys.IoChild
+    config: TunnelConfig
+    client: Client
+    started: i64
+    http2: bool
+    registered: bool
+    protocol: Option<str>
+    /// Where it answers questions about itself, on this machine only.
+    metrics: Option<str>
+    partial: std.bytes.Bytes
+    refusals: i64
+    outages: Vec<Outage>
+    /// Nothing has registered since the last timeout, so another one is the same outage.
+    outage_open: bool
+    watch_at: i64
+    check_at: i64
+    not_ready: i64
+    looked_for: u64
+    kill_at: Option<i64>
+}
+
+/// What outlives one cloudflared.
+struct Habits {
+    http2: bool = false
+    /// The choice of HTTP/2 is in a file; `doubted` once it did not work either.
+    hinted: bool = false
+    doubted: bool = false
+    by_user: bool = false
+    stalls: Vec<i64> = []
+    failed_starts: i64 = 0
+    delay: i64 = 0
+    patience: i64 = NOT_READY_CHECKS
+    /// When to start again after an exit.
+    restart_at: Option<i64> = .None
+    fetch_failed: Option<i64> = .None
+    pruned: bool = false
+    /// What was last asked for.
+    config: Option<TunnelConfig> = .None
+}
+
+/// The kinds of line that matter.
+@derive(Copy, Eq, Show)
+enum Line { Connected, Unregistered, Warning, Debug }
+
+fn word_in(line: str, word: str) -> bool {
+    for w in std.text.split(line, " ") { if w == word { return true } }
+    false
+}
+
+fn classify(line: str) -> Line {
+    if std.text.ascii_lower_str(line.clone()).contains("registered tunnel connection") && !line.contains("Unregistered") { return .Connected }
+    // A browser that ends its own request is logged as an error, but the tunnel is fine.
+    if word_in(line, "ERR") && (line.contains("error=\"Incoming request ended abruptly: context canceled\"") || (line.contains("error=\"stream ") && line.contains(" canceled by remote with error code 0\""))) { return .Debug }
+    if word_in(line, "ERR") || word_in(line, "WRN") || word_in(line, "FTL") || word_in(line, "PNC") { return .Warning }
+    if word_in(line, "INF") && line.contains("Unregistered tunnel connection") { .Unregistered } else { .Debug }
+}
+
+/// Whether the edge refused the tunnel itself.
+fn is_refusal(line: str) -> bool {
+    let low = std.text.ascii_lower_str(line.clone())
+    if !low.contains("register tunnel error from server side") { return false }
+    let at = std.text.find(low, "error=\"") ?? return false
+    let rest = low[at + 7..].clone()
+    let why = rest[0..std.text.find(rest, "\"") ?? return false].clone()
+    why.starts_with("unauthorized:") || why == "failed to get tunnel" || why == "tunnel not found" || why == "record for tunnel not found" || why == "invalid tunnel secret"
+}
+
+fn is_quic_timeout(line: str) -> bool { line.contains("timeout: no recent network activity") || line.contains("timeout: handshake did not complete in time") }
+
+fn is_quic_start_timeout(line: str) -> bool { line.contains("initial tunnel connection failed") && (line.contains("context deadline exceeded") || line.contains("rpc: connection closed")) }
+
+/// The value of `name=` in a log line, up to a space.
+fn field(line: str, name: str) -> Option<str> {
+    let at = std.text.find(line, " $name=") ?? return .None
+    .Some(std.text.split(line[at + name.len() + 2..].clone(), " ")[0].clone())
+}
+
+fn metrics_address(line: str) -> Option<str> {
+    let mark = "Starting metrics server on "
+    let at = std.text.find(line, mark) ?? return .None
+    let rest = line[at + mark.len()..].clone()
+    let address = rest[0..std.text.find(rest, "/metrics") ?? return .None].clone()
+    if address.starts_with("127.0.0.1:") { .Some(address) } else { .None }
+}
+
+/// Appends to the tunnel's log, which starts over at 1 MiB and keeps one old file.
+fn Connect.log(c: Connect, level: str, text: str, about: str) needs { std.sys.Fs, std.sys.Clock } {
+    let path = std.path.join(c.logs_dir, TUNNEL_LOG)
+    let line = "{\"message\":[${quoted(text)},{$about}],\"level\":\"$level\",\"timestamp\":\"${t3.config.iso(t3.config.now_ms())}\"}\n"
+    let size: u64 = match (try std.sys.Fs.stat(path)).ok() { .Some(s) => s.len, .None => 0 }
+    if size > 0 && size + line.len() > TUNNEL_LOG_BYTES { let _ = try std.sys.Fs.rename(path, "$path.1") }
+    let fd: std.os.Fd = (try std.sys.Fs.open(path, .Append)).ok() ?? return
+    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str(line))
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+fn Runner.about(r: Runner) -> str { "\"pid\":${r.child.pid()}${r.config.names()}" }
+
+fn start(c: Connect, config: TunnelConfig, client: Client, http2: bool, now: i64) -> Option<Runner> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let (path, version) = match client { .Found { path, version, .. } => (path.clone(), version.clone()), _ => return .None }
+    let cmd = std.sys.command(path)
+    cmd.args = ["tunnel", "--no-autoupdate", "--loglevel", "info", "--output", "default", "--metrics", "127.0.0.1:0"]
+    if http2 { cmd.args.push("--protocol"); cmd.args.push("http2") }
+    cmd.args.push("run")
+    let env: Vec<str> = []
+    let quantum = false
+    for (k, v) in std.sys.Env.vars() {
+        if k == "TUNNEL_TOKEN" || (k == "TUNNEL_POST_QUANTUM" && v.trim().is_empty()) { continue }
+        if k == "TUNNEL_POST_QUANTUM" { quantum = true }
+        env.push("$k=$v")
+    }
+    if !quantum { env.push("TUNNEL_POST_QUANTUM=true") }
+    // Others can read a command line, so the token goes the way cloudflared offers for this.
+    env.push("TUNNEL_TOKEN=${config.token}")
+    cmd.env = .Some(env)
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Capture, own_group: false, reset_sigpipe: true }
+    match (try std.sys.spawn_io(cmd, options)) {
+        .Err(e) => { c.log("WARN", "Failed to start relay client", "\"cause\":\"${e.kind}\"${config.names()}"); .None }
+        .Ok(child) => {
+            track(c.state_dir, child.pid().to_i64())
+            let r = Runner {
+                child: move child, config: config.clone(), client: client.clone(), started: now, http2, registered: false, protocol: .None, metrics: .None, partial: std.bytes.Bytes.new()
+                refusals: 0, outages: [], outage_open: false, watch_at: now + REGISTER_WITHIN_MS, check_at: now + CHECK_EVERY_MS, not_ready: 0, looked_for: 0, kill_at: .None
+            }
+            c.log("INFO", "Relay client process started; waiting for tunnel connection", "${r.about()},\"version\":\"$version\",\"protocol\":\"${if http2 { "http2" } else { "auto" }}\"")
+            .Some(move r)
+        }
+    }
+}
+
+/// Ends a cloudflared, by force if it has not left after five seconds.
+fn stop(c: Connect, move r: Runner) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pid = r.child.pid()
+    let _ = try std.sys.Process.kill(pid.to_u64(), std.os.SIGTERM)
+    c.log("INFO", "Relay client stopped", r.about())
+    let Runner { child, .. } = move r
+    let _ = try child.wait_within((KILL_AFTER_MS * 1_000_000).to_u64())
+    child.abort()
+    forget(c.state_dir, pid.to_i64())
+}
+
+fn Runner.kill(mut r: Runner, now: i64) needs { std.sys.Process } {
+    if r.kill_at is .Some(_) { return }
+    let _ = try std.sys.Process.kill(r.child.pid().to_u64(), std.os.SIGTERM)
+    r.kill_at = .Some(now + KILL_AFTER_MS)
+}
+
+fn remember_http2(c: Connect, mut h: Habits, now: i64) needs { std.sys.Fs, std.sys.Random } {
+    h.http2 = true
+    let known = h.hinted
+    h.hinted = true
+    h.doubted = false
+    if !known { let _ = try c.secrets.set(HTTP2_HINT, "{\"fellBackAt\":$now}") }
+}
+
+/// HTTP/2 did not connect either, so cloudflared chooses again.
+fn Habits.give_up_http2(mut h: Habits) {
+    h.http2 = false
+    h.stalls = []
+    h.failed_starts = 0
+    if h.hinted { h.doubted = true }
+}
+
+/// Notes a QUIC timeout. `true` when there were so many that HTTP/2 should have a try.
+fn note_stall(mut r: Runner, mut h: Habits, line: str, now: i64) -> bool {
+    if h.by_user || h.http2 { return false }
+    h.stalls.retain(|at| now - at < STALL_WINDOW_MS)
+    h.stalls.push(now)
+    r.outages.retain(|o| now - o.start < STALL_WINDOW_MS)
+    let last = r.outages.len()
+    let same = last > 0 && (now - r.outages[last - 1].start < OUTAGE_MS || (r.registered && r.outage_open))
+    if !same { r.outages.push(Outage { start: now, lines: [] }) }
+    r.outage_open = true
+    if field(line, "connIndex") is .Some(index) {
+        let i = r.outages.len() - 1
+        if !r.outages[i].lines.contains(index) { r.outages[i].lines.push(index) }
+    }
+    let counted: u64 = 0
+    // Before the first registration only one connection is tried, so each outage counts.
+    for o in r.outages { if !r.registered || o.lines.len() >= 2 { counted += 1 } }
+    counted >= OUTAGES || h.stalls.len() >= STALLS
+}
+
+/// Acts on one line of output. `true` asks for a switch to HTTP/2.
+fn read_line(c: Connect, mut r: Runner, mut h: Habits, line: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let about = "${r.about()},\"output\":${quoted(std.text.replace(line, r.config.token, "<redacted>"))}"
+    match classify(line) {
+        .Connected => {
+            r.registered = true
+            r.refusals = 0
+            r.outage_open = false
+            h.failed_starts = 0
+            r.protocol = field(line, "protocol")
+            if !h.by_user {
+                if r.protocol == .Some("http2") { remember_http2(c, mut h, now) }
+                else if r.protocol == .Some("quic") && h.doubted { h.hinted = false; h.doubted = false; let _ = try c.secrets.remove(HTTP2_HINT) }
+            }
+            // The edge sends the tunnel's name right after the first connection.
+            r.check_at = std.num.min(r.check_at, now + 1000)
+            let protocol = r.protocol.clone()
+            std.sync.Shared.with_mutex(c.tunnel, |mut t| {
+                t.connections += 1
+                t.since = std.num.max(t.since, now)
+                if t.facts is .Some(f) { t.facts = .Some(Facts { pid: f.pid, ready: f.ready, hostname: f.hostname.clone(), origin: f.origin.clone(), protocol }) }
+            })
+            c.log("INFO", "Relay client tunnel connection registered", about)
+            if r.client.is_pinned() && !h.pruned { h.pruned = true; c.tools.prune() }
+        }
+        .Unregistered => c.log("INFO", "Relay client tunnel connection unregistered", about)
+        .Warning => {
+            let switch = false
+            if is_quic_timeout(line) { switch = note_stall(mut r, mut h, line, now) }
+            else if is_quic_start_timeout(line) {
+                if !h.by_user && !h.http2 {
+                    h.doubted = false
+                    h.failed_starts += 1
+                    // cloudflared exits by itself after this one and comes back with HTTP/2.
+                    if h.failed_starts >= FAILED_STARTS { h.failed_starts = 0; h.http2 = true }
+                }
+            } else if is_refusal(line) {
+                r.refusals += 1
+                if r.refusals >= REFUSALS {
+                    r.refusals = 0
+                    c.want_recovery(r.config, true)
+                    c.log("WARN", "Relay client tunnel was rejected; requesting recovery", about)
+                    return false
+                }
+            }
+            c.log("WARN", "Relay client reported a transport warning", about)
+            return switch
+        }
+        .Debug => {
+            if metrics_address(line) is .Some(address) { r.metrics = .Some(address) }
+            c.log("DEBUG", "Relay client output", about)
+        }
+    }
+    false
+}
+
+/// Asks cloudflared's own status page. Only a plain 503 means that it has no connection.
+fn ask_metrics(address: str, page: str) -> Option<(u16, std.json.Value)> needs { http.Client } {
+    let got: http.ClientResponse = (try http.Client.execute(http.ClientRequest.get("http://$address/$page").with_timeout(waits(5_000)).with_max_response_bytes(RELAY_ANSWER_BYTES))).ok()?
+    .Some((got.status, t3.config.parse(lossy(got.bytes())) ?? .Null))
+}
+
+fn look_at(c: Connect, mut r: Runner, mut h: Habits, scheduled: bool, now: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, http.Client } {
+    let facts = Facts { pid: r.child.pid().to_i64(), protocol: r.protocol.clone() }
+    if r.metrics is .Some(address) {
+        let ready = ask_metrics(address, "ready")
+        if ready is .Some((status, v)) {
+            facts.ready = t3.config.get_i64(v, "readyConnections")
+            if status == 200 { r.not_ready = 0; h.patience = NOT_READY_CHECKS }
+            if status == 503 && scheduled {
+                r.not_ready += 1
+                if r.not_ready >= h.patience {
+                    r.not_ready = 0
+                    h.patience = std.num.min(h.patience * 2, NOT_READY_MOST)
+                    c.log("WARN", "Relay client has no tunnel connection; restarting it", r.about())
+                    r.kill(now)
+                }
+            }
+        }
+        if ask_metrics(address, "config") is .Some((_, v)) {
+            for rule in t3.config.items_of(t3.config.get(t3.config.get(v, "config") ?? .Null, "ingress") ?? .Null) {
+                if given(rule, "hostname") is .Some(name) { facts.hostname = .Some(name); facts.origin = given(rule, "service"); break }
+            }
+        }
+    }
+    let seen = r.looked_for
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.facts = .Some(facts.clone()); t.looked = std.num.max(t.looked, seen) })
+}
+
+/// What a request for a tunnel came to, for whoever waits in [[Connect.apply]].
+fn settle(c: Connect, revision: u64, status: TunnelStatus) {
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| {
+        t.settled = std.num.max(t.settled, revision)
+        let had = t.facts is .Some(_)
+        match status {
+            .Running { pid, .. } => { if !had { t.facts = .Some(Facts { pid }) } }
+            _ => { t.facts = .None }
+        }
+        t.status = status.clone()
+    })
+}
+
+/// Starts cloudflared for `config`, asking for the pinned one to be fetched where it is ours to.
+fn launch(c: Connect, mut h: Habits, config: TunnelConfig, revision: u64, now: i64) -> Option<Runner> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock } {
+    let client = c.tools.resolve()
+    if client.wants_pin() {
+        let rested = match h.fetch_failed { .Some(at) => now - at >= FETCH_AGAIN_MS, .None => true }
+        if rested { std.sync.Shared.with_mutex(c.tunnel, |mut t| { if !(t.fetch is .Asked) { t.fetch = .Asked } }) }
+    }
+    h.restart_at = .None
+    let failure = match client {
+        .Found { .. } => ("spawn-failed", "Relay client did not start.")
+        .Missing => ("not-installed", "The relay client is not installed.")
+        .Unsupported => ("unsupported-platform", "Relay client is unsupported on ${c.tools.platform}.")
+    }
+    match start(c, config, client, h.http2, now) {
+        .Some(r) => {
+            settle(c, revision, .Running { pid: r.child.pid().to_i64(), names: config.names() })
+            .Some(move r)
+        }
+        .None => {
+            if client is .Found { .. } && h.http2 { h.give_up_http2() }
+            settle(c, revision, .Failed { failure: failure.0, reason: failure.1, names: config.names() })
+            // Nothing else would try again: the fetch may fail for a while.
+            h.restart_at = .Some(now + LAST_DELAY_MS)
+            .None
+        }
+    }
+}
+
+/// Keeps the tunnel as [[Connect.apply]] last asked, until [[Connect.close_tunnel]].
+pub fn run_tunnel(c: Connect) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } {
+    reap(c.state_dir)
+    let h = Habits { by_user: std.sys.Env.var("TUNNEL_TRANSPORT_PROTOCOL") is .Some(_) }
+    if !h.by_user && c.secrets.find(HTTP2_HINT) is .Some(text) {
+        let at = t3.config.get_i64(t3.config.parse(text) ?? .Null, "fellBackAt") ?? 0
+        let now = t3.config.now_ms()
+        if now >= at && now - at < HTTP2_FOR_MS { h.http2 = true; h.hinted = true }
+    }
+    let running: Option<Runner> = .None
+    let settled: u64 = 0
+    while true {
+        let now = t3.config.now_ms()
+        let (wanted, revision, closing, fetch, restart, look) = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> (Option<TunnelConfig>, u64, bool, Fetch, Option<i64>, u64) {
+            let fetch = t.fetch
+            if fetch is .Done || fetch is .Failed { t.fetch = .Idle }
+            let restart = t.restart
+            t.restart = .None
+            (t.wanted.clone(), t.revision, t.closing, fetch, restart, t.look)
+        })
+        if fetch is .Failed { h.fetch_failed = .Some(now) }
+        if fetch is .Done { h.fetch_failed = .None }
+        if closing { break }
+        let asked = revision != settled
+        settled = revision
+        // The same tunnel once more keeps its wait, or a recovery would hurry a crash loop.
+        if asked && h.config != wanted { h.config = wanted.clone(); h.delay = 0 }
+        running = match move running {
+            .None => {
+                let due = match h.restart_at { .Some(at) => now >= at, .None => false }
+                match wanted {
+                    .Some(config) if config.kind == TUNNEL_KIND => {
+                        if asked || due || fetch is .Done { launch(c, mut h, config, revision, now) } else { rest(c, look); .None }
+                    }
+                    .Some(config) => { if asked { settle(c, revision, .NoSuchKind(config.kind)) } else { rest(c, look) }; .None }
+                    .None => { if asked { settle(c, revision, .Disabled) } else { rest(c, look) }; .None }
+                }
+            }
+            .Some(r) => tend(c, mut h, move r, wanted, revision, asked, fetch is .Done, restart, look, now)
+        }
+    }
+    match move running { .Some(r) => stop(c, move r), .None => {} }
+}
+
+fn rest(c: Connect, look: u64) needs { std.sys.Clock } {
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.looked = std.num.max(t.looked, look) })
+    std.time.sleep(std.time.Duration { ns: 50_000_000 })
+}
+
+/// One round with a running cloudflared: its output, its health and what was asked meanwhile.
+/// Returns the one that runs afterwards.
+fn tend(c: Connect, mut h: Habits, move r: Runner, wanted: Option<TunnelConfig>, revision: u64, asked: bool, fetched: bool, restart: Option<i64>, look: u64, now: i64) -> Option<Runner>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client }
+{
+    if wanted != .Some(r.config.clone()) {
+        stop(c, move r)
+        match wanted {
+            .Some(config) if config.kind == TUNNEL_KIND => return launch(c, mut h, config, revision, now)
+            .Some(config) => settle(c, revision, .NoSuchKind(config.kind))
+            .None => settle(c, revision, .Disabled)
+        }
+        return .None
+    }
+    let config = r.config.clone()
+    // The pinned version has arrived. The original overlaps the two; here the tunnel is away for a moment.
+    if fetched && r.client.wants_pin() {
+        stop(c, move r)
+        return launch(c, mut h, config, revision, now)
+    }
+    if asked { settle(c, revision, .Running { pid: r.child.pid().to_i64(), names: config.names() }) }
+
+    let chunk = std.bytes.Bytes.new()
+    let read: Result<u64, std.sys.IoError> = try r.child.read_stderr_within(mut chunk, 100_000_000)
+    let switch = false
+    if read is .Ok(n) && n > 0 {
+        for b in chunk.view_of() {
+            if b != '\n' { if r.partial.len() < 65_536 { r.partial.push_byte(b) }; continue }
+            let line = lossy(r.partial.view_of()).trim().clone()
+            r.partial = std.bytes.Bytes.new()
+            if !line.is_empty() && read_line(c, mut r, mut h, line, now) { switch = true }
+        }
+    }
+    if switch && !h.http2 {
+        h.http2 = true
+        h.stalls = []
+        c.log("WARN", "Relay client keeps losing QUIC connections; switching to HTTP/2", r.about())
+        stop(c, move r)
+        return launch(c, mut h, config, revision, now)
+    }
+    let ended: Option<Option<std.sys.Exit>> = try r.child.try_wait()
+    if ended is .Some(.Some(exit)) { exited(c, mut h, move r, exit, now); return .None }
+
+    if restart is .Some(pid) && pid == r.child.pid().to_i64() {
+        c.log("WARN", "Cloudflare has no live connection from the relay client; restarting it", r.about())
+        r.kill(now)
+    }
+    if r.kill_at is .Some(at) && now >= at { let _ = try std.sys.Process.kill(r.child.pid().to_u64(), 9); r.kill_at = .Some(now + KILL_AFTER_MS) }
+    if !r.registered && now >= r.watch_at {
+        r.watch_at = now + REGISTER_WITHIN_MS
+        if r.http2 && !h.by_user {
+            c.log("WARN", "Relay client has not registered over HTTP/2; restarting it", r.about())
+            r.kill(now)
+        } else {
+            c.log("WARN", "Relay client has not registered a tunnel connection; requesting recovery", r.about())
+            c.want_recovery(config, false)
+        }
+    }
+    let scheduled = now >= r.check_at
+    if scheduled || look != r.looked_for {
+        if scheduled { r.check_at = now + CHECK_EVERY_MS }
+        r.looked_for = look
+        look_at(c, mut r, mut h, scheduled, now)
+    }
+    // A closed pipe answers at once, so it must not spin while the exit is on its way.
+    if read is .Ok(0) { nap() }
+    .Some(move r)
+}
+
+/// cloudflared left by itself. It comes back after a wait that grows while it keeps failing.
+fn exited(c: Connect, mut h: Habits, move r: Runner, exit: std.sys.Exit, now: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pid = r.child.pid().to_i64()
+    if !r.registered { if r.http2 && !h.by_user { h.give_up_http2() } else { h.doubted = false } }
+    let steady = now - r.started >= STABLE_MS && r.registered
+    let wait = if steady { 0 } else { h.delay }
+    h.delay = if steady || h.delay == 0 { FIRST_DELAY_MS } else { std.num.min(h.delay * 2, LAST_DELAY_MS) }
+    h.restart_at = .Some(now + wait)
+    let code = match exit { .Code { code } => "$code", .Signal { number } => "\"signal $number\"", .Unknown => "null" }
+    c.log("WARN", if wait > 0 { "Relay client is crash-looping; delaying restart" } else { "Relay client exited; restarting" }, "${r.about()},\"exitCode\":$code,\"restartDelayMillis\":$wait")
+    c.want_recovery(r.config, false)
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.facts = .None })
+    let Runner { child, .. } = move r
+    child.abort()
+    forget(c.state_dir, pid)
+}
+
+/// Fetches cloudflared when the tunnel needs it. A thread of its own, because it takes minutes.
+pub fn run_fetches(c: Connect) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } {
+    while !c.closing() {
+        let asked = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> bool { t.fetch is .Asked })
+        if !asked { std.time.sleep(std.time.Duration { ns: 200_000_000 }); continue }
+        c.log("INFO", "Installing the pinned relay client", "\"version\":\"$CLOUDFLARED_VERSION\"")
+        let done: Result<Client, Problem> = try c.tools.install(|_: Stage| {})
+        if done is .Err(e) { c.log("WARN", "Could not install the pinned relay client", "\"cause\":${quoted(e.message())}") }
+        std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.fetch = if done is .Ok(_) { .Done } else { .Failed } })
+    }
+}

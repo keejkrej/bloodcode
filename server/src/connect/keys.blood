@@ -1,0 +1,110 @@
+/// Ed25519 keys as PEM files and as the JWKs the relay lists.
+namespace t3.connect
+
+const KEY_PAIR: str = "cloud-link-ed25519-key-pair"
+/// Where homes from before the pair kept its halves.
+const OLD_PRIVATE_KEY: str = "cloud-link-ed25519-private-key"
+const OLD_PUBLIC_KEY: str = "cloud-link-ed25519-public-key"
+
+/// The DER in front of the 32 bytes of an Ed25519 key: RFC 8410 with no attributes.
+const PRIVATE_HEAD: [u8; 16] = [0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22, 0x04, 0x20]
+const PUBLIC_HEAD: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00]
+
+/// The key this machine signs with. The relay knows its public half from linking.
+pub struct Identity { seed: Vec<u8>, pub public_pem: str }
+
+fn b64url(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+fn pem(label: str, head: [u8], key: [u8]) -> str {
+    let der = std.bytes.Bytes.new()
+    der.push_bytes(head)
+    der.push_bytes(key)
+    "-----BEGIN $label-----\n${std.enc.base64_str(der.view_of(), .Standard)}\n-----END $label-----\n"
+}
+
+/// The 32 key bytes of a PEM block that starts with `head`.
+fn unpem(text: str, label: str, head: [u8]) -> Option<Vec<u8>> {
+    let body = std.text.replace(text, "\\n", "\n").trim().clone()
+    let (top, bottom) = ("-----BEGIN $label-----", "-----END $label-----")
+    if !body.starts_with(top) || !body.ends_with(bottom) || body.len() < top.len() + bottom.len() { return .None }
+    let packed = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(body[top.len()..body.len() - bottom.len()]) { if !(c == '\n' || c == '\r' || c == ' ' || c == '\t') { packed.push_byte(c) } }
+    let der: Vec<u8> = (try std.enc.base64_decode_vec(packed.view_of(), .Standard)).ok()?
+    if der.len() != head.len + 32 { return .None }
+    for i in 0..head.len { if der[i] != head[i] { return .None } }
+    let out: Vec<u8> = []
+    for i in head.len..der.len() { out.push(der[i]) }
+    .Some(out)
+}
+
+/// The public key of an SPKI PEM, when it is Ed25519.
+pub fn public_of_pem(text: str) -> Option<Vec<u8>> { unpem(text, "PUBLIC KEY", PUBLIC_HEAD[0..12]) }
+
+fn identity_of(private_pem: str, public_pem: str) -> Identity fails { Problem } {
+    let seed = unpem(private_pem, "PRIVATE KEY", PRIVATE_HEAD[0..16]) ?? fail disk("The environment's T3 Connect key is not an Ed25519 key.")
+    Identity { seed, public_pem: public_pem.clone() }
+}
+
+fn Identity.new(move seed: Vec<u8>) -> Identity {
+    let public = std.crypto.ed25519_public_slice(seed.view_of())
+    Identity { seed, public_pem: pem("PUBLIC KEY", PUBLIC_HEAD[0..12], public[0..32]) }
+}
+
+/// This home's key, made the first time it is asked for.
+pub fn load_identity(s: Secrets) -> Identity needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if s.get(KEY_PAIR)? is .Some(text) { return read_pair(text)? }
+    if s.get(OLD_PRIVATE_KEY)? is .Some(private) && s.get(OLD_PUBLIC_KEY)? is .Some(public) {
+        return keep_pair(s, private, public)?
+    }
+    let seed = std.sys.Random.bytes(32) catch { _ => fail disk("No random bytes for the T3 Connect key.") }
+    let private = pem("PRIVATE KEY", PRIVATE_HEAD[0..16], seed.view_of())
+    keep_pair(s, private, Identity.new(move seed).public_pem)?
+}
+
+fn read_pair(text: str) -> Identity fails { Problem } {
+    let v = t3.config.parse(text) ?? .Null
+    let private = t3.config.get_str(v, "privateKey") ?? fail disk("Failed to decode environment signing key pair.")
+    let public = t3.config.get_str(v, "publicKey") ?? fail disk("Failed to decode environment signing key pair.")
+    identity_of(private, public)?
+}
+
+/// Stores a pair unless another process was first, whose pair then counts.
+fn keep_pair(s: Secrets, private: str, public: str) -> Identity needs { std.sys.Fs } fails { Problem } {
+    let made = t3.auth.leave_marker(s.dir, KEY_PAIR, "{\"privateKey\":${quoted(private)},\"publicKey\":${quoted(public)}}") catch { _ => fail disk("Failed to persist the environment signing key pair.") }
+    if made { return identity_of(private, public)? }
+    read_pair(s.get(KEY_PAIR)? ?? fail disk("Failed to read the environment signing key pair."))?
+}
+
+/// The RFC 7638 thumbprint of an Ed25519 key, which tokens carry as `kid`.
+pub fn key_id(public: [u8]) -> str {
+    b64url(std.crypto.sha256(std.bytes.of_str("{\"crv\":\"Ed25519\",\"kty\":\"OKP\",\"x\":\"${b64url(public)}\"}"))[0..32])
+}
+
+/// A key the relay may sign with. `raw` is the entry as listed, kept for the stored manifest.
+@derive(Eq)
+pub struct MintKey { pub kid: str, pub raw: std.json.Value, pub public: Option<Vec<u8>> }
+
+/// Reads a listed key. One of an algorithm this build cannot verify has no `public`; one that
+/// contradicts its own listing is refused.
+fn mint_key_of(v: std.json.Value) -> Option<MintKey> {
+    let kid = t3.config.get_str(v, "kid")?
+    let alg = t3.config.get_str(v, "alg")?
+    let jwk = t3.config.get(v, "jwk")?
+    if !t3.config.is_object(jwk) { return .None }
+    for (name, want) in [("kid", kid.clone()), ("alg", alg.clone())] {
+        if t3.config.get(jwk, name) is .Some(inner) && !t3.config.same(inner, t3.config.string(want)) { return .None }
+    }
+    if alg != "EdDSA" && alg != "Ed25519" { return .Some(MintKey { kid, raw: v.clone(), public: .None }) }
+    if t3.config.get_str(jwk, "kty") != .Some("OKP") || t3.config.get_str(jwk, "crv") != .Some("Ed25519") || t3.config.get(jwk, "d") is .Some(_) { return .None }
+    let x = t3.config.get_str(jwk, "x")?
+    let public: Vec<u8> = (try std.enc.base64_decode_vec(std.bytes.of_str(x), .UrlNoPad)).ok()?
+    if public.len() != 32 || key_id(public.view_of()) != kid { return .None }
+    .Some(MintKey { kid, raw: v.clone(), public: .Some(public) })
+}
+
+fn mint_key_of_pem(text: str) -> Option<MintKey> {
+    let public = public_of_pem(text)?
+    let kid = key_id(public.view_of())
+    let raw = t3.config.parse("{\"kid\":\"$kid\",\"alg\":\"EdDSA\",\"jwk\":{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"${b64url(public.view_of())}\"}}") ?? .Null
+    .Some(MintKey { kid, raw, public: .Some(public) })
+}
