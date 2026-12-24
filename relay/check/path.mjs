@@ -69,8 +69,16 @@ check("its token is worthless then", still.status === 401, still.status);
 check("and its open socket ends", await until(() => socket.readyState === WebSocket.CLOSED, 3000));
 check("made-up devices are refused", (await me.open(`${at}/signout`, { form: { id: "--help" } })).body.includes("not signed in any more"));
 
-const behind = await new Promise((done) => { let out = ""; const s = net.connect(port, "127.0.0.1", () => s.write(`GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /api/auth/session HTTP/1.1\r\nHost: y\r\n\r\n`)); s.on("data", (d) => (out += d)); s.on("error", () => {}); setTimeout(() => { s.destroy(); done(out); }, 600); });
-check("the server itself reads nothing behind an upgrade it refused", behind.startsWith("HTTP/1.1 4") && behind.split("HTTP/1.1 ").length === 2, behind);
+const behind = (where, method = "GET") => new Promise((done) => {
+  let out = "", over = false;
+  const s = net.connect(port, "127.0.0.1", () => s.write(`${method} ${where} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /api/auth/session HTTP/1.1\r\nHost: y\r\n\r\n`));
+  s.on("data", (d) => (out += d)); s.on("error", () => {}); s.on("close", () => (over = true));
+  setTimeout(() => { s.destroy(); done([method, where, out.split("HTTP/1.1 ").length - 1, over]); }, 900);
+});
+// The official one answers some of these as pages, so here every route counts only for ours.
+const routes = process.env.OFFICIAL ? [["/ws"]] : [["/ws"], ["/mcp"], ["/mcp", "OPTIONS"], ["/"], ["/assets/none.js"], ["/api/orchestration/shell"], ["/api/auth/session"], ["/api/none"], ["/api/none", "OPTIONS"], ["/none", "HEAD"]];
+const heardBehind = await Promise.all(routes.map((x) => behind(...x)));
+check("the server itself reads nothing behind an upgrade it refused", heardBehind.every(([, , answers, over]) => answers === 1 && over), heardBehind);
 
 const renamed = await me.open(`${at}/rename`, { form: { title: "Attic & co" }, headers: { "hx-request": "true" } });
 check("a machine can be renamed and keeps its address", renamed.body.includes("Attic &amp; co") && renamed.body.includes(origin), renamed.body);
@@ -82,6 +90,11 @@ check("with approval on, a new device waits", waits.status === 403 && number && 
 const stranger = await me.open(`${at}/open`, { form: {} });
 check("not every number is right", (await command(program, box.home, ["allow"])).code === 1 && (await command(program, box.home, ["allow", "0000"])).code === 1);
 check("before that, going on changes nothing", (await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })).body.includes(`allow ${number}<`));
+const pushy = new Browser("203.0.113.90");
+await signIn(pushy, r);
+const pushed = [];
+for (let i = 0; i < 25; i += 1) pushed.push((await pushy.open(`${at}/open`, { form: {} })).status);
+check("somebody's many devices take only a few places", pushed.filter((x) => x === 403).length === 5 && pushed.filter((x) => x === 429).length === 20, pushed);
 const allowed = await command(program, box.home, ["allow", number]);
 check("the machine says who waits", allowed.code === 0 && /Homeport, Chrome on Mac/.test(allowed.said), allowed.said);
 check("another one with the same name does not get in on it", (await me.open(`${at}/open`, { form: {} })).status === 403 && (await me.open(`${at}/open`, { form: { ticket: ticketOf(stranger) } })).status === 403);

@@ -3,6 +3,9 @@
 // tries what a stranger would. It removes the machine at the end. Use it only on a relay for trying:
 // it expects no other machine there.
 // usage: KEY_FILE=FILE [RESTART='command that restarts the relay'] node relay/check/online.mjs T3_RELAY T3 https://NAME
+//   SPEED=1 measures only how fast it is, and prints what both programs counted, one line a second: how much
+//   is on the way and may be, what the way takes, and what long transfers waited for. The relay counts when
+//   it runs with RELAY_TRACE=1, and only the owner sees it. Transfers take a few minutes at 10 Mbit/s.
 //   KEY_FILE holds RELAY_KEY. SOAK=SECONDS keeps a socket open that long and counts the breaks.
 import { execFileSync, spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -41,7 +44,7 @@ const settings = { responseStreamingMode: "paragraph", providerInstances: { code
 const repo = path.join(root, "repo");
 execFileSync("git", ["init", "-q", "-b", "main", repo]);
 let local = await server(t3, path.join(root, "t3"), { settings });
-const box = await link(program, { origin }, path.join(root, "link"), { base: local.home, name: "trial", t3 });
+const box = await link(program, { origin }, path.join(root, "link"), { base: local.home, name: "trial", t3, env: { ...(process.env.SPEED && { T3_RELAY_TRACE: "1" }), ...(process.env.T3_RELAY_CA && { T3_RELAY_CA: process.env.T3_RELAY_CA }) } });
 const { seen } = await approve(me, { origin: home }, box.code);
 check("the dashboard shows the code's machine and its key", seen.body.includes("trial") && seen.body.includes(box.child.said.match(/key is (\S+)\./)[1]), seen.body);
 check("the machine comes online", (await online(box)) === origin, box.child.said);
@@ -61,6 +64,59 @@ const code = new URL(to).hash.replace("#token=", "");
 const bearer = await tokenOf(origin, code);
 check("the code works once", await tokenOf(origin, code).then(() => false, () => true));
 let client = await rpc(origin, bearer);
+
+async function leave(connector) {
+  await me.open(`${home}/signout/everywhere`, { form: {} });
+  check("signed out everywhere, the dashboard asks again", (await list()).status === 401);
+  await me.open(`${home}/signin`, { form: { key: KEY } });
+  await me.open(`${home}/machines/${label}/remove`, { form: { sure: "yes" } });
+  check("a removed machine is gone, and its connector stops", (await until(() => connector.exitCode !== null, 15000)) && (await list()).body.includes("Add your first machine") && (await bare("/api/auth/session")).status !== 200, connector.said);
+  await command(program, box.home, ["unlink"]);
+}
+const bare = (where, more = {}) => request("", { host, path: where, ...more });
+
+const big = crypto.randomBytes(Number(process.env.SIZE ?? 50_000_000));
+const hash = (b) => crypto.createHash("sha256").update(b).digest("hex");
+const send = (method, where, body, headers = {}) => new Promise((done, no) => {
+  const q = https.request({ host, method, path: where, agent: false, headers: { ...headers, ...(body && { "content-length": body.length }) } }, (res) => { const parts = []; res.on("data", (d) => parts.push(d)); res.on("end", () => done({ status: res.statusCode, body: Buffer.concat(parts) })); res.on("error", no); });
+  q.on("error", no);
+  q.end(body);
+});
+const upload = async () => (await client.call("attachments.createUploadUrl", { type: "file", name: "big.bin", mimeType: "video/mp4", sizeBytes: big.length })).value;
+const download = async (slot) => (await client.call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: slot.attachmentId, mimeType: "video/mp4" } })).value.relativeUrl;
+
+// ---- only how fast it is ----
+if (process.env.SPEED) {
+  // What the system counts about the connector's own connection: bytes sent again tell of a lossy line.
+  const lost = () => { try { const [head, ...rows] = execFileSync("nettop", ["-x", "-n", "-L", "1", "-m", "tcp", "-p", String(box.child.pid), "-J", "bytes_in,bytes_out,rx_dupe,rx_ooo,re-tx,rtt_avg,rcvsize,tx_win"], { encoding: "utf8" }).trim().split("\n"); return `${head.slice(1)} ${rows.find((x) => new RegExp(`<->\\S+[.:]${new URL(origin).port || 443},`).test(x))?.replace(/^[^,]*,/, "") ?? "?"}`; } catch { return "unknown"; } };
+  const names = { sent_mbit: "sent", got_mbit: "got", window_kb: "window", on_way_kb: "on way", unsent_kb: "unsent", rate_mbit: "way takes", best_ms: "best", last_ms: "last", worst_ms: "worst", window: "wait:window", socket: "wait:socket", reader: "wait:reader", source: "wait:source", busy_ms: "busy", turns: "turns" };
+  const counted = async () => [...(await me.open(`${home}/speed`)).body.split("\n"), ...box.child.said.split("\n")].filter((l) => l.startsWith('{"side"')).map((l) => JSON.parse(l));
+  console.log(`     the relay counts: ${(await me.open(`${home}/speed`)).status === 200 ? "yes" : "no, it runs without RELAY_TRACE=1"}`);
+  const measure = async (what, bytes, run) => {
+    const before = (await counted()).length, times = [];
+    let moving = true;
+    began = performance.now();
+    const all = run().finally(() => (moving = false));
+    while (moving) { const from = performance.now(); await client.call("server.getConfig", {}); times.push(performance.now() - from); await pause(50); }
+    const answers = [await all].flat(), ms = performance.now() - began;
+    check(`${what}: ${((bytes * 8) / ms / 1000).toFixed(1)} Mbit/s; a call beside it ${middle(times).toFixed(0)} ms, worst twentieth ${middle(times, 0.95).toFixed(0)}, worst ${Math.max(...times).toFixed(0)}`, answers.every((a) => a.status < 300), answers.map((a) => a.status));
+    await pause(1500);
+    console.log(`     the connector's connection: ${lost()}`);
+    for (const l of (await counted()).sort((a, b) => a.at - b.at).slice(before)) console.log(`       ${l.side.padEnd(7)} ${Object.entries(names).map(([k, n]) => `${n} ${l[k]}`).join(", ")}`);
+  };
+  await measure("calls alone", 0, () => pause(5000).then(() => ({ status: 200 })));
+  const plainly = (await me.open(`${home}/speed`)).status === 200;
+  if (plainly) await measure("20 MB from the relay itself, without a machine", 20_000_000, () => send("GET", "/-relay/home/speed/plain", undefined, { cookie: me.cookies(host) }));
+  const slot = await upload();
+  await measure("one upload", big.length, () => send("POST", slot.relativeUrl, big));
+  const where = await download(slot);
+  await measure("one download", big.length, () => send("GET", where));
+  await measure("two downloads", 2 * big.length, () => Promise.all([send("GET", where), send("GET", where)]));
+  const second = await upload();
+  await measure("up and down together", 2 * big.length, () => Promise.all([send("GET", where), send("POST", second.relativeUrl, big)]));
+  await leave(box.child);
+  await finish();
+}
 
 // ---- chats, terminals, files ----
 const took = [];
@@ -94,20 +150,13 @@ console.log(`     a key pressed in the terminal shows after ${middle(echo).toFix
 await type("i=0; while [ $i -lt 30000 ]; do echo line-$i-of-many; i=$((i+1)); done; echo all-$((1+1))-there\r");
 check("much output arrives to its end", await until(() => screen.includes("all-2-there"), 40000), screen.slice(-200));
 
-const big = crypto.randomBytes(50_000_000);
-const hash = (b) => crypto.createHash("sha256").update(b).digest("hex");
-const send = (method, where, body) => new Promise((done, no) => {
-  const q = https.request({ host, method, path: where, headers: body && { "content-length": body.length } }, (res) => { const parts = []; res.on("data", (d) => parts.push(d)); res.on("end", () => done({ status: res.statusCode, body: Buffer.concat(parts) })); res.on("error", no); });
-  q.on("error", no);
-  q.end(body);
-});
 if (![...pieces].length || (await client.call("orchestration.getThreadProjection", { threadId: "t" })).value?.runs?.[0]?.status !== "running") await say("t", 2);
-const slot = (await client.call("attachments.createUploadUrl", { type: "file", name: "big.bin", mimeType: "video/mp4", sizeBytes: big.length })).value;
+const slot = await upload();
 const from = pieces.size;
 began = Date.now();
 const up = await send("POST", slot.relativeUrl, big);
 const upMs = Date.now() - began;
-const asset = (await client.call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: slot.attachmentId, mimeType: "video/mp4" } })).value;
+const asset = { relativeUrl: await download(slot) };
 began = Date.now();
 const down = await send("GET", asset.relativeUrl);
 const downMs = Date.now() - began;
@@ -122,7 +171,6 @@ const busy = [...pieces.values()].slice(from);
 console.log(`     age of a piece of the answer when it is seen, median and worst: ${middle(calm)} and ${Math.max(...calm)} ms alone, ${middle(busy)} and ${Math.max(...busy)} ms during the transfers`);
 
 // ---- what a stranger gets now that a machine is there ----
-const bare = (where, more = {}) => request("", { host, path: where, ...more });
 const refused = async (what, answers, fits) => { const got = await Promise.all(answers); check(what, got.every(fits), got.map((g) => [g.status, g.body.slice(0, 120)])); };
 await refused("a stranger gets no ticket, whatever address they claim", [{}, { "x-forwarded-for": "127.0.0.1" }, { "x-real-ip": "127.0.0.1" }, { forwarded: "for=127.0.0.1" }, { authorization: "Bearer x" }].map((headers) => bare("/api/auth/websocket-ticket/rpc", { method: "POST", headers, body: "" })), (g) => g.status === 401 || g.status === 403);
 await refused("nor the dashboard's pages and buttons", ["/", "/activity", `/machines/${label}/open`].map((p) => bare(`/-relay/home${p}`)).concat(["open", "phone", "remove", "devices"].map((p) => bare(`/-relay/home/machines/${label}/${p}`, { method: "POST", headers: { origin, "content-type": "application/x-www-form-urlencoded" }, body: "sure=yes" }))), (g) => [401, 404].includes(g.status) && !g.body.includes("Online</span>"));
@@ -191,12 +239,7 @@ if (process.env.SOAK) {
 }
 
 // ---- the end ----
-await me.open(`${home}/signout/everywhere`, { form: {} });
-check("signed out everywhere, the dashboard asks again", (await list()).status === 401);
-await me.open(`${home}/signin`, { form: { key: KEY } });
-await me.open(`${home}/machines/${label}/remove`, { form: { sure: "yes" } });
-check("a removed machine is gone, and its connector stops", (await until(() => connector.exitCode !== null, 15000)) && (await list()).body.includes("Add your first machine") && (await bare("/api/auth/session")).status !== 200, connector.said);
-await command(program, box.home, ["unlink"]);
+await leave(connector);
 said.push(box.child.said, connector.said);
 check("the key is in no output", !said.join("").includes(KEY));
 await finish();
