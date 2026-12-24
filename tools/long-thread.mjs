@@ -30,7 +30,7 @@ try {
   try { about = await makeThread(); } finally { await server.stop(); }
   const file = path.join(setup.home, "userdata", "statev2.sqlite");
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  exportLongDb(path.join(home, "userdata", "statev2.sqlite"), file, { oldRepo: repo, repo, turns: about.turns, images: true });
+  exportLongDb(path.join(home, "userdata", "statev2.sqlite"), file, { oldRepo: repo, repo, turns: about.turns, images: true, burst });
   fs.writeFileSync(path.join(root, "about.json"), JSON.stringify(about, null, 1));
 } finally { fs.rmSync(home, { recursive: true, force: true }); }
 
@@ -97,11 +97,6 @@ async function makeThread() {
   let completed;
   try {
     completed = db.prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND status = 'completed'").get(threadId).n;
-    if (burst) {
-      const replies = db.prepare(`SELECT count(*) n FROM orchestration_v2_projection_messages WHERE thread_id=? AND role='assistant'
-        AND octet_length(json_extract(payload_json,'$.text'))=327680 AND json_extract(payload_json,'$.text') LIKE 'Large reply %'`).get(threadId).n;
-      assert.equal(replies, 60, "the stand-in did not finish its large replies");
-    }
   } finally { db.close(); }
   if (crowd) assert.equal(completed, crowd, "not all requested tasks completed");
   console.log(`     ${completed} tasks, ${agents.length} links, ${Math.round((Date.now() - from) / 1000)} s`);
