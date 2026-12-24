@@ -1,0 +1,225 @@
+/// `t3 connect --for`: this machine asks to join somebody's account without signing in here. A
+/// device of that account approves, and the server then links with what the relay hands it.
+namespace t3.connect
+
+const RETRY_HINT: str = "Run `t3 connect --for <email>` to ask again."
+const HOST_WAIT_MS: u64 = 15_000
+
+/// What this machine remembers of its request. Nothing in it is secret.
+@derive(Eq)
+pub struct HostRequest {
+    pub id: str
+    relay: str
+    thumbprint: str
+    pub address: str
+    pub status: str
+    pub expires: str
+    pub error: Option<str>
+}
+
+pub fn HostRequest.is_active(r: HostRequest) -> bool { is_open(r.status) }
+fn is_open(status: str) -> bool { status == "pending" || status == "approved" }
+
+fn HostRequest.json(r: HostRequest) -> str {
+    let error = match r.error { .Some(why) => quoted(why), .None => "null" }
+    "{\"requestId\":${quoted(r.id)},\"relayUrl\":${quoted(r.relay)},\"hostKeyThumbprint\":${quoted(r.thumbprint)},\"maskedAddress\":${quoted(r.address)},\"status\":${quoted(r.status)},\"expiresAt\":${quoted(r.expires)},\"lastError\":$error}"
+}
+
+fn host_request_in(text: str) -> Option<HostRequest> {
+    let v = t3.config.parse(text) ?? return .None
+    .Some(HostRequest {
+        id: t3.config.get_str(v, "requestId")?, relay: t3.config.get_str(v, "relayUrl")?, thumbprint: t3.config.get_str(v, "hostKeyThumbprint")?
+        address: t3.config.get_str(v, "maskedAddress")?, status: t3.config.get_str(v, "status")?, expires: t3.config.get_str(v, "expiresAt")?, error: t3.config.get_str(v, "lastError")
+    })
+}
+
+/// The request as last saved. One that cannot be read counts as none, so a new one can replace it.
+pub fn read_host_request(s: Secrets) -> Option<HostRequest> needs { std.sys.Fs } fails { Problem } { host_request_in(s.get(HOST_REQUEST)? ?? return .None) }
+
+/// Runs `work` while neither the CLI nor a server, ours or the original, changes the request.
+fn with_host_request<T>(s: Secrets, work: || -> Result<T, Problem>) -> T needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let busy = disk("Another T3 Connect operation is still in progress.")
+    // The second part is where the original puts the machine's boot time. Without a number it goes by the PID alone.
+    let held = take_lock("${std.path.join(s.dir, HOST_REQUEST)}.selection-lock", "${std.sys.Process.pid()}.unknown.${t3.config.uuid()}", 300, disk("Could not lock the T3 Connect host request."), busy)?
+    let done = work()
+    release_lock(held)
+    done?
+}
+
+fn read_open(s: Secrets, id: str) -> Option<HostRequest> needs { std.sys.Fs } fails { Problem } {
+    let r = read_host_request(s)? ?? return .None
+    if r.id == id && r.is_active() { .Some(r) } else { .None }
+}
+
+/// Removes the request and returns what it was.
+pub fn take_host_request(s: Secrets) -> Option<HostRequest> needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    with_host_request<Option<HostRequest>>(s, || -> Result<Option<HostRequest>, Problem> { try {
+        let before = read_host_request(s)?
+        s.remove(HOST_REQUEST)?
+        before
+    } })?
+}
+
+/// Saves a change, but only while the request is still the open one.
+fn update_request(s: Secrets, id: str, status: Option<str>, expires: Option<str>, error: Option<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Problem } {
+    with_host_request<()>(s, || -> Result<(), Problem> { try {
+        let now = read_open(s, id)? ?? return .Ok(())
+        let next = HostRequest { id: now.id.clone(), relay: now.relay.clone(), thumbprint: now.thumbprint.clone(), address: now.address.clone(), status: status.clone() ?? now.status.clone(), expires: expires.clone() ?? now.expires.clone(), error: error.clone() }
+        if next != now { s.set(HOST_REQUEST, next.json())? }
+    } })?
+}
+
+/// The relay's side of a request, or its refusal.
+struct HostView { id: str, status: str, expires: str, challenge: Option<str> }
+struct Refusal { code: str, reason: str, status: Option<str>, message: str }
+
+/// Sends a signed request about a host request. The outer failure means nobody answered properly.
+fn Connect.ask_host(c: Connect, relay: str, path: str, claims: str) -> Result<HostView, Refusal> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let me = c.me()?
+    let now = t3.config.now_ms() / 1000
+    let proof = me.sign(HOST_REQUEST_PROOF, "{${c.head(relay, now, now + 300)},\"environmentId\":${quoted(c.environment)},\"environmentPublicKey\":${quoted(me.public_pem.trim())},$claims}")
+    let request = http.ClientRequest.new(.Post, "${issuer_name(relay)}/v1/host-requests$path").with_json_body("{\"proof\":\"$proof\"}")
+    let a = match exchange(move request, HOST_WAIT_MS) { .Ok(a) => a, .Err(_) => fail away("Could not reach T3 Connect. Check this machine's network connection.") }
+    let v = t3.config.parse(a.body) ?? .Null
+    if a.status >= 200 && a.status < 300 {
+        let odd = away("T3 Connect returned an unexpected response.")
+        return .Ok(HostView { id: t3.config.get_str(v, "requestId") ?? fail odd, status: t3.config.get_str(v, "status") ?? fail odd, expires: t3.config.get_str(v, "expiresAt") ?? fail odd, challenge: t3.config.get_str(v, "challenge") })
+    }
+    let code = t3.config.get_str(v, "code") ?? ""
+    if a.status >= 500 || a.status == 408 || code.is_empty() { fail away("T3 Connect is unavailable (HTTP ${a.status}). Retry later.") }
+    let (reason, tag) = (t3.config.get_str(v, "reason") ?? "", t3.config.get_str(v, "_tag") ?? "")
+    let message = match tag {
+        "RelayHostRequestInvalidError" => "Host request is invalid: $reason"
+        "RelayHostRequestNotFoundError" => "Host request not found"
+        "RelayHostRequestConflictError" => "Host request is already ${t3.config.get_str(v, "status") ?? ""}"
+        "RelayHostRequestRateLimitedError" => "Too many host requests. Try again later."
+        "RelayAuthInvalidError" => "Relay authentication failed: $reason"
+        _ => "T3 Connect refused the request ($code)"
+    }
+    .Err(Refusal { code, reason, status: if tag == "RelayHostRequestConflictError" { t3.config.get_str(v, "status") } else { .None }, message })
+}
+
+fn away(why: str) -> Problem { .Relay { how: .Unavailable, message: why.clone(), wait_ms: .None } }
+
+/// The final state a refusal shows, or `None` when the request may still be open.
+fn Refusal.ends(r: Refusal) -> Option<str> {
+    if r.status is .Some(status) { return if is_open(status) { .None } else { .Some(status.clone()) } }
+    if r.code == "host_request_not_found" || r.reason == "key_mismatch" { .Some("expired") } else { .None }
+}
+
+fn Connect.ask_about(c: Connect, r: HostRequest, action: str) -> Result<HostView, Refusal> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    c.ask_host(r.relay, "/${escaped(r.id)}/$action", "\"action\":\"$action\",\"requestId\":${quoted(r.id)}")?
+}
+
+pub fn Connect.cancel_request(c: Connect, r: HostRequest) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } { let _ = c.ask_about(r, "cancel")? }
+
+/// Withdraws an open request and returns how it stands then. One that the relay has just used for
+/// a link stays as it is, for the server finishes that.
+pub fn Connect.withdraw_request(c: Connect, r: HostRequest) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let status = match c.ask_about(r, "cancel")? {
+        .Ok(view) => view.status
+        .Err(e) => match e.status {
+            .Some(known) => known.clone()
+            .None => if e.code == "host_request_not_found" { "expired" } else { fail Problem.Relay { how: .Rejected, message: e.message, wait_ms: .None } }
+        }
+    }
+    if status != "linked" { update_request(c.secrets, r.id, .Some(status.clone()), .None, r.error)? }
+    status
+}
+
+/// Whether this home holds a link that the relay has not turned down.
+pub fn is_linked(s: Secrets) -> bool needs { std.sys.Fs } fails { Problem } { s.has(LINKED_USER)? && !s.has(REVOKED)? }
+
+/// `t***@example.com`, for what is shown on this machine.
+fn masked(address: str) -> str {
+    let at = std.text.rfind(address, "@") ?? return "***"
+    if at == 0 { return "***" }
+    "${address[0..1]}***${address[at..address.len()]}"
+}
+
+/// Files a request with the relay and saves it. A different earlier one is withdrawn.
+pub fn Connect.file_request(c: Connect, relay: str, address: str, host: str, os: str, arch: str, version: str) -> HostRequest needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let me = c.me()?
+    let thumbprint = key_thumbprint(me.public_pem) ?? fail disk("The environment's T3 Connect key cannot be read.")
+    let before: Option<HostRequest> = .None
+    let made = with_host_request<HostRequest>(c.secrets, || -> Result<HostRequest, Problem> { try {
+        before = read_host_request(c.secrets)?
+        let name = host.trim().clone()
+        if name.is_empty() || name.len() > 128 { name = "unknown" }
+        let asked = c.ask_host(relay, "", "\"action\":\"create\",\"address\":${quoted(address)},\"managedTunnelsEnabled\":true,\"reported\":{\"hostName\":${quoted(name)},\"platform\":\"$os\",\"arch\":\"$arch\",\"version\":${quoted(version)}}")?
+        let view = match asked { .Ok(v) => v, .Err(e) => fail Problem.Relay { how: .Rejected, message: e.message, wait_ms: .None } }
+        let r = HostRequest { id: view.id, relay: relay.clone(), thumbprint: thumbprint.clone(), address: masked(address), status: view.status, expires: view.expires, error: .None }
+        c.secrets.set(HOST_REQUEST, r.json())?
+        r
+    } })?
+    if before is .Some(old) && old.id != made.id && old.is_active() { let _ = try c.cancel_request(old) }
+    made
+}
+
+/// One look at the open request. Returns its id while there is something left to wait for.
+fn Connect.step_request(c: Connect, descriptor: str, mut linked: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let s = c.secrets
+    let r = read_host_request(s)? ?? return .None
+    if !r.is_active() { return .None }
+    let view = match c.ask_about(r, "poll")? {
+        .Ok(v) => v
+        // Rate limits and a clock that is off keep the request open.
+        .Err(e) => return match e.ends() {
+            .None => { update_request(s, r.id, .None, .None, .Some(e.message))?; .Some(r.id) }
+            .Some(status) => { update_request(s, r.id, .Some(status), .None, .Some("${e.message}. $RETRY_HINT"))?; .None }
+        }
+    }
+    if view.status == "linked" {
+        // The approval is spent. A link that was written all the same still counts.
+        if is_linked(s)? { update_request(s, r.id, .Some("linked"), .None, .None)?; return .None }
+        update_request(s, r.id, .Some("failed"), .None, .Some("${r.error ?? "The approval was used, but this machine did not finish linking."} $RETRY_HINT"))?
+        return .None
+    }
+    if is_linked(s)? {
+        // Linked in another way. A later approval must not link once more.
+        let _ = try c.cancel_request(r)
+        update_request(s, r.id, .Some("cancelled"), .None, .Some("This machine is already linked."))?
+        return .None
+    }
+    update_request(s, r.id, .Some(view.status.clone()), .Some(view.expires.clone()), .None)?
+    let challenge = view.challenge ?? return if is_open(view.status) { .Some(r.id) } else { .None }
+    linked = true
+    if (try c.link_by_request(r, challenge, descriptor)) is .Err(e) {
+        update_request(s, r.id, .None, .None, .Some(e.message()))?
+        c.log("WARN", "T3 Connect host enrollment could not link yet", "\"cause\":${quoted(e.message())}")
+        return .Some(r.id)
+    }
+    .None
+}
+
+/// Links with an approval's challenge, unless the request was withdrawn meanwhile.
+fn Connect.link_by_request(c: Connect, r: HostRequest, challenge: str, descriptor: str) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    std.sync.Shared.with_mutex<bool, Result<(), Problem>>(c.linking, |_| -> Result<(), Problem> { try {
+        if read_open(c.secrets, r.id)? is .None { return .Ok(()) }
+        let proof = c.proof_for(r.relay, challenge, true, descriptor)?
+        let answer = ask_relay(.Post, "${issuer_name(r.relay)}/v1/host-requests/${escaped(r.id)}/link", .None, .Some("{\"proof\":\"$proof\"}"), PROVISION_TIMEOUT_MS, t3.config.now_ms())?
+        let link = link_in(answer, .Some(r.relay.clone())) ?? fail unanswered("The relay returned an unexpected response.")
+        with_host_request<()>(c.secrets, || -> Result<(), Problem> { try {
+            // An unlink that finished while the relay was asked wins.
+            let now = read_open(c.secrets, r.id)? ?? return .Ok(())
+            let _ = c.install(link, true, true)?
+            now.status = "linked"
+            now.error = .None
+            c.secrets.set(HOST_REQUEST, now.json())?
+        } })?
+    } })?
+}
+
+/// The code both sides show, so that a person can tell that they approve this very machine.
+pub fn HostRequest.code(r: HostRequest) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str("t3-host-request-code-v1:${r.id}:${r.thumbprint}"))
+    let alphabet = std.bytes.of_str("0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+    let bits: u64 = 0
+    for i in 0..5 { bits = (bits << 8) | digest[i].to_u64() }
+    let code = std.bytes.Bytes.new()
+    for i in 0..8 {
+        if i == 4 { code.push_str("-") }
+        code.push_byte(alphabet[(bits >> (35 - 5 * i)) & 31])
+    }
+    code.into_str_lossy()
+}

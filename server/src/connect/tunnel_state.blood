@@ -1,0 +1,148 @@
+/// What the rest of the server sees of the tunnel, and what it asks of it.
+namespace t3.connect
+
+const TUNNEL_KIND: str = "cloudflare_tunnel"
+
+/// How to run a tunnel, as the relay hands it out. The token must never be shown or logged.
+@derive(Eq)
+pub struct TunnelConfig { kind: str, token: str, id: Option<str>, name: Option<str> }
+
+fn given(v: std.json.Value, key: str) -> Option<str> {
+    let s = t3.config.get_str(v, key)?.trim().clone()
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+/// Reads a tunnel's configuration, or `None` when it is not one.
+fn tunnel_config(v: std.json.Value) -> Option<TunnelConfig> {
+    let kind = t3.config.get_str(v, "providerKind")?
+    if kind != TUNNEL_KIND && kind != "manual" && kind != "t3_relay" { return .None }
+    .Some(TunnelConfig { kind, token: given(v, "connectorToken")?, id: given(v, "tunnelId"), name: given(v, "tunnelName") })
+}
+
+fn TunnelConfig.json(t: TunnelConfig) -> str {
+    let out = "{\"providerKind\":\"${t.kind}\",\"connectorToken\":${quoted(t.token)}"
+    if t.id is .Some(id) { out.push(",\"tunnelId\":${quoted(id)}") }
+    if t.name is .Some(name) { out.push(",\"tunnelName\":${quoted(name)}") }
+    "$out}"
+}
+
+/// Its names, which may be shown.
+fn TunnelConfig.names(t: TunnelConfig) -> str {
+    let out = ""
+    if t.id is .Some(id) { out.push(",\"tunnelId\":${quoted(id)}") }
+    if t.name is .Some(name) { out.push(",\"tunnelName\":${quoted(name)}") }
+    out
+}
+
+@derive(Eq)
+pub enum TunnelStatus {
+    Disabled
+    NoSuchKind(str)
+    Failed { failure: str, reason: str, names: str }
+    Running { pid: i64, names: str }
+}
+
+pub fn TunnelStatus.json(s: TunnelStatus) -> str {
+    match s {
+        .Disabled => "{\"status\":\"disabled\"}"
+        .NoSuchKind(kind) => "{\"status\":\"unsupported\",\"providerKind\":${quoted(kind)}}"
+        .Failed { failure, reason, names } => "{\"status\":\"failed\",\"providerKind\":\"$TUNNEL_KIND\",\"failure\":\"$failure\",\"reason\":${quoted(reason)}$names}"
+        .Running { pid, names } => "{\"status\":\"running\",\"providerKind\":\"$TUNNEL_KIND\",\"pid\":$pid$names}"
+    }
+}
+
+/// Whether a tunnel that did not start may still, once cloudflared is there.
+fn TunnelStatus.may_start(s: TunnelStatus) -> bool { match s { .Failed { failure, .. } => failure == "not-installed" || failure == "spawn-failed", _ => false } }
+
+/// What cloudflared says of itself. All of it is old by up to half a minute; see [[Connect.inspect]].
+@derive(Eq)
+pub struct Facts {
+    pub pid: i64
+    pub ready: Option<i64> = .None
+    /// The tunnel's public name and the local address it leads to, known once it has connected.
+    pub hostname: Option<str> = .None
+    pub origin: Option<str> = .None
+    pub protocol: Option<str> = .None
+}
+
+/// The tunnel stopped working in a way that only the relay can mend.
+@derive(Eq)
+struct Recovery { config: TunnelConfig, rejected: bool }
+
+pub struct TunnelState {
+    wanted: Option<TunnelConfig> = .None
+    /// Counts requests; `settled` is the last one the tunnel's thread has acted on.
+    revision: u64 = 0
+    settled: u64 = 0
+    status: TunnelStatus = .Disabled
+    pub facts: Option<Facts> = .None
+    /// When it last connected, or was configured if that is later.
+    pub since: i64 = 0
+    recovery: Option<Recovery> = .None
+    /// Counts connections, so others can tell that there was a new one.
+    pub connections: u64 = 0
+    look: u64 = 0
+    looked: u64 = 0
+    /// Restart cloudflared if it still runs under this number.
+    restart: Option<i64> = .None
+    fetch: Fetch = .Idle
+    /// Clients that asked for cloudflared to be fetched.
+    viewers: Vec<t3.core.Target> = []
+    closing: bool = false
+}
+
+/// Fetching cloudflared, which a thread of its own does.
+@derive(Copy, Eq)
+enum Fetch { Idle, Asked, Done, Failed }
+
+const SETTLE_TRIES: u64 = 3000
+
+fn nap() needs { std.sys.Clock } { std.time.sleep(std.time.Duration { ns: 20_000_000 }) }
+
+/// Makes the tunnel be as `config` says, or not be at all, and waits until it is.
+fn Connect.apply(c: Connect, config: Option<TunnelConfig>, now: i64) -> TunnelStatus needs { std.sys.Clock } {
+    let mine = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> u64 {
+        if t.wanted != config { t.since = now }
+        t.wanted = config.clone()
+        t.revision += 1
+        t.revision
+    })
+    for _ in 0..SETTLE_TRIES {
+        let done: Option<TunnelStatus> = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> Option<TunnelStatus> {
+            if t.settled >= mine || t.closing { .Some(t.status.clone()) } else { .None }
+        })
+        if done is .Some(status) { return status }
+        nap()
+    }
+    .Failed { failure: "spawn-failed", reason: "The relay client does not answer.", names: "" }
+}
+
+/// What cloudflared says of itself now, or `None` when it does not run.
+pub fn Connect.inspect(c: Connect) -> Option<Facts> needs { std.sys.Clock } {
+    let mine = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> u64 { t.look += 1; t.look })
+    for _ in 0..600 {
+        let done = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> bool { t.looked >= mine || t.closing || t.facts is .None })
+        if done { break }
+        nap()
+    }
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| -> Option<Facts> { t.facts.clone() })
+}
+
+/// Asks for a new tunnel in place of `config`.
+fn Connect.want_recovery(c: Connect, config: TunnelConfig, rejected: bool) {
+    std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.ask_recovery(config, rejected) })
+}
+
+/// A later request must not hide that the edge refused the tunnel.
+fn TunnelState.ask_recovery(mut t: TunnelState, config: TunnelConfig, rejected: bool) {
+    let before = match t.recovery { .Some(r) => r.rejected && r.config == config, .None => false }
+    t.recovery = .Some(Recovery { config: config.clone(), rejected: rejected || before })
+}
+
+/// Ends the tunnel's threads. Nothing can be asked of it afterwards.
+pub fn Connect.close_tunnel(c: Connect) { std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.closing = true }) }
+
+fn Connect.closing(c: Connect) -> bool { std.sync.Shared.with_mutex(c.tunnel, |mut t| -> bool { t.closing }) }
+
+/// Whether this machine is meant to be reached through a tunnel now.
+pub fn Connect.wants_tunnel(c: Connect) -> bool { std.sync.Shared.with_mutex(c.tunnel, |mut t| -> bool { t.wanted is .Some(_) }) }

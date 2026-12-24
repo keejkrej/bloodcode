@@ -1,0 +1,233 @@
+/// Ways to this server that skip the tunnel. While T3 Connect is on, a server that listens on
+/// loopback only also listens on this machine's private addresses, for devices on the same
+/// network: the tunnel already shows the whole server, behind the same sign-in.
+namespace t3.cli
+
+/// How often the addresses are looked at. Reading them starts no process unless one changed.
+const LOOK_AT_NET_NS: u64 = 5 * SECOND_NS
+/// More addresses than this at once are left out.
+const DOORS: u64 = 4
+const VM_MAKERS: [str; 18] = ["qemu", "kvm", "bochs", "vmware", "virtualbox", "innotek", "xen", "parallels", "amazon ec2", "google compute engine", "digitalocean", "hetzner", "linode", "vultr", "scaleway", "openstack", "cloud", "virtual machine"]
+const METADATA_IP: str = "169.254.169.254"
+
+/// An address other devices may use, and whether it is a tailnet's.
+@derive(Eq, Show)
+struct Endpoint { ip: u32, tailnet: bool }
+
+fn endpoints_json(all: Vec<Endpoint>, port: u16) -> str {
+    let out: Vec<str> = []
+    for e in all { out.push("{\"kind\":\"${if e.tailnet { "tailnet" } else { "lan" }}\",\"httpBaseUrl\":\"http://${std.sys.Ipv4Addr.from_bits(e.ip).text()}:$port/\"}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The addresses a server with `host` can be reached at from other devices. A cloud machine's
+/// private network is its provider's, which no device shares, so there only a tailnet counts.
+fn endpoints(all: Vec<Address>, host: Option<str>, linux: bool, isolated: Vec<str>, cloud: bool) -> Vec<Endpoint> {
+    let out: Vec<Endpoint> = []
+    let named: Option<u32> = if host is .Some(h) && h != "0.0.0.0" { .Some(parse_ip(h) ?? return []) } else { .None }
+    for a in all {
+        let e = Endpoint { ip: a.ip, tailnet: a.tailnet }
+        let usable = if named is .Some(ip) { ip == a.ip } else { !is_virtual(a.name, linux) && !isolated.contains(a.name) && !is_made_up(a.ip) }
+        if usable && is_private(a.ip) && !is_internal(a.ip) && a.ip >> 24 != 0 && (!cloud || a.tailnet) && !out.contains(e) { out.push(e) }
+    }
+    out
+}
+
+/// Linux bridges with no port that leads to a network card, such as a container network's.
+fn isolated_bridges(all: Vec<Address>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for a in all {
+        let dir = "/sys/class/net/${a.name}"
+        if out.contains(a.name) || !there("$dir/bridge") { continue }
+        if !entries("$dir/brif").any({ port => leads_out(port, 3) }) { out.push(a.name.clone()) }
+    }
+    out
+}
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+fn entries(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let found: Option<Vec<std.sys.DirEntry>> = try std.sys.Fs.list(dir)
+    let out: Vec<str> = []
+    for e in found ?? [] { out.push(e.name.clone()) }
+    out
+}
+
+fn leads_out(name: str, depth: i64) -> bool needs { std.sys.Fs } {
+    if there("/sys/class/net/$name/device") { return true }
+    if depth == 0 { return false }
+    for e in entries("/sys/class/net/$name") { if e.starts_with("lower_") && leads_out(e[6..e.len()].clone(), depth - 1) { return true } }
+    false
+}
+
+/// Whether this is a Linux virtual machine, going by what its firmware and processor say.
+fn is_virtual_machine() -> bool needs { std.sys.Fs } {
+    if std.text.ascii_lower_str(std.sys.Fs.read_text("/proc/sys/kernel/osrelease") ?? "").contains("microsoft") { return false }
+    // Every Linux host can read this, so a failure must not open the network.
+    let cpu = std.sys.Fs.read_text("/proc/cpuinfo") ?? return true
+    let maker = std.text.ascii_lower_str("${std.sys.Fs.read_text("/sys/class/dmi/id/sys_vendor") ?? ""} ${std.sys.Fs.read_text("/sys/class/dmi/id/product_name") ?? ""}")
+    if VM_MAKERS.any({ m => maker.contains(m) }) { return true }
+    for line in std.text.split(cpu, "\n") { if line.starts_with("flags") && words(line).contains("hypervisor") { return true } }
+    false
+}
+
+/// Whether a cloud provider answers at the address where most serve a machine's details. Only an
+/// HTTP answer counts: a VPN may accept the connection with nothing behind it.
+fn in_a_cloud() -> bool needs { std.sys.Net, std.sys.Poll } {
+    let ip = parse_ip(METADATA_IP) ?? return false
+    let limit = std.os.Timespec { sec: 0, nsec: 300_000_000 }
+    let made: Option<std.os.Fd> = try std.sys.Net.connect(.V4 { ip: std.sys.Ipv4Addr.from_bits(ip), port: 80 }, .Some(limit))
+    let fd = match move made { .Some(f) => f, .None => return false }
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("GET / HTTP/1.0\r\nHost: $METADATA_IP\r\n\r\n"))
+    let source = std.sys.Poll.open() catch { _ => return false }
+    defer { let _ = try std.sys.Poll.close(mut source) }
+    if (try std.sys.Poll.register_fd(mut source, fd.borrow(), DOOR, std.sys.Interest.of(.Readable))) is .Err(_) { return false }
+    let said = std.bytes.Bytes.new()
+    while said.len() < 5 {
+        let (_, more) = ready(mut source, 300)
+        if !more { return false }
+        let got: Option<u64> = try std.sys.Net.recv_upto(fd, mut said, 64)
+        if (got ?? 0) == 0 { return false }
+    }
+    said.into_str_lossy().starts_with("HTTP/")
+}
+
+/// One private address that is listened on.
+linear struct Door { ip: u32, handle: http.ServerHandle }
+
+linear struct Opened { server: http.BoundServer, ip: u32 }
+
+fn close_door(move o: Opened) needs { std.sys.Net } {
+    let Opened { server, .. } = move o
+    http.BoundServer.close(move server)
+}
+
+fn send_door(opened: std.sync.Channel<Opened>, move server: http.BoundServer, ip: u32) needs { std.sys.Net } {
+    match move opened.send(Opened { server: move server, ip }) {
+        .Ok(_) => {}
+        .Err(.Full { item }) => close_door(move item)
+        .Err(.Closed { item }) => close_door(move item)
+    }
+}
+
+/// Serves the next opened door until it is closed.
+fn stand_at_door(opened: std.sync.Channel<Opened>, shut: std.sync.Shared<std.sync.Mutex<Vec<u32>>>, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<t3.web.Files>>, roots: str, turned: std.sync.Shared<std.sync.Mutex<Turned>>)
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, http.HostLookup, std.tasks.Tasks }
+{
+    let next: Option<Opened> = try opened.recv()
+    let mine = match move next { .Some(o) => o, .None => return }
+    let Opened { server, ip } = move mine
+    // A pool answers one listener only.
+    let made: Option<http.WorkerPool> = try http.WorkerPool.new(http.WorkerConfig { workers: HTTP_WORKERS, offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, max_response_bytes: t3.web.AREA_RESPONSE_BYTES })
+    let pool = match move made { .Some(p) => p, .None => { http.BoundServer.close(move server); return } }
+    defer http.WorkerPool.release(move pool)
+    scope {
+        let work = fork { run_requests(pool, live, files, roots) }
+        provide { PrivateNet(turned, true), t3.web.Site(live, files, ip), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+            try { server.run()? } catch {
+                std.sys.IoError { kind, .. } => log("warning: stopped listening on ${std.sys.Ipv4Addr.from_bits(ip).text()}: $kind")
+                _ => {}
+            }
+        }
+        http.WorkerPool.close(pool)
+        work.join_ok()
+    }
+    std.sync.Shared.with_mutex(shut, |mut s| s.push(ip))
+}
+
+/// Answers what a listener hands to `pool`, until that closes.
+fn run_requests(pool: http.WorkerPool, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<t3.web.Files>>, roots: str)
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, http.HostLookup, std.tasks.Tasks }
+{
+    provide { http.SseHub.None, t3.connect.Roots(roots) } { provide { http.ClientFetch(t3.connect.NET) } { provide { t3.web.Areas(live, files) } { http.WorkerPool.run(pool) } } }
+}
+
+/// Keeps the doors open that the link and the network call for, and tells clients of them, until
+/// `quit` closes. A server that was told where to listen only tells which addresses that gives.
+fn run_doors(o: Options, port: u16, link: t3.connect.Connect, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<t3.web.Files>>, roots: str, turned: std.sync.Shared<std.sync.Mutex<Turned>>, quit: std.sync.Channel<()>)
+    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Stdio, std.os.Libc, http.HostLookup, std.tasks.Tasks }
+{
+    if !o.by_default && is_loopback(o.host) { return }
+    let linux = !(std.os.target() is .MacOs)
+    let cloud: Option<bool> = .None
+    let seen: Vec<std.sys.Ipv4Addr> = []
+    let known: Vec<Endpoint> = []
+    let failed: Vec<u32> = []
+    let told = "[]"
+    // Doors whose server ended, by itself or because it was told to.
+    let none: Vec<u32> = []
+    let shut = std.sync.Shared.new_mutex(move none)
+    defer std.sync.Shared.release_mutex(move shut)
+    let opened = std.sync.Channel.unbounded<Opened>()
+    defer std.sync.Channel.close_drain(move opened) { move left => close_door(move left) }
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let doors = Vec.new_linear<Door>()
+        loop {
+            let on = !o.by_default || link.wants_tunnel()
+            if on {
+                let plain: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
+                let now = plain ?? []
+                if now != seen || seen.is_empty() {
+                    if cloud is .None { cloud = .Some((o.lan || o.by_default) && ((linux && o.by_default && is_virtual_machine()) || in_a_cloud())) }
+                    let all = addresses()
+                    known = endpoints(all, if o.by_default { .Some("0.0.0.0") } else { o.host.clone() }, linux, if linux { isolated_bridges(all) } else { [] }, cloud ?? true)
+                    seen = now.clone()
+                }
+            }
+            let wanted: Vec<Endpoint> = if on { known.clone() } else { [] }
+            if o.by_default {
+                let ended = std.sync.Shared.with_mutex(shut, |mut s| -> Vec<u32> { let v = s.clone(); s = []; v })
+                let i: u64 = 0
+                while i < doors.len() {
+                    if wanted.any({ e => e.ip == doors[i].ip }) && !ended.contains(doors[i].ip) { i += 1; continue }
+                    let Door { ip, handle } = doors.swap_remove(i) ?? break
+                    handle.shutdown()
+                    http.ServerHandle.release(move handle)
+                    std.sync.Shared.with_mutex(live, |mut l| l.door_closed(ip))
+                }
+                for e in wanted {
+                    if doors.len() == DOORS || doors.any({ d => d.ip == e.ip }) { continue }
+                    let made: Result<(http.BoundServer, http.ServerHandle), std.sys.IoError> = try http.BoundServer.bind(http.ServerConfig { addr: e.ip, port, drain_ms: 1000 })
+                    match move made {
+                        .Ok(pair) => {
+                            let (server, handle) = move pair
+                            send_door(opened, move server, e.ip)
+                            tasks.push_linear(fork { stand_at_door(opened, shut, live, files, roots, turned) })
+                            doors.push_linear(Door { ip: e.ip, handle: move handle })
+                            failed.retain(|ip| ip != e.ip)
+                        }
+                        .Err(why) => if !failed.contains(e.ip) {
+                            failed.push(e.ip)
+                            log("warning: cannot listen for direct connections on ${std.sys.Ipv4Addr.from_bits(e.ip).text()}: ${describe(why)}")
+                        }
+                    }
+                }
+                wanted.retain(|e| doors.any({ d => d.ip == e.ip }))
+            }
+            let text = endpoints_json(wanted, port)
+            if text != told {
+                told = text.clone()
+                std.sync.Shared.with_mutex(live, |mut l| l.endpoints_changed(text))
+            }
+            if !(quit.recv_timeout(LOOK_AT_NET_NS) is .Err(.Timeout)) { break }
+        }
+        for door in move doors {
+            let Door { handle, .. } = move door
+            handle.shutdown()
+            http.ServerHandle.release(move handle)
+        }
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+test "devices are told of real private addresses only" {
+    let all: Vec<Address> = [Address { name: "lo0", ip: parse_ip("127.0.0.1") ?? 0 }, Address { name: "en0", ip: parse_ip("192.168.1.5") ?? 0 }, Address { name: "utun4", ip: parse_ip("100.90.1.2") ?? 0, tailnet: true }
+        Address { name: "utun9", ip: parse_ip("198.18.0.1") ?? 0 }, Address { name: "bridge100", ip: parse_ip("192.168.64.1") ?? 0 }, Address { name: "en1", ip: parse_ip("203.0.113.9") ?? 0 }]
+    let every: Option<str> = .Some("0.0.0.0")
+    assert endpoints_json(endpoints(all, every, false, [], false), 3773) == "[{\"kind\":\"lan\",\"httpBaseUrl\":\"http://192.168.1.5:3773/\"},{\"kind\":\"tailnet\",\"httpBaseUrl\":\"http://100.90.1.2:3773/\"}]"
+    assert endpoints_json(endpoints(all, every, false, [], true), 1) == "[{\"kind\":\"tailnet\",\"httpBaseUrl\":\"http://100.90.1.2:1/\"}]"
+    assert endpoints(all, every, false, ["en0"], false).len() == 1
+    assert endpoints(all, .Some("203.0.113.9"), false, [], false).is_empty() && endpoints(all, .Some("192.168.64.1"), false, [], false).len() == 1
+}
