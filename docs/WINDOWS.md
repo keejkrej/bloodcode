@@ -157,7 +157,7 @@ settings, and the parts about links are left out for a user who may not make lin
 `server/src/platform/ground_tests.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
 also once in a copy that follows Windows' rules for paths, with `C:\...` for every file.
 
-27 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
+31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
 signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:
 
 | Left out | On Windows |
