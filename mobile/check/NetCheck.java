@@ -164,6 +164,9 @@ final class NetCheck {
         check("a restored session renews with a fresh proof and lists four live machines", resumed.restored()
             && !keys.get(account).startsWith("0 ") && d.machines.size() == 4 && d.machines.stream().allMatch(m -> m.online));
         Directory.Machine first = d.machines.stream().filter(m -> m.name.equals("Box 0")).findFirst().orElseThrow();
+        check("the shared roster keeps the authenticated relay names", d.roster().stream().allMatch(row ->
+            Boolean.TRUE.equals(row.get("account")) && d.machines.stream().anyMatch(m ->
+                m.id.equals(row.get("id")) && m.name.equals(row.get("name")))));
         refused("a roster cannot redirect machine credentials elsewhere", () -> new Directory(origin, Map.of("machines",
             List.of(Map.of("name", "a", "id", "box", "environmentId", "a", "url", "https://foreign.test", "online", true)))));
         Map<String, Object> ask = Map.of("t", "thread", "what", "asks", "machine", first.label, "thread", "abc");

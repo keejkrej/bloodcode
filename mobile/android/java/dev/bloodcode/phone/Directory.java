@@ -73,6 +73,7 @@ final class Directory {
             row.put("name", m.name);
             row.put("urls", Collections.singletonList(m.url));
             row.put("sealed", true);
+            row.put("account", true);
             list.add(row);
         }
         return list;
