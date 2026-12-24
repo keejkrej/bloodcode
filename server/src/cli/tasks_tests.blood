@@ -9,8 +9,12 @@ struct Sched {
     counted: bool = false
     /// The scheduler accepts these /Run requests, but the launcher never acquires the lock.
     missed_runs: u64 = 0
+    /// Simulated time until a cold launcher takes the lock after /Run.
+    start_delay_ms: u64 = 0
     /// The scheduler accepts this command, then stops answering ownership queries.
     hide_after: str = ""
+    /// Another program replaces the registered task once the scheduler has accepted /Run.
+    replacement: Option<str> = .None
     /// The launcher has its lock.
     locked: bool = false
     /// The launcher does what the request file says.
@@ -47,8 +51,9 @@ layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost 
                 "/Run" => {
                     if t.on && !t.counted && !t.locked {
                         t.counted = true
-                        if t.missed_runs > 0 { t.missed_runs -= 1 } else { t.locked = true }
+                        if t.missed_runs > 0 { t.missed_runs -= 1 } else if t.start_delay_ms == 0 { t.locked = true }
                     }
+                    if t.replacement is .Some(next) { t.xml = .Some(next.clone()) }
                 }
                 "/End" => { t.counted = false; if t.end_reaches { t.locked = false } }
                 "/Delete" => { t.xml = .None; t.counted = false }
@@ -69,6 +74,10 @@ layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost 
         let wish: Option<str> = try std.sys.Fs.read_text(file)
         let took = std.sync.Shared.with_mutex(s, |mut t| -> bool {
             t.waited += ms
+            if t.counted && !t.locked && t.start_delay_ms > 0 {
+                t.start_delay_ms -= std.num.min(ms, t.start_delay_ms)
+                t.locked = t.start_delay_ms == 0
+            }
             if !t.listens || !t.locked || wish != .Some("stop") { return false }
             t.locked = false
             true
@@ -471,6 +480,63 @@ test "an old Windows task keeps running until its replacement is registered" {
     }
 }
 
+layer TimedOutVersion: std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.args == ["--version"] && cmd.timeout_ns == 600 * SECOND_NS
+        fail std.sys.io(.TimedOut, cmd.program)
+    }
+    ..
+}
+
+test "a cold Windows launcher can take its lock well after the scheduler accepts the task" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("cold-task")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        let s = std.sync.Shared.new_mutex(Sched { start_delay_ms: 148325 })
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), FakeTasks(s, "$root/t3 home") } {
+            let h = task_host(root)
+            let one = fake_build(root, "first")?
+            assert h.install(one, false)? is .Installed
+            assert told(s) == ["/Create", "/Run"] && h.status(.Some(one.version.clone())).current
+            assert std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 148400 && t.locked })
+            assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+
+            // A longer preflight still rejects a bad exit code or an unexpected program.
+            let two = fake_build(root, "broken")?
+            provide { TimedOutVersion } {
+                assert problem_of(try h.preflight(one)).contains("--version check timed out after 600 seconds")
+            }
+            answer(fake, "bloodcode --version", 1, "bloodcode v0\n")
+            assert message_of(try h.install(two, false)).contains("--version check failed (exit code 1)")
+            answer(fake, "bloodcode --version", 0, "another program\n")
+            assert message_of(try h.install(two, false)).contains("Unexpected output from --version")
+            assert told(s).is_empty() && h.status(.Some(one.version.clone())).current
+
+            // A lock on the last poll still counts. The registration must still be ours.
+            let task = h.task ?? return
+            let original = xml_of(s)
+            change(s, |mut t| {
+                t.counted = false; t.locked = false; t.waited = 0; t.start_delay_ms = 300000
+                t.replacement = .Some(unmarked(original, h.base))
+            })
+            let changed = problem_of(try h.run_step(task.step("starting the service", .Run)))
+            assert changed.contains("now belongs to another Bloodcode") && !changed.contains("did not start")
+            assert told(s) == ["/Run"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 300000 && t.locked })
+
+            // An immediate lock cannot substitute for a missing ownership answer either.
+            change(s, |mut t| {
+                t.counted = false; t.locked = false; t.waited = 0; t.hide_after = "/Run"
+                t.xml = .Some(original.clone()); t.replacement = .None
+            })
+            assert problem_of(try h.run_step(task.step("starting the service", .Run))).contains("Task Scheduler does not say")
+            assert told(s) == ["/Run"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 0 && t.locked })
+        } }
+    }
+}
+
 test "scheduler acknowledgement without a launcher fails first install and rolls back an update" {
     provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("task-timeout")?
@@ -483,14 +549,15 @@ test "scheduler acknowledgement without a launcher fails first install and rolls
             let h = task_host(root)
             let one = fake_build(root, "first")?
             let two = fake_build(root, "second")?
-            assert message_of(try h.install(one, false)).contains("did not start within 10 seconds")
-            assert told(s) == ["/Create", "/Run", "/End"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 10000 && !t.counted })
+            let timeout = "did not start within 300 seconds"
+            assert message_of(try h.install(one, false)).contains(timeout)
+            assert told(s) == ["/Create", "/Run", "/End"] && std.sync.Shared.with_mutex(s, |mut t| -> bool { t.waited == 300000 && !t.counted })
             assert !h.status(.Some(one.version.clone())).current && std.sys.Fs.exists(h.runtime(".restart-pending"))?
             assert h.install(one, false)? is .Updated && h.status(.Some(one.version.clone())).current
             let _ = told(s)
             change(s, |mut t| { t.missed_runs = 1 })
             let failed = message_of(try h.install(two, false))
-            assert failed.contains("did not start within 10 seconds") && !failed.contains("Recovery also failed")
+            assert failed.contains(timeout) && !failed.contains("Recovery also failed")
             assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Run", "/End", "/Change /ENABLE", "/Run"]
             assert h.status(.Some(one.version.clone())).current && is_complete(h.base, one.version)
             assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
@@ -498,7 +565,7 @@ test "scheduler acknowledgement without a launcher fails first install and rolls
             // If ownership becomes unclear, neither /End nor a recovery /Run is safe.
             change(s, |mut t| { t.missed_runs = 1; t.hide_after = "/Run" })
             let unclear = message_of(try h.install(two, false))
-            assert unclear.contains("did not start within 10 seconds") && unclear.contains("Recovery also failed")
+            assert unclear.contains(timeout) && unclear.contains("Recovery also failed")
             assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Run"]
             assert std.sync.Shared.with_mutex(s, |mut t| -> bool { t.counted && !t.locked })
             assert is_complete(h.base, one.version) && selected_version(h.base)? == two.version
