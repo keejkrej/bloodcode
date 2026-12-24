@@ -1,0 +1,193 @@
+/// Opens a home's database for this build: creates a new one, brings an older one forward by the
+/// official server's own steps, and refuses one it does not know. See server/schema/release/README.md.
+namespace t3.store
+
+fn tell(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// What a home's database is to this build.
+@derive(Eq, Show)
+pub enum Standing { Missing, Current, Older(i64) }
+
+fn refused(move message: str) -> t3.config.Refused { t3.config.Refused { message, code: t3.config.EXIT_INCOMPATIBLE_DATABASE } }
+
+fn unusable(paths: wire.Paths, why: str) -> t3.config.Refused {
+    refused("Cannot use the database at ${paths.db}: $why The database was not changed.")
+}
+
+/// Whether the recorded `history` leads to this build. Read like the original: only migrations from
+/// its second storage format on must have the known names, and none may be missing.
+fn judge(paths: wire.Paths, history: Vec<(i64, str)>) -> Standing fails { t3.config.Refused } {
+    let head: i64 = 0
+    let found: Map<i64, str> = Map.new()
+    for (id, name) in history {
+        found.insert(id, name.clone())
+        if id > head { head = id }
+    }
+    if head > MIGRATION {
+        fail unusable(paths, "a newer T3 Code wrote it. It is at migration $head (${found.get(head) ?? "unknown"}), and this t3 speaks for $RELEASE, whose last migration is $MIGRATION. Use the version that wrote it, update this t3, or choose a separate --base-dir.")
+    }
+    if head < OLDEST {
+        fail unusable(paths, "it is at migration $head, and this t3 can bring one forward from migration $OLDEST on. Start an official T3 Code of version $RELEASE or older on it once, then this one.")
+    }
+    let expected: Vec<(i64, str)> = []
+    for line in EARLIER.split("\n") {
+        let cut = std.text.find(line, " ") ?? continue
+        expected.push((std.text.parse_i64(line[0..cut]) ?? 0, line[cut + 1..].clone()))
+    }
+    for step in STEPS { if step.id <= head { expected.push((step.id, step.name.clone())) } }
+    for (id, name) in expected {
+        let has = found.get(id) ?? "nothing"
+        if has != name { fail unusable(paths, "its history has $has where migration $id is $name, so it is not from an official release. Start the build that wrote it.") }
+    }
+    if head == MIGRATION { .Current } else { .Older(head) }
+}
+
+fn history_of(db: sqlite.Db) -> Vec<(i64, str)> needs { sqlite.Raw } fails { sqlite.Error } {
+    let out: Vec<(i64, str)> = []
+    for row in db.query("SELECT migration_id, name FROM effect_sql_migrations ORDER BY migration_id", [])? { out.push((row[0].int(), row[1].text())) }
+    out
+}
+
+/// Looks at the database without changing anything.
+pub fn standing(paths: wire.Paths) -> Standing needs { sqlite.Raw, std.sys.Fs } fails { t3.config.Refused } {
+    let found: Option<std.sys.Stat> = try std.sys.Fs.stat(paths.db)
+    if found is .None || (found is .Some(s) && s.len == 0) {
+        // A new database would discard what an old one's log still holds.
+        let log: Option<std.sys.Stat> = try std.sys.Fs.stat("${paths.db}-wal")
+        if log is .Some(s) && s.len > 0 {
+            fail refused("The database at ${paths.db} is missing, but its write-ahead log is there and may hold changes. Keep the -wal and -shm files, and restore the matching database or a complete backup.")
+        }
+        if std.sys.Fs.exists(std.path.join(paths.state_dir, "state.sqlite")) ?? false {
+            fail refused("The home at ${paths.base_dir} is from before T3 Code 0.1.0. Start the official T3 Code $RELEASE on it once to bring its threads over, then this one. Nothing was changed.")
+        }
+        return .Missing
+    }
+    let history = try {
+        let db = t3.config.read_db(paths.db)?
+        defer sqlite.Db.close(move db)
+        history_of(db)?
+    } catch { sqlite.Error { message } => fail unusable(paths, "$message.") }
+    judge(paths, history)?
+}
+
+fn create(paths: wire.Paths) needs { sqlite.Raw } fails { t3.config.Refused } {
+    try {
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script("PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; BEGIN;")?
+        db.script(SCHEMA)?
+        db.script("COMMIT;")?
+    } catch { sqlite.Error { message } => fail refused("Cannot create the database at ${paths.db}: $message.") }
+}
+
+/// For commands that only use a home. They create a new one, but leave an older one to the server.
+pub fn use_database(paths: wire.Paths) needs { sqlite.Raw, std.sys.Fs } fails { t3.config.Refused } {
+    match standing(paths)? {
+        .Current => {}
+        .Missing => create(paths)?
+        .Older(head) => fail unusable(paths, "it is at migration $head, and this t3 needs $MIGRATION. Start the server once with `t3 serve`: it makes a copy and brings the database up to date.")
+    }
+}
+
+/// For the server as it starts. The caller holds the home's ownership lock until the server ends.
+pub fn open_database(paths: wire.Paths) needs { sqlite.Raw, std.sys.Fs, std.sys.Stdio } fails { t3.config.Refused } {
+    match standing(paths)? {
+        .Current => {}
+        .Missing => create(paths)?
+        .Older(_) => upgrade(paths)?
+    }
+}
+
+fn backup_name(head: i64) -> str {
+    "statev2.migration-$head.backup.sqlite"
+}
+
+/// Everything happens in one transaction, so a crash at any point leaves the old database: SQLite
+/// ignores what was not committed. The copy is for going back to an older T3 Code later.
+fn upgrade(paths: wire.Paths) needs { sqlite.Raw, std.sys.Fs, std.sys.Stdio } fails { t3.config.Refused } {
+    let db = try { sqlite.Db.open(paths.db, .ReadWrite)? } catch { sqlite.Error { message } => fail unusable(paths, "$message.") }
+    defer sqlite.Db.close(move db)
+    // An index is built from the whole history, so sorting may use the disk.
+    // The lock is taken first: from here on nobody else can write.
+    try { db.script("PRAGMA busy_timeout = 5000; PRAGMA temp_store = FILE; BEGIN IMMEDIATE;")? }
+    catch { sqlite.Error { message } => fail unusable(paths, "$message.") }
+    let head = match (try history_of(db)) {
+        .Ok(history) => match judge(paths, history)? { .Older(n) => n, _ => return }
+        .Err(e) => fail unusable(paths, "${e.message}.")
+    }
+
+    tell("Running database migrations")
+    let backup = std.path.join(paths.state_dir, backup_name(head))
+    save_copy(paths.db, backup) catch { sqlite.Error { message } => fail unusable(paths, "it must go from migration $head to $MIGRATION, but copying it to $backup first failed: $message.") }
+    tell("The database as it was at migration $head is kept in $backup")
+
+    let total = MIGRATION - head
+    let at = head
+    try {
+        for step in STEPS {
+            if step.id <= head { continue }
+            at = step.id
+            tell("Upgrading database (${step.id - head} of $total): ${step.id}_${step.name}")
+            db.script(step.sql)?
+            finish_step(db, step.id)?
+            db.run("INSERT INTO effect_sql_migrations (migration_id, name) VALUES (?, ?)", [.Int(step.id), .Text(step.name.clone())])?
+        }
+        repair(db)?
+        db.script("COMMIT;")?
+    } catch { sqlite.Error { message } => fail unusable(paths, "migration $at failed: $message. It is still at migration $head.") }
+    // Folds the log in now, while nobody waits on it.
+    let _ = try db.script("PRAGMA wal_checkpoint(TRUNCATE);")
+    tell("Migrations ran successfully")
+    drop_old_copies(paths)
+}
+
+/// Writes under another name first, so a file with the backup's name is always complete.
+/// The caller's transaction keeps others from writing; SQLite wants the copy read by another connection.
+fn save_copy(from: str, path: str) needs { sqlite.Raw, std.sys.Fs } fails { sqlite.Error } {
+    let partial = "$path.partial"
+    let made: Result<(), std.sys.IoError> = try {
+        if std.sys.Fs.exists(partial)? { std.sys.Fs.remove(partial)? }
+        // Only this user may read it, from its first byte on.
+        std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(partial), .CreateNew, 0o600)?)?
+    }
+    if made is .Err(e) { fail sqlite.Error { message: "${e.kind}" } }
+    try {
+        let db = sqlite.Db.open(from, .ReadOnly)?
+        defer sqlite.Db.close(move db)
+        db.copy_to(partial)?
+    } catch { e => {
+        let _ = try std.sys.Fs.remove(partial)
+        fail e
+    } }
+    let moved: Result<(), std.sys.IoError> = try std.sys.Fs.rename(partial, path)
+    if moved is .Err(e) { fail sqlite.Error { message: "${e.kind}" } }
+}
+
+/// Copies are as large as the database, so only those of the last two upgrades stay.
+fn drop_old_copies(paths: wire.Paths) needs { std.sys.Fs } {
+    let kept: Vec<(i64, str)> = []
+    for head in OLDEST..MIGRATION {
+        let path = std.path.join(paths.state_dir, backup_name(head))
+        if std.sys.Fs.exists(path) ?? false { kept.push((head, path)) }
+    }
+    while kept.len() > 2 {
+        let _ = try std.sys.Fs.remove(kept[0].1)
+        let _ = try kept.remove(0)
+    }
+}
+
+/// Homes our own server made before 2026-12-24 have triggers and an index in which three control
+/// characters read `^M^K^L`. They get the official text, and the pairs of letters it did not store then.
+fn repair(db: sqlite.Db) needs { sqlite.Raw } fails { sqlite.Error } {
+    let broken = db.query("SELECT type, name FROM sqlite_schema WHERE instr(sql, '^M^K^L') > 0", [])?
+    if broken.is_empty() { return }
+    let model = sqlite.Db.open(":memory:", .ReadWrite)?
+    defer sqlite.Db.close(move model)
+    model.script(SCHEMA)?
+    for row in broken {
+        let right = model.query("SELECT sql FROM sqlite_schema WHERE type = ? AND name = ?", [row[0].clone(), row[1].clone()])?
+        let .Some(found) = right.get_view(0) else { continue }
+        db.script("DROP ${row[0].text()} \"${row[1].text()}\"; ${found[0].text()};")?
+    }
+    fill_cjk_pairs(db)?
+}
