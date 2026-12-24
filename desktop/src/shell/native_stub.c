@@ -3,6 +3,8 @@ void t3_shell_install(uint64_t host) { (void)host; }
 void t3_shell_strip_clear(float height) { (void)height; }
 void t3_shell_strip_add(float x0, float x1) { (void)x0; (void)x1; }
 int32_t t3_shell_system_dark(void) { return 1; }
+int32_t t3_shell_day24(void) { return 0; }
+void t3_shell_chime(void) {}
 float t3_shell_screen_height(void) { return 0.0f; }
 int32_t t3_shell_on_screen(float x, float y, float w, float h) { (void)x; (void)y; (void)w; (void)h; return 0; }
 int32_t t3_shell_full_screen(void) { return 0; }
