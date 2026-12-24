@@ -239,3 +239,59 @@ test "logout rejects a relay socket before handoff and after it is queued for re
         assert ok
     }
 }
+
+fn browser_post(code: str, cookie: str = "") -> httpd.TestReq {
+    let req = httpd.TestReq.post("/api/auth/browser-session").host("127.0.0.1:4773").header("origin", "http://127.0.0.1:4773").body_json("{\"credential\":\"$code\"}")
+    if cookie.is_empty() { move req } else { req.header("cookie", cookie) }
+}
+
+fn browser_ticket(cookie: str) -> httpd.TestReq {
+    httpd.TestReq.post("/api/auth/websocket-ticket").host("127.0.0.1:4773").header("origin", "http://127.0.0.1:4773").header("cookie", cookie)
+}
+
+fn fixture_sql(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, sql: str) needs { sqlite.Raw } fails { sqlite.Error } {
+    std.sync.Shared.with_mutex(live, |mut l| -> Result<(), sqlite.Error> { try l.db.script(sql) })?
+}
+
+test "a browser can retry a failed replacement and receives its cookie despite a failed observer refresh" {
+    provide { authcrypto.Native, std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("browser-retry")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let files = std.sync.Shared.new_mutex(Files.open(.None))
+        defer std.sync.Shared.release_mutex(move files)
+        provide { Site(live, files, 0) } {
+            let s = httpd.TestServer.new()?
+            let scopes = t3.auth.standard_scopes()
+            let first = s.call(browser_post(code(live, scopes, 60_000)?))
+            assert first.status == 200
+            let old = std.text.split(first.header("set-cookie") ?? "", ";")[0].clone()
+            assert s.call(browser_ticket(old)).status == 200
+
+            // The UPDATE of the old session has already run when this INSERT fails.
+            let next = code(live, scopes, 60_000)?
+            fixture_sql(live, "CREATE TEMP TRIGGER reject_cookie BEFORE INSERT ON auth_sessions BEGIN SELECT RAISE(FAIL, 'test'); END;")?
+            let failed = s.call(browser_post(next, old))
+            assert failed.status == 503 && failed.header("set-cookie") is .None
+            fixture_sql(live, "DROP TRIGGER reject_cookie")?
+            assert s.call(browser_ticket(old)).status == 200
+            let retried = s.call(browser_post(next, old))
+            assert retried.status == 200
+            let current = std.text.split(retried.header("set-cookie") ?? "", ";")[0].clone()
+            assert s.call(browser_ticket(current)).status == 200 && s.call(browser_ticket(old)).status == 401
+            assert s.call(browser_post(next)).status == 401
+
+            // This column is read by the notification query but not by session creation.
+            let another = code(live, scopes, 60_000)?
+            fixture_sql(live, "ALTER TABLE auth_sessions RENAME COLUMN last_connected_at TO hidden_for_test")?
+            let unavailable = std.sync.Shared.with_mutex(live, |mut l| -> bool { (try t3.auth.list_sessions(l.db, [], 0)) is .Err(.Internal(_)) })
+            assert unavailable
+            let sent = s.call(browser_post(another))
+            fixture_sql(live, "ALTER TABLE auth_sessions RENAME COLUMN hidden_for_test TO last_connected_at")?
+            assert sent.status == 200
+            let valid = std.text.split(sent.header("set-cookie") ?? "", ";")[0].clone()
+            assert s.call(browser_ticket(valid)).status == 200
+        }
+    }
+}
