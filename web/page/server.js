@@ -66,7 +66,7 @@ export class Sockets {
       if (id && !this.fleet) mine.stop = renewing(id, url)
       this.came(n, "open", brief)
     }
-    ws.onmessage = (m) => { if (here() && typeof m.data === "string") this.came(n, "frame", m.data) }
+    ws.onmessage = (m) => { if (here() && typeof m.data === "string" && (!this.fleet || this.fleet.active())) this.came(n, "frame", m.data) }
     ws.onclose = async () => {
       clearTimeout(slow)
       if (up) return gone(0, "")
@@ -77,7 +77,7 @@ export class Sockets {
       else gone(1, state === "yes" ? "The T3 server did not open the socket." : NOT_THERE)
     }
   }
-  send(n, text) { const ws = this.all.get(n)?.ws; if (ws?.readyState === WebSocket.OPEN) ws.send(text) }
+  send(n, text) { const ws = this.all.get(n)?.ws; if (ws?.readyState === WebSocket.OPEN && (!this.fleet || this.fleet.active())) ws.send(text) }
   close(n) { const s = this.all.get(n); this.all.delete(n); s?.stop(); s?.ws?.close() }
   closeAll() { for (const n of [...this.all.keys()]) this.close(n) }
 }

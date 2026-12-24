@@ -17,12 +17,12 @@ const machine = (id) => ({ id, environmentId: "env-" + id, name: id, url: `https
 function fixture(t) {
   const events = [], calls = [], errors = [], nonces = new Set()
   const env = {
-    machines: ["a", "b", "c", "d"].map(machine), csrf: randomUUID(), ended: 0, events, calls,
+    machines: ["a", "b", "c", "d"].map(machine), csrf: randomUUID(), sessionExpiresAt: Date.now() + 30 * 86400000, ended: 0, events, calls,
     config: new Map(), credentials: new Map(), issued: new Map(),
   }
   const fleet = new Fleet((raw, back) => events.push({ raw, back }), () => env.ended++)
   t.after(() => { fleet.dispose(); assert.deepEqual(errors, []) })
-  env.doc = () => ({ csrf: env.csrf, machines: env.machines, account: { name: "Synthetic" }, revision: "5" })
+  env.doc = () => ({ csrf: env.csrf, sessionExpiresAt: env.sessionExpiresAt, machines: env.machines, account: { name: "Synthetic" }, revision: "5" })
   env.refresh = () => fleet.refresh()
   env.open = (m) => fleet.doorTo(m.environmentId, m.url)
   env.fleet = fleet
@@ -100,7 +100,11 @@ function fixture(t) {
         env.issued.set(m.id, ticket)
         return env.ticket?.() ?? reply({ ticket })
       }
-      assert.equal(path, "/api/pull-requests/diff")
+      if (method === "GET") {
+        assert.equal(path, "/api/orchestration/threads/t%201/history")
+        assert.equal(u.search, "?cursor=cur%261")
+        assert.equal(headers.get("x-t3-orchestration-protocol"), "2")
+      } else assert.equal(path, "/api/pull-requests/diff")
       return env.job?.() ?? new Response("OK")
     } catch (e) { errors.push(e.name + " on " + method + " request"); throw e }
   })
@@ -136,12 +140,39 @@ test("signed asset paths are never used as addresses and never carry session cre
   assert.equal((await job("GET", "/api/assets/" + env.file + "/name.png"))[0], 200)
   assert.equal((await job("POST", "/api/attachments/upload/" + env.file))[0], 200)
   const count = env.calls.length
-  for (const bad of ["/api/assets/file/bad?secret", "/api/assets/file/../bad", "/api/auth/session", "//unrelated.invalid", "/api/orchestration/threads/%2e%2e/history?cursor=hi"]) {
+  for (const bad of ["/api/assets/file/bad?secret", "/api/assets/file/../bad", "/api/assets/a.b.c/extra", "/api/assets/missing-signature/file", "/api/auth/session", "//unrelated.invalid", "/api/orchestration/threads/%2e%2e/history?cursor=hi"]) {
     assert.equal((await job("GET", bad))[0], 0)
     assert.equal((await job("GET", bad, true))[0], 0)
   }
   assert.equal(env.calls.length, count)
   assert.ok(!JSON.stringify(env.calls).includes(env.file))
+})
+
+test("the relay policy can block a new machine without interrupting the rest", async (t) => {
+  const env = fixture(t), [a, b] = env.machines
+  env.machines = [a]
+  await env.refresh()
+  const [, , , live] = await env.open(a)
+  env.machines.push(b)
+  await env.refresh()
+  env.fleet.blocked(b.url.replace("https:", "wss:") + "/ws")
+  await assert.rejects(env.open(b), /Reload the dashboard/)
+  assert.ok(!live.aborted)
+  env.checkDoor(await env.open(a), a)
+})
+
+test("a history read can renew once with the same key and signs the path without its cursor", async (t) => {
+  const env = fixture(t), [a] = env.machines
+  await env.refresh()
+  await env.open(a)
+  let attempts = 0
+  env.job = () => ++attempts === 1 ? new Response(null, { status: 401 }) : new Response("history")
+  const got = await env.fleet.requestAt(a.environmentId, a.url, "GET", "/api/orchestration/threads/t%201/history?cursor=cur%261",
+    { "x-t3-orchestration-protocol": "2" }, undefined, false, true)
+  assert.deepEqual(got, [200, "history"])
+  assert.equal(attempts, 2)
+  assert.equal(env.calls.filter((c) => c.path.endsWith("/connect")).length, 1)
+  assert.equal(env.calls.filter((c) => c.path === "/oauth/token").length, 2)
 })
 
 test("unknown addresses, ambiguous identities and changed environment cards never get credentials", async (t) => {
@@ -163,6 +194,7 @@ test("unknown addresses, ambiguous identities and changed environment cards neve
   await assert.rejects(env.open(a))
   assert.equal(env.config.size, 0)
   env.pretend = undefined
+  await env.refresh()
   for (const changed of [{ url: b.url }, { environmentId: b.environmentId }, { expiresAt: "2001-01-01" }]) {
     env.connect = (grant) => reply({ ...grant, ...changed })
     await assert.rejects(env.open(a))
@@ -285,4 +317,97 @@ test("a revoked dashboard session closes existing sockets and aborts work", asyn
   assert.ok(env.fleet.closed && env.ended === 1 && closed === 1)
   assert.deepEqual(events, ["open", "closed"])
   await assert.rejects(env.open(a))
+})
+
+test("a replacement session or a revoked connect ends all current routes", async (t) => {
+  for (const replace of [false, true]) {
+    const env = fixture(t), [a, b] = env.machines
+    await env.refresh()
+    const [, , , live] = await env.open(a)
+    if (replace) {
+      env.csrf = randomUUID()
+      await env.refresh()
+    } else {
+      env.connect = () => reply({ error: "signed_out" }, 401)
+      await assert.rejects(env.open(b))
+    }
+    assert.ok(live.aborted && env.fleet.closed && env.ended === 1)
+    assert.equal(env.fleet.members.size, 0)
+  }
+})
+
+test("unidentified jobs never bootstrap and ambiguous directory updates retire active routes", async (t) => {
+  const env = fixture(t), [a, b] = env.machines
+  await env.refresh()
+  const ask = () => env.fleet.requestAt(a.environmentId, a.url, "POST", "/api/pull-requests/diff", {}, "{}", false, true)
+  assert.equal((await ask())[0], 0)
+  assert.equal(env.config.size, 0)
+  const [, , , live] = await env.open(a)
+  env.list = () => reply({}, 503)
+  await env.refresh()
+  assert.equal((await ask())[0], 200)
+  env.list = () => reply({ ...env.doc(), machines: [a, { ...b, environmentId: a.environmentId }] })
+  await env.refresh()
+  assert.ok(live.aborted)
+  assert.equal((await ask())[0], 0)
+  env.list = null
+  await env.refresh()
+  const [, , , again] = await env.open(a)
+  env.pretend = b.environmentId
+  await assert.rejects(env.open(a))
+  assert.ok(again.aborted)
+  assert.equal((await ask())[0], 0)
+})
+
+test("the machine can require approval at token exchange and accepts a retry with the same key", async (t) => {
+  const env = fixture(t), [a] = env.machines
+  await env.refresh()
+  env.exchange = () => reply({ _tag: "EnvironmentConnectApprovalPendingError", code: "connect_approval_pending" }, 403)
+  await assert.rejects(env.open(a), { message: "Waiting for approval on this machine." })
+  assert.equal(env.issued.size, 0)
+  const before = env.config.get(a.id).key
+  env.exchange = null
+  env.checkDoor(await env.open(a), a)
+  assert.equal(env.config.get(a.id).key, before)
+})
+
+test("offline content expires on the fixed deadline even if a poll is still pending", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: Date.now() })
+  const env = fixture(t), [a] = env.machines
+  env.sessionExpiresAt = Date.now() + 1200
+  await env.refresh()
+  const [, , , live] = await env.open(a)
+  const held = Promise.withResolvers()
+  env.list = () => held.promise
+  const poll = env.refresh()
+  t.mock.timers.tick(1199)
+  assert.ok(!live.aborted)
+  t.mock.timers.tick(1)
+  assert.ok(live.aborted && env.fleet.closed && !env.fleet.csrf && env.ended === 1)
+  held.resolve(reply(env.doc()))
+  await poll
+  assert.ok(env.fleet.closed && env.fleet.members.size === 0)
+})
+
+test("wake after a 30-day expiry signs out before any network access", async (t) => {
+  let now = Date.now()
+  t.mock.method(Date, "now", () => now)
+  const env = fixture(t), [a] = env.machines
+  await env.refresh()
+  const [, , , live] = await env.open(a)
+  const count = env.calls.length
+  now = env.sessionExpiresAt + 1
+  await env.refresh()
+  assert.equal(env.calls.length, count)
+  assert.ok(live.aborted && env.fleet.closed && env.ended === 1)
+})
+
+test("the dashboard must supply a valid deadline and cannot extend one session in place", async (t) => {
+  for (const until of [undefined, "invalid", 0, Date.now() - 1, Date.now() + 100000]) {
+    const env = fixture(t)
+    await env.refresh()
+    env.sessionExpiresAt = until
+    await env.refresh()
+    assert.ok(env.fleet.closed && env.ended === 1)
+  }
 })
