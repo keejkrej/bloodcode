@@ -99,11 +99,11 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
-- Thread groups, goals, forks, provider sign-in, a file browser and git: not in the model
+- Thread groups, goals, provider sign-in, a file browser and git: not in the model
   contract yet.
 - Terminals: an attach that failed is tried again only on reconnect, and very long pastes go in one write.
 - With several provider sessions in a thread, the last one alive is taken as the current one.
-- Subagent threads are hidden from the list, not nested.
+- What is missing for forks, side chats and agents is in [forks-and-agents.md](forks-and-agents.md).
 - Visits are marked for whichever thread is open, even when the window is in the background.
 - A message that fails to send stays as an entry with a "Not sent" notice. It does not return to
   the composer and there is no retry action.

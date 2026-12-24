@@ -1,0 +1,236 @@
+/// Reads one pull request with its checks.
+namespace t3.pulls
+
+const CHECK_PAGES: i64 = 10
+const APPROVAL_LIMIT: u64 = 1000
+
+fn unreadable(what: str) -> Trouble { Trouble { why: .Refused, message: what.clone() } }
+fn gone() -> Trouble { Trouble { why: .NotFound, message: "GitHub could not find the requested resource, or the credential cannot see it." } }
+
+/// The variables that name one pull request.
+fn naming(p: Place, number: i64) -> t3.provider.js.Obj {
+    let o = t3.provider.js.Obj.new()
+    o.text("owner", p.owner())
+    o.text("name", p.name())
+    o.int("number", number)
+    o
+}
+
+/// The part of an answer about the pull request itself.
+fn the_pull(data: std.json.Value) -> std.json.Value fails { Trouble } {
+    let pr = js_at(data, ["repository", "pullRequest"])
+    if pr.is_null() { fail gone() }
+    pr
+}
+
+fn encoded(s: str) -> str { let out = ""; std.url.encode_component(mut out, s); out }
+
+fn contexts_of(pr: std.json.Value) -> std.json.Value {
+    let commits = nodes(pr, "commits")
+    if commits.is_empty() { .Null } else { js_at(commits[0], ["commit", "statusCheckRollup", "contexts"]) }
+}
+
+fn Gh.all_contexts(g: Gh, p: Place, number: i64, pr: std.json.Value, eager: bool) -> Vec<std.json.Value>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let first = contexts_of(pr)
+    let out = t3.provider.js.list(first, "nodes").filter({ n => !n.is_null() })
+    let after = next_cursor(first)
+    for _ in 1..CHECK_PAGES {
+        let .Some(cursor) = after else { break }
+        let o = naming(p, number)
+        o.flag("required", true)
+        o.text("after", cursor)
+        let later = the_pull(g.query("PullRequestCheckContexts", o.done(), eager)?)?
+        if t3.provider.js.text(later, "headRefOid") != t3.provider.js.text(pr, "headRefOid") { fail unreadable("Pull request head changed while reading checks.") }
+        let page = contexts_of(later)
+        let next = next_cursor(page)
+        if next == after { break }
+        out.append_cloned(t3.provider.js.list(page, "nodes").filter({ n => !n.is_null() }))
+        after = next
+    }
+    out
+}
+
+/// The merge methods the target branch allows. A layer of a stack ends up in the stack's own base.
+fn Gh.merge_methods(g: Gh, p: Place, repository: std.json.Value, pr: std.json.Value, eager: bool) -> Methods
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let base = t3.provider.js.text(pr, "baseRefName")
+    let branch = t3.provider.js.opt_text(t3.provider.js.sub(pr, "stack"), "baseRefName") ?? base
+    let allowed = Methods { merge: true, squash: true, rebase: true }
+    let holder = t3.provider.js.sub(repository, "mergeCommitAllowed")
+    let ref = t3.provider.js.sub(pr, "baseRef")
+    let repo = repository.clone()
+    let known = branch == base && !holder.is_null()
+    let after: Option<str> = .None
+    for _ in 0..20 {
+        if !known || after is .Some(_) {
+            let o = t3.provider.js.Obj.new()
+            o.text("owner", p.owner())
+            o.text("name", p.name())
+            o.text("ref", "refs/heads/$branch")
+            o.opt("after", after)
+            repo = t3.provider.js.sub(g.query("PullRequestBaseMergeRules", o.done(), eager)?, "repository")
+            if repo.is_null() { fail gone() }
+            ref = t3.provider.js.sub(repo, "ref")
+        }
+        let page = methods_of(repo, ref)
+        allowed = Methods { merge: allowed.merge && page.merge, squash: allowed.squash && page.squash, rebase: allowed.rebase && page.rebase }
+        after = next_cursor(t3.provider.js.sub(ref, "rules"))
+        if after is .None { return allowed }
+    }
+    allowed
+}
+
+/// A run of a workflow that is not over, or that a maintainer must let start.
+struct Run { id: i64, name: str, url: Option<str>, held: bool = false, node: str = "", numbers: Vec<i64> = [] }
+
+fn runs_of(v: std.json.Value) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in t3.provider.js.list(v, "workflow_runs") {
+        let id = t3.provider.js.int(r, "id") ?? continue
+        let numbers: Vec<i64> = []
+        for n in t3.provider.js.list(r, "pull_requests") { if t3.provider.js.int(n, "number") is .Some(x) { numbers.push(x) } }
+        out.push(Run { id, name: t3.provider.js.word(r, "name") ?? "Workflow run $id", url: t3.provider.js.word(r, "html_url"), numbers })
+    }
+    out
+}
+
+/// Runs of this pull request that wait for a maintainer. None when it cannot be told for certain,
+/// because another pull request with the same commit could be meant.
+fn Gh.runs_to_approve(g: Gh, p: Place, number: i64, pr: std.json.Value, eager: bool) -> Option<Vec<Run>>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let head = t3.provider.js.text(pr, "headRefOid")
+    let branch = t3.provider.js.text(pr, "headRefName")
+    let owner = t3.provider.js.word(t3.provider.js.sub(pr, "headRepositoryOwner"), "login") ?? return .None
+    if head.is_empty() { return .None }
+    let foreign = t3.provider.js.flag(pr, "isCrossRepository")
+    let runs: Vec<Run> = []
+    for page in 1..12 {
+        let v = g.read_json("repos/${p.repository}/actions/runs?head_sha=${encoded(head)}&branch=${encoded(branch)}&event=pull_request&status=action_required&per_page=100&page=$page", eager)?
+        let read = runs_of(v)
+        let more = read.len() >= 100
+        for r in read { runs.push(r.clone()) }
+        if !more { break }
+    }
+    if runs.len() > APPROVAL_LIMIT || (!foreign && runs.any({ r => r.numbers.is_empty() })) { return .None }
+    let own = runs.filter({ r => if r.numbers.is_empty() { foreign } else { r.numbers.contains(number) } })
+    if own.is_empty() { return .Some([]) }
+    let same = 0i64
+    let mine = false
+    let after: Option<str> = .None
+    for _ in 0..10 {
+        let o = t3.provider.js.Obj.new()
+        o.text("owner", p.owner())
+        o.text("name", p.name())
+        o.text("head", branch)
+        o.opt("after", after)
+        let list = js_at(g.query("PullRequestHeads", o.done(), eager)?, ["repository", "pullRequests"])
+        for h in t3.provider.js.list(list, "nodes") {
+            let whose = t3.provider.js.text(t3.provider.js.sub(h, "headRepositoryOwner"), "login")
+            if t3.provider.js.text(h, "headRefOid") != head || t3.provider.js.flag(h, "isCrossRepository") != foreign || std.text.ascii_lower_str(whose) != std.text.ascii_lower_str(owner) { continue }
+            same += 1
+            mine = t3.provider.js.int(h, "number") == .Some(number)
+        }
+        after = next_cursor(list)
+        if after is .None { break }
+    }
+    if after is .None && same == 1 && mine { .Some(own) } else { .None }
+}
+
+fn Gh.runs_going(g: Gh, p: Place, pr: std.json.Value, eager: bool) -> Vec<Run> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let head = t3.provider.js.text(pr, "headRefOid")
+    if head.is_empty() { return [] }
+    let v = g.read_json("repos/${p.repository}/actions/runs?head_sha=${encoded(head)}&per_page=100", eager)?
+    let out: Vec<Run> = []
+    let held: Vec<str> = []
+    for raw in t3.provider.js.list(v, "workflow_runs") {
+        let status = t3.provider.js.text(raw, "status")
+        if !(status is "requested" | "queued" | "pending" | "waiting" | "in_progress") { continue }
+        let id = t3.provider.js.int(raw, "id") ?? continue
+        let node = if status == "waiting" { t3.provider.js.text(raw, "node_id") } else { "" }
+        if !node.is_empty() { held.push(node.clone()) }
+        out.push(Run { id, name: t3.provider.js.word(raw, "name") ?? "Workflow run $id", url: t3.provider.js.word(raw, "html_url"), node })
+    }
+    if held.is_empty() { return out }
+    let told: Vec<std.json.Value> = try { t3.provider.js.list(g.query("WaitingWorkflowRuns", "{\"ids\":${t3.provider.js.strings(held)}}", eager)?, "nodes") } catch {
+        Trouble { why, message, retry_at } => { if why is .Limited { fail Trouble { why, message, retry_at } }; [] }
+    }
+    let split: Vec<Run> = []
+    for r in out {
+        let waiting = told.find_index({ n => !r.node.is_empty() && t3.provider.js.text(n, "id") == r.node })
+        let .Some(i) = waiting else { split.push(r.clone()); continue }
+        let list = js_at(told[i], ["checkSuite", "checkRuns"])
+        let jobs = t3.provider.js.list(list, "nodes").filter({ j => !j.is_null() })
+        if jobs.is_empty() || (t3.provider.js.int(list, "totalCount") ?? -1) != jobs.len().to_i64() || jobs.any({ j => !needs_approval(j) }) { split.push(r.clone()); continue }
+        for j in jobs { split.push(Run { id: r.id, name: t3.provider.js.text(j, "name"), url: t3.provider.js.word(j, "detailsUrl"), held: true }) }
+    }
+    split
+}
+
+/// The number of the workflow run a check's address leads to, or -1.
+fn run_id_of(url: Option<str>) -> i64 {
+    let at = url ?? return -1
+    let cut = std.text.splitn(at, "/actions/runs/", 2)
+    if cut.len() < 2 { return -1 }
+    (try std.text.parse_i64(std.text.splitn(cut[1], "/", 2)[0])).ok() ?? -1
+}
+
+/// Adds the runs that GitHub does not list among the checks of the commit.
+fn with_runs(checks: Vec<Check>, going: Vec<Run>, approvals: Option<Vec<Run>>) -> Vec<Check> {
+    let out = checks.clone()
+    let running = checks.filter({ c => c.status is "pending" | "action-required" }).map({ c => run_id_of(c.url) })
+    for r in going {
+        if running.contains(r.id) { continue }
+        out.push(Check { name: r.name.clone(), status: if r.held { "action-required" } else { "pending" }
+            description: .Some(if r.held { "This job is waiting for its environment's reviewers." } else { "This workflow run has not finished." }), url: r.url.clone(), required: .None })
+    }
+    let shown = out.filter({ c => c.status == "action-required" }).map({ c => run_id_of(c.url) })
+    if approvals is .Some(runs) {
+        for r in runs {
+            if shown.contains(r.id) { continue }
+            out.push(Check { name: r.name.clone(), status: "action-required", description: .Some("A maintainer must approve this workflow before it can run."), url: r.url.clone(), required: .None })
+        }
+    } else {
+        out.push(Check { name: "Workflow approval status", status: "action-required", description: .Some("GitHub could not determine whether workflows are awaiting approval."), url: .None, required: .None, placeholder: true })
+    }
+    out
+}
+
+/// Reads a pull request, its checks and what the reader may do with it.
+fn Gh.core(g: Gh, p: Place, number: i64, eager: bool) -> Core needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let o = naming(p, number)
+    o.text("headRef", "refs/pull/$number/head")
+    o.int("requestedReviewers", 100)
+    for key in ["required", "detailedChecks", "mergeQueue", "branchRules"] { o.flag(key, true) }
+    let data = g.query("PullRequestCore", o.done(), eager)?
+    let pr = the_pull(data)?
+    let repository = t3.provider.js.sub(data, "repository")
+    let commits = nodes(pr, "commits")
+    let rollup: std.json.Value = if commits.is_empty() { .Null } else { js_at(commits[0], ["commit", "statusCheckRollup"]) }
+    let checks: Vec<Check> = if !rollup.is_null() && !t3.provider.js.has(rollup, "contexts") {
+        [Check { name: "Overall check status", status: check_status(rollup), description: .Some("Individual checks are unavailable with the current GitHub credential."), url: .Some("${t3.provider.js.text(pr, "url")}/checks"), required: .None }]
+    } else { checks_of(g.all_contexts(p, number, pr, eager)?) }
+    let methods = g.merge_methods(p, repository, pr, eager)?
+    let approvals: Option<i64> = .Some(0)
+    if state_of(pr) == "open" {
+        let waiting: Option<Vec<Run>> = try { g.runs_to_approve(p, number, pr, eager)? } catch {
+            Trouble { why, message, retry_at } => { if why is .Limited { fail Trouble { why, message, retry_at } }; .None }
+        }
+        let going: Vec<Run> = try { g.runs_going(p, pr, eager)? } catch {
+            Trouble { why, message, retry_at } => { if why is .Limited { fail Trouble { why, message, retry_at } }; [] }
+        }
+        approvals = if waiting is .Some(w) { .Some(w.len().to_i64()) } else { .None }
+        checks = with_runs(checks, going, waiting)
+    }
+    Core { access: access_of(repository, pr), repository, pr, checks, methods, approvals }
+}
+
+/// `PullRequestChecks`.
+fn checks_json(c: Core, observed: i64) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.int("observedAt", observed)
+    o.text("state", c.state())
+    o.raw("checks", t3.provider.js.array(c.checks.map({ x => x.json() })))
+    o.opt_int("workflowApprovalsRequired", c.approvals)
+    o.done()
+}

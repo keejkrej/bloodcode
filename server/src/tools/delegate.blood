@@ -1,0 +1,180 @@
+/// `delegate_task`, `task_status` and `task_cancel`.
+namespace t3.tools
+
+const NEXT: str = "Completion wakes this thread. Do not wait on it or poll it. Continue other work, and end your turn when none is left."
+/// How long a call waits for a task or a thread, in milliseconds.
+const WAIT_MS: i64 = 30_000
+const LONGEST_WAIT_MS: i64 = 45_000
+
+/// A child's own mode, never wider than its parent's.
+fn child_modes(me: t3.orch.J, input: t3.orch.J) -> (str, str) fails { Failure } {
+    let runtime = input.str_or("runtimeMode", "inherit")
+    let interaction = input.str_or("interactionMode", "inherit")
+    if runtime == "inherit" { runtime = me.str_or("runtimeMode", "approval-required") }
+    if interaction == "inherit" { interaction = me.str_or("interactionMode", "plan") }
+    t3.orch.check_modes(me, runtime, interaction) catch { t3.orch.Denied { code, message } => fail wrong(code, message) }
+    (runtime, interaction)
+}
+
+/// The task as the child reads it. A slash command must stay at the start.
+fn task_prompt(input: t3.orch.J) -> str {
+    let task = input.str_or("task", "")
+    let role = input.str_or("role", "general")
+    if role == "general" || task.trim_start().starts_with("/") { return task }
+    "Act as the $role sub-agent for this task.\n\n$task"
+}
+
+/// Where a child with a checkout of its own starts: at the parent's commit, which must be there.
+fn own_checkout(d: Desk, me: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Process, std.sys.Fs } fails { Failure } {
+    let project = d.project(me.str_or("projectId", ""))?
+    let root = project.str_or("workspaceRoot", "")
+    let here = me.str_or("worktreePath", root)
+    let git = d.areas.workspace.repos.git
+    let base = git.word(here, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) ?? ""
+    if root.is_empty() || base.is_empty() { fail wrong("invalid_request", "Unable to resolve the parent checkout commit.") }
+    if here != root && git.word(root, ["rev-parse", "--verify", "--quiet", "$base^{commit}"]).is_none() {
+        fail wrong("invalid_request", "Isolation \"worktree\" creates the child checkout in project \"${project.str_or("title", "")}\" ($root), which does not contain the parent checkout's commit. Use isolation \"shared\" to work in the parent's checkout.")
+    }
+    // A branch says more than its commit, as long as it still points there.
+    let branch = me.str_or("branch", "")
+    if !branch.is_empty() && !((git.word(root, ["rev-parse", "--verify", "--quiet", "refs/heads/$branch^{commit}"]) ?? "") == base) { branch = "" }
+    t3.orch.obj([("type", .Str("worktree")), ("baseRef", .Str(if branch.is_empty() { base } else { branch })), ("startFromOrigin", .Bool(false))])
+}
+
+/// `delegate_task`.
+fn delegate_task(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let me = d.at_work()?
+    let target = input.copy_at("target") ?? t3.orch.J.Null
+    if target.str_at("environmentId") is .Some(other) { d.here(other)? }
+    if target.str_at("projectId") is .Some(p) { if !me.is_str("projectId", p) {
+        fail wrong("invalid_request", "A local task runs in this thread's project. Omit target.projectId, or pass target.environmentId to run it in that environment's project.")
+    } }
+    if input.str_or("task", "").trim().is_empty() { fail wrong("invalid_request", "The task is empty.") }
+    let (runtime, interaction) = child_modes(me, input)?
+    let model = choose_model(d, me, target)?
+    let id = d.command_id("delegate-task", input.str_at("clientRequestId"))
+    let task = t3.orch.delegated_id(id)
+    let waits = input.is_str("mode", "wait")
+    let known = !d.record("subagents", d.caller.thread, "subagent_id = ?2", [.Text(task.clone())])?.is_null()
+    if !known {
+        let c = t3.orch.obj([("mode", .Str(if waits { "wait" } else { "async" })), ("task", .Str(task_prompt(input))), ("modelSelection", model), ("runtimeMode", .Str(runtime)), ("interactionMode", .Str(interaction))])
+        let title = t3.orch.opening_line(input.str_or("title", ""))
+        if !title.is_empty() { c.set("title", .Str(title)) }
+        if input.is_str("isolation", "worktree") { c.set("workspaceStrategy", own_checkout(d, me)?) }
+        let fields: Vec<(str, t3.orch.J)> = []
+        if c is .Obj(list) { for m in list { fields.push((m.key.clone(), m.value.clone())) } }
+        let done: Result<t3.orch.J, Failure> = try d.command("delegated_task.request", id, d.caller.thread, fields)
+        if done is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "Unable to create delegated task: ${f.message}" } else { f.message }) }
+    }
+    if waits { await_task(d, task, input.int_at("timeoutMs"))? } else { read_task(d, task, false)? }
+}
+
+/// Waits for a task that this call started.
+fn await_task(d: Desk, task: str, given: Option<i64>) -> t3.orch.J needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { Failure } {
+    let ms = std.num.min(std.num.max(given ?? WAIT_MS, 1i64), LONGEST_WAIT_MS)
+    let until = d.begin_wait(ms)
+    let done = task_answers(d, task)
+    while !done && d.goes_on(until) { done = task_answers(d, task) }
+    d.end_wait(until)
+    if !done {
+        // Nobody waits any more, so the result comes as a message. It may have come meanwhile.
+        let _ = d.command("delegated_task.wake", d.command_id("delegate-task-wake-policy", .None), d.caller.thread, [("taskId", .Str(task.clone()))])?
+    }
+    read_task(d, task, !done)?
+}
+
+/// Whether a wait for a task may end: it is over, or needs an answer first.
+fn task_answers(d: Desk, id: str) -> bool needs { sqlite.Raw } {
+    let state = try {
+        let task = d.record("subagents", d.caller.thread, "subagent_id = ?2", [.Text(id.clone())])?
+        let child = task.str_or("childThreadId", "")
+        !is_open(task) || d.records("runtime_requests", child, "status = 'pending'", [])?.len() > 0
+    }
+    state.ok() ?? true
+}
+
+fn is_open(task: t3.orch.J) -> bool { task.str_or("status", "") is "pending" | "running" | "waiting" | "idle" }
+
+fn task_missing(d: Desk, id: str) -> Failure needs { sqlite.Raw } {
+    let elsewhere = (try d.rows("SELECT thread_id FROM orchestration_v2_projection_subagents WHERE subagent_id = ? AND origin = 'app_owned'", [.Text(id.clone())])).ok() ?? []
+    if elsewhere.get_view(0) is .Some(r) {
+        return wrong("task_not_found", "Delegated task $id belongs to thread ${r[0].text()}, not thread ${d.caller.thread}. Only the thread that delegated a task can check or cancel it.")
+    }
+    let open = (try d.records("subagents", d.caller.thread, "origin = 'app_owned' AND status IN ('pending', 'running', 'waiting')", [])).ok() ?? []
+    let names: Vec<str> = open.map({ t => t.str_or("id", "") })
+    wrong("task_not_found", "No delegated task with id $id exists on thread ${d.caller.thread}. ${if names.len() == 0 { "This thread has no open delegated tasks." } else { "Open delegated tasks on this thread: ${std.text.join(names, ", ")}." }}")
+}
+
+fn own_task(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let task = d.record("subagents", d.caller.thread, "subagent_id = ?2 AND origin = 'app_owned'", [.Text(id.clone())])?
+    if task.is_null() || task.lacks("childThreadId") { fail task_missing(d, id) }
+    task
+}
+
+fn state_of_run(status: str) -> str { match status { "preparing" | "" => "running", "rolled_back" => "cancelled", s => s.clone() } }
+
+/// What a thread knows of a task it gave out. Reading the end of one counts as being told of it.
+fn read_task(d: Desk, id: str, timed_out: bool) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let task = own_task(d, id)?
+    let child = task.str_or("childThreadId", "")
+    let thread = d.thread(child)?
+    let first = d.record("runs", child, "ordinal = 1", [])?
+    let latest = d.record("runs", child, "status <> 'queued'", [])?
+    let over = !is_open(task)
+    let active = d.records("runs", child, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?.len() > 0
+    let waiting = d.records("runs", child, "status = 'queued'", [])?.len() > 0
+    // Runs after the one that does the task: messages to the child, or wakes by its own children.
+    let later = d.records("runs", child, "ordinal > 1 AND status NOT IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')", [])?.len() > 0
+    let below = d.records("subagents", child, "origin = 'app_owned' AND status IN ('pending', 'running', 'waiting')", [])?.len() > 0
+    let work = if over { "result_available" } else if !active && (below || waiting) { "waiting_for_children" } else { "working" }
+    let status = if over { state_of_run(task.str_or("status", "")) } else if active && latest.is_str("status", "starting") { "starting" } else { "running" }
+    let ended = d.record("runs", child, "status IN ('completed', 'failed', 'cancelled', 'interrupted')", [])?
+    let last = t3.orch.J.Null
+    if !ended.is_null() && !first.is_str("id", ended.str_or("id", "")) {
+        let (text, _) = t3.orch.run_result(d.db, child, ended) catch { e => fail unreadable(e) }
+        if !task.is_str("result", text) { last = .Str(text) }
+    }
+    let sent = d.rows("SELECT context_transfer_id FROM orchestration_v2_projection_context_transfers WHERE type = 'subagent_result' AND source_thread_id = ? AND target_thread_id = ? ORDER BY rowid LIMIT 1", [.Text(child.clone()), .Text(d.caller.thread.clone())])?
+    let question = false
+    let approval = t3.orch.J.Null
+    if !over { for r in d.records("runtime_requests", child, "status = 'pending'", [])? {
+        if r.is_str("kind", "user_input") { question = true } else if approval.is_null() {
+            let node = d.record("nodes", child, "node_id = ?2", [.Text(r.str_or("nodeId", ""))])?
+            approval = t3.orch.obj([("requestId", r.copy_at("id") ?? .Null), ("kind", r.copy_at("kind") ?? .Null), ("runId", node.copy_at("runId") ?? .Null)])
+        }
+    } }
+    let ran = if latest.is_null() { first.clone() } else { latest.clone() }
+    let model = ran.copy_at("modelSelection") ?? task.copy_at("modelSelection") ?? .Null
+    let turn = d.record("provider_turns", child, "run_attempt_id = ?2", [.Text(ran.str_or("activeAttemptId", ""))])?
+    let out = t3.orch.obj([("taskId", .Str(id.clone())), ("childThreadId", .Str(child.clone())), ("link", .Str(d.link(child, thread.str_or("title", "Deleted thread")))), ("childRunId", first.copy_at("id") ?? .Null), ("childNodeId", .Str(id.clone())),
+        ("status", .Str(status)), ("workState", .Str(work)), ("hasPendingChildRuns", .Bool(later)), ("providerInstanceId", model.copy_at("instanceId") ?? .Null), ("model", model.copy_at("model") ?? .Null),
+        ("executedModel", turn.copy_at("model") ?? .Null), ("options", model.copy_at("options") ?? .Arr([])), ("summary", task.copy_at("result") ?? .Null),
+        ("resultContextTransferId", if sent.get_view(0) is .Some(r) { .Str(r[0].text()) } else { .Null }), ("latestTerminalRunId", ended.copy_at("id") ?? .Null), ("latestTerminalStatus", ended.copy_at("status") ?? .Null),
+        ("latestTerminalSummary", last), ("latestTerminalResultContextTransferId", .Null), ("hasPendingQuestion", .Bool(question)), ("pendingApproval", approval.clone()), ("waitTimedOut", .Bool(timed_out))])
+    let state = (task.copy_at("completionDelivery") ?? t3.orch.J.Null).str_or("state", "")
+    if over && state != "acknowledged" && state != "disposed" {
+        let run = d.record("runs", d.caller.thread, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
+        let _ = d.command("delegated_task.acknowledge", d.command_id("task-status-acknowledge", .None), d.caller.thread, [("taskId", .Str(id.clone())), ("runId", run.copy_at("id") ?? .Null)])?
+    }
+    if !over && !question && approval.is_null() && state != "disposed" { out.set("next", .Str(NEXT)) }
+    out
+}
+
+/// `task_status`.
+fn task_status(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let _ = d.at_work()?
+    read_task(d, input.str_or("taskId", ""), false)?
+}
+
+/// `task_cancel`.
+fn task_cancel(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let _ = d.at_work()?
+    let id = input.str_or("taskId", "")
+    let task = own_task(d, id)?
+    let done: Result<t3.orch.J, Failure> = try d.command("delegated_task.cancel", d.command_id("cancel-task", input.str_at("clientRequestId")), d.caller.thread, [("taskId", .Str(id.clone())), ("reason", .Str(input.str_or("reason", "Stopped by an agent")))])
+    if done is .Err(f) {
+        let gone = f.message.contains("has no interruptible child run")
+        fail wrong(if gone { "task_not_cancellable" } else { f.code }, f.message)
+    }
+    t3.orch.obj([("taskId", .Str(id)), ("status", if is_open(task) { .Str("cancel_requested") } else { task.copy_at("status") ?? .Null })])
+}

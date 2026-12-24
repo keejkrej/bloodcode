@@ -91,11 +91,25 @@ fn candidate(path: str, source: Source, exactly: Option<str> = .None) -> Option<
 }
 
 /// Where T3 keeps its own copies.
-pub struct Tools { pub root: str, pub platform: str }
+pub struct Tools {
+    pub root: str
+    pub os: str
+    pub arch: str
+    /// The one the environment names, and the `PATH`.
+    chosen: str
+    search: str
+}
 
-pub fn tools_of(base_dir: str, os: str, arch: str) -> Tools { Tools { root: std.path.join(std.path.join(base_dir, "tools"), "cloudflared"), platform: "$os-$arch" } }
+pub fn tools_of(base_dir: str, os: str, arch: str) -> Tools needs { std.sys.Env } {
+    let chosen = (std.sys.Env.var(CLOUDFLARED_ENV) ?? "").trim().clone()
+    Tools { root: std.path.join(std.path.join(base_dir, "tools"), "cloudflared"), os: os.clone(), arch: arch.clone(), chosen, search: std.sys.Env.var("PATH") ?? "" }
+}
 
-fn Tools.path(t: Tools, version: str) -> str { std.path.join(std.path.join(std.path.join(t.root, version), t.platform), "cloudflared") }
+fn Tools.platform(t: Tools) -> str { "${t.os}-${t.arch}" }
+
+fn no_tool(reason: str, message: str) -> Problem { .NoTool { reason: reason.clone(), message: message.clone() } }
+
+fn Tools.path(t: Tools, version: str) -> str { std.path.join(std.path.join(std.path.join(t.root, version), t.platform()), "cloudflared") }
 
 /// Managed versions before the pinned one, newest first. Newer ones belong to another server.
 fn Tools.older(t: Tools) -> Vec<str> needs { std.sys.Fs } {
@@ -110,15 +124,25 @@ fn Tools.older(t: Tools) -> Vec<str> needs { std.sys.Fs } {
 }
 
 /// Finds cloudflared: the one the environment names, ours, an older one of ours, then the `PATH`.
-pub fn Tools.resolve(t: Tools) -> Client needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
-    let chosen = (std.sys.Env.var(CLOUDFLARED_ENV) ?? "").trim().clone()
-    if !chosen.is_empty() { return candidate(chosen, .Override) ?? .Missing }
+pub fn Tools.resolve(t: Tools) -> Client needs { std.sys.Fs, std.sys.Process } {
+    if !t.chosen.is_empty() { return candidate(t.chosen, .Override) ?? .Missing }
     if candidate(t.path(CLOUDFLARED_VERSION), .Managed) is .Some(c) { return c }
     for version in t.older() { if candidate(t.path(version), .Managed) is .Some(c) { return c } }
-    for dir in std.text.split(std.sys.Env.var("PATH") ?? "", ":") {
+    for dir in std.text.split(t.search, ":") {
         if candidate(std.path.join(if dir.is_empty() { "." } else { dir.clone() }, "cloudflared"), .OnPath) is .Some(c) { return c }
     }
-    if asset_for(t.platform) is .Some(_) { .Missing } else { .Unsupported }
+    if asset_for(t.platform()) is .Some(_) { .Missing } else { .Unsupported }
+}
+
+fn Source.name(s: Source) -> str { match s { .OnPath => "path", .Managed => "managed", .Override => "override" } }
+
+/// What clients are told of `found`.
+pub fn Tools.json(t: Tools, found: Client) -> str {
+    match found {
+        .Found { path, source, version } => "{\"status\":\"available\",\"executablePath\":${quoted(path)},\"source\":\"${source.name()}\",\"version\":\"$version\"}"
+        .Missing => "{\"status\":\"missing\",\"version\":\"$CLOUDFLARED_VERSION\"}"
+        .Unsupported => "{\"status\":\"unsupported\",\"platform\":\"${t.os}\",\"arch\":\"${t.arch}\",\"version\":\"$CLOUDFLARED_VERSION\"}"
+    }
 }
 
 /// Removes managed versions before the pinned one, but the newest, which a rollback may need.
@@ -130,6 +154,10 @@ fn Tools.prune(t: Tools) needs { std.sys.Fs } {
 /// What an install is at, for a progress display.
 @derive(Copy, Eq, Show)
 pub enum Stage { Checking, Waiting, Downloading, Verifying, Installing, Validating, Activating }
+
+fn Stage.name(s: Stage) -> str {
+    match s { .Checking => "checking", .Waiting => "waiting_for_lock", .Downloading => "downloading", .Verifying => "verifying", .Installing => "installing", .Validating => "validating", .Activating => "activating" }
+}
 
 /// Another process's lock on a path: a folder that holds one file named `<pid>-<uuid>`.
 struct Held { path: str, owner: str }
@@ -187,30 +215,29 @@ fn release_lock(h: Held) needs { std.sys.Fs, std.sys.Random } {
 /// Makes sure the pinned version is there and returns it. The release's files are kept elsewhere,
 /// so this one download follows redirects. Only bytes with the pinned checksum are used.
 pub fn Tools.install(t: Tools, stage: |Stage| -> ()) -> Client
-    needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem }
 {
     stage(.Checking)
-    let chosen = (std.sys.Env.var(CLOUDFLARED_ENV) ?? "").trim().clone()
-    if !chosen.is_empty() { return candidate(chosen, .Override) ?? fail disk("$CLOUDFLARED_ENV must point to cloudflared $CLOUDFLARED_OLDEST or newer.") }
+    if !t.chosen.is_empty() { return candidate(t.chosen, .Override) ?? fail no_tool("override_missing", "$CLOUDFLARED_ENV must point to cloudflared $CLOUDFLARED_OLDEST or newer.") }
     let path = t.path(CLOUDFLARED_VERSION)
     if candidate(path, .Managed, .Some(CLOUDFLARED_VERSION.clone())) is .Some(c) { return c }
-    let asset = asset_for(t.platform) ?? fail disk("T3 Code does not provide a managed relay client binary for ${t.platform}.")
+    let asset = asset_for(t.platform()) ?? fail no_tool("unsupported_platform", "T3 Code does not provide a managed relay client binary for ${t.platform()}.")
     let dir = std.path.parent(path) ?? t.root.clone()
-    std.sys.Fs.make_dir_all(dir) catch { _ => fail disk("Could not create the relay client tool directory.") }
+    std.sys.Fs.make_dir_all(dir) catch { _ => fail no_tool("write_failed", "Could not create the relay client tool directory.") }
     stage(.Waiting)
-    let held = take_lock("$path.lock", "${std.sys.Process.pid()}-${t3.config.uuid()}", LOCK_TRIES, disk("Could not acquire the relay client installation lock."), disk("Another relay client installation is still in progress."))?
+    let held = take_lock("$path.lock", "${std.sys.Process.pid()}-${t3.config.uuid()}", LOCK_TRIES, no_tool("install_locked", "Could not acquire the relay client installation lock."), no_tool("install_locked", "Another relay client installation is still in progress."))?
     defer release_lock(held)
     if candidate(path, .Managed, .Some(CLOUDFLARED_VERSION.clone())) is .Some(c) { return c }
 
     stage(.Downloading)
     let work = "$dir/.install-${t3.config.uuid()}"
-    std.sys.Fs.create_dir_mode(work, 0o700) catch { _ => fail disk("Could not install the relay client.") }
+    std.sys.Fs.create_dir_mode(work, 0o700) catch { _ => fail no_tool("write_failed", "Could not install the relay client.") }
     defer { let _ = try std.sys.Fs.remove_tree(work) }
     let wait = http.ClientTimeout { connect_ms: 30_000, headers_ms: 60_000, total_ms: DOWNLOAD_MS, idle_ms: 60_000 }
     let got: Result<http.ClientResponse, http.ClientError> = try http.execute_with_redirects(http.ClientRequest.get("$CLOUDFLARED_URL${asset.file}").with_timeout(wait).with_max_response_bytes(DOWNLOAD_BYTES), http.RedirectConfig {})
-    let answer = match got { .Ok(r) if r.is_ok() => r, _ => fail disk("Could not download the relay client.") }
+    let answer = match got { .Ok(r) if r.is_ok() => r, _ => fail no_tool("download_failed", "Could not download the relay client.") }
     stage(.Verifying)
-    if std.enc.hex_str(std.crypto.sha256(answer.bytes())) != asset.sha256 { fail disk("Downloaded relay client checksum did not match the pinned release.") }
+    if std.enc.hex_str(std.crypto.sha256(answer.bytes())) != asset.sha256 { fail no_tool("invalid_checksum", "Downloaded relay client checksum did not match the pinned release.") }
 
     stage(.Installing)
     let packed = asset.file.ends_with(".tgz")
@@ -221,18 +248,55 @@ pub fn Tools.install(t: Tools, stage: |Stage| -> ()) -> Client
         let wrote: Option<()> = try std.sys.Fs.write_all(fd, answer.bytes())
         std.sys.Fs.close(move fd)?
         if wrote is .None { fail std.sys.io(.Invalid, target) }
-    } catch { _ => fail disk("Could not write the relay client download.") }
+    } catch { _ => fail no_tool("write_failed", "Could not write the relay client download.") }
     if packed {
         let tar = std.sys.command("tar")
         tar.args = ["-xzf", target.clone(), "-C", work.clone()]
         tar.timeout_ns = FIRST_RUN_NS
         let ran: Option<std.sys.Output> = try std.sys.Process.run(tar)
-        if ran is .None || !runnable(binary) { fail disk("Could not extract the relay client.") }
+        if ran is .None || !runnable(binary) { fail no_tool("validation_failed", "Could not extract the relay client.") }
     }
     stage(.Validating)
-    let version = probe(binary, FIRST_RUN_NS) ?? fail disk("The downloaded relay client binary did not run.")
-    if version != CLOUDFLARED_VERSION { fail disk("The downloaded relay client reports version $version, not $CLOUDFLARED_VERSION.") }
+    let version = probe(binary, FIRST_RUN_NS) ?? fail no_tool("validation_failed", "The downloaded relay client binary did not run.")
+    if version != CLOUDFLARED_VERSION { fail no_tool("validation_failed", "The downloaded relay client reports version $version, not $CLOUDFLARED_VERSION.") }
     stage(.Activating)
-    std.sys.Fs.rename(binary, path) catch { _ => fail disk("Could not activate the relay client.") }
+    std.sys.Fs.rename(binary, path) catch { _ => fail no_tool("write_failed", "Could not activate the relay client.") }
     .Found { path, source: .Managed, version }
+}
+
+/// Answers what clients ask about cloudflared.
+pub fn Connect.handle(c: Connect, tag: str, to: t3.core.Target) -> t3.core.Reply needs { std.sys.Fs, std.sys.Process } {
+    match tag {
+        "cloud.getRelayClientStatus" => .Value(c.tools.json(c.tools.resolve()))
+        "cloud.installRelayClient" => {
+            std.sync.Shared.with_mutex(c.tunnel, |mut t| t.viewers.push(to.clone()))
+            .Streaming
+        }
+        _ => .Unknown
+    }
+}
+
+/// Fetches cloudflared when the tunnel needs it or a client asks, and tells such clients how far it
+/// is. A thread of its own, because it takes minutes.
+fn run_fetches(c: Connect, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    while !c.stopping() {
+        let (asked, viewers) = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> (bool, Vec<t3.core.Target>) { (t.fetch is .Asked, std.mem.replace(mut t.viewers, [])) })
+        if !asked && viewers.is_empty() { std.time.sleep(std.time.Duration { ns: 200_000_000 }); continue }
+        if asked { c.log("INFO", "Installing the pinned relay client", "\"version\":\"$CLOUDFLARED_VERSION\"") }
+        let done: Result<Client, Problem> = try c.tools.install(|s: Stage| tell(out, viewers, "{\"type\":\"progress\",\"stage\":\"${s.name()}\"}"))
+        if done is .Err(e) { c.log("WARN", "Could not install the pinned relay client", "\"cause\":${quoted(e.message())}") }
+        std.sync.Shared.with_mutex(c.tunnel, |mut t| { if asked || (t.fetch is .Failed && done is .Ok(_)) { t.fetch = if done is .Ok(_) { .Done } else { .Failed } } })
+        if done is .Ok(found) { tell(out, viewers, "{\"type\":\"complete\",\"status\":${c.tools.json(found)}}") }
+        for to in viewers {
+            let text = match done {
+                .Ok(_) => wire.rpc.success(to.request, "null")
+                .Err(e) => wire.rpc.failure(to.request, "{\"_tag\":\"RelayClientInstallFailedError\",\"reason\":\"${if e is .NoTool { reason, .. } { reason.clone() } else { "write_failed" }}\",\"message\":${quoted(e.message())}}")
+            }
+            let _ = out.send(t3.core.Frame { to: to.clone(), text })
+        }
+    }
+}
+
+fn tell(out: std.sync.Sink<t3.core.Frame>, viewers: Vec<t3.core.Target>, event: str) {
+    for to in viewers { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[$event]") }) }
 }
