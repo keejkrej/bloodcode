@@ -49,6 +49,8 @@ static bool g_ok, g_quiet;
 void *t3_win_window(void) { return g_win; }
 bool t3_shell_is_quiet(void) { return g_quiet; }
 void t3_shell_wake(int32_t why) { (void)why; }
+static int g_quits;
+void t3_win_quit_key(bool again) { (void)again; g_quits++; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)b;
     if (kind == 7) snprintf(g_last_key, sizeof g_last_key, "%c+%llu", (char)a, (unsigned long long)mods);
@@ -307,6 +309,9 @@ int main(int argc, char **argv) {
     said("and the keys follow it", t3_shell_preview_focused() == 1, "");
     for (const char *p = "BLOOD"; *p; p++) key((WORD)*p, false);
     js_is("the user's typing", 1, "return said.textContent", "\"Hello blood\"");
+    key('Q', true);
+    pump(300);
+    said("Ctrl+Q asks the app, and the page keeps the keys", g_quits == 1 && t3_shell_preview_focused() == 1, g_last_key);
     key('L', true);
     pump(300);
     said("a chord goes to the app", !strcmp(g_last_key, "l+1") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);

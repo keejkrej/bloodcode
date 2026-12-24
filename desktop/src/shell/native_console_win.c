@@ -13,6 +13,7 @@ static bool writes(void) {
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &n);
     for (int i = 1; args && i < n; i++) {
         size_t len = wcslen(args[i]);
+        if (_wcsnicmp(args[i], L"bloodcode:", 10) == 0) { yes = false; break; } // Beside a link no option counts.
         yes |= wcscmp(args[i], L"--headless-render") == 0 || wcscmp(args[i], L"--states") == 0
             || (len > 7 && wcsncmp(args[i], L"--", 2) == 0 && wcscmp(args[i] + len - 5, L"-test") == 0);
     }

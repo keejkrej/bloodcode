@@ -3,6 +3,7 @@
 // toolkit knows nothing of this; its window gets another procedure in front of the toolkit's.
 // Closing the window ends the app. A second start hands its link to the first and brings it to the front.
 #include "native_win.h"
+#include "native_win_place.h"
 #include <dwmapi.h>
 #include <math.h>
 #include <shellapi.h>
@@ -11,7 +12,7 @@
 #include <string.h>
 #include <windowsx.h>
 
-enum { BUTTON_W = 46, MAX_SPANS = 16, TIMER_QUIT = 0x7431 };
+enum { BUTTON_W = 46, MAX_SPANS = 16, MAX_SCREENS = 16, TIMER_QUIT = 0x7431 };
 static HWND g_win;
 static WNDPROC g_next;
 static uint64_t g_host;
@@ -40,17 +41,22 @@ void t3_shell_wake(int32_t why) { if (g_host) blood_ui_post_event(g_host, EV_HOT
 // ---- Window checks ----
 // Started with a flag that ends in "-test" the window is there and drawn, but Windows shows it nowhere
 // and nothing is opened in other apps. With BLOODCODE_TEST_SEEN=1 it is shown, for pictures of the screen.
+// Beside a link no flag counts, as in main.blood: a web page may have put it there, to hide the user's own app.
 static bool g_quiet, g_checked, g_seen;
+static bool is_link(const wchar_t *arg) { return _wcsnicmp(arg, L"bloodcode:", 10) == 0; }
 
 bool t3_shell_is_quiet(void) {
     if (g_checked) return g_quiet;
     int n = 0;
+    bool linked = false;
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &n), seen[4];
     for (int i = 1; args && i < n; i++) {
         size_t len = wcslen(args[i]);
+        if (is_link(args[i])) linked = true;
         if (len > 7 && wcsncmp(args[i], L"--", 2) == 0 && wcscmp(args[i] + len - 5, L"-test") == 0) g_quiet = true;
     }
     LocalFree(args);
+    if (linked) g_quiet = false;
     g_seen = GetEnvironmentVariableW(L"BLOODCODE_TEST_SEEN", seen, 4) == 1 && seen[0] == L'1';
     g_checked = true;
     return g_quiet;
@@ -167,7 +173,7 @@ void t3_shell_show_window(void) {
 int32_t t3_shell_full_screen(void) { return !g_win ? 0 : !framed(g_win) || IsIconic(g_win) ? 1 : IsZoomed(g_win) ? 2 : 0; }
 
 // ---- Where it opens ----
-static struct { bool set, full; float x, y, w, h; } g_want;
+static struct { bool set, full; float x, y, w, h, scale; } g_want;
 
 static float monitor_scale(HMONITOR on) {
     static HRESULT (WINAPI *ask)(HMONITOR, int, UINT *, UINT *);
@@ -176,40 +182,40 @@ static float monitor_scale(HMONITOR on) {
     return ask && SUCCEEDED(ask(on, 0, &x, &y)) && x >= 48 ? (float)x / 96.0f : 1.0f;
 }
 
-// A place counts in points of the screen it is on, so the screen whose scale leads back to itself is the one.
-struct search { float x, y, w; HMONITOR on; };
-static BOOL CALLBACK try_monitor(HMONITOR on, HDC dc, RECT *all, LPARAM to) {
+struct screens { struct t3_screen at[MAX_SCREENS]; HMONITOR on[MAX_SCREENS]; int n; };
+static BOOL CALLBACK add_screen(HMONITOR on, HDC dc, RECT *all, LPARAM to) {
     (void)dc; (void)all;
-    struct search *s = (struct search *)to;
-    float k = monitor_scale(on);
+    struct screens *s = (struct screens *)to;
     MONITORINFO mi = { .cbSize = sizeof mi };
     if (!GetMonitorInfoW(on, &mi)) return TRUE;
-    RECT bar = { lroundf(s->x * k), lroundf(s->y * k), lroundf((s->x + s->w) * k), lroundf((s->y + 40.0f) * k) }, seen;
-    if (!IntersectRect(&seen, &mi.rcWork, &bar) || (float)(seen.right - seen.left) < 120.0f * k || (float)(seen.bottom - seen.top) < 20.0f * k) return TRUE;
-    s->on = on;
-    return FALSE;
+    s->at[s->n] = (struct t3_screen){ mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom, monitor_scale(on) };
+    s->on[s->n++] = on;
+    return s->n < MAX_SCREENS;
 }
-static HMONITOR monitor_for(float x, float y, float w) {
-    struct search s = { x, y, w, NULL };
-    EnumDisplayMonitors(NULL, NULL, try_monitor, (LPARAM)&s);
-    return s.on;
+static HMONITOR monitor_for(float x, float y, float w, float scale) {
+    struct screens s = { 0 };
+    EnumDisplayMonitors(NULL, NULL, add_screen, (LPARAM)&s);
+    int i = t3_screen_of(s.at, s.n, x, y, w, scale);
+    return i < 0 ? NULL : s.on[i];
 }
 
-int32_t t3_shell_on_screen(float x, float y, float w, float h) { (void)h; return monitor_for(x, y, w) ? 1 : 0; }
+int32_t t3_shell_on_screen(float x, float y, float w, float h) { (void)h; return monitor_for(x, y, w, 0.0f) ? 1 : 0; }
+// The scale that the window's place counts in; 0 while there is none.
+float t3_shell_scale(void) { return g_win ? scale_of(g_win) : 0.0f; }
 // Windows counts from the top, so nothing has to be turned over.
 float t3_shell_screen_height(void) { return 0.0f; }
 
 void t3_shell_prepare(void);
-int32_t t3_shell_place(float x, float y, float w, float h, uint32_t full) {
+int32_t t3_shell_place(float x, float y, float w, float h, float scale, uint32_t full) {
     t3_shell_prepare();
     g_want.set = true;
     g_want.full = full != 0;
-    g_want.x = x; g_want.y = y; g_want.w = w; g_want.h = h;
+    g_want.x = x; g_want.y = y; g_want.w = w; g_want.h = h; g_want.scale = scale;
     return 1;
 }
 
 static void open_there(HWND win) {
-    HMONITOR on = g_want.set ? monitor_for(g_want.x, g_want.y, g_want.w) : NULL;
+    HMONITOR on = g_want.set ? monitor_for(g_want.x, g_want.y, g_want.w, g_want.scale) : NULL;
     bool known = on != NULL;
     if (!on) on = MonitorFromWindow(win, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi = { .cbSize = sizeof mi };
@@ -323,6 +329,9 @@ static void quit_pressed(HWND win, bool again) {
     SetTimer(win, TIMER_QUIT, 20, NULL);
 }
 
+// The same key in a page of the browser panel, which keeps it from the window.
+void t3_win_quit_key(bool again) { if (g_win) quit_pressed(g_win, again); }
+
 static void quit_tick(HWND win) {
     uint64_t now = GetTickCount64();
     if (g_holding && GetAsyncKeyState('Q') < 0) {
@@ -344,6 +353,15 @@ static void press_button(HWND win, WPARAM part) {
 
 static bool down(int vk) { return GetKeyState(vk) < 0; }
 
+// Alt was pressed and nothing else since. Windows asks for the menu when Alt is let go, unless it saw another key
+// in between; the app keeps those to itself, so Alt+3 would end in the menu.
+static bool g_alt_alone;
+static void watch_alt(UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_SYSKEYDOWN && wp == VK_MENU) { if (!(lp & (1 << 30))) g_alt_alone = !down(VK_SHIFT) && !down(VK_LWIN) && !down(VK_RWIN); }
+    else if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN || msg == WM_KILLFOCUS || msg == WM_MOUSEWHEEL || msg == WM_MOUSEHWHEEL
+        || msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN || msg == WM_XBUTTONDOWN || msg == WM_NCLBUTTONDOWN) g_alt_alone = false;
+}
+
 // Not while it is being made: the compositor does not know the window yet.
 static void stay_unseen(HWND win) {
     if (!t3_shell_is_unseen()) return;
@@ -355,6 +373,7 @@ static void stay_unseen(HWND win) {
 static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     if (win != g_win) return CallWindowProcW(g_next, win, msg, wp, lp);
     static bool opened;
+    watch_alt(msg, wp, lp);
     if (t3_win_key(g_host, msg, wp, lp)) return 0;
     switch (msg) {
         case WM_NCCALCSIZE: return inner_size(win, wp, lp);
@@ -407,8 +426,8 @@ static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
             if (wp == TIMER_QUIT) { quit_tick(win); return 0; }
             break;
         case WM_SYSCOMMAND:
-            // Alt alone, or F10. With a space it is the system's own menu.
-            if ((wp & 0xFFF0) == SC_KEYMENU && lp == 0) { open_menu(win); return 0; }
+            // With a space it is the system's own menu. F10 never comes here: programs in a terminal use it.
+            if ((wp & 0xFFF0) == SC_KEYMENU && lp == 0) { if (g_alt_alone) { g_alt_alone = false; open_menu(win); } return 0; }
             break;
         case WM_SETTINGCHANGE:
         case WM_SYSCOLORCHANGE:
@@ -504,7 +523,7 @@ static uint8_t *own_link(uint32_t *len) {
     int n = 0;
     wchar_t **args = CommandLineToArgvW(GetCommandLineW(), &n);
     uint8_t *out = NULL;
-    for (int i = 1; args && i < n && !out; i++) if (_wcsnicmp(args[i], L"bloodcode:", 10) == 0) out = t3_narrow(args[i], len);
+    for (int i = 1; args && i < n && !out; i++) if (is_link(args[i])) out = t3_narrow(args[i], len);
     LocalFree(args);
     return out;
 }
@@ -647,13 +666,18 @@ int32_t t3_shell_test_menu(uint32_t tag) {
 }
 
 // 0 presses the minimize button and 1 is a second start of the app; 2 tells whether the window is up,
-// 3 whether the hint about Ctrl+Q is. A window that nobody sees is not brought back by itself.
+// 3 whether the hint about Ctrl+Q is. 4 presses Ctrl+Q in a page, on the keyboard itself when the window is in front. A window that nobody sees is not brought back by itself.
 int32_t t3_shell_test_window(uint32_t what) {
     if (!g_win) return 0;
     if (what == 0) press_button(g_win, HTMINBUTTON);
     else if (what == 1) { hand_over(g_door, NULL, 0); if (t3_shell_is_unseen()) ShowWindow(g_win, SW_SHOWNOACTIVATE); }
     else if (what == 2) return IsWindowVisible(g_win) && !IsIconic(g_win) ? 1 : 0;
-    else return t3_shell_hinting() ? 1 : 0;
+    else if (what == 4) {
+        if (GetForegroundWindow() != g_win) return t3_preview_test_key('q', 1) ? 1 : 0;
+        const BYTE keys[] = { VK_CONTROL, 'Q', 'Q', VK_CONTROL };
+        for (int i = 0; i < 4; i++) keybd_event(keys[i], (BYTE)MapVirtualKeyW(keys[i], MAPVK_VK_TO_VSC), i < 2 ? 0 : KEYEVENTF_KEYUP, 0);
+        fprintf(stderr, "Ctrl+Q on the keyboard\n");
+    } else return t3_shell_hinting() ? 1 : 0;
     return 1;
 }
 

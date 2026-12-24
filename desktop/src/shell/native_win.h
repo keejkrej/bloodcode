@@ -23,6 +23,7 @@ bool t3_preview_test_press(float x, float y);
 bool t3_preview_test_key(uint32_t ch, uint32_t mods);
 void t3_shell_hint(HWND win, const wchar_t *text);
 bool t3_shell_hinting(void);
+void t3_win_quit_key(bool again);
 
 // UTF-8 to UTF-16 and back. The caller frees; NULL for text that is empty, damaged or too long.
 wchar_t *t3_wide(const uint8_t *at, uint64_t len);
