@@ -2,7 +2,8 @@
 // usage: node relay/check/integrated.mjs T3_RELAY BLOODCODE
 import fs from "node:fs";
 import path from "node:path";
-import { Browser, check, Device, finish, relay, rpc, signInService, stop, until } from "./stand.mjs";
+import { DatabaseSync } from "node:sqlite";
+import { Browser, check, Device, finish, relay, rpc, signIn, signInService, stop, until } from "./stand.mjs";
 import { feed, signInDevice } from "./notifications.mjs";
 import { connect, exchange, grant, machineEnv, machineRequest, prepare } from "./native.mjs";
 
@@ -63,7 +64,55 @@ check("the returning machine applied the pending revocation before coming online
   await stateOf(desktop, machines[0], keep) && issuer.tokens === 2);
 const after = await connect(desktop, machines[1]);
 check("the remaining device can open the returned server", await stateOf(desktop, machines[1], after));
+// Removal is stronger than losing a tunnel. Look at the original session and unused link IDs
+// on each isolated machine so an empty result from a list of pending items cannot hide a failure.
+const subject = "relay:" + desktop.token.split(".")[0];
+const records = async (m) => {
+  const box = servers.find((s) => s.origin === m.url);
+  const state = path.join(box.env.BLOODCODE_HOME, "userdata");
+  const pin = path.join(state, "secrets", "bloodcode-relay-link.bin");
+  const file = path.join(state, "statev2.sqlite");
+  const unused = await grant(desktop, m);
+  const db = new DatabaseSync(file, { timeout: 2000 });
+  try {
+    const session = db.prepare("SELECT session_id FROM auth_sessions WHERE subject=? AND revoked_at IS NULL").get(subject)?.session_id;
+    const link = db.prepare("SELECT id FROM auth_pairing_links WHERE subject=? AND revoked_at IS NULL AND consumed_at IS NULL").get(subject)?.id;
+    if (!session || !link || !unused || !fs.existsSync(pin)) throw Error("missing pre-removal session, unspent link or pin");
+    // The test servers do not require manual approval. Give this same test key a saved approval.
+    db.prepare("INSERT OR IGNORE INTO auth_connect_devices(proof_key_thumbprint, approved_at) VALUES (?, ?)").run(desktop.jkt, new Date().toISOString());
+    return { file, pin, session, link, unused };
+  } finally { db.close(); }
+};
+const revoked = ({file, pin, session, link}, expected) => {
+  const db = new DatabaseSync(file, { readOnly: true, timeout: 2000 });
+  try {
+    const s = db.prepare("SELECT revoked_at FROM auth_sessions WHERE session_id=?").get(session);
+    const l = db.prepare("SELECT revoked_at, consumed_at FROM auth_pairing_links WHERE id=?").get(link);
+    const trusted = !!db.prepare("SELECT 1 FROM auth_connect_devices WHERE proof_key_thumbprint=?").get(desktop.jkt);
+    return !!s && !!l && l.consumed_at === null && !!s.revoked_at === expected &&
+      !!l.revoked_at === expected && trusted !== expected && fs.existsSync(pin) !== expected;
+  } finally { db.close(); }
+};
+const firstRecords = await records(machines[0]), offlineRecords = await records(machines[1]);
+const socket = await rpc(machines[0].url, keep, desktop);
+check("both targets have a live session, unspent grant, saved approval and pin before removal",
+  revoked(firstRecords, false) && revoked(offlineRecords, false) && !socket.closed);
+await signIn(browser, hub);
+const remove = (m) => browser.open(hub.origin + "/machines/" + m.id + "/remove", { form: { sure: "yes" }, follow: false });
+await stop(sleeping.child);
+check("removing a connected server closes its socket and revokes its exact live credentials",
+  (await remove(machines[0])).status === 303 && await until(() => socket.closed && revoked(firstRecords, true)));
+check("removing a stopped server blocks access immediately but cannot yet clear its local pin",
+  (await remove(machines[1])).status === 303 && (await list(desktop))?.length === 2 && revoked(offlineRecords, false) &&
+  (await exchange(desktop, machines[1].url, offlineRecords.unused)).status === 421);
+await stop(hub.child);
+hub = await relay(program, issuer, { env, port: hub.port, data: hub.data });
+await sleeping.boot();
+check("a stale deployment list cannot re-admit a removed server after restart",
+  (await list(desktop))?.length === 2 && (await exchange(desktop, machines[0].url, firstRecords.unused)).status === 421);
+check("an authenticated rejection on return clears the stopped machine's exact credentials",
+  await until(() => revoked(offlineRecords, true)) && sleeping.cli("status").state === "off");
 check("the T3 homes stayed empty", servers.every((s) => fs.readdirSync(s.env.T3CODE_HOME).length === 0));
 check("process logs contain no granted credential", [hub.child, ...servers.map((s) => s.child)].every((p) =>
-  [phone.token, desktop.token, ...tokens, keep, after, code, unused, issuer.secret].every((v) => !p.said.includes(v))));
+  [phone.token, desktop.token, ...tokens, keep, after, code, unused, firstRecords.unused, offlineRecords.unused, issuer.secret].every((v) => !p.said.includes(v))));
 await finish();

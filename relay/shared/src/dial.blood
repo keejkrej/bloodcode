@@ -12,7 +12,7 @@ pub layer Names.System: Names needs { std.sys.Dns } {
     fn resolve(host: str) -> Vec<str> { std.sys.Dns.resolve(host) ?? [] }
 }
 
-pub enum Wire { Shut, Plain(i32), Secure(tls.io.Stream) }
+pub enum Wire { Shut, Plain(i32), Secure(transport.Stream) }
 
 /// Where the relay is: `https://connect.example.com`, with a port if it has one.
 @derive(Eq, Show)
@@ -95,26 +95,40 @@ fn connect(mut poller: std.sys.Poller, p: Place, until: i64, halt: || -> bool) -
     fail why
 }
 
-fn secure(mut poller: std.sys.Poller, raw: i32, p: Place, roots: tls.TrustStore, until: i64, halt: || -> bool) -> tls.io.Stream needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
-    let name: tls.ServerName = tls.ServerName.parse(p.host) catch { _ => { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail Trouble { message: "${p.host} is no name for a certificate." } } }
-    let seed = key_of(random_hex(32)) ?? [0; 32]
-    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name: name, roots: roots.clone(), alpn: ["http/1.1"] }, std.os.from_raw(raw), seed, std.sys.Clock.wall())
-    loop (now: tls.io.Handshake = hs) {
-        match now.advance() catch { e => fail Trouble { message: "The relay's certificate or encryption was not accepted: $e" } } {
-            .Open(stream) => break stream
-            .Waiting(next) => {
-                let want = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-                let ok: Result<(), Trouble> = try wait_for(mut poller, raw, want, until, halt)
-                if ok is .Err(e) { next.close(); fail e }
-                continue(next)
+fn encryption_trouble(e: transport.Error) -> Trouble {
+    let message = match e {
+        .Roots => "Cannot use the relay's list of trusted certificates."
+        .Name => "The relay's certificate does not match its host name."
+        .Issuer | .Certificate => "The relay's certificate is not trusted."
+        .Date => "The relay's certificate is not valid today."
+        .Version => "The relay needs to offer TLS 1.3."
+        _ => "The encrypted connection to the relay failed."
+    }
+    Trouble { message }
+}
+
+fn secure(mut poller: std.sys.Poller, raw: i32, p: Place, roots: std.sys.RootSource, until: i64, halt: || -> bool) -> transport.Stream
+    needs { transport.IO } fails { Trouble }
+{
+    let s = transport.Stream.client(std.os.from_raw(raw), p.host, roots) catch { e => fail encryption_trouble(e) }
+    loop {
+        if halt() || now_ms() >= until { s.close(); fail Trouble { message: "The relay does not answer." } }
+        let step = s.advance() catch { e => { s.close(); fail encryption_trouble(e) } }
+        match step {
+            .Moved(_) => return move s
+            .Again => continue
+            .End => { s.close(); fail Trouble { message: "The relay closed the connection." } }
+            .Read | .Write => {
+                let want = if step is .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                wait_for(mut poller, raw, want, until, halt) catch { e => { s.close(); fail e } }
             }
         }
     }
 }
 
-pub fn Wire.fd(w: Wire) -> i32 { match w { .Shut => -1, .Plain(raw) => raw, .Secure(s) => s.borrow_fd().raw_fd() } }
+pub fn Wire.fd(w: Wire) -> i32 { match w { .Shut => -1, .Plain(raw) => raw, .Secure(s) => s.fd() } }
 
-pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
+pub fn Wire.close(move w: Wire) needs { std.sys.Net, transport.Native } {
     match move w {
         .Shut => ()
         .Plain(raw) => std.sys.Net.close_quiet(std.os.from_raw(raw))
@@ -125,8 +139,10 @@ pub fn Wire.close(move w: Wire) needs { std.sys.Net } {
 /// Whether encrypted bytes still wait for the socket.
 pub fn Wire.is_blocked(w: Wire) -> bool { match w { .Secure(s) => s.wants_write(), _ => false } }
 
+fn Wire.resume_read(w: Wire) -> bool { match w { .Secure(s) => s.resume_read(), _ => false } }
+
 /// Writes what the way takes now. `false` once it is broken.
-pub fn Wire.flush(mut w: Wire, mut out: Out) -> bool needs { std.sys.Net } {
+pub fn Wire.flush(mut w: Wire, mut out: Out) -> bool needs { std.sys.Net, transport.Native } {
     match move w {
         .Shut => { w = .Shut; false }
         .Plain(raw) => {
@@ -137,16 +153,15 @@ pub fn Wire.flush(mut w: Wire, mut out: Out) -> bool needs { std.sys.Net } {
         }
         .Secure(s) => {
             let ok = true
-            while ok && (out.waiting() > 0 || s.wants_write()) {
-                if s.wants_write() {
-                    match s.flush() { .Failed { .. } => { ok = false }, _ => () }
-                    if s.wants_write() { break }
-                    continue
+            for _ in 0..16 {
+                if !(s.flush() ?? { ok = false; break }) || out.waiting() == 0 { break }
+                let step = s.write(out.bytes.view_range(out.taken, out.bytes.len())) ?? { ok = false; break }
+                match step {
+                    .Moved(n) => out.took(n)
+                    .Again => continue
+                    .Read | .Write => break
+                    .End => { ok = false; break }
                 }
-                let to = std.num.min(out.bytes.len(), out.taken + 16_384)
-                let (next, flow) = (move s).write(out.bytes.view_range(out.taken, to))
-                s = next
-                match flow { .Moved { n } => out.took(n), .Blocked => break, _ => { ok = false } }
             }
             w = .Secure(move s)
             ok
@@ -155,7 +170,7 @@ pub fn Wire.flush(mut w: Wire, mut out: Out) -> bool needs { std.sys.Net } {
 }
 
 /// Reads what is there. `false` once the other side is gone.
-pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys.Net, transport.Native } {
     match move w {
         .Shut => { w = .Shut; false }
         .Plain(raw) => {
@@ -165,13 +180,18 @@ pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys
             match got { .Ok(n) => n > 0, .Err(e) => e.kind is .WouldBlock || e.is_interrupted() }
         }
         .Secure(s) => {
-            // Records already read do not wake the poller again, so all of them are taken now.
+            // Bound one poll turn even if the relay is continuously readable.
+            // resume_read schedules another turn for buffered TLS records.
             let ok = true
-            let more = true
-            while more {
-                let (next, flow) = (move s).read(mut into)
-                s = next
-                match flow { .Moved { .. } => (), .Blocked => { more = false }, _ => { ok = false; more = false } }
+            let end = into.len() + 262_144
+            for _ in 0..32 {
+                if into.len() >= end { break }
+                let step = s.read(mut into, end - into.len()) ?? { ok = false; break }
+                match step {
+                    .Moved(_) | .Again => continue
+                    .Read | .Write => break
+                    .End => { ok = false; break }
+                }
             }
             w = .Secure(move s)
             ok
@@ -180,11 +200,11 @@ pub fn Wire.read(mut w: Wire, mut into: std.bytes.Bytes) -> bool needs { std.sys
 }
 
 /// Opens the WebSocket for the machine with this `key`. `early` gets what the relay sent right behind its answer.
-pub fn dial(mut poller: std.sys.Poller, p: Place, key: str, roots: Option<tls.TrustStore>, mut early: std.bytes.Bytes, halt: || -> bool) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Names } fails { Trouble } {
+pub fn dial(mut poller: std.sys.Poller, p: Place, key: str, roots: Option<std.sys.RootSource>, mut early: std.bytes.Bytes, halt: || -> bool) -> Wire needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, Names, transport.Native } fails { Trouble } {
     let until = now_ms() + DIAL_MS
     let raw = connect(mut poller, p, until, halt)?
     let w: Wire = if p.secure {
-        let store = roots.clone() ?? { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail Trouble { message: "This system has no list of trusted certificates." } }
+        let .Some(store) = roots else { std.sys.Net.close_quiet(std.os.from_raw(raw)); fail Trouble { message: "This system has no list of trusted certificates." } }
         .Secure(secure(mut poller, raw, p, store, until, halt)?)
     } else { .Plain(raw) }
     let ok: Result<(), Trouble> = try upgrade(mut poller, mut w, p, key, mut early, until, halt)
@@ -192,22 +212,28 @@ pub fn dial(mut poller: std.sys.Poller, p: Place, key: str, roots: Option<tls.Tr
     move w
 }
 
-fn upgrade(mut poller: std.sys.Poller, mut w: Wire, p: Place, machine: str, mut early: std.bytes.Bytes, until: i64, halt: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Trouble } {
-    let bytes: Vec<u8> = std.sys.Random.bytes(16) ?? []
+fn upgrade(mut poller: std.sys.Poller, mut w: Wire, p: Place, machine: str, mut early: std.bytes.Bytes, until: i64, halt: || -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, transport.Native } fails { Trouble } {
+    let bytes: Vec<u8> = std.sys.Random.bytes(16) ?? fail Trouble { message: "Cannot prepare a WebSocket nonce." }
     let key = std.enc.base64_str(bytes.view_of(), .Standard)
     let origin = p.origin()
     let host = origin[(if p.secure { 8 } else { 7 })..].clone()
     let out = Out {}
     write_request(mut out.bytes, Request { method: "GET", target: "/-relay/attach", host, upgrade: true, fields: [Field { name: "sec-websocket-version", value: "13" }, Field { name: "sec-websocket-key", value: key.clone() }, Field { name: KEY_FIELD, value: machine.clone() }] })
     while true {
+        if halt() || now_ms() >= until { fail Trouble { message: "The relay does not answer." } }
         if !w.flush(mut out) { fail Trouble { message: "The relay closed the connection." } }
         if out.waiting() == 0 && !w.is_blocked() { break }
         wait_for(mut poller, w.fd(), std.sys.Interest.of(.Writable), until, halt)?
     }
     while true {
+        if halt() || now_ms() >= until { fail Trouble { message: "The relay does not answer." } }
         if !w.read(mut early) { fail Trouble { message: "The relay closed the connection." } }
         match parse_reply(early.view_of()) {
-            .More => wait_for(mut poller, w.fd(), std.sys.Interest.of(.Readable), until, halt)?
+            .More => {
+                if w.resume_read() { continue }
+                let want = if w.is_blocked() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                wait_for(mut poller, w.fd(), want, until, halt)?
+            }
             .Refused(_) => fail Trouble { message: "There is no relay at $origin." }
             .Done { head, used } => {
                 if !head.upgrade || field(head.fields, "sec-websocket-accept") != .Some(http.websocket_accept_key(key)) { fail Trouble { message: "There is no relay at $origin (status ${head.status})." } }
@@ -225,5 +251,36 @@ test "only an encrypted relay is dialled, except on this machine" {
     for bad in ["http://connect.example.com", "connect.example.com", "https://", "https://a@b", "https://a/b", "https://a:0", "ftp://a", "http://localhost.example.com"] {
         let p: Result<Place, Trouble> = try place_of(bad)
         assert p is .Err(_)
+    }
+}
+
+test "the connector rejects a bad private CA without sending an upgrade or retrying in cleartext" {
+    provide { std.sys.Host, Names.System, transport.Native } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, true)?
+        let port = std.sys.Net.local_port(listener)?
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let bytes = std.bytes.Bytes.new()
+        bytes.push_str("invalid fixture certificate")
+        let early = std.bytes.Bytes.new()
+        let place = Place { secure: true, host: "127.0.0.1", port }
+        let result: Result<Wire, Trouble> = try dial(mut poller, place, "fixture", .Some(.Pem { bytes }), mut early, || -> bool { false })
+        match move result {
+            .Ok(w) => { w.close(); assert false }
+            .Err(e) => assert e.message == encryption_trouble(.Roots).message
+        }
+        let peer = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move peer)
+        std.sys.Net.set_nonblocking(peer, true)?
+        wait_for(mut poller, peer.borrow().raw_fd(), std.sys.Interest.of(.Readable), now_ms() + 1000, || -> bool { false })?
+        assert std.sys.Net.recv_upto(peer, mut early, 10)? == 0
+        assert early.is_empty()
+        let retry: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept(listener)
+        match move retry {
+            .Ok(fd) => { std.sys.Net.close_quiet(move fd); assert false }
+            .Err(e) => assert e.kind is .WouldBlock
+        }
     }
 }
