@@ -292,6 +292,7 @@ static T3Reader *g_reader;
 @implementation T3Reader
 - (void)done:(NSString *)what { if (g_reader != self) return; g_reader = nil; tell(@{ @"ask" : @(self.ask), @"what" : what }); }
 - (void)speechSynthesizer:(AVSpeechSynthesizer *)s didFinishSpeechUtterance:(AVSpeechUtterance *)u { (void)s; (void)u; dispatch_async(dispatch_get_main_queue(), ^{ [self done:@"spoken"]; }); }
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)s didCancelSpeechUtterance:(AVSpeechUtterance *)u { (void)s; (void)u; dispatch_async(dispatch_get_main_queue(), ^{ [self done:@"cancelled"]; }); }
 @end
 
 // The user's own voice for the language the text is in.
