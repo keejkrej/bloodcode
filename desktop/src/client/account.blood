@@ -1,0 +1,729 @@
+/// The account at the user's own relay. One sign-in in the browser brings all their machines: the
+/// relay lists them and gets this app a code for each, which is traded for a session with that
+/// machine itself. What the relay and the app say to each other is written down in
+/// docs/status/client.md, "Signing in".
+///
+/// The keeper of the list (`keeper.blood`) owns the state here. Whatever waits on the network is a
+/// chore on a thread of its own, and carries the number of its sign-in (`turn`): what an older one
+/// still says is not heard.
+namespace t3desktop.client
+
+/// Where the relay answers the app, below its address.
+const RELAY_APP: str = "/-relay/app"
+/// What the session with the relay is called beside those with machines.
+const RELAY_SESSION: str = "relay-account"
+const SIGN_IN_NS: u64 = 600_000_000_000
+/// The relay holds a question for changes up to 25 seconds.
+const HOLD_MS: u64 = 40_000
+const ACCOUNT_MAX: u64 = 256
+
+/// One machine as the relay lists it, and how entering it goes.
+@derive(Eq, Show)
+struct Listed {
+    /// The relay's name for it, and what its server calls itself, or "" until the relay knows.
+    id: str
+    env: str = ""
+    name: str = ""
+    url: str = ""
+    online: bool = false
+    /// Currently entering this particular listing. Zero means no request is outstanding.
+    attempt: u64 = 0
+    /// When to try again, and how often that has been done.
+    at_ns: u64 = 0
+    tries: u64 = 0
+    why: str = ""
+}
+
+struct Ledger {
+    account: t3desktop.model.Account = t3desktop.model.Account {}
+    session: Option<Credential> = .None
+    /// An expired or deleted device is forgotten by the keeper, like a local sign-out.
+    revoked: bool = false
+    pending: Option<VaultWrite> = .None
+    next_attempt: u64 = 1
+    turn: u64 = 0
+    /// The relay has sent its list since the start or the sign-in.
+    heard: bool = false
+    revision: str = ""
+    listed: Vec<Listed> = []
+    /// Machines the user removed here, by what they call themselves.
+    hidden: Vec<str> = []
+    /// To be written down.
+    changed: bool = false
+}
+
+/// What is written down of it. The session is with the others.
+@derive(Eq, Show)
+struct Kept { relay: str = "", name: str = "", hidden: Vec<str> = [], jkt: str = "" }
+
+fn Kept.text(k: Kept) -> str {
+    let all: Vec<str> = []
+    for x in k.hidden { all.push(quoted(x)) }
+    "{\"version\":1,\"relay\":${quoted(k.relay)},\"name\":${quoted(k.name)},\"hidden\":[${std.text.join(all, ",")}],\"jkt\":${quoted(k.jkt)}}"
+}
+
+fn Kept.read(raw: str) -> Kept {
+    let k = Kept {}
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(raw))
+        k.relay = relay_origin(text(c, "relay")?) ?? ""
+        k.name = text(c, "name")?
+        if c.opt_field("hidden")? is .Some(l) { let all = l; while all.next_elem()? is .Some(x) { k.hidden.push(x.as_str()?) } }
+        k.jkt = text(c, "jkt")?
+        true
+    } catch { std.json.Bad { .. } => false }
+    k
+}
+
+fn account_file(paths: wire.Paths) -> str { std.path.join(paths.state_dir, "native-client-account.json") }
+
+/// A configured relay is an HTTPS origin. Unlike an invitation, it must have no page, query,
+/// credentials or fragment. The same address is used by the browser and for signed requests.
+pub fn relay_origin(raw: str) -> Option<str> {
+    let url = std.text.ascii_lower_str(raw.trim())
+    if !url.starts_with("https://") { return .None }
+    if url.ends_with("/") { url = url[..url.len() - 1].clone() }
+    let o = Origin.parse(url) ?? return .None
+    let base = o.url()
+    if o.host.contains("_") || url != base && !(o.port == 443 && url == "${base}:443") { return .None }
+    .Some(base)
+}
+
+/// A person typing into the dialog can leave out the scheme.
+fn typed_relay(raw: str) -> Option<str> { relay_origin(if raw.contains("://") { raw.clone() } else { "https://$raw" }) }
+
+/// At the start. The relay that the app came with counts while nobody is signed in to another one.
+fn load_account(paths: wire.Paths, vault: Vault, own: Option<str>) -> Ledger needs { std.sys.Fs, Secrets } {
+    let k = Kept.read(std.sys.Fs.read_text(account_file(paths)) ?? "")
+    let l = Ledger { hidden: k.hidden.clone() }
+    let shut = ""
+    // Both halves have to agree. A cancelled login, failed deletion or interrupted save must
+    // never bring an old session back or send its proof to a different relay.
+    if k.relay != "" && k.jkt != "" {
+        let c = try { vault.load(paths, RELAY_SESSION, false, k.relay)? } catch { s => { shut = "The sign-in could not be read, because ${s.why()}."; .None } }
+        if c is .Some(.Bound { key, .. }) && thumbprint(key) == k.jkt { l.session = c }
+    }
+    let given = relay_origin(own ?? "") ?? ""
+    l.account.relay = if l.session is .None && given != "" { given } else { k.relay.clone() }
+    l.account.state = if l.session is .Some(_) { .SignedIn { name: k.name.clone() } } else { .SignedOut { why: shut } }
+    l
+}
+
+fn save_account(paths: wire.Paths, k: Kept) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(paths.state_dir)?
+    write_private(account_file(paths), k.text())?
+}
+
+fn Ledger.kept(l: Ledger) -> Kept {
+    let name = match l.account.state { .SignedIn { name, .. } => name.clone(), _ => "" }
+    let jkt = if l.session is .Some(.Bound { key, .. }) { thumbprint(key) } else { "" }
+    Kept { relay: l.account.relay.clone(), name, hidden: l.hidden.clone(), jkt }
+}
+
+// ---- on the thread that keeps the list
+
+/// Begins what goes on for as long as the user is signed in.
+fn Hub.follow_account(mut h: Hub) {
+    if !(h.ledger.account.state is .SignedIn { .. }) { return }
+    h.ledger.turn += 1
+    h.ledger.heard = false
+    h.chores.push(.Follow { turn: h.ledger.turn })
+}
+
+/// One of the user's orders about the account. Answers whose sessions to forget, by id and name.
+fn Hub.account_order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { std.sys.Net } {
+    let gone: Vec<(str, str)> = []
+    match a {
+        .SignIn { relay } => {
+            let typed = if relay.trim() == "" { h.ledger.account.relay.clone() } else { relay.trim() }
+            let url = typed_relay(typed) ?? {
+                if h.ledger.session is .None { h.ledger.account.state = .SignedOut { why: "Enter the https address of your relay, without a path." } }
+                h.news()
+                return []
+            }
+            // Another account may not have these machines.
+            if h.ledger.session is .Some(c) {
+                h.chores.push(.Leave { relay: h.ledger.account.relay.clone(), session: c.clone() })
+                gone = h.leave_account()
+            }
+            h.ledger.turn += 1
+            h.ledger.account = t3desktop.model.Account { relay: url.clone(), state: .Waiting {} }
+            h.ledger.changed = true
+            h.chores.push(.SignIn { relay: url, turn: h.ledger.turn })
+        }
+        .CancelSignIn => if h.ledger.account.state is .Waiting { .. } {
+            h.ledger.turn += 1
+            h.ledger.account.state = .SignedOut {}
+        }
+        .SignOut => {
+            if h.ledger.session is .Some(c) { h.chores.push(.Leave { relay: h.ledger.account.relay.clone(), session: c.clone() }) }
+            gone = h.leave_account()
+        }
+        .ShowMachine(id) => {
+            h.ledger.hidden.retain(|x| x != id)
+            for i in 0..h.ledger.listed.len() { if h.ledger.listed[i].env == id { h.ledger.listed[i].at_ns = 0; h.ledger.listed[i].tries = 0 } }
+            h.ledger.changed = true
+        }
+        _ => ()
+    }
+    h.news()
+    gone
+}
+
+/// Forgets the account and what came with it.
+fn Hub.leave_account(mut h: Hub) -> Vec<(str, str)> needs { std.sys.Net } {
+    let l = std.mem.replace(mut h.ledger, Ledger {})
+    h.ledger.turn = l.turn + 1
+    h.ledger.account.relay = l.account.relay.clone()
+    h.ledger.changed = true
+    let gone = h.drop_unlisted([])
+    gone.push((RELAY_SESSION, "Your relay"))
+    gone
+}
+
+/// Drops the machines that came with the account and are not in `list` any more. One that was here
+/// before keeps its other addresses.
+fn Hub.drop_unlisted(mut h: Hub, list: Vec<Listed>) -> Vec<(str, str)> needs { std.sys.Net } {
+    let gone: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < h.slots.len() {
+        if h.slots[i].local { i += 1; continue }
+        let s = h.slots[i].saved.clone()
+        if s.relayed == "" && !s.account || list.find_index(|l| l.env == s.id || l.env == "" && l.url == s.relayed) is .Some(_) { i += 1; continue }
+        h.learned = true
+        if s.account {
+            gone.push((s.id.clone(), h.members[i].machine.name.clone()))
+            h.drop_slot(i)
+            continue
+        }
+        h.slots[i].saved.relayed = ""
+        h.slots[i].saved.lose(s.relayed)
+        h.pass(i, if s.last == s.relayed { .Reconnect } else { .LookAt("") })
+        i += 1
+    }
+    gone
+}
+
+/// Brings the machines in line with the relay's list, and starts entering those that are missing.
+fn Hub.settle_account(mut h: Hub, now: u64) -> Vec<(str, str)> needs { std.sys.Net } {
+    if h.ledger.revoked || !h.ledger.heard || !(h.ledger.account.state is .SignedIn { .. }) { return [] }
+    let gone = h.drop_unlisted(h.ledger.listed.clone())
+    if gone.len() > 0 { h.news() }
+    for k in 0..h.ledger.listed.len() {
+        let m = h.ledger.listed[k].clone()
+        if m.attempt != 0 { continue }
+        let at = if m.env == "" { h.slots.find_index(|s| s.saved.relayed == m.url) } else { h.by_id(m.env) }
+        if at is .Some(i) {
+            if h.slots[i].local || !h.slots[i].saved.account { continue }
+            if m.name != "" && m.name != m.url && h.slots[i].saved.name != m.name {
+                h.slots[i].saved.name = m.name.clone()
+                h.learned = true
+                h.pass(i, .LookAt(""))
+            }
+            // A relay owns its own routes. It cannot redirect a separately paired session.
+            h.move_to(i, m.url)
+            let away = h.members[i].machine.state is .Offline { .. }
+            // The relay hears of a machine that is back before its own thread tries again.
+            if m.online && away && m.tries == 0 && !h.slots[i].needs_grant { h.ledger.listed[k].tries = 1; h.pass(i, .Reconnect) }
+            if !away { h.ledger.listed[k].tries = if h.members[i].machine.state is .Online { 0 } else { m.tries } }
+            if !h.slots[i].needs_grant && !(h.members[i].machine.state is .SignIn { .. }) { continue }
+        } else if h.ledger.hidden.contains(m.env) || h.ledger.hidden.contains(m.id) { continue }
+        if !m.online || now < m.at_ns { continue }
+        m.attempt = h.ledger.next_attempt
+        h.ledger.next_attempt += 1
+        h.ledger.listed[k].attempt = m.attempt
+        h.chores.push(.Admit { turn: h.ledger.turn, who: m })
+    }
+    gone
+}
+
+/// Gives a machine its address at the relay.
+fn Hub.move_to(mut h: Hub, i: u64, url: str) needs { std.sys.Net } {
+    if h.slots[i].saved.relayed == url && h.slots[i].saved.urls.contains(url) { return }
+    let was = h.slots[i].saved.relayed.clone()
+    if was != "" { h.slots[i].saved.lose(was) }
+    h.slots[i].saved.relayed = url.clone()
+    if !h.slots[i].saved.urls.contains(url) { h.slots[i].saved.urls.push(url.clone()) }
+    h.learned = true
+    h.pass(i, if h.members[i].machine.state is .Offline { .. } || h.slots[i].saved.last == was { .Reconnect } else { .LookAt("") })
+}
+
+/// What the views say about the machines that are not here.
+fn Hub.expected(h: Hub) -> Vec<t3desktop.model.Expected> {
+    let out: Vec<t3desktop.model.Expected> = []
+    for m in h.ledger.listed {
+        if h.slots.find_index(|s| if m.env == "" { s.saved.relayed == m.url } else { s.saved.id == m.env }) is .Some(_) { continue }
+        let id = if m.env == "" { m.id.clone() } else { m.env.clone() }
+        let hidden = h.ledger.hidden.contains(id)
+        out.push(t3desktop.model.Expected { id, name: m.name.clone(), online: m.online, hidden, trouble: m.why.clone() })
+    }
+    out
+}
+
+/// The relay's list, as it answered. What is known of entering a machine stays.
+fn Ledger.hear(mut l: Ledger, move list: Vec<Listed>) {
+    for i in 0..list.len() {
+        let k = l.listed.find_index(|x| x.id == list[i].id) ?? continue
+        let before = l.listed[k].clone()
+        if list[i].env == "" { list[i].env = before.env.clone() }
+        if before.env != list[i].env || before.url != list[i].url { continue }
+        // One that came back is not kept waiting.
+        if before.online == list[i].online { list[i].attempt = before.attempt; list[i].at_ns = before.at_ns; list[i].tries = before.tries; list[i].why = before.why.clone() }
+    }
+    l.listed = move list
+    l.heard = true
+}
+
+/// A machine lives at its own label under the relay. The same loopback host can also run
+/// several listeners at separate ports when testing a relay on this computer.
+fn at_relay(relay: str, id: str, url: str) -> bool {
+    if id == "" || id.len() > 63 || id.starts_with("-") || id.ends_with("-") { return false }
+    for b in std.bytes.of_str(id) { if !(letter(b) || b == 45) { return false } }
+    let base = Origin.parse(relay) ?? return false
+    let machine = Origin.parse(url) ?? return false
+    if !base.secure || !machine.secure { return false }
+    if base.host == machine.host && (base.host == "localhost" || base.host == "127.0.0.1" || base.host == "::1") { return true }
+    machine.host == "$id.${base.host}" && machine.port == base.port
+}
+
+/// The machines, the revision and the person's name out of an answer. A machine whose address may
+/// not be used is left out.
+fn read_listed(raw: [u8], relay: str) -> (Vec<Listed>, str, str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(raw)
+    let out: Vec<Listed> = []
+    let name = ""
+    if c.opt_field("account")? is .Some(a) { name = plain_name(text(a, "name")?); if name == "" { name = plain_name(text(a, "email")?) } }
+    let list = c.field("machines")?
+    while list.next_elem()? is .Some(m) {
+        let x = Listed { id: text(m, "id")?, env: text(m, "environmentId")?, name: plain_name(text(m, "name")?), url: relay_origin(text(m, "url")?) ?? "", online: m.bool_or("online", false)? }
+        if !at_relay(relay, x.id, x.url) || x.env != "" && !machine_id_ok(x.env) || out.len() >= ACCOUNT_MAX { continue }
+        if x.name == "" { x.name = x.url.clone() }
+        if out.find_index(|y| y.id == x.id || x.env != "" && y.env == x.env) is .None { out.push(x) }
+    }
+    (out, text(c, "revision")?, name)
+}
+
+// ---- what waits on the network
+
+/// Any answer of the relay's. `Unauthorized` means only that the user has to sign in again.
+fn ask_relay(move req: http.ClientRequest) -> http.ClientResponse needs { Fetch } fails { DialError } {
+    let res = Fetch.send(req.with_max_response_bytes(1_048_576))?
+    if res.headers.get("x-relay") != .Some(if res.status < 400 { "ok" } else { "error" }) {
+        fail .Unreachable { why: "Your relay does not answer (${res.status})." }
+    }
+    if res.status >= 200 && res.status < 300 { return res }
+    let (word, said): (str, str) = try { let c = std.json.Cursor.new(res.bytes()); (text(c, "error")?, text(c, "message")?) } catch { std.json.Bad { .. } => ("", "") }
+    if res.status == 401 && word == "signed_out" { fail .Unauthorized { why: "You were signed out at your relay." } }
+    if word == "" { fail .Unreachable { why: "Your relay does not answer (${res.status})." } }
+    fail .Refused { status: 0, why: if said == "" { "Your relay said no: $word." } else { plain_name(said) } }
+}
+
+fn relay_base(relay: str) -> str needs { http.HostLookup } fails { DialError } {
+    settled(Origin.parse(relay) ?? fail .Refused { status: 0, why: "That is not an address of a relay." })?.url()
+}
+
+fn relay_post(relay: str, path: str, c: Credential, body: str, ms: u64) -> http.ClientResponse needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let place = "$relay$RELAY_APP$path"
+    let req = http.ClientRequest.post(place).with_text_body(body).with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The request is malformed." }
+    for (name, value) in c.headers("POST", place) { req = req.with_header(name, value) ?? fail .Unreachable { why: "The saved sign-in is malformed." } }
+    ask_relay(move req.with_timeout(http.ClientTimeout { total_ms: ms }))?
+}
+
+fn relay_token(relay: str, body: str, key: [u8; 32]) -> Credential needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let place = "$relay$RELAY_APP/token"
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let req = http.ClientRequest.post(place).with_text_body(body).with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The request is malformed." }
+    let signed = req.with_header("dpop", proof(key, "POST", place, "", fresh_id(), now / 1000)) ?? fail .Unreachable { why: "The request is malformed." }
+    let res = ask_relay(move signed.with_timeout(http.ClientTimeout { total_ms: 20_000 }))?
+    if string_field(res, "token_type")? != "DPoP" { fail .Refused { status: 0, why: "Your relay gave a sign-in that is not tied to this app." } }
+    let token = string_field(res, "access_token")?
+    if token == "" { fail .Refused { status: 0, why: "Your relay sent an empty token." } }
+    .Bound { token, key, expires_ms: expires_at(res, now)? }
+}
+
+fn renewal_form(token: str) -> str { form([("grant_type", GRANT), ("subject_token", token.clone()), ("subject_token_type", ACCESS), ("requested_token_type", ACCESS)]) }
+
+/// The name of a key, for whoever should give something only to its owner (RFC 7638).
+fn thumbprint(key: [u8; 32]) -> str {
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(key, mut point)
+    base64(std.crypto.sha256(std.bytes.of_str("{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"${base64(point[1..33])}\",\"y\":\"${base64(point[33..65])}\"}")))
+}
+
+fn secret_word() -> str needs { std.sys.Random } fails { DialError } { let raw = std.sys.Random.bytes(32) ?? fail .Unreachable { why: "This computer gave no random numbers." }; base64(raw.view_of()) }
+
+/// Sends the user's browser to the relay and waits for it to come back to an address on this
+/// computer (RFC 8252) with a code that only this app can use (PKCE, and our key).
+fn sign_in(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, relay: str, turn: u64)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env }
+{
+    let why: str = try { open_sign_in(hub, relay, turn)?; "" } catch { e => e.message() }
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        if !h[0].current(turn, relay) || !(h[0].ledger.account.state is .Waiting { .. }) { return }
+        h[0].ledger.account.state = .SignedOut { why: why.clone() }
+        h[0].news()
+    })
+}
+
+fn open_sign_in(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, relay: str, turn: u64)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } fails { DialError }
+{
+    let base = relay_base(relay)?
+    let there = ask_relay(move http.ClientRequest.get("$base$RELAY_APP/about").with_timeout(http.ClientTimeout { total_ms: 15_000 }))?
+    let kind: i64 = try { std.json.Cursor.new(there.bytes()).field("relay")?.as_i64()? } catch { std.json.Bad { .. } => 0 }
+    if kind != 1 { fail .Refused { status: 0, why: "No relay answers there." } }
+    let heard = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0") ?? fail .Unreachable { why: "This computer has no address of its own." }, std.sys.ListenOptions {}) ?? fail .Unreachable { why: "No way back from the browser could be opened." }
+    let got: Result<(), DialError> = try { .Ok(wait_for_browser(hub, base, turn, heard)?) } catch { e => .Err(e) }
+    std.sys.Net.close_quiet(move heard)
+    match got { .Ok(_) => (), .Err(e) => fail e }
+}
+
+fn device_name() -> str needs { std.sys.Env } {
+    let raw = plain_name(std.sys.Env.var("BLOODCODE_DEVICE_NAME") ?? "")
+    if raw != "" { raw } else { "Bloodcode on ${if std.path.host_flavor() is .Windows { "Windows" } else { "Mac" }}" }
+}
+
+fn wait_for_browser(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, relay: str, turn: u64, heard: std.os.Fd)
+    needs { Fetch, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env } fails { DialError }
+{
+    let port = std.sys.Net.local_port(heard) ?? fail .Unreachable { why: "No way back from the browser could be opened." }
+    let (state, verifier) = (secret_word()?, secret_word()?)
+    let key = new_key() ?? fail .Unreachable { why: "This computer gave no random numbers." }
+    let back = "http://127.0.0.1:$port/back"
+    let query = form([
+        ("response_type", "code"), ("client_id", "bloodcode"), ("redirect_uri", back.clone()), ("state", state.clone())
+        ("code_challenge", base64(std.crypto.sha256(std.bytes.of_str(verifier)))), ("code_challenge_method", "S256"), ("device", device_name()), ("dpop_jkt", thumbprint(key))
+    ])
+    let page = "$relay$RELAY_APP/authorize?$query"
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { if h[0].current(turn, relay) { h[0].ledger.account.state = .Waiting { url: page.clone() }; h[0].news() } })
+    let until = std.sys.Clock.now() + SIGN_IN_NS
+    let poller = std.sys.Poll.open() ?? fail .Unreachable { why: "No way back from the browser could be opened." }
+    let done: Result<(), DialError> = try {
+        std.sys.Poll.register(mut poller, heard.borrow().raw_fd(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable)) ?? fail .Unreachable { why: "No way back from the browser could be opened." }
+        loop {
+            if std.sys.Clock.now() > until { fail .Refused { status: 0, why: "Nobody signed in for ten minutes." } }
+            if std.tasks.scope_cancelled() || !std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].current(turn, relay)) { break .Ok(()) }
+            let events: Vec<std.sys.PollEvent> = []
+            if (std.sys.Poll.wait(mut poller, mut events, .Some(200_000_000)) ?? 0) == 0 { continue }
+            let fd = std.sys.Net.accept(heard) ?? continue
+            let s = http.Socket.from_fd(move fd) ?? continue
+            let asked = page_asked(mut s)
+            let cut = place_of(asked, "?") ?? asked.len()
+            let path: str = asked[..cut].clone()
+            let query: str = if cut < asked.len() { asked[cut + 1..].clone() } else { "" }
+            if path != "/back" || query_value(query, "state") != state { reply(move s, 404, "Nothing here", "This is not the page you are looking for."); continue }
+            let code = query_value(query, "code")
+            let trouble: Option<DialError> = try {
+                if code == "" { let said = plain_name(query_value(query, "message")); fail .Refused { status: 0, why: if said == "" { "The sign-in was not finished." } else { said } } }
+                let c = relay_token(relay, form([("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier.clone()), ("redirect_uri", back.clone()), ("client_id", "bloodcode")]), key)?
+                let accepted = std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].accept_session(turn, relay, c, true))
+                if !accepted {
+                    // This answer crossed Cancel. Revoke this new device without touching any later login.
+                    let _ = try relay_post(relay, "/sign-out", c, "", 5000)
+                    fail .Refused { status: 0, why: "The sign-in was cancelled." }
+                }
+                .None
+            } catch { e => .Some(e) }
+            if trouble is .Some(e) { reply(move s, 200, "Not signed in", "${e.message()} Go back to Bloodcode and try again."); break .Err(e.clone()) }
+            reply(move s, 200, "You are signed in", "You can close this page and go back to Bloodcode.")
+            break .Ok(())
+        }
+    } catch { e => .Err(e) }
+    let _ = try { std.sys.Poll.close(mut poller)?; true } catch { _ => false }
+    match done { .Ok(_) => (), .Err(e) => fail e }
+}
+
+/// What a browser asks for, without its headers. A browser may also connect and say nothing.
+fn page_asked(mut s: http.Socket) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let until = std.sys.Clock.now() + 2 * SECOND
+    let first: str = try { next_line(mut s, until)? } catch { _ => return "" }
+    for _ in 0..100 { let line: str = try { next_line(mut s, until)? } catch { _ => return "" }; if line == "" { break } }
+    let parts = first.split(" ")
+    let words: Vec<str> = []
+    for p in parts { words.push(p.clone()) }
+    if words.len() == 3 && words[0] == "GET" { words[1].clone() } else { "" }
+}
+
+fn page_text(text: str) -> str { text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+/// Answers the browser with a short page, and ends the connection.
+fn reply(move s: http.Socket, status: u16, title: str, words: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let page = "<!doctype html><html lang=en><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><meta name=color-scheme content=\"light dark\"><title>${page_text(title)}</title><style>body{font:17px/1.5 system-ui,sans-serif;max-width:26em;margin:20vh auto 0;padding:0 1.5em}h1{font-size:1.5em}</style><h1>${page_text(title)}</h1><p>${page_text(words)}</p></html>"
+    let head = "HTTP/1.1 $status ${if status == 200 { "OK" } else { "Not Found" }}\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\ncontent-security-policy: default-src 'none'; style-src 'unsafe-inline'\r\nx-frame-options: DENY\r\ncontent-length: ${page.len()}\r\nconnection: close\r\n\r\n"
+    let until = std.sys.Clock.now() + 2 * SECOND
+    let _ = try { s.write_all(std.bytes.of_str("$head$page"), until)?; s.flush(until)?; true } catch { _ => false }
+    s.close()
+}
+
+fn Hub.current(h: Hub, turn: u64, relay: str) -> bool {
+    !h.closing && !h.ledger.revoked && h.ledger.turn == turn && h.ledger.account.relay == relay
+}
+
+/// No credential reaches disk from a network task. The keeper consumes this write after dealing
+/// with any pending sign-out, and only while the matching ledger is still here.
+fn Hub.accept_session(mut h: Hub, turn: u64, relay: str, c: Credential, first: bool) -> bool needs { std.sys.Net } {
+    if !h.current(turn, relay) || !c.bound() { return false }
+    if first {
+        if !(h.ledger.account.state is .Waiting { .. }) || h.orders.any({ a => a is .CancelSignIn || a is .SignOut || a is .SignIn { .. } }) { return false }
+        h.ledger.account.state = .SignedIn {}
+        h.ledger.changed = true
+        h.follow_account()
+        h.news()
+    } else if !(h.ledger.account.state is .SignedIn { .. }) || !h.ledger.owns(c) { return false }
+    h.ledger.session = .Some(c.clone())
+    h.ledger.pending = .Some(VaultWrite { id: RELAY_SESSION, name: "Your relay", c: c.clone(), fresh: first, relay: relay.clone() })
+    ring_raw(h.keeper_tx)
+    true
+}
+
+/// Tells the relay that this app is signed out. It is, whether the relay hears it or not.
+fn leave(relay: str, c: Credential) -> str needs { Fetch, http.HostLookup, std.sys.Clock, std.sys.Random } {
+    try { let _ = relay_post(relay_base(relay)?, "/sign-out", c, "", 10_000)?; "" } catch {
+        DialError.Unauthorized { .. } => ""
+        e => e.message()
+    }
+}
+
+/// Asks once for the list, or for the next change in it, and renews the sign-in when that is due.
+fn ask_list(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, turn: u64, relay: str, c: Credential, revision: str)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError }
+{
+    let base = relay_base(relay)?
+    let good = c.clone()
+    if c.stale(std.sys.Clock.wall().ns / 1_000_000) && c is .Bound { token, key, .. } {
+        good = relay_token(base, renewal_form(token), key)?
+        if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].accept_session(turn, relay, good, false)) { return }
+    }
+    let place = "$base$RELAY_APP/machines"
+    let ask = place.clone()
+    if revision != "" { ask.push("?"); ask.push(form([("after", revision.clone())])) }
+    let req = http.ClientRequest.get(ask)
+    for (name, value) in good.headers("GET", place) { req = req.with_header(name, value) ?? fail .Unreachable { why: "The saved sign-in is malformed." } }
+    let res = ask_relay(move req.with_timeout(http.ClientTimeout { total_ms: HOLD_MS }))?
+    let (list, next, name) = try { read_listed(res.bytes(), relay)? } catch { std.json.Bad { .. } => fail .Refused { status: 0, why: "Your relay sent a list this app cannot read." } }
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        if !h[0].current(turn, relay) { return }
+        let was = h[0].ledger.account.clone()
+        h[0].ledger.account.state = .SignedIn { name: name.clone() }
+        if h[0].ledger.revision == next && was == h[0].ledger.account && h[0].ledger.heard { return }
+        if was != h[0].ledger.account { h[0].ledger.changed = true }
+        h[0].ledger.revision = next.clone()
+        h[0].ledger.hear(list.clone())
+        h[0].news()
+        ring_raw(h[0].keeper_tx)
+    })
+}
+
+/// Keeps the relay's list, and the sign-in itself, for as long as the user is signed in.
+fn follow(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, turn: u64)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let tries: u64 = 0
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let now = std.sync.Shared.with_mutex<Vec<Hub>, Option<(str, Credential, str)>>(hub, |mut h: Vec<Hub>| {
+            if h[0].ledger.turn != turn || h[0].closing || h[0].ledger.revoked { return .None }
+            let c = h[0].ledger.session.clone() ?? return .None
+            .Some((h[0].ledger.account.relay.clone(), c, h[0].ledger.revision.clone()))
+        })
+        let .Some((relay, c, revision)) = now else { return }
+        let trouble: Option<DialError> = try { ask_list(hub, turn, relay, c, revision)?; .None } catch { e => .Some(e) }
+        if trouble is .None { tries = 0; continue }
+        let .Some(e) = trouble else { continue }
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| h[0].relay_failed(turn, relay, e))
+        if e is .Unauthorized { .. } { return }
+        rest(hub, turn, retry_pause(tries))
+        tries += 1
+    }
+}
+
+fn Hub.relay_failed(mut h: Hub, turn: u64, relay: str, e: DialError) needs { std.sys.Net } {
+    if !h.current(turn, relay) { return }
+    let was = h.ledger.account.clone()
+    if e is .Unauthorized { .. } {
+        h.ledger.revoked = true
+        ring_raw(h.keeper_tx)
+    } else if was.state is .SignedIn { name, .. } { h.ledger.account.state = .SignedIn { name: name.clone(), trouble: e.message() }; h.ledger.revision = "" }
+    if h.ledger.account != was { h.news(); ring_raw(h.keeper_tx) }
+}
+
+fn Ledger.owns(l: Ledger, c: Credential) -> bool {
+    if l.session is .Some(.Bound { key, .. }) && c is .Bound { key: other, .. } { return key == other }
+    false
+}
+
+fn retry_pause(tries: u64) -> u64 { let s: u64 = if tries >= 5 { 30 } else { 1 << tries }; s * SECOND }
+
+/// Waits before the next try, and less when the user is back or the computer woke up.
+fn rest(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, turn: u64, ns: u64) needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ns
+    let rouses = std.sync.Shared.with_mutex<Vec<Hub>, u64>(hub, |mut h: Vec<Hub>| h[0].rouses)
+    while std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        if std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].rouses != rouses || h[0].ledger.turn != turn || h[0].closing) { return }
+    }
+}
+
+/// The machine must answer at exactly the address the relay listed. Ask it to bind its
+/// session to the same device key used for the relay code.
+fn enter_listed(relay: str, c: Credential, who: Listed) -> (Card, Credential)
+    needs { Fetch, http.HostLookup, std.sys.Clock, std.sys.Random } fails { DialError }
+{
+    let .Bound { key, .. } = c else { fail .Untrusted { why: "The sign-in is not tied to this app." } }
+    if !at_relay(relay, who.id, who.url) { fail .Untrusted { why: "That address does not belong to your relay." } }
+    let res = relay_post(relay_base(relay)?, "/machines/${who.id}/connect", c, "", 25_000)?
+    let (code, said) = (string_field(res, "code")?, string_field(res, "environmentId")?)
+    if relay_origin(string_field(res, "url")?) != .Some(who.url.clone()) { fail .Untrusted { why: "The address of this machine changed." } }
+    let card = greet(who.url, 10_000)?
+    for x in [who.env.clone(), said] { if x != "" && x != card.id { fail .Untrusted { why: "Another machine answers at ${who.url}." } } }
+    let session = token_request(who.url, pairing_form(code), .Some(key))?
+    if !session.bound() { fail .Untrusted { why: "The machine did not tie the session to this app." } }
+    (card, session)
+}
+
+/// Only the still-outstanding request on the current sign-in can change a slot. In particular,
+/// an old answer cannot remove a newer machine that happens to have the same environment id.
+fn Hub.accept_machine(mut h: Hub, turn: u64, relay: str, who: Listed, result: Result<(Card, Credential), DialError>, at: u64)
+    needs { std.sys.Net }
+{
+    if !h.current(turn, relay) || who.attempt == 0 { return }
+    let k = h.ledger.listed.find_index(|x| x.id == who.id && x.url == who.url && x.attempt == who.attempt) ?? return
+    h.ledger.listed[k].attempt = 0
+    h.ledger.listed[k].at_ns = at + retry_pause(who.tries)
+    h.ledger.listed[k].tries = who.tries + 1
+    match result {
+        .Err(e) => h.ledger.listed[k].why = e.message()
+        .Ok((card, c)) => {
+            if !machine_id_ok(card.id) || !h.ledger.owns(c) || who.env != "" && who.env != card.id || !at_relay(relay, who.id, who.url) { return }
+            if h.ledger.hidden.contains(card.id) || h.ledger.hidden.contains(who.id) { return }
+            if h.by_id(card.id) is .Some(i) {
+                if h.slots[i].local || !h.slots[i].saved.account || !h.slots[i].needs_grant { return }
+            }
+            h.ledger.listed[k].why = ""
+            h.ledger.listed[k].env = card.id.clone()
+            let named = card.clone()
+            if who.name != "" && who.name != who.url { named.name = who.name.clone() }
+            h.enlisted(named, who.url, c, true)
+        }
+    }
+    h.news()
+    ring_raw(h.keeper_tx)
+}
+
+fn admit_machine(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, turn: u64, who: Listed)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random }
+{
+    let now = std.sync.Shared.with_mutex<Vec<Hub>, Option<(str, Credential)>>(hub, |mut h: Vec<Hub>| {
+        if h[0].ledger.turn != turn || h[0].ledger.revoked || h[0].closing { return .None }
+        .Some((h[0].ledger.account.relay.clone(), h[0].ledger.session.clone() ?? return .None))
+    })
+    let .Some((relay, c)) = now else { return }
+    let result = try enter_listed(relay, c, who)
+    let at = std.sys.Clock.now()
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| h[0].accept_machine(turn, relay, who, result, at))
+}
+
+fn listed_json(more: str) -> str { "{\"revision\":\"7\",\"account\":{\"name\":\"\",\"email\":\"sam@example.com\"},\"machines\":[{\"id\":\"mini\",\"environmentId\":\"e1\",\"name\":\"Mini\",\"url\":\"https://mini.example.com\",\"online\":true}$more]}" }
+
+test "a configured relay names a single HTTPS origin" {
+    assert relay_origin("https://Relay.example:443/") == .Some("https://relay.example")
+    assert relay_origin("https://[::1]:8443") == .Some("https://[::1]:8443")
+    assert typed_relay("relay.example:8443") == .Some("https://relay.example:8443")
+    for bad in ["relay.example", "wss://relay.example", "http://127.0.0.1", "https://relay.example:0", "https://a@b", "https://relay.example/pair", "https://relay.example?host=evil", "https://relay.example/#key", "https://relay.example//", "https://relay.example.", "https://"] {
+        assert relay_origin(bad) is .None
+    }
+}
+
+test "the relay's list is read, without what nobody could enter" {
+    let more = ",{\"id\":\"new\",\"environmentId\":\"\",\"name\":\"\",\"url\":\"https://new.example.com/\",\"online\":false},{\"id\":\"plain\",\"url\":\"http://plain.example.com\"},{\"id\":\"odd\",\"environmentId\":\"a/b\",\"url\":\"https://odd.example.com\"},{\"id\":\"twice\",\"environmentId\":\"e1\",\"url\":\"https://twice.example.com\"}"
+    let (list, revision, name) = read_listed(std.bytes.of_str(listed_json(more)), "https://example.com")?
+    assert revision == "7" && name == "sam@example.com" && list.len() == 2
+    assert list[0] == Listed { id: "mini", env: "e1", name: "Mini", url: "https://mini.example.com", online: true }
+    assert list[1] == Listed { id: "new", name: "https://new.example.com", url: "https://new.example.com" }
+    assert (try read_listed(std.bytes.of_str("{}"), "https://example.com")) is .Err(_)
+    let k = Kept { relay: "https://relay.example.com", name: "Sam", hidden: ["e1"] }
+    assert Kept.read(k.text()) == k && Kept.read("nonsense") == Kept {}
+}
+
+/// Signed in, with machines `ids` listed as online.
+fn hub_signed_in(ids: [str]) -> Hub {
+    let h = Hub {}
+    h.ledger.account = t3desktop.model.Account { relay: "https://relay.example.com", state: .SignedIn {} }
+    h.ledger.session = .Some(.Bearer("t"))
+    h.ledger.turn = 4
+    h.ledger.heard = true
+    for id in ids { h.ledger.listed.push(Listed { id: "at-$id", env: id.clone(), name: "The $id", url: "https://$id.example.com", online: true }) }
+    h
+}
+
+test "machines of the account come, move and go with the relay's list" {
+    provide { std.sys.Host } {
+        let h = hub_signed_in(["own", "a", "b", "old"])
+        h.admit(Saved { id: "own" }, true)
+        h.admit(Saved { id: "old", urls: ["http://192.168.1.9:3773"], last: "http://192.168.1.9:3773" }, false)
+        h.ledger.listed[2].online = false
+        assert h.settle_account(SECOND).len() == 0
+        // This computer needs nothing, one that is off waits, and a manual pairing stays separate.
+        assert h.chores.len() == 1 && h.chores[0] is .Admit { who, turn } && who.env == "a" && turn == 4
+        assert h.slots[1].saved.urls == ["http://192.168.1.9:3773"] && h.slots[1].saved.relayed == "" && !h.slots[1].saved.account
+        assert h.expected().len() == 2 && h.expected()[0].online && !h.expected()[1].online
+        let _ = h.settle_account(2 * SECOND)
+        assert h.chores.len() == 1
+        // It is entered, and moves later.
+        h.admit(Saved { id: "a", name: "The a", urls: ["https://a.example.com"], last: "https://a.example.com", relayed: "https://a.example.com", account: true }, false)
+        h.members[2].machine.state = .Online
+        h.ledger.listed[1].attempt = 0
+        let next = h.ledger.listed.clone()
+        next[1].url = "https://a2.example.com"
+        next[2].online = true
+        h.ledger.hear(move next)
+        let _ = h.settle_account(3 * SECOND)
+        assert h.slots[2].saved.urls == ["https://a2.example.com"] && h.slots[2].actions == [t3desktop.model.Action.Reconnect]
+        assert h.chores.len() == 2 && h.chores[1] is .Admit { who, .. } && who.env == "b"
+        // Its session ended there: it gets a new one.
+        h.members[2].machine.state = .SignIn { reason: "it ended" }
+        let _ = h.settle_account(4 * SECOND)
+        assert h.chores.len() == 3 && h.chores[2] is .Admit { who, .. } && who.env == "a"
+        // One that leaves the account goes, and one that was here before only loses the address.
+        h.ledger.hear([Listed { id: "at-b", env: "b", name: "The b", url: "https://b.example.com" }])
+        assert h.settle_account(5 * SECOND) == [("a", "The a")]
+        assert h.slots.len() == 2 && h.slots[1].saved.urls == ["http://192.168.1.9:3773"] && h.slots[1].saved.relayed == ""
+    }
+}
+
+test "a machine that was removed here stays away until it is asked for" {
+    provide { std.sys.Host } {
+        let h = hub_signed_in(["a"])
+        h.admit(Saved { id: "a", urls: ["https://a.example.com"], relayed: "https://a.example.com", account: true }, false)
+        assert h.order(.RemoveMachine("a")).len() == 1 && h.ledger.hidden == ["a"] && h.ledger.changed
+        let _ = h.settle_account(SECOND)
+        assert h.chores.len() == 0 && h.expected()[0].hidden
+        let _ = h.order(.ShowMachine("a"))
+        let _ = h.settle_account(SECOND)
+        assert h.chores.len() == 1 && !h.expected()[0].hidden
+    }
+}
+
+test "signing out forgets the account and what came with it" {
+    provide { std.sys.Host } {
+        let h = hub_signed_in(["a"])
+        h.admit(Saved { id: "mine", urls: ["https://mine.example.com"] }, false)
+        h.admit(Saved { id: "a", name: "A", urls: ["https://a.example.com"], relayed: "https://a.example.com", account: true }, false)
+        assert h.order(.SignOut) == [("a", "A"), (RELAY_SESSION, "Your relay")]
+        assert h.slots.len() == 1 && h.ledger.session is .None && h.ledger.turn == 5 && h.ledger.account == t3desktop.model.Account { relay: "https://relay.example.com" }
+        assert h.chores.len() == 1 && h.chores[0] is .Leave { .. } && h.expected().len() == 0
+        let _ = h.order(.SignIn { relay: "http://relay.example.com" })
+        assert h.ledger.account.state is .SignedOut { why } && why.contains("https") && h.chores.len() == 1
+        let _ = h.order(.SignIn {})
+        assert h.ledger.account.state is .Waiting { url } && url == "" && h.chores.len() == 2 && h.ledger.turn == 6
+        let _ = h.order(.CancelSignIn)
+        assert h.ledger.account.state == .SignedOut {} && h.ledger.turn == 7
+    }
+}
+
+test "a key's name is the hash of its public half" {
+    let key: [u8; 32] = [0; 32]
+    key[31] = 1
+    // As node's crypto makes it from the public JWK of the private key 1.
+    assert thumbprint(key) == "xx0BcA-wMohw8atYDJOe6peGModklG2wRHBlXHMvl0M"
+}

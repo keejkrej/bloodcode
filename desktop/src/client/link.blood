@@ -39,11 +39,14 @@ pub struct Job {
     pub keep: Option<(str, str)> = .None
     /// Needs the session's credentials. Other paths are signed.
     pub session: bool = false
+    /// A full path to write the answer to as it comes, however long it is. How far it is comes back
+    /// through `Link.http_moved`.
+    pub to: str = ""
 }
 
 /// What a job was for.
 @derive(Eq, Show)
-enum Errand { Upload { key: str }, Picture(str), Original { key: str, i: u64 }, Older(str), PullFiles(str) }
+enum Errand { Upload { key: str }, Picture(str), Original { key: str, i: u64 }, Older(str), PullFiles(PullPatch), Download(str) }
 
 /// Why there is no socket.
 pub enum Trouble {
@@ -164,6 +167,7 @@ pub fn Link.opened(mut l: Link, now: u64) {
 
 /// The socket is gone or never came. Says in `wants_socket_at_ns` when to try again.
 pub fn Link.closed(mut l: Link, now: u64, why: Trouble) needs { std.sys.Random } {
+    l.store.scanning = false
     if l.live {
         l.live = false
         let cut = l.session.abandoned()
@@ -171,9 +175,11 @@ pub fn Link.closed(mut l: Link, now: u64, why: Trouble) needs { std.sys.Random }
         l.store.disconnected(cut)
     }
     l.session = Session.new(now)
-    // Their answers would belong to requests that are asked again.
-    l.jobs = []
-    l.errands = []
+    // Only downloads already handed to the host can go on without this connection.
+    for job in move std.mem.replace(mut l.jobs, []) {
+        if job.to != "" { l.http_done(job.id, 0, "The connection dropped before the download started.", now) }
+    }
+    l.errands.retain(|e| e.1 is .Download(_))
     l.online = false
     let wait: Option<u64> = .Some(0)
     if l.again { l.failures = 0; l.store.connection = .Connecting } else { match why {
@@ -302,7 +308,9 @@ fn Link.watch(mut l: Link, now: u64) {
         stale = o.stale
         if l.store.draft(o.id) is .None {
             want = o.id.clone()
-            let members = "\"threadId\":${quoted(o.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptTextDeltas\":true"
+            // History comes from visibleTurnItems and the older-page cursor. The auxiliary
+            // messages list is needed only for pending runs and the active turn.
+            let members = "\"threadId\":${quoted(o.id)},\"requestCompletionMarker\":true,\"acceptBoundedSnapshot\":true,\"acceptPrunedOffWindowMessages\":true,\"acceptTextDeltas\":true"
             request = if o.stale { "{$members}" } else { resume(members, o.sequence, o.log_id) }
         }
     }
@@ -319,7 +327,7 @@ fn Link.send(mut l: Link, move out: Vec<Out>, now: u64) {
             .Rpc { topic, tag, payload } => l.request(topic, tag, payload, now)
             .End(topic) => l.cancel(topic)
             .Reconnect => l.again = true
-            .PullFiles { key, ask } => l.job(.PullFiles(key), Job { id: 0, method: "POST", path: "/api/pull-requests/diff", headers: [("content-type", "application/json")], text: ask, session: true })
+            .PullFiles { request, ask } => l.job(.PullFiles(request), Job { id: 0, method: "POST", path: "/api/pull-requests/diff", headers: [("content-type", "application/json")], text: ask, session: true })
             .LoadOlder(id) => {
                 let page = ""
                 if l.store.open is .Some(o) { if o.id == id { page = o.older.clone() ?? "" } }
@@ -364,12 +372,22 @@ pub fn Link.http_done(mut l: Link, id: u64, status: u16, body: str, now: u64) {
             l.store.original_came(key, i, body)
             l.send(l.store.back_step(), now)
         }
-        .PullFiles(key) => { if why is .Some(reason) { l.store.pulls.no_files(key, reason) } else { l.store.pulls.files_came(key, body) } }
+        .Download(to) => {
+            let error = if status == 200 { "" } else if why is .Some(reason) && reason != "" { reason.clone() } else { "The server did not send a complete file." }
+            l.store.download_ended(to, error)
+        }
+        .PullFiles(request) => l.store.pulls.files_came(request, body, why)
         .Older(id) => {
             if why is .Some(reason) { l.store.error = .Some("Older entries could not be loaded. $reason") }
             else if !l.store.older_page(id, body) { l.store.error = .Some("Older entries could not be read.") }
         }
     }
+}
+
+/// How far a job with `to` is.
+pub fn Link.http_moved(mut l: Link, id: u64, got: u64, size: u64, now: u64) {
+    let i = l.errands.find_index(|e| e.0 == id) ?? return
+    if l.errands[i].1 is .Download(to) { l.store.download_moved(to, got, size, false, ""); l.changed = true; l.next_ns = now }
 }
 
 fn refusal_text(status: u16, body: str) -> Option<str> {
@@ -414,6 +432,9 @@ fn Link.answered(mut l: Link, thread_id: str, id: str, call: TerminalCall, why: 
     l.send(l.store.terminals.step(), now)
 }
 
+/// The computer slept: the socket may be dead without a word.
+fn Link.doubt(mut l: Link, now: u64) { if l.live { l.session.doubt(now); l.next_ns = now } }
+
 /// Applies one answer. False when the session cannot go on.
 fn Link.event(mut l: Link, e: Event, now: u64) -> bool {
     match e {
@@ -439,6 +460,8 @@ fn Link.event(mut l: Link, e: Event, now: u64) -> bool {
         .Done { topic: .Detail { thread_id, id }, value } => l.store.details.answered(thread_id, id, value)
         .Done { topic: .Files { thread_id, cwd, query }, value } => l.store.menus.found(thread_id, cwd, query, value)
         .Failed { topic: .Files { thread_id, query, .. }, message } => l.store.menus.not_found(thread_id, query, message)
+        .Done { topic: .Providers, value } => l.store.refreshed(value)
+        .Failed { topic: .Providers, .. } => { l.store.scanning = false; l.store.error = .Some("Could not refresh providers on this machine. Try again.") }
         .Done { topic: .Scan { instance, cwd }, value } => l.store.menus.scanned(instance, cwd, value, now)
         .Failed { topic: .Scan { instance, cwd }, .. } => l.store.menus.not_scanned(instance, cwd, now)
         .Done { topic: .Refs { cwd, query }, value } => l.store.refs.answered(cwd, query, value)
@@ -455,6 +478,11 @@ fn Link.event(mut l: Link, e: Event, now: u64) -> bool {
             else { l.store.picture_came(id, "") }
         }
         .Failed { topic: .Picture(id), .. } => l.store.picture_came(id, "")
+        .Done { topic: .Fetch(to), value } => {
+            if signed_path(value, "/api/assets/") is .Some(path) { l.job(.Download(to.clone()), Job { id: 0, method: "GET", path, to: to.clone() }) }
+            else { l.store.download_moved(to, 0, 0, false, "The server gave no place to read it from.") }
+        }
+        .Failed { topic: .Fetch(to), message } => l.store.download_moved(to, 0, 0, false, no_file(message))
         .Done { topic: .Diff { thread_id, from, to }, value } => l.store.diff_came(thread_id, from, to, value)
         .Failed { topic: .Diff { thread_id, from, to }, message } => l.store.diff_failed(thread_id, from, to, message)
         .Done { topic: .File { folder, path }, value } => l.store.file_came(folder, path, value, "")
@@ -475,6 +503,7 @@ fn Link.event(mut l: Link, e: Event, now: u64) -> bool {
         .Done { topic: .PullStack(key), value } => l.store.pulls.stack_came(key, value, true)
         .Failed { topic: .PullStack(key), .. } => l.store.pulls.stack_came(key, "", false)
         .Done { topic: .PullWrite(n), value } => l.store.pulls.written(n, value, "")
+        .Done { topic: .PullForget(n), .. } | .Failed { topic: .PullForget(n), .. } => l.store.pulls.forgot(n)
         .Failed { topic: .PullWrite(n), message } => l.store.pulls.written(n, "", message)
         .Values { topic: .Repo(cwd), values } => l.store.pulls.repo_values(cwd, values)
         .Done { topic: .Repo(cwd), .. } => l.store.pulls.repo_ended(cwd, "")
@@ -497,6 +526,7 @@ fn Link.event(mut l: Link, e: Event, now: u64) -> bool {
         .Done { topic: .Archived, value } => { let _ = try { l.store.archived_list(value)?; true } catch { _ => false } }
         .Done { topic: .Command { key, .. }, .. } => l.store.succeeded(key, now)
         .Done { topic: .Upload { key }, value } => l.place_file(key, value)
+        .SelectionBusy { key, message } => { if !l.store.hold(key) { l.store.failed(key, CHANGE_MODEL, message) } }
         .Failed { topic: .Command { key, what }, message } => l.store.failed(key, what, message)
         .Failed { topic: .Upload { key }, message } => l.store.failed(key, "Send", message)
         .Failed { topic: .Thread(id), message } => {

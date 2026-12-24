@@ -1,0 +1,86 @@
+/// What linked machines are asked by curl: single requests, and answers that stay open.
+namespace t3.connect
+
+/// A client that sends `https` by curl. Plain `http` goes to the client around it, which knows where
+/// that may go. Nothing sends `https` through Blood's own TLS.
+pub layer CurlForHttps(w: Road): httpd.Client needs { httpd.Client, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let store: std.sync.Shared<std.sync.Mutex<Bodies>> = new_bodies()
+
+    fn open(req: httpd.ClientRequest) -> httpd.OpenedResponse fails { httpd.ClientError } {
+        if req.url.starts_with("https://") { hold_body(store, ask_curl(w, req)?) } else { httpd.Client.open(req)? }
+    }
+    fn read_body(mut handle: httpd.BodyHandle, max_bytes: u64) -> httpd.ClientBodyChunk fails { httpd.ClientError } {
+        if is_held(store, handle) { read_held(store, handle, max_bytes) ?? fail httpd.invalid_body_handle_error(.Get, "", "this body was closed") } else { httpd.Client.read_body(mut handle, max_bytes)? }
+    }
+    fn close_body(move handle: httpd.BodyHandle) fails { httpd.ClientError } {
+        if is_held(store, handle) { drop_held(store, move handle) } else { httpd.Client.close_body(move handle)? }
+    }
+    fn execute_all(reqs: [httpd.ClientRequest], max_in_flight: u64) -> Vec<Result<httpd.ClientResponse, httpd.ClientError>> {
+        let _ = max_in_flight
+        let out: Vec<Result<httpd.ClientResponse, httpd.ClientError>> = []
+        for r in reqs { out.push(if r.url.starts_with("https://") { try ask_curl(w, r) } else { try httpd.Client.execute(r) }) }
+        out
+    }
+}
+
+fn is_held(store: std.sync.Shared<std.sync.Mutex<Bodies>>, handle: httpd.BodyHandle) -> bool {
+    std.sync.Shared.with_mutex(store, |mut s| -> bool { httpd.BodyHandle.parts(s.cap, handle) is .Some(_) })
+}
+
+/// An answer whose body is read as it comes, until [[CurlStream.close]].
+pub linear struct CurlStream { child: std.sys.IoChild, pub status: u16, headers: httpd.ClientHeaders, early: Vec<u8>, idle_ns: u64 }
+
+pub fn CurlStream.header(s: CurlStream, name: str) -> Option<str> { s.headers.get(name) }
+
+const SLICE_NS: u64 = 100_000_000
+
+/// More of what curl writes, or `None` at its end, when nothing comes for `within_ns`, and after `stop`.
+fn more_of(mut child: std.sys.IoChild, mut into: std.bytes.Bytes, within_ns: u64, stop: std.tasks.CancelToken) -> Option<u64> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + within_ns
+    loop {
+        if stop.is_cancelled() || std.tasks.scope_cancelled() { return .None }
+        match (try child.read_stdout_within(mut into, SLICE_NS)) {
+            .Ok(n) => return if n == 0 { .None } else { .Some(n) }
+            .Err(e) => if e.kind != .TimedOut && e.kind != .WouldBlock { return .None }
+        }
+        if std.sys.Clock.now() >= until { return .None }
+    }
+}
+
+/// Sends a request and returns once the head of its answer is there. `None`: none came.
+pub fn open_stream(w: Road, r: httpd.ClientRequest, stop: std.tasks.CancelToken) -> Option<CurlStream> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let trust = w.trust() catch { _ => return .None }
+    defer remove_file(trust)
+    let config = match config_of(r, trust, "", true) { .Ok(text) => text, .Err(_) => return .None }
+    let child = started(w, config) catch { _ => return .None }
+    let seen = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + r.timeout.headers_ms * 1_000_000
+    let at: u64 = 0
+    loop {
+        match read_head(seen.view_of(), at) {
+            .Some((status, headers, end)) => {
+                at = end
+                if status < 200 { continue }
+                let view = seen.view_of()
+                return .Some(CurlStream { child: move child, status, headers, early: std.slice.to_vec(view[end..view.len()]), idle_ns: r.timeout.idle_ms * 1_000_000 })
+            }
+            .None => {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= until || seen.len() > CURL_HEAD_BYTES || more_of(mut child, mut seen, until - now, stop) is .None { break }
+    }
+    child.abort()
+    .None
+}
+
+pub fn CurlStream.next(mut s: CurlStream, stop: std.tasks.CancelToken) -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    if !s.early.is_empty() { let out = s.early.clone(); s.early = []; return .Some(out) }
+    let got = std.bytes.Bytes.new()
+    let _ = more_of(mut s.child, mut got, s.idle_ns, stop)?
+    .Some(std.slice.to_vec(got.view_of()))
+}
+
+pub fn CurlStream.close(move s: CurlStream) needs { std.sys.Process } {
+    let CurlStream { child, .. } = move s
+    child.abort()
+}

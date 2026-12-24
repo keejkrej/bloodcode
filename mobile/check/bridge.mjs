@@ -4,6 +4,7 @@
 // usage: bridge.mjs SHOTS_PROGRAM PICTURES     (check.sh starts it, with a fresh home and a repository)
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import { createHash, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import path from "node:path";
 import { createInterface } from "node:readline";
 
@@ -14,7 +15,7 @@ const origin = `http://127.0.0.1:${PORT}`;
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 // An agent must not inherit the address of whatever runs this check.
 const env = Object.fromEntries(["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TERM", "TMPDIR"].filter((k) => process.env[k]).map((k) => [k, process.env[k]]));
-Object.assign(env, { T3CODE_HOME: HOME_DIR, BLOODCODE_HOME: HOME_DIR, T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", CLAUDE_CONFIG_DIR: `${HOME_DIR}/claude`, CODEX_HOME: `${HOME_DIR}/codex` });
+Object.assign(env, { T3CODE_HOME: path.join(path.dirname(HOME_DIR), "official"), BLOODCODE_HOME: HOME_DIR, T3CODE_RELAY_URL: "https://localhost:1", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", CLAUDE_CONFIG_DIR: `${HOME_DIR}/claude`, CODEX_HOME: `${HOME_DIR}/codex` });
 let server;
 const startServer = async () => {
   server = spawn(T3, ["serve", "--host", "127.0.0.1", "--port", PORT, "--base-dir", HOME_DIR, "--no-browser", repo], { env, stdio: "ignore" });
@@ -22,13 +23,27 @@ const startServer = async () => {
   throw new Error("the server did not start");
 };
 const stopServer = () => new Promise((ok) => { const s = server; server = undefined; s.once("exit", ok); s.kill("SIGTERM"); });
+// Another device than the phone, for what happens while the phone is not looking.
+const elsewhere = async (threadId, text) => {
+  const post = async (p, body, token) => (await fetch(origin + p, { method: "POST", body, headers: token ? { authorization: `Bearer ${token}` } : {} })).json();
+  const { access_token: token } = await post("/oauth/token", new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", requested_token_type: "urn:ietf:params:oauth:token-type:access_token", subject_token: pairingCode(), subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap" }));
+  const { ticket } = await post("/api/auth/websocket-ticket/rpc", undefined, token);
+  const w = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
+  await new Promise((ok) => { w.onopen = ok; });
+  const id = randomUUID();
+  await new Promise((ok) => {
+    w.onmessage = (m) => { if (String(m.data).includes('"Exit"')) { if (!String(m.data).includes("Success")) console.log(`     the other device: ${String(m.data).slice(0, 500)}`); ok(); } };
+    w.send(JSON.stringify({ _tag: "Request", id: "1", tag: "orchestration.dispatchCommand", payload: { type: "message.dispatch", commandId: id, threadId, createdBy: "user", creationSource: "web", messageId: randomUUID(), text, attachments: [], deliveryIntent: "auto", dispatchMode: { type: "start_immediately" } }, headers: [] }));
+  });
+  w.close();
+};
 const pairingCode = () => {
   const d = JSON.parse(execFileSync(T3, ["auth", "pairing", "create", "--base-dir", HOME_DIR, "--ttl", "5m", "--json"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
   return d.credential ?? d.token;
 };
 process.once("exit", () => server?.kill("SIGTERM"));
 setTimeout(() => { console.log("FAIL it took longer than 100 seconds"); process.exit(1); }, 100000).unref();
-const TYPED = 1, DRAFT = 2, BACK = 3, PAIRED = 4, OPENED = 5, CLOSED = 6, FRAME = 7, ANSWERED = 8, TRY = 9;
+const TYPED = 1, DRAFT = 2, BACK = 3, ANSWERED = 4, OPENED = 5, CLOSED = 6, FRAME = 7, FETCHED = 8, TRY = 9, ACCOUNT = 10, HIDDEN = 11, SHOWN = 12, SHOW = 13, REPLIED = 14, FEED = 15, PICKED = 16, ROSTER = 17, WATCHING = 18;
 const child = spawn(program, ["live", "365", "795"], { stdio: ["pipe", "pipe", "inherit"] });
 process.once("exit", () => child.kill());
 const waiting = [];
@@ -42,39 +57,54 @@ const check = (what, ok, seen) => { if (!ok) failed++; console.log(`${ok ? "ok  
 
 // ---- the host
 
-let token, tokenOrigin, saved, fields = [], socket, connects = 0, size = { w: 365, h: 795, keys: 0 };
+// Sessions by machine, as the vault keeps them: bound to a key, as the phone's Keystore does it.
+let uploaded = false, signIn = false, thread = "", saved, fields = [], connects = 0, size = { w: 365, h: 795, keys: 0 };
+const vault = new Map(), sockets = new Map(), kept = new Map(), notices = new Map(), said = [];
+const b64 = (x) => Buffer.from(x).toString("base64url");
+const proof = (key, method, url, token) => {
+  const { kty, crv, x, y } = key.publicKey.export({ format: "jwk" });
+  const text = [{ typ: "dpop+jwt", alg: "ES256", jwk: { kty, crv, x, y } }, { htm: method, htu: url.split("?")[0], jti: randomUUID(), iat: Math.floor(Date.now() / 1000), ...(token ? { ath: b64(createHash("sha256").update(token).digest()) } : {}) }].map((p) => b64(JSON.stringify(p))).join(".");
+  return `${text}.${b64(sign("sha256", Buffer.from(text), { key: key.privateKey, dsaEncoding: "ieee-p1363" }))}`;
+};
+const signed = (s, method, url) => ({ authorization: `DPoP ${s.token}`, dpop: proof(s.key, method, url, s.token) });
 const tell = (what, n = 0, a = "", b = "") => call("tell", { what, n, a, b });
+const drop = (n) => { const s = sockets.get(n); sockets.delete(n); s?.close(); };
 const commands = {
   fields: (o) => { fields = o.list; },
   save: (o) => { saved = o.text; },
-  calm() {}, copy() {}, url() {},
-  async pair(o) {
-    const r = await fetch(`${o.origin}/oauth/token`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: o.form });
-    if (r.ok) { token = (await r.json()).access_token; tokenOrigin = o.origin; }
-    await tell(PAIRED, 0, o.origin, r.ok ? "" : "The code is wrong, has been used, or is too old.");
-  },
-  forget() { commands.close(); token = undefined; },
-  close() { const s = socket; socket = undefined; s?.close(); },
-  async connect(o) {
-    commands.close();
+  calm() {}, copy() {}, url() {}, watch() {}, drop() {},
+  signin() { signIn = true; },
+  signout() { signIn = false; vault.clear(); kept.clear(); },
+  threads: (o) => { kept.set(o.id, o.text); },
+  recall: (o) => tell(ANSWERED, o.n, kept.get(o.id) ?? ""),
+  notify: (o) => { notices.set(o.thread, o); said.push(o); },
+  quiet: (o) => { if (o.thread) notices.delete(o.thread); else notices.clear(); },
+  forget: (o) => { vault.delete(o.id); kept.delete(o.id); },
+  close: (o) => drop(o.n),
+  async open(o) {
     connects++;
-    const mine = (socket = { close() {} });
-    if (o.origin !== tokenOrigin || !token) return tell(CLOSED, 2, "not paired");
+    const mine = { close() {} };
+    sockets.set(o.n, mine);
+    const s = vault.get(o.id), url = `${o.url}/api/auth/websocket-ticket/rpc`;
+    if (!s) return tell(CLOSED, o.n, "There is no session.", "refused");
     let r;
-    try { r = await fetch(`${o.origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } }); } catch { r = undefined; }
-    if (socket !== mine) return;
-    if (!r?.ok) { socket = undefined; return tell(CLOSED, r?.status === 401 ? 2 : 1, "It does not answer."); }
+    try { r = await fetch(url, { method: "POST", headers: signed(s, "POST", url) }); } catch { r = undefined; }
+    if (sockets.get(o.n) !== mine) return;
+    if (!r?.ok) { sockets.delete(o.n); return tell(CLOSED, o.n, "It is not answering.", r?.status === 401 ? "refused" : "failed"); }
     const { ticket } = await r.json();
-    const s = (socket = new WebSocket(`${o.origin.replace("http", "ws")}/ws?orchestrationProtocol=2&frameParts=1&wsTicket=${encodeURIComponent(ticket)}`));
-    s.onopen = () => { if (socket === s) tell(OPENED); };
-    s.onmessage = (m) => { if (socket === s) tell(FRAME, 0, m.data); };
-    s.onclose = () => { if (socket === s) { socket = undefined; tell(CLOSED, 0); } };
-    s.onerror = () => {};
+    const w = new WebSocket(`${o.url.replace("http", "ws")}/ws?orchestrationProtocol=2&frameParts=1&wsTicket=${encodeURIComponent(ticket)}&dpop=${encodeURIComponent(proof(s.key, "GET", `${o.url}/ws`, ticket))}`);
+    sockets.set(o.n, w);
+    w.onopen = () => { if (sockets.get(o.n) === w) tell(OPENED, o.n); };
+    w.onmessage = (m) => { if (sockets.get(o.n) === w) tell(FRAME, o.n, m.data); };
+    w.onclose = () => { if (sockets.get(o.n) === w) { sockets.delete(o.n); tell(CLOSED, o.n, "", "lost"); } };
+    w.onerror = () => {};
   },
-  send: (o) => { if (socket?.readyState === 1) socket.send(o.text); },
-  async http(o) {
-    const r = await fetch(origin + o.path, { headers: { ...o.headers, authorization: `Bearer ${token}` } }).catch(() => undefined);
-    await tell(ANSWERED, o.id * 65536 + (r?.status ?? 0), r ? await r.text() : "It does not answer.");
+  send: (o) => { thread = /"message\.dispatch".*?"threadId":"([^"]+)"/.exec(o.text)?.[1] ?? thread; const s = sockets.get(o.n); if (s?.readyState === 1) s.send(o.text); },
+  async fetch(o) {
+    const s = vault.get(o.id), url = o.url + o.path, body = o.file ? fs.readFileSync(o.file) : o.text || undefined;
+    const r = await fetch(url, { method: o.method, body, headers: { ...o.headers, ...(o.signed ? signed(s, o.method, url) : {}) } }).catch(() => undefined);
+    if (o.file && r?.ok) uploaded = true;
+    await tell(FETCHED, o.n, r ? await r.text() : "It is not answering.", `${o.job} ${r?.status ?? 0}`);
   },
 };
 async function turn(draw = true) {
@@ -125,20 +155,27 @@ await startServer();
 execFileSync(T3, ["project", "add", repo, "--base-dir", HOME_DIR], { env, stdio: "ignore" });
 await call("open", { a: "{}" });
 await call("size", size);
-await sees("it starts with pairing", "Pair with your computer");
-await type("link", "http://93.184.216.34:3773");
-await type("code", "ABC");
-await tap("Pair");
-await sees("an address elsewhere is turned down", /is not on your own network/);
-await type("link", origin);
-await tap("Pair");
-await sees("a wrong code is explained", /code is wrong/);
-await type("link", `${origin}/pair#token=${pairingCode()}`);
-await type("code", "");
-await tap("Pair");
-await sees("pairing leads to the threads", "New thread");
+await tell(ACCOUNT, 0, "", "https://relay.example.net");
+await sees("it starts with Railway", "Login with Railway");
+await picture("0-welcome");
+await tap("Login with Railway");
+check("the host was asked to open the browser", signIn);
+// Stand in for a signed-in Android host. Only this local check knows the one-use bootstrap.
+// The shared app receives the roster and never sees a credential.
+const info = await (await fetch(origin + "/.well-known/t3/environment")).json();
+const key = generateKeyPairSync("ec", { namedCurve: "P-256" }), url = origin + "/oauth/token";
+const body = new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:token-exchange", requested_token_type: "urn:ietf:params:oauth:token-type:access_token", subject_token: pairingCode(), subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", client_label: "Check", client_device_type: "mobile" });
+const response = await fetch(url, { method: "POST", body, headers: { dpop: proof(key, "POST", url) } });
+const got = await response.json();
+if (!response.ok || got.token_type !== "DPoP" || !got.access_token) throw new Error("no key-bound session");
+vault.set(info.environmentId, { key, token: got.access_token });
+const roster = JSON.stringify({ machines: [{ id: info.environmentId, name: "Check", urls: [origin] }] });
+await tell(ACCOUNT, 2, "Railway");
+await tell(ROSTER, 0, roster);
+await sees("the machine list leads to the threads", "New thread");
 await sees("the server answers over the socket", /No threads yet/);
-check("what is saved holds no credential", !!saved && token && !saved.includes(token), Object.keys(JSON.parse(saved ?? "{}")));
+const token = [...vault.values()][0]?.token;
+check("what is saved holds no credential", !!saved && token && saved.includes(origin) && !saved.includes(token));
 await picture("1-threads");
 
 await tap("New thread");
@@ -196,24 +233,81 @@ await turn();
 check("back at the threads leaves the app", (await tell(BACK)) === 0);
 
 // The system ends the app and starts it again.
-commands.close();
+for (const n of [...sockets.keys()]) drop(n);
 await call("close");
 fields = [];
 const before = connects;
 await call("open", { a: saved });
 await call("size", size);
+await turn();
+check("a saved list cannot dial before the account is read", connects === before);
+await tell(ACCOUNT, 2, "Railway", "https://relay.example.net");
+await tell(ROSTER, 0, roster);
+await tell(WATCHING, 1);
 await sees("started again, it connects by itself", /Checked by phone/);
-check("with the kept credential", connects === before + 1, connects - before);
+check("with the kept session", connects === before + 1, connects - before);
 await tell(TRY);
 await turn();
 await picture("7-again");
+
+// A picture, as the gallery gives it.
+await tap(/Checked by phone|garden/);
+await sees("the thread opens again", "Send");
+const photo = path.join(HOME_DIR, "photo.png");
+fs.writeFileSync(photo, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==", "base64"));
+check("an old picker cannot attach to a different thread", await tell(PICKED, 1, photo, "other/thread\nPicture 1.png") === 0);
+await tell(PICKED, fs.statSync(photo).size, photo, info.environmentId + "/" + thread + "\nPicture 1.png");
+await sees("a picture waits in the draft", "Remove Picture 1.png");
+await write("Look at this picture");
+await sees("and goes with the message", /You wrote:\s+look at this picture/i);
+check("the host uploaded the file", uploaded);
+
+// The phone is put away.
+const dark = async () => { const r = await call("frame", { draw: false }); if (r & 2) for (const l of (await call("take")).split("\n").filter(Boolean)) void commands[JSON.parse(l).do](JSON.parse(l)); };
+const unseen = async (test, ms = 12000) => { for (const end = Date.now() + ms; Date.now() < end; await pause(40)) { await dark(); if (await test()) return true; } return false; };
+const feed = (what) => tell(FEED, 0, JSON.stringify({ t: "thread", seq: 1, machine: [...vault.keys()][0], thread, what }));
+check("put away, it lets go of everything", await unseen(async () => (await tell(HIDDEN)) === 1) && await unseen(() => sockets.size === 0, 2000), sockets.size);
+const calls = connects;
+fs.rmSync(path.join(repo, "approved.txt"));
+await elsewhere(thread, "Please approve something while I am away");
+await unseen(() => false, 1500);
+check("and stays quiet by itself", connects === calls && (await call("next")) === "18446744073709551615", connects - calls);
+await feed("asks");
+const notice = () => [...notices.values()][0];
+check("the relay's word brings a notification with the whole command", await unseen(() => notice()?.what === "approval" && notice().text.includes("touch approved.txt")), said);
+check("of the right thread", notice()?.title.includes("Checked by phone") && notice().place === "garden", notice());
+check("then it lets go again", await unseen(() => sockets.size === 0, 6000), sockets.size);
+check("nothing runs before the answer", !fs.existsSync(path.join(repo, "approved.txt")));
+await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "accept" }));
+check("“Approve” in the notification reaches the agent", await unseen(() => fs.existsSync(path.join(repo, "approved.txt"))));
+check("and the notification goes", await unseen(() => notices.size === 0, 3000), said);
+check("it lets go once more", await unseen(() => sockets.size === 0, 8000), sockets.size);
+await feed("done");
+check("the end of the turn is told", await unseen(() => notice()?.what === "done"), said);
+const wrote = said.length;
+await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: "", how: "text", text: "Thanks from the lock screen" }));
+check("words from the notification are sent", await unseen(() => notices.size === 0 && sockets.size === 0));
+await elsewhere(thread, "Ask me a question");
+await feed("asks");
+check("a question comes with its choices", await unseen(() => notice()?.what === "question" && notice().options.includes("Green")), said.slice(wrote));
+await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "text", text: "Green" }));
+check("and takes one", await unseen(() => notices.size === 0 && sockets.size === 0), said.slice(wrote));
+await feed("done");
+await unseen(() => notice()?.what === "done");
+await tell(SHOW, 0, notice()?.thread ?? "");
+await sees("a press on the notification opens the thread", /You wrote: Thanks from the lock screen/i);
+await sees("with the answer given from it", /You chose Green/);
+check("and nothing stays in the status bar", await until(() => notices.size === 0), [...notices.keys()]);
+await picture("8-after");
+await tap("Back to threads");
 await tap("Settings");
-await tap("Disconnect this phone");
-await picture("8-forget");
-await tap(/^Disconnect$/);
-await sees("disconnecting leads to pairing", "Pair with your computer");
-check("and drops the credential and the connection", token === undefined && socket === undefined);
-check("and what is saved names no server", JSON.parse(saved).origin === "", JSON.parse(saved).origin);
+await picture("9-settings");
+await tap("Sign out");
+await tap("Sign out");
+await sees("signing out leads back to the start", "Login with Railway");
+check("the host ended the sign-in", !signIn);
+check("and drops its session and the connection", vault.size === 0 && sockets.size === 0 && kept.size === 0, [vault.size, sockets.size, kept.size]);
+check("and what is saved names no machine", !saved.includes(origin), saved);
 done = true;
 await stopServer();
 child.stdin.end();

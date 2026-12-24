@@ -10,6 +10,8 @@
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 bool t3_preview_takes(NSEvent *e);
 void t3_shell_preview_start(uint64_t host);
+void t3_shell_window_start(void);
+void t3_shell_show_window(void);
 
 enum { EV_MOVE = 3, EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, BUTTON_RIGHT = 1 << 16 };
 
@@ -19,6 +21,7 @@ enum { EV_MOVE = 3, EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, BUTTON_RIGHT = 1 << 
 
 @implementation T3ShellMenu
 - (void)run:(NSMenuItem *)item {
+    t3_shell_show_window();
     blood_ui_post_event(self.host, EV_HOTKEY, 0, item.tag, 0);
 }
 @end
@@ -201,6 +204,7 @@ void t3_shell_install(uint64_t host) {
         g_target = [[T3ShellMenu alloc] init];
         g_target.host = host;
         t3_shell_preview_start(host);
+        t3_shell_window_start();
         take_drops();
         NSMenu *bar = NSApp.mainMenu;
         NSMenu *app = bar.itemArray.firstObject.submenu;
@@ -300,6 +304,7 @@ static NSMutableArray<NSData *> *g_links;
     NSData *url = [[event paramDescriptorForKeyword:keyDirectObject].stringValue dataUsingEncoding:NSUTF8StringEncoding];
     if (url.length == 0 || g_links.count == MAX_LINKS) return;
     [g_links addObject:url];
+    t3_shell_show_window();
     if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_LINK, 0);
 }
 @end
@@ -324,7 +329,7 @@ uint64_t t3_shell_take_link(uint8_t *out, uint64_t cap) {
         while (g_links.count > 0) {
             NSData *url = g_links.firstObject;
             [g_links removeObjectAtIndex:0];
-            if (url.length > cap) continue;
+            if (url.length > cap) return url.length;
             memcpy(out, url.bytes, url.length);
             return url.length;
         }

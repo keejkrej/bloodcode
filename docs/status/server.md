@@ -66,8 +66,9 @@ or Windows ACL was tested in this round.
 | Web client's files | Sent with `nosniff`, a page also with `frame-ancestors 'none'`. A folder marked `.t3-web-client` is ours: the policy in its page's `<meta>` tag is sent as a header too, so change it there only. The official client's page keeps the short policy. `web/check.sh` passes. |
 | CLI | `t3 [path]`, `start`, `serve`, `pair`, `auth …`, `status`, `doctor` (inspect), `project add/remove/rename` (needs a running server), `--help`, `--version`. Output was compared line by line with the official CLI on one home. |
 
-`--base-dir` wins over `BLOODCODE_HOME`, then the desktop app's home, then `~/.bloodcode`. `pair` without
-`--base-dir` inside a linked git worktree looks in that worktree's `.bloodcode`, as the original does.
+`--base-dir` wins over `BLOODCODE_HOME`, then the desktop app's home, then `~/.bloodcode`. `T3CODE_HOME` is never read.
+All of the program's names are in `wire/src/identity.blood`. `pair` without
+`--base-dir` inside a linked git worktree looks in that worktree's `.bloodcode`.
 
 ## Different on purpose
 
@@ -103,7 +104,7 @@ Each of these is refused with a message or an error, except where noted.
   On Windows a policy from Group Policy or Intune (registry key `HKLM\SOFTWARE\Policies\T3Tools\T3Code`) is looked
   for with `RegOpenKeyExW`, and a registry that cannot be read counts as one with a policy. Run on Windows without that
   key, and refused there by a build that looked for a key that exists. Not run with a real policy.
-- MCP servers are saved, with their secrets, but no agent gets them yet.
+- `eager` of an MCP server is saved but has no effect: Claude and Codex start every server with the session. See `providers.md`.
 - A provider instance under an impossible name is left out of the settings, but still stands in the list of
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.

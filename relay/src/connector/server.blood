@@ -62,7 +62,21 @@ fn answers_as_t3(port: u16, environment: str) -> bool needs { std.sys.Net, std.s
 
 fn is_t3_answer(got: std.bytes.Bytes, environment: str) -> bool {
     match relay.parse_reply(got.view_of()) {
-        .Done { head, .. } => environment != "" && head.status == 200 && got.clone().into_str_lossy().contains("\"environmentId\":${std.json.encode<str>(environment)}")
+        .Done { head, used } => {
+            if environment.is_empty() || head.status != 200 { return false }
+            let body = got.view_range(used, got.len())
+            let decoded = std.bytes.Bytes.new()
+            if head.chunked {
+                let chunks = http.ChunkedDecoder.new()
+                let n = chunks.feed_bounded(body, mut decoded, 65_536) ?? return false
+                if n != body.len || !chunks.is_done() { return false }
+            } else {
+                if head.length != .Some(body.len) { return false }
+                decoded.push_bytes(body)
+            }
+            let v = std.json.decode_value_bytes(decoded.view_of(), 16) ?? return false
+            words(v, "environmentId") == environment
+        }
         _ => false
     }
 }
@@ -74,6 +88,16 @@ test "only this home's T3 server passes for it" {
     answer.push_str("{\"environmentId\":\"e-1\"}")
     assert is_t3_answer(answer, "e-1")
     for other in ["e-2", "e", ""] { assert !is_t3_answer(answer, other) }
+    for body in ["{\"nested\":{\"environmentId\":\"e-1\"}}", "{\"environmentId\":\"e-1\"} junk", "{\"environmentId\":\"e-2\"}"] {
+        let wrong = std.bytes.Bytes.new()
+        wrong.push_str("HTTP/1.1 200 OK\r\nX-Test: \"environmentId\":\"e-1\"\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+        assert !is_t3_answer(wrong, "e-1")
+    }
+    let chunks = std.bytes.Bytes.new()
+    chunks.push_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n17\r\n{\"environmentId\":\"e-1\"}\r\n")
+    assert !is_t3_answer(chunks, "e-1")
+    chunks.push_str("0\r\n\r\n")
+    assert is_t3_answer(chunks, "e-1")
     for text in ["", "HTTP/1.1 200 OK\r\n\r\n<html>", "HTTP/1.1 404 Not Found\r\n\r\n{\"environmentId\":1}", "SSH-2.0-x\r\n"] {
         let b = std.bytes.Bytes.new()
         b.push_str(text)
@@ -202,9 +226,9 @@ fn ask_t3(base_dir: str, t3: str, args: Vec<str>, failed: str) -> std.json.Value
 }
 
 /// Asks for a one-time pairing code. The code only exists in this answer.
-fn mint(base_dir: str, t3: str, label: str) -> str needs { WinSys, std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
+fn mint(base_dir: str, t3: str, label: str, ttl: str) -> str needs { WinSys, std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
     let failed = "The `t3` command on this machine gave no pairing code. Its version may be too old."
-    let code = words(ask_t3(base_dir, t3, ["auth", "pairing", "create", "--ttl", "5m", "--label", label.clone()], failed)?, "credential")
+    let code = words(ask_t3(base_dir, t3, ["auth", "pairing", "create", "--ttl", ttl.clone(), "--label", label.clone()], failed)?, "credential")
     if code.is_empty() { fail relay.Trouble { message: failed } }
     code
 }
@@ -218,13 +242,13 @@ fn devices(base_dir: str, t3: str) -> str needs { WinSys, std.sys.Fs, std.sys.Pr
     std.json.encode<Vec<relay.Device>>(devices_of(v) ?? fail relay.Trouble { message: failed })
 }
 
-fn devices_of(v: std.json.Value) -> Option<Vec<relay.Device>> {
+fn devices_of(v: std.json.Value, for_revocation: bool = false) -> Option<Vec<relay.Device>> {
     let count = match v { .List { items } => items.len(), _ => return .None }
     let out: Vec<relay.Device> = []
     for i in 0..count {
         let x = v.at(i) ?? break
         let id = words(x, "sessionId")
-        if id.is_empty() || id.len() > 100 { continue }
+        if id.is_empty() || id.len() > 100 || id.starts_with("-") { if for_revocation { return .None }; continue }
         let client = x.get("client") ?? std.json.Value.Null
         let about: Vec<str> = []
         for name in ["browser", "os", "deviceType"] { let w = words(client, name); if !w.is_empty() && w != "unknown" { about.push(relay.tidy(w, 40)) } }
@@ -233,25 +257,53 @@ fn devices_of(v: std.json.Value) -> Option<Vec<relay.Device>> {
         let seen = words(x, "lastConnectedAt")
         out.push(relay.Device { id, label: if label.is_empty() { "Unnamed device" } else { label }, about: std.text.join(about, ", "), connected, seen: relay.tidy(seen, 13) })
     }
+    // Revocation scans the whole local list, including any entry past the dashboard limit.
+    if for_revocation { return .Some(out) }
     // The newest matter most when there are too many to send.
     if out.len() > MAX_DEVICES { out = out.filter { d => d.connected || !d.seen.is_empty() } }
     out.truncate(MAX_DEVICES)
     .Some(out)
 }
 
+/// What the names of a program's sessions end with, so that `Forget` finds them: the official server
+/// has no other place to note whose they are.
+fn mark_of(device: str) -> Option<str> {
+    if device.len() != 32 || !std.bytes.of_str(device).all({ c =>
+        (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+    }) { return .None }
+    .Some("#$device")
+}
+
+/// Every session of the device with this mark.
+fn marked(list: Vec<relay.Device>, mark: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if mark.len() != 33 { return out }
+    for d in list { if d.label.ends_with(" $mark") && !d.id.starts_with("-") { out.push(d.id.clone()) } }
+    out
+}
+
 fn answer_of(base_dir: str, t3: str, task: relay.Task) -> str needs { WinSys, std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
     match task {
-        .Pair { label, .. } => mint(base_dir, t3, relay.tidy(label, 80))?
+        .Pair { label, device, .. } => if device.is_empty() { mint(base_dir, t3, relay.tidy(label, 80), "5m")? } else {
+            let mark = mark_of(device) ?? fail relay.Trouble { message: "Invalid relay device identifier." }
+            mint(base_dir, t3, "${relay.tidy(label, 40)} $mark", "1m")?
+        }
+        .Forget { device } => {
+            let mark = mark_of(device) ?? fail relay.Trouble { message: "Invalid relay device identifier." }
+            let failed = "Could not verify the local sessions to revoke."
+            let sessions = ask_t3(base_dir, t3, ["auth", "session", "list"], failed)?
+            let list = devices_of(sessions, true) ?? fail relay.Trouble { message: failed }
+            for id in marked(list, mark) { let _ = run_t3(base_dir, t3, ["auth", "session", "revoke", id.clone()], "The device may still be signed in: the `t3` command did not confirm it.")? }
+            ""
+        }
         .Devices => devices(base_dir, t3)?
         .SignOut { id } => {
             // The list decides what can be ended, so nothing else gets into the command.
-            let known = std.json.decode<Vec<relay.Device>>(devices(base_dir, t3)?) ?? []
+            let known = std.json.decode<Vec<relay.Device>>(devices(base_dir, t3)?) ?? fail relay.Trouble { message: "Could not verify local sessions." }
             if known.find_index(|d| d.id == id) is .None || id.starts_with("-") { fail relay.Trouble { message: "This device is not signed in any more." } }
             let _ = run_t3(base_dir, t3, ["auth", "session", "revoke", id.clone()], "The device may still be signed in: the `t3` command did not confirm it.")?
             devices(base_dir, t3)?
         }
-        // This server's sign-ins say nothing of the relay's devices. They end with `SignOut` or by themselves.
-        .Forget { .. } => ""
     }
 }
 
@@ -262,6 +314,19 @@ test "devices are told briefly" {
         relay.Device { id: "s2", label: "Unnamed device" }
     ])
     assert devices_of(std.json.Value.Null) == .None
+}
+
+test "only a device's own sessions carry its mark" {
+    let device = "0123abcd0123abcd0123abcd0123abcd"
+    let mark = mark_of(device) ?? ""
+    let list: Vec<relay.Device> = [relay.Device { id: "s1", label: "Desk $mark" }, relay.Device { id: "s2", label: "Desk #0123abcd0123abcd0123abcd0123abce" }, relay.Device { id: "s3", label: "x$mark" }, relay.Device { id: "-s4", label: "Desk $mark" }]
+    assert std.text.join(marked(list, mark), " ") == "s1"
+    for bad in ["", "012", "0123abcd", "0123456💻0123abcd0123abcd00000"] { assert mark_of(bad) is .None }
+    let invalid = std.json.decode<std.json.Value>("[{}]") ?? std.json.Value.Null
+    assert devices_of(invalid, true) is .None
+    let row = "{\"sessionId\":\"x\",\"client\":{\"label\":\"Desk $mark\"}}"
+    let all = std.json.decode<std.json.Value>("[${std.text.repeat("$row,", 100)}$row]") ?? std.json.Value.Null
+    assert (devices_of(all, true) ?? []).len() == 101
 }
 
 test "the official server's command line names its program" {

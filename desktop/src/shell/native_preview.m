@@ -401,6 +401,25 @@ int32_t t3_shell_preview_size(uint64_t tab, uint32_t wide, uint32_t high) {
     }
 }
 
+// Search inside WebKit. Neither the page's scripts nor the agent receive the query.
+int32_t t3_shell_preview_find(uint64_t tab, uint64_t request, const uint8_t *query, uint64_t len, uint32_t backwards) {
+    @autoreleasepool {
+        T3Page *p = page(tab);
+        NSString *text = [[NSString alloc] initWithBytes:query length:len encoding:NSUTF8StringEncoding];
+        if (!p || !text) return 0;
+        if (@available(macOS 11.0, *)) {
+            WKFindConfiguration *config = [WKFindConfiguration new];
+            config.backwards = backwards != 0;
+            config.wraps = YES;
+            [p.view findString:text withConfiguration:config completionHandler:^(WKFindResult *result) {
+                if (len) tell(@{ @"tab": @(tab), @"find": @(request), @"found": @(result.matchFound) });
+            }];
+            return 1;
+        }
+        return 0;
+    }
+}
+
 int32_t t3_shell_preview_do(uint64_t tab, uint32_t what, uint32_t n) {
     @autoreleasepool {
         T3Page *p = page(tab);
@@ -802,7 +821,7 @@ int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, uint32_
         if (acts) p.pressed = now_s();
         // Kept, because its variables hold the elements a snapshot named.
         static WKContentWorld *own;
-        if (!own) own = [WKContentWorld worldWithName:@"t3code"];
+        if (!own) own = [WKContentWorld worldWithName:@"bloodcode"];
         WKContentWorld *world = among ? WKContentWorld.pageWorld : own;
         [p.view callAsyncJavaScript:body arguments:@{} inFrame:nil inContentWorld:world completionHandler:^(id value, NSError *e) {
             NSString *text = nil;

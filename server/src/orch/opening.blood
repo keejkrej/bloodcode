@@ -32,14 +32,13 @@ struct Near {
     items: Vec<Item>
     /// The shown ones, as rows.
     rows: Vec<Row>
-    /// Every shown row of the thread's own, for a look past the window.
-    all: Vec<Row>
 }
 
 /// Where the rows of the newest twelve user turns begin, or of the newest 152 turns of any kind, and
 /// how many rows the newest user turn has.
-fn turn_bounds(own: Vec<Row>) -> (i64, u64) {
+fn turn_bounds(own: Vec<Row>, earlier: Vec<str>) -> (i64, u64) {
     let begun: Map<str, bool> = Map.new()
+    for run in earlier { begun.insert(run.clone(), true) }
     let starts: Vec<u64> = []
     for i in 0..own.len() {
         let row = own[i].clone()
@@ -66,31 +65,34 @@ fn turn_bounds(own: Vec<Row>) -> (i64, u64) {
     (lowest, newest)
 }
 
-fn near_items(local: Local, by_turns: bool) -> Near {
-    let all: Vec<Row> = []
-    for item in local.items { if shown(item, local.runs, local.attempts, local.items) { all.push(item_row(item, "local")) } }
-    let (lowest, newest): (i64, u64) = if by_turns { turn_bounds(all) } else { (0, 0) }
+fn near_items(db: sqlite.Db, id: str, by_turns: bool) -> Near needs { sqlite.Raw } fails { ReadError } {
+    let limit = if by_turns { NEWEST_TURN_ROWS } else { NEWEST_ROWS }
+    let recent = last_items(db, id, limit, .None)?
+    let all = recent.map({ i => item_row(i, "local") })
+    let (lowest, newest): (i64, u64) = if by_turns {
+        turn_bounds(all, if all.len() == limit { begun_before(db, id, all)? } else { [] })
+    } else { (0, 0) }
     let most = if newest >= 1 && newest <= NEWEST_TURN_ROWS - 2 { NEWEST_TURN_ROWS } else { NEWEST_ROWS }
-    let kept: Map<str, bool> = Map.new()
-    let stopped: Vec<str> = []
-    let count: u64 = 0
-    for k in 0..all.len() {
-        let row = all[all.len() - 1 - k].clone()
-        if count == most || row.ordinal < lowest { break }
-        count += 1
-        kept.insert(row.source_item.clone(), true)
-        if row.kind == "run_interrupt_result" && row.run_id is .Some(run) { stopped.push(run.clone()) }
-    }
     let items: Vec<Item> = []
-    for i in 0..local.items.len() {
-        let item = local.items[i].clone()
-        let asked = item.kind == "run_interrupt_request" && item.status != "cancelled" && (if item.run_id is .Some(run) { stopped.contains(run) } else { false })
-        // The newest item counts even while it is hidden, so a message still held keeps its records.
-        if asked || i == local.items.len() - 1 || (kept.lookup(item.id) ?? false) { items.push(item) }
+    for i in 0..recent.len() {
+        if recent.len() - i <= most && recent[i].ordinal >= lowest { items.push(recent[i].clone()) }
     }
-    let shown_rows: Vec<Row> = []
-    for item in items { if shown(item, local.runs, local.attempts, local.items) { shown_rows.push(item_row(item, "local")) } }
-    Near { items, rows: shown_rows, all }
+    // A result can still need an older stop card.
+    let requests = stop_requests(db, id, items.map({ i => item_row(i, "local") }))?
+    for request in requests {
+        if request.status != "cancelled" && !items.any({ i => i.id == request.id }) { items.push(request.clone()) }
+    }
+    if !requests.is_empty() { items.sort_by(item_order) }
+    let shown_rows = items.map({ i => item_row(i, "local") })
+    // The newest item counts even while hidden, so a held message keeps its records.
+    for last in item_headers(db, id, "i.inline_work_output >= 0 ORDER BY i.ordinal DESC, i.turn_item_id DESC LIMIT 1", [])? {
+        if items.is_empty() || items[items.len() - 1].id != last.id { items.push(last.clone()) }
+    }
+    Near { items, rows: shown_rows }
+}
+
+fn item_order(a: Item, b: Item) -> std.Ordering {
+    if a.ordinal != b.ordinal { if a.ordinal < b.ordinal { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) }
 }
 
 /// The rows a window is chosen from: the thread's own, after those it inherited if they matter.
@@ -114,43 +116,60 @@ fn near_rows(db: sqlite.Db, local: Local, near: Near, by_turns: bool) -> Vec<Row
     out
 }
 
-/// The message that began the turn a window is inside of, and whether anything came before it.
-fn leading_prompt(local: Local, near: Near) -> Option<(Row, bool)> {
-    if near.rows.len() == 0 || !(fork_source(local.thread) is .None) || near.rows.any({ r => begins_user_turn(r) }) { return .None }
+/// The message that began the turn a window is inside of, and whether anything came before it. One
+/// larger than [[PROMPT_BYTES]] stays out.
+fn leading_prompt(db: sqlite.Db, thread: J, near: Near) -> Option<(Row, bool)> needs { sqlite.Raw } fails { ReadError } {
+    if near.rows.is_empty() || fork_source(thread).is_some() || near.rows.any({ r => begins_user_turn(r) }) { return .None }
+    let id = thread.str_or("id", "")
     let first = near.rows[0].ordinal
-    let found: Option<u64> = .None
-    let begun: Vec<str> = []
-    let interrupted = false
-    for i in 0..near.all.len() {
-        let row = near.all[i].clone()
-        if row.ordinal > first { break }
-        let first_input = false
-        if (row.kind is "user_message" | "notification") && row.run_id is .Some(run) && !begun.contains(run) {
-            first_input = true
-            begun.push(run.clone())
-        }
-        if row.kind == "user_message" && row.begins_turn {
-            if row.ordinal < first { found = .Some(i); interrupted = false } else { interrupted = true }
-        } else if row.kind == "notification" && first_input { interrupted = true }
-    }
-    let .Some(at) = found else { return .None }
-    let prompt = near.all[at].clone()
-    if interrupted || !prompt.by_user || prompt.body.text().len() > PROMPT_BYTES { return .None }
-    .Some((prompt, at > 0))
+    // A notification starts a turn only as its run's first input. A steer is
+    // also an input, but does not replace the message that started the turn.
+    let clause = """
+        i.turn_item_id = (
+          WITH inputs AS (
+            SELECT i.turn_item_id, i.ordinal, i.run_id, i.type,
+              CASE WHEN i.type = 'user_message' THEN json_extract(i.payload_json, '$$.inputIntent') END AS intent,
+              row_number() OVER (PARTITION BY i.run_id ORDER BY i.ordinal, i.turn_item_id) AS n
+            FROM orchestration_v2_projection_turn_items AS i
+            WHERE i.thread_id = ?1 AND i.type IN ('user_message','notification') AND i.ordinal <= ?2 AND $VISIBLE_ITEM
+          )
+          SELECT turn_item_id FROM inputs
+          WHERE intent IN ('turn_start','queued_turn') OR (type = 'notification' AND run_id IS NOT NULL AND n = 1)
+          ORDER BY ordinal DESC, turn_item_id DESC LIMIT 1)
+        AND length(CAST(i.payload_json AS BLOB)) <= $PROMPT_BYTES
+        """
+    let candidates = item_headers(db, id, clause, [.Int(first)])?
+    let .Some(prompt) = candidates.get_view(0) else { return .None }
+    if !prompt.by_user || prompt.ordinal >= first { return .None }
+    let earlier = rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_turn_items AS i
+        WHERE i.thread_id = ?1 AND i.inline_work_output >= 0 AND (i.ordinal, i.turn_item_id) < (?2, ?3) AND $VISIBLE_ITEM LIMIT 1
+        """, [.Text(id), .Int(prompt.ordinal), .Text(prompt.id.clone())])?
+    let lead = with_bodies(db, [item_row(prompt, "local")])?
+    .Some((lead[0].clone(), !earlier.is_empty()))
 }
 
 /// What a row adds to an opening. The thread's own items are sent twice, as rows and as items.
 fn opening_cost(row: Row, position: u64) -> i64 {
+    if row.body.is_null() { return OPEN_BYTES + 1 }
     let own = if row.visibility == "local" { row.body.text().len() } else { 0 }
     (row_json(row, position).text().len() + own).to_i64()
 }
 
 struct Window { rows: Vec<Row>, rest: Rest }
 
+/// The oldest row an opening can come to, whatever the rows weigh. Those before it need no bodies.
+fn opening_reach(rows: Vec<Row>) -> u64 {
+    let any = opening_policy(OPEN_BYTES)
+    any.trims = 0
+    pick(rows, rows.len(), any, [], Before { runs: [] }).first
+}
+
 /// Chooses the rows an opening shows. `room` is what the records around them leave.
 fn choose_window(rows: Vec<Row>, room: i64, prompt: Option<(Row, bool)>, sequence: i64) -> Window {
     let costs: Vec<i64> = []
-    for i in 0..rows.len() { costs.push(opening_cost(rows[i], i)) }
+    let reach = opening_reach(rows)
+    for i in 0..rows.len() { costs.push(if i < reach { 0 } else { opening_cost(rows[i], i) }) }
     let none = Before { runs: [] }
     let picked = pick(rows, rows.len(), opening_policy(room), costs, none)
     let lead: Option<(Row, bool)> = .None
@@ -225,17 +244,17 @@ fn kept_handoffs(handoffs: Vec<J>, named: Vec<str>) -> Kept {
 }
 
 /// Cuts `out`, a projection with all records around `near`, to what an opening may hold.
-fn cut_to_window(mut out: J, near: Near, rows: Vec<Row>, cards: Vec<Item>, prompt: Option<(Row, bool)>, messages: Vec<Spoken>, sequence: i64) -> Rest {
+fn cut_to_window(db: sqlite.Db, mut out: J, near: Near, rows: Vec<Row>, requests: Vec<Item>, cards: Vec<Item>,
+    prompt: Option<(Row, bool)>, cohort: Cohort, prune: bool, sequence: i64) -> Rest needs { sqlite.Raw } fails { ReadError } {
     let plans = members(out, "plans")
     let handoffs = members(out, "contextHandoffs")
     let runs = members(out, "runs")
     let active_plans = kept_plans(plans, runs, []).active
     let active_handoffs = kept_handoffs(handoffs, []).active
     // Requests keep their card however old it is: a client reads the question from it.
-    let needed: Vec<Item> = []
-    for item in near.items { if item.kind == "run_interrupt_request" || cards.any({ c => c.id == item.id }) { needed.push(item.clone()) } }
+    let needed = requests.clone()
     for item in cards { if !needed.any({ n => n.id == item.id }) { needed.push(item.clone()) } }
-    needed.sort_by({ a, b => if a.ordinal != b.ordinal { if a.ordinal < b.ordinal { .Less } else { .Greater } } else { std.text.cmp(a.id, b.id) } })
+    needed.sort_by(item_order)
     let reserve = total_bytes(needed.map({ n => n.body.clone() }))
     out.set("plans", .Arr(active_plans))
     out.set("contextHandoffs", .Arr(active_handoffs))
@@ -249,33 +268,14 @@ fn cut_to_window(mut out: J, near: Near, rows: Vec<Row>, cards: Vec<Item>, promp
     for n in needed { if !items.any({ i => i.source_item == n.id }) { items.push(item_row(n, "local")) } }
     let named_plans: Vec<str> = []
     let named_handoffs: Vec<str> = []
-    let named_messages: Map<str, bool> = Map.new()
     for row in items {
         if row.kind is "proposed_plan" | "todo_list" { named_plans.push(J.stored(row.body.text()).str_or("planId", "")) }
         if row.kind == "handoff" { named_handoffs.push(J.stored(row.body.text()).str_or("contextHandoffId", "")) }
-        if row.message_id != "" { named_messages.insert(row.message_id.clone(), true) }
     }
     out.set("plans", .Arr(kept_plans(plans, runs, named_plans).all))
     out.set("contextHandoffs", .Arr(kept_handoffs(handoffs, named_handoffs).all))
-    let live: Map<str, bool> = Map.new()
-    let newest: Option<J> = .None
-    for run in runs {
-        if run.str_or("status", "") is "queued" | "preparing" | "starting" | "running" | "waiting" {
-            live.insert(run.str_or("id", ""), true)
-            named_messages.insert(run.str_or("userMessageId", ""), true)
-        }
-        let later = if newest is .Some(n) { (run.int_at("ordinal") ?? 0) > (n.int_at("ordinal") ?? 0) } else { true }
-        if later { newest = .Some(run.clone()) }
-    }
-    if newest is .Some(run) {
-        live.insert(run.str_or("id", ""), true)
-        named_messages.insert(run.str_or("userMessageId", ""), true)
-    }
-    let kept_messages: Vec<J> = []
-    for m in messages {
-        if m.always || (named_messages.lookup(m.id) ?? false) || (live.lookup(m.run_id) ?? false) { kept_messages.push(m.body.clone()) }
-    }
-    out.set("messages", .Arr(kept_messages))
+    let messages = window_messages(db, out, items, runs, cohort, prune)?
+    out.set("messages", .Arr(messages))
     out.set("turnItems", .Arr(items.map({ i => i.body.clone() })))
     let visible: Vec<J> = []
     for row in window.rows { visible.push(row_json(row, visible.len())) }

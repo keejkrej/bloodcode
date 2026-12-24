@@ -12,7 +12,7 @@ case "${1:-simulator}" in
 esac
 OUT=out/mobile/ios LIB="$OUT/$SDK"
 mkdir -p "$LIB" "$OUT/include"
-blood build mobile --emit staticlib --target $TARGET -o "$LIB/libt3mobile.a" --db ".blood/$SDK"
+blood build mobile --emit staticlib --target $TARGET -o "$LIB/libt3mobile.a" --db "${BLOOD_DB:-.blood/$SDK}"
 
 # The renderer comes from the UI library, at the version package.lock names.
 UI=".blood/pkgs/$(python3 -I -c '

@@ -1,0 +1,170 @@
+/// How another machine is reached: which addresses may get a key, and which of them answers.
+namespace t3.peers
+
+/// Plain HTTP is allowed here because [[peer_origin]] has decided before where it may go.
+pub const PEER_NET: httpd.ClientFetchConfig = httpd.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+const LIST_WAIT_MS: i64 = 3_000
+const NEAR_WAIT_MS: i64 = 3_000
+const FAR_WAIT_MS: i64 = 10_000
+const PROBE_BYTES: u64 = 262_144
+
+/// The name or number in `https://host:port`, as compared.
+fn host_of(origin: str) -> str {
+    let at = std.text.find(origin, "://") ?? return ""
+    let rest = origin[at + 3..].clone()
+    let host = if rest.starts_with("[") { rest[1..std.text.find(rest, "]") ?? rest.len()].clone() } else { rest[0u64..std.text.find(rest, ":") ?? rest.len()].clone() }
+    while host.ends_with(".") { let (n, was) = (host.len() - 1, host.clone()); host = was[0u64..n].clone() }
+    std.text.ascii_lower_str(host)
+}
+
+fn is_loopback(host: str) -> bool { host == "localhost" || host == "::1" || (host.starts_with("127.") && (try std.sys.Ipv4Addr.parse(host)) is .Ok(_)) }
+
+/// An address suggested for another machine must not point back here. Keep this check separate
+/// from the smaller set of explicit addresses allowed to carry a code over plain HTTP.
+fn points_here(host: str) -> bool {
+    if is_loopback(host) || host.ends_with(".localhost") || host == "0.0.0.0" { return true }
+    let ip = (try std.sys.Ipv6Addr.parse_bytes(std.bytes.of_str(host))).ok() ?? return false
+    if ip.hi != 0 { return false }
+    if ip.lo <= 1 { return true }
+    let prefix = ip.lo >> 32
+    let v4 = ip.lo & 0xFFFF_FFFF
+    (prefix == 0 || prefix == 0xFFFF) && (v4 == 0 || (v4 >> 24) == 127)
+}
+
+/// Names and addresses that only Tailscale gives out. Its shared 100.64 range alone proves nothing.
+fn is_tailnet(host: str) -> bool { host.ends_with(".ts.net") || host.starts_with("fd7a:115c:a1e0:") }
+
+/// The base of an address a pairing code and then a key may go to. Plain HTTP only where the network
+/// already encrypts: on this machine, or in a tailnet.
+fn peer_origin(url: str) -> str fails { LinkError } {
+    // Never the address as given: it may hold a password.
+    let bad = because("unreachable", "That address is not an http or https address.")
+    let origin = (std.url.parse(url.trim()) catch { _ => fail bad }).origin()
+    if origin.starts_with("https://") { return origin }
+    if !origin.starts_with("http://") { fail bad }
+    let host = host_of(origin)
+    if !is_loopback(host) && !is_tailnet(host) { fail because("unreachable", "$origin is plain http, which would send the link's credentials unencrypted. Use its https address, or its Tailscale address.") }
+    origin
+}
+
+/// How long the first answer of a machine may take. One that wakes up behind a tunnel needs longer.
+fn patience(origin: str) -> i64 { if is_loopback(host_of(origin)) { NEAR_WAIT_MS } else { FAR_WAIT_MS } }
+
+fn waits(total_ms: i64) -> httpd.ClientTimeout {
+    let ms = std.num.max(total_ms, 1).to_u64()
+    httpd.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: ms, idle_ms: ms }
+}
+
+fn lossy(bytes: [u8]) -> str { (try std.bytes.to_str(bytes)).ok() ?? "" }
+
+/// The usual name of a failed connection's cause.
+fn code_of(detail: str) -> Option<str> {
+    let d = std.text.ascii_lower_str(detail.clone())
+    for (word, code) in [("refused", "ECONNREFUSED"), ("reset", "ECONNRESET"), ("netunreach", "ENETUNREACH"), ("network", "ENETUNREACH"), ("hostunreach", "EHOSTUNREACH"), ("host", "EHOSTUNREACH"), ("timed", "ETIMEDOUT"), ("timeout", "ETIMEDOUT")] { if d.contains(word) { return .Some(code.clone()) } }
+    .None
+}
+
+fn certificate_code(kind: httpd.TlsErrorKind) -> Option<str> {
+    match kind { .UnknownCa => .Some("UNABLE_TO_VERIFY_LEAF_SIGNATURE"), .HostnameMismatch => .Some("ERR_TLS_CERT_ALTNAME_INVALID"), .Expired => .Some("CERT_HAS_EXPIRED"), .BadCert => .Some("CERT_REJECTED"), _ => .None }
+}
+
+fn away(origin: str, why: str) -> LinkError { because("unreachable", "$origin $why") }
+
+/// Why an address did not answer. `lasting`: asking again cannot help.
+fn silent(origin: str, e: httpd.ClientError, limit_ms: i64) -> (LinkError, bool) {
+    match e {
+        .Response { .. } => (not_t3(origin), false)
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => (away(origin, "did not answer within ${limit_ms / 1000} seconds."), false)
+            .Tls { kind: tls, .. } => if certificate_code(tls) is .Some(code) { (away(origin, "presented a certificate this machine rejected ($code)."), true) } else { (away(origin, "did not answer."), false) }
+            .Dns { .. } => (away(origin, "did not answer (ENOTFOUND)."), false)
+            .Connect { detail } | .Transport { detail } | .BodyRead { detail } => (away(origin, if code_of(detail) is .Some(code) { "did not answer ($code)." } else { "did not answer." }), false)
+            _ => (away(origin, "did not answer."), false)
+        }
+    }
+}
+
+fn not_t3(origin: str) -> LinkError { because("not_a_t3_environment", "$origin answered, but not as a T3 Code environment this version understands.") }
+
+/// What a machine's description says, or `None` when it is no such thing.
+fn read_peer(body: str) -> Option<Peer> {
+    let v = t3.orch.J.parse(body) ?? return .None
+    let can: Vec<str> = []
+    if v.get("capabilities") is .Some(all) { if all is .Obj(ms) { for m in ms { if m.value is .Bool(true) { can.push(m.key.clone()) } } } else { return .None } } else { return .None }
+    let environment = v.str_at("environmentId") ?? return .None
+    let label = v.str_at("label") ?? return .None
+    if environment.trim().is_empty() || label.trim().is_empty() || !t3.auth.valid_link_name(environment) || !t3.auth.valid_link_name(label) { return .None }
+    .Some(Peer { environment, label, can })
+}
+
+/// The machine that answers at an address. A connection that drops once gets a second try, within
+/// the same time.
+fn probe(origin: str, limit_ms: i64) -> Peer needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    let end = t3.config.now_ms() + limit_ms
+    let again = true
+    loop {
+        let left = end - t3.config.now_ms()
+        if left <= 0 { fail because("unreachable", "$origin did not answer within ${limit_ms / 1000} seconds.") }
+        let ask = httpd.ClientRequest.get("$origin/.well-known/t3/environment").with_timeout(waits(left)).with_max_response_bytes(PROBE_BYTES).with_header("accept", "application/json") catch { _ => fail not_t3(origin) }
+        let why = match (try httpd.Client.execute(ask)) {
+            .Ok(r) => {
+                if r.status == 200 { if read_peer(lossy(r.bytes())) is .Some(found) { return found } }
+                not_t3(origin)
+            }
+            .Err(e) => { let (said, lasting) = silent(origin, e, limit_ms); if lasting { fail said }; said }
+        }
+        if !again { fail why }
+        again = false
+        std.tasks.sleep(std.time.Duration { ns: 1_000_000_000 }) catch { _ => fail why }
+    }
+}
+
+/// The first of a link's addresses that answers as its machine. They are asked together, so one that
+/// stays silent does not hold up the others.
+fn first_answer(urls: [str], environment: str, limit_ms: Option<i64>) -> (str, Peer) needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    if urls.len() == 0 { fail because("unreachable", "") }
+    if urls.len() == 1 {
+        let peer = probe(urls[0], limit_ms ?? patience(urls[0]))?
+        // An address can change hands after linking.
+        if peer.environment != environment { fail because("unreachable", "") }
+        return (urls[0].clone(), peer)
+    }
+    race_ok { other_answer(urls[0..1], environment, limit_ms)?, other_answer(urls[1..], environment, limit_ms)? }
+}
+
+/// A function that forks itself does not link, so it goes through this one.
+fn other_answer(urls: [str], environment: str, limit_ms: Option<i64>) -> (str, Peer) needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } { first_answer(urls, environment, limit_ms)? }
+
+fn ok(url: str) -> str { match (try peer_origin(url)) { .Ok(o) => o, .Err(e) => e.message.clone() } }
+
+test "a key travels only encrypted, or inside this machine" {
+    assert ok("https://Desk.example.com/pair?x=1#token=ABC") == "https://desk.example.com"
+    assert ok("http://127.0.0.1:3780/") == "http://127.0.0.1:3780"
+    assert ok("http://desk.tail1234.ts.net:3773") == "http://desk.tail1234.ts.net:3773"
+    assert ok("http://[fd7a:115c:a1e0::1]:3773") == "http://[fd7a:115c:a1e0::1]:3773"
+    for bad in ["http://192.168.1.4:3773", "http://100.100.1.1:3773", "http://127.evil.example", "http://desk.ts.net.evil.example", "http://localhost.evil.example"] { assert ok(bad).contains("is plain http, which would send the link's credentials unencrypted") }
+    for bad in ["ftp://desk", "desk", "file:///etc/passwd", ""] { assert ok(bad) == "That address is not an http or https address." }
+    assert !ok("http://jane:secret@192.168.1.4").contains("secret")
+}
+
+test "a suggested address for another machine cannot point back here" {
+    for host in ["localhost", "two.localhost", "127.0.0.2", "0.0.0.0", "[::1]", "[::]", "[0:0:0:0:0:0:0:1]", "[::ffff:127.0.0.1]", "[::ffff:7f00:1]"] {
+        assert points_here(host_of("https://$host:3773"))
+    }
+    for host in ["two.localhost", "0.0.0.0", "[::]", "[::ffff:127.0.0.1]"] {
+        assert (try peer_origin("http://$host:3773")) is .Err(_)
+    }
+    for host in ["localhost.example", "desk.example", "192.168.0.1", "fd7a:115c:a1e0::1", "::ffff:192.168.1.1"] { assert !points_here(host) }
+}
+
+test "only a machine's own description counts as an answer" {
+    assert read_peer(r#"{"environmentId":"e1","label":"Line\nbreak","capabilities":{}}"#) is .None
+    let long = ""
+    for _ in 0..513 { long.push("x") }
+    assert !t3.auth.valid_link_name(long)
+    assert read_peer(r#"{"environmentId":"e1","label":"Desk","capabilities":{"linkFence":true,"mcpModeLimitHeader":true,"peerLinks":true}}"#) is .Some(p) && p.holds_limits() && p.can.len() == 3
+    assert read_peer(r#"{"environmentId":"e1","label":"Desk","capabilities":{"linkFence":true,"mcpModeLimitHeader":true,"peerLinks":false}}"#) is .Some(p) && !p.holds_limits()
+    assert read_peer(r#"{"environmentId":"e1","label":"Desk","capabilities":{"linkFence":true}}"#) is .Some(p) && !p.holds_limits()
+    for bad in ["", "<html>", "{}", r#"{"environmentId":"","label":"x","capabilities":{}}"#, r#"{"environmentId":"e1","label":"x"}"#] { assert read_peer(bad) is .None }
+}

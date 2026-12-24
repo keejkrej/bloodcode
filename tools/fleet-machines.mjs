@@ -8,6 +8,20 @@ import path from "node:path";
 import tls from "node:tls";
 import { pause, until } from "./test-server.mjs";
 
+// Keep one-use credentials out of argv and the probe's progress log.
+export function startProbe(probe, program, home, port, steps, cwd, env) {
+  const lines = [];
+  const commands = steps.map((step) => {
+    if (!step.startsWith("pair:")) return step;
+    if (/[\r\n]/.test(step) || Buffer.byteLength(step) > 8192) throw new Error("Invalid pairing step");
+    lines.push(step.slice(5) + "\n");
+    return "pair-stdin";
+  });
+  const child = spawn(probe, [program, home, port, ...commands], { cwd, env, stdio: ["pipe", "ignore", "pipe"] });
+  child.stdin.end(lines.join(""));
+  return child;
+}
+
 export function fleet(root) {
   const agent = path.resolve(import.meta.dirname, "../desktop/src/shell/stand_in_claude.mjs");
   if (!fs.existsSync(agent)) throw new Error("the stand-in is missing");
@@ -17,7 +31,7 @@ export function fleet(root) {
   const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR"];
   const environment = (home) => ({
     ...Object.fromEntries(passed.filter((n) => process.env[n]).map((n) => [n, process.env[n]])),
-    DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_HOME: home, BLOODCODE_HOME: home,
+    HOME: root, DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_HOME: home, BLOODCODE_HOME: home,
   });
   const homeOf = (name, more = {}) => {
     const home = path.join(root, name);
@@ -146,5 +160,37 @@ export function fleet(root) {
     t.close = () => { t.cut(); t.server.close(); };
     return t;
   }
-  return { agent, children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
+  /** Passes everything on to `port` like a line of `mbit` megabits a second each way, on which every
+   *  byte takes `ms` to arrive. `bytes` counts what came back through it. */
+  async function slow(listen, port, ms, mbit) {
+    const line = { bytes: 0, sockets: new Set() }, perMs = mbit * 125, free = { up: 0, down: 0 };
+    // One line for all: what is sent waits until everything before it has gone through.
+    const pass = (way, from, to) => {
+      let held = 0;
+      from.on("data", (d) => {
+        const now = performance.now(), start = Math.max(now, free[way]);
+        free[way] = start + d.length / perMs;
+        if (way === "down") line.bytes += d.length;
+        held += d.length;
+        if (held > 262144) from.pause();
+        setTimeout(() => { held -= d.length; if (held <= 262144) from.resume(); if (!to.destroyed && !to.twin.silent) to.write(d); }, free[way] + ms - now);
+      });
+      from.on("end", () => setTimeout(() => to.end(), Math.max(0, free[way] + ms - performance.now()) + 1));
+    };
+    line.server = net.createServer((from) => {
+      const to = net.connect(port, "127.0.0.1");
+      from.setNoDelay(true); to.setNoDelay(true);
+      line.sockets.add(from);
+      to.twin = from; from.twin = from;
+      pass("up", from, to); pass("down", to, from);
+      for (const s of [from, to]) { s.on("error", () => {}); s.on("close", () => { line.sockets.delete(from); setTimeout(() => { from.destroy(); to.destroy(); }, ms * 2 + 2000); }); }
+    });
+    await new Promise((done) => line.server.listen(listen, "127.0.0.1", done));
+    // The network under them is another one now: what is open goes silent without a word.
+    line.hush = () => { for (const s of line.sockets) s.silent = true; };
+    line.cut = () => line.sockets.forEach((s) => s.destroy());
+    line.close = () => { line.cut(); line.server.close(); };
+    return line;
+  }
+  return { slow, agent, children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
 }

@@ -1,0 +1,264 @@
+/// The MCP servers a session gets from T3 Code: how each agent is told of them, and what becomes of
+/// one that does not start. Their configuration holds secrets, so it is sent over standard input and
+/// never becomes an argument, a log line or part of a message.
+namespace t3.provider
+
+/// How a server of an agent is doing.
+@derive(Eq, Show)
+pub enum ServerState {
+    Ready
+    Failed
+    /// It answered that somebody has to sign in first.
+    SignIn
+    /// It did not answer in time.
+    Slow
+    /// One or more credentials declared in the settings could not be read.
+    MissingCredential
+    /// It was not given to the agent, because these environment variables are not set.
+    Unset { names: str }
+}
+
+/// Servers under these names are not reported: T3 Code's own, and what comes with a Claude account.
+fn is_own_name(name: str) -> bool { name == "t3-code" || name == "t3-code-direct" || name.starts_with("claude.ai ") }
+
+fn is_command(s: t3.config.AgentServer) -> bool { t3.provider.js.text(s.transport, "type") == "stdio" }
+
+/// Variables or headers as an object. The last of two with one name counts.
+fn named_values(list: Vec<std.json.Value>, more: Vec<(str, str)> = []) -> str {
+    let all: std.OrderedMap<str, str> = std.OrderedMap.new()
+    for v in list { all.insert(t3.provider.js.text(v, "name"), t3.provider.js.text(v, "value")) }
+    for (name, value) in more { all.insert(name.clone(), value.clone()) }
+    let o = t3.provider.js.Obj.new()
+    all.for_each { name, value => o.text(name, value) }
+    o.done()
+}
+
+/// An MCP child belongs to this thread, even when the server itself was started in another agent.
+fn command_env(s: t3.config.AgentServer, thread: str) -> str {
+    let own = t3.provider.js.list(s.transport, "env").filter({ v => !agent_mark(t3.provider.js.text(v, "name")) })
+    named_values(own, [("BLOODCODE_THREAD_ID", thread.clone()), (SERVER_MARK, "1")])
+}
+
+fn claude_server(s: t3.config.AgentServer, thread: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    if is_command(s) {
+        o.text("type", "stdio")
+        o.text("command", t3.provider.js.text(s.transport, "command"))
+        o.raw("args", t3.provider.js.raw(s.transport, "args", "[]"))
+        o.raw("env", command_env(s, thread))
+        return o.done()
+    }
+    o.text("type", "http")
+    o.text("url", t3.provider.js.text(s.transport, "url"))
+    o.raw("headers", named_values(t3.provider.js.list(s.transport, "headers")))
+    let auth = t3.provider.js.sub(s.transport, "oauth")
+    if !auth.is_null() { o.raw("oauth", oauth_client(auth, "clientId", "clientSecret")) }
+    o.done()
+}
+
+fn oauth_client(auth: std.json.Value, id: str, secret: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text(id, t3.provider.js.text(auth, "clientId"))
+    let value = t3.provider.js.text(t3.provider.js.sub(auth, "clientSecret"), "value")
+    if !value.is_empty() { o.text(secret, value) }
+    o.done()
+}
+
+/// Marks what an MCP server starts, so that a port it listens on is not taken for the agent's work.
+const SERVER_MARK: str = "BLOODCODE_MCP_SERVER"
+
+/// Codex gives command servers almost none of its own environment, so they are told the thread here.
+fn codex_server(s: t3.config.AgentServer, thread: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    if is_command(s) {
+        o.text("command", t3.provider.js.text(s.transport, "command"))
+        o.raw("args", t3.provider.js.raw(s.transport, "args", "[]"))
+        o.raw("env", command_env(s, thread))
+        return o.done()
+    }
+    o.text("url", t3.provider.js.text(s.transport, "url"))
+    o.raw("http_headers", named_values(t3.provider.js.list(s.transport, "headers")))
+    let auth = t3.provider.js.sub(s.transport, "oauth")
+    if !auth.is_null() { o.raw("oauth", oauth_client(auth, "client_id", "client_secret")) }
+    o.done()
+}
+
+/// Adds what was switched off to the settings in Claude Code's arguments; names are no secrets. Only
+/// the last `--settings` counts. One that names a file stays as it is: its content may be secret.
+fn switch_off_for_claude(mut args: Vec<str>, tools: t3.config.AgentTools) {
+    if tools.skills_off.is_empty() && tools.own_off.is_empty() { return }
+    let at: Option<u64> = .None
+    let joined = false
+    for i in 0..args.len() {
+        if args[i] == "--" { break }
+        if args[i] == "--settings" && i + 1 < args.len() { at = .Some(i + 1); joined = false }
+        if args[i].starts_with("--settings=") { at = .Some(i); joined = true }
+    }
+    let value = if at is .Some(i) { if joined { t3.vcs.own(args[i][11..args[i].len()]) } else { args[i].clone() } } else { "" }
+    let parsed: Option<std.json.Value> = if value.trim().starts_with("{") { t3.provider.js.parse(t3.config.relax(value)) } else { .None }
+    let .Some(settings) = parsed else {
+        // A settings file cannot be safely copied into argv. When a credential is missing,
+        // keep Claude from silently starting a namesake from its own configuration.
+        if !tools.unavailable.is_empty() && !args.contains("--strict-mcp-config") {
+            let strict: Vec<str> = ["--strict-mcp-config"]
+            strict.append_cloned(args)
+            args = strict
+        }
+        return
+    }
+    let i = at ?? return
+    let skills = t3.provider.js.sub(settings, "skillOverrides")
+    if !t3.config.is_object(skills) { skills = std.json.object().finish() }
+    for name in tools.skills_off { skills = t3.config.with(skills, name, t3.config.string("off")) }
+    if !tools.skills_off.is_empty() { settings = t3.config.with(settings, "skillOverrides", skills) }
+    let denied = t3.provider.js.list(settings, "deniedMcpServers")
+    for name in tools.own_off { denied.push(t3.config.with(std.json.object().finish(), "serverName", t3.config.string(name))) }
+    if !tools.own_off.is_empty() { settings = t3.config.with(settings, "deniedMcpServers", t3.config.list_of(denied)) }
+    args[i] = "${if joined { "--settings=" } else { "" }}${t3.config.text_of(settings)}"
+}
+
+/// What the thread says about a server that is missing there. An agent's own words about it can hold
+/// a secret, so they are never passed on.
+fn server_notice(name: str, state: ServerState) -> str {
+    let why = match state {
+        .Ready => return ""
+        .Failed => "could not be started or reached"
+        .SignIn => "asks for a sign-in, which this server cannot do yet"
+        .Slow => "did not answer in time, and new sessions go without it for 15 minutes"
+        .MissingCredential => "is unavailable because a saved credential could not be read. Restore it in settings and try again"
+        .Unset { names } => "was left out, because $names is not set"
+    }
+    "The MCP server \"$name\" $why. Its tools are missing in this session."
+}
+
+/// How long a server that did not answer is left out of new sessions, each of which it would hold up
+/// by half a minute.
+const STALLED_MS: u64 = 900000
+
+/// Servers that did not start, for every thread and client. Kept in memory only.
+pub struct ServerBoard { priv known: std.sync.Shared<std.sync.Mutex<Board>> }
+
+struct Board {
+    rows: Vec<ServerRow> = []
+    /// What each thread was told of a server, so that it hears it once until the server recovers.
+    told: Map<str, str>
+    /// Until when a server is left out, by instance and configuration.
+    stalled: Map<str, u64>
+    revision: u64 = 0
+}
+
+/// `threads` are the ones that miss the server, and whether each still has the process that said so.
+/// `entry` is how the server stood in the settings then.
+struct ServerRow { instance: str, name: str, defined_by: str, project: Option<str>, entry: str, can_disable: bool, threads: Vec<(str, bool)> }
+
+/// Who says something about a server, and whose server it is.
+struct ServerReport { thread: str, instance: str, name: str, defined_by: str, project: Option<str>, entry: str = "", can_disable: bool = true }
+
+pub fn ServerBoard.new() -> ServerBoard { ServerBoard { known: std.sync.Shared.new_mutex(Board { told: Map.new(), stalled: Map.new() }) } }
+pub fn ServerBoard.share(b: ServerBoard) -> ServerBoard { ServerBoard { known: b.known.share() } }
+pub fn ServerBoard.release(move b: ServerBoard) {
+    let ServerBoard { known } = move b
+    known.release_mutex()
+}
+
+pub fn ServerBoard.revision(b: ServerBoard) -> u64 { b.known.with_mutex({ mut k => k.revision }) }
+
+/// Notes how a server does. Returns whether the thread has not been told that yet.
+fn ServerBoard.report(b: ServerBoard, r: ServerReport, state: ServerState) -> bool {
+    b.known.with_mutex({ mut k =>
+        let key = "${r.thread}\n${r.name}"
+        let at = k.rows.len()
+        for i in 0..k.rows.len() { if k.rows[i].instance == r.instance && k.rows[i].name == r.name && k.rows[i].defined_by == r.defined_by && k.rows[i].project == r.project { at = i } }
+        let fresh = false
+        if state == .Ready {
+            k.told.remove(key)
+            if at < k.rows.len() {
+                // It works here, so a thread whose process is gone waits for it no longer either.
+                let left = k.rows[at].threads.filter({ t => t.1 && t.0 != r.thread })
+                if left.is_empty() { let _ = try k.rows.remove(at); k.revision += 1 } else { k.rows[at].threads = left }
+            }
+        } else {
+            fresh = k.told.lookup(key) != .Some("$state")
+            k.told.insert(key, "$state")
+            if at == k.rows.len() {
+                k.rows.push(ServerRow { instance: r.instance.clone(), name: r.name.clone(), defined_by: r.defined_by.clone(), project: r.project.clone(), entry: r.entry.clone(), can_disable: r.can_disable, threads: [] })
+                k.revision += 1
+            }
+            k.rows[at].entry = r.entry.clone()
+            let threads = k.rows[at].threads.filter({ t => t.0 != r.thread })
+            threads.push((r.thread.clone(), true))
+            k.rows[at].threads = threads
+        }
+        fresh
+    })
+}
+
+/// The thread's process is gone. What it missed stays listed until somebody knows better.
+fn ServerBoard.left(b: ServerBoard, thread: str) {
+    b.known.with_mutex({ mut k => for i in 0..k.rows.len() { k.rows[i].threads = k.rows[i].threads.map({ t => (t.0.clone(), t.1 && t.0 != thread) }) } })
+}
+
+/// Drops the servers that were changed, removed or switched off since: they would never report again.
+fn ServerBoard.follow(b: ServerBoard, settings: std.json.Value) {
+    b.known.with_mutex({ mut k =>
+        let before = k.rows.len()
+        k.rows.retain(|r| if r.defined_by == "agent" { !t3.config.is_own_server_off(settings, r.name) } else { t3.config.server_entry(settings, r.project, r.name) == r.entry })
+        if k.rows.len() != before { k.revision += 1 }
+    })
+}
+
+/// `mcpStartupFailures` of an instance, or nothing.
+fn ServerBoard.failures(b: ServerBoard, instance: str) -> Option<str> {
+    let rows = b.known.with_mutex({ mut k => k.rows.filter({ r => r.instance == instance }) })
+    if rows.is_empty() { return .None }
+    let out: Vec<str> = []
+    for r in rows {
+        let o = t3.provider.js.Obj.new()
+        o.text("name", r.name)
+        o.flag("canDisable", r.can_disable)
+        o.text("definedBy", r.defined_by)
+        if r.project is .Some(id) { o.text("projectId", id) } else { o.raw("projectId", "null") }
+        out.push(o.done())
+    }
+    .Some(t3.provider.js.array(out))
+}
+
+fn stall_key(instance: str, s: t3.config.AgentServer) -> str { "$instance\n${s.name}\n${s.transport.encode()}" }
+
+fn ServerBoard.stall(b: ServerBoard, key: str, ms: u64) { b.known.with_mutex({ mut k => k.stalled.insert(key.clone(), ms + STALLED_MS) }) }
+
+/// It answered after all.
+fn ServerBoard.unstall(b: ServerBoard, key: str) { b.known.with_mutex({ mut k => let _ = k.stalled.remove(key) }) }
+
+fn ServerBoard.is_stalled(b: ServerBoard, key: str, ms: u64) -> bool {
+    b.known.with_mutex({ mut k =>
+        let until = k.stalled.lookup(key) ?? 0
+        if until != 0 && until <= ms { k.stalled.remove(key) }
+        until > ms
+    })
+}
+
+/// What the user's login shell says of `names`, for a server that was started without them. It is
+/// asked each time, so a token that changed in the profile reaches the next session.
+fn shell_variables(names: Vec<str>, preferred: str) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Fs } {
+    let out: Vec<(str, str)> = []
+    if names.is_empty() || t3.platform.is_windows() { return out }
+    let shells = t3.platform.login_shells(preferred)
+    if shells.is_empty() { return out }
+    let script = ""
+    // They are letters, digits and underscores only. An unset one prints no end mark.
+    for name in names { script.push("printf '%s' __T3_${name}_START__; printenv $name && printf '%s' __T3_${name}_END__; ") }
+    script.push("printf '%s' $LAST_MARK")
+    let (said, _) = say_in_session(shells[0], script, 5_000_000_000)
+    for name in names {
+        let begun = said.split("__T3_${name}_START__")
+        if begun.len() < 2 { continue }
+        let parts = begun[1].split("__T3_${name}_END__")
+        if parts.len() < 2 { continue }
+        // `printenv` ends its answer with a line break.
+        let value = t3.vcs.own(parts[0])
+        if value.ends_with("\n") { value = t3.vcs.own(value[0..value.len() - 1]) }
+        out.push((name.clone(), value))
+    }
+    out
+}
