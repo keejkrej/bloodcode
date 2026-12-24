@@ -1,5 +1,6 @@
 // Delegated work: agents with threads of their own, given out through T3's own tools by the
 // stand-in of server/src/tools/check: STEPS=…/steps_agents.mjs. Its turns do what their prompt says.
+import { execFileSync } from "node:child_process"
 import { chmodSync, mkdirSync, writeFileSync } from "node:fs"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
@@ -23,6 +24,13 @@ export default async (t) => {
     await press("Message")
     for (let i = 0; i < lines.length; i++) { if (i) await key("Enter", 1); await type(lines[i]); await sleep(60) }
     await key("Enter")
+  }
+  // The server tells an agent in a turn of its own that work it gave away has ended. A message that
+  // joins such a turn in its last milliseconds is worked on after the turn, and the agent's tools
+  // are refused then (`parent_not_active`). That is the server's to fix; the client is checked here.
+  const quiet = async () => {
+    const busy = () => +execFileSync("/usr/bin/sqlite3", ["-readonly", join(t.home, "userdata/statev2.sqlite"), "SELECT COUNT(*) FROM orchestration_v2_projection_runs WHERE json_extract(payload_json, '$.status') IN ('queued', 'preparing', 'starting', 'running')"], { encoding: "utf8" })
+    for (let i = 0, n = 0; i < 200 && n < 10; i++) { n = busy() ? 0 : n + 1; await sleep(100) }
   }
   const give = (title, task) => `CALL delegate_task ${JSON.stringify({ title, task })}`
 
@@ -54,12 +62,14 @@ export default async (t) => {
   go("two")
   say(await reads(/Swept/), "which leaves the first thread at work")
 
+  await quiet()
   await send(`CALL create_threads ${JSON.stringify({ threads: [{ title: "Errand", prompt: "SAY The errand is done" }] })}`, "SAY Sent")
   say(await wait(/^Open chat: Created thread/, { ms: 20000 }), "a thread that an agent made is told"); await shot("made")
   await press(/^Open chat: Created thread/)
   say(await reads(/The +errand +is +done/), "and opens")
   await press("Back", "button")
 
+  await quiet()
   await send(`CALL t3_thread_launch ${JSON.stringify({ title: "Trip", message: "SAY Back from the trip", notifyOnCompletion: true })}`, "SAY Off")
   say(await wait("Open: Launched thread completed", { ms: 20000 }), "so is the end of one that an agent waits for"); await shot("told")
   await press("Open: Launched thread completed")

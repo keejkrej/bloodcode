@@ -34,7 +34,7 @@ t3 connect status
   `t3 connect` or `t3 up` and for machines linked in the app.
 - **What was never tried:** the background service under the real launchd or systemd, and the real T3 Connect.
   The rehearsal used a stand-in for `launchctl`. The official `t3 service` commands were read, not run.
-- **What is missing:** see [status/server.md](status/server.md#missing). Agents do not get your MCP servers yet, for example, and
+- **What is missing:** see [status/server.md](status/server.md#missing). You cannot sign in to MCP servers yet, for example, and
   tasks started by webhooks do not run. If you need something from there every day, wait.
 - **It deletes old records**, almost the same as the official T3 does: see [below](#what-a-started-server-deletes).
 - **The risk of its cryptography:** see the top of [status/connect.md](status/connect.md).

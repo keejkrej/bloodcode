@@ -3,12 +3,14 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fleet } from "./fleet-machines.mjs";
+import { relay } from "./stand-in-relay.mjs";
 import { check, finish, pause, running, until } from "./test-server.mjs";
 
 const [probe, ours, official, first, part, pair = "official-official"] = process.argv.slice(2);
@@ -16,13 +18,13 @@ const [probe, ours, official, first, part, pair = "official-official"] = process
 const [via, to] = pair.split("-").map((n) => (n === "ours" ? ours : official));
 const base = Number(first);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${part}-`)));
-const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap } = fleet(root);
+const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap, slow } = fleet(root);
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
-function drive(home, port, steps, { pem, keychain, on = {} } = {}) {
-  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }) }, stdio: ["ignore", "ignore", "pipe"] });
+function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
+  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) }, stdio: ["ignore", "ignore", "pipe"] });
   children.add(child);
-  const run = { lines: [] };
+  const run = { lines: [], child };
   let rest = "";
   child.stderr.setEncoding("utf8").on("data", (d) => {
     const parts = (rest + d).split("\n");
@@ -263,6 +265,114 @@ const parts = {
     show(r);
     check("a machine that is off", r.code === 0 && /cannot reach/.test(refusals(r)[0] ?? ""), refusals(r));
     await one.stop();
+  },
+  /** A machine's address leads nowhere any more, or its tunnel answers for it, as Cloudflare does. */
+  async moved() {
+    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca), trust = { NODE_EXTRA_CA_CERTS: ca.pem };
+    const one = machine("one", via, base + 1, { environmentName: "One" }, trust), two = machine("two", to, base + 2, { environmentName: "Two" });
+    await Promise.all([one.start(), two.start()]);
+    const doors = [await proxy("127.0.0.1", base + 3, one.port, cert), await proxy("127.0.0.1", base + 4, two.port, cert)];
+    // See `links` for why they are written like this.
+    [one.at, two.at] = [3, 4].map((n) => `https://[::ffff:7f00:1]:${base + n}`);
+    let r = await drive(local, base, ["count:1", "is:online", `pair:${one.at} ${await one.code()}`, "job", `pair:${two.at} ${await two.code()}`, "job", "count:3", "on:2", "is:online", "on:1", "is:online", "link:2 full-access", "job", "linked:2"], { pem: ca.pem }).done;
+    show(r);
+    check("two machines are there, one linked to the other", r.code === 0);
+    const list = path.join(local, "userdata/native-client-machines.json"), saved = JSON.parse(fs.readFileSync(list, "utf8")), two2 = saved.machines[1], dead = `https://[::ffff:7f00:1]:${base + 5}`;
+    Object.assign(two2, { urls: [dead], last: dead });
+    fs.writeFileSync(list, JSON.stringify(saved));
+    const off = await proxy("127.0.0.1", base + 5, base + 6, cert), page = http.createServer((_, res) => { res.writeHead(page.status, { "content-type": page.status === 530 ? "text/plain" : "text/html" }); res.end(page.status === 530 ? "error code: 1033" : "<html>Forbidden</html>"); });
+    page.status = 530;
+    await new Promise((done) => page.listen(base + 6, "127.0.0.1", done));
+    r = await drive(local, base, ["count:3", "on:2", "is:offline", "machines", "wait:1002", "redial", "is:offline", "machines", "is:online", "machines"], { pem: ca.pem, on: { "wait:1002": () => { page.status = 403; } } }).done;
+    show(r);
+    const seen = machines(r).filter((l) => l.includes("machine 2 "));
+    check("a tunnel whose machine is off means offline, never a new code", /Offline.*is off/.test(seen[0] ?? "") && /Offline.*is off/.test(seen[1] ?? ""), seen.slice(0, 2));
+    check("a machine that moved is found through the link of another", r.code === 0 && seen[2]?.includes(two.at) && /Online/.test(seen[2]), seen[2]);
+    off.close();
+    page.close();
+    doors.forEach((d) => d.close());
+    await Promise.all([one.stop(), two.stop()]);
+  },
+  /** One sign-in at the relay brings all machines, and signing out takes them away. */
+  async account() {
+    const ca = certificate("ca"), cert = certificate("leaf", "DNS:localhost,IP:127.0.0.1", ca);
+    const all = ["One", "Two", "Three"].map((name, i) => machine(name.toLowerCase(), i === 1 ? via : to, base + 1 + i, { environmentName: name }));
+    await Promise.all(all.map((m) => m.start()));
+    const at = `https://localhost:${base + 9}`, r = await relay(base + 8, at), doors = [await proxy("127.0.0.1", base + 9, base + 8, cert)];
+    for (const [i, m] of all.entries()) {
+      doors.push(await proxy("127.0.0.1", base + 5 + i, m.port, cert));
+      r.machines.push({ id: `m${i}`, environmentId: (await (await fetch(`${m.url}/.well-known/t3/environment`)).json()).environmentId, name: `Relay ${i}`, url: `https://localhost:${base + 5 + i}`, online: true, code: m.code });
+    }
+    const env = r.machines.map((m) => m.environmentId), files = () => fs.readdirSync(path.join(local, "userdata/native-client-sessions")), names = (run) => machines(run).map((l) => l.match(/machine \d+ (.*?) \[/)?.[1]);
+    r.machines[2].online = false;
+    let page, said, signedAt, run;
+    const press = async (more) => { page = await until(() => run.lines.findLast((l) => l.startsWith("  page "))?.slice(7), 5000); said = await r.press(page, more); signedAt = Date.now(); };
+    const go = async (steps, on = {}, home = local) => { run = drive(home, base, steps, { pem: ca.pem, via: at, on }); const done = await run.done; show(done); return done; };
+
+    // Somebody else's page cannot finish it, a No is said, and then it works.
+    let d = await go(["count:1", "is:online", "sign-in:", "page", "wait:101", "signed-out", "account", "sign-in:", "page", "wait:102", "signed-in", "count:3", "on:1", "is:online", "on:2", "is:online", "wait:103", "machines", "account", "wait:104", "count:4", "on:3", "is:online", "wait:300"], {
+      "wait:101": async () => { const back = new URL(new URL(await until(() => run.lines.find((l) => l.startsWith("  page "))?.slice(7), 5000)).searchParams.get("redirect_uri")); back.search = "?code=x&state=wrong"; check("a page that is not ours gets nothing", (await fetch(back)).status === 404); await press({ deny: true }); },
+      "wait:102": () => press(), "wait:103": () => { console.log(`     all there ${Date.now() - signedAt} ms after the press`); }, "wait:104": () => { r.machines[2].online = true; r.change(); },
+    });
+    check("a sign-in that is refused says so", d.lines.some((l) => /account .* out: You pressed No\./.test(l)));
+    check("one sign-in brings all machines that are on, and later the one that comes on", d.code === 0 && names(d).slice(-2).join() === "One,Two", machines(d));
+    check("the browser is told so, by a page that nobody else may use", said.status === 200 && /You are signed in/.test(said.text) && /default-src 'none'/.test(said.headers.get("content-security-policy")) && !/code=|script/.test(said.text), said.text);
+    check("four sessions are kept, each in a private file, and none is in a list", files().length === 4 && files().every((f) => (fs.statSync(path.join(local, "userdata/native-client-sessions", f)).mode & 0o777) === 0o600) && !/"token"/.test(fs.readFileSync(path.join(local, "userdata/native-client-account.json"), "utf8")), files());
+
+    // The next start needs neither the browser nor new codes. The sign-in is renewed; a machine that
+    // is removed here stays away; one that leaves the account goes; one that ended the session is entered again.
+    const asked = r.asked.length, file = path.join(local, "userdata/native-client-sessions/relay-account"), before = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify({ ...before, expiresAt: Date.now() + 1000 }));
+    d = await go(["count:4", "on:1", "is:online", "on:2", "is:online", "signed-in", "wait:600", "forget", "count:3", "wait:700", "machines", `show:${env[1]}`, "count:4", "wait:105", "count:3", "wait:106", "count:4", "on:2", "is:online", "wait:300", "machines"], {
+      "wait:105": () => { r.gone = r.machines.shift(); r.change(); }, "wait:106": () => { r.machines.unshift(r.gone); r.change(); },
+    });
+    const after = JSON.parse(fs.readFileSync(file, "utf8"));
+    check("the next start needs no sign-in, and renews it", d.code === 0 && after.token !== before.token && after.key === before.key);
+    check("a machine that is removed here stays away until it is asked for", d.lines.some((l) => l.startsWith("  expected Relay 1 online=true hidden=true")));
+    check("machines that leave the account go, and come back with it", r.asked.length === asked + 2, r.asked);
+
+    // The relay is away: the machines answer all the same. Then the session with it is ended there.
+    r.down = true;
+    d = await go(["count:4", "on:1", "is:online", "no-relay", "account", "wait:107", "signed-in", "wait:108", "signed-out", "account", "count:4", "on:2", "is:online"], { "wait:107": () => { r.down = false; }, "wait:108": () => r.signOut() });
+    check("without the relay the machines are there, and it is found again", d.code === 0, d.lines.filter((l) => l.startsWith("  account")));
+    check("a sign-in that was ended at the relay asks for a new one", d.lines.some((l) => /account .* out: You were signed out/.test(l)));
+
+    d = await go(["count:4", "sign-in:", "page", "wait:109", "signed-in", "wait:500", "sign-out", "signed-out", "count:1", "wait:800", "error-free", "account"], { "wait:109": () => press() });
+    check("signing out takes the machines and all sessions away, and the relay hears it", d.code === 0 && files().length === 0 && r.left === 1, [files(), r.left]);
+    check("no code or token was ever shown", !/"(token|code)"|token=|eyJ/.test(fs.readFileSync(path.join(root, "probe.log"), "utf8")));
+    r.close();
+    doors.forEach((x) => x.close());
+    await Promise.all(all.map((m) => m.stop()));
+  },
+  /** The computer sleeps, changes its network, or has none for a while. */
+  async wake() {
+    const hub = machine("hub", official, base + 1), repo = repoOf("hub");
+    await hub.start();
+    let line = await slow(base + 2, hub.port, 5, 1000);
+    const at = {}, mark = (n) => { at[n] = Date.now(); };
+    const steps = [
+      "count:1", "is:online", `pair:http://127.0.0.1:${base + 2} ${await hub.code()}`, "job", "count:2", "on:1", "is:online", `add:${repo}`, "wait:1500", "new", "model:claudeAgent/claude-haiku-4-5", "send:WRITE a.txt one", "idle",
+      "wait:15001", "send:WRITE b.txt two", "idle", "wait:101", "wait:30001", "is:online", "wait:102", "send:WRITE c.txt three", "idle", "wait:20003", "is:offline", "wait:25004", "is:online", "wait:103",
+    ];
+    let run;
+    const on = {
+      // Asleep for 15 s, and on another network after that.
+      "wait:15001": () => { line.hush(); run.child.kill("SIGSTOP"); setTimeout(() => { mark("woke"); run.child.kill("SIGCONT"); }, 15000); },
+      "send:WRITE b.txt two": () => mark("sent"), "wait:101": () => mark("answered"),
+      // Another network without a sleep.
+      "wait:30001": () => { mark("moved"); line.hush(); }, "send:WRITE c.txt three": () => mark("sent2"), "wait:20003": () => { mark("answered2"); line.close(); },
+      "wait:25004": async () => { line = await slow(base + 2, hub.port, 5, 1000); mark("back"); }, "wait:103": () => mark("online"),
+    };
+    run = drive(local, base, steps, { on });
+    const r = await run.done;
+    show(r);
+    const has = (f) => fs.existsSync(path.join(repo, f));
+    // The probe asks for something at once, so the time includes noticing, connecting and the answer.
+    check(`after a sleep a message is answered ${at.answered - at.woke} ms after waking up`, has("b.txt") && at.answered - at.woke < 9000, at);
+    check("a change of network without a sleep is noticed within 25 s, and nothing is lost", r.code === 0 && has("c.txt"), at);
+    check("after half a minute without a network it is back within half a minute", r.code === 0 && at.online - at.back < 32000, at);
+    line.close();
+    await hub.stop();
   },
   /** What a lost connection costs: each server is asked to go on where it was, and does. */
   async resume() {

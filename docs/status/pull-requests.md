@@ -8,13 +8,16 @@ ever tried against the real GitHub.
 - `desktop/src/client/pulls.blood`: links, reading, the folder's state, and the git work. Tests beside it.
 - `desktop/src/shell/pulls.blood` and `pulls_view.blood`: the panel, its menu and its commands. Tests beside them.
 - `desktop/src/shell/pull_writes.blood`: comments, reviews, merges and what else is written to the host.
+- `desktop/src/shell/remarks.blood`: the one box for text and where it is, replies, remarks on lines, and keeping what
+  was begun. The numbers that can be pressed are in `desktop/src/chat/diffs.blood`.
 
 ```sh
 . tools/dev-env.sh f3
 web/build out/client
 STEPS=$PWD/web/steps_pulls.mjs web/check.sh /ABSOLUTE/t3 48902 out/pulls out/client    # "Live", 36 s
-STEPS=$PWD/web/steps_pull_writes.mjs web/check.sh /ABSOLUTE/t3 48919 out/pull-writes out/client    # "Live", 28 s
+STEPS=$PWD/web/steps_pull_writes.mjs web/check.sh /ABSOLUTE/t3 48919 out/pull-writes out/client    # "Live", 55 s
 out/t3desktop --headless-render "$PWD/x.png" --state pulls    # also pulls-none pulls-branch pulls-narrow pull pull-files
+                                                              # pull-line pull-lines pull-reply
 ```
 
 The steps make their own home, search path, sign-in and repositories (`tools/stand-ins.mjs`), so no real
@@ -32,8 +35,10 @@ account can be reached even when a stand-in is missing.
 | An open pull request is brought up to date with "Push" | Tests |
 | Nothing is sent twice: not after a double press, a lost socket or a reload. A lost answer is said to be unknown | Tests; the reload live |
 | The branch or the changes differ from what was on screen: nothing is done, and the panel says so | Tests |
-
-| A comment, or a review that comments, approves or asks for changes. Only the verdicts the host allows this person are there | Live, except the review without a verdict (tests) |
+| A comment, or a review that comments, approves or asks for changes. Only the verdicts the host allows this person are there | Live |
+| A reply to a remark, under its conversation. "Read and reply" leads there from the changes | Live; the way from the changes in tests |
+| Remarks on lines: a press on a line's number in the changes opens a box below them. They wait, marked in the changes and listed above the review, and go out with it in one piece | Live |
+| A begun comment, reply or remark is kept when the panel, the page or the app closes, for 30 days | Live in the page; tests |
 | Merging and auto-merge, in the ways the repository allows. The project's own setting comes first | Live |
 | Ready for review, back to draft, closing, reopening, leaving a merge queue | Tests |
 | Running the failed checks again, with the names of those that did not start. Only shown when the server says it can (`capabilities.rerunChecks`) | Live |
@@ -50,17 +55,24 @@ dialog that names repository and number, with the focus on Cancel. Reviews and m
 out. When the connection drops before the answer, the panel says that it may have gone through, and reads the pull
 request again. The text of a comment stays until the host has taken it.
 
-After an order the panel offers no other one until the host was read again, because what it knows is older than the
+"Refresh" asks the server to forget first and reads only after its answer; asked together, a busy server answered from
+what it knew before. After an order the panel offers no other one until the host was read again, because what it knows is older than the
 order. It says "Reading it again…" meanwhile, and a menu that is open gets the new entries by itself. The live steps
 make the host slow at that point.
 
+A remark on a line belongs to the commit whose changes were on screen. After new commits it is not sent, because its line
+may be elsewhere; it stays in the list with its text, to copy or remove. A plain comment does not take remarks along, and
+the panel says so. What was begun is in the file of the drafts (`bloodcode-drafts.json`, in the browser its own storage),
+apart from the official client's.
+
 ## Missing compared with the original
 
-- Remarks on lines, replies and resolving; asking for reviewers; editing the title, the text and labels; updating the
+- Remarks on several lines at once; the text of a conversation inside the changes (its line has a mark, and a button
+  leads to it); suggested changes; writing with a preview; `@` and `#` in a comment.
+- Resolving conversations; asking for reviewers; editing the title, the text and labels; updating the
   branch from its base; deleting the branch afterwards. The server has them.
 - A pull request in a stack is not merged from here: the server would merge the ones below it too, so the panel says so.
 - The way to merge that was picked last is remembered until the app closes; the original keeps it.
-- A begun comment is lost when the app closes.
 - The list of all pull requests, stacks, and issues.
 - The sidebar's mark on threads with a pull request does not open the panel.
 - Text in the panel cannot be selected. Addresses in it can be opened.
