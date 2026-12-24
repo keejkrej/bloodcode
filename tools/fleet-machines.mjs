@@ -31,7 +31,8 @@ export function fleet(root) {
   const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR"];
   const environment = (home) => ({
     ...Object.fromEntries(passed.filter((n) => process.env[n]).map((n) => [n, process.env[n]])),
-    HOME: root, DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_HOME: home, BLOODCODE_HOME: home,
+    HOME: root, DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false",
+    T3CODE_HOME: home + "-reference", BLOODCODE_HOME: home,
   });
   const homeOf = (name, more = {}) => {
     const home = path.join(root, name);

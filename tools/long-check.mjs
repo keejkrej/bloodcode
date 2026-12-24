@@ -33,7 +33,9 @@ if (part === "burst") {
     assert.equal(expected.length, 60, "burst needs a synthetic 60-message run");
   } finally { db.close(); }
 }
-const far = await startServer(official, base + 1, setup);
+const far = await startServer(official, base + 1, {
+  ...setup, extra: { ...environment(setup.home), ...setup.extra, T3CODE_NO_BROWSER: "1", BLOODCODE_NO_BROWSER: "1" },
+});
 const line = await slow(base + 2, base + 1, Number(ms), Number(mbit));
 const pair = JSON.parse(execFileSync(official, ["auth", "pairing", "create", "--base-dir", setup.home, "--json"],
   { env: { ...environment(setup.home), ...setup.extra }, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
