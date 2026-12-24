@@ -24,6 +24,8 @@ pub struct Setup {
     pub client_dir: Option<str> = .None
     pub readiness_secret: Option<str> = .None
     pub started_ms: i64 = 0
+    /// What the connector of the self-hosted relay puts in `X-T3-Relay`, when one runs.
+    pub relay_key: Option<str> = .None
 }
 
 /// The computer, as clients show it.
@@ -53,7 +55,13 @@ pub linear struct Live {
     subscribers: Vec<Subscriber>
     present: Vec<Presence>
     upgrades: Vec<(u64, Upgrade)>
+    /// The newest session of each device key, which its open sockets move to.
+    newest: Vec<(str, str)>
     last_flight: u64
+    /// Which listener the request at hand came in on: 0, or a private address that T3 Connect opened.
+    pub door: u32
+    /// Addresses that lead here without the tunnel, as clients read them.
+    endpoints: str
     out: std.sync.Sink<t3.core.Frame>
     mail: std.sync.Sink<Mail>
     waker: std.sys.Waker
@@ -61,7 +69,7 @@ pub linear struct Live {
 }
 
 pub fn Live.new(move setup: Setup, move db: sqlite.Db, move key: Vec<u8>, move desktop: t3.auth.Desktop, move settings: std.json.Value, move out: std.sync.Sink<t3.core.Frame>, move mail: std.sync.Sink<Mail>, move waker: std.sys.Waker, move areas: Option<Areas> = .None) -> Live {
-    Live { setup, db, key, desktop, settings, subscribers: [], present: [], upgrades: [], last_flight: 0, out, mail, waker, areas }
+    Live { setup, db, key, desktop, settings, subscribers: [], present: [], upgrades: [], newest: [], last_flight: 0, door: 0, endpoints: "[]", out, mail, waker, areas }
 }
 
 pub fn Live.close(move l: Live) needs { sqlite.Raw } {
@@ -76,6 +84,9 @@ pub fn Live.close(move l: Live) needs { sqlite.Raw } {
 /// A way into the other areas that needs no lock. The caller releases it.
 pub fn Live.share_areas(l: Live) -> Option<Areas> { match l.areas { .Some(a) => .Some(a.share()), .None => .None } }
 
+/// The same for the link alone.
+pub fn Live.share_connect(l: Live) -> Option<t3.connect.Connect> { match l.areas { .Some(a) => .Some(a.connect.share()), .None => .None } }
+
 fn json_str(s: str) -> str { std.json.encode<str>(s) }
 
 /// The environment as clients see it before and after they connect.
@@ -84,7 +95,8 @@ pub fn Live.environment(l: Live) -> str {
     let name = (t3.config.get_str(l.settings, "environmentName") ?? "").trim().clone()
     let label = if name.is_empty() { s.machine.label.clone() } else { name }
     let kind = match s.machine.kind { .Some(k) => ",\"machine\":${json_str(k)}", .None => "" }
-    "{\"environmentId\":${json_str(s.environment_id)},\"label\":${json_str(label)},\"platform\":{\"os\":${json_str(s.machine.os)},\"arch\":${json_str(s.machine.arch)}$kind},\"serverVersion\":\"$SERVER_VERSION\",\"orchestrationProtocolVersion\":$PROTOCOL,\"databaseMigration\":${t3.store.MIGRATION},\"capabilities\":{$CAPABILITIES}}"
+    let publishing = match l.areas { .Some(a) => a.connect.is_publishing(), .None => false }
+    "{\"environmentId\":${json_str(s.environment_id)},\"label\":${json_str(label)},\"platform\":{\"os\":${json_str(s.machine.os)},\"arch\":${json_str(s.machine.arch)}$kind},\"serverVersion\":\"$SERVER_VERSION\",\"orchestrationProtocolVersion\":$PROTOCOL,\"databaseMigration\":${t3.store.MIGRATION},\"capabilities\":{$CAPABILITIES,\"agentActivityPublishing\":$publishing}}"
 }
 
 /// How clients may sign in here.
@@ -105,7 +117,7 @@ pub fn Live.config(l: Live, now: i64) -> str needs { std.sys.Fs } {
     out.push_str("{\"environment\":${l.environment()},\"auth\":${l.auth()},\"cwd\":${json_str(s.cwd)}")
     out.push_str(",\"hostname\":${json_str(host)},\"homeDirectory\":${json_str(s.machine.home)}")
     out.push_str(",\"keybindingsConfigPath\":${json_str(s.paths.keybindings)},\"keybindings\":${keys.keybindings},\"issues\":${keys.issues}")
-    out.push_str(",\"providers\":${t3.rpc.provider_statuses(l.areas)},\"availableEditors\":[],\"remoteOpenTargets\":[],\"directEndpoints\":[]")
+    out.push_str(",\"providers\":${t3.rpc.provider_statuses(l.areas)},\"availableEditors\":[],\"remoteOpenTargets\":[],\"directEndpoints\":${l.endpoints}")
     out.push_str(",\"observability\":{\"logsDirectoryPath\":${json_str(s.paths.logs_dir)},\"localTracingEnabled\":false,\"otlpTracesEnabled\":false,\"otlpMetricsEnabled\":false,\"otlpLogsEnabled\":false,\"relayTracingAllowed\":false,\"telemetry\":{\"effectiveTier\":\"off\",\"configuredTier\":\"off\",\"lockedBy\":\"environment\",\"lockDetail\":\"this server\"}}")
     out.push_str(",\"settings\":${l.redacted_settings()}$CONFIG_FLAGS")
     out.push_str(",\"scratchWorkspaceRoot\":${json_str(t3.platform.join(base, "scratch"))},\"newProjectsRoot\":${json_str(t3.platform.join(base, "projects"))},\"serverTime\":\"${t3.config.iso(now)}\"}")
@@ -169,6 +181,18 @@ pub fn Live.keybindings_changed(l: Live, keys: t3.config.Resolved) { l.publish_c
 
 pub fn Live.providers_changed(l: Live) { l.publish_config("providerStatuses", "{\"providers\":${t3.rpc.provider_statuses(l.areas)}}") }
 
+/// Tells clients which addresses lead here directly.
+pub fn Live.endpoints_changed(mut l: Live, json: str) {
+    l.endpoints = json.clone()
+    l.publish_config("discoveryUpdated", "{\"directEndpoints\":$json}")
+}
+
+/// Ends the sockets of a private address that is no longer open.
+pub fn Live.door_closed(l: Live, ip: u32) {
+    let _ = l.mail.send(Mail.CloseDoor(ip))
+    l.waker.wake()
+}
+
 /// Replaces the settings in memory and tells every client.
 pub fn Live.settings_changed(mut l: Live, settings: std.json.Value) {
     l.settings = settings.clone()
@@ -225,6 +249,20 @@ pub fn Live.access_resync(mut l: Live, now: i64) needs { sqlite.Raw } fails { t3
         let s = l.subscribers[i].clone()
         l.emit(s.to, "[{\"version\":1,\"revision\":${s.revision},\"type\":\"snapshot\",\"payload\":${l.access(s.session, now)?}}]")
     }
+}
+
+/// Remembers a device's newest session.
+pub fn Live.key_session(mut l: Live, session: t3.auth.Session) {
+    let key = match session.thumbprint { .Some(t) => t.clone(), .None => return }
+    l.newest.retain(|n| n.0 != key)
+    l.newest.push((key, session.id.clone()))
+}
+
+/// Which session a socket goes on with once `last` ran out. See [[t3.auth.carry_over]].
+pub fn Live.carry_over(l: Live, opened: t3.auth.Session, last: str, now: i64) -> Option<(str, i64)> needs { sqlite.Raw } {
+    let newest: Option<str> = .None
+    if opened.thumbprint is .Some(key) { for n in l.newest { if n.0 == key { newest = .Some(n.1.clone()) } } }
+    t3.auth.carry_over(l.db, opened, last, newest, now)
 }
 
 pub fn Live.arrived(mut l: Live, conn: u64, session: str, now: i64) needs { sqlite.Raw } {

@@ -40,6 +40,9 @@ pub struct Pace {
 /// Whether the user wants old tool calls gone. A file that cannot be read says no.
 fn wants_pruning(settings: str) -> bool needs { std.sys.Fs } { J.stored(small_text(settings)).is_true("deleteOldToolCalls") }
 
+/// Whether old tool calls go from a database that uses this many bytes.
+fn may_prune(used: i64, settings: str) -> bool needs { std.sys.Fs } { used >= LEAST_BYTES_TO_PRUNE && wants_pruning(settings) }
+
 /// Called between two pieces of work, with no transaction open.
 fn rest(mut p: Pace, quit: std.sync.Channel<()>) needs { std.sys.Clock, std.sys.Fs } fails { BrokenOff } {
     let worked = now_ms() - p.since
@@ -470,7 +473,7 @@ fn clear_history(db: sqlite.Db, settings: str, quit: std.sync.Channel<()>) needs
     let p = Pace {}
     let out = tidy_history(db, now_ms(), mut p, quit)?
     let used = (number_of(db, "PRAGMA page_count", [])? - number_of(db, "PRAGMA freelist_count", [])?) * number_of(db, "PRAGMA page_size", [])?
-    if used >= LEAST_BYTES_TO_PRUNE && wants_pruning(settings) {
+    if may_prune(used, settings) {
         p.settings = settings.clone()
         // A pass that the user ended counts as done.
         tidy_steps(db, now_ms(), mut out, mut p, quit) catch { BrokenOff.Unwanted => {}, e => fail e }
@@ -518,4 +521,59 @@ pub fn keep_tidy(path: str, state_dir: str, settings: str, quit: std.sync.Channe
         if !open { break }
     }
     sqlite.Db.close(move db)
+}
+
+test "tool calls go only when the setting says so and the database is large" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = "${dir.path()}/settings.json"
+        assert !may_prune(LEAST_BYTES_TO_PRUNE, file)
+        for (text, wanted) in [("{\"deleteOldToolCalls\":true}", true), ("{\"deleteOldToolCalls\":false}", false), ("{\"deleteOldToolCalls\":\"true\"}", false), ("{}", false), ("", false), ("{\"deleteOldToolCalls\":true", false)] {
+            std.sys.Fs.write(file, std.bytes.of_str(text))?
+            assert may_prune(LEAST_BYTES_TO_PRUNE, file) == wanted
+            assert !may_prune(LEAST_BYTES_TO_PRUNE - 1, file)
+        }
+    }
+}
+
+test "an idle thread loses its finished tool calls, and only those" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("upkeep")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let now = now_ms()
+        for (id, days, payload) in [("old", 40i64, "{}"), ("new", 10, "{}"), ("child", 10, "{\"lineage\":{\"relationshipToParent\":\"subagent\"}}"), ("side", 40, "{\"lineage\":{\"sideChat\":true}}")] {
+            let _ = rows(db, "INSERT INTO orchestration_v2_projection_threads (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json) VALUES (?1, 'p', '', '', '', '', ?2, ?2, ?3)",
+                [.Text(id.clone()), .Text(iso(now - days * DAY_MS)), .Text(payload.clone())])?
+            for (n, kind, status) in [(1i64, "user_message", "completed"), (2, "command_execution", "completed"), (3, "command_execution", "failed"), (4, "reasoning", "completed"), (5, "assistant_message", "completed")] {
+                let _ = rows(db, "INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, ordinal, type, status, updated_at, payload_json) VALUES (?1 || ?2, ?1, ?2, ?3, ?4, '', '{}')",
+                    [.Text(id.clone()), .Int(n), .Text(kind.clone()), .Text(status.clone())])?
+            }
+        }
+        let quit = std.sync.Channel.unbounded<()>()
+        defer std.sync.Channel.release(move quit)
+        let left = "SELECT group_concat(turn_item_id, ' ') FROM (SELECT turn_item_id FROM orchestration_v2_projection_turn_items ORDER BY turn_item_id)"
+        let before = rows(db, left, [])?[0][0].text()
+        // What every home gets deletes no step, whatever the settings say.
+        std.sys.Fs.write(paths.settings, std.bytes.of_str("{\"deleteOldToolCalls\":true}"))?
+        clear_history(db, paths.settings, quit)?
+        assert rows(db, left, [])?[0][0].text() == before
+        let out = Tidied {}
+        tidy_steps(db, now, mut out, mut Pace { gentle: false }, quit)?
+        assert out.steps == 4
+        assert rows(db, left, [])?[0][0].text() == "child1 child3 child5 new1 new2 new3 new4 new5 old1 old3 old5 side1 side2 side3 side4 side5"
+    }
+}
+
+test "a tool call that was compacted away keeps its call and how it ended" {
+    let command = J.stored("{\"type\":\"command_execution\",\"input\":\"ls\",\"output\":\"\",\"exitCode\":0}")
+    command.set("output", .Str("${std.text.repeat("a", 5000)}end"))
+    let kept = expired_item(command).str_or("output", "")
+    assert kept.starts_with("[truncated]\n") && kept.ends_with("aend") && utf16_len(kept) == COMMAND_TAIL + 12
+    let tool = expired_item(J.stored("{\"type\":\"dynamic_tool\",\"toolName\":\"x\",\"input\":{\"a\":1},\"output\":\"long\"}"))
+    assert tool.is_true("outputExpired") && (tool.copy_at("input") ?? J.Null).text() == "{\"a\":1}" && !tool.is_str("output", "long")
 }

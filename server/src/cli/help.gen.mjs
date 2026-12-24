@@ -13,6 +13,8 @@ const commands = [
   "auth", "auth pairing", "auth pairing create", "auth pairing list", "auth pairing revoke",
   "auth session", "auth session issue", "auth session list", "auth session revoke",
   "auth connect-device", "auth connect-device list", "auth connect-device approve", "auth connect-device revoke",
+  "connect", "connect login", "connect link", "connect publish", "connect status", "connect unlink", "connect logout",
+  "connect request", "connect request status", "connect request cancel",
   "project", "project add", "project remove", "project rename",
 ];
 const home = mkdtempSync(join(tmpdir(), "t3-help-"));

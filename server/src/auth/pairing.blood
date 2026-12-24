@@ -21,7 +21,13 @@ pub struct PairingLink {
     pub label: Option<str>
     pub created_ms: i64
     pub expires_ms: i64
+    /// Set while a device waits for approval.
+    pub waiting: Option<Waiting> = .None
 }
+
+/// A device that asked to connect: the code it shows, and what it said of itself as JSON.
+@derive(Eq, Show)
+pub struct Waiting { pub code: str, pub client: Option<str> }
 
 /// What a spent credential lets its holder do.
 @derive(Eq, Show)
@@ -46,31 +52,40 @@ fn new_code() -> str needs { std.sys.Random } fails { std.os.Errno } {
     out.into_str_lossy()
 }
 
-pub fn create_pairing_link(db: sqlite.Db, scopes: Vec<str>, subject: str, label: Option<str>, ttl_ms: i64, now: i64) -> PairingLink
+pub fn create_pairing_link(db: sqlite.Db, scopes: Vec<str>, subject: str, label: Option<str>, ttl_ms: i64, now: i64, thumbprint: Option<str> = .None, approval: bool = false) -> PairingLink
     needs { sqlite.Raw, std.sys.Random } fails { Refusal }
 {
     let credential = try { new_code()? } catch { _ => fail Refusal.Internal("no randomness") }
     let link = PairingLink {
         id: t3.config.uuid(), credential, scopes: scopes.clone(), subject: subject.clone(), label: label.clone()
         created_ms: now, expires_ms: now + ttl_ms
+        waiting: if approval && thumbprint is .Some(t) { .Some(Waiting { code: verification_code(t), client: .None }) } else { .None }
     }
     let _ = changed(
         db
-        "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, created_at, expires_at) VALUES (?, ?, 'one-time-token', ?, ?, ?, ?, ?) RETURNING id"
-        [text(link.id), text(link.credential), .Text(json_list(scopes)), text(subject), opt(link.label), at(now), at(link.expires_ms)]
+        "INSERT INTO auth_pairing_links (id, credential, method, scopes, subject, label, created_at, expires_at, proof_key_thumbprint, requires_connect_approval) VALUES (?, ?, 'one-time-token', ?, ?, ?, ?, ?, ?, ?) RETURNING id"
+        [text(link.id), text(link.credential), .Text(json_list(scopes)), text(subject), opt(link.label), at(now), at(link.expires_ms), opt(thumbprint), .Int(if approval { 1 } else { 0 })]
     )?
     link
 }
 
-/// Links clients may see: not the startup link, and not the codes that approve an agent.
+const TRUSTED: str = "proof_key_thumbprint IN (SELECT proof_key_thumbprint FROM auth_connect_devices)"
+
+/// Links clients may see: not the startup link, not the codes that approve an agent, and not an
+/// approved request, which only waits for its device to come back.
 pub fn list_pairing_links(db: sqlite.Db, now: i64) -> Vec<PairingLink> needs { sqlite.Raw } fails { Refusal } {
-    let sql = "SELECT id, credential, scopes, subject, label, created_at, expires_at FROM auth_pairing_links WHERE revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? AND subject <> '$STARTUP_SUBJECT' AND subject NOT LIKE 'mcp-approval:%' ORDER BY created_at DESC, id DESC"
-    let rows = rows_of(db, sql, [at(now)])?
+    links_where(db, "revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ? AND subject <> '$STARTUP_SUBJECT' AND subject NOT LIKE 'mcp-approval:%' AND NOT (requires_connect_approval = 1 AND proof_key_thumbprint IS NOT NULL AND $TRUSTED)", [at(now)])?
+}
+
+fn links_where(db: sqlite.Db, condition: str, params: Vec<sqlite.Val>) -> Vec<PairingLink> needs { sqlite.Raw } fails { Refusal } {
+    let sql = "SELECT id, credential, scopes, subject, label, created_at, expires_at, requires_connect_approval, proof_key_thumbprint, requested_client_json FROM auth_pairing_links WHERE $condition ORDER BY created_at DESC, id DESC"
+    let rows = rows_of(db, sql, params)?
     let out: Vec<PairingLink> = []
     for row in rows {
         out.push(PairingLink {
             id: row[0].text(), credential: row[1].text(), scopes: scopes_in(row[2].text()), subject: row[3].text(), label: row[4].opt_text()
             created_ms: t3.config.from_iso(row[5].text()) ?? 0, expires_ms: t3.config.from_iso(row[6].text()) ?? 0
+            waiting: if row[7].int() == 1 && row[8] is .Text(t) { .Some(Waiting { code: verification_code(t), client: row[9].opt_text() }) } else { .None }
         })
     }
     out
@@ -78,11 +93,19 @@ pub fn list_pairing_links(db: sqlite.Db, now: i64) -> Vec<PairingLink> needs { s
 
 /// What clients see of a link. The credential itself is only ever in the answer that created it.
 pub fn PairingLink.json(l: PairingLink) -> str {
-    "{\"id\":${json_str(l.id)},${scope_fields(l.scopes)},\"subject\":${json_str(l.subject)},${field("label", l.label)}\"createdAt\":\"${t3.config.iso(l.created_ms)}\",\"expiresAt\":\"${t3.config.iso(l.expires_ms)}\"}"
+    let waiting = match l.waiting {
+        .Some(w) => {
+            let client = match w.client { .Some(json) => ",\"client\":$json", .None => "" }
+            ",\"connectDeviceRequest\":{\"verificationCode\":\"${w.code}\"$client}"
+        }
+        .None => ""
+    }
+    "{\"id\":${json_str(l.id)},${scope_fields(l.scopes)},\"subject\":${json_str(l.subject)},${field("label", l.label)}\"createdAt\":\"${t3.config.iso(l.created_ms)}\",\"expiresAt\":\"${t3.config.iso(l.expires_ms)}\"$waiting}"
 }
 
+/// Revoking a request that waits denies it. One already approved is answered, and stays.
 pub fn revoke_pairing_link(db: sqlite.Db, id: str, now: i64) -> bool needs { sqlite.Raw } fails { Refusal } {
-    !changed(db, "UPDATE auth_pairing_links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL RETURNING id", [at(now), text(id)])?.is_empty()
+    !changed(db, "UPDATE auth_pairing_links SET revoked_at = ?, connect_denied = requires_connect_approval WHERE id = ? AND revoked_at IS NULL AND consumed_at IS NULL AND NOT (requires_connect_approval = 1 AND proof_key_thumbprint IS NOT NULL AND $TRUSTED) RETURNING id", [at(now), text(id)])?.is_empty()
 }
 
 pub fn revoke_connect_device(db: sqlite.Db, thumbprint: str, now: i64) -> bool needs { sqlite.Raw } fails { Refusal } {
@@ -120,8 +143,8 @@ fn is_desktop_token(d: Desktop, credential: str, now: i64) -> bool {
 }
 
 /// Spends a pairing credential once. `requested` is checked in the same statement, so asking for
-/// scopes the link does not carry leaves the link usable.
-pub fn consume(db: sqlite.Db, desktop: Desktop, credential: str, requested: Option<Vec<str>>, now: i64) -> Grant
+/// scopes the link does not carry leaves the link usable. `thumbprint` is the key the holder proved.
+pub fn consume(db: sqlite.Db, desktop: Desktop, credential: str, requested: Option<Vec<str>>, now: i64, thumbprint: Option<str> = .None) -> Grant
     needs { sqlite.Raw } fails { Refusal }
 {
     if is_desktop_token(desktop, credential, now) {
@@ -129,17 +152,59 @@ pub fn consume(db: sqlite.Db, desktop: Desktop, credential: str, requested: Opti
     }
     let code = normal_code(credential)
     let wanted: sqlite.Val = match requested { .Some(list) => .Text(json_list(list)), .None => .Null }
-    let sql = "UPDATE auth_pairing_links SET consumed_at = ?1 WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 AND subject NOT LIKE 'mcp-approval:%' AND proof_key_thumbprint IS NULL AND requires_connect_approval = 0 AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(auth_pairing_links.scopes) held JOIN json_each(?3) want ON held.value = want.value)) RETURNING method, subject, scopes, label, id"
-    let rows = rows_of(db, sql, [at(now), text(code), wanted])?
+    let sql = "UPDATE auth_pairing_links SET consumed_at = ?1 WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 AND subject NOT LIKE 'mcp-approval:%' AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint = ?4) AND (requires_connect_approval = 0 OR $TRUSTED) AND (?3 IS NULL OR EXISTS (SELECT 1 FROM json_each(auth_pairing_links.scopes) held JOIN json_each(?3) want ON held.value = want.value)) RETURNING method, subject, scopes, label, id"
+    let rows = rows_of(db, sql, [at(now), text(code), wanted, opt(thumbprint)])?
     if !rows.is_empty() {
         return Grant { method: rows[0][0].text(), subject: rows[0][1].text(), scopes: scopes_in(rows[0][2].text()), label: rows[0][3].opt_text(), link_id: rows[0][4].opt_text() }
     }
-    let why = rows_of(db, "SELECT consumed_at, revoked_at, expires_at, proof_key_thumbprint, subject, requires_connect_approval FROM auth_pairing_links WHERE credential = ?", [text(code)])?
+    let why = rows_of(db, "SELECT consumed_at, revoked_at, expires_at, proof_key_thumbprint, subject, requires_connect_approval, id, scopes FROM auth_pairing_links WHERE credential = ?", [text(code)])?
     if why.is_empty() { fail Refusal.Invalid }
     let row = why[0]
     let usable = row[0] is .Null && row[1] is .Null && (t3.config.from_iso(row[2].text()) ?? 0) > now && !row[4].text().starts_with("mcp-approval:")
     if !usable { fail Refusal.Invalid }
-    if !(row[3] is .Null) { fail Refusal.ProofRequired }
-    if row[5].int() != 0 { fail Refusal.ApprovalPending }
-    fail Refusal.ScopeNotGranted
+    if !(row[3] is .Null) && row[3].opt_text() != thumbprint { fail Refusal.Invalid }
+    if requested is .Some(list) {
+        let held = scopes_in(row[7].text())
+        if !list.any({ s => held.contains(s) }) { fail Refusal.ScopeNotGranted }
+    }
+    if row[5].int() != 0 { fail Refusal.ApprovalPending(row[6].text()) }
+    fail Refusal.Invalid
+}
+
+/// Whoever connects over T3 Connect.
+pub const CONNECT_SUBJECT: str = "cloud-connect"
+const CONNECT_TTL_MS: i64 = 120_000
+/// Long enough for someone to notice a request and approve it.
+const APPROVAL_TTL_MS: i64 = 600_000
+
+/// A credential for the device the relay vouched for, which only that device's key can spend.
+/// With `approval`, a key nobody approved yet gets one that waits: the same one each time it asks,
+/// also after a denial, so asking again does not bother the approver again.
+pub fn connect_credential(db: sqlite.Db, thumbprint: str, approval: bool, now: i64) -> (PairingLink, bool)
+    needs { sqlite.Raw, std.sys.Random } fails { Refusal }
+{
+    let waits = approval && changed(db, "SELECT proof_key_thumbprint FROM auth_connect_devices WHERE proof_key_thumbprint = ?", [text(thumbprint)])?.is_empty()
+    if waits {
+        let asked = links_where(db, "proof_key_thumbprint = ? AND requires_connect_approval = 1 AND (revoked_at IS NULL OR connect_denied = 1) AND consumed_at IS NULL AND expires_at > ?", [text(thumbprint), at(now)])?
+        if !asked.is_empty() { return (asked[0].clone(), false) }
+    }
+    (create_pairing_link(db, standard_scopes(), CONNECT_SUBJECT, .Some("T3 Connect"), if waits { APPROVAL_TTL_MS } else { CONNECT_TTL_MS }, now, .Some(thumbprint.clone()), waits)?, true)
+}
+
+/// Keeps what a waiting device said of itself, once, for its approver to see.
+pub fn record_request(db: sqlite.Db, link_id: str, client: Client, now: i64) -> Option<PairingLink> needs { sqlite.Raw } fails { Refusal } {
+    let kept = changed(db, "UPDATE auth_pairing_links SET requested_client_json = ? WHERE id = ? AND requires_connect_approval = 1 AND requested_client_json IS NULL RETURNING id", [.Text(client.json()), text(link_id)])?
+    if kept.is_empty() { return .None }
+    let found = links_where(db, "id = ? AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?", [text(link_id), at(now)])?
+    if found.is_empty() { .None } else { .Some(found[0].clone()) }
+}
+
+/// Remembers a device that got in, so asking for approval later does not lock it out.
+pub fn trust_device(db: sqlite.Db, thumbprint: str, client: Client, now: i64) needs { sqlite.Raw } fails { Refusal } {
+    let _ = changed(db, "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at) VALUES (?, ?, ?) ON CONFLICT (proof_key_thumbprint) DO UPDATE SET client_json = coalesce(excluded.client_json, auth_connect_devices.client_json) RETURNING proof_key_thumbprint", [text(thumbprint), .Text(client.json()), at(now)])?
+}
+
+/// Lets a waiting device in. `false` when nothing waits under that id anymore.
+pub fn approve_device(db: sqlite.Db, link_id: str, now: i64) -> bool needs { sqlite.Raw } fails { Refusal } {
+    !changed(db, "INSERT INTO auth_connect_devices (proof_key_thumbprint, client_json, approved_at) SELECT proof_key_thumbprint, requested_client_json, ?1 FROM auth_pairing_links WHERE id = ?2 AND requires_connect_approval = 1 AND proof_key_thumbprint IS NOT NULL AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 ON CONFLICT (proof_key_thumbprint) DO UPDATE SET client_json = coalesce(excluded.client_json, auth_connect_devices.client_json) RETURNING proof_key_thumbprint", [at(now), text(link_id)])?.is_empty()
 }

@@ -3,10 +3,11 @@
 import { Host } from "./host.js"
 import { missing } from "./icons.js"
 import * as files from "./files.js"
-import { Socket, pair, request, signedIn, takeCode } from "./server.js"
+import * as machines from "./machines.js"
+import { Sockets, pair, request, signedIn, takeCode } from "./server.js"
 
 const MAX_FILE = 52428800
-const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8 }
+const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8, answered: 9 }
 const utf8 = new TextEncoder()
 const notice = document.querySelector("#notice")
 
@@ -58,12 +59,18 @@ async function start() {
   const inbox = []
   let now = null, body = new Uint8Array()
   const put = (kind, numbers = [], bytes = new Uint8Array()) => { inbox.push([kind, numbers, bytes]); host.wake() }
-  const socket = new Socket((what, how, why) => {
-    if (what === "frame") { put(CAME.frame, [], utf8.encode(how)); return }
-    if (what === "open") { put(CAME.open); return }
-    put(CAME.closed, [how], utf8.encode(why))
-    if (how === 2) askForCode(why).then(() => location.reload())
+  const sockets = new Sockets((n, what, how, why) => {
+    if (what === "frame") { put(CAME.frame, [n], utf8.encode(how)); return }
+    if (what === "open") { put(CAME.open, [n, how ? 1 : 0]); return }
+    put(CAME.closed, [n, how], utf8.encode(why))
+    if (how === 2 && own === n) askForCode(why).then(() => location.reload())
   })
+  let own = 0
+  const answer = async (ask, work) => {
+    let good = 1, said = ""
+    try { said = await work() ?? "" } catch (e) { good = 0; said = e.message }
+    put(CAME.answered, [ask, good], utf8.encode(said))
+  }
   const attach = (list) => {
     for (const f of list) { const [path, name] = files.keep(f, f.name); put(CAME.file, [f.size], utf8.encode(`${path}\n${name}`)) }
     put(CAME.filesEnd)
@@ -86,20 +93,27 @@ async function start() {
     t3_web_host_size: () => BigInt(body.length),
     t3_web_host_take: (at, len) => { host.bytes(at, len).set(body.subarray(0, len)) },
     t3_web_host_wake: (ms) => { host.due = Math.min(host.due, Number(ms > 60000n ? 60000n : ms)) },
-    t3_web_host_open_socket: () => socket.open(),
-    t3_web_host_close_socket: () => socket.close(),
-    t3_web_host_send: (at, len) => socket.send(text(at, len)),
-    t3_web_host_fetch: async (id, m, mLen, p, pLen, h, hLen, f, fLen, keep) => {
-      const method = text(m, mLen), path = text(p, pLen), lines = text(h, hLen).split("\n"), name = text(f, fLen)
+    t3_web_host_encrypted: () => (location.protocol === "https:" ? 1 : 0),
+    t3_web_host_origin: () => { body = utf8.encode(location.origin) },
+    t3_web_host_open_socket: (n, id, idLen, u, uLen) => { const who = text(id, idLen); if (!who) own = Number(n); sockets.open(Number(n), who, text(u, uLen)) },
+    t3_web_host_close_socket: (n) => sockets.close(Number(n)),
+    t3_web_host_send: (n, at, len) => sockets.send(Number(n), text(at, len)),
+    t3_web_host_greet: (ask, u, uLen) => { const url = text(u, uLen); answer(Number(ask), () => machines.greet(url)) },
+    t3_web_host_pair: (ask, u, uLen, i, iLen, c, cLen, bound) => { const url = text(u, uLen), id = text(i, iLen), code = text(c, cLen); answer(Number(ask), () => machines.enlist(url, id, code, !!bound)) },
+    t3_web_host_link_code: (ask, i, iLen, u, uLen, a, aLen) => { const id = text(i, iLen), url = text(u, uLen), access = text(a, aLen); answer(Number(ask), () => machines.linkCode(id, url, access)) },
+    t3_web_host_forget: (at, len) => { machines.forget(text(at, len)) },
+    t3_web_host_fetch: async (n, id, w, wLen, u, uLen, secret, m, mLen, p, pLen, h, hLen, f, fLen, keep) => {
+      const who = text(w, wLen), url = text(u, uLen), method = text(m, mLen), path = text(p, pLen), lines = text(h, hLen).split("\n"), name = text(f, fLen)
       const headers = {}
       for (let i = 0; i + 1 < lines.length; i += 2) headers[lines[i]] = lines[i + 1]
-      const sent = !keep && name ? files.file(name) : undefined
+      // A body is a file the page holds, or the words after "text:".
+      const sent = keep || !name ? undefined : name.startsWith("text:") ? name.slice(5) : files.file(name)
       let status = 0, got = ""
       if (!keep && name && !sent) got = "The file is no longer there."
       else if (sent && sent.size > MAX_FILE) got = `${name.split("/").pop()} is over 50 MB.`
-      else [status, got] = await request(method, path, headers, sent, !!keep)
+      else [status, got] = await (who ? machines.requestAt(who, url, method, path, headers, sent, !!keep, !!secret) : request(method, path, headers, sent, !!keep))
       if (got instanceof Blob) got = files.keep(got, name)[0]
-      put(CAME.answer, [Number(id), status], utf8.encode(got))
+      put(CAME.answer, [Number(n), Number(id), status], utf8.encode(got))
     },
     t3_web_host_load: (at, len) => { const key = text(at, len); let had = ""; try { had = store(key).getItem("t3code:" + key) ?? "" } catch {} body = utf8.encode(had) },
     t3_web_host_save: (at, len, t, tLen) => { const key = text(at, len); try { store(key).setItem("t3code:" + key, text(t, tLen)) } catch {} },
@@ -126,7 +140,7 @@ async function start() {
     const at = program.__blood_last_trap_ptr?.() >>> 0, note = at ? new DataView(host.memory.buffer, at, 16) : null
     const [kind, place, name, len] = note ? [0, 4, 8, 12].map((i) => note.getUint32(i, true)) : []
     console.error(e, kind ? `kind ${kind} at ${place} in ${name + len <= host.memory.buffer.byteLength ? host.string(name, len) : ""}` : "")
-    socket.close()
+    sockets.closeAll()
     tell("The page stopped", "Something went wrong in this page. Your threads are safe on the server.", { again: true })
   }
   // For `web/check.mjs`: what is on screen, and which icons have no drawing.

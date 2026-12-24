@@ -4,6 +4,9 @@ namespace t3.auth
 /// Agent clients signed in through `/mcp` hold sessions that nothing else accepts.
 const MCP_CLIENT: str = "mcp-client"
 pub const SESSION_TTL_MS: i64 = 2_592_000_000
+/// A key-bound token, which its holder replaces often.
+pub const KEY_SESSION_TTL_MS: i64 = 3_600_000
+pub const RENEWAL_WINDOW_MS: i64 = 2_592_000_000
 
 /// What a client said about itself, or its request showed.
 @derive(Eq, Show)
@@ -24,7 +27,14 @@ pub struct Session {
     pub scopes: Vec<str>
     pub issued_ms: i64
     pub expires_ms: i64
+    /// The key whose holder alone may use this.
+    pub thumbprint: Option<str> = .None
+    /// The holder may trade its token for a fresh one while the row lives.
+    pub renewable: bool = false
 }
+
+/// A new session's key. `window_ms` is how long each renewal keeps it alive, if it can renew.
+pub struct Binding { pub thumbprint: str, pub window_ms: Option<i64> = .None }
 
 @derive(Eq, Show)
 pub struct SessionRow { pub session: Session, pub client: Client, pub last_connected: Option<str> }
@@ -54,12 +64,17 @@ fn changed(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> Vec<str> needs {
     ids(rows_of(db, sql, params)?)
 }
 
-pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, scopes: Vec<str>, client: Client, replace: Replace, now: i64, ttl_ms: i64 = SESSION_TTL_MS) -> Issued
+pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, scopes: Vec<str>, client: Client, replace: Replace, now: i64, ttl_ms: i64 = SESSION_TTL_MS, binding: Option<Binding> = .None) -> Issued
     needs { sqlite.Raw, std.sys.Random } fails { Refusal }
 {
     let s = Session {
         id: t3.config.uuid(), subject: subject.clone(), method: method.clone(), scopes: scopes.clone()
         issued_ms: now, expires_ms: now + ttl_ms
+    }
+    let row_ends = s.expires_ms
+    if binding is .Some(b) {
+        s.thumbprint = .Some(b.thumbprint.clone())
+        if b.window_ms is .Some(window) { s.renewable = true; row_ends = now + window }
     }
     let replaced: Vec<str> = []
     try {
@@ -70,11 +85,11 @@ pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, sco
             .Id(id) => ids(db.query("UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND method = ?3 AND revoked_at IS NULL AND expires_at > ?1 RETURNING session_id", [at(now), text(id), text(method)])?)
         }
         db.run(
-            "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "INSERT INTO auth_sessions (session_id, subject, scopes, method, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, issued_at, expires_at, proof_key_thumbprint) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             [
                 text(s.id), text(subject), .Text(json_list(scopes)), text(method)
                 opt(client.label), opt(client.ip), opt(client.user_agent), text(client.device), opt(client.os), opt(client.browser)
-                at(now), at(s.expires_ms)
+                at(now), at(row_ends), opt(s.thumbprint)
             ]
         )?
         db.script("COMMIT")?
@@ -96,6 +111,7 @@ fn session_in(row: Vec<sqlite.Val>) -> Session {
     Session {
         id: row[0].text(), subject: row[1].text(), method: row[2].text(), scopes: scopes_in(row[3].text())
         issued_ms: t3.config.from_iso(row[4].text()) ?? 0, expires_ms: t3.config.from_iso(row[5].text()) ?? 0
+        thumbprint: row[7].opt_text()
     }
 }
 
@@ -106,20 +122,55 @@ pub fn live_session(db: sqlite.Db, id: str, now: i64) -> Session needs { sqlite.
     if !(rows[0][6] is .Null) { fail Refusal.Revoked }
     let s = session_in(rows[0])
     if s.expires_ms <= now { fail Refusal.Expired }
-    if !(rows[0][7] is .Null) { fail Refusal.ProofRequired }
     s
 }
 
+/// The session of a token. When it has a thumbprint the request must also prove that key.
 pub fn verify_session(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> Session needs { sqlite.Raw } fails { Refusal } {
     let claims = signed_claims(key, token) ?? fail Refusal.Invalid
     if !claims_are(claims, "session") { fail Refusal.Invalid }
     let s = live_session(db, t3.config.get_str(claims, "sid") ?? "", now)?
-    // Renewable sessions outlive their token's own expiry, and only the row counts for them.
-    let row_decides = t3.config.get_i64(claims, "plk") == .Some(1)
-    if !row_decides && (t3.config.get_i64(claims, "exp") ?? 0) <= now { fail Refusal.Expired }
-    if t3.config.get(claims, "jkt") is .Some(_) { fail Refusal.ProofRequired }
+    // A peer link's token is never issued again, so only the row counts for it.
+    if t3.config.get_i64(claims, "plk") != .Some(1) {
+        let ends = t3.config.get_i64(claims, "exp") ?? 0
+        if ends <= now { fail Refusal.Expired }
+        s.expires_ms = ends
+    }
+    if t3.config.get_str(claims, "jkt") != s.thumbprint { fail Refusal.BadProof(.InvalidProof) }
     if s.subject == MCP_CLIENT { fail Refusal.Invalid }
     s
+}
+
+/// Trades a renewable token, expired or not, for a fresh one on the same session. The caller has
+/// checked a proof of `thumbprint` and passes `spend` to use it up.
+pub fn renew_session(db: sqlite.Db, key: Vec<u8>, token: str, thumbprint: str, spend: || -> Result<(), Refusal>, now: i64) -> Issued needs { sqlite.Raw } fails { Refusal } {
+    let claims = signed_claims(key, token) ?? fail Refusal.Invalid
+    if !claims_are(claims, "session") || t3.config.get_i64(claims, "rnw") != .Some(1) || t3.config.get_str(claims, "jkt") != .Some(thumbprint.clone()) { fail Refusal.Invalid }
+    let s = live_session(db, t3.config.get_str(claims, "sid") ?? "", now)?
+    spend()?
+    let kept = changed(db, "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ? RETURNING session_id", [at(now + RENEWAL_WINDOW_MS), text(s.id), at(now)])?
+    if kept.is_empty() { fail Refusal.Invalid }
+    s.issued_ms = now
+    s.expires_ms = now + KEY_SESSION_TTL_MS
+    s.thumbprint = .Some(thumbprint.clone())
+    s.renewable = true
+    Issued { token: sign(key, session_claims(s)), session: s, replaced: [] }
+}
+
+/// Whether an open socket may outlive the session it runs on: that session was renewed in place, or
+/// its device got a newer one that grants all the socket was opened with. Answers which session it
+/// runs on now, and until when.
+pub fn carry_over(db: sqlite.Db, opened: Session, last: str, newest: Option<str>, now: i64) -> Option<(str, i64)> needs { sqlite.Raw } {
+    let kept: Result<Session, Refusal> = try live_session(db, last, now)
+    match kept {
+        .Ok(s) => return .Some((last.clone(), s.expires_ms))
+        .Err(e) => if !(e is .Expired) { return .None }
+    }
+    let id = newest?
+    if id == last { return .None }
+    let s = (try live_session(db, id, now)).ok()?
+    if s.subject != opened.subject || !opened.scopes.all({ scope => s.scopes.contains(scope) }) { return .None }
+    .Some((id.clone(), s.expires_ms))
 }
 
 /// Live sessions plus the ones still connected, most capable and newest first.
@@ -156,7 +207,7 @@ pub fn Client.json(c: Client) -> str {
 pub fn SessionRow.json(r: SessionRow, connected: bool, current: bool) -> str {
     let client = r.client.json()
     let last = match r.last_connected { .Some(t) => json_str(t), .None => "null" }
-    "{\"sessionId\":${json_str(r.session.id)},\"subject\":${json_str(r.session.subject)},${scope_fields(r.session.scopes)},\"method\":${json_str(r.session.method)},\"client\":$client,\"issuedAt\":\"${t3.config.iso(r.session.issued_ms)}\",\"expiresAt\":\"${t3.config.iso(r.session.expires_ms)}\",\"lastConnectedAt\":$last,\"connected\":$connected,\"current\":$current}"
+    "{\"sessionId\":${json_str(r.session.id)},\"subject\":${json_str(r.session.subject)},${scope_fields(r.session.scopes)},\"method\":${json_str(r.session.method)},\"client\":$client,\"issuedAt\":\"${t3.config.iso(r.session.issued_ms)}\",\"expiresAt\":\"${t3.config.iso(r.session.expires_ms)}\",\"lastConnectedAt\":$last,\"connected\":$connected${tail("proofKeyThumbprint", r.session.thumbprint)},\"current\":$current}"
 }
 
 fn tail(name: str, v: Option<str>) -> str {
@@ -167,27 +218,38 @@ pub fn mark_connected(db: sqlite.Db, id: str, now: i64) needs { sqlite.Raw } fai
     let _ = changed(db, "UPDATE auth_sessions SET last_connected_at = ? WHERE session_id = ? AND revoked_at IS NULL RETURNING session_id", [at(now), text(id)])?
 }
 
-/// Revokes sessions and returns the ones that were live. A device's other sessions go with it.
+/// The key a session is bound to, whether the session is live or not.
+fn key_of(db: sqlite.Db, id: str) -> Vec<str> needs { sqlite.Raw } fails { Refusal } {
+    changed(db, "SELECT proof_key_thumbprint FROM auth_sessions WHERE session_id = ? AND proof_key_thumbprint IS NOT NULL", [text(id)])?
+}
+
+/// Revokes sessions and returns the ones that were live. A device's other sessions go with it,
+/// unless it is the caller's own device.
 pub fn revoke_session(db: sqlite.Db, own: Option<str>, id: str, now: i64) -> Vec<str> needs { sqlite.Raw } fails { Refusal } {
-    if own is .Some(mine) && mine == id { fail Refusal.OwnSession }
-    let keys = changed(db, "SELECT proof_key_thumbprint FROM auth_sessions WHERE session_id = ? AND proof_key_thumbprint IS NOT NULL", [text(id)])?
-    if keys.is_empty() {
+    let mine = own ?? ""
+    if mine == id { fail Refusal.OwnSession }
+    let keys = key_of(db, id)?
+    if keys.is_empty() || keys == key_of(db, mine)? {
         return changed(db, "UPDATE auth_sessions SET revoked_at = ? WHERE session_id = ? AND revoked_at IS NULL RETURNING session_id", [at(now), text(id)])?
     }
     let (_, ended) = revoke_device(db, keys[0], now)?
     ended
 }
 
-/// Stops trusting a device and ends its sessions. Answers whether it was trusted, and which ended.
+/// Stops trusting a device and ends its sessions. Answers whether it had any of them, and which ended.
 pub fn revoke_device(db: sqlite.Db, thumbprint: str, now: i64) -> (bool, Vec<str>) needs { sqlite.Raw } fails { Refusal } {
     let trusted = revoke_connect_device(db, thumbprint, now)?
-    (trusted, changed(db, "UPDATE auth_sessions SET revoked_at = ? WHERE proof_key_thumbprint = ? AND revoked_at IS NULL RETURNING session_id", [at(now), text(thumbprint)])?)
+    let ended = changed(db, "UPDATE auth_sessions SET revoked_at = ? WHERE proof_key_thumbprint = ? AND revoked_at IS NULL RETURNING session_id", [at(now), text(thumbprint)])?
+    (trusted || !ended.is_empty(), ended)
 }
 
-/// Ends every other way in: sessions, unspent pairing links and trusted devices.
+/// Ends every other way in: sessions, unspent pairing links and trusted devices. The caller's own
+/// device stays trusted.
 pub fn revoke_other_sessions(db: sqlite.Db, own: str, now: i64) -> Vec<str> needs { sqlite.Raw } fails { Refusal } {
-    let _ = changed(db, "UPDATE auth_pairing_links SET revoked_at = ? WHERE revoked_at IS NULL AND consumed_at IS NULL RETURNING id", [at(now)])?
-    let _ = changed(db, "DELETE FROM auth_connect_devices RETURNING proof_key_thumbprint", [])?
+    let keys = key_of(db, own)?
+    let mine: sqlite.Val = if keys.is_empty() { .Null } else { text(keys[0]) }
+    let _ = changed(db, "UPDATE auth_pairing_links SET revoked_at = ? WHERE revoked_at IS NULL AND consumed_at IS NULL AND (proof_key_thumbprint IS NULL OR proof_key_thumbprint IS NOT ?) RETURNING id", [at(now), mine.clone()])?
+    let _ = changed(db, "DELETE FROM auth_connect_devices WHERE proof_key_thumbprint IS NOT ? RETURNING proof_key_thumbprint", [mine])?
     changed(db, "UPDATE auth_sessions SET revoked_at = ? WHERE session_id <> ? AND revoked_at IS NULL RETURNING session_id", [at(now), text(own)])?
 }
 
@@ -214,7 +276,7 @@ pub fn list_waiting_devices(db: sqlite.Db, now: i64) -> Vec<(str, str)> needs { 
 }
 
 /// The short code a waiting device and its approver compare.
-fn verification_code(thumbprint: str) -> str {
+pub fn verification_code(thumbprint: str) -> str {
     let digits = std.bytes.of_str("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
     let letters = std.bytes.of_str(ALPHABET)
     let out = std.bytes.Bytes.new()

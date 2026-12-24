@@ -3,6 +3,7 @@
 # home that serves only our files: pairing, a project, messages, an approval, a question, a
 # server that goes away and comes back, a reload and other sizes. It fails on any page error and
 # on any call to another address. No model runs (`stand_in_claude.mjs`). About a minute.
+# `STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=…` checks several machines, on three more ports.
 # usage: web/check.sh T3 PORT OUT_DIR [CLIENT_DIR]     (source tools/dev-env.sh first)
 # CLIENT_DIR is what web/build made; without it, the client/ beside T3.
 set -eu
