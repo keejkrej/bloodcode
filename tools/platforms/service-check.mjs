@@ -145,10 +145,12 @@ async function byHand() {
     return { child, end, gone };
   };
   const within = (gone, ms) => Promise.race([gone, pause(ms).then(() => "still running")]);
+  // Windows can take minutes to start a newly staged executable for the first time.
+  const startupMs = windows ? 240000 : 30000;
 
   select(builds[0]);
   const first = start(launcher, words);
-  const one = await served(at);
+  const one = await served(at, undefined, startupMs);
   check("the launcher starts the selected build, with service.env", one, read(at.log));
   check("and its log has what the server says", read(at.log).includes("Bloodcode server is ready."), read(at.log));
   const second = start(launcher, words);
@@ -158,7 +160,7 @@ async function byHand() {
 
   select(builds[1]);
   ask("restart");
-  const two = await served(at, one);
+  const two = await served(at, one, startupMs);
   check("asked to restart, it starts the build that is selected now", two && read(at.log).includes(`Restarting with bloodcode@${builds[1].version}`), read(at.log));
   ask("stop");
   const how = await within(first.gone, 25000);
@@ -169,9 +171,16 @@ async function byHand() {
     // The task's own command. Ending the task ends only this console host.
     const before = read(at.log).length;
     const line = ["--headless", ...[launcher, ...words].map((word) => `"${word}"`)].join(" ");
-    const host = start(path.join(process.env.SystemRoot, "System32", "conhost.exe"), [line], { windowsVerbatimArguments: true });
-    check("the task's own command starts it as well", await served(at, two), read(at.log).slice(before));
-    host.end();
+    // Headless conhost can exit successfully before launching anything if it sees EOF on stdin.
+    const host = start(path.join(process.env.SystemRoot, "System32", "conhost.exe"), [line], {
+      windowsVerbatimArguments: true, stdio: ["pipe", "ignore", "ignore"],
+    });
+    try {
+      check("the task's own command starts it as well", await served(at, two, startupMs), read(at.log).slice(before));
+    } finally {
+      host.end();
+      host.child.stdin?.destroy();
+    }
     check("without its console the launcher ends the server", await silent(), read(at.log).slice(before));
   }
   first.end();

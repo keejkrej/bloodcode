@@ -273,7 +273,8 @@ if (windows && services) {
   check("a service under a check's name is refused outside a check", asked.status === 1 && asked.stderr.includes("is not a check's"), asked.stderr || asked.stdout);
 }
 if (!linux && services) {
-  const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: 180000 });
+  // The Windows check waits for three cold starts and still needs time to stop its children.
+  const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: windows ? 15 * 60000 : 180000 });
   check("service-check", tried.status === 0);
   console.log((tried.status === 0 ? tried.stdout.split("\n").at(-2) : tried.stdout + tried.stderr).replace(/^/gm, "       "));
 }
