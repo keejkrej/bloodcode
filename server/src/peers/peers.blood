@@ -1,0 +1,154 @@
+/// Links from this server to other T3 Code machines: signing in there, keeping the link, and calling
+/// the agents' tools of the other machine. The side that is called is in `server/src/auth/links.blood`.
+///
+/// A link's token is a key to the other machine. It lives only in the folder of secrets, goes only to
+/// an address that answered as that machine a moment before, and is in no log, event or answer.
+namespace t3.peers
+
+/// What went wrong with a link, in words for a person or an agent. `reason` is one the clients know.
+@derive(Eq, Show)
+pub struct LinkError { pub reason: str, pub message: str, pub answered_as: Option<str> = .None }
+
+fn because(reason: str, message: str) -> LinkError { LinkError { reason: reason.clone(), message: message.clone() } }
+
+/// A link as it is stored. `urls` are tried in this order.
+@derive(Eq, Show)
+pub struct Link {
+    pub environment: str
+    pub label: str
+    pub urls: Vec<str>
+    pub access: str
+    pub linked_at: str
+    pub expires_at: str
+    pub reached_at: Option<str>
+    pub error: Option<str>
+    secret: str
+}
+
+/// What a machine says about itself to anyone who asks.
+@derive(Eq, Show)
+pub struct Peer { pub environment: str, pub label: str, pub can: Vec<str> }
+
+/// Whether it holds a linked agent to its limits and keeps its work within its link.
+fn Peer.holds_limits(p: Peer) -> bool { p.can.contains("mcpModeLimitHeader") && p.can.contains("linkFence") }
+
+/// What the threads share: the tool sessions on other machines, by machine and address.
+struct Held { me: str = "", label: str = "", sessions: Map<str, str> = Map.new(), awaited: Vec<Awaited> = [], closing: bool = false }
+
+/// A thread that an agent launched on another machine and wants to hear the end of, until the
+/// millisecond `until`. Only this server's memory knows of it.
+@derive(Eq, Show)
+pub struct Awaited { pub environment: str, pub thread: str, pub run: str, pub link: str, pub caller: str, pub until: i64 }
+
+/// The links of this server. `roots` is the file of extra certificate authorities, or empty.
+pub struct Peers { db: str, secrets: t3.connect.Secrets, roots: str, held: std.sync.Shared<std.sync.Mutex<Held>> }
+
+pub fn Peers.new(db: str, secrets_dir: str, roots: str) -> Peers {
+    Peers { db: db.clone(), secrets: t3.connect.Secrets { dir: secrets_dir.clone() }, roots: roots.clone(), held: std.sync.Shared.new_mutex(Held {}) }
+}
+pub fn Peers.share(p: Peers) -> Peers { Peers { db: p.db.clone(), secrets: t3.connect.Secrets { dir: p.secrets.dir.clone() }, roots: p.roots.clone(), held: p.held.share() } }
+pub fn Peers.release(move p: Peers) {
+    let Peers { held, .. } = move p
+    std.sync.Shared.release_mutex(move held)
+}
+
+/// Tells the links what this machine is called. `about` is its description as clients see it.
+pub fn Peers.describe(p: Peers, about: str) {
+    let v = t3.orch.J.stored(about)
+    let (me, label) = (v.str_or("environmentId", ""), v.str_or("label", ""))
+    p.held.with_mutex({ mut h => h.me = me.clone(); h.label = label.clone() })
+}
+pub fn Peers.expect(p: Peers, a: Awaited) { p.held.with_mutex({ mut h => if !h.awaited.any({ x => x.environment == a.environment && x.run == a.run }) { h.awaited.push(a.clone()) } }) }
+pub fn Peers.expected(p: Peers) -> Vec<Awaited> { p.held.with_mutex({ mut h => h.awaited.clone() }) }
+pub fn Peers.heard(p: Peers, a: Awaited) { p.held.with_mutex({ mut h => h.awaited.retain({ x => x.environment != a.environment || x.run != a.run }) }) }
+
+/// The server is stopping: whoever waits for another machine gives up.
+pub fn Peers.close(p: Peers) { p.held.with_mutex({ mut h => h.closing = true }) }
+pub fn Peers.closing(p: Peers) -> bool { p.held.with_mutex({ mut h => h.closing }) }
+
+fn Peers.me(p: Peers) -> str { p.held.with_mutex({ mut h => h.me.clone() }) }
+
+/// What the other machine calls this one's link.
+fn Peers.client_name(p: Peers) -> str { "T3 Code · ${p.held.with_mutex({ mut h => h.label.clone() })}" }
+
+const STORAGE: str = "Linked environments could not be read or saved here. The server log has details."
+
+fn broken() -> LinkError { because("storage", STORAGE) }
+
+fn Peers.rows(p: Peers, statement: str, params: Vec<sqlite.Val>) -> Vec<Vec<sqlite.Val>> needs { sqlite.Raw } fails { LinkError } {
+    let db = sqlite.Db.open(p.db, .ReadWrite) catch { _ => fail broken() }
+    let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
+    let got: Option<Vec<Vec<sqlite.Val>>> = try t3.orch.rows(db, statement, params)
+    sqlite.Db.close(move db)
+    got ?? fail broken()
+}
+
+const COLUMNS: str = "environment_id, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, secret_name, fenced"
+
+fn text_of(v: sqlite.Val) -> Option<str> { match v { .Text(t) => .Some(t.clone()), _ => .None } }
+
+fn at(r: Vec<sqlite.Val>, i: u64) -> str { text_of(r[i]) ?? "" }
+
+fn link_of(r: Vec<sqlite.Val>) -> Link {
+    let urls: Vec<str> = []
+    if t3.orch.J.stored(at(r, 2)) is .Arr(all) { for u in all { if u is .Str(url) { urls.push(url.clone()) } } }
+    let fenced = match r[9] { .Int(n) => n == 1, _ => false }
+    Link {
+        environment: at(r, 0), label: at(r, 1), urls, access: at(r, 3), linked_at: at(r, 4)
+        // Its token is from before links had to stay within their limits, so the other machine would
+        // not hold it to them. Like an expired link, only a new code brings it back.
+        expires_at: if fenced { at(r, 5) } else { at(r, 4) }
+        reached_at: text_of(r[6]), error: text_of(r[7]), secret: at(r, 8)
+    }
+}
+
+/// Every link, by name.
+pub fn Peers.all(p: Peers) -> Vec<Link> needs { sqlite.Raw } fails { LinkError } {
+    let out: Vec<Link> = []
+    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links ORDER BY label, environment_id", [])? { out.push(link_of(r)) }
+    out
+}
+
+pub fn Peers.get(p: Peers, environment: str) -> Option<Link> needs { sqlite.Raw } fails { LinkError } {
+    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links WHERE environment_id = ?", [.Text(environment.clone())])? { return .Some(link_of(r)) }
+    .None
+}
+
+pub fn Link.expired(l: Link, now: i64) -> bool { (t3.config.from_iso(l.expires_at) ?? 0) <= now }
+
+/// The names of the links that still hold, from what is stored.
+pub fn Peers.names(p: Peers, now: i64) -> t3.orch.J needs { sqlite.Raw } fails { LinkError } {
+    let out: Vec<t3.orch.J> = []
+    for l in p.all()? { if !l.expired(now) { out.push(t3.orch.obj([("environmentId", .Str(l.environment.clone())), ("label", .Str(l.label.clone()))])) } }
+    .Arr(out)
+}
+
+/// A link as the clients show it. The secret's name is not part of that.
+pub fn Link.json(l: Link) -> t3.orch.J {
+    let urls: Vec<t3.orch.J> = []
+    for u in l.urls { urls.push(.Str(u.clone())) }
+    t3.orch.obj([("environmentId", .Str(l.environment.clone())), ("label", .Str(l.label.clone())), ("urls", .Arr(urls)), ("access", .Str(l.access.clone())), ("linkedAt", .Str(l.linked_at.clone())), ("expiresAt", .Str(l.expires_at.clone())), ("lastReachedAt", t3.orch.J.opt(l.reached_at)), ("lastError", t3.orch.J.opt(l.error))])
+}
+
+/// Another machine's name follows what that machine answers with.
+fn Peers.rename(p: Peers, mut l: Link, label: str) needs { sqlite.Raw } {
+    if l.label == label { return }
+    let _ = try p.rows("UPDATE peer_environment_links SET label = ? WHERE environment_id = ?", [.Text(label.clone()), .Text(l.environment.clone())])
+    l.label = label.clone()
+}
+
+/// Keeps how the last call went, for the list of links.
+fn Peers.outcome(p: Peers, environment: str, error: Option<str>, now: i64) needs { sqlite.Raw } {
+    let _ = match error {
+        .None => try p.rows("UPDATE peer_environment_links SET last_reached_at = ?, last_error = NULL WHERE environment_id = ?", [.Text(t3.config.iso(now)), .Text(environment.clone())])
+        .Some(why) => try p.rows("UPDATE peer_environment_links SET last_error = ? WHERE environment_id = ?", [.Text(why.clone()), .Text(environment.clone())])
+    }
+}
+
+/// Using a link renews it on the other machine, which says until when. An earlier end is not kept.
+fn Peers.renewed(p: Peers, l: Link, until: str) needs { sqlite.Raw } {
+    let ms = t3.config.from_iso(until) ?? return
+    if ms <= (t3.config.from_iso(l.expires_at) ?? 0) { return }
+    let at = t3.config.iso(ms)
+    let _ = try p.rows("UPDATE peer_environment_links SET expires_at = ? WHERE environment_id = ? AND expires_at < ?", [.Text(at.clone()), .Text(l.environment.clone()), .Text(at.clone())])
+}

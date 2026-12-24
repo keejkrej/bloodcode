@@ -39,7 +39,7 @@ async function run(t3, port) {
     keep("a hidden tool", !!(await full.call("delegate_task", { task: "SAY x" })).refused);
 
     // Every tool that would take the calling thread or its project.
-    const open = [["t3_thread_list"], ["t3_thread_launch", { title: "x" }], ["list_scheduled_tasks"], ["schedule_task", { prompt: "x", schedule: { type: "interval", everyMinutes: 60 } }], ["t3_thread_update", { action: "rename", title: "x" }], ["t3_thread_organize", { action: "settle" }],
+    const open = [["t3_thread_list"], ["t3_thread_launch", { title: "x" }], ["list_scheduled_tasks"], ["schedule_task", { prompt: "x", schedule: { type: "interval", everyMs: 3_600_000 } }], ["t3_thread_update", { action: "rename", title: "x" }], ["t3_thread_organize", { action: "settle" }],
       ["t3_thread_configure"], ["t3_queue", { action: "list" }], ["t3_pending_request", { action: "list" }], ["t3_worktree_list"], ["list_thread_pull_requests"], ["link_pull_request", { url: "https://github.com/a/b/pull/1" }], ["watch_pull_request", { url: "https://github.com/a/b/pull/1" }]];
     for (const [name, input] of open) keep(`no target ${name}`, await full.call(name, input));
 
@@ -56,7 +56,7 @@ async function run(t3, port) {
 
     // Changing.
     const changes = [["t3_thread_send", { threadId: "careful", message: "SAY x" }], ["t3_thread_update", { threadId: "careful", action: "rename", title: "Taken" }], ["t3_thread_organize", { threadId: "careful", action: "settle" }],
-      ["t3_thread_interrupt", { threadId: "careful" }], ["t3_thread_launch", { projectId: "p", title: "x", runtimeMode: "full-access" }], ["schedule_task", { projectId: "p", prompt: "x", schedule: { type: "interval", everyMinutes: 60 } }],
+      ["t3_thread_interrupt", { threadId: "careful" }], ["t3_thread_launch", { projectId: "p", title: "x", runtimeMode: "full-access" }], ["schedule_task", { projectId: "p", prompt: "x", schedule: { type: "interval", everyMs: 3_600_000 } }],
       ["t3_project_update", { projectId: "p", title: "Taken" }], ["t3_project_delete", { projectId: "p" }], ["t3_thread_send", { threadId: "own", message: "SAY x" }]];
     for (const [who, far] of [["reader", reader], ["edits", edits], ["narrowed", narrowed]]) for (const [i, [name, input]] of changes.entries()) keep(`${who} ${i} ${name}`, await far.call(name, input));
 

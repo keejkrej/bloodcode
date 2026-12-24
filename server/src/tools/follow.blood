@@ -1,0 +1,404 @@
+/// Follows what threads here gave to linked machines: waits there until a task ends, brings its result
+/// or its questions here, and stops there what was stopped here. All it needs is in the database, so a
+/// restart of either side only delays it.
+namespace t3.tools
+
+/// How many are waited for at the same time. With more, they take turns.
+const FOLLOWERS: u64 = 16
+const LONG_WAIT_MS: i64 = 600_000
+/// A run that waits behind others is looked at again soon, to see it start.
+const QUEUED_WAIT_MS: i64 = 15_000
+const TURN_MS: i64 = 20_000
+const SCAN_NS: i64 = 500_000_000
+const FIRST_PAUSE_MS: i64 = 2_000
+const LONGEST_PAUSE_MS: i64 = 300_000
+const NO_REPLY: str = "(The thread in the linked environment ended without a reply.)"
+
+/// A task on another machine, or a thread there that somebody wants to hear the end of.
+struct Duty { key: str, parent: str, task: str, notice: Option<t3.peers.Awaited> = .None }
+
+/// What is known of a duty between two looks. `questions`: those the parent was told of.
+struct Track { key: str, busy: bool = false, due: i64 = 0, tries: i64 = 0, questions: Vec<str> = [], known: bool = false }
+
+struct Rounds { tracks: Vec<Track> = [], count: u64 = 0 }
+
+/// What a follower works with. `path` is the database.
+struct Post { path: str, here: str }
+
+/// What a wait came to: the answer there and what that machine can do, or why there is none, or that
+/// this server has a reason to look again first.
+enum Outcome { Said(t3.orch.J, Vec<str>), Lost(Failure), Look }
+
+
+/// Follows everything until [[t3.peers.Peers.close]]. `path` is the database, `here` this environment.
+pub fn follow_remote(areas: t3.rpc.Areas, path: str, here: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    let rounds = std.sync.Shared.new_mutex(Rounds {})
+    defer std.sync.Shared.release_mutex(move rounds)
+    let due = std.sync.Channel.unbounded<Duty>()
+    defer std.sync.Channel.release(move due)
+    let post = Post { path: path.clone(), here: here.clone() }
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..FOLLOWERS { hands.push_linear(fork { run_follower(areas, post, rounds, due) }) }
+        give_rounds(areas, path, rounds, due)
+        std.sync.Channel.close(due)
+        // Whoever still waits for another machine sees that the server stops, or is cut off.
+        for t in move hands { t.cancel() }
+    }
+}
+
+fn open_quietly(path: str) -> Option<sqlite.Db> needs { sqlite.Raw } {
+    let db = (try sqlite.Db.open(path, .ReadWrite)).ok() ?? return .None
+    let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
+    .Some(move db)
+}
+
+/// Finds what is to be followed and hands out what is due.
+fn give_rounds(areas: t3.rpc.Areas, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Clock } {
+    let db = open_quietly(path) ?? return
+    defer sqlite.Db.close(move db)
+    while !areas.peers.closing() {
+        let duties: Vec<Duty> = []
+        // Without an answer from the database everything stays as it is until the next look.
+        if (try t3.orch.open_remote_tasks(db)) is .Ok(tasks) {
+            for (thread, task) in tasks { duties.push(Duty { key: task.clone(), parent: thread.clone(), task: task.clone() }) }
+            for a in areas.peers.expected() { duties.push(Duty { key: "notice ${a.environment} ${a.run}", parent: a.caller.clone(), task: "", notice: .Some(a.clone()) }) }
+            for d in rounds.with_mutex({ mut r => r.next(duties, t3.config.now_ms()) }) { let _ = due.send(d.clone()) }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: SCAN_NS })
+    }
+}
+
+/// Which of these are due now. They count as busy until [[Rounds.done]].
+fn Rounds.next(mut r: Rounds, duties: Vec<Duty>, now: i64) -> Vec<Duty> {
+    r.tracks.retain({ t => t.busy || duties.any({ d => d.key == t.key }) })
+    r.count = duties.len()
+    let out: Vec<Duty> = []
+    for d in duties {
+        let i = match r.tracks.find_index({ t => t.key == d.key }) { .Some(i) => i, .None => { r.tracks.push(Track { key: d.key.clone() }); r.tracks.len() - 1 } }
+        if r.tracks[i].busy || r.tracks[i].due > now { continue }
+        r.tracks[i].busy = true
+        out.push(d.clone())
+    }
+    out
+}
+
+/// A look is over. After a failure the next one comes later and later.
+fn Rounds.done(mut r: Rounds, key: str, questions: Vec<str>, failed: bool, now: i64) {
+    let i = r.tracks.find_index({ t => t.key == key }) ?? return
+    r.tracks[i].busy = false
+    r.tracks[i].known = true
+    r.tracks[i].questions = questions.clone()
+    r.tracks[i].tries = if failed { r.tracks[i].tries + 1 } else { 0 }
+    r.tracks[i].due = if failed { now + pause_after(r.tracks[i].tries) } else { now }
+}
+
+fn pause_after(tries: i64) -> i64 { std.num.min(FIRST_PAUSE_MS << std.num.min(tries - 1, 10i64), LONGEST_PAUSE_MS) }
+
+fn run_follower(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    while (try due.recv()) is .Ok(duty) {
+        if areas.peers.closing() { continue }
+        let track = rounds.with_mutex({ mut r => match r.tracks.find_index({ t => t.key == duty.key }) { .Some(i) => r.tracks[i].clone(), .None => Track { key: duty.key.clone() } } })
+        let questions = track.questions.clone()
+        let failed = true
+        if open_quietly(p.path) is .Some(db) {
+            if !track.known { questions = waiting_questions(db, duty) }
+            failed = (try look_after(areas, db, p, rounds, duty, mut questions)) is .Err(_)
+            sqlite.Db.close(move db)
+        }
+        rounds.with_mutex({ mut r => r.done(duty.key, questions, failed, t3.config.now_ms()) })
+    }
+}
+
+/// The questions whose messages still wait in the parent's queue since before a restart.
+fn waiting_questions(db: sqlite.Db, d: Duty) -> Vec<str> needs { sqlite.Raw } {
+    let out: Vec<str> = []
+    if d.task.is_empty() { return out }
+    let first = t3.orch.remote_question(d.task)
+    for r in (try t3.orch.records(db, "runs", d.parent, "status = 'queued'", [])).ok() ?? [] {
+        let message = r.str_or("userMessageId", "")
+        if message.starts_with(first) { out.push(message[first.len()..].clone()) }
+    }
+    out
+}
+
+fn stored(e: t3.orch.ReadError) -> Failure { unreadable(e) }
+
+/// One look at a duty. A failure that asking again cannot mend ends a task.
+fn look_after(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, mut questions: Vec<str>) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    if d.notice is .Some(a) { return look_at_launch(areas, db, p, rounds, a)? }
+    look_at_task(areas, db, p, rounds, d, mut questions) catch { e => {
+        let why = final_reason(areas, db, d, e) ?? fail e.clone()
+        let task = task_followed(db, d)?
+        complete_task(areas, db, d, "failed", why, .Some("stopped"), remote_of(task).copy_at("stopCount"), [])?
+    } }
+}
+
+fn task_followed(db: sqlite.Db, d: Duty) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    (t3.orch.record(db, "subagents", d.parent, "subagent_id = ?2", [.Text(d.task.clone())]) catch { e => fail stored(e) }) ?? t3.orch.J.Null
+}
+
+/// Why following can never succeed, if so: the link was revoked, ran out or was forgotten, or the
+/// thread there is gone. A machine that sleeps comes back.
+fn final_reason(areas: t3.rpc.Areas, db: sqlite.Db, d: Duty, e: Failure) -> Option<str> needs { sqlite.Raw } {
+    if e.code is "capability_denied" | "thread_not_found" | "run_not_found" { return .Some(e.message.clone()) }
+    if e.code != "invalid_request" { return .None }
+    let task = (try task_followed(db, d)).ok() ?? return .None
+    let link = (try areas.peers.get(remote_of(task).str_or("environmentId", ""))).ok() ?? return .None
+    if link is .None { .Some(e.message.clone()) } else { .None }
+}
+
+/// Records here how a task ended there. What is refused because the task has its result already is done.
+fn complete_task(areas: t3.rpc.Areas, db: sqlite.Db, d: Duty, status: str, result: str, stopped: Option<str>, count: Option<t3.orch.J>, more: Vec<(str, t3.orch.J)>) needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let c = t3.orch.obj([("type", .Str("delegated_task.remote.complete")), ("commandId", .Str("command:remote-task-complete:${d.task}:${t3.config.uuid()}")), ("threadId", .Str(d.parent.clone())), ("taskId", .Str(d.task.clone())), ("status", .Str(status.clone())), ("result", .Str(result.clone()))])
+    if stopped is .Some(how) { c.set("stoppedThere", .Str(how.clone())) }
+    if count is .Some(n) { c.set("stopCount", n.clone()) }
+    for (key, value) in more { c.set(key, value.clone()) }
+    if areas.orchestration.order(c) is .Some(why) { if task_followed(db, d)?.lacks("result") { fail wrong("orchestration_error", why) } }
+}
+
+/// How a run that ended leaves a task.
+fn end_of(status: str) -> str { if status is "completed" | "failed" | "interrupted" { status.clone() } else { "cancelled" } }
+
+/// One wait for the task's run there. When the task ended here first, it is stopped there.
+fn look_at_task(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, mut questions: Vec<str>) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let task = task_followed(db, d)?
+    let parent = (t3.orch.read_thread(db, d.parent) catch { e => fail stored(e) }) ?? t3.orch.J.Null
+    if !t3.orch.is_remote(task) || parent.is_null() { return }
+    let remote = remote_of(task)
+    let environment = remote.str_or("environmentId", "")
+    let v = follower_voice(p.here, parent)
+    if !task.lacks("result") {
+        let count = remote.copy_at("stopCount")
+        let key = if count is .Some(n) { "stop-${n.text()}" } else { "stop" }
+        // A follow-up shares the thread there and counts its own stops.
+        if remote.str_at("runId") is .Some(run) { key = "$key:$run" }
+        stop_task_there(areas.peers, v, remote, key, .None) catch { e =>
+            // The thread there now runs above what this side may touch, which no retry changes.
+            if !(e.code is "runtime_mode_escalation_denied" | "interaction_mode_escalation_denied") { fail e.clone() }
+        }
+        return complete_task(areas, db, d, end_of(task.str_or("status", "")), task.str_or("result", ""), .Some("stopped"), count, [])?
+    }
+    let pending = task.is_str("status", "pending")
+    let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("timeoutMs", t3.orch.J.int(if pending { QUEUED_WAIT_MS } else { LONG_WAIT_MS })), ("untilDelegatedWorkSettled", .Bool(true))])
+    if remote.str_at("runId") is .Some(run) { ask.set("runId", .Str(run)) }
+    let sorted = questions.clone()
+    sorted.sort()
+    let (said, can) = match wait_or_look(areas, p, rounds, d, v, ask, environment, digest_of(sorted)) { .Said(j, can) => (j.clone(), can.clone()), .Lost(e) => fail e.clone(), .Look => return }
+    let asked = said.copy_at("pendingQuestionRequestIds")
+    if asked is .Some(.Arr(ids)) { pass_questions(areas, db, d, task, parent, mut questions, ids.map({ i => match i { .Str(s) => s.clone(), _ => "" } }).filter({ i => !i.is_empty() }))? }
+    if said.is_true("timedOut") || asked is .Some(_) {
+        if pending && !said.is_str("status", "queued") {
+            let c = t3.orch.obj([("type", .Str("delegated_task.remote.start")), ("commandId", .Str("command:remote-task-start:${d.task}")), ("threadId", .Str(d.parent.clone())), ("taskId", .Str(d.task.clone()))])
+            // A result or a cancel recorded meanwhile ended it here first.
+            if areas.orchestration.order(c) is .Some(why) { if task_followed(db, d)?.is_str("status", "pending") { fail wrong("orchestration_error", why) } }
+        }
+        return
+    }
+    if said.lacks("runId") {
+        let (text, _) = last_reply(areas.peers, v, remote, "", false, false)?
+        let status = if text is .None { "failed" } else { "completed" }
+        return complete_task(areas, db, d, status, text ?? "The thread in the linked environment has no run to follow.", .Some("ran-out"), .None, [])?
+    }
+    if !is_over(said.str_or("status", "")) { return }
+    let (run, status) = result_run(said, can.contains("runScopedThreadWait") || !shares_thread(db, d, task)?)
+    let owner = (t3.orch.record(db, "subagents", d.parent, "json_extract(payload_json, '$.result') IS NOT NULL AND json_extract(payload_json, '$.remoteResultRunId') = ?2 AND json_extract(payload_json, '$.remoteChild.environmentId') = ?3 AND json_extract(payload_json, '$.remoteChild.threadId') = ?4",
+        [.Text(run.clone()), .Text(environment.clone()), .Text(remote.str_or("threadId", ""))]) catch { e => fail stored(e) }) ?? t3.orch.J.Null
+    // Several messages can get one answer there, which is then read once.
+    let (text, model) = if owner.is_null() { last_reply(areas.peers, v, remote, run, status == "failed", status == "completed")? } else { (owner.str_at("result"), owner.str_or("executedModel", "")) }
+    let more: Vec<(str, t3.orch.J)> = [("remoteResultRunId", .Str(run))]
+    if !model.is_empty() { more.push(("executedModel", .Str(model))) }
+    complete_task(areas, db, d, end_of(status), text ?? NO_REPLY, .Some("ran-out"), .None, more)?
+}
+
+/// The run whose answer is the task's. `sure`: the other machine names the right one. An older one
+/// names the thread's latest, which may answer another message.
+fn result_run(said: t3.orch.J, sure: bool) -> (str, str) {
+    let own = (said.str_or("runId", ""), said.str_or("status", ""))
+    let named = field(said, "resultRun")
+    if named.is_null() || !(sure || named.is_str("runId", own.0)) { own } else { (named.str_or("runId", ""), named.str_or("status", "")) }
+}
+
+/// Whether another task that was open at the same time uses the same thread there.
+fn shares_thread(db: sqlite.Db, d: Duty, task: t3.orch.J) -> bool needs { sqlite.Raw } fails { Failure } {
+    let remote = remote_of(task)
+    let others = t3.orch.records(db, "subagents", d.parent, "subagent_id <> ?2 AND json_extract(payload_json, '$.remoteChild.environmentId') = ?3 AND json_extract(payload_json, '$.remoteChild.threadId') = ?4",
+        [.Text(d.task.clone()), .Text(remote.str_or("environmentId", "")), .Text(remote.str_or("threadId", ""))]) catch { e => fail stored(e) }
+    let began = task.str_or("startedAt", "")
+    others.any({ o => o.lacks("completedAt") || began.is_empty() || o.str_or("completedAt", "") > began })
+}
+
+/// Waits there until something happens there or here.
+fn wait_or_look(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, v: Voice, ask: t3.orch.J, environment: str, questions: str) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    race { wait_far(areas.peers, v, ask, environment, questions), watch_here(areas.peers, p.path, rounds, d, environment) }
+}
+
+fn wait_far(peers: t3.peers.Peers, v: Voice, ask: t3.orch.J, environment: str, questions: str) -> Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    match (try send_there(peers, v, "t3_thread_wait", ask, environment, .Some(questions.clone()))) { .Ok((said, can)) => .Said(said.clone(), can.clone()), .Err(e) => .Lost(e.clone()) }
+}
+
+/// Returns when the task ended here, when the link is gone, when others wait for a turn, or when the
+/// server stops.
+fn watch_here(peers: t3.peers.Peers, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, environment: str) -> Outcome needs { sqlite.Raw, std.sys.Clock, std.tasks.Tasks } {
+    let begun = t3.config.now_ms()
+    let db = open_quietly(path) ?? return .Look
+    defer sqlite.Db.close(move db)
+    loop {
+        if (try std.tasks.sleep(std.time.Duration { ns: SCAN_NS })) is .Err(_) || peers.closing() { return .Look }
+        if t3.config.now_ms() - begun > TURN_MS && rounds.with_mutex({ mut r => r.count > FOLLOWERS }) { return .Look }
+        // Nobody could follow it any further, so the parent need not wait for that machine to say so.
+        if (try peers.get(environment)) is .Ok(.None) { return .Look }
+        if d.task.is_empty() { continue }
+        let row = (try t3.orch.rows(db, "SELECT json_type(payload_json, '$.result') FROM orchestration_v2_projection_subagents WHERE subagent_id = ? AND thread_id = ?", [.Text(d.task.clone()), .Text(d.parent.clone())])).ok() ?? continue
+        if row.get_view(0) is .Some(r) { if !(r[0].text() is "null" | "") { return .Look } } else { return .Look }
+    }
+}
+
+/// Tells the parent of questions of its task, and takes back what was answered meanwhile.
+fn pass_questions(areas: t3.rpc.Areas, db: sqlite.Db, d: Duty, task: t3.orch.J, parent: t3.orch.J, mut known: Vec<str>, now: Vec<str>) needs { sqlite.Raw } fails { Failure } {
+    let first = t3.orch.remote_question(d.task)
+    let name = first["message:".len()..].clone()
+    for id in known.clone() {
+        if now.contains(id) { continue }
+        for r in t3.orch.records(db, "runs", d.parent, "status = 'queued' AND json_extract(payload_json, '$.userMessageId') = ?2", [.Text("$first$id")]) catch { e => fail stored(e) } {
+            let c = t3.orch.obj([("type", .Str("queued-run.cancel")), ("commandId", .Str("cancel:$name$id")), ("threadId", .Str(d.parent.clone())), ("runId", field(r, "id"))])
+            if areas.orchestration.order(c) is .Some(why) { fail wrong("orchestration_error", why) }
+        }
+        known.retain({ k => k != id })
+    }
+    let remote = remote_of(task)
+    for id in now {
+        if known.contains(id) { continue }
+        known.push(id.clone())
+        if !parent.lacks("archivedAt") || !parent.lacks("deletedAt") { continue }
+        let thread = picked(remote, ["environmentId", "threadId", "title"])
+        let notice = t3.orch.obj([("source", t3.orch.obj([("kind", .Str("delegated_task")), ("taskIds", .Arr([.Str(d.task.clone())]))]))])
+        if !task.lacks("runId") { notice.set("sourceRunId", field(task, "runId")) }
+        notice.set("outcome", .Str("updated"))
+        notice.set("summary", .Str("Delegated task has a question"))
+        notice.set("threads", .Arr([thread]))
+        let place = t3.orch.obj([("environmentId", field(remote, "environmentId")), ("threadId", field(remote, "threadId")), ("requestId", .Str(id.clone()))])
+        let text = "Delegated task ${d.task} is blocked on a question. Use t3_pending_request with ${place.text()} for both actions. Read it with action read. If still pending, answer with action respond when the answer follows from the task or the user's instructions. Otherwise ask the user first."
+        if tell(areas, d.parent, "server:$name$id", "$first$id", text, notice) is .Some(why) { known.retain({ k => k != id }); fail wrong("orchestration_error", why) }
+    }
+}
+
+/// A message of this server to a thread's agent, behind what it does now.
+fn tell(areas: t3.rpc.Areas, thread: str, command: str, message: str, text: str, notice: t3.orch.J) -> Option<str> {
+    areas.orchestration.order(t3.orch.obj([("type", .Str("message.dispatch")), ("commandId", .Str(command.clone())), ("threadId", .Str(thread.clone())), ("messageId", .Str(message.clone())), ("text", .Str(text.clone())), ("notification", notice.clone()),
+        ("attachments", .Arr([])), ("dispatchMode", t3.orch.obj([("type", .Str("queue_after_active"))])), ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]))
+}
+
+const PAGE: i64 = 100
+const LONG_TEXT: i64 = 20_000
+
+/// Reads the thread there from a position on.
+fn page_there(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, view_name: str, after: i64, characters: i64) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("view", .Str(view_name.clone())), ("limit", t3.orch.J.int(PAGE)), ("runLimit", t3.orch.J.int(50)), ("maxCharsPerItem", t3.orch.J.int(characters)), ("afterPosition", t3.orch.J.int(after))])
+    let (page, _) = send_there(peers, v, "t3_thread_read", ask, remote.str_or("environmentId", ""))?
+    page
+}
+
+/// The last row of a kind that a run left on a page.
+fn last_row(page: t3.orch.J, kind: str, run: str) -> Option<t3.orch.J> {
+    let out: Option<t3.orch.J> = .None
+    for i in members(page, "items") { if i.is_str("type", kind) && (run.is_empty() || i.is_str("runId", run)) { out = .Some(i.clone()) } }
+    out
+}
+
+/// The last thing a run said there, whole, and the model it ran on. A run that failed left an error,
+/// which counts more than what it said before. With `at_end` the last page is tried early.
+fn last_reply(peers: t3.peers.Peers, v: Voice, remote: t3.orch.J, run: str, failed: bool, at_end: bool) -> (Option<str>, str) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let (reply, error): (Option<t3.orch.J>, Option<t3.orch.J>) = (.None, .None)
+    let about = t3.orch.J.Null
+    // The message that started the thread is at position 0, and no reply comes before it.
+    let after: i64 = 0
+    let left: i64 = 0
+    let tried = !at_end || failed
+    loop {
+        // Only the first and what is probably the last page come with their texts.
+        let page = page_there(peers, v, remote, if failed { "activity" } else { "messages" }, after, if failed && left > PAGE { 1 } else { LONG_TEXT })?
+        if about.is_null() { for r in members(page, "recentRuns") { if r.is_str("runId", run) { about = r.clone() } } }
+        if last_row(page, "assistant_message", run) is .Some(i) { reply = .Some(i) }
+        if failed { if last_row(page, "error", run) is .Some(i) { error = .Some(i) } }
+        let next = page.int_at("nextPosition") ?? break
+        if !page.is_true("hasMore") || next <= after { break }
+        let count = field(page, "thread").int_at("itemCount") ?? 0
+        if !tried {
+            tried = true
+            let tail = (count - 1) / PAGE * PAGE - 1
+            if tail > next {
+                let end = page_there(peers, v, remote, "messages", tail, LONG_TEXT)?
+                if !end.is_true("hasMore") { if last_row(end, "assistant_message", run) is .Some(i) { reply = .Some(i); break } }
+            }
+        }
+        after = next
+        left = count - after - 1
+    }
+    let model = about.str_or("executedModel", "")
+    let row = (if error is .Some(_) { error } else { reply }) ?? return (.None, model)
+    let text = row.str_or("text", "")
+    let cut = row.clone()
+    while cut.is_true("textTruncated") {
+        let from = cut.int_at("nextTextOffset") ?? break
+        let ask = t3.orch.obj([("threadId", field(remote, "threadId")), ("itemId", field(row, "itemId")), ("textOffset", t3.orch.J.int(from)), ("maxCharsPerItem", t3.orch.J.int(LONG_TEXT)), ("runLimit", t3.orch.J.int(1))])
+        let (rest, _) = send_there(peers, v, "t3_thread_read", ask, remote.str_or("environmentId", ""))?
+        let parts = members(rest, "items")
+        if parts.is_empty() { break }
+        cut = parts[0].clone()
+        text.push(cut.str_or("text", ""))
+    }
+    (.Some(with_model_note(text, about.str_or("model", ""), model)), model)
+}
+
+/// A result, led by a note when another model ran than the one asked for.
+fn with_model_note(text: str, asked: str, ran: str) -> str {
+    // Some agents add how hard the model thinks to its name.
+    let same = ran.is_empty() || asked.is_empty() || ran == asked || (ran.starts_with("$asked-") && ran[asked.len() + 1..] is "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+    if same { text.clone() } else { "Requested model $asked; the provider reported running $ran.\n\n$text" }
+}
+
+/// Waits for the end of a thread that an agent launched there, and tells the agent.
+fn look_at_launch(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, a: t3.peers.Awaited) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let caller = (t3.orch.read_thread(db, a.caller) catch { e => fail stored(e) }) ?? t3.orch.J.Null
+    if caller.is_null() || !caller.lacks("archivedAt") || !caller.lacks("deletedAt") || t3.config.now_ms() > a.until { return areas.peers.heard(a) }
+    let ask = t3.orch.obj([("threadId", .Str(a.thread.clone())), ("runId", .Str(a.run.clone())), ("timeoutMs", t3.orch.J.int(LONGEST_WAIT_MS)), ("untilDelegatedWorkSettled", .Bool(true))])
+    let nothing = Duty { key: "", parent: "", task: "" }
+    let said = match wait_or_look(areas, p, rounds, nothing, follower_voice(p.here, caller), ask, a.environment, digest_of([])) {
+        .Said(j, _) => j.clone()
+        .Lost(e) => { if e.code != "orchestration_error" { return areas.peers.heard(a) }; fail e.clone() }
+        .Look => return
+    }
+    if said.is_true("timedOut") || said.copy_at("pendingQuestionRequestIds") is .Some(_) { return std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 }) }
+    let status = field(said, "resultRun").str_or("status", said.str_or("status", ""))
+    let key = "launch-notice:${a.environment}:${a.thread}:${a.run}"
+    let outcome = match status { "completed" | "failed" => status.clone(), "cancelled" | "interrupted" => "cancelled", _ => "unknown" }
+    let notice = t3.orch.obj([("source", t3.orch.obj([("kind", .Str("system")), ("launchedThreadId", .Str(a.thread.clone()))])), ("threads", .Arr([t3.orch.obj([("threadId", .Str(a.thread.clone())), ("environmentId", .Str(a.environment.clone()))])])), ("outcome", .Str(outcome)), ("summary", .Str("Launched thread $status"))])
+    let _ = tell(areas, a.caller, "server:$key", "message:$key", "The thread you launched, ${a.link}, ended: $status. Read it with t3_thread_read threadId ${a.thread} environmentId ${a.environment}.", notice)
+    areas.peers.heard(a)
+}
+
+test "tasks take turns, and one that failed waits longer each time" {
+    let r = Rounds {}
+    let all: Vec<Duty> = [Duty { key: "a", parent: "p", task: "a" }, Duty { key: "b", parent: "p", task: "b" }]
+    assert r.next(all, 0).len() == 2 && r.next(all, 0).is_empty()
+    r.done("a", ["q"], true, 0)
+    r.done("b", [], false, 0)
+    let now = r.next(all, 0)
+    assert now.len() == 1 && now[0].key == "b" && r.next(all, 1_999).is_empty()
+    let later = r.next(all, 2_000)
+    assert later.len() == 1 && later[0].key == "a" && r.tracks[0].questions == ["q"]
+    r.done("a", [], true, 2_000)
+    assert r.next(all, 5_999).is_empty() && r.next(all, 6_000).len() == 1 && pause_after(50) == LONGEST_PAUSE_MS
+    // What nobody asks for any more is forgotten, but not under the hands of whoever looks at it.
+    assert r.next([], 9_000).is_empty() && r.tracks.len() == 2
+    r.done("a", [], false, 9_000)
+    r.done("b", [], false, 9_000)
+    assert r.next([], 9_000).is_empty() && r.tracks.is_empty()
+}
+
+test "an older machine's word for the answer counts only when no other task shares the thread" {
+    let said = t3.orch.J.stored(r#"{"runId":"r1","status":"completed","resultRun":{"runId":"r2","status":"failed"}}"#)
+    assert result_run(said, true) == ("r2", "failed") && result_run(said, false) == ("r1", "completed")
+    assert with_model_note("x", "gpt-5", "gpt-5-high") == "x" && with_model_note("x", "a", "b").starts_with("Requested model a; the provider reported running b.")
+}
