@@ -9,17 +9,15 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { longHome, threadId } from "./long-home.mjs";
+import { copyLongHome, threadId } from "./long-home.mjs";
 import { finish, pause, startServer } from "./test-server.mjs";
 
 const [binary, port, folder, count = "2"] = process.argv.slice(2);
-const subscriptions = Number(count), source = fs.realpathSync(folder);
+const subscriptions = Number(count);
 assert(Number.isSafeInteger(subscriptions) && subscriptions >= 1);
-const about = JSON.parse(fs.readFileSync(path.join(source, "about.json"), "utf8"));
-assert.equal(about.threadId, threadId, "expected a long-thread.mjs fixture");
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-measure-")));
 const file = path.join(root, "home", "userdata", "statev2.sqlite");
-const out = { turns: about.turns, subscriptions };
+const out = { subscriptions };
 const timed = async (work) => { const t = performance.now(); const got = await work(); return [performance.now() - t, got]; };
 const spread = (list) => {
   const values = [...list].sort((a, b) => a - b);
@@ -27,28 +25,6 @@ const spread = (list) => {
   return { n: values.length, mid: at(0.5), p95: at(0.95), max: at(1) };
 };
 const kb = (value) => Math.round(Buffer.byteLength(JSON.stringify(value)) / 1024);
-
-// Copy only the test database, redirect its one project to a fresh repository, and
-// give it a new stand-in. Leave the source's home, settings, scripts and repo alone.
-function prepare() {
-  const setup = longHome(root);
-  const src = path.join(source, "home", "userdata", "statev2.sqlite");
-  assert(!fs.existsSync(`${src}-wal`) || !fs.statSync(`${src}-wal`).size, "stop the fixture server first");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.copyFileSync(src, file, fs.constants.COPYFILE_FICLONE);
-  const db = new DatabaseSync(file);
-  try {
-    assert.equal(db.prepare("SELECT count(*) n FROM projection_projects").get().n, 1);
-    assert.equal(db.prepare("UPDATE projection_projects SET workspace_root=? WHERE project_id='p' AND workspace_root=?").run(setup.repo, path.join(source, "repo")).changes, 1);
-    assert.equal(db.prepare("SELECT count(*) n FROM orchestration_v2_projection_runs WHERE status NOT IN ('completed','cancelled','interrupted','failed')").get().n, 0, "unfinished fixture");
-    out.tasks = db.prepare("SELECT count(*) n FROM orchestration_v2_projection_subagents WHERE thread_id=? AND status='completed'").get(threadId).n;
-    out.items = db.prepare("SELECT count(*) n FROM orchestration_v2_projection_turn_items WHERE thread_id=?").get(threadId).n;
-    assert(out.items > 0);
-    if (about.tasks !== undefined) assert.equal(out.tasks, about.tasks);
-    fs.writeFileSync(path.join(setup.work, "threads"), about.agents.join("\n") + "\n");
-  } finally { db.close(); }
-  return setup;
-}
 
 async function measure(server) {
   const pid = execFileSync("lsof", ["-nP", "-t", `-iTCP:${port}`, "-sTCP:LISTEN"], { encoding: "utf8" }).trim();
@@ -217,7 +193,8 @@ async function measure(server) {
 }
 
 try {
-  const setup = prepare();
+  const setup = copyLongHome(root, folder);
+  Object.assign(out, setup.stats);
   const [start, server] = await timed(() => startServer(binary, port, setup));
   out.ready = Math.round(start);
   try { await measure(server); } finally { await server.stop(); }
