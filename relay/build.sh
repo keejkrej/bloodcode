@@ -46,5 +46,5 @@ if [ "$target" != mac ]; then
     export BLOOD_CPU=${BLOOD_CPU:-generic}
 fi
 # A store of its own per target lets builds run side by side.
-blood --db "${RELAY_STORE:-$root/.blood/relay-$target}" build relay.main --target "$triple" -o "$out"
+blood --db "${RELAY_STORE:-$root/.blood/relay-$target}" build relayd.main --target "$triple" -o "$out"
 echo "$out"

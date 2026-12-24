@@ -82,7 +82,7 @@ async function arrive(key, from, wants, way) {
   let rest = Buffer.alloc(0), up = false;
   k.on("data", (d) => {
     rest = Buffer.concat([rest, d]);
-    if (!up) { const end = rest.indexOf("\r\n\r\n"); if (end < 0) return; rest = rest.subarray(end + 4); up = true; setTimeout(() => k.write(masked(word({ Hello: { version: "2", key: key.key, nonce: n, wants, name: "far", system: "x" } }))), way); }
+    if (!up) { const end = rest.indexOf("\r\n\r\n"); if (end < 0) return; rest = rest.subarray(end + 4); up = true; setTimeout(() => k.write(masked(word({ Hello: { version: "3", key: key.key, nonce: n, wants, name: "far", system: "x" } }))), way); }
     while (rest.length >= 2) {
       let size = rest[1] & 127, from = 2;
       if (size === 126) { if (rest.length < 4) return; size = rest.readUInt16BE(2); from = 4; }
