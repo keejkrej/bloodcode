@@ -401,15 +401,29 @@ fn send_thread(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, thread: t3.orch.J, m
     }
     let ask = match (try import_call(areas.peers, db, p.here, thread, m, project, load, reports_of(helpers, earlier, load.extras))) { .Ok(j) => j.clone(), .Err(e) => return ends(surely, e) }
     let said = send_import(areas.peers, v, environment, ask)
-    // Another try finds what the first one made, if its answer was lost.
-    if said is .Err(e) && e.code == "orchestration_error" { said = send_import(areas.peers, v, environment, ask) }
+    // The marker is already durable. A retry can confirm the import, but a refusal on
+    // that retry cannot tell us whether the original call succeeded.
+    if said is .Err(e) && e.code == "orchestration_error" && !e.message.starts_with(ALREADY_IMPORTED) {
+        said = import_retry_answer(e, send_import(areas.peers, v, environment, ask))
+    }
     match said {
         .Ok(j) => .Landed(j.clone())
-        .Err(e) => judge(areas.peers, v, environment, ask, e, before, load.ask)
+        .Err(e) => judge(areas.peers, v, environment, ask, e, !surely, load.ask)
     }
 }
 
 fn ends(surely: bool, e: Failure) -> Passage { if surely { Passage.Lost(e.clone()) } else { Passage.Unsure(e.clone()) } }
+
+fn import_retry_answer(first: Failure, second: Result<t3.orch.J, Failure>) -> Result<t3.orch.J, Failure> {
+    match second {
+        .Ok(j) => .Ok(j.clone())
+        .Err(e) => {
+            let last = e.clone()
+            last.uncertain = e.uncertain || first.uncertain || first.code == "orchestration_error"
+            .Err(last)
+        }
+    }
+}
 
 fn drop_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
 
@@ -450,7 +464,7 @@ fn import_call(peers: t3.peers.Peers, db: sqlite.Db, here: str, thread: t3.orch.
 /// Whether an older machine does not know this part of an import.
 fn does_not_know(e: Failure, part: str) -> bool {
     let first = "Invalid parameters for tool 't3_thread_import': Unknown argument"
-    if e.code != "invalid_request" || !e.message.starts_with(first) { return false }
+    if e.uncertain || e.code != "invalid_request" || !e.message.starts_with(first) { return false }
     let end = std.text.find(e.message, ". Accepted arguments: ") ?? return false
     e.message[0u64..end].contains("\"$part\"")
 }
@@ -465,15 +479,20 @@ fn send_import(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J
     }
 }
 
-/// What a refusal means. `before`: an earlier try may have arrived. An older machine refuses with one
-/// code whatever the reason, and is then asked whether it has the thread.
-fn judge(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J, e: Failure, before: bool, only_asked: bool) -> Passage needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } {
-    let gone = e.code == "thread_not_found"
-    if (gone || e.code == "invalid_request") && (if only_asked { e.message == NOT_PENDING } else { e.message == OWNER_ONLY || e.message == UPLOAD_GONE }) { return .Again(e.clone(), gone) }
+/// None means an earlier import may have arrived and needs a separate, authorized read.
+fn import_refusal(e: Failure, before: bool, only_asked: bool) -> Option<Passage> {
     let already = e.message.starts_with(ALREADY_IMPORTED)
-    if e.code == "orchestration_error" && !already { return .Unsure(e.clone()) }
+    if already && before { return .None }
+    if e.uncertain || e.code == "orchestration_error" || already { return .Some(.Unsure(e.clone())) }
+    let gone = e.code == "thread_not_found"
+    if (gone || e.code == "invalid_request") && (if only_asked { e.message == NOT_PENDING } else { e.message == OWNER_ONLY || e.message == UPLOAD_GONE }) { return .Some(.Again(e.clone(), gone)) }
+    if before { return .None }
     let why = wrong("failed", if does_not_know(e, "subagentBranches") { "Update T3 Code on the other machine before moving a thread with subagent branches." } else { e.message })
-    if !before || gone { return if already { .Unsure(why) } else { .Lost(why) } }
+    .Some(.Lost(why))
+}
+
+fn judge(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J, e: Failure, before: bool, only_asked: bool) -> Passage needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, httpd.HostLookup, std.tasks.Tasks } {
+    if import_refusal(e, before, only_asked) is .Some(done) { return done }
     let from = field(ask, "source")
     let there = t3.orch.imported_id(from.str_or("environmentId", ""), from.str_or("threadId", ""), from.str_or("handoffId", ""))
     let looked: Result<(t3.orch.J, Vec<str>), Failure> = try send_there(peers, v, "t3_thread_read", t3.orch.obj([("threadId", .Str(there.clone())), ("limit", t3.orch.J.int(1)), ("runLimit", t3.orch.J.int(1))]), environment)
@@ -482,7 +501,9 @@ fn judge(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J, e: F
     if looked is .Ok((read, _)) && confirms_arrival(read, there, ask.str_or("projectId", "")) {
         return .Landed(t3.orch.obj([("threadId", .Str(there)), ("created", .Bool(false))]))
     }
-    if !already && looked is .Err(no) && no.code == "thread_not_found" { .Lost(why) } else { .Unsure(why) }
+    // A project hidden by a changed grant also looks like a missing thread. Only the
+    // importer's own pending-upload check above establishes absence for a new attempt.
+    .Unsure(e.clone())
 }
 
 fn confirms_arrival(read: t3.orch.J, thread: str, project: str) -> bool {
@@ -494,4 +515,19 @@ test "a handoff acknowledgement requires the exact destination and project" {
     let read = t3.orch.J.stored(r#"{"thread":{"threadId":"incoming","projectId":"p"}}"#)
     assert confirms_arrival(read, "incoming", "p") && !confirms_arrival(read, "other", "p")
     assert !confirms_arrival(read, "incoming", "q") && !confirms_arrival(.Null, "incoming", "p")
+}
+
+test "a rejected retry cannot reopen a handoff after a missing or withheld reply" {
+    let missing = far_failure(t3.peers.Refused { code: "orchestration_error", message: "lost reply", transport: true, uncertain: true })
+    let refused = wrong("capability_denied", "link replaced")
+    let repeated = import_retry_answer(missing, .Err(refused.clone()))
+    assert repeated is .Err(e) && e.uncertain && import_refusal(e, false, false) is .Some(.Unsure(_))
+    let confirmed = t3.orch.J.stored(r#"{"threadId":"incoming"}"#)
+    assert import_retry_answer(missing, .Ok(confirmed)) is .Ok(j) && j.is_str("threadId", "incoming")
+    let withheld = far_failure(t3.peers.Refused { code: "capability_denied", message: "unlinked", uncertain: true })
+    assert import_refusal(withheld, false, false) is .Some(.Unsure(_))
+    assert import_refusal(refused, false, false) is .Some(.Lost(_))
+    assert import_refusal(refused, true, false).is_none()
+    assert import_refusal(wrong("thread_not_found", "hidden"), true, false).is_none()
+    assert import_refusal(wrong("thread_not_found", UPLOAD_GONE), true, false) is .Some(.Again(_, true))
 }
