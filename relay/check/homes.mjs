@@ -27,7 +27,7 @@ for (const [name, folder] of [["Works", "one"], ["Own", "two & more"]]) {
 }
 await Promise.all(sides.map(async (s) => { s.t3code = await server(s.t3, s.base); }));
 for (const s of sides) {
-  s.box = await link(program, r, s.kept, { base: path.relative(process.cwd(), s.base), name: s.name });
+  s.box = await link(program, r, s.kept, { base: path.relative(root, s.base), name: s.name });
   await approve(me, r, s.box.code);
   s.origin = await online(s.box);
 }

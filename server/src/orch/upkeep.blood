@@ -1,0 +1,524 @@
+/// Keeps the database from growing without end, by the official server's own rules and at its pace:
+/// events older than a day, effects that are done, what a deleted thread left behind, and free
+/// pages. Tool calls of old threads go only when the user has turned `deleteOldToolCalls` on.
+///
+/// It has a thread and a connection of its own and writes in small transactions, so that the engine
+/// never waits long.
+namespace t3.orch
+
+const HOUR_MS: i64 = 3600000
+const DAY_MS: i64 = 86400000
+/// Even a pass that deletes nothing reads the whole event log, so the time of the last one is kept.
+const COMPACT_EVERY_MS: i64 = 21600000
+/// Below this size old steps cost too little to delete.
+const LEAST_BYTES_TO_PRUNE: i64 = 1073741824
+
+const PRUNE_MARK: str = "event-log-prune-mark"
+const PRUNED_THROUGH: str = "event-log-pruned-through"
+const LEGACY_THROUGH: str = "legacy-receipts-through"
+
+/// Why a pass broke off.
+@derive(Eq, Show)
+pub enum BrokenOff {
+    /// The server stops.
+    Closing
+    /// The user turned the setting off.
+    Unwanted
+}
+
+/// Rests between small pieces of work.
+pub struct Pace {
+    /// Works a tenth of the time. A check that runs alone does without.
+    pub gentle: bool = true
+    /// The settings file, while a pass runs that the user can turn off.
+    pub settings: str = ""
+    since: i64 = 0
+    /// The longest piece of work, in milliseconds: no write kept the engine waiting for longer.
+    pub longest: i64 = 0
+}
+
+/// Whether the user wants old tool calls gone. A file that cannot be read says no.
+fn wants_pruning(settings: str) -> bool needs { std.sys.Fs } { J.stored(small_text(settings)).is_true("deleteOldToolCalls") }
+
+/// Whether old tool calls go from a database that uses this many bytes.
+fn may_prune(used: i64, settings: str) -> bool needs { std.sys.Fs } { used >= LEAST_BYTES_TO_PRUNE && wants_pruning(settings) }
+
+/// Called between two pieces of work, with no transaction open.
+fn rest(mut p: Pace, quit: std.sync.Channel<()>) needs { std.sys.Clock, std.sys.Fs } fails { BrokenOff } {
+    let worked = now_ms() - p.since
+    p.longest = std.num.max(p.longest, worked)
+    // The clock may have been set.
+    if worked >= 0 && worked < 25 { return }
+    if p.gentle {
+        let pause: u64 = (std.num.clamp(worked * 9, 0i64, 60000i64) * 1000000).to_u64()
+        if quit.recv_timeout(pause) is .Err(.Closed) { fail BrokenOff.Closing }
+    }
+    if p.settings.len() > 0 && !wants_pruning(p.settings) { fail BrokenOff.Unwanted }
+    p.since = now_ms()
+}
+
+fn number_of(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let found = rows(db, sql, params)?
+    if !found.is_empty() { if found[0][0] is .Int(n) { return n } }
+    0
+}
+
+/// Runs `sql`, which deletes at most `size` rows and returns one row for each, until nothing is left.
+fn drain(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>, size: u64, mut p: Pace, quit: std.sync.Channel<()>) -> i64
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    let gone: i64 = 0
+    loop {
+        let n = rows(db, sql, params)?.len()
+        gone += n.to_i64()
+        rest(mut p, quit)?
+        if n < size { return gone }
+    }
+}
+
+fn log_mark(db: sqlite.Db, name: str) -> Option<(i64, i64)> needs { sqlite.Raw } fails { ReadError } {
+    for r in rows(db, "SELECT last_sequence, updated_at FROM orchestration_v2_projection_metadata WHERE projection_name = ?", [.Text(name.clone())])? {
+        return .Some((r[0].int(), parse_iso(r[1].text()) ?? 0))
+    }
+    .None
+}
+
+fn set_log_mark(db: sqlite.Db, name: str, sequence: i64, now: i64) needs { sqlite.Raw } fails { ReadError } {
+    let _ = rows(db, """
+        INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES (?1, $SCHEMA_VERSION, ?2, ?3)
+        ON CONFLICT(projection_name) DO UPDATE SET last_sequence = excluded.last_sequence, updated_at = excluded.updated_at
+        """, [.Text(name.clone()), .Int(sequence), .Text(iso(now))])?
+}
+
+/// Items may borrow the text of a prompt from an earlier event, which this number names.
+const BORROWS: str = "event_type IN ('subagent.updated', 'turn-item.updated') AND json_type(payload_json, '$$.promptSequence') = 'integer'"
+const NEWEST_OF_STREAM: str = "(SELECT MAX(newer.sequence) FROM orchestration_events AS newer WHERE newer.aggregate_kind = event.aggregate_kind AND newer.stream_id = event.stream_id)"
+
+/// Deletes the events up to `through` that nothing needs any more. What stays: events of the first
+/// storage format, the start of every thread and run, the newest event of every stream, and those
+/// whose prompt a later event borrows.
+fn prune_events(db: sqlite.Db, through: i64, head: i64, mut p: Pace, quit: std.sync.Channel<()>) -> i64
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    let borrowed: Map<i64, bool> = Map.new()
+    let at: i64 = 0
+    while at < head {
+        let end = std.num.min(at + 1000, head)
+        for r in rows(db, """
+            SELECT json_extract(payload_json, '$$.promptSequence') FROM orchestration_events AS event
+            WHERE sequence > ?1 AND sequence <= ?2 AND $BORROWS AND (sequence > ?3 OR sequence = $NEWEST_OF_STREAM)
+            """, [.Int(at), .Int(end), .Int(through)])? { borrowed.insert(r[0].int(), true) }
+        at = end
+        rest(mut p, quit)?
+    }
+    let read_through = head
+    let gone: i64 = 0
+    let cursor = through + 1
+    while cursor > 1 {
+        let page = rows(db, """
+            SELECT sequence, application_event_version <> 1 AND event_type <> 'thread.created'
+                AND NOT (event_type = 'run.updated' AND json_extract(payload_json, '$$.status') = 'running')
+                AND sequence <> $NEWEST_OF_STREAM
+            FROM orchestration_events AS event WHERE sequence < ?1 ORDER BY sequence DESC LIMIT 50
+            """, [.Int(cursor)])?
+        let old: Vec<i64> = []
+        for r in page { if r[1].int() == 1 { old.push(r[0].int()) } }
+        if old.len() > 0 {
+            begin(db)?
+            let done = try {
+                // An event stored since the look above may borrow as well.
+                for r in rows(db, "SELECT sequence, CASE WHEN $BORROWS THEN json_extract(payload_json, '$$.promptSequence') END FROM orchestration_events WHERE sequence > ?1", [.Int(read_through)])? {
+                    if r[1] is .Int(n) { borrowed.insert(n, true) }
+                    read_through = std.num.max(read_through, r[0].int())
+                }
+                let free = old.filter({ n => !borrowed.contains(n) })
+                if free.len() > 0 {
+                    let _ = rows(db, "DELETE FROM orchestration_events WHERE sequence IN (${std.text.join(free.map({ n => "$n" }), ",")})", [])?
+                    gone += free.len().to_i64()
+                }
+            }
+            if done is .Err(e) { rollback(db); fail e }
+            commit(db)?
+        }
+        rest(mut p, quit)?
+        if page.len() < 50 { break }
+        cursor = page[page.len() - 1][0].int()
+    }
+    gone
+}
+
+const IMPORTED: str = "EXISTS (SELECT 1 FROM orchestration_v2_legacy_imports AS legacy WHERE legacy.thread_id = old.THREAD AND legacy.transcript_imported_at IS NOT NULL)"
+
+/// The first storage format's events and receipts of threads that were brought over have no reader.
+fn prune_legacy(db: sqlite.Db, head: i64, now: i64, mut p: Pace, quit: std.sync.Channel<()>) -> i64
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    let gone: i64 = 0
+    let cursor: i64 = 0
+    let imported = std.text.replace(IMPORTED, "THREAD", "stream_id")
+    loop {
+        let page = rows(db, """
+            SELECT old.sequence, old.aggregate_kind = 'thread' AND $imported FROM orchestration_events AS old
+              INDEXED BY idx_orchestration_events_application_sequence
+            WHERE old.application_event_version = 1 AND old.sequence > ?1 AND old.sequence <= ?2 ORDER BY old.sequence LIMIT 50
+            """, [.Int(cursor), .Int(head)])?
+        let free: Vec<str> = []
+        for r in page { if r[1].int() == 1 { free.push("${r[0].int()}") } }
+        if free.len() > 0 { let _ = rows(db, "DELETE FROM orchestration_events WHERE sequence IN (${std.text.join(free, ",")})", [])? }
+        gone += free.len().to_i64()
+        rest(mut p, quit)?
+        if page.len() < 50 { break }
+        cursor = page[page.len() - 1][0].int()
+    }
+    // Every receipt of today has a higher number than the last one of that format.
+    let known = log_mark(db, LEGACY_THROUGH)?
+    let end = number_of(db, "SELECT MAX(rowid) FROM orchestration_command_receipts", [])?
+    if known is .Some(k) { end = std.num.min(end, k.0) }
+    let left: i64 = 0
+    cursor = 0
+    imported = std.text.replace(IMPORTED, "THREAD", "aggregate_id")
+    loop {
+        let page = rows(db, """
+            SELECT old.rowid, $imported FROM orchestration_command_receipts AS old
+            WHERE old.command_type = 'legacy' AND old.aggregate_kind = 'thread' AND old.rowid > ?1 AND old.rowid <= ?2 ORDER BY old.rowid LIMIT 50
+            """, [.Int(cursor), .Int(end)])?
+        let free: Vec<str> = []
+        for r in page { if r[1].int() == 1 { free.push("${r[0].int()}") } else { left = r[0].int() } }
+        if free.len() > 0 { let _ = rows(db, "DELETE FROM orchestration_command_receipts WHERE rowid IN (${std.text.join(free, ",")})", [])? }
+        rest(mut p, quit)?
+        if page.len() < 50 { break }
+        cursor = page[page.len() - 1][0].int()
+    }
+    if known is .Some(k) && k.0 == left { return gone }
+    set_log_mark(db, LEGACY_THROUGH, left, now)?
+    gone
+}
+
+/// Threads whose history a live fork of a run shows, through any chain of forks, or which a pending
+/// merge back still reads.
+const SHOWN: str = """
+    shown(thread_id) AS (
+      SELECT CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$$.forkedFrom.threadId') END
+      FROM orchestration_v2_projection_threads
+      WHERE deleted_at IS NULL AND (CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$$.forkedFrom.type') END) = 'run'
+      UNION
+      SELECT transfer.source_thread_id FROM orchestration_v2_projection_context_transfers AS transfer
+      JOIN orchestration_v2_projection_threads AS target ON target.thread_id = transfer.target_thread_id
+      WHERE transfer.type = 'merge_back' AND transfer.status = 'pending' AND target.deleted_at IS NULL
+      UNION
+      SELECT json_extract(fork.payload_json, '$$.forkedFrom.threadId') FROM shown
+      JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = shown.thread_id
+      WHERE json_extract(fork.payload_json, '$$.forkedFrom.type') = 'run'
+    )
+    """
+
+/// Whether `thread` must keep its steps. Restoring files looks through a side chat's.
+const PROTECTED: str = "(json_extract(thread.payload_json, '$$.lineage.sideChat') IS 1 OR thread.thread_id IN (WITH RECURSIVE $SHOWN SELECT thread_id FROM shown WHERE thread_id IS NOT NULL))"
+
+const WORKING: str = """
+    (EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
+        WHERE run.thread_id = thread.thread_id AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
+      OR EXISTS (SELECT 1 FROM orchestration_v2_projection_nodes AS root INDEXED BY orchestration_v2_projection_nodes_live_idx
+        WHERE root.thread_id = thread.thread_id AND root.kind = 'root_turn' AND root.run_id IS NULL AND root.status IN ('pending', 'starting', 'running', 'waiting')))
+    """
+
+/// Steps that nobody reads any more. What the timeline shows without being asked stays, and so does
+/// the step that names a recording, which goes with the thread.
+const UNREAD: str = """
+    status IN ('completed', 'interrupted', 'cancelled') AND inline_work_output = 0
+    AND NOT (type = 'dynamic_tool' AND COALESCE(json_extract(payload_json, '$$.toolName'), '') LIKE '%preview_recording_stop')
+    """
+const STEPS: str = "'command_execution', 'reasoning', 'file_change', 'file_search', 'web_search', 'dynamic_tool'"
+
+/// Deletes the tool calls and reasoning of threads that were left alone for 30 days, or for 2 when
+/// their answer is stored with the thread that asked.
+fn delete_idle_steps(db: sqlite.Db, now: i64, mut p: Pace, quit: std.sync.Channel<()>) -> i64
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    let gone: i64 = 0
+    let cursor: i64 = 0
+    loop {
+        let page = rows(db, """
+            SELECT thread.rowid, thread.thread_id, thread.updated_at,
+              thread.deleted_at IS NULL
+              AND thread.updated_at <= CASE WHEN json_extract(thread.payload_json, '$$.lineage.relationshipToParent') = 'subagent'
+                  OR json_type(thread.payload_json, '$$.delegatedFrom') = 'object' THEN ?2 ELSE ?3 END
+              AND NOT $PROTECTED AND NOT $WORKING
+            FROM orchestration_v2_projection_threads AS thread WHERE thread.rowid > ?1 ORDER BY thread.rowid LIMIT 500
+            """, [.Int(cursor), .Text(iso(now - 2 * DAY_MS)), .Text(iso(now - 30 * DAY_MS))])?
+        rest(mut p, quit)?
+        for t in page {
+            if t[3].int() != 1 { continue }
+            loop {
+                begin(db)?
+                let taken = try take_steps(db, t[1].text(), t[2].text())
+                match taken {
+                    .Err(e) => { rollback(db); fail e }
+                    .Ok(n) => {
+                        commit(db)?
+                        gone += n.to_i64()
+                        rest(mut p, quit)?
+                        if n < 50 { break }
+                    }
+                }
+            }
+        }
+        if page.len() < 500 { return gone }
+        cursor = page[page.len() - 1][0].int()
+    }
+}
+
+/// Deletes up to 50 steps, unless the thread woke or was forked since it was read.
+fn take_steps(db: sqlite.Db, thread: str, seen: str) -> u64 needs { sqlite.Raw } fails { ReadError } {
+    let taken = rows(db, """
+        DELETE FROM orchestration_v2_projection_turn_items
+        WHERE rowid IN (SELECT rowid FROM orchestration_v2_projection_turn_items INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+            WHERE thread_id = ?1 AND type IN ($STEPS) AND $UNREAD LIMIT 50)
+          AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS thread
+            WHERE thread.thread_id = ?1 AND thread.updated_at = ?2 AND NOT $PROTECTED AND NOT $WORKING)
+        RETURNING turn_item_id, node_id
+        """, [.Text(thread.clone()), .Text(seen.clone())])?
+    if taken.is_empty() { return 0 }
+    let items = J.Arr(taken.map({ r => J.Str(r[0].text()) })).text()
+    let nodes: Vec<J> = []
+    for r in taken { if r[1].opt_text() is .Some(n) { nodes.push(.Str(n.clone())) } }
+    let _ = rows(db, "DELETE FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND turn_item_id IN (SELECT value FROM json_each(?2))", [.Text(thread.clone()), .Text(items)])?
+    let _ = rows(db, "DELETE FROM orchestration_v2_projection_nodes WHERE node_id IN (SELECT value FROM json_each(?1)) AND kind IN ('tool_call', 'reasoning')", [.Text(J.Arr(nodes).text())])?
+    taken.len()
+}
+
+/// Names the row with the newest compaction whose earlier output is already gone.
+const EXPIRED: str = "expired-output:"
+
+/// Shortens the output that an agent can no longer see because its conversation was compacted since.
+fn expire_output(db: sqlite.Db, now: i64, mut p: Pace, quit: std.sync.Channel<()>) -> i64
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    // Agents still look up output from just before a compaction for some hours after it.
+    let cutoff = iso(now - 2 * DAY_MS)
+    let old = """
+        compaction.type = 'compaction' AND compaction.status = 'completed' AND compaction.updated_at <= ?1
+        AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run WHERE run.run_id = compaction.run_id AND run.status = 'rolled_back')
+        """
+    // A scheduled task or another provider compacts only its own conversation, and a command can
+    // begin before a compaction and print its result after it.
+    let past = """
+        EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS compaction INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+          WHERE compaction.thread_id = item.thread_id AND $old AND compaction.provider_thread_id IS item.provider_thread_id
+            AND compaction.ordinal > item.ordinal AND compaction.updated_at >= item.updated_at)
+        """
+    let threads = rows(db, """
+        SELECT * FROM (
+          SELECT thread.thread_id,
+            COALESCE((SELECT last_sequence FROM orchestration_v2_projection_metadata WHERE projection_name = '$EXPIRED' || thread.thread_id), -1) AS after,
+            (SELECT MAX(compaction.ordinal) FROM orchestration_v2_projection_turn_items AS compaction
+               INDEXED BY orchestration_v2_projection_turn_items_thread_type_idx
+             WHERE compaction.thread_id = thread.thread_id AND $old) AS before
+          FROM orchestration_v2_projection_threads AS thread WHERE thread.deleted_at IS NULL AND NOT $PROTECTED
+        ) WHERE before > after
+        """, [.Text(cutoff.clone())])?
+    let gone: i64 = 0
+    for t in threads {
+        rest(mut p, quit)?
+        let thread = t[0].text()
+        let (cursor, before) = (t[1].int(), t[2].int())
+        loop {
+            let page = rows(db, """
+                SELECT rowid, ordinal, payload_json FROM orchestration_v2_projection_turn_items AS item
+                  INDEXED BY orchestration_v2_projection_turn_items_window_ordinal_idx
+                WHERE thread_id = ?2 AND ordinal > ?3 AND ordinal < ?4 AND inline_work_output >= 0
+                  AND type IN ('command_execution', 'dynamic_tool') AND octet_length(payload_json) > 4096 AND $UNREAD AND $past
+                ORDER BY ordinal LIMIT 10
+                """, [.Text(cutoff.clone()), .Text(thread.clone()), .Int(cursor), .Int(before)])?
+            let last = page.len() < 10
+            if page.len() > 0 { cursor = page[page.len() - 1][1].int() }
+            begin(db)?
+            let done = try {
+                for r in page {
+                    let item = J.stored(r[2].text())
+                    if item.lacks("id") { continue }
+                    let _ = rows(db, """
+                        UPDATE orchestration_v2_projection_turn_items AS item SET payload_json = ?3
+                        WHERE item.rowid = ?4 AND item.thread_id = ?2 AND item.payload_json = ?5 AND $past
+                          AND EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS thread WHERE thread.thread_id = item.thread_id AND NOT $PROTECTED)
+                        """, [.Text(cutoff.clone()), .Text(thread.clone()), .Text(expired_item(move item).text()), .Int(r[0].int()), .Text(r[2].text())])?
+                    gone += 1
+                }
+                set_log_mark(db, "$EXPIRED$thread", if last { before } else { cursor }, now)?
+            }
+            if done is .Err(e) { rollback(db); fail e }
+            commit(db)?
+            rest(mut p, quit)?
+            if last { break }
+        }
+    }
+    gone
+}
+
+const MOST_EXPIRED_INPUT: u64 = 4096
+/// What a handoff takes of a command's output.
+const COMMAND_TAIL: u64 = 2000
+
+/// What a tool call keeps once its conversation was compacted past it: the call, and how it ended.
+fn expired_item(move item: J) -> J {
+    if item.is_str("type", "command_execution") {
+        let failed = item.lacks("exitCode") && command_failed(item)
+        if item.str_at("output") is .Some(output) {
+            let units = utf16_len(output)
+            if units > COMMAND_TAIL { item.set("output", .Str("[truncated]\n${last_units(output, units, COMMAND_TAIL)}")) }
+        }
+        item.set("input", .Str(keep_ends(item.str_or("input", ""), MOST_EXPIRED_INPUT)))
+        if failed { item.set("outputIndicatesFailure", .Bool(true)) }
+        return item
+    }
+    let short = compact_tool_output(item.copy_at("output") ?? J.Null, item.str_or("toolName", ""))
+    item.remove("output")
+    if item.copy_at("input") is .Some(input) { item.set("input", cap_texts(input, MOST_EXPIRED_INPUT, 0)) }
+    if short is .Some(o) { item.set("output", o.clone()) }
+    item.set("outputExpired", .Bool(true))
+    item
+}
+
+const ENDED: str = "('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')"
+
+/// Whether `node` says nothing but what its step says, so that a client gets it back from there. One
+/// of a run goes only under the run's last attempt, once no further attempt can begin.
+const REPEATS: str = """
+    node.kind IN ('tool_call', 'assistant_message', 'reasoning') AND node.status IN $ENDED
+    AND EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS item INDEXED BY orchestration_v2_projection_turn_items_node_ordinal_idx
+      WHERE item.node_id = node.node_id AND item.run_id IS node.run_id AND item.status = node.status AND item.type IN ($STEPS, 'assistant_message'))
+    AND (node.run_id IS NULL OR (
+      EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run WHERE run.run_id = node.run_id AND run.status IN $ENDED)
+      AND node.root_node_id = (SELECT root_node_id FROM orchestration_v2_projection_run_attempts AS attempt
+        WHERE attempt.run_id = node.run_id ORDER BY attempt.attempt_ordinal DESC LIMIT 1)))
+    """
+
+fn delete_step_nodes(db: sqlite.Db, mut p: Pace, quit: std.sync.Channel<()>) -> i64 needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    let gone: i64 = 0
+    let cursor: i64 = 9007199254740991
+    loop {
+        let page = rows(db, "SELECT node.rowid, node.node_id, $REPEATS FROM orchestration_v2_projection_nodes AS node WHERE node.rowid < ?1 ORDER BY node.rowid DESC LIMIT 200", [.Int(cursor)])?
+        let ids: Vec<J> = []
+        for r in page { if r[2] is .Int(1) { ids.push(.Str(r[1].text())) } }
+        if ids.len() > 0 {
+            gone += rows(db, "DELETE FROM orchestration_v2_projection_nodes AS node WHERE node.node_id IN (SELECT value FROM json_each(?1)) AND $REPEATS RETURNING 1", [.Text(J.Arr(ids).text())])?.len().to_i64()
+        }
+        rest(mut p, quit)?
+        if page.len() < 200 { return gone }
+        cursor = page[page.len() - 1][0].int()
+    }
+}
+
+/// What a pass removed.
+@derive(Eq, Show)
+pub struct Tidied { pub events: i64 = 0, pub threads: i64 = 0, pub steps: i64 = 0, pub outputs: i64 = 0, pub nodes: i64 = 0 }
+
+/// The part of a pass that every home gets.
+pub fn tidy_history(db: sqlite.Db, now: i64, mut p: Pace, quit: std.sync.Channel<()>) -> Tidied
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    p.since = now_ms()
+    let out = Tidied {}
+    let projected = if log_mark(db, "thread-projections")? is .Some(m) { m.0 } else { 0 }
+    let through = if log_mark(db, PRUNED_THROUGH)? is .Some(m) { m.0 } else { 0 }
+    let head = number_of(db, "SELECT MAX(sequence) FROM orchestration_events", [])?
+    let mark = log_mark(db, PRUNE_MARK)?
+    // A pass prunes up to where the log stood a day or more ago, which an earlier pass noted.
+    let due = if mark is .Some(m) { now - m.1 >= DAY_MS } else { true }
+    if mark is .Some(m) && due {
+        let end = std.num.max(std.num.min(m.0, projected), through)
+        // Told first, so that a client that comes back gets a snapshot and never half the events.
+        if end > through { set_log_mark(db, PRUNED_THROUGH, end, now)? }
+        out.events = prune_events(db, end, head, mut p, quit)?
+    }
+    if due { set_log_mark(db, PRUNE_MARK, head, now)? }
+    for id in purgeable(db, "")? {
+        purge_content(db, id, true)?
+        out.threads += 1
+        rest(mut p, quit)?
+    }
+    out.events += prune_legacy(db, head, now, mut p, quit)?
+    out
+}
+
+/// The part that deletes tool calls. The caller has made sure that the user wants it.
+pub fn tidy_steps(db: sqlite.Db, now: i64, mut out: Tidied, mut p: Pace, quit: std.sync.Channel<()>)
+    needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    p.since = now_ms()
+    out.steps = delete_idle_steps(db, now, mut p, quit)?
+    out.outputs = expire_output(db, now, mut p, quit)?
+    out.nodes = delete_step_nodes(db, mut p, quit)?
+}
+
+/// Effects that were done a week ago. One that a restarted run still counts its attempts by stays.
+pub fn prune_effects(db: sqlite.Db, now: i64, mut p: Pace, quit: std.sync.Channel<()>) -> i64 needs { sqlite.Raw, std.sys.Clock, std.sys.Fs } fails { ReadError, BrokenOff } {
+    p.since = now_ms()
+    drain(db, """
+        DELETE FROM orchestration_v2_effect_outbox WHERE rowid IN (
+          SELECT rowid FROM orchestration_v2_effect_outbox AS effect
+          WHERE status IN ('succeeded', 'cancelled') AND completed_at < ?1
+            AND NOT (effect_type = 'provider-runtime.continue' AND EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
+              WHERE run.thread_id = effect.thread_id AND run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+                AND json_extract(run.payload_json, '$$.restartContinuationOfRunId') = json_extract(effect.payload_json, '$$.sourceRunId')))
+          LIMIT 500) RETURNING 1
+        """, [.Text(iso(now - 7 * DAY_MS))], 500, mut p, quit)?
+}
+
+/// Gives free pages back to the disk, a few at a time and at most 4 MB in a minute.
+fn give_back(db: sqlite.Db, quit: std.sync.Channel<()>) needs { sqlite.Raw } fails { ReadError, BrokenOff } {
+    if number_of(db, "PRAGMA auto_vacuum", [])? != 2 { return }
+    let left = std.num.min(number_of(db, "PRAGMA freelist_count", [])?, 1024i64)
+    while left > 0 {
+        let _ = rows(db, "PRAGMA incremental_vacuum(4)", [])?
+        left -= 4
+        if quit.recv_timeout(2_000_000) is .Err(.Closed) { fail BrokenOff.Closing }
+    }
+}
+
+fn clear_history(db: sqlite.Db, settings: str, quit: std.sync.Channel<()>) needs { sqlite.Raw, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { ReadError, BrokenOff } {
+    let p = Pace {}
+    let out = tidy_history(db, now_ms(), mut p, quit)?
+    let used = (number_of(db, "PRAGMA page_count", [])? - number_of(db, "PRAGMA freelist_count", [])?) * number_of(db, "PRAGMA page_size", [])?
+    if may_prune(used, settings) {
+        p.settings = settings.clone()
+        // A pass that the user ended counts as done.
+        tidy_steps(db, now_ms(), mut out, mut p, quit) catch { BrokenOff.Unwanted => {}, e => fail e }
+    }
+    if out != (Tidied {}) {
+        std.sys.Stdio.eprintln("orchestration: old history was cleared: ${out.events} events, ${out.threads} deleted threads, ${out.steps} steps, ${out.outputs} outputs, ${out.nodes} nodes")
+    }
+}
+
+/// Runs until `quit` closes. `state_dir` holds the time of the last pass, which the official server
+/// keeps in the same place.
+pub fn keep_tidy(path: str, state_dir: str, settings: str, quit: std.sync.Channel<()>) needs { sqlite.Raw, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let db = sqlite.Db.open(path, .ReadWrite) catch { e => return std.sys.Stdio.eprintln("orchestration: old history cannot be cleared: ${e.message}") }
+    let _ = try t3.store.tune(db)
+    let stamp = t3.platform.join(state_dir, "compacted-at-v2")
+    let last = std.text.parse_i64(small_text(stamp).trim()) ?? 0
+    let begun = now_ms()
+    let next_pass = std.num.clamp(last + COMPACT_EVERY_MS, begun + 60000, begun + COMPACT_EVERY_MS)
+    let next_effects = begun
+    let next_pages = begun + 60000
+    loop {
+        let wait = std.num.clamp(std.num.min(next_pass, std.num.min(next_effects, next_pages)) - now_ms(), 0i64, 60000i64)
+        if quit.recv_timeout((wait * 1000000).to_u64()) is .Err(.Closed) { break }
+        let open = true
+        try {
+            if now_ms() >= next_effects {
+                next_effects = now_ms() + HOUR_MS
+                let _ = prune_effects(db, now_ms(), mut Pace {}, quit)?
+            }
+            if now_ms() >= next_pages {
+                next_pages = now_ms() + 60000
+                give_back(db, quit)?
+            }
+            if now_ms() >= next_pass {
+                next_pass = now_ms() + COMPACT_EVERY_MS
+                clear_history(db, settings, quit)?
+                next_pass = now_ms() + COMPACT_EVERY_MS
+                let _ = try std.sys.Fs.write(stamp, std.bytes.of_str("${now_ms()}"))
+            }
+        } catch {
+            BrokenOff.Closing => { open = false }
+            ReadError.Store { message } => std.sys.Stdio.eprintln("orchestration: old history could not be cleared: $message")
+            _ => {}
+        }
+        if !open { break }
+    }
+    sqlite.Db.close(move db)
+}

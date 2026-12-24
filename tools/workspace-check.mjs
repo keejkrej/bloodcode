@@ -170,7 +170,8 @@ await pause(1500);
 check("a dropped subscription goes quiet", watch.got.length === count, watch.got.slice(count));
 
 // Stopping, with programs running and a fetch that never gets an answer
-const silent = net.createServer(() => {}).listen(0, "127.0.0.1");
+// Windows resets the connection of a program that is ended.
+const silent = net.createServer((socket) => socket.on("error", () => {})).listen(0, "127.0.0.1");
 await new Promise((done) => silent.on("listening", done));
 const stalled = path.join(root, "stalled");
 execFileSync("git", ["clone", "-q", repo, stalled]);
