@@ -52,7 +52,8 @@ async function fetched(url, name, sum) {
   const right = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex") === sum;
   if (cachedFile(file)) return right() ? file : stop(`${file} is damaged; delete it and try again`);
   console.log(`downloading ${url}`);
-  const answer = await fetch(url);
+  // Compiling OpenSSL takes minutes, and a connection kept from before it is dead by then.
+  const answer = await fetch(url).catch(() => fetch(url));
   if (!answer.ok) stop(`${url} answered ${answer.status}`);
   const part = `${file}.${process.pid}.part`;
   const bytes = Buffer.from(await answer.arrayBuffer());
