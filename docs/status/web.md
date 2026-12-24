@@ -35,7 +35,8 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
 are in `web/steps_family.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull requests in
 `web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md). Steps may export `prepare({ root, home, agent })`,
-which gives the server its folder, environment and settings.
+which gives the server its folder, environment and settings, and
+`machines({ t3, port, home })`, which starts more machines beside it.
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
@@ -51,8 +52,8 @@ keybindings, palette, model menu, light look.
 
 | Size | Bytes | Compressed |
 | --- | --- | --- |
-| `app.wasm` | 5,712,206 | 2,065,623 |
-| Scripts | 60,621 | 22,087 |
+| `app.wasm` | 6,702,138 | 2,407,614 |
+| Scripts | 75,382 | 27,641 |
 
 ## Not checked
 
@@ -76,17 +77,27 @@ keybindings, palette, model menu, light look.
 - The policy in the page's `<meta>` tag (`web/page/index.html`) as a header too, joined to
   `frame-ancestors 'none'`. Only for our own client: the official one needs a wider policy.
 
-## In the way of several machines side by side
+## Several machines
 
-- Ready: a `Link` holds one connection with its own `Data`, and nothing about "the server" is global.
-- The page holds one `Link` and one socket (`State.l`, `page/server.js`). Its calls need to say which one.
-- Threads and projects carry no machine yet; ids of two servers could be equal.
-- The session is a cookie of the page's own address. Another machine needs CORS on its `/api`, and a bearer
-  token with a socket ticket. That token would lie where scripts can read it.
-- The page's policy allows only its own address (`connect-src 'self'`).
-- A page over https cannot reach a machine over plain http.
-- Drafts, the open thread and cached settings are stored once per page, not per machine.
-- Pictures and uploads go to the page's own server.
+The page's own server comes first; others are added in Settings > Environments, as on the desktop
+([client.md](client.md)). `client/machines.blood` decides, `page/machines.js` keeps the sessions:
+
+| Session with | Where it is | How long |
+| --- | --- | --- |
+| The page's own server | A cookie no script can read | 30 days |
+| A machine that ties sessions to a key (the official server) | IndexedDB, with a WebCrypto key that cannot be exported: a copy of the database file or of the token is of no use alone | Renewed as long as the page is used once in 30 days |
+| A machine with plain sessions (our own server) | `sessionStorage` | Until the tab is closed; the machine's row says so |
+
+- A script running in the page could still use a session while the page is open. So the page's policy allows no
+  script but our own files. `connect-src` had to be widened to `https: wss: http: ws:`.
+- A page cannot set headers on a socket, so the ticket, which works once, and the proof travel in the address.
+- A page over https reaches only https machines. A page over http also reaches http machines, by IP number or
+  `localhost` only: a name says nothing about where it leads, and a page cannot look it up.
+- A nearer address is not looked for while another one works.
+- The machine has to allow other origins on `/api` and `/oauth`; both servers do.
+- `web/steps_fleet.mjs` checks this with one of our servers behind a TLS proxy and an official one.
+
+Not checked: linking two machines from the browser, Safari and Firefox (keys in IndexedDB, `navigator.locks`).
 
 ## Known limits
 
