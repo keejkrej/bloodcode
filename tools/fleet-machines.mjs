@@ -31,7 +31,8 @@ export function fleet(root) {
   const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "TMPDIR"];
   const environment = (home) => ({
     ...Object.fromEntries(passed.filter((n) => process.env[n]).map((n) => [n, process.env[n]])),
-    HOME: root, DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false", T3CODE_HOME: home, BLOODCODE_HOME: home,
+    HOME: root, DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true", T3CODE_TELEMETRY_ENABLED: "false",
+    T3CODE_HOME: home + "-reference", BLOODCODE_HOME: home,
   });
   const homeOf = (name, more = {}) => {
     const home = path.join(root, name);
@@ -106,9 +107,26 @@ export function fleet(root) {
   }
   /** Answers whatever comes with `bytes`, and hangs up. */
   async function parrot(listen, bytes) {
-    const server = net.createServer((s) => { s.on("error", () => {}); s.once("data", () => s.end(bytes)); });
+    const observed = { clientHello: false, applicationData: false };
+    const server = net.createServer((s) => {
+      s.on("error", () => {});
+      let pending = Buffer.alloc(0);
+      s.on("data", (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          // Handshake and alert records only. No cleartext HTTP, encrypted application
+          // records or early data should ever reach one of these fake endpoints.
+          if (pending[0] !== 0x16 && pending[0] !== 0x15) { observed.applicationData = true; break; }
+          const n = pending.readUInt16BE(3) + 5;
+          if (pending.length < n) break;
+          if (pending[0] === 0x16 && pending[5] === 1) observed.clientHello = true;
+          pending = pending.subarray(n);
+        }
+      });
+      s.once("data", () => s.end(bytes));
+    });
     await new Promise((done) => server.listen(listen, "127.0.0.1", done));
-    return { close: () => server.close() };
+    return Object.assign(observed, { close: () => server.close() });
   }
 
   /** Passes everything on to `port` and notes what goes through each WebSocket: in `calls`, every
@@ -167,15 +185,33 @@ export function fleet(root) {
     // One line for all: what is sent waits until everything before it has gone through.
     const pass = (way, from, to) => {
       let held = 0;
+      // Node can fire independent timers out of order after an event-loop stall.
+      // Preserve the TCP byte order, including EOF, with one timer per direction.
+      const pending = [];
+      const flush = () => {
+        while (pending.length) {
+          const { due, data } = pending[0], left = due - performance.now();
+          if (left > 0) { setTimeout(flush, Math.ceil(left)); return; }
+          pending.shift();
+          if (!data) { if (!to.destroyed) to.end(); return; }
+          held -= data.length;
+          if (held <= 262144) from.resume();
+          if (!to.destroyed && !to.twin.silent) to.write(data);
+        }
+      };
+      const enqueue = (data) => {
+        pending.push({ due: free[way] + ms, data });
+        if (pending.length === 1) flush();
+      };
       from.on("data", (d) => {
         const now = performance.now(), start = Math.max(now, free[way]);
         free[way] = start + d.length / perMs;
         if (way === "down") line.bytes += d.length;
         held += d.length;
         if (held > 262144) from.pause();
-        setTimeout(() => { held -= d.length; if (held <= 262144) from.resume(); if (!to.destroyed && !to.twin.silent) to.write(d); }, free[way] + ms - now);
+        enqueue(d);
       });
-      from.on("end", () => setTimeout(() => to.end(), Math.max(0, free[way] + ms - performance.now()) + 1));
+      from.on("end", () => enqueue(null));
     };
     line.server = net.createServer((from) => {
       const to = net.connect(port, "127.0.0.1");

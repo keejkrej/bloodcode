@@ -2,6 +2,7 @@
 // Real desktop client, hub and embedded connectors. Only the Railway issuer and OS
 // Keychain are stand-ins. All listeners and the test DNS provider stay on loopback.
 import fs from "node:fs";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
@@ -40,9 +41,11 @@ for (const name of ["Office", "Workshop", "Studio", "Lab"]) {
   machines.push({ name, key, env });
 }
 const railway = await signInService();
+const testSecret = randomBytes(32).toString("hex");
 const registered = machines.map(({ key, name }) => ({ key, name }));
 const r = await relay(hub, railway, { env: {
-  RELAY_DOMAIN: domain, RELAY_TEST_TLS: "yes", RELAY_MACHINES: JSON.stringify(registered),
+  RELAY_DOMAIN: domain, RELAY_TEST_TLS: "yes", RELAY_TEST_LINK: "", RELAY_MACHINES: JSON.stringify(registered),
+  RELAY_SESSION_SECRET: testSecret,
 } });
 const edge = await proxy("127.0.0.1", 0, r.port, leaf);
 // The browser fixture speaks HTTP to the listener. Both native clients use TLS.
@@ -120,9 +123,30 @@ check("the four servers revoke their sessions", none);
 const restart = async () => completed(await launch(["count:1", "signed-out", "error-free"]), "signed-out restart");
 await restart();
 check("a revoked device stays signed out across restart", railway.tokens === logins && gone());
-const fresh = await launch([...begin, ...online, "sign-out", "signed-out", "count:1", "wait:500", "error-free"]);
+const registeredDesktop = async () => (await browser.open(origin + "/devices")).body.includes("<h2>Desktop Check</h2>");
+const fresh = await launch([...begin, ...online]);
 if (!await authorize(fresh)) throw new Error("Fresh account sign-in failed");
-await completed(fresh, "local sign-out");
+await completed(fresh, "fresh sign-in");
+check("the relay records the new desktop device", await registeredDesktop());
+const sessions = await Promise.all(machines.map(({ env }) => localSessions(env)));
+// Issue an already expired token for this test device with the fixture's own signing key.
+// The cached expiry stays ahead, as it would be on a computer with a slow clock. The
+// client's normal startup refresh cannot mask whether sign-out itself renews the token.
+const item = path.join(store, "item-relay-account");
+const login = JSON.parse(fs.readFileSync(item));
+const [id] = login.token.split(".");
+const ends = Math.floor(Date.now() / 1000) - 60;
+const key = createHash("sha256").update("app tokens " + testSecret).digest();
+const seal = createHmac("sha256", key).update(id + " " + ends).digest("hex");
+login.token = [id, ends, seal].join(".");
+fs.writeFileSync(item, JSON.stringify(login));
+// No wait after the command. Closing must drain this one revocation.
+await completed(await launch(["no-relay", "sign-out"]), "immediate quit after local sign-out");
+check("sign-out of an expired device reaches the relay before quit", !await registeredDesktop());
+check("local sign-out revokes all four machine sessions", await until(async () => {
+  const left = await Promise.all(machines.map(({ env }) => localSessions(env)));
+  return left.every((rows, i) => sessions[i].length > 0 && !rows.some((id) => sessions[i].includes(id)));
+}));
 await restart();
 check("local sign-out also survives a restart", gone());
 
@@ -135,7 +159,7 @@ if (!await until(() => fs.existsSync(path.join(store, "writing")) && delayed.sai
 fs.unlinkSync(hold);
 await completed(delayed, "delayed sign-out");
 await restart();
-check("sign-out during a delayed vault write cannot restore the account", gone());
+check("sign-out during a delayed vault write clears the relay and local account", gone() && !await registeredDesktop());
 check("repeated desktop bootstrap leaves one active session and no token file",
   (await localSessions(desktop)).length === 1 && !fs.existsSync(path.join(data, "native-client-session")));
 
