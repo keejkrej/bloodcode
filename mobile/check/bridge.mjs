@@ -134,7 +134,11 @@ const commands = {
     if (answerMode && o.text.includes('"runtime-request.respond"')) {
       const mode = answerMode;
       answerMode = null;
-      if (mode === "reject") return refuse(o.n, id, payload);
+      if (mode === "reject") {
+        // The relay already moved its cursor past this new alert when the previous answer fails.
+        void feed("asks");
+        return refuse(o.n, id, payload);
+      }
       held = { socket: s, n: o.n, frames: [] };
     }
     s.send(o.text);
@@ -326,6 +330,7 @@ await sees("a refused message can also be discarded", "Discard this unsent messa
 check("the file was kept for that choice", fs.existsSync(other));
 await tap("Discard this unsent message");
 check("discard releases its picture", await until(() => !fs.existsSync(other)) && picked.size === 0);
+await type("draft", "Separate draft");
 
 // The phone is put away.
 const dark = async () => { const r = await call("frame", { draw: false }); if (r & 2) for (const l of (await call("take")).split("\n").filter(Boolean)) void commands[JSON.parse(l).do](JSON.parse(l)); };
@@ -351,8 +356,7 @@ answerMode = "reject";
 await approve();
 check("a refused answer reports a failure and does not reach the agent",
   await unseen(() => notice()?.what === "unsent") && !fs.existsSync(path.join(repo, "approved.txt")));
-await feed("asks");
-check("the original request can still be reviewed", await unseen(() => notice()?.what === "approval"));
+check("the newer alert survives the refusal without another feed event", await unseen(() => notice()?.what === "approval"));
 answerMode = "delay";
 await approve();
 check("“Approve” in the notification reaches the agent", await unseen(() => fs.existsSync(path.join(repo, "approved.txt"))));
@@ -382,16 +386,31 @@ check("an uncertain reply leaves the host once", await unseen(() => submissions.
 slept += 9_000_000_000n;
 check("the remaining time includes sleep and ends in a warning", await unseen(() => notice()?.what === "unsent" && sockets.size === 0));
 check("neither approvals nor replies count as visits", visits === seenBefore);
+check("only the unconfirmed text is saved for manual retry", JSON.parse(saved).retries?.length === 1 &&
+  submissions[0].every((id) => saved.includes(id)) && !saved.includes(token) && !saved.includes(photo) && !saved.includes(other));
+// Android can end the process before anyone taps the warning. Restore in the
+// background, then revalidate the account and its roster before opening the thread.
+await call("close");
+fields = [];
+await call("open", { a: saved });
+await call("size", size);
+await tell(HIDDEN, 1);
+await tell(ACCOUNT, 2, "Railway", "https://relay.example.net");
+await tell(ROSTER, 0, roster);
+await tell(WATCHING, 1);
+await dark();
+check("restoring a warning opens no socket or automatic submission", sockets.size === 0 && submissions.length === 1);
 await tell(SHOW, 0, notice()?.thread ?? "");
 await sees("a press on the notification opens the thread", /Delivery was not confirmed/);
 await sees("the original reply can be retried", "Retry the original message and files");
 check("opening the thread records a visit", await until(() => visits > seenBefore, 3000), [seenBefore, visits]);
 check("reconnecting did not resend the reply", submissions.length === 1);
-check("the reply is not duplicated as a draft", !fields.some((f) => f.name === "draft" && f.text?.includes(uncertain)));
+check("the existing draft is separate from the reply", fields.some((f) => f.name === "draft" && f.text === "Separate draft"));
 retry = true;
 await tap("Retry the original message and files");
 await sees("an explicit retry reaches the agent", /You wrote: Check the late reply/i);
 check("the retry preserved both submission IDs", submissions.length === 2 && submissions[0].every((id, i) => id && submissions[1][i] === id));
+check("the receipt removes the saved retry and keeps the original draft", await until(() => JSON.parse(saved).retries.length === 0) && saved.includes("Separate draft"));
 await sees("the earlier lock screen reply is also there", /You wrote: Thanks from the lock screen/i);
 await sees("with the answer given from it", /You chose Green/);
 check("and nothing stays in the status bar", await until(() => notices.size === 0), [...notices.keys()]);
