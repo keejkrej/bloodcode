@@ -85,6 +85,27 @@ shasum -a 256 out/Bloodcode.dmg
 
 See [Apple’s notarization guide](https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution).
 
+## Builds on GitHub
+
+The [Build workflow](../.github/workflows/build.yml) runs on every push to `main`, on pull
+requests and by hand. Its run page offers three downloads:
+
+| Download | Contents | On first use |
+| --- | --- | --- |
+| `Bloodcode-mac` | The disk image for Apple silicon, signed ad hoc | Gatekeeper blocks it. Allow it in **System Settings → Privacy & Security**. |
+| `Bloodcode-windows` | The x64 installer, not signed | SmartScreen warns. Choose **More info → Run anyway**. |
+| `Bloodcode-android-test` | The test app, for arm64 | It installs beside a release and has no relay address, so it cannot sign in. |
+
+The downloads are public. The workflow has no signing keys and no relay address. Use the
+commands in this guide for signed builds or builds with a preset relay.
+
+The Windows installer wraps the package below. It needs no administrator rights, adds a
+Start menu entry and an uninstaller, and starts no background service. Uninstalling removes
+the program and a background service, and keeps `%USERPROFILE%\.bloodcode`. The workflow
+installs it, starts the server and uninstalls it on a Windows machine before offering it.
+To make it locally, run `tools/platforms/package.sh windows-x64`, then
+`tools/platforms/setup/build.sh`. The second needs `makensis`.
+
 ## Linux and Windows server packages
 
 Each server archive contains an installer, a `payload` directory and a file manifest.
