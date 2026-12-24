@@ -51,7 +51,7 @@ export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep, requests, git } = t
   const writes = () => requests().filter((r) => r.writes)
   // The palette waits for the server to tell about them; the bar itself has no button for it.
-  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); if (await seen(/^Show linked items/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return

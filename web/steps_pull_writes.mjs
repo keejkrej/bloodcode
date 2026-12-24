@@ -9,7 +9,7 @@ export default async (t) => {
   const writes = () => requests().filter((r) => r.writes)
   let before = 0
   // The palette waits for the server to tell about them; the bar itself has no button for it.
-  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); if (await seen(/^Show linked items/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
   /** Exactly one more write, called `name`, about number 5. */
   const wrote = async (name, fits, what) => {
     for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
