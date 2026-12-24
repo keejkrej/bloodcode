@@ -2,7 +2,7 @@
 // usage: node relay/check/attacks.mjs T3_RELAY
 import net from "node:net";
 import path from "node:path";
-import { approve, Browser, check, finish, frame, identity, link, messages, nonce, online, onward, pause, relay, request, root, SETUP, signIn, signInService, standInServer, start, stop, transcript, until, word, wordOf } from "./stand.mjs";
+import { approve, Browser, check, finish, frame, identity, link, messages, nonce, online, onward, pause, relay, request, root, signIn, signInService, standInServer, start, stop, transcript, until, word, wordOf } from "./stand.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -10,15 +10,14 @@ import { execFileSync } from "node:child_process";
 const program = path.resolve(process.argv[2]);
 const app = await signInService();
 const r = await relay(program, app);
-const secrets = [app.secret, SETUP];
+const secrets = [app.secret];
 
 // ---- signing in ----
 const thief = new Browser("203.0.113.66");
 const me = new Browser("198.51.100.7");
 let page = await me.open(`${r.origin}/signin`);
-check("a stranger's setup code is refused", (await me.open(`${r.origin}/setup`, { form: { code: "not-the-setup-code" } })).status === 403);
-check("nobody sets it up without signing in", (await thief.open(`${r.origin}/setup`, { form: { code: SETUP } })).status === 403);
-await me.open(`${r.origin}/setup`, { form: { code: SETUP } });
+check("the owner needs no setup code", page.status === 200 && !page.body.includes("Setup code"));
+check("nobody can claim the relay with a setup code", (await thief.open(`${r.origin}/setup`, { form: { code: "none" } })).status === 401);
 app.person = "person-2";
 page = await thief.open(`${r.origin}/signin`);
 check("another person's account is refused", page.status === 403 && page.body.includes("belongs to someone else"), page.body);
@@ -283,7 +282,7 @@ check("a relay that did not prove itself cannot dismiss a machine", rude.heard.f
 check("a relay gives out no address but its own", c4.said.includes("not its own") && !c4.said.includes("Online") && c4.exitCode === null, c4.said);
 await Promise.all([stop(c3), stop(c4)]);
 rude.close(); elsewhere.close();
-const second = start(program, ["serve"], { PORT: "1", RELAY_DATA: r.data, RELAY_DOMAIN: r.domain, RELAY_KEY: "k".repeat(40) });
+const second = start(program, ["serve"], { PORT: "1", RELAY_DATA: r.data, RELAY_DOMAIN: r.domain, RELAY_KEY: "k".repeat(40), RELAY_SESSION_SECRET: nonce() });
 check("a second relay on the same volume does not start", await until(() => second.exitCode === 1, 14000) && second.said.includes("exactly one"), second.said);
 await stop(r.child);
 const swapped = await relay(program, app, { port: r.port });

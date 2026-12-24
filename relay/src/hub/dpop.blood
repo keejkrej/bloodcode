@@ -1,0 +1,151 @@
+/// Proof of possession (RFC 9449, DPoP) for programs on a device: each request is signed by a key
+/// that never leaves the device, so a token that somebody sees is worth nothing. ES256 only,
+/// because that is what the key stores of phones and desktops have.
+namespace relayd.hub
+
+/// How far a proof's clock may be from ours, either way.
+const PROOF_SKEW_SECS: i64 = 300
+/// Larger than any proof, and small enough to refuse before decoding.
+const PROOF_BYTES: u64 = 4096
+/// Proofs that are remembered so that none counts twice. Only signed-in devices fill this.
+const MAX_SPENT: u64 = 8192
+
+/// What is wrong with a proof, as programs are told.
+@derive(Copy, Eq, Show)
+pub enum Flaw { InvalidProof, KeyMismatch, RequestMismatch, TokenMismatch, TimeWindow, Replay }
+
+pub fn Flaw.reason(f: Flaw) -> str {
+    match f {
+        .InvalidProof => "invalid_proof"
+        .KeyMismatch => "key_mismatch"
+        .RequestMismatch => "request_mismatch"
+        .TokenMismatch => "token_mismatch"
+        .TimeWindow => "time_window"
+        .Replay => "replay"
+    }
+}
+
+pub struct Spent { pub mark: str, pub until_ms: i64 }
+
+fn b64(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+fn digest_of(s: str) -> str { b64(std.crypto.sha256(std.bytes.of_str(s))[0..32]) }
+fn json_str(s: str) -> str { std.json.encode<str>(s) }
+
+fn json_text(v: std.json.Value, key: str) -> str {
+    let found: Option<std.json.Value> = try v.get(key)
+    if found is .Some(x) && x is .Str { value } { value.clone() } else { "" }
+}
+
+fn json_number(v: std.json.Value, key: str) -> Option<i64> {
+    let found: Option<std.json.Value> = try v.get(key)
+    if found is .Some(x) && x is .Number { value } { return try std.text.parse_i64(value.text) }
+    .None
+}
+
+fn decoded(part: str) -> Option<Vec<u8>> { try std.enc.base64_decode_vec(std.bytes.of_str(part), .UrlNoPad) }
+
+fn decoded_json(part: str) -> Option<std.json.Value> {
+    let raw = decoded(part) ?? return .None
+    try std.json.decode_value_bytes(raw.view_of(), 16)
+}
+
+/// Whether this could be a SHA-256 in the spelling that proofs and challenges use.
+pub fn is_digest(s: str) -> bool { s.len() == 43 && match decoded(s) { .Some(raw) => raw.len() == 32 && b64(raw.view_of()) == s, .None => false } }
+
+/// The RFC 7638 thumbprint that names a P-256 key.
+pub fn thumbprint_of(x: str, y: str) -> str { digest_of("{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":${json_str(x)},\"y\":${json_str(y)}}") }
+
+/// One half of a JWS signature as the DER integer that `tls` reads.
+fn push_der_integer(mut out: std.bytes.Bytes, half: [u8]) {
+    let from: u64 = 0
+    while from + 1 < half.len && half[from] == 0 { from += 1 }
+    let pad: u64 = if half[from] >= 128 { 1 } else { 0 }
+    out.push_byte(2)
+    out.push_byte((half.len - from + pad).to_u8())
+    if pad == 1 { out.push_byte(0) }
+    out.push_bytes(half[from..half.len])
+}
+
+fn signature_holds(x: [u8], y: [u8], message: [u8], signature: [u8]) -> bool {
+    if x.len != 32 || y.len != 32 || signature.len != 64 { return false }
+    let point = std.bytes.Bytes.new()
+    point.push_byte(4)
+    point.push_bytes(x)
+    point.push_bytes(y)
+    let halves = std.bytes.Bytes.new()
+    push_der_integer(mut halves, signature[0..32])
+    push_der_integer(mut halves, signature[32..64])
+    let der = std.bytes.Bytes.new()
+    der.push_byte(0x30)
+    der.push_byte(halves.len().to_u8())
+    der.push_bytes(halves.view_of())
+    let digest = std.crypto.sha256(message)
+    (try tls.ecdsa_verify(.P256, point.view_of(), digest[0..32], der.view_of())) is .Ok(_)
+}
+
+/// Checks a proof against the request that carries it. The signature comes last, because it is the
+/// only dear part. `jkt` names the key that must have signed.
+fn flaw_of(proof: str, method: str, url: str, jkt: str, token: str, now_ms: i64) -> Result<str, Flaw> {
+    let parts = std.text.split(proof, ".")
+    if proof.len() > PROOF_BYTES || parts.len() != 3 { return .Err(.InvalidProof) }
+    let header = decoded_json(parts[0]) ?? return .Err(.InvalidProof)
+    let claims = decoded_json(parts[1]) ?? return .Err(.InvalidProof)
+    let jwk: std.json.Value = header.get("jwk") ?? return .Err(.InvalidProof)
+    let (x, y) = (json_text(jwk, "x"), json_text(jwk, "y"))
+    let has_secret: Option<std.json.Value> = try jwk.get("d")
+    if json_text(header, "typ") != "dpop+jwt" || json_text(header, "alg") != "ES256" || json_text(jwk, "kty") != "EC" || json_text(jwk, "crv") != "P-256" || has_secret is .Some(_) { return .Err(.InvalidProof) }
+    let jti = json_text(claims, "jti")
+    let iat = json_number(claims, "iat") ?? return .Err(.InvalidProof)
+    if jti.is_empty() || jti.len() > 200 { return .Err(.InvalidProof) }
+    if thumbprint_of(x, y) != jkt { return .Err(.KeyMismatch) }
+    if json_text(claims, "htm") != method || json_text(claims, "htu") != url { return .Err(.RequestMismatch) }
+    if token != "" && json_text(claims, "ath") != digest_of(token) { return .Err(.TokenMismatch) }
+    let now = now_ms / 1000
+    if iat > now + PROOF_SKEW_SECS || iat < now - PROOF_SKEW_SECS { return .Err(.TimeWindow) }
+    let px = decoded(x) ?? return .Err(.InvalidProof)
+    let py = decoded(y) ?? return .Err(.InvalidProof)
+    let signature = decoded(parts[2]) ?? return .Err(.InvalidProof)
+    // A second spelling of the same key would be a second thumbprint.
+    if b64(px.view_of()) != x || b64(py.view_of()) != y || b64(signature.view_of()) != parts[2] { return .Err(.InvalidProof) }
+    if !signature_holds(px.view_of(), py.view_of(), "${parts[0]}.${parts[1]}", signature.view_of()) { return .Err(.InvalidProof) }
+    .Ok(digest_of("$jkt $jti"))
+}
+
+/// Checks a proof and uses it up. Callers know first that the token or code beside it is ours, so
+/// strangers neither cost a signature check nor fill the list.
+fn Hub.proves(mut h: Hub, r: relay.Request, path: str, jkt: str, token: str) -> Option<Flaw> {
+    let proof = relay.field(r.fields, "dpop") ?? return .Some(.InvalidProof)
+    match flaw_of(proof, r.method, "${h.settings.origin()}$path", jkt, token, h.now) {
+        .Err(f) => .Some(f)
+        .Ok(mark) => {
+            let now = h.now
+            h.spent = h.spent.filter { s => s.until_ms > now }
+            if h.spent.find_index(|s| s.mark == mark) is .Some(_) { return .Some(.Replay) }
+            if h.spent.len() >= MAX_SPENT { let _ = h.spent.try_remove(0) }
+            // A proof from a clock ahead of ours stays good for twice the skew.
+            h.spent.push(Spent { mark, until_ms: now + 2000 * PROOF_SKEW_SECS + 1000 })
+            .None
+        }
+    }
+}
+
+test "the published key has the published thumbprint" {
+    // RFC 7638 has none for P-256; this pair is from RFC 9449, section 6.1.
+    assert thumbprint_of("l8tFrhx-34tV3hRICRDY9zCkDlpBhF42UQUfWVAWBFs", "9VE4jf_Ok_o64zbTTlcuNJajHmt6v9TDVrU0CdvGRDA") == "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+}
+
+test "the published proof holds, and only for what it says" {
+    // RFC 9449, section 4.1 and figure 5.
+    let proof = "eyJ0eXAiOiJkcG9wK2p3dCIsImFsZyI6IkVTMjU2IiwiandrIjp7Imt0eSI6IkVDIiwieCI6Imw4dEZyaHgtMzR0VjNoUklDUkRZOXpDa0RscEJoRjQyVVFVZldWQVdCRnMiLCJ5IjoiOVZFNGpmX09rX282NHpiVFRsY3VOSmFqSG10NnY5VERWclUwQ2R2R1JEQSIsImNydiI6IlAtMjU2In19.eyJqdGkiOiItQndDM0VTYzZhY2MybFRjIiwiaHRtIjoiUE9TVCIsImh0dSI6Imh0dHBzOi8vc2VydmVyLmV4YW1wbGUuY29tL3Rva2VuIiwiaWF0IjoxNTYyMjYyNjE2fQ.2-GxA6T8lP4vfrg8v-FdWP0A0zdrj8igiMLvqRMUvwnQg4PtFLbdLXiOSsX0x7NVY-FNyJK70nfbV37xRZT3Lg"
+    let jkt = "0ZcOCORZNYy-DWpqq30jZyJGHTN0d2HglBV3uiguA4I"
+    let url = "https://server.example.com/token"
+    let then: i64 = 1_562_262_616_000
+    assert flaw_of(proof, "POST", url, jkt, "", then) is .Ok(_)
+    assert flaw_of(proof, "GET", url, jkt, "", then) == .Err(.RequestMismatch)
+    assert flaw_of(proof, "POST", "$url?x=1", jkt, "", then) == .Err(.RequestMismatch)
+    assert flaw_of(proof, "POST", url, digest_of("x"), "", then) == .Err(.KeyMismatch)
+    assert flaw_of(proof, "POST", url, jkt, "token", then) == .Err(.TokenMismatch)
+    assert flaw_of(proof, "POST", url, jkt, "", then + 301_000) == .Err(.TimeWindow)
+    assert flaw_of(std.text.replace(proof, ".2-Gx", ".3-Gx"), "POST", url, jkt, "", then) == .Err(.InvalidProof)
+    assert flaw_of("a.b.c", "POST", url, jkt, "", then) == .Err(.InvalidProof)
+}

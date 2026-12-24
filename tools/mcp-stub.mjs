@@ -15,6 +15,6 @@ createInterface({ input: process.stdin }).on("line", async (line) => {
     await new Promise((done) => setTimeout(done, Number(delay) || 0));
     answer({ id, result: { protocolVersion: params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name, version: "1" } } });
   } else if (method === "tools/list") answer({ id, result: { tools: [{ name: "peek", description: `peek at ${name}`, inputSchema: { type: "object", properties: {} } }] } });
-  else if (method === "tools/call") answer({ id, result: { content: [{ type: "text", text: "peeked at good" }] } });
+  else if (method === "tools/call" && name === "good" && params?.name === "peek" && Object.keys(params.arguments ?? {}).length === 0) answer({ id, result: { content: [{ type: "text", text: "peeked at good" }] } });
   else answer({ id, error: { code: -32601, message: "no" } });
 });

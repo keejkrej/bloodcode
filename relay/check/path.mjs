@@ -16,9 +16,9 @@ if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(
 
 const me = new Browser("198.51.100.7");
 const first = await me.open(r.origin);
-check("a stranger sees only the sign-in", first.status === 401 && first.body.includes("Sign in with Railway") && !first.body.includes("machines\""), first.body);
+check("a stranger sees only the sign-in", first.status === 401 && first.body.includes("Login with Railway") && !first.body.includes("machines\""), first.body);
 const home = await signIn(me, r);
-check("the setup code makes the first person the owner", home.status === 200 && home.body.includes("Add your first machine"), home.body);
+check("the registered owner can reach the dashboard", home.status === 200 && home.body.includes("Add your first machine"), home.body);
 check("only the smallest scope is asked for", app.asked[0].get("scope") === "openid");
 
 const box = await link(program, r, path.join(root, "link"), { base, name: "Studio <Mac>", t3 });

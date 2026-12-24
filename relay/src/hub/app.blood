@@ -1,0 +1,302 @@
+/// What a program on someone's own device may do here: be signed in through the browser, once, then
+/// list the machines and get into each of them without a press. docs/SELF_HOSTING.md has the addresses.
+///
+/// A device is a line in the book with the thumbprint of its key. Its tokens are not stored: they
+/// name the device and an end, sealed with the relay's seed, so checking a stranger's costs next to
+/// nothing. Any token of a device renews it, together with a proof by its key, so a device that
+/// lost an answer just asks again.
+namespace relayd.hub
+
+pub const APP: str = "/-relay/app"
+/// The one program that this is for. A public name, no secret.
+const CLIENT: str = "bloodcode"
+/// Where a phone app is called back. Other programs could take the same scheme, so a code is worth
+/// nothing without the verifier and the key that it was asked for with.
+const SCHEME_BACK: str = "bloodcode://signin"
+const TOKEN_MS: i64 = 3_600_000
+const APP_CODE_MS: i64 = 60_000
+const MAX_CODES: u64 = 32
+/// How long a list may wait for news. Railway ends a silent request after five minutes.
+const POLL_MS: i64 = 25_000
+const MAX_POLLS_OF_ONE: u64 = 4
+/// The machine's own code lasts at least this long.
+const CONNECT_CODE_MS: i64 = 60_000
+
+/// A program that wants to be signed in, as its address says.
+@derive(Eq, Show)
+pub struct AppAsk { pub back: str, pub state: str, pub challenge: str, pub device: str, pub jkt: str }
+
+/// What the browser brings back to the program, for one exchange.
+pub struct AppCode { pub hash: str, pub ask: AppAsk, pub until_ms: i64 }
+
+/// Only this very computer, with a port that the program just opened, or the app itself.
+fn is_back(s: str) -> bool {
+    if s == SCHEME_BACK { return true }
+    let head = "http://127.0.0.1:"
+    if !s.starts_with(head) || !s.ends_with("/back") || s.len() < head.len() + 6 { return false }
+    let port = s[head.len()..s.len() - 5].clone()
+    let n: Option<u64> = try std.text.parse_u64(port)
+    match n { .Some(p) => p > 0 && p < 65_536 && "$p" == port, .None => false }
+}
+
+/// Reads the request of a program from a query or a form.
+pub fn app_ask(text: str) -> Option<AppAsk> {
+    let a = AppAsk { back: param(text, "redirect_uri"), state: param(text, "state"), challenge: param(text, "code_challenge"), device: relay.tidy(param(text, "device"), 60), jkt: param(text, "dpop_jkt") }
+    let whole = param(text, "response_type") == "code" && param(text, "client_id") == CLIENT && param(text, "code_challenge_method") == "S256"
+    if !whole || !is_back(a.back) || !is_digest(a.challenge) || !is_digest(a.jkt) || a.state.is_empty() || a.state.len() > 200 { return .None }
+    if a.device.is_empty() { a.device = "A device" }
+    .Some(a)
+}
+
+/// The same request as the fields of a form.
+fn ask_fields(a: AppAsk) -> str {
+    let out = ""
+    for (name, value) in [("response_type", "code".clone()), ("client_id", CLIENT.clone()), ("code_challenge_method", "S256".clone()), ("redirect_uri", a.back.clone()), ("state", a.state.clone()), ("code_challenge", a.challenge.clone()), ("device", a.device.clone()), ("dpop_jkt", a.jkt.clone())] {
+        out.push("<input type=\"hidden\" name=\"$name\" value=\"${esc(value)}\">")
+    }
+    out
+}
+
+fn back_url(a: AppAsk, more: Vec<(str, str)>) -> str {
+    let out = "${a.back}?state="
+    std.enc.push_percent(mut out, a.state, .Form)
+    for (name, value) in more { out.push("&$name="); std.enc.push_percent(mut out, value, .Form) }
+    out
+}
+
+fn refused_url(a: AppAsk, why: str) -> str { back_url(a, [("error", "access_denied".clone()), ("message", why.clone())]) }
+
+fn json_page(status: u16, body: str) -> Page { Page { status, kind: "application/json", body: body.clone() } }
+
+/// `error` is for the program, `text` for a person.
+fn trouble(status: u16, error: str, text: str, more: str = "") -> Page { json_page(status, "{\"error\":${json_str(error)},\"message\":${json_str(text)}$more}") }
+
+fn signed_out() -> Page { trouble(401, "signed_out", "This device is signed out. Sign in again.") }
+
+fn Hub.flawed(h: Hub, f: Flaw) -> Page { trouble(400, "proof", "This request is not signed as it must be.", ",\"reason\":${json_str(f.reason())},\"now\":${h.now / 1000}") }
+
+fn token_seal(seed: [u8; 32], id: str, ends: str) -> str {
+    let key = std.crypto.sha256(std.bytes.of_str("app tokens ${std.enc.hex_str(seed)}"))
+    std.enc.hex_str(std.crypto.hmac_sha256(key[0..32], std.bytes.of_str("$id $ends"))[0..32])
+}
+
+pub fn app_token(seed: [u8; 32], id: str, until_ms: i64) -> str { let ends = "${until_ms / 1000}"; "$id.$ends.${token_seal(seed, id, ends)}" }
+
+/// The device a token was made for, and when it ends. Nothing for one that is not ours.
+fn token_of(seed: [u8; 32], token: str) -> Option<(str, i64)> {
+    let parts = std.text.split(token, ".")
+    if parts.len() != 3 || token.len() > 200 { return .None }
+    if !std.crypto.ct_eq(std.bytes.of_str(parts[2]), std.bytes.of_str(token_seal(seed, parts[0], parts[1]))) { return .None }
+    let ends: Option<i64> = try std.text.parse_i64(parts[1])
+    .Some((parts[0].clone(), (ends ?? 0) * 1000))
+}
+
+/// The device that asks, with a fresh token and a proof. Otherwise the visitor has its answer.
+fn Hub.device_of(mut h: Hub, b: Book, i: u64, r: relay.Request, path: str) -> Option<u64> {
+    let auth = relay.field(r.fields, "authorization") ?? ""
+    let token = if auth.starts_with("DPoP ") { auth[5..].trim().clone() } else { "" }
+    let (id, ends) = token_of(h.settings.session_secret, token) ?? { h.answer(i, signed_out()); return .None }
+    let d = b.device(id) ?? { h.answer(i, signed_out()); return .None }
+    if ends <= h.now { h.answer(i, trouble(401, "expired", "This token has ended. Renew it.")); return .None }
+    if h.proves(r, path, b.devices[d].jkt, token) is .Some(f) { h.answer(i, h.flawed(f)); return .None }
+    .Some(d)
+}
+
+/// `/-relay/app/…`, on the dashboard's own name.
+fn Hub.app(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let inner = path[APP.len()..].clone()
+    if r.method == "GET" {
+        match inner {
+            "/about" => h.answer(i, json_page(200, "{\"relay\":1}"))
+            "/authorize" => {
+                let a = app_ask(query_of(r.target)) ?? { h.answer(i, bad_ask(h.settings.base())); return }
+                let session = b.session(cookie(r, SESSION_COOKIE), h.now)
+                h.answer(i, Page { body: app_page(h.settings.base(), a, session is .Some(_), h.settings.ways(), "") })
+            }
+            "/machines" => {
+                h.conns[i].app = true
+                let d = h.device_of(b, i, r, path) ?? return
+                let after = param(query_of(r.target), "after")
+                if after != "${h.revision}" { h.answer(i, h.machines_json(b)); return }
+                let id = b.devices[d].id.clone()
+                // One that the program gave up may still hang in the platform in front.
+                let mine: Vec<u64> = []
+                for k in 0..h.conns.len() { if h.conns[k].role == .Awaiting && h.conns[k].polls == id { mine.push(k) } }
+                if mine.len() >= MAX_POLLS_OF_ONE { h.answer(mine[0], h.machines_json(b)) }
+                h.conns[i].role = .Awaiting
+                h.conns[i].polls = id
+                h.conns[i].until_ms = h.now + POLL_MS
+            }
+            _ => h.answer(i, trouble(404, "unknown", "Nothing here."))
+        }
+        return
+    }
+    if r.method != "POST" { h.answer(i, plain(405, "This address takes GET and POST.")); return }
+    // The page with the button is ours, so only our own page may press it.
+    if inner == "/authorize" && relay.field(r.fields, "origin") != .Some(h.settings.origin()) { h.answer(i, plain(403, "This form came from another page.")); return }
+    if r.length == relay.UNKNOWN || r.length > MAX_FORM { h.answer(i, plain(413, "This form is too long.")); return }
+    h.conns[i].app = inner != "/authorize"
+    h.conns[i].role = .Form
+    h.form_arrived(mut b, i)
+}
+
+fn bad_ask(base: str) -> Page { Page { status: 400, body: message("This is no sign-in", "The app that opened this page asked in a way that this relay does not know. Update the app or the relay, then sign in again.", base) } }
+
+fn Hub.app_form(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let inner = path[APP.len()..].clone()
+    match inner {
+        "/authorize" => h.app_pressed(mut b, i, r, form)
+        "/token" => match param(form, "grant_type") {
+            "authorization_code" => h.app_enters(mut b, i, r, path, form)
+            "urn:ietf:params:oauth:grant-type:token-exchange" => h.app_renews(mut b, i, r, path, form)
+            _ => h.answer(i, trouble(400, "unsupported_grant_type", "This relay does not know this kind of request."))
+        }
+        "/sign-out" => {
+            let d = h.device_of(b, i, r, path) ?? return
+            let name = b.devices[d].name.clone()
+            let saved = h.end_device(mut b, b.devices[d].id.clone())
+            b.happened("$name signed out", h.now)
+            h.answer(i, if saved { Page { status: 204 } } else { trouble(500, "not_saved", "The relay cannot write to its volume.") })
+        }
+        _ => {
+            let parts = std.text.split(inner, "/")
+            if parts.len() != 4 || parts[1] != "machines" || parts[3] != "connect" { h.answer(i, trouble(404, "unknown", "Nothing here.")); return }
+            let d = h.device_of(b, i, r, path) ?? return
+            let k = b.labelled(parts[2]) ?? { h.answer(i, trouble(404, "unknown", "This machine is not on this relay any more.")); return }
+            let asked = param(form, "dpop_jkt")
+            let jkt = if asked.is_empty() { b.devices[d].jkt.clone() } else { asked }
+            if !is_digest(jkt) { h.answer(i, trouble(400, "invalid_request", "dpop_jkt is not the thumbprint of a key.")); return }
+            let id = b.devices[d].id.clone()
+            // Written down first: the machine may make a code whose answer never gets here.
+            b.grant(id, b.machines[k].key)
+            h.ask(b, i, k, id, .App, .Pair { label: b.devices[d].name.clone(), ticket: relay.tidy(param(form, "ticket"), 80), device: id.clone(), jkt })
+        }
+    }
+}
+
+/// The one press on the page: it signs in with the account, uses the key, or goes on.
+fn Hub.app_pressed(mut h: Hub, mut b: Book, i: u64, r: relay.Request, form: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let base = h.settings.base()
+    let a = app_ask(form) ?? { h.answer(i, bad_ask(base)); return }
+    if param(form, "answer") == "no" { h.answer(i, Page { body: onward_page(base, "the app", refused_url(a, "The sign-in was stopped.")) }); return }
+    if b.session(cookie(r, SESSION_COOKIE), h.now) is .Some(_) { h.give_code(mut b, i, a, []); return }
+    if h.settings.has_key() && param(form, "key") != "" { h.enter_key(mut b, i, r, param(form, "key"), .Some(a)); return }
+    if h.settings.by_key() { h.answer(i, Page { status: 403, body: app_page(base, a, false, h.settings.ways(), "Enter the key.") }); return }
+    let from = h.conns[i].from.clone()
+    if !from.is_empty() && !h.tried("g $from", MAX_TRIES) { h.answer(i, too_many()); return }
+    h.start_login(i, .Some(a))
+}
+
+/// The owner is known now, so the browser takes a code to the program.
+fn Hub.give_code(mut h: Hub, mut b: Book, i: u64, a: AppAsk, more: Vec<relay.Field>) needs { std.sys.Random } {
+    let code = relay.random_hex(32)
+    let now = h.now
+    h.codes = h.codes.filter { c => c.until_ms > now }
+    if h.codes.len() >= MAX_CODES { let _ = h.codes.try_remove(0) }
+    h.codes.push(AppCode { hash: hash_of(code), ask: a.clone(), until_ms: now + APP_CODE_MS })
+    h.answer(i, Page { body: onward_page(h.settings.base(), a.device, back_url(a, [("code", code)])), fields: more.clone() })
+}
+
+fn Hub.token_page(h: Hub, id: str) -> Page {
+    json_page(200, "{\"access_token\":${json_str(app_token(h.settings.session_secret, id, h.now + TOKEN_MS))},\"token_type\":\"DPoP\",\"expires_in\":${TOKEN_MS / 1000}}")
+}
+
+/// A program brings its code, the verifier and a proof by the key that it named before.
+fn Hub.app_enters(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let bad = trouble(400, "invalid_grant", "This sign-in cannot be used any more. Sign in again.")
+    let hash = hash_of(param(form, "code"))
+    let at = h.codes.find_index(|c| c.hash == hash && c.until_ms > h.now) ?? { h.answer(i, bad); return }
+    let a = h.codes[at].ask.clone()
+    // Whoever does not know the verifier cannot use the code up for the one who does.
+    if digest_of(param(form, "code_verifier")) != a.challenge || param(form, "redirect_uri") != a.back || param(form, "client_id") != CLIENT { h.answer(i, bad); return }
+    if h.proves(r, path, a.jkt, "") is .Some(f) { h.answer(i, h.flawed(f)); return }
+    let _ = h.codes.try_remove(at)
+    // The same key again is the same device, which signed in once more.
+    let same = b.devices.filter { d => d.jkt == a.jkt }
+    for old in same { let _ = h.end_device(mut b, old.id) }
+    if b.devices.len() >= MAX_DEVICES {
+        let oldest: u64 = 0
+        for k in 0..b.devices.len() { if b.devices[k].seen_ms < b.devices[oldest].seen_ms { oldest = k } }
+        let _ = h.end_device(mut b, b.devices[oldest].id.clone())
+    }
+    let id = relay.random_hex(16)
+    b.add_device(Device { id: id.clone(), jkt: a.jkt.clone(), name: a.device.clone(), made_ms: h.now, seen_ms: h.now })
+    b.happened("Signed in the app on ${a.device}", h.now)
+    h.answer(i, h.token_page(id))
+}
+
+/// Any token of a device that is still signed in gives a new one, also after its end.
+fn Hub.app_renews(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let access = "urn:ietf:params:oauth:token-type:access_token"
+    if param(form, "subject_token_type") != access { h.answer(i, trouble(400, "invalid_request", "subject_token must be an access token of this relay.")); return }
+    let (id, _) = token_of(h.settings.session_secret, param(form, "subject_token")) ?? { h.answer(i, signed_out()); return }
+    let d = b.device(id) ?? { h.answer(i, signed_out()); return }
+    if h.proves(r, path, b.devices[d].jkt, "") is .Some(f) { h.answer(i, h.flawed(f)); return }
+    b.device_seen(d, h.now)
+    h.answer(i, h.token_page(id))
+}
+
+/// Every machine, as programs see them.
+fn Hub.machines_json(h: Hub, b: Book) -> Page {
+    let out = "{\"revision\":\"${h.revision}\",\"account\":{\"name\":\"Railway\",\"email\":\"\"},\"machines\":["
+    for k in 0..b.machines.len() {
+        let m = b.machines[k]
+        let on = match h.online(m.key) { .Some(c) => !h.conns[c].peer.server.is_empty(), .None => false }
+        if k > 0 { out.push(",") }
+        out.push("{\"id\":${json_str(m.label)},\"environmentId\":${json_str(m.environment)},\"name\":${json_str(m.title)},\"system\":${json_str(m.system)},\"url\":${json_str(h.settings.origin_of(m.label))},\"online\":$on,\"lastSeen\":${if on { h.now } else { m.seen_ms }}}")
+    }
+    out.push("]}")
+    json_page(200, out)
+}
+
+/// Something in the list of machines is different now.
+fn Hub.changed(mut h: Hub) { h.revision += 1 }
+
+/// Once a turn: whoever waits for news gets it, and whoever was signed out learns that.
+fn Hub.tell_programs(mut h: Hub, b: Book) {
+    if h.revision == h.told { return }
+    h.told = h.revision
+    for i in 0..h.conns.len() { if h.conns[i].role == .Awaiting && h.conns[i].polls != "" { h.answer_poll(b, i) } }
+}
+
+fn Hub.answer_poll(mut h: Hub, b: Book, i: u64) { h.answer(i, if b.device(h.conns[i].polls) is .Some(_) { h.machines_json(b) } else { signed_out() }) }
+
+// ---- a device is signed out ----
+
+/// Ends a device here and at every machine that it got into. `false` when that could not be saved.
+fn Hub.end_device(mut h: Hub, mut b: Book, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = b.end_device(id)
+    h.changed()
+    h.ask_to_forget(b)
+    saved
+}
+
+/// Once a second: signs out devices that did not come for months.
+fn Hub.end_old_devices(mut h: Hub, mut b: Book) needs { std.sys.Fs, std.sys.Stdio } {
+    let old = b.devices.find_index(|d| d.seen_ms + DEVICE_MS < h.now) ?? return
+    b.happened("${b.devices[old].name} was away for too long and is signed out", h.now)
+    let _ = h.end_device(mut b, b.devices[old].id.clone())
+}
+
+/// Asks machines to end what signed-out devices still have there. A machine that is away is asked when
+/// it returns, and one that gave no answer a minute later.
+fn Hub.ask_to_forget(mut h: Hub, b: Book) {
+    for g in b.grants {
+        if !g.ended || h.asks.find_index(|a| a.purpose == .Forget && a.machine == g.machine && a.session == g.device) is .Some(_) { continue }
+        let m = h.online(g.machine) ?? continue
+        h.put(b, m, .Forget { device: g.device.clone() }, Asked { conn: 0xffff_ffff, machine: g.machine.clone(), number: 0, purpose: .Forget, until_ms: h.now + ASK_MS, session: g.device.clone() })
+    }
+}
+
+test "only this computer and the app itself are called back" {
+    for good in ["http://127.0.0.1:1/back", "http://127.0.0.1:65535/back", SCHEME_BACK] { assert is_back(good) }
+    for bad in ["", "http://127.0.0.1/back", "http://127.0.0.1:/back", "http://127.0.0.1:0/back", "http://127.0.0.1:65536/back", "http://127.0.0.1:+80/back", "http://127.0.0.1:80/back/", "http://127.0.0.1:80/x/back", "http://localhost:80/back", "https://127.0.0.1:80/back", "bloodcode://signin?x=1", "bloodcode://signin/", "javascript:alert(1)//back"] { assert !is_back(bad) }
+}
+
+test "a token names one device and one end" {
+    let seed: [u8; 32] = [7; 32]
+    let t = app_token(seed, "0123", 9_000_500)
+    assert token_of(seed, t) == .Some(("0123", 9_000_000))
+    assert token_of([8; 32], t) is .None && token_of(seed, "${t}0") is .None && token_of(seed, "") is .None && token_of(seed, "0123.9000.") is .None
+    assert token_of(seed, std.text.replace(t, ".9000.", ".9001.")) is .None && token_of(seed, std.text.replace(t, "0123.", "0124.")) is .None
+}
