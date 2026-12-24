@@ -1,0 +1,79 @@
+/// The endpoints of T3 Connect: two that the relay calls, which its signature lets in, and those
+/// with which a signed-in client links this machine.
+namespace t3.web
+
+/// Where the relay's calls find the link, without the shared state locked while they wait.
+fn connect_of(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>) -> Option<t3.connect.Connect> {
+    std.sync.Shared.with_mutex(live, |mut l| -> Option<t3.connect.Connect> { l.share_connect() })
+}
+
+/// How a link's failure reads to a client. Failures of this machine name only what failed.
+fn link_failed(p: t3.connect.Problem) -> http.Response { let (status, body) = p.answer(); json(status, body) }
+
+/// Answers the relay. The request carries no session: what it asks is signed for this machine.
+fn relay_asks(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, route: u32, req: http.Request) -> http.Response
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client }
+{
+    let body = body_json(req) ?? return http.Response.empty(400)
+    let proof = (t3.config.get_str(body, "proof") ?? "").trim().clone()
+    if proof.is_empty() { return http.Response.empty(400) }
+    match move connect_of(live) {
+        .None => http.Response.empty(404)
+        .Some(c) => {
+            let done: Result<str, t3.connect.Problem> = if route == HEALTH {
+                try c.answer_health(proof, std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() }))
+            } else {
+                try {
+                    let vouched = c.check_mint(proof)?
+                    let made: Result<(str, i64), t3.connect.Problem> = std.sync.Shared.with_mutex(live, |mut l| -> Result<(str, i64), t3.connect.Problem> { try admit(mut l, vouched.device) })
+                    let (credential, ends) = made?
+                    c.answer_mint(vouched, credential, ends)?
+                }
+            }
+            t3.connect.Connect.release(move c)
+            secret(match done { .Ok(text) => json(200, text), .Err(p) => link_failed(p) })
+        }
+    }
+}
+
+/// Makes the one-time credential for a device the relay vouches for.
+fn admit(mut l: t3.rpc.Live, device: str) -> (str, i64) needs { sqlite.Raw, std.sys.Random, std.sys.Clock } fails { t3.connect.Problem } {
+    let approval = t3.config.get_bool(l.settings, "requireConnectDeviceApproval") ?? false
+    let made: Result<(t3.auth.PairingLink, bool), t3.auth.Refusal> = try t3.auth.connect_credential(l.db, device, approval, t3.config.now_ms())
+    match made {
+        .Ok((link, is_new)) => { if is_new { l.link_added(link) }; (link.credential.clone(), link.expires_ms) }
+        .Err(_) => fail t3.connect.Problem.Internal("Could not issue cloud connection credential.")
+    }
+}
+
+/// What a client may do with this machine's link.
+fn connect_route(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, c: t3.connect.Connect, route: u32, session: t3.auth.Session, req: http.Request) -> http.Response
+    needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random, std.sys.Clock, http.Client, http.HostLookup }
+{
+    let scope = match route { LINK_PROOF | RELAY_CONFIG => "relay:configure", LINK_STATE | REACHABILITY => "relay:read", _ => "relay:write" }
+    if !session.scopes.contains(scope) { return scope_missing(scope) }
+    let body = body_json(req) ?? .Null
+    let done: Result<str, t3.connect.Problem> = try { match route {
+        LINK_PROOF => {
+            if t3.config.get_str(body, "challenge") is .None || t3.config.get_str(body, "relayIssuer") is .None || !t3.connect.is_tunnel_kind(t3.config.get_str(t3.config.get(body, "endpoint") ?? .Null, "providerKind") ?? "") { return http.Response.empty(400) }
+            let proof = c.link_proof(body, std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() }))?
+            return secret(json(200, std.json.encode<str>(proof)))
+        }
+        RELAY_CONFIG => {
+            let link = t3.connect.link_in(body, .None) ?? return http.Response.empty(400)
+            "{\"ok\":true,\"endpointRuntimeStatus\":${c.accept_link(link)?.json()}}"
+        }
+        LINK_STATE => {
+            let here = session.scopes.contains("relay:configure") && session.scopes.contains("relay:write")
+            c.state(",\"linkableHere\":$here")?
+        }
+        REACHABILITY => c.look()
+        UNLINK => "{\"ok\":true,\"endpointRuntimeStatus\":${c.unlink()?.json()}}"
+        PREFERENCES => {
+            c.prefer(t3.config.get_bool(body, "publishAgentActivity") ?? return http.Response.empty(400), t3.config.get_bool(body, "holdWebhooksWhileOffline"))?
+            c.state("")?
+        }
+        _ => "{\"ok\":${c.prefer_live_activity(t3.config.get_bool(body, "liveActivitiesEnabled") ?? return http.Response.empty(400))?}}"
+    } }
+    match done { .Ok(text) => json(200, text), .Err(p) => link_failed(p) }
+}
