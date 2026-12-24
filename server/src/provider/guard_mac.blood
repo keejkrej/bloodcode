@@ -1,0 +1,132 @@
+/// A Mac server can lose its PTY masters before the guard sees EOF. A terminal's
+/// other groups still have its session ID even if the shell has already exited.
+namespace t3.provider
+
+pub const GUARD_COMMAND: str = "__guard"
+
+@derive(Copy, Eq, Show)
+@repr(C)
+struct GuardProcess { pid: i32, parent: i32, group: i32, session: i32, born: u64 }
+
+pub shareable extern service GuardSys {
+    @target(os = "macos")
+    priv fn parent() -> i32 = "bc_guard_parent";
+    @target(os = "macos")
+    priv fn info(pid: i32, mut item: GuardProcess) -> i32 = "bc_guard_info";
+    @target(os = "macos")
+    priv fn pids(@ptr mut list: [i32], count: i32, @ptr leaders: [i32], n: i32) -> i32 = "bc_guard_pids";
+    @target(os = "macos")
+    priv fn signal(leader: GuardProcess, job: GuardProcess, sig: i32) -> i32 = "bc_guard_signal";
+}
+
+fn guard_process(pid: i32) -> Option<GuardProcess> needs { GuardSys } {
+    if std.os.target() is .MacOs {
+        let item = GuardProcess { pid: 0, parent: 0, group: 0, session: 0, born: 0 }
+        if GuardSys.info(pid, mut item) == 1 { return .Some(item) }
+    }
+    .None
+}
+
+struct GuardList {
+    live: Vec<GuardProcess> = []
+    // Once a shell is reaped its numeric session must not authorize future jobs.
+    // Keep only the actual survivors, including their birth times and groups.
+    survivors: Vec<(GuardProcess, GuardProcess)> = []
+}
+
+fn GuardList.forget(mut g: GuardList, pid: i32) needs { GuardSys } {
+    let index = g.live.find_index({ p => p.pid == pid }) ?? return
+    let leader = g.live[index]
+    g.live.retain(|p| p.pid != pid)
+    if leader.session != pid || guard_process(pid) is .Some(_) { return }
+    // Both terminal cleanup paths unregister *after* reaping. A background
+    // process can still be in this session with launchd as its parent.
+    g.survivors.retain(|pair| guard_process(pair.1.pid) is .Some(p) && p.born == pair.1.born)
+    for pair in guarded_jobs([leader]) { g.survivors.push(pair) }
+}
+
+/// Accept only direct children of the authenticated parent. T requires a new
+/// PTY session, while + registers a provider or fetch group without a reply.
+fn GuardList.record(mut g: GuardList, parent: i32, line: str) -> bool needs { GuardSys } {
+    let terminal = line.starts_with("T ")
+    if line.len() < 3 || (!terminal && !line.starts_with("+ ") && !line.starts_with("- ")) { return false }
+    let n = std.num.parse_i64(line[2..].trim()) ?? return false
+    if n <= 1 || n > 2_147_483_647 { return false }
+    let pid = n.to_i32()
+    if line.starts_with("- ") { g.forget(pid); return true }
+    let p = guard_process(pid) ?? return false
+    if p.parent != parent || p.group != pid || p.born == 0 || (terminal && p.session != pid) { return false }
+    g.live.retain(|old| old.pid != pid)
+    g.live.push(p)
+    true
+}
+
+fn guarded_by(leader: GuardProcess, job: GuardProcess) -> bool {
+    if job.pid == leader.pid { return job.born == leader.born && job.group == leader.group && job.session == leader.session }
+    // Providers and fetches own only their process group. A PTY starts a new session.
+    job.born >= leader.born && job.session == leader.session && (job.group == leader.group || leader.session == leader.pid)
+}
+
+fn guarded_jobs(live: Vec<GuardProcess>) -> Vec<(GuardProcess, GuardProcess)> needs { GuardSys } {
+    let jobs: Vec<(GuardProcess, GuardProcess)> = []
+    if live.is_empty() { return jobs }
+    if std.os.target() is .MacOs {
+        let scratch: Vec<i32> = [0]
+        let leaders = live.map({ p => p.pid })
+        let capacity = GuardSys.pids(mut scratch, 0, leaders, leaders.len().to_i32()) + 64
+        let ids: Vec<i32> = Vec.filled(capacity.to_u64(), 0)
+        let count = GuardSys.pids(mut ids, capacity, leaders, leaders.len().to_i32())
+        for i in 0..count.to_u64() {
+            let job = guard_process(ids[i]) ?? continue
+            for leader in live {
+                if guarded_by(leader, job) { jobs.push((leader, job)); break }
+            }
+        }
+    }
+    jobs
+}
+
+/// Snapshot the survivors once. Escalate only against that same set, rechecking
+/// identity and session membership immediately before each individual signal.
+fn GuardList.stop(g: GuardList) needs { GuardSys, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        let jobs = guarded_jobs(g.live)
+        for pair in g.survivors { jobs.push(pair) }
+        let sent: Vec<(GuardProcess, GuardProcess)> = []
+        for (leader, job) in jobs {
+            let sig: i32 = if leader.session == leader.pid { 1 } else { 15 }
+            if GuardSys.signal(leader, job, sig) == 1 { sent.push((leader, job)) }
+        }
+        if sent.is_empty() { return }
+        std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000_000 })
+        for (leader, job) in sent { let _ = GuardSys.signal(leader, job, 9) }
+    }
+}
+
+/// Private entry point of this server's guard. No PIDs come from command-line arguments.
+pub fn watch_server() -> u8 needs { std.sys.Stdio, std.sys.Clock, GuardSys } {
+    if std.os.target() is .MacOs {
+        let parent = GuardSys.parent()
+        if parent <= 1 { return 1 }
+        let guard = GuardList {}
+        loop {
+            let line = std.bytes.Bytes.new()
+            while line.len() < 32 {
+                let n = std.sys.Stdio.read_in_max(mut line, 1) ?? return 1
+                if n == 0 { guard.stop(); return 0 }
+                if line.view_of()[line.len() - 1] == 10 { break }
+            }
+            if line.len() == 32 { return 1 }
+            let record = line.into_str_lossy()
+            // Buffered removals still count after reparenting. Never accept a new
+            // registration from a later process with the server's old number.
+            if !record.starts_with("- ") && GuardSys.parent() != parent { continue }
+            let accepted = guard.record(parent, record)
+            if record.starts_with("T ") {
+                // A broken reply pipe can itself mean the server died. Keep reading to EOF.
+                let _ = try std.sys.Stdio.write_out_or_broken_pipe(if accepted { b"+" } else { b"-" })
+            }
+        }
+    }
+    1
+}

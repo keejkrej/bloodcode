@@ -1,0 +1,87 @@
+namespace t3.provider
+
+test "a terminal guard never follows a recycled leader or a job outside its session" {
+    let shell = GuardProcess { pid: 70, parent: 50, group: 70, session: 70, born: 100 }
+    let job = GuardProcess { pid: 81, parent: 1, group: 81, session: 70, born: 101 }
+    assert guarded_by(shell, job)
+    assert !guarded_by(shell, GuardProcess { born: 102, ..shell })
+    assert !guarded_by(shell, GuardProcess { session: 81, ..job })
+    assert !guarded_by(shell, GuardProcess { born: 99, ..job })
+    let fetch = GuardProcess { session: 50, ..shell }
+    assert !guarded_by(fetch, GuardProcess { session: 50, ..job })
+    assert guarded_by(fetch, GuardProcess { session: 50, group: 70, ..job })
+}
+
+@tag("unix")
+test "the Mac terminal guard only terminates provider groups still on its list" {
+    provide { std.sys.Host, GuardSys } {
+        assert guard_process(0) is .None
+        if std.os.target() is .MacOs {
+            let cmd = std.sys.command("/bin/sleep")
+            cmd.args = ["15"]
+            let held = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer held.abort()
+            let lost = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+            defer lost.abort()
+            let owner = std.sys.Process.pid().to_i32()
+            let guard = GuardList {}
+            assert guard.record(owner, "+ ${held.pid()}\n")
+            assert guard.record(owner, "+ ${lost.pid()}\n")
+            assert guard.record(owner, "- ${held.pid()}\n")
+            guard.stop()
+            assert held.try_wait()? is .None
+            assert lost.wait_within(2_000_000_000)? == .Some(std.sys.Exit.Signal { number: 15 })
+        }
+    }
+}
+
+@tag("unix")
+test "the Mac terminal guard finds a background job after its shell has died" {
+    provide { std.sys.Host, GuardSys, pty.PtySys, std.os.Libc } {
+        assert guard_process(1) is .None
+        if std.os.target() is .MacOs {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let opts = pty.SpawnOptions.new(pty.WinSize.new(24, 80))
+            opts.cwd = dir.path().clone()
+            opts.env = .Clear([("HOME", dir.path().clone()), ("PATH", "/usr/bin:/bin")])
+            // A bounded job in its own group. The shell kills only itself, without forwarding HUP.
+            let p = pty.Pty.spawn("/bin/sh", ["-c", r#"set -m; /bin/sleep 15 & echo $!; read -r line; kill -KILL $$"#], opts)?
+            defer { let _ = pty.Pty.kill_and_close(move p) }
+            let pid = pty.Pty.process_id(p).raw()
+            let owner = std.sys.Process.pid().to_i32()
+            let guard = GuardList {}
+            assert guard.record(owner, "T $pid\n")
+            assert guard.live.len() == 1 && guard.live[0].session == pid.to_i32()
+            let shell = guard.live[0]
+            assert guard.record(owner, "- $pid\n")
+            assert !guard.record(1, "T $pid\n")
+            assert guard.live.is_empty()
+            assert guard.record(owner, "T $pid\n")
+
+            let buf = std.bytes.Bytes.new()
+            while buf.len() < 32 && !buf.view_of().any({ b => b == 10 }) {
+                if pty.Pty.read_within(mut p, mut buf, std.time.seconds(5))? == 0 { break }
+            }
+            let job = (std.num.parse_i64(std.text.from_utf8_lossy(buf.view_of()).trim()) ?? 0).to_i32()
+            assert job > 1 && job != shell.pid
+            let .Some(child) = guard_process(job) else { assert false; return }
+            assert child.group == job && child.session == shell.pid
+            // Neither a changed shell nor a recycled job may authorize even the first signal.
+            assert GuardSys.signal(GuardProcess { born: shell.born + 1, ..shell }, child, 1) == 0
+            assert GuardSys.signal(shell, GuardProcess { born: child.born + 1, ..child }, 1) == 0
+            pty.Pty.write_all(mut p, b"close\n")?
+            for _ in 0..200 {
+                if pty.Pty.try_wait(mut p) is .Some(_) { break }
+                let _ = try pty.Pty.read_within(mut p, mut buf, std.time.millis(20))
+            }
+            assert pty.Pty.try_wait(mut p) == .Some(pty.ExitStatus.Signaled(9))
+            assert guard_process(job) is .Some(orphan) && orphan.born == child.born && orphan.parent == 1
+            // The hub sends this as soon as it reaps the shell, before server shutdown.
+            assert guard.record(owner, "- $pid\n")
+            assert guard.live.is_empty() && guard.survivors.len() == 1 && guard.survivors[0].1.born == child.born
+            guard.stop()
+            if guard_process(job) is .Some(reused) { assert reused.born != child.born }
+        }
+    }
+}
