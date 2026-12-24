@@ -36,8 +36,8 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
   machines. Settings belong to `Data.settings_of`, which the settings page names.
 - The list is in `userdata/native-client-machines.json` in the app's home, with no secret in it. Sessions are in the
   login Keychain on macOS, elsewhere in files only the user can read, as in every check. `credential.blood` has the two kinds:
-  the official server ties its session to a key made here (DPoP) and we renew it before it ends; ours gives a plain
-  one for 30 days, and then asks for a new code.
+  the official server and ours tie the session to a key made here (DPoP) and we renew it before it ends; a build of
+  ours from before 24 December 2026 gives a plain one for 30 days, and then asks for a new code.
 - `https` and `wss` check the certificate and the name against the system's roots. Plain `http` goes only to this
   computer, private networks and Tailscale's range, and is shown as not encrypted. A session made over an
   encrypted connection never goes out over a plain one.
@@ -49,7 +49,7 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 | --- | --- |
 | Add ours over TLS with a code, the official one by link; two addresses, one of them IPv6; rename, icon, remove; back after a restart without a code | Client alone; adding and removing also in the real window and the browser |
 | Refused with a reason: a certificate nobody trusts, plain http on the internet, a wrong code, another machine's address, an unencrypted way to a machine added over TLS | Client alone; the wrong code and the name without TLS in the browser |
-| A session that was ended elsewhere: "Sign in again", and a new code brings it back | Client alone |
+| A session that was ended elsewhere: "Sign in again", and a new code brings it back | Client alone, browser |
 | A session with the official server is renewed with the same key | Client alone |
 | One machine killed while a thread counts on another: the count never waits, only that machine is offline, its threads stay in the list, it returns by itself | Client alone, real window, browser |
 | The same message to three machines runs in the right folder on each | Client alone, real window, browser |

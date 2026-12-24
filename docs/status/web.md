@@ -87,8 +87,8 @@ The page's own server comes first; others are added in Settings > Environments, 
 | Session with | Where it is | How long |
 | --- | --- | --- |
 | The page's own server | A cookie no script can read | 30 days |
-| A machine that ties sessions to a key (the official server) | IndexedDB, with a WebCrypto key that cannot be exported: a copy of the database file or of the token is of no use alone | Renewed as long as the page is used once in 30 days |
-| A machine with plain sessions (our own server) | `sessionStorage` | Until the tab is closed; the machine's row says so |
+| A machine that ties sessions to a key (the official server and ours) | IndexedDB, with a WebCrypto key that cannot be exported: a copy of the database file or of the token is of no use alone | Renewed as long as the page is used once in 30 days |
+| A machine with plain sessions (a build of ours from before 24 December 2026) | `sessionStorage` | Until the tab is closed; the machine's row says so |
 
 - A script running in the page could still use a session while the page is open. So the page's policy allows no
   script but our own files. `connect-src` had to be widened to `https: wss: http: ws:`.
