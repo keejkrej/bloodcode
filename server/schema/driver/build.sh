@@ -15,6 +15,7 @@ Package {
     entry: "orch_driver.main"
     deps: [
         Dep { name: "t3", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler], allow_ffi: true }
+        Dep { name: "wire", caps: [.Env, .Fs] }
         Dep { name: "sqlite", allow_ffi: true }
     ]
 }

@@ -1,8 +1,8 @@
-// Regenerates defaults.blood. usage: node defaults.gen.mjs SETTINGS.json KEYBINDINGS.json SCHEMA.sql
+// Regenerates defaults.blood. usage: node defaults.gen.mjs SETTINGS.json KEYBINDINGS.json
 // SETTINGS is server.getSettings from the official server on a fresh home, KEYBINDINGS the
-// keybindings.json that server wrote, SCHEMA is server/schema/178.sql.
+// keybindings.json that server wrote.
 import { readFileSync, writeFileSync } from "node:fs";
-const [settings, keybindings, schema] = process.argv.slice(2).map((p) => readFileSync(p, "utf8"));
+const [settings, keybindings] = process.argv.slice(2).map((p) => readFileSync(p, "utf8"));
 const raw = (s) => `r##"${s}"##`;
 writeFileSync(
   new URL("./defaults.blood", import.meta.url),
@@ -12,8 +12,5 @@ namespace t3.config
 pub const DEFAULT_SETTINGS: str = ${raw(JSON.stringify(JSON.parse(settings)))}
 
 pub const DEFAULT_KEYBINDINGS: str = ${raw(JSON.stringify(JSON.parse(keybindings)))}
-
-/// server/schema/178.sql, so the binary can create a home by itself.
-pub const SCHEMA_178: str = ${raw(schema.trimEnd())}
 `,
 );
