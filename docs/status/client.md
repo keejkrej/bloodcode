@@ -14,7 +14,8 @@ blood build t3probe.main -o probe
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or streams, links, renew, resume
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume
+clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
 node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
 ```
@@ -132,11 +133,105 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 - Sending while offline: messages wait and go out on reconnect.
 - Restart limits, slow starts and the exit codes for a refused home (76, 77, 78).
 
+## A machine that is away
+
+The list of each other machine is kept in `userdata/native-client-lists/ID` in the app's home, mode 0600: its
+projects, threads and archived threads, in the server's own words. It is written when the list first arrives, at most
+every 30 seconds while it changes, and when the connection ends; it goes with the machine. When the app starts, the
+threads are there at once, marked as old ("Threads as of 3h ago"), and nothing that would change them can be pressed.
+The machine's first answer replaces all of it. 20,000 threads take 5.7 MB, 7.5 ms to write and 17 ms to read.
+
+No message text is kept. The official app does keep it (each opened thread in full, up to 4 MB, and more), so
+offline it can show a thread that ours only lists.
+
+Not done: the browser's page and the phone keep no list. `Link.recollection` and `Link.recall` are there for it. When a
+connection breaks while a question of an agent is on the screen, its buttons stay; pressing one says why it fails.
+
+## The Keychain
+
+On macOS the sessions with other machines are one generic password in the login Keychain: "T3 Code machine sessions",
+one per T3 home. One and not one per machine, because macOS asks for each item. It is read once per start. A machine's
+session never goes to a file instead: when the Keychain says no, the user is told.
+
+What macOS does: an item belongs to the app that made it, known by its code signature. Ours is signed ad hoc, which
+means by the hash of the program itself (`codesign -d -r-` shows `cdhash`), so **every new build is another app to the
+Keychain and the user is asked again**. The official app has a Developer ID signature, the same for all versions, and
+is not asked again; it keeps one key in the Keychain and its list in a file encrypted with it. A paid Developer ID
+certificate would solve it for ours too. The newer Keychain without questions needs an entitlement that an ad hoc
+signature cannot have.
+
+| What happens | What the app does |
+| --- | --- |
+| The user presses Deny, or closes the question | The machines are offline with the reason. Nobody is asked again until "Reconnect", which asks once and then connects all of them |
+| The Keychain is locked or answers with an error | The same, with that reason. No session is lost and no new code is needed |
+| A new session cannot be saved | The machine works until the app quits, and the app says so |
+| A renewed session cannot be saved | It goes on, and says once that a restart may need a new code |
+| A session cannot be deleted with its machine | The machine is removed; the app says to revoke the session there |
+| The item holds nonsense | It counts as empty: the machines want new codes |
+
+Checked: `secrets.m` itself against a pretended Keychain (`secrets_check.m`, linked without Apple's Security framework),
+and all of the above from there up in the client, with a stand-in (`fleet-check.mjs … keychain`). **The real Keychain has
+never been used**: a Keychain file of our own would be added to the user's search list, which the checks may not touch.
+
+### The first try, by the user
+
+1. Open the app, Settings > Environments, "Add environment", and add one machine. No question should appear: a new item
+   belongs to the app that makes it. The machine is online.
+2. In Keychain Access, under "login", there is one item "T3 Code machine sessions". Leave it.
+3. Quit and open the app again. Still no question, and the machine comes online without a code.
+4. Install a newer build and open it. macOS asks whether it may use "T3 Code machine sessions", with the login
+   password. Press **Deny** first: the machine must be offline and name the reason, and no second question may come.
+5. Press "Reconnect" at the machine. The question comes once more. Enter the password and press **Always Allow**, not
+   "Allow": that is only for one time, and saving a renewed session would ask again. All machines come online.
+6. Quit and open the same build: no question. If any step differs, note the text in Environments; an error number in it
+   is Apple's, and `security error NUMBER` explains it.
+
+While a question is open, only what needs the sessions waits; quitting should wait for the answer too (read in the code, not
+tried).
+
+## Encryption older than TLS 1.3
+
+Only TLS 1.3 is spoken. A server with less is now named as such in "Add environment" and at the address, instead of
+"No encrypted connection": when it says so, when it goes on with TLS 1.2 unasked, when it finds nothing it knows in the
+offer ("may be too old"), and when the port has no encryption at all. No code is sent to any of them. Who that concerns:
+
+- Cloudflare, and so T3 Connect's tunnels: TLS 1.3 exists on all plans, and a zone's owner can turn it off. Whether the
+  one of T3 Connect has it on was not tried, because no check contacts production.
+- Tailscale's https and Caddy are written in Go, which offers TLS 1.3 unless told otherwise.
+- nginx has it on by default since 1.23.4, before that only if `ssl_protocols` names it, and needs OpenSSL 1.1.1.
+- Windows' own (IIS) from Windows 11 and Server 2022; Windows 10 and Server 2019 cannot.
+- Companies' inspecting proxies and old routers are the likely rest.
+
+## Getting in through a link
+
+A machine that is linked to another one with Full access can get this app a code from there. Environments lists every
+machine it only knows from such links, with "Connect"; it does nothing until that is pressed, for that one machine.
+`Action.ConnectMachine` has the linked machine's server ask (`peerLinks.pairClient`), which gives a code for three minutes
+and the addresses it knows. The app takes the first address at which that very machine answers, and only then sends the
+code. The session is the app's own from then on. "Sign in again" uses the same way when there is one. Without Full access,
+with a server too old, a link that has ended or a machine that does not answer, it says which, and offers a code instead.
+
+Links end 30 days after their last use: each use by an agent moves the end, looking at the list does not
+(`renewPeerLinkSession` in the original). Environments says so five days before, and offers "Link again…". A session made
+through a link does not end with it.
+
+| Checked (`fleet-check.mjs … connect`, official 6627 to official 6627) | |
+| --- | --- |
+| Full access: one press, online; the far machine lists it as "… via One" | Yes |
+| A link below Full access | Refused with the reason, nothing sent |
+| The link removed, or revoked on the far side after it was listed | "did not let One in" |
+| The app restarted after the link was removed | Its session goes on |
+| Another machine at the address; the machine off | Refused, no code sent |
+
+Not checked: links that start from or lead to our own server, which has none yet. The same script takes
+`ours-official`, `official-ours` or `ours-ours` for that.
+
 ## Missing compared with the original
 
-- Machines: T3 Connect, SSH, finding machines by itself, load balancing, and sharing pull requests between them. Our
-  own server has no links between machines.
-- A machine that is offline when the app starts shows no threads until it answers: nothing is kept on disk.
+- Machines: the account's list of T3 Connect (a machine's T3 Connect address works with a code, see
+  [connect.md](connect.md) for the server's side), SSH, finding machines by itself, load balancing, and sharing pull
+  requests between them. Our own server has no links between machines.
+- The messages of a machine that is away: only its list is kept.
 - Moving a thread from one machine to another.
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
@@ -153,9 +248,8 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 
 ## Not checked for several machines
 
-- The Keychain itself: no check may touch it, so the code has never run. The first real pairing will.
-- Real networks, Tailscale, name lookups that hang, sleep. IPv6 only on loopback. Servers that only speak TLS 1.2
-  cannot be reached: only TLS 1.3 is spoken.
+- The real Keychain, see above.
+- Real networks, Tailscale, T3 Connect's tunnels, name lookups that hang, sleep. IPv6 only on loopback.
 
 ## Known limits
 

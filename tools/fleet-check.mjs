@@ -3,15 +3,17 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|streams|links|renew|resume
-import { spawn } from "node:child_process";
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume [ours|official-ours|official]
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fleet } from "./fleet-machines.mjs";
 import { check, finish, pause, running, until } from "./test-server.mjs";
 
-const [probe, ours, official, first, part] = process.argv.slice(2);
+const [probe, ours, official, first, part, pair = "official-official"] = process.argv.slice(2);
+// For `connect`: which server the link starts from, and which one it leads to.
+const [via, to] = pair.split("-").map((n) => (n === "ours" ? ours : official));
 const base = Number(first);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${part}-`)));
 const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap } = fleet(root);
@@ -184,7 +186,7 @@ const parts = {
     check(`the streaming thread never waited for the dead machine (${seen.length} updates, longest gap ${gap} ms)`, seen.length > 15 && gap < 1000, seen.slice(0, 5));
     const m = machines(r);
     check("only the stopped machine was shown as away", /Offline|Connecting/.test(m[2] ?? "") && /Online/.test(m[0] ?? "") && /Online/.test(m[1] ?? ""), m.slice(0, 3));
-    check("its thread stayed in the list meanwhile", /threads=1$/.test(m[2] ?? ""), m[2]);
+    check("its thread stayed in the list meanwhile", /threads=1 OLD$/.test(m[2] ?? ""), m[2]);
     await Promise.all([box.stop(), hub.stop()]);
   },
   /** Links between machines, where the official server has them. */
@@ -209,6 +211,58 @@ const parts = {
     check("our own server refuses a link with a reason", /does not support/.test(why.at(-1) ?? ""), why);
     far.close();
     await Promise.all([one.stop(), two.stop(), box.stop()]);
+  },
+  /** Getting into a machine through another one that is linked to it, and every way that ends. */
+  async connect() {
+    const ca = certificate("ca"), cert = certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca), trust = { NODE_EXTRA_CA_CERTS: ca.pem };
+    const one = machine("one", via, base + 1, { environmentName: "One" }, trust), two = machine("two", to, base + 2, { environmentName: "Two" });
+    await Promise.all([one.start(), two.start()]);
+    // See `links` for why the address is written like this.
+    const at = `https://[::ffff:7f00:1]:${base + 3}`, far = await proxy("127.0.0.1", base + 3, two.port, cert);
+    const id = (await (await fetch(`${two.url}/.well-known/t3/environment`)).json()).environmentId;
+    // The client that makes the links is another one, so that this one has never seen the second machine.
+    const maker = homeOf("maker"), make = async (access) => { const r = await drive(maker, base + 4, ["count:3", "on:2", "is:online", "on:1", "is:online", `link:2 ${access}`, "job", "linked:2"], { pem: ca.pem }).done; show(r); return r.code === 0; };
+    const cut = async () => { const r = await drive(maker, base + 4, ["count:3", "on:1", "is:online", "linked:2", "unlink:2", "job"], { pem: ca.pem }).done; show(r); return r.code === 0; };
+    const first = await drive(maker, base + 4, ["count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", `pair:${at} ${await two.code()}`, "job", "count:3"], { pem: ca.pem }).done;
+    show(first);
+    check("the machines are ready to be linked", first.code === 0 && await make("approval-required"));
+    let r = await drive(local, base, ["count:1", "is:online", `pair:${one.url} ${await one.code()}`, "job", "count:2", "on:1", "is:online", "wait:1500", "machines", `connect:${id}`, "badjob", "count:2"], { pem: ca.pem }).done;
+    show(r);
+    check("the link shows when it ends", new RegExp(`may use Two approval-required .* until ${String(Date.now() + 30 * 86400000).slice(0, 5)}`).test(machines(r)[1] ?? ""), machines(r)[1]);
+    check("a link below full access gets nobody in, and says so", r.code === 0 && /below Full access/.test(refusals(r)[0] ?? ""), refusals(r));
+    check("the link is made again with full access", await cut() && await make("full-access"));
+    // The machine is there but its address does not lead there from here.
+    const wrong = async () => { far.close(); const p = await proxy("127.0.0.1", base + 3, one.port, cert); return p; };
+    r = await drive(local, base, ["count:2", "on:1", "is:online", "wait:1500", `connect:${id}`, "job", "count:3", "on:2", "is:online", "machines"], { pem: ca.pem }).done;
+    show(r);
+    check("with full access one step is enough", r.code === 0 && /\[::ffff:7f00:1\].*ACTIVE/.test(machines(r)[2] ?? ""), machines(r));
+    const sessions = JSON.parse(execFileSync(to, ["auth", "session", "list", "--base-dir", two.home, "--json"], { env: environment(two.home), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }));
+    check("the machine lists the session under both names", JSON.stringify(sessions).includes("via One"), JSON.stringify(sessions).slice(0, 600));
+    // The link ends; the session made through it does not.
+    check("the link is taken away", await cut());
+    r = await drive(local, base, ["count:3", "on:2", "is:online", "wait:800", "on:1", "is:online", "wait:1000", `connect:${id}`, "badjob", "on:2", "is:online", "forget", "count:2"], { pem: ca.pem }).done;
+    show(r);
+    check("a session made through a link outlives it, and without the link nobody gets in", r.code === 0 && refusals(r).length === 1, refusals(r));
+    check("a third time with a link", await make("full-access"));
+    // The other end is told to end it, which the first machine does not hear of.
+    r = await drive(local, base, ["count:2", "on:1", "is:online", "wait:1500", "machines", "wait:8000", `connect:${id}`, "badjob", "count:2"], { pem: ca.pem, on: { "wait:8000": () => {
+      const run = (...a) => execFileSync(to, ["auth", ...a, "--base-dir", two.home], { env: environment(two.home), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      const all = JSON.parse(run("session", "list", "--json")), list = Array.isArray(all) ? all : all.sessions;
+      for (const s of list) if (/Link|One/.test(JSON.stringify(s)) && !JSON.stringify(s).includes("via One")) run("session", "revoke", s.sessionId ?? s.id);
+    } } }).done;
+    show(r);
+    check("a link that was ended between listing and pressing", r.code === 0 && /did not let One in/.test(refusals(r)[0] ?? ""), refusals(r));
+    check("a fourth link", await cut() && await make("full-access"));
+    const p = await wrong();
+    r = await drive(local, base, ["count:2", "on:1", "is:online", "wait:1500", `connect:${id}`, "badjob", "count:2"], { pem: ca.pem }).done;
+    show(r);
+    check("another machine at that address gets no code", r.code === 0 && refusals(r).length === 1, refusals(r));
+    p.close();
+    await two.stop();
+    r = await drive(local, base, ["count:2", "on:1", "is:online", "wait:1500", "machines", `connect:${id}`, "badjob", "count:2"], { pem: ca.pem }).done;
+    show(r);
+    check("a machine that is off", r.code === 0 && /cannot reach/.test(refusals(r)[0] ?? ""), refusals(r));
+    await one.stop();
   },
   /** What a lost connection costs: each server is asked to go on where it was, and does. */
   async resume() {
