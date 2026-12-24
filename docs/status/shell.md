@@ -132,6 +132,9 @@ be opened without signing in. The account connects other machines and lists thos
   `machines_view.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+- Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
+  (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
+  `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
   (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
@@ -235,7 +238,8 @@ be opened without signing in. The account connects other machines and lists thos
   dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
   font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
   entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, storage clean-up, default actions, and one change for all environments at once.
+  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
+  importing projects and scripts, and one change for all environments at once.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.
