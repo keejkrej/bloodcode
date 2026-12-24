@@ -70,9 +70,9 @@ export function fleet(root) {
   }
 
   /** Passes what arrives over TLS on to `port`. `bytes` counts what got through decrypted. */
-  async function proxy(host, listen, port, cert) {
+  async function proxy(host, listen, port, cert, how = {}) {
     const p = { bytes: 0, sockets: new Set() };
-    p.server = tls.createServer({ key: fs.readFileSync(cert.key), cert: fs.readFileSync(cert.pem) }, (from) => {
+    p.server = tls.createServer({ key: fs.readFileSync(cert.key), cert: fs.readFileSync(cert.pem), ...how }, (from) => {
       const to = net.connect(port, "127.0.0.1");
       p.sockets.add(from);
       from.on("data", (d) => {
@@ -90,5 +90,61 @@ export function fleet(root) {
     p.close = () => { p.sockets.forEach((s) => s.destroy()); p.server.close(); };
     return p;
   }
-  return { agent, children, environment, homeOf, repoOf, machine, certificate, proxy };
+  /** Answers whatever comes with `bytes`, and hangs up. */
+  async function parrot(listen, bytes) {
+    const server = net.createServer((s) => { s.on("error", () => {}); s.once("data", () => s.end(bytes)); });
+    await new Promise((done) => server.listen(listen, "127.0.0.1", done));
+    return { close: () => server.close() };
+  }
+
+  /** Passes everything on to `port` and notes what goes through each WebSocket: in `calls`, every
+   *  request with the sizes and kinds of what came back. `cut` ends all connections. */
+  async function tap(listen, port) {
+    const t = { calls: [], sockets: new Set(), rounds: 0 };
+    t.server = net.createServer((from) => {
+      const to = net.connect(port, "127.0.0.1"), calls = new Map();
+      let socket = false;
+      const messages = (take) => {
+        let rest = Buffer.alloc(0), begun = false, said = [], held = "";
+        return (d) => {
+          rest = Buffer.concat([rest, d]);
+          if (!begun) {
+            const end = rest.indexOf("\r\n\r\n");
+            if (end < 0) return;
+            begun = true;
+            if (/^upgrade: *websocket/im.test(rest.toString("latin1", 0, end))) { if (!socket) t.rounds += 1; socket = true; }
+            rest = rest.subarray(end + 4);
+          }
+          if (!socket) return;
+          for (;;) {
+            if (rest.length < 2) return;
+            const short = rest[1] & 127, masked = rest[1] >> 7, at = short === 127 ? 10 : short === 126 ? 4 : 2;
+            if (rest.length < at + 4 * masked) return;
+            const size = short === 127 ? Number(rest.readBigUInt64BE(2)) : short === 126 ? rest.readUInt16BE(2) : short, body = at + 4 * masked;
+            if (rest.length < body + size) return;
+            const data = Buffer.from(rest.subarray(body, body + size)), last = rest[0] >> 7, kind = rest[0] & 15;
+            if (masked) for (let i = 0; i < size; i++) data[i] ^= rest[at + (i & 3)];
+            rest = rest.subarray(body + size);
+            if (kind > 2) continue;
+            said.push(data);
+            // A server cuts long messages up; a record separator marks every piece but the last.
+            if (last) { const text = Buffer.concat(said).toString(); said = []; if (text[0] === "\x1e") held += text.slice(1); else { take(held + text); held = ""; } }
+          }
+        };
+      };
+      const asked = messages((text) => { const m = JSON.parse(text); if (m._tag === "Request") { const c = { round: t.rounds, tag: m.tag, payload: m.payload, items: [] }; calls.set(m.id, c); t.calls.push(c); } });
+      const told = messages((text) => { const m = JSON.parse(text); if (m._tag === "Chunk") for (const v of m.values) calls.get(m.requestId)?.items.push({ v, size: JSON.stringify(v).length }); });
+      t.sockets.add(from);
+      from.on("data", (d) => { to.write(d); asked(d); });
+      to.on("data", (d) => { from.write(d); told(d); });
+      from.on("end", () => to.end());
+      to.on("end", () => from.end());
+      for (const s of [from, to]) { s.on("error", () => {}); s.on("close", () => { t.sockets.delete(from); from.destroy(); to.destroy(); }); }
+    });
+    await new Promise((done) => t.server.listen(listen, "127.0.0.1", done));
+    t.cut = () => t.sockets.forEach((s) => s.destroy());
+    t.close = () => { t.cut(); t.server.close(); };
+    return t;
+  }
+  return { agent, children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
 }

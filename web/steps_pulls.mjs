@@ -9,7 +9,7 @@ import { aPull, standIns } from "../tools/stand-ins.mjs"
 export function prepare({ root, home, agent }) {
   const base = join(root, "stand-ins")
   mkdirSync(base)
-  const { at, extra, PATH, requests, stateFile } = standIns(base)
+  const { at, extra, PATH, requests, stateFile, change } = standIns(base)
   const git = (folder, ...args) => execFileSync("/usr/bin/git", ["-C", folder, ...args], { encoding: "utf8", env: { PATH, HOME: extra.HOME }, stdio: ["ignore", "pipe", "ignore"] }).trim()
   const claude = at("bin", "claude")
   writeFileSync(claude, `#!/bin/sh\nexec '${process.execPath}' '${agent}' "$@"\n`, { mode: 0o755 })
@@ -35,7 +35,7 @@ export function prepare({ root, home, agent }) {
     repo: app,
     env: { ...kept, T3CODE_HOME: home, DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", ...extra },
     settings: { textGenerationModelSelection: { instanceId: "codex", model: "stand-in" }, providerInstances: { codex: { driver: "codex", enabled: true }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: claude } } } },
-    more: { requests, git },
+    more: { requests, git, change, head },
   }
 }
 

@@ -11,7 +11,8 @@
 //   - never reaches systemd: for the part about the service, the only programs to be found are
 //     stand-ins of its commands, and the addresses of its buses lead nowhere;
 //   - on Windows: the PowerShell that the server finds is one made for the check (own-shell.ps1), which
-//     leaves out the user's profile and typing history. `t3 service` is only asked to refuse;
+//     leaves out the user's profile and typing history. no scheduled task is registered: `t3 service` is only
+//     asked to refuse, and service-check.mjs starts the launcher by hand;
 //   - stops only processes it started;
 //   - connects to port 3773 before and after, only to see that what answered there still does.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -260,8 +261,14 @@ for (const { how, code, out } of await Promise.all([workspace("TERM", port + 1),
 
 if (linux) await service();
 if (windows) {
-  const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000 });
-  check("it says that it has no background service on Windows", asked.status === 1 && /not available on Windows/.test(asked.stderr), asked.stderr || asked.stdout);
+  // The name of a check's task for a home that is not a check's: it stops before it asks the Task Scheduler.
+  const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000, env: { ...process.env, T3CODE_CHECK_TASK: "0123456789ab" } });
+  check("a service under a check's name is refused outside a check", asked.status === 1 && asked.stderr.includes("is not a check's"), asked.stderr || asked.stdout);
+}
+if (!linux) {
+  const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: 180000 });
+  check("service-check", tried.status === 0);
+  console.log((tried.status === 0 ? tried.stdout.split("\n").at(-2) : tried.stdout + tried.stderr).replace(/^/gm, "       "));
 }
 check(`port ${USUAL} answers as before (${usualBefore ? "something is there" : "nothing is there"})`, (await answers(USUAL)) === usualBefore);
 finish(root);

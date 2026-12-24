@@ -41,11 +41,12 @@ const sent = () => requests().filter((r) => r.writes);
 const pull = (number, more) => aPull(number, { headRefOid: heads["acme fix-five"], ...more });
 fs.writeFileSync(stateFile, JSON.stringify({
   fail: null,
-  repositories: Object.fromEntries(["acme/app", "guest/app"].map((name) => [name, { viewerPermission: "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false }])),
+  repositories: Object.fromEntries(["acme/app", "guest/app", "acme/readonly"].map((name) => [name, { viewerPermission: name === "acme/readonly" ? "READ" : "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false }])),
   subjects: { IC_1: { __typename: "IssueComment", issue: null, pullRequest: { id: "PR_5" } }, RC_1: { __typename: "PullRequestReviewComment", reviewCommentPullRequest: { id: "PR_5" } }, RT_1: { __typename: "PullRequestReviewThread", threadPullRequest: { id: "PR_5" } }, IC_9: { __typename: "IssueComment", pullRequest: { id: "PR_7" } } },
   pulls: [
     pull(5),
     pull(6, { headRefName: "main", headRefOid: heads["guest main"], isCrossRepository: true, headRepository: { id: "R_2", name: "app", nameWithOwner: "guest/app", viewerPermission: "READ" }, headRepositoryOwner: { __typename: "User", login: "guest" } }),
+    { ...pull(5), repository: "acme/readonly", id: "PR_readonly_5" },
     pull(7, { headRefName: "gone", headRefOid: heads["acme gone"], state: "MERGED", mergedAt: "2026-01-02T00:00:00Z", closedAt: "2026-01-02T00:00:00Z", headGone: true }),
   ],
 }));
@@ -71,6 +72,20 @@ async function write(what, tag, payload, wanted, refused) {
   const same = JSON.stringify(now) === JSON.stringify(wanted.map(([name, variables]) => [name, variables]));
   check(what, same && (refused ? got._tag === "Failure" && why(got).includes(refused) : got._tag === "Success"), [now, why(got)]);
 }
+// Starting failed checks again is a method of our own.
+const startAgain = async (check) => {
+  const before = sent().length;
+  const got = await call("pullRequests.rerunChecks", { ...ref, ...(check !== undefined && { check }) });
+  return { names: got.value?.map((c) => `${c.name} ${c.rerun}`).join(", "), sent: sent().slice(before).map((r) => r.name).join(", "), got };
+};
+const offered = async (repository) => (await call("pullRequests.detail", { ...ref, repository })).value?.capabilities?.rerunChecks;
+check("starting checks again is offered to who may write, and to nobody else", (await offered("acme/app")) === true && (await offered("acme/readonly")) === undefined);
+const both = await startAgain();
+check("the failed checks start again together, with one request", both.names === "unit true, lint true" && both.sent === "POST repos/acme/app/actions/runs/900/rerun-failed-jobs", both);
+const single = await startAgain("lint");
+check("a named check starts again alone", single.names === "lint true" && single.sent === "POST repos/acme/app/actions/jobs/12/rerun", single);
+const blank = await startAgain(" ");
+check("a blank name starts nothing", blank.sent === "" && blank.got._tag === "Failure", blank);
 const head = heads["acme fix-five"];
 await write("a comment", "comment", { body: "Hello \"there\" $x" }, [["AddComment", { subjectId: "PR_5", body: "Hello \"there\" $x" }]]);
 await write("an empty comment sends nothing", "comment", { body: " \n" }, [], "A comment cannot be empty.");

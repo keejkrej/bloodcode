@@ -21,6 +21,8 @@ struct Watch {
     awaiting: Vec<str> = []
     through: str
     ids: Vec<str> = []
+    /// The remark of CodeRabbit whose failed pre-merge checks were told last, and their digest.
+    premerge: Option<(str, str)> = .None
     conflicting: bool = false
     /// `None` before the first read, empty when none was seen.
     removal: Option<str> = .None
@@ -35,7 +37,9 @@ struct Watch {
 }
 
 fn Watch.of(v: std.json.Value) -> Watch {
+    let told = t3.provider.js.sub(v, "reportedPreMergeFailures")
     Watch {
+        premerge: if told.is_null() { .None } else { .Some((t3.provider.js.text(told, "remarkId"), t3.provider.js.text(told, "digest"))) }
         started: t3.provider.js.text(v, "startedAt"), head: t3.provider.js.word(v, "headSha"), failed: t3.provider.js.texts(v, "failedChecks"), passed: t3.provider.js.flag(v, "passed")
         passed_checks: t3.provider.js.texts(v, "passedChecks"), owed: t3.provider.js.texts(v, "owedChecks"), awaiting: t3.provider.js.texts(v, "awaitingApproval")
         through: t3.provider.js.text(v, "remarksThrough"), ids: t3.provider.js.texts(v, "remarkIds"), conflicting: t3.provider.js.flag(v, "conflicting")
@@ -56,6 +60,7 @@ fn Watch.json(w: Watch) -> str {
     o.raw("awaitingApproval", t3.provider.js.strings(w.awaiting))
     o.text("remarksThrough", w.through)
     o.raw("remarkIds", t3.provider.js.strings(w.ids))
+    if w.premerge is .Some((remark, digest)) { o.raw("reportedPreMergeFailures", "{\"remarkId\":${t3.provider.js.q(remark)},\"digest\":${t3.provider.js.q(digest)}}") }
     o.flag("conflicting", w.conflicting)
     if w.removal is .Some(id) { o.raw("mergeQueueRemovalId", if id.is_empty() { "null" } else { t3.provider.js.q(id) }) }
     o.int("wakes", w.wakes)
@@ -251,7 +256,13 @@ fn evaluate(w: Watch, d: Look, remarks: Option<Vec<Said>>, now: i64) -> Report {
         latest = std.num.max(latest, at)
         since.push(r.clone())
     }
-    let telling = since.filter({ r => !r.is_receipt() })
+    let told_before = w.premerge.clone()
+    let telling = since.filter({ r => !r.is_receipt(told_before) })
+    for r in telling {
+        if r.kind != "issue-comment" || r.bot() != "coderabbitai" { continue }
+        if premerge_failures(r.body) is .Some(digest) { next.premerge = .Some((r.id.clone(), digest.clone())) }
+        else if next.premerge is .Some((id, _)) { if id == r.id { next.premerge = .None } }
+    }
     if !telling.is_empty() { news.push(.Remarks(telling)) }
     if latest != through { next.ids = [] }
     for r in since { if t3.orch.parse_iso(r.at) == .Some(latest) { next.ids.push(r.id.clone()); if latest != through { next.through = r.at.clone() } } }
@@ -276,13 +287,96 @@ fn name_open(checks: Vec<Check>, name: str) -> bool {
     some.is_empty() || some.any({ c => c.is_open() })
 }
 
-/// Whether a bot only says that it has begun. Its findings follow.
-fn Said.is_receipt(r: Said) -> bool {
+fn Said.bot(r: Said) -> str {
     let who = std.text.ascii_lower_str(r.by)
-    if who.starts_with("chatgpt-codex-connector") {
-        return r.kind == "issue-comment" && r.body.starts_with("<!-- codex-pull-request-review-summary -->") && std.text.contains(r.body, "<!-- codex-review-state:v1 ") && std.text.contains(r.body, "<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>") && !std.text.contains(r.body, "_findings\":true")
+    if who.ends_with("[bot]") { who[0..who.len() - 5].clone() } else { who }
+}
+
+/// Tells the failed pre-merge checks in a summary of CodeRabbit apart. None when it lists none.
+fn premerge_failures(body: str) -> Option<str> {
+    let from = (try std.text.find(body, "Failed checks")).ok() ?? return .None
+    let rest = body[from..body.len()]
+    let end = (try std.text.find(rest, "<!-- pre_merge_checks_walkthrough_end -->")).ok() ?? rest.len()
+    .Some(std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(rest[0..end])), .UrlNoPad))
+}
+
+fn past_space(s: str, at: u64) -> u64 { std.text.skip_bytes(s, at, { b => b == 32 || (b >= 9 && b <= 13) }) }
+
+/// What follows `lead` in `s` once space is skipped, or none when something else stands there.
+fn follows(s: str, lead: str) -> Option<str> {
+    let at = past_space(s, 0)
+    if s[at..s.len()].starts_with(lead) { .Some(s[at + lead.len()..s.len()].clone()) } else { .None }
+}
+
+/// A review of Codex that runs and has found nothing yet.
+fn is_running_review(v: std.json.Value) -> bool {
+    let keys: [str; 2] = ["has_any_findings", "has_unresolved_findings"]
+    t3.provider.js.text(v, "status") == "running" && keys.all({ key => if v.get_view(key) is .Some(x) { x.is_null() || t3.provider.js.opt_flag(v, key) == .Some(false) } else { false } })
+}
+
+fn is_unused_review(v: std.json.Value) -> bool {
+    let keys: [str; 4] = ["commit_sha", "status", "has_any_findings", "has_unresolved_findings"]
+    keys.all({ key => if v.get_view(key) is .Some(x) { x.is_null() } else { false } })
+}
+
+fn codex_has_begun(body: str) -> bool {
+    let head = t3.provider.cut_to(body, 2000)
+    let rest = follows(head, "<!-- codex-pull-request-review-summary -->") ?? return false
+    if !head.starts_with("<!--") || !std.text.contains(head, "<summary><strong>Codex Review Summary</strong>: 🔄 Running</summary>") { return false }
+    let state = follows(rest, "<!-- codex-review-state:v1 ") ?? return false
+    let line = std.text.lines(state)[0].clone()
+    let ends = std.text.split(line, " -->")
+    if ends.len() < 2 { return false }
+    let v = t3.provider.js.parse(line[0..line.len() - ends[ends.len() - 1].len() - 4]) ?? return false
+    let security = v.get_view("security_review")
+    is_running_review(t3.provider.js.sub(v, "code_review")) && (if security is .Some(x) { x.is_null() || is_running_review(x) || is_unused_review(x) } else { true })
+}
+
+/// `… Action performed</summary> … Review triggered.`, with no word before "Action".
+fn rabbit_has_begun(body: str) -> bool {
+    let head = t3.provider.cut_to(body, 1000)
+    let at = (try std.text.find(head, "<!-- This is an auto-generated reply by CodeRabbit -->")).ok() ?? return false
+    let tail = head[at..head.len()].clone()
+    let parts = std.text.split(tail, "<summary>")
+    for i in 1..parts.len() {
+        // The rest of the text from here, as a later part may belong to it.
+        let part = std.text.join(parts[i..parts.len()].to_vec(), "<summary>")
+        let word = (try std.text.find(part, "Action")).ok() ?? continue
+        if std.text.skip_bytes(part, 0, { b => b != 60 && !(b >= 65 && b <= 90) && !(b >= 97 && b <= 122) }) < word { continue }
+        let rest = part[word + 6..part.len()].clone()
+        if rest.starts_with("s") { rest = rest[1..rest.len()].clone() }
+        if !rest.starts_with(" performed</summary>") { continue }
+        rest = rest[" performed</summary>".len()..rest.len()].clone()
+        if follows(rest, "<dl>") is .Some(x) { if follows(x, "<dd>") is .Some(y) { if follows(y, "<br>") is .Some(z) { rest = z.clone() } } }
+        if follows(rest, "Full review triggered.") is .Some(_) || follows(rest, "Review triggered.") is .Some(_) { return true }
     }
-    who.starts_with("coderabbitai") && std.text.contains(r.body, "<!-- This is an auto-generated reply by CodeRabbit -->") && std.text.contains(r.body, " performed</summary>") && std.text.contains(r.body, "eview triggered.")
+    false
+}
+
+/// CodeRabbit says that it reviews no more for now. Other notices with the same mark, as "Too many
+/// files!", are for the agent.
+fn rabbit_rests(body: str) -> bool {
+    let head = t3.provider.cut_to(body, 2000)
+    let mark = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
+    let parts = std.text.split(head, mark)
+    for i in 1..parts.len() {
+        let a = follows(parts[i], "> [!WARNING]") ?? continue
+        let b = follows(a, "> ## Review limit reached") ?? continue
+        if past_space(b, 0) > 0 { return true }
+    }
+    false
+}
+
+/// Whether a bot only says that it has begun, or that it rests. Its findings follow.
+fn Said.is_receipt(r: Said, told: Option<(str, str)>) -> bool {
+    let who = r.bot()
+    if who == "chatgpt-codex-connector" && r.kind == "issue-comment" { return codex_has_begun(r.body) }
+    if who != "coderabbitai" { return false }
+    if rabbit_has_begun(r.body) { return true }
+    if !rabbit_rests(r.body) { return false }
+    // The notice stands above the last summary, whose failed checks may not have been told.
+    let failures = premerge_failures(r.body) ?? return true
+    told == .Some((r.id.clone(), failures))
 }
 
 // Words.
@@ -445,6 +539,20 @@ test "a watch tells failures, passes and remarks once each" {
     let good = evaluate(same.next, look, .None, 1767400000000)
     assert wake_of(5, "u", "main", good).summary == "#5: checks passed" && good.next.pending == .Some(false)
     assert evaluate(good.next, look, .None, 1767400000000).news.is_empty()
+}
+
+test "failed pre-merge checks are told once, also when CodeRabbit rests" {
+    let failed = "### Failed checks (1)\n- Title\n<!-- pre_merge_checks_walkthrough_end -->"
+    let rests = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n\n> [!WARNING]\n> ## Review limit reached\n"
+    let says = Said { id: "1", by: "coderabbitai[bot]", body: failed.clone(), at: "2026-01-02T00:00:00Z", path: "", url: "", kind: "issue-comment", verdict: "" }
+    assert !says.is_receipt(.None)
+    says.body = "$rests$failed other text"
+    let digest = premerge_failures(failed) ?? ""
+    assert !digest.is_empty() && !says.is_receipt(.None) && says.is_receipt(.Some(("1", digest.clone()))) && !says.is_receipt(.Some(("2", digest.clone())))
+    says.body = rests
+    assert says.is_receipt(.None)
+    says.body = "<!-- This is an auto-generated reply by CodeRabbit -->\n<summary>✅ Actions performed</summary>\n\nFull review triggered."
+    assert says.is_receipt(.None)
 }
 
 test "messages of several pull requests are joined" {
