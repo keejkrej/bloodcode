@@ -1,27 +1,23 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
-const base = ["--target=x86_64-pc-windows-msvc", "-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS"];
-fs.writeFileSync("p.c", ["windows.h", "limits.h", "objbase.h", "shellapi.h", "shlobj.h", "shobjidl.h", "shtypes.h", "stdbool.h", "stdlib.h", "string.h", "wchar.h", "d3d12.h", "dxgi1_6.h", "dwrite.h", "windowsx.h", "imm.h", "uiautomation.h", "math.h"].map((h) => `#include <${h}>\n`).join(""));
-function look(name, extra, cc = "clang") {
-  const r = spawnSync(cc, [...base, ...extra, "-E", "p.c"], { maxBuffer: 1 << 28, encoding: "utf8" });
-  let at = ""; const seen = {}; const chain = {};
-  for (const l of (r.stdout ?? "").split(/\r?\n/)) {
-    const m = l.match(/^# \d+ "(.*?)"/); if (m) { at = m[1]; chain[at] = 1; continue; }
-    if (/\b(__asm|_asm|asm|__asm__)\b/.test(l)) (seen[at] ??= []).push(l.trim().slice(0, 60));
-  }
-  console.log(`== ${name}: status ${r.status} ${r.error ?? ""} ${(r.stderr ?? "").slice(0, 300)}`);
-  for (const k in seen) console.log(`${k}: ${seen[k].length} e.g. ${seen[k][0]}`);
-  console.log(Object.keys(chain).filter((k) => /intrin/.test(k)).length, "intrinsic headers");
-}
-const guards = ["__SGXINTRIN_H", "__PCONFIGINTRIN_H", "__HRESETINTRIN_H"].map((g) => `-D${g}`);
-look("plain", []);
-look("guards", guards);
-look("generic", [...guards, "-march=x86-64"]);
-look("intrin", [...guards, "-D__INTRIN_H"]);
-const where = spawnSync("where", ["clang"], { encoding: "utf8" }).stdout.trim().split(/\r?\n/)[0];
-const res = spawnSync("clang", ["-print-resource-dir"], { encoding: "utf8" }).stdout.trim();
-console.log(where, res);
+import path from "node:path";
+const sh = (...a) => { const r = spawnSync(a[0], a.slice(1), { encoding: "utf8", maxBuffer: 1 << 28 }); return { s: r.status, o: (r.stdout ?? ""), e: (r.stderr ?? "") + (r.error ?? "") }; };
+const where = sh("where", "clang").o.trim().split(/\r?\n/)[0], res = sh("clang", "-print-resource-dir").o.trim();
+const name = "microsoft.web.webview2.1.0.4443.33.nupkg", ver = name.match(/webview2\.([0-9.]+)\.nupkg/)[1];
+fs.mkdirSync("wv", { recursive: true });
+console.log(sh("curl", "-sSLo", "wv.zip", `https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/${ver}/${name}`).s, sh("C:/Windows/System32/tar.exe", "-xf", "wv.zip", "-C", "wv").s);
+console.log(sh("git", "clone", "-q", "--filter=blob:none", "--sparse", "--no-checkout", "https://github.com/anomalyco/blood.git", "bl").e);
+sh("git", "-C", "bl", "sparse-checkout", "set", "pkg/ui", "pkg/abi", "std");
+console.log(sh("git", "-C", "bl", "checkout", "-q", "37743b769c9addf5c6ed0357caede6d6e8979992").e.slice(0, 300));
+const f = ["--target=x86_64-pc-windows-msvc", "-O3", "-std=c23", "-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-DUNICODE", "-D_UNICODE", "-DCOBJMACROS", "-Ibl/pkg/ui/win", "-Ibl/pkg/ui/mac", "-Iwv/build/native/include"];
+const files = [...["d3d12_win", "text_win", "shell_win", "uia_win"].map((n) => `bl/pkg/ui/win/${n}.c`), "bl/pkg/ui/desktop/win/desktop_win.c",
+  ...["native_win", "native_win_files", "native_win_toast", "native_preview_win", "native_voice_win", "native_win_keys", "native_console_win", "wake_win"].map((n) => `desktop/src/shell/${n}.c`), "desktop/src/client/secrets_win.c"];
 fs.mkdirSync("quiet", { recursive: true });
 fs.copyFileSync(where, "quiet/clang.exe");
-fs.writeFileSync("quiet/clang.cfg", [`-resource-dir "${res.replace(/\\/g, "/")}"`, ...guards].join("\n") + "\n");
-look("copy with cfg", [], "quiet/clang.exe");
+fs.writeFileSync("quiet/clang.cfg", `-resource-dir "${res.replace(/\\/g, "/")}"\n-D__INTRIN_H\n`);
+for (const c of files) {
+  const r = sh("quiet/clang.exe", ...f, "-c", c, "-o", "x.o");
+  const t = sh("quiet/clang.exe", ...f, "-E", c).o.match(/\b(__asm|_asm|asm|__asm__)\b.*/);
+  console.log("==", path.basename(c), r.s, "asm:", t?.[0]?.slice(0, 80) ?? "none");
+  console.log(r.e.split("\n").filter((l) => /error/.test(l)).slice(0, 12).join("\n"));
+}
