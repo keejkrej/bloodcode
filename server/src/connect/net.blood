@@ -1,0 +1,164 @@
+/// Requests to the relay and the sign-in service. Neither is ever followed to another address: a
+/// redirect is an answer like any other, and not a good one.
+namespace t3.connect
+
+const RELAY_TIMEOUT_MS: u64 = 10_000
+/// Making a tunnel takes the relay a while.
+const PROVISION_TIMEOUT_MS: u64 = 120_000
+const RELAY_ANSWER_BYTES: u64 = 1_048_576
+const MAX_WAIT_MS: i64 = 900_000
+
+/// The system's certificate authorities, with those of the PEM file that `NODE_EXTRA_CA_CERTS`
+/// names (see [[extra_roots]]). The original runs on Node, which takes them from there too.
+pub layer Roots(extra: str): std.sys.TlsRoots needs { std.sys.Fs } {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        let usual = provide { std.sys.TlsRoots.Live } { std.sys.TlsRoots.system_roots()? }
+        if extra.is_empty() { return move usual }
+        let more = std.sys.Fs.read(extra)?
+        match move usual {
+            .Pem { bytes } => { bytes.push_byte('\n'); bytes.push_bytes(more.view_of()); .Pem { bytes: move bytes } }
+            .Der { certs, ca_only, denied } => {
+                for der in certificates_of(lossy(more.view_of())) { certs.push(der.clone()) }
+                .Der { certs: move certs, ca_only, denied: move denied }
+            }
+        }
+    }
+}
+
+/// The file of certificate authorities to trust besides the system's, or nothing.
+pub fn extra_roots() -> str needs { std.sys.Env } { std.sys.Env.var("NODE_EXTRA_CA_CERTS") ?? "" }
+
+fn certificates_of(text: str) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for block in std.text.split(text, "-----BEGIN CERTIFICATE-----") {
+        let end = std.text.find(block, "-----END CERTIFICATE-----") ?? continue
+        let packed = std.bytes.Bytes.new()
+        for c in std.bytes.of_str(block[0..end]) { if c > ' ' { packed.push_byte(c) } }
+        if (try std.enc.base64_decode_vec(packed.view_of(), .Standard)) is .Ok(der) { out.push(der.clone()) }
+    }
+    out
+}
+
+/// A client that speaks only HTTPS. Private addresses are fine: people may run their own relay.
+pub const NET: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: false, allow_private_ips: true }
+
+/// A client for cloudflared's own status page, which speaks plain HTTP on this machine.
+pub const LOCAL_NET: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// What came back, whatever its status.
+struct Answer { status: u16, body: str, retry_after: Option<str>, ray: Option<str> }
+
+fn waits(total_ms: u64) -> http.ClientTimeout { http.ClientTimeout { connect_ms: std.num.min(total_ms, 10_000), headers_ms: total_ms, total_ms, idle_ms: total_ms } }
+
+/// Sends a request, or says what kept it from being answered.
+fn exchange(move request: http.ClientRequest, total_ms: u64) -> Result<Answer, str> needs { http.Client } {
+    let sent = try http.Client.execute((move request).with_timeout(waits(total_ms)).with_max_response_bytes(RELAY_ANSWER_BYTES))
+    match sent {
+        .Ok(r) => .Ok(Answer { status: r.status, body: lossy(r.bytes()), retry_after: r.header("retry-after"), ray: r.header("cf-ray") })
+        .Err(e) => .Err(match e {
+            .Request { kind, .. } => match kind {
+                .Timeout { .. } => "The relay did not respond in time."
+                _ => "The relay request failed (TransportError)."
+            }
+            .Response { .. } => "The relay returned an unexpected response."
+        })
+    }
+}
+
+fn unanswered(why: str) -> Problem {
+    .Relay { how: .Unavailable, status: 0, message: "Could not complete the T3 Connect relay request. $why Check this machine's network connection and relay availability, then retry.", wait_ms: .None }
+}
+
+/// The JSON the relay answered, or why it did not.
+fn ask_relay(method: http.Method, url: str, token: Option<str>, body: Option<str>, total_ms: u64, now: i64) -> std.json.Value needs { http.Client } fails { Problem } {
+    let request = http.ClientRequest.new(method, url)
+    if token is .Some(t) { request = (move request).with_bearer(t) catch { _ => fail disk("The relay credential is not one.") } }
+    if body is .Some(json) { request = (move request).with_json_body(json) }
+    let answer = match exchange(move request, total_ms) { .Ok(a) => a, .Err(why) => fail unanswered(why) }
+    if answer.status >= 200 && answer.status < 300 {
+        return t3.config.parse(answer.body) catch { _ => fail unanswered("The relay returned an unexpected response.") }
+    }
+    fail turned_down(answer, now)
+}
+
+fn hint(tag: str, reason: str) -> str {
+    let clock = "Check this machine's date and time, update T3 Code, then restart it."
+    match tag {
+        "RelayEnvironmentLinkLimitExceededError" => "Unlink an unused environment in T3 Connect, then restart T3 Code on this machine."
+        "RelayAuthInvalidError" => "Run `t3 connect login` to check this machine's authorization. If the stored credential was revoked, sign out with `t3 connect logout`, then run `t3 connect` again. Restart T3 Code after signing in."
+        "RelayEnvironmentLinkProofInvalidError" => if reason == "environment_key_mismatch" { "T3 Connect already has this environment linked with a different key. Unlink it in T3 Connect, then restart T3 Code on this machine." } else { clock }
+        "RelayEnvironmentLinkProofExpiredError" => clock
+        _ => "Retry when the relay is available. If this continues, include the trace ID when reporting it."
+    }
+}
+
+/// A relay error in words, or `None` for one it does not define.
+fn relay_words(v: std.json.Value) -> Option<str> {
+    let reason = t3.config.get_str(v, "reason") ?? ""
+    let trace = t3.config.get_str(v, "traceId")?
+    let tag = t3.config.get_str(v, "_tag")?
+    let what = match tag {
+        "RelayAuthInvalidError" => "Relay authentication failed: $reason"
+        "RelayEnvironmentLinkProofExpiredError" => "Relay environment link proof expired"
+        "RelayEnvironmentLinkProofInvalidError" => "Relay environment link proof is invalid: $reason"
+        "RelayEnvironmentConnectNotAuthorizedError" => if reason.is_empty() { "Relay environment connection is not authorized" } else { "Relay environment connection is not authorized: $reason" }
+        "RelayEnvironmentEndpointUnavailableError" => "Relay environment endpoint is unavailable: $reason"
+        "RelayEnvironmentEndpointTimedOutError" => "Relay environment endpoint request timed out"
+        "RelayEnvironmentLinkFailedError" => "Relay environment link failed: $reason"
+        "RelayEnvironmentLinkUnavailableError" => "Relay environment link is unavailable: $reason"
+        "RelayEnvironmentLinkLimitExceededError" => "Relay managed tunnel limit reached: this account allows at most ${t3.config.get_i64(v, "maxTunnels") ?? 0} tunnels"
+        "RelayAgentActivityPublishProofExpiredError" => "Relay agent activity publish proof expired"
+        "RelayAgentActivityPublishProofInvalidError" => "Relay agent activity publish proof is invalid: $reason"
+        "RelayAgentActivityPublishRateLimitedError" => "Too many agent activity publishes for this environment"
+        "RelayHostRequestInvalidError" | "RelayHostRequestNotFoundError" | "RelayHostRequestConflictError" | "RelayHostRequestRateLimitedError" => t3.config.get_str(v, "message") ?? "The host request was refused"
+        "RelayInternalError" => "Relay internal error: $reason"
+        _ => return .None
+    }
+    .Some("T3 Connect: $what. ${hint(tag, reason)} Trace ID: $trace.")
+}
+
+fn turned_down(a: Answer, now: i64) -> Problem {
+    let v = t3.config.parse(a.body) ?? .Null
+    let words = relay_words(v)
+    let ray = match a.ray { .Some(id) if !id.is_empty() && id.len() <= 128 && plain_id(id) => " Cloudflare Ray ID: $id.", _ => "" }
+    let message = words.clone() ?? "T3 Connect relay returned HTTP ${a.status} without a recognized error response. Check relay access and any proxy or firewall restrictions, then restart T3 Code.$ray"
+    let expired = words is .Some(_) && t3.config.get_str(v, "_tag") == .Some("RelayEnvironmentLinkProofExpiredError")
+    let how: Rejection = match a.status {
+        // A clock that is off is put right by a new proof. Every other 401 is final.
+        401 => if expired { .Unavailable } else { .Unauthorized }
+        403 => .Forbidden
+        408 | 429 => .Unavailable
+        s => if s >= 400 && s < 500 { .Rejected } else { .Unavailable }
+    }
+    .Relay { how, status: a.status, message, wait_ms: if how is .Unavailable { asked_wait(a.retry_after, now) } else { .None } }
+}
+
+fn plain_id(id: str) -> bool {
+    for c in std.bytes.of_str(id) { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-') { return false } }
+    true
+}
+
+/// `Retry-After`, in seconds or as a date, up to a quarter of an hour.
+fn asked_wait(header: Option<str>, now: i64) -> Option<i64> {
+    let text = header?.trim().clone()
+    let ms: i64 = match (try std.text.parse_i64(text)).ok() {
+        .Some(secs) => std.num.min(secs, 86_400) * 1000
+        .None => from_http_date(text)? - now
+    }
+    if ms <= 0 { .None } else { .Some(std.num.min(ms, MAX_WAIT_MS)) }
+}
+
+/// `Wed, 21 Oct 2026 07:28:00 GMT`, the one date format servers still send.
+fn from_http_date(text: str) -> Option<i64> {
+    let p = std.text.split(text, " ")
+    if p.len() != 6 || p[5] != "GMT" { return .None }
+    let names = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+    for i in 0..12 { if names[i] == p[2] { return t3.config.from_iso("${p[3]}-${if i < 9 { "0" } else { "" }}${i + 1}-${p[1]}T${p[4]}Z") } }
+    .None
+}
+
+fn lossy(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(bytes)
+    out.into_str_lossy()
+}

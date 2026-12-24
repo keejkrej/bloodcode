@@ -1,0 +1,156 @@
+/// The terminal's side of signing in to T3 Connect.
+namespace t3.cli
+
+const CALLBACK_WAIT_MS: i64 = 600_000
+/// A browser may open connections it never uses.
+const REQUEST_WAIT_MS: i64 = 2_000
+const REQUEST_BYTES: u64 = 16_384
+const NO_BROWSER: str = "Could not open a browser on this device. Open the URL above manually, or press \u{1b}[1mH\u{1b}[22m to switch to headless mode."
+
+
+/// Whether a person sits at a terminal here.
+fn at_terminal() -> bool needs { std.sys.Stdio } { std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) }
+
+/// Turns a link's problem into the command's.
+fn sure<T>(move done: Result<T, t3.connect.Problem>) -> T fails { Failed } {
+    match move done { .Ok(v) => v, .Err(e) => fail Failed { message: e.message() } }
+}
+
+/// Signs in, or uses the sign-in that is there, and returns who that is if the service said so.
+/// Without a terminal, or in a session from another machine, no browser here can finish it, so it
+/// takes a code instead.
+fn authorize(c: t3.connect.Connect, headless: bool) -> Option<str> needs { std.sys.Host, http.Client } fails { Failed } {
+    let remote = ["SSH_CONNECTION", "SSH_TTY"].any({ name => std.sys.Env.var(name) is .Some(_) })
+    let by_code = headless || remote || !at_terminal()
+    let kept: Result<Option<t3.connect.CliToken>, t3.connect.Problem> = try c.token()
+    if kept is .Ok(.Some(token)) { return token.identity.clone() }
+    if !by_code && in_browser()? is .Some(token) {
+        sure(try t3.connect.store_token(c.secrets, token))?
+        return token.identity.clone()
+    }
+    if kept is .Err(_) { say("T3 Connect sign-in expired. Sign in again.") }
+    let asked = sure(try t3.connect.ask_device_code())?
+    say("$WHAT_THIS_IS\nSign in to T3 Connect. Open on any device:\n  ${asked.page}\nCode: ${asked.code}\nWaiting for approval. Expires in ${asked.minutes} min. Ctrl+C cancels.")
+    let token = sure(try asked.wait())?
+    sure(try t3.connect.store_token(c.secrets, token))?
+    token.identity.clone()
+}
+
+/// What ended a wait at the terminal.
+enum Next { Code(str), Open, Headless, Cancel, TooLate }
+
+/// Signs in with this machine's browser. `None` when the person wants a code instead.
+fn in_browser() -> Option<t3.connect.CliToken> needs { std.sys.Host, http.Client } fails { Failed } {
+    let attempt = sure(try t3.connect.Attempt.new())?
+    let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(t3.connect.LOOPBACK_PORT), std.sys.ListenOptions {}) catch { _ =>
+        fail Failed { message: "Cannot listen on 127.0.0.1:${t3.connect.LOOPBACK_PORT}, where the browser comes back to. Close the other sign-in, or run this again with --headless." }
+    }
+    defer std.sys.Net.close_quiet(move door)
+    say("$WHAT_THIS_IS\nOpen this URL to authorize T3 Connect:\n  ${attempt.url}\n\nPress \u{1b}[1mEnter\u{1b}[22m to open it in your browser.\nNo browser on this device? Press \u{1b}[1mH\u{1b}[22m to switch to headless mode.")
+    let until = t3.config.now_ms() + CALLBACK_WAIT_MS
+    loop {
+        match wait_at_door(attempt, door, until) {
+            .Code(code) => return .Some(sure(try attempt.redeem(code))?)
+            .Headless => return .None
+            .Cancel => fail Failed { message: "Cancelled.", code: 130 }
+            .TooLate => fail Failed { message: t3.connect.TIMED_OUT.clone() }
+            .Open => {
+                let opened = match t3.platform.browser_command(attempt.url) {
+                    .Some(cmd) => { cmd.timeout_ns = 10 * SECOND_NS; let ran: Option<std.sys.Output> = try std.sys.Process.run(cmd); ran is .Some(_) }
+                    .None => false
+                }
+                if !opened { log(NO_BROWSER) }
+            }
+        }
+    }
+}
+
+/// Waits for the browser or a key. The terminal hands over single keys only during the wait.
+fn wait_at_door(attempt: t3.connect.Attempt, door: std.os.Fd, until: i64) -> Next needs { std.sys.Tty, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let keys = std.os.from_raw(0)
+    let usual: Option<std.sys.TtyMode> = try std.sys.Tty.raw_mode(keys)
+    let next = watch_door(attempt, door, until)
+    if usual is .Some(mode) { let _ = try std.sys.Tty.restore(keys, mode) }
+    let _ = std.os.into_raw(move keys)
+    next
+}
+
+const KEYS: std.sys.Token = std.sys.Token { raw: 0 }
+const DOOR: std.sys.Token = std.sys.Token { raw: 1 }
+
+/// Which of the sources can be read now, waiting up to `ms`.
+fn ready(mut p: std.sys.Poller, ms: i64) -> (bool, bool) needs { std.sys.Poll } {
+    let events: Vec<std.sys.PollEvent> = []
+    let _ = try std.sys.Poll.wait(mut p, mut events, .Some(ms.to_u64() * 1_000_000))
+    (events.any({ e => e.token == KEYS }), events.any({ e => e.token == DOOR }))
+}
+
+fn watch_door(attempt: t3.connect.Attempt, door: std.os.Fd, until: i64) -> Next needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Clock } {
+    let sources = std.sys.Poll.open() catch { _ => return .Cancel }
+    defer { let _ = try std.sys.Poll.close(mut sources) }
+    let both: Option<()> = try {
+        std.sys.Poll.register(mut sources, 0, KEYS, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut sources, door.borrow(), DOOR, std.sys.Interest.of(.Readable))?
+    }
+    if both is .None { return .Cancel }
+    loop {
+        let left = until - t3.config.now_ms()
+        if left <= 0 { return .TooLate }
+        let (keys, caller) = ready(mut sources, std.num.min(left, 1_000))
+        if caller && answer_browser(attempt, door) is .Some(code) { return .Code(code) }
+        if !keys { continue }
+        let typed = std.bytes.Bytes.new()
+        let got: Option<u64> = try std.sys.Stdio.read_in_max(mut typed, 64)
+        if (got ?? 0) == 0 { return .Cancel }
+        if pressed(typed.view_of()) is .Some(next) { return next }
+    }
+}
+
+/// What pressed keys mean. An arrow or function key sends an escape and letters, which are none.
+fn pressed(typed: [u8]) -> Option<Next> {
+    if typed[0] == 27 { return .None }
+    for k in typed {
+        match k { 3 | 4 => return .Some(.Cancel), 13 | 10 => return .Some(.Open), 'h' | 'H' => return .Some(.Headless), _ => {} }
+    }
+    .None
+}
+
+/// Answers one request at the callback's address and returns the code if it brought the right one.
+fn answer_browser(attempt: t3.connect.Attempt, door: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    let accepted: Option<std.os.Fd> = try std.sys.Net.accept(door)
+    let caller = match move accepted { .Some(fd) => fd, .None => return .None }
+    defer std.sys.Net.close_quiet(move caller)
+    let source = std.sys.Poll.open() catch { _ => return .None }
+    defer { let _ = try std.sys.Poll.close(mut source) }
+    if (try std.sys.Poll.register_fd(mut source, caller.borrow(), DOOR, std.sys.Interest.of(.Readable))) is .Err(_) { return .None }
+    let text = std.bytes.Bytes.new()
+    loop {
+        let (_, more) = ready(mut source, REQUEST_WAIT_MS)
+        if !more { return .None }
+        let got: Option<u64> = try std.sys.Net.recv_upto(caller, mut text, 4096)
+        if (got ?? 0) == 0 || text.len() > REQUEST_BYTES { return .None }
+        if text.clone().into_str_lossy().contains("\r\n\r\n") { break }
+    }
+    let head = text.into_str_lossy()
+    let (status, page, code): (str, str, Option<str>) = match attempt.read(std.text.split(head, "\r\n")[0]) {
+        .Code(code) => ("200 OK", DONE_PAGE.clone(), .Some(code))
+        .Invalid => ("400 Bad Request", t3.connect.BAD_CALLBACK.clone(), .None)
+        .Elsewhere => ("404 Not Found", "Not found.", .None)
+    }
+    let kind = if code is .Some(_) { "text/html" } else { "text/plain" }
+    let _ = try std.sys.Net.send(caller, std.bytes.of_str("HTTP/1.1 $status\r\ncontent-type: $kind; charset=utf-8\r\ncontent-length: ${page.len()}\r\ncache-control: no-store\r\nreferrer-policy: no-referrer\r\nx-content-type-options: nosniff\r\ncontent-security-policy: default-src 'none'; style-src 'unsafe-inline'\r\nconnection: close\r\n\r\n$page"))
+    code
+}
+
+const DONE_PAGE: str = r##"<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Back to the terminal</title>
+<style>:root{color-scheme:light dark}body{font:16px/1.5 system-ui,sans-serif;max-width:32em;margin:20vh auto;padding:0 1.5em}</style>
+<h1>Back to the terminal</h1>
+<p>The sign-in reached bloodcode, an unofficial server for T3 Code, on this computer. You can close this tab.</p>
+</html>
+"##
+
+test "single keys choose, and arrow keys do not" {
+    assert pressed([13]) is .Some(.Open) && pressed(std.bytes.of_str("h")) is .Some(.Headless) && pressed([3]) is .Some(.Cancel)
+    assert pressed(std.bytes.of_str("\u{1b}[H")) is .None && pressed(std.bytes.of_str("x")) is .None
+}

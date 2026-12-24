@@ -2,8 +2,8 @@
 // Stands in for the `claude` program in past_check.sh and web/check.sh, so that turns can run
 // without a model. It speaks as much of Claude Code's stream-json as the server listens to, and
 // takes four orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
-// does so once it is allowed, "QUESTION" asks which color, and "AGENT word" has an agent look for
-// the word for two seconds. No network, no other files.
+// does so once it is allowed, "QUESTION" asks which color, "COUNT n" says n numbers, ten a second,
+// and "AGENT word" has an agent look for the word for two seconds. No network, no other files.
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -38,7 +38,7 @@ if (args.includes("-p")) {
       waiting.delete(m.response.request_id);
     }
     if (m.type === "control_request") {
-      const response = m.request.subtype === "initialize" ? { commands: [], models: [], account: { email: "stand-in@example.com", subscriptionType: "max", tokenSource: "claude.ai" } } : {};
+      const response = m.request.subtype === "initialize" ? { commands: [], models: [], account: { email: "stand-in@example.com", subscriptionType: "max", tokenSource: "claude.ai" } } : m.request.subtype === "mcp_set_servers" ? { added: [], removed: [], errors: {} } : {};
       say({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response } });
     }
     if (m.type !== "user") return;
@@ -47,8 +47,8 @@ if (args.includes("-p")) {
     const parts = typeof m.message.content === "string" ? [{ type: "text", text: m.message.content }] : m.message.content;
     const text = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
     const pictures = parts.filter((p) => p.type === "image").length;
-    // The last one: what came before may be told along with it.
-    const order = [...text.matchAll(/WRITE (\S+) (\S+)/g)].pop();
+    // The last one: a server that starts a new session puts the earlier messages in front.
+    const order = [...text.matchAll(/WRITE (\S+) (\S+)/g)].at(-1);
     if (order) {
       const file_path = join(process.cwd(), basename(order[1]));
       const id = `toolu_${randomUUID()}`;
@@ -66,6 +66,11 @@ if (args.includes("-p")) {
     if (/QUESTION/.test(text)) {
       const got = await permission("AskUserQuestion", { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cool" }] }] });
       answer = `You chose ${Object.values(got.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`;
+    }
+    const count = text.match(/COUNT (\d+)/);
+    for (let n = 1; count && n <= Number(count[1]); n++) {
+      say(message("assistant", [{ type: "text", text: `Number ${n}.` }]));
+      await new Promise((done) => setTimeout(done, 100));
     }
     const agent = text.match(/AGENT (\S+)/);
     if (agent) {

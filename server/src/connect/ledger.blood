@@ -1,0 +1,119 @@
+/// Remembers running cloudflareds, so that a server can stop the ones a crashed server left.
+/// Two of them on one tunnel would each get some of its visitors.
+namespace t3.connect
+
+const LEDGER: str = "relay-clients"
+
+/// A process, told apart from a later one with the same number by when it started.
+@derive(Eq)
+struct Seen { pid: i64, started: str, command: str, zombie: bool }
+
+/// `ps` prints `pid stat Www Mmm dd hh:mm:ss yyyy args` in this locale and zone.
+fn parse_ps(output: str, pid: i64) -> Option<Seen> {
+    for line in std.text.split(output, "\n") {
+        let rest = line.trim().clone()
+        let words: Vec<str> = []
+        // The start time is copied as printed: a day below ten has two spaces before it.
+        for _ in 0..2 {
+            let i = std.text.find(rest, " ") ?? break
+            words.push(rest[0..i].clone())
+            rest = rest[i..].trim().clone()
+        }
+        if words.len() != 2 || (std.text.parse_i64(words[0]) ?? 0) != pid || rest.len() < 24 { continue }
+        return .Some(Seen { pid, started: rest[0..24].clone(), command: rest[24..].trim().clone(), zombie: words[1].starts_with("Z") })
+    }
+    .None
+}
+
+fn observe(pid: i64) -> Option<Seen> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    if !(std.os.target() is .MacOs) { return observe_proc(pid) }
+    let cmd = std.sys.command("/bin/ps")
+    cmd.args = ["-ww", "-o", "pid=,stat=,lstart=,args=", "-p", "$pid"]
+    let env: Vec<str> = ["LC_ALL=C", "TZ=UTC"]
+    for (k, v) in std.sys.Env.vars() { if k != "LC_ALL" && k != "TZ" { env.push("$k=$v") } }
+    cmd.env = .Some(env)
+    cmd.stderr = .Null
+    cmd.timeout_ns = 5_000_000_000
+    let out: std.sys.Output = (try std.sys.Process.run(cmd)).ok()?
+    parse_ps(out.stdout, pid)
+}
+
+fn observe_proc(pid: i64) -> Option<Seen> needs { std.sys.Fs } {
+    let stat = (try std.sys.Fs.read_text("/proc/$pid/stat")).ok()?
+    let close = std.text.rfind(stat, ")") ?? return .None
+    if close + 2 >= stat.len() { return .None }
+    let fields: Vec<str> = []
+    for f in std.text.split(stat[close + 2..].trim().clone(), " ") { if !f.is_empty() { fields.push(f.clone()) } }
+    if fields.len() < 20 { return .None }
+    let line = (try std.sys.Fs.read_text("/proc/$pid/cmdline")).ok()?
+    if line.ends_with("\0") { line = line[0..line.len() - 1].clone() }
+    .Some(Seen { pid, started: fields[19].clone(), command: std.text.replace(line, "\0", " "), zombie: fields[0] == "Z" })
+}
+
+@derive(Eq, Copy)
+enum Fate { Same, Gone, Unclear }
+
+fn fate(who: std.json.Value) -> Fate needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let pid = t3.config.get_i64(who, "pid") ?? return .Unclear
+    match observe(pid) {
+        // It is there but cannot be read, so nothing may be concluded.
+        .None => if t3.config.pid_alive(pid) { .Unclear } else { .Gone }
+        .Some(s) => {
+            let command = t3.config.get_str(who, "command")
+            if !s.zombie && t3.config.get_str(who, "startTime") == .Some(s.started.clone()) && (command is .None || command == .Some(s.command.clone())) { .Same } else { .Gone }
+        }
+    }
+}
+
+/// Writes down a cloudflared that this process started.
+fn track(state_dir: str, pid: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+    let _: Option<()> = try {
+        let client = observe(pid) ?? return
+        let owner = observe(std.sys.Process.pid().to_i64()) ?? return
+        let dir = t3.platform.join(state_dir, LEDGER)
+        std.sys.Fs.make_dir_all(dir)?
+        t3.config.write_atomic("$dir/$pid.json", "{\"version\":1,\"client\":{\"pid\":$pid,\"startTime\":${quoted(client.started)},\"command\":${quoted(client.command)}},\"owner\":{\"pid\":${owner.pid},\"startTime\":${quoted(owner.started)}}}")?
+    }
+}
+
+fn forget(state_dir: str, pid: i64) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove("${t3.platform.join(state_dir, LEDGER)}/$pid.json") }
+
+/// Stops what earlier servers left running. Only a process that still has the recorded number,
+/// start time and command line is touched.
+fn reap(state_dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let dir = t3.platform.join(state_dir, LEDGER)
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(dir)).ok() ?? []
+    for e in entries {
+        if !e.name.ends_with(".json") || (std.text.parse_i64(e.name[0..e.name.len() - 5].clone()) ?? 0) <= 0 { continue }
+        let path = t3.platform.join(dir, e.name)
+        let v = t3.config.parse(std.sys.Fs.read_text(path) ?? "") ?? .Null
+        let client = t3.config.get(v, "client") ?? .Null
+        if t3.config.get_i64(v, "version") == .Some(1) && t3.config.is_object(client) {
+            if fate(t3.config.get(v, "owner") ?? .Null) != .Gone { continue }
+            if !stop_left(client) { continue }
+        }
+        let _ = try std.sys.Fs.remove(path)
+    }
+}
+
+fn stop_left(client: std.json.Value) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let state = fate(client)
+    let pid = t3.config.get_i64(client, "pid") ?? return true
+    for signal in [std.os.SIGTERM, 9] {
+        if state != .Same { break }
+        let _ = try std.sys.Process.kill(pid.to_u64(), signal)
+        for _ in 0..40 {
+            std.time.sleep(std.time.Duration { ns: 50_000_000 })
+            state = fate(client)
+            if state != .Same { break }
+        }
+    }
+    state == .Gone
+}
+
+test "ps lines are read as the original reads them" {
+    let line = "  4711 S    Thu Dec  4 05:06:07 2026     /a b/cloudflared tunnel run \n"
+    let seen = parse_ps(line, 4711) ?? return
+    assert seen.started == "Thu Dec  4 05:06:07 2026" && seen.command == "/a b/cloudflared tunnel run" && !seen.zombie
+    assert parse_ps(line, 4712) is .None && parse_ps("", 1) is .None
+}

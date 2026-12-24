@@ -1,0 +1,155 @@
+/// Plain requests to a T3 server. The HTTP library's client dials IPv4 only, so a request to an
+/// IPv6 address goes over a socket of our own, one request on each.
+namespace t3desktop.client
+
+pub shareable service Fetch {
+    /// Any answer at all, whatever its status.
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { DialError }
+}
+
+pub layer Fetch.Live: Fetch needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    fn send(req: http.ClientRequest) -> http.ClientResponse fails { DialError } {
+        if six(req.url) is .Some((o, path)) { return exchange(o, path, req)? }
+        try { http.Client.execute(req)? } catch { e => fail why_no_answer(e) }
+    }
+}
+
+/// The origin and the rest of a URL whose host is an IPv6 address.
+fn six(url: str) -> Option<(Origin, str)> {
+    let from = place_of(url, "://") ?? return .None
+    if !url[from + 3..].starts_with("[") { return .None }
+    let cut = url.len()
+    if place_of(url[from + 3..].clone(), "/") is .Some(i) { cut = from + 3 + i }
+    let o = Origin.parse(url[..cut].clone()) ?? return .None
+    .Some((o, if cut == url.len() { "/" } else { url[cut..].clone() }))
+}
+
+fn broke_off() -> DialError { .Unreachable { why: "The T3 server broke off its answer." } }
+
+fn exchange(o: Origin, path: str, req: http.ClientRequest) -> http.ClientResponse
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DialError }
+{
+    let until = std.sys.Clock.now() + (if req.timeout.total_ms > 0 { req.timeout.total_ms } else { 10_000 }) * 1_000_000
+    let fd = open_tcp(o)?
+    let s = if o.secure { secured(move fd, o, until)? } else { try { http.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
+    let body: Vec<u8> = match req.body { .Empty => [], .Bytes { data } => data.clone(), .Text { data } | .Json { data } => std.bytes.of_str(data) }
+    let method = if req.method is .Post { "POST" } else { "GET" }
+    let head = "$method $path HTTP/1.1\r\nhost: ${o.authority()}\r\nconnection: close\r\n"
+    for h in req.headers.entries() { head.push("${h.name}: ${std.text.from_utf8_lossy(h.value)}\r\n") }
+    if body.len() > 0 || method == "POST" { head.push("content-length: ${body.len()}\r\n") }
+    head.push("\r\n")
+    let got: Result<http.ClientResponse, DialError> = try {
+        s.write_all(std.bytes.of_str(head), until)?
+        if body.len() > 0 { s.write_all(body, until)? }
+        s.flush(until)?
+        .Ok(read_answer(mut s, req.max_response_bytes, until)?)
+    } catch { DialError.Refused { status, why } => .Err(.Refused { status, why }), _ => .Err(broke_off()) }
+    s.close()
+    match got { .Ok(r) => r, .Err(e) => fail e }
+}
+
+fn read_answer(mut s: http.Socket, most: u64, until: u64) -> http.ClientResponse
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError }
+{
+    let first = next_line(mut s, until)?
+    if first.len() < 12 || !first.starts_with("HTTP/1.") { fail .Refused { status: 0, why: "No T3 server answers there." } }
+    let status = std.num.parse_u64(first[9..12].clone()) ?? fail .Refused { status: 0, why: "No T3 server answers there." }
+    let out = http.ClientResponse { status: status.to_u16() }
+    for n in 0..200 {
+        let line = next_line(mut s, until)?
+        if line.len() == 0 { break }
+        let colon = place_of(line, ":") ?? continue
+        if n < 199 { let _ = try { out.headers.append(line[..colon].clone(), line[colon + 1..].trim())?; true } catch { _ => false } }
+    }
+    let body = std.bytes.Bytes.new()
+    if (out.headers.get("transfer-encoding") ?? "").contains("chunked") {
+        loop {
+            let line = next_line(mut s, until)?
+            let size = chunk_size(line) ?? fail broke_off()
+            if size == 0 { break }
+            read_exactly(mut s, mut body, size, most, until)?
+            let _ = next_line(mut s, until)?
+        }
+    } else if out.headers.get("content-length") is .Some(text) {
+        read_exactly(mut s, mut body, std.num.parse_u64(text) ?? fail broke_off(), most, until)?
+    } else {
+        loop {
+            let n = s.read(mut body, 65_536, until) ?? fail broke_off()
+            if n == 0 { break }
+            if body.len() > most { fail .Refused { status: out.status, why: "Its answer was too long." } }
+        }
+    }
+    out.body = body.view_of().to_vec()
+    out
+}
+
+fn next_line(mut s: http.Socket, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+    let line: Option<str> = s.read_line_str(16_384, until) ?? fail broke_off()
+    line ?? fail broke_off()
+}
+
+fn read_exactly(mut s: http.Socket, mut body: std.bytes.Bytes, size: u64, most: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+    if size > most || body.len() + size > most { fail .Refused { status: 0, why: "Its answer was too long." } }
+    let left = size
+    while left > 0 {
+        let n = s.read(mut body, if left > 65_536 { 65_536 } else { left }, until) ?? fail broke_off()
+        if n == 0 { fail broke_off() }
+        left -= n
+    }
+}
+
+/// The size at the start of a chunk's line.
+fn chunk_size(line: str) -> Option<u64> {
+    let n: u64 = 0
+    let any = false
+    for b in std.bytes.of_str(line) {
+        let d: u64 = if b >= 48 && b <= 57 { (b - 48).to_u64() } else if b >= 97 && b <= 102 { (b - 87).to_u64() } else if b >= 65 && b <= 70 { (b - 55).to_u64() } else { break }
+        if n > 0xffff_ffff { return .None }
+        n = n * 16 + d
+        any = true
+    }
+    if any { .Some(n) } else { .None }
+}
+
+test "only addresses of the IPv6 kind take our own way" {
+    let .Some((o, path)) = six("https://[::1]:48865/oauth/token?x=1") else { assert false; return }
+    assert o.host == "::1" && o.port == 48865 && o.secure && path == "/oauth/token?x=1"
+    let .Some((_, root)) = six("http://[::1]:1") else { assert false; return }
+    assert root == "/"
+    assert six("https://a.example/[::1]") is .None && six("http://127.0.0.1:1/") is .None && six("http://[2001:db8::1]/") is .None
+}
+
+test "chunk sizes are read, whatever follows them" {
+    assert chunk_size("1a;x=1") == .Some(26) && chunk_size("0") == .Some(0) && chunk_size("FF") == .Some(255) && chunk_size("") is .None && chunk_size("zz") is .None && chunk_size("ffffffffffffffffff") is .None
+}
+
+test "an answer over IPv6 comes back whole, chunked or not" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { http.DnsLookup } { provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { provide { Fetch.Live } {
+            for answer in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nhel\r\n2;a\r\nlo\r\n0\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\nhello"] {
+                let heard = std.sys.Net.listen(std.sys.SocketAddr.parse("[::1]:0")?, std.sys.ListenOptions {})?
+                let port = std.sys.Net.local_port(heard) ?? 0
+                scope {
+                    let far = fork { answer_once(heard, answer) }
+                    let res = Fetch.send(http.ClientRequest.post("http://[::1]:$port/a?b").with_text_body("hi")) ?? http.ClientResponse { status: 0 }
+                    assert res.status == 200 && (res.text() ?? "") == "hello"
+                    let asked = std.tasks.Task.join_ok(move far)
+                    assert asked.starts_with("POST /a?b HTTP/1.1\r\nhost: [::1]:$port\r\n") && asked.ends_with("content-length: 2\r\n\r\nhi")
+                }
+                std.sys.Net.close_quiet(move heard)
+            }
+        } } }
+    }
+}
+
+fn answer_once(heard: std.os.Fd, answer: str) -> str needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let _ = try {
+        let fd = std.sys.Net.accept(heard)?
+        while !std.text.from_utf8_lossy(got.view_of().to_vec()).ends_with("hi") { if (std.sys.Net.recv(fd, mut got) ?? 0) == 0 { break } }
+        let sent = try { std.sys.Net.send(fd, std.bytes.of_str(answer))?; true } catch { _ => false }
+        std.sys.Net.close_quiet(move fd)
+        sent
+    } catch { _ => false }
+    std.text.from_utf8_lossy(got.view_of().to_vec())
+}
