@@ -124,7 +124,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   no "add selection to composer", and the size of a grid shared with another client is not drawn. A
   hidden terminal is detached and loads its history again when shown.
 - Snooze has no "Custom…" time.
-- Thread groups, moving a thread to another project, subagents: not in the model.
+- Thread groups, moving a thread to another project: not in the model.
 - Threads sort by last update. The original also orders by when a thread was pinned or became active,
   which the model does not carry.
 - Links: `new` and `pair` links only say they are not available. Copied links use `t3code://`; the
