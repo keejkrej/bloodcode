@@ -83,6 +83,11 @@ const calm = async (before) => {
   for (const t of p.providerThreads) assert.notEqual(t.status, "active");
   return p;
 };
+const restart = async () => {
+  await client.kill();
+  commands = [];
+  await start();
+};
 const passed = (what) => console.log(`ok: ${what}`);
 
 await start();
@@ -359,6 +364,65 @@ async function turns() {
   }
 
   {
+    // Only a schedule's own conversation knows what its question is about, so the answer goes there.
+    await create("asked");
+    ok(await send("asked", "talk"));
+    const c = await next("StartTurn");
+    voice(c).started("native-talk");
+    voice(c).say("TurnCompleted");
+    await settled("asked", (x) => x.runs[0].status === "completed");
+    ok(await send("asked", "scheduled", { createdBy: "agent", creationSource: "server", scheduledTaskId: "task-1", freshContext: true }));
+    const s = await next("StartTurn", { resume: null });
+    voice(s).started("native-beside");
+    voice(s).say("Request", { item: "Later", type: "user_input_request", data: { responseMode: "message", questions: [{ id: "a", header: "A", question: "Later?", options: [], multiSelect: false }] } });
+    voice(s).say("TurnCompleted");
+    let p = await settled("asked", (x) => x.runs[1].status === "completed" && x.runtimeRequests.length === 1);
+    const beside = p.runs[1].providerThreadId;
+    assert.notEqual(beside, p.runs[0].providerThreadId);
+    ok(await send("asked", "back in the talk"));
+    const t = await next("StartTurn", { resume: "native-talk" });
+    voice(t).started("native-talk");
+    await settled("asked", (x) => x.runs[2].status === "running");
+    ok(await thread("asked", { type: "runtime-request.respond", requestId: p.runtimeRequests[0].id, answers: { a: "yes" }, createdBy: "user", creationSource: "web" }));
+    await quiet();
+    voice(t).say("TurnCompleted");
+    voice(await next("StartTurn", { prompt: "Later?\nyes", resume: "native-beside" })).say("TurnCompleted");
+    p = await calm(await settled("asked", (x) => x.runs.length === 4 && x.runs[3].status === "completed"));
+    assert.equal(p.runs[3].providerThreadId, beside);
+    assert.equal(p.messages.find((m) => m.text === "Later?\nyes").askingProviderThreadId, beside);
+    passed("an answer goes back to the schedule's conversation that asked");
+  }
+
+  {
+    // A client names the server run its place in the log is from.
+    await create("place");
+    const open = async (input) => {
+      const s = client.stream("orchestration.subscribeThread", { threadId: "place", requestCompletionMarker: true, ...input });
+      for (let i = 0; !s.items.some((x) => x.kind === "synchronized"); i++) {
+        assert(i < 200, "the stream never caught up");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+      }
+      return s.items;
+    };
+    const [snapshot, marker] = await open({});
+    const at = { afterSequence: snapshot.snapshotSequence, eventLogId: marker.eventLogId };
+    assert.match(marker.eventLogId, /^[0-9a-f]{16}$/);
+    assert.deepEqual(await open(at), [{ kind: "synchronized" }], "the same run goes on");
+    assert.equal((await open({ ...at, eventLogId: "0123456789abcdef" }))[0].kind, "snapshot", "another history starts again");
+    assert.equal((await open({ afterSequence: at.afterSequence })).length, 1, "an older client is believed");
+    await restart();
+    const [again] = await open(at);
+    assert.equal(again.kind, "synchronized", "what the run before wrote is still there");
+    assert.notEqual(again.eventLogId, marker.eventLogId);
+    ok(await thread("place", { type: "thread.metadata.update", title: "new" }));
+    await next("Rename", { thread: "place" });
+    const changed = (await open({}))[0].snapshotSequence;
+    assert.equal((await open({ afterSequence: changed, eventLogId: marker.eventLogId }))[0].kind, "snapshot", "the run before cannot have seen this");
+    assert.equal((await open(at))[0].kind, "event");
+    passed("places in the log, across a restart");
+  }
+
+  {
     await create("gone");
     ok(await send("gone", "x"));
     const c = await next("StartTurn");
@@ -371,6 +435,8 @@ async function turns() {
     await new Promise((resolve) => setTimeout(resolve, 100));
     refused(await client.call("orchestration.getThreadProjection", { threadId: "gone" }), /OrchestrationV2GetThreadProjectionError/);
     const db = new DatabaseSync(file, { readOnly: true, timeout: 5000 });
+    for (const [table, busy] of [["threads", "active"], ["sessions", "running"], ["turns", "running"]])
+      assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM orchestration_v2_projection_provider_${table} WHERE thread_id = 'gone' AND status = ?`).get(busy).n, 0, `a deleted thread's provider ${table} stay open`);
     for (const table of ["messages", "turn_items", "runs"])
       assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM orchestration_v2_projection_${table} WHERE thread_id = 'gone'`).get().n, 0, `a deleted thread keeps ${table}`);
     db.close();
@@ -462,11 +528,6 @@ async function turns() {
   }
 }
 
-const restart = async () => {
-  await client.kill();
-  commands = [];
-  await start();
-};
 const helpers = { client: () => client, file, work, restart, next, quiet, ok, refused, thread, send, read, create, voice, settled, statuses, last, passed };
 if (part === "rewinds") await rewinds(helpers);
 else if (part === "carries") await carries(helpers);
