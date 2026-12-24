@@ -31,6 +31,9 @@ if [ "$target" = windows-x64 ]; then
   mkdir "$payload/app"
   cp "out/$target/app/Bloodcode.exe" "$payload/app/"
   [ -z "$relay" ] || printf '{"version":1,"url":"%s"}\n' "$relay" >"$payload/app/relay.json"
+  # Where the app looks for newer versions of itself, as in desktop/bundle.
+  repo=${GITHUB_REPOSITORY:-$(git config --get remote.origin.url 2>/dev/null | sed -nE 's#^(https://github\.com/|git@github\.com:)([A-Za-z0-9._-]+/[A-Za-z0-9._-]+)$#\2#p')}; repo=${repo%.git}
+  [ -z "$repo" ] || printf '{"version":1,"url":"https://github.com/%s"}\n' "$repo" >"$payload/app/source.json"
 fi
 node tools/platforms/package-files.mjs build-client "$payload/client"
 node tools/platforms/package-files.mjs notices "$payload"

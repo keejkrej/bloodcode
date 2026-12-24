@@ -148,7 +148,7 @@ function checkApp(app, relay) {
 
 function serverPackage(dir, target, relay) {
   requireOk(!relay || target === "windows-x64", "only the Mac and Windows apps carry a relay");
-  const windows = target === "windows-x64";
+  const windows = target === "windows-x64", sourced = windows && existsSync(join(dir, "app", "source.json"));
   const name = windows ? "bloodcode.exe" : "bloodcode";
   const expected = {
     "linux-x64": /ELF 64-bit .*x86-64.*statically linked/,
@@ -160,7 +160,7 @@ function serverPackage(dir, target, relay) {
   requireOk(expected && expected.test(command("file", ["-b", binary])), "wrong executable for " + target);
   if (windows) {
     const app = join(dir, "app");
-    entries(app, ["Bloodcode.exe", ...(relay ? ["relay.json"] : [])]);
+    entries(app, ["Bloodcode.exe", ...(relay ? ["relay.json"] : []), ...(sourced ? ["source.json"] : [])]);
     requireOk(/PE32\+ executable .*\(GUI\).*x86-64/.test(command("file", ["-b", regular(app, "Bloodcode.exe")])), "expected a windowed x64 app");
     if (relay) checkRelay(app, relay);
   }
@@ -168,7 +168,7 @@ function serverPackage(dir, target, relay) {
   checkClient(join(dir, "client"));
   scan(dir);
   const files = readdirSync(dir, { recursive: true }).filter((file) => lstatSync(join(dir, file)).isFile());
-  requireOk(files.length === (windows ? 18 : 17) + (relay ? 1 : 0), "review the installer inventory");
+  requireOk(files.length === (windows ? 18 : 17) + (relay ? 1 : 0) + (sourced ? 1 : 0), "review the installer inventory");
   const sums = files.sort().map((file) => createHash("sha256").update(readFileSync(join(dir, file))).digest("hex") + "  " + file);
   writeFileSync(join(dirname(dir), "SHA256SUMS"), sums.join("\n") + "\n", { flag: "wx" });
 }

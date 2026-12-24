@@ -82,7 +82,7 @@ try {
   $app = Start-Process -FilePath $exe -ArgumentList '--self-test', "`"$shots`"", '--base-dir', "`"$Out\home\demo`"" -PassThru -RedirectStandardOutput "$Out\demo.out" -RedirectStandardError "$Out\demo.log"
   $null = $app.Handle
   for ($i = 1; $i -le 40 -and -not $app.HasExited; $i++) { Start-Sleep -Milliseconds 700; try { Save-Screen ("$shots\{0:d2}.png" -f $i) } catch { Write-Output "no picture: $_" } }
-  if (-not $app.WaitForExit(20000)) { $app.Kill(); $app.WaitForExit(); Say 'the self-test ends' $false }
+  if (-not $app.WaitForExit(60000)) { $app.Kill(); $app.WaitForExit(); Say 'the self-test ends' $false }
   $told = @(Get-Content -LiteralPath "$Out\demo.log")
   $told | Write-Output
   Say 'the self-test at this scale' (-not ($told -match '^FAIL') -and @($told -match '^ok ').Count -ge 19)

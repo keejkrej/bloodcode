@@ -162,7 +162,7 @@ try {
   [IO.Directory]::CreateDirectory($staged) | Out-Null
   $count = 0
   foreach ($line in Get-Content -LiteralPath $manifest -Encoding ASCII) {
-    if ($line -cnotmatch '^([0-9a-f]{64})  (bloodcode\.exe|app/Bloodcode\.exe|app/relay\.json|NOTICE\.md|docs/licenses/OpenSSL\.txt|vendor/httpd/LICENSE|client/(\.t3-web-client|\.vite/manifest\.json|index\.html|icon\.svg|assets/[a-z]+-[0-9a-f]{8}\.(css|js|wasm)))$') {
+    if ($line -cnotmatch '^([0-9a-f]{64})  (bloodcode\.exe|app/Bloodcode\.exe|app/(?:relay|source)\.json|NOTICE\.md|docs/licenses/OpenSSL\.txt|vendor/httpd/LICENSE|client/(\.t3-web-client|\.vite/manifest\.json|index\.html|icon\.svg|assets/[a-z]+-[0-9a-f]{8}\.(css|js|wasm)))$') {
       throw 'Unexpected package entry.'
     }
     $expected = $Matches[1]
@@ -178,7 +178,7 @@ try {
     if ((Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash -ne $expected) { throw "Wrong checksum for $relative." }
     $count++
   }
-  if (Test-Path -LiteralPath (Join-Path $staged 'app/relay.json')) { $count-- }
+  foreach ($extra in @('app/relay.json', 'app/source.json')) { if (Test-Path -LiteralPath (Join-Path $staged $extra)) { $count-- } }
   if ($count -ne 18 -or -not (Test-Path -LiteralPath (Join-Path $staged 'client/index.html') -PathType Leaf)) { throw 'Incomplete installation.' }
   # Validate the DOS and PE signatures, AMD64 machine field and PE32+ optional header of both programs.
   foreach ($program in @('bloodcode.exe', 'app/Bloodcode.exe')) {
