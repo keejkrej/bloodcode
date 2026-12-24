@@ -5,7 +5,11 @@ namespace t3.orch
 struct Stream { thread: str, run: str, item: str, reasoning: bool, text: str, stored: u64, due: i64, started: str }
 
 /// Every text being written, by run and item.
-pub struct Streams { priv open: Map<str, Stream> = Map.new() }
+pub struct Streams {
+    priv open: Map<str, Stream> = Map.new()
+    /// The run that is being ended without its agent's word.
+    priv forced: str = ""
+}
 
 pub fn Streams.new() -> Streams { Streams {} }
 
@@ -375,7 +379,7 @@ fn finish_as(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, re
         let request = record(db, "turn_items", t.id, "turn_item_id = ?2", [.Text(asked.clone())])? ?? J.Null
         let known = !request.is_null()
         emit(db, mut tx, t.id, "turn-item.updated", about, signal_item(t.run, "interrupt-result", "run_interrupt_result", "interrupted", "Interrupted",
-            if known { request.str_or("message", "Stopped by user") } else { "The provider stopped the turn." }, .Null, if known { J.Str(asked) } else { .Null }, tx.now))?
+            if message == FORCED { FORCED } else if known { request.str_or("message", "Stopped by user") } else { "The provider stopped the turn." }, .Null, if known { J.Str(asked) } else { .Null }, tx.now))?
     }
     let run = t.run.clone()
     run.set("status", .Str(result.clone()))
@@ -391,6 +395,7 @@ fn finish_as(db: sqlite.Db, mut tx: Tx, mut s: Streams, t: Turn, status: str, re
     owner.set("updatedAt", .Str(tx.now.clone()))
     emit(db, mut tx, t.id, "provider-thread.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move owner)?
     if status == "failed" {
+        owe_retry(db, mut tx, t.id, t.run_id)?
         // What waits was written for a turn that worked; the user decides what happens to it.
         for q in records(db, "runs", t.id, "status = 'queued'", [])? {
             if q.is_true("queueHeld") { continue }
@@ -412,11 +417,21 @@ fn end_session(db: sqlite.Db, mut tx: Tx, t: Turn) needs { sqlite.Raw, std.sys.R
     emit(db, mut tx, t.id, "provider-session.updated", About { driver: t.driver.clone(), instance: t.instance.clone() }, move gone)?
 }
 
+/// Whether a turn that begins with this never reached the agent.
+fn fails_at_once(kind: t3.core.ProviderEventKind) -> bool {
+    match kind {
+        .TurnFailed { .. } => true
+        .Item { kind, status, .. } => kind == "error" && status == "failed"
+        _ => false
+    }
+}
+
 /// Applies one provider event. An event of a run or thread that no longer exists changes nothing.
 fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.core.ProviderEvent) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let .Some(t) = turn_of(db, e.thread_id, e.run_id)? else { return }
     if !t.thread.lacks("deletedAt") { return }
     let state = t.run.str_or("status", "")
+    if e.kind is .SteerDeclined { message_id } { return requeue_steer(db, setup, mut tx, t.run, message_id)? }
     if state is "interrupted" | "cancelled" | "rolled_back" {
         if e.kind is .Exited { .. } { end_session(db, mut tx, t)? }
         // Stopped before the provider took it up, or already settled: only what is still open may end.
@@ -435,6 +450,10 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
     }
     if state == "starting" && !(e.kind is .Exited { .. }) {
         begin_run(db, setup, mut tx, mut t, if e.kind is .SessionStarted { native_id } { .Some(native_id.clone()) } else { .None })?
+        if !t.run.lacks(ORIGIN) && fails_at_once(e.kind) {
+            let turn = last_turn(db, t.id, t.run)?
+            emit(db, mut tx, t.id, "provider-turn.updated", t.about(t.node), with(turn, [("promptDropped", .Bool(true))]))?
+        }
     } else if e.kind is .SessionStarted { native_id } {
         let same = if t.owner.get("nativeThreadRef") is .Some(r) { r.is_str("nativeId", native_id) } else { false }
         if !same {
@@ -461,8 +480,8 @@ fn apply_event(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, e: t3.co
         .Usage { data } => write_usage(db, mut tx, t, data)?
         .TurnMark { native_id } => write_mark(db, mut tx, t, native_id)?
         .TurnCompleted => if over { close_text(db, mut tx, mut s, t, "completed")? } else { finish_run(db, mut tx, mut s, t, "completed", "")? }
-        .TurnInterrupted => if over { close_text(db, mut tx, mut s, t, "interrupted")? } else { finish_run(db, mut tx, mut s, t, "interrupted", "")? }
-        .ForkFailed { .. } => {}
+        .TurnInterrupted => if over { close_text(db, mut tx, mut s, t, "interrupted")? } else { finish_run(db, mut tx, mut s, t, "interrupted", if s.forced == t.run_id { FORCED } else { "" })? }
+        .ForkFailed { .. } | .SteerDeclined { .. } => {}
         .TurnFailed { message } => if over { close_text(db, mut tx, mut s, t, "failed")? } else { finish_run(db, mut tx, mut s, t, "failed", message)? }
         .Exited { code } => {
             if !over && state != "starting" { finish_run(db, mut tx, mut s, t, "failed", "The provider process ended unexpectedly (exit code $code).")? }
@@ -477,7 +496,7 @@ fn apply_all(db: sqlite.Db, setup: Setup, mut tx: Tx, mut s: Streams, events: Ve
     let ended: Vec<str> = []
     for e in events {
         apply_event(db, setup, mut tx, mut s, e)?
-        if e.kind is .TurnCompleted | .TurnInterrupted | .TurnFailed { .. } | .Exited { .. } { ended.push(e.thread_id.clone()) }
+        if e.kind is .TurnCompleted | .TurnInterrupted | .TurnFailed { .. } | .Exited { .. } | .SteerDeclined { .. } { ended.push(e.thread_id.clone()) }
     }
     store_text(db, mut tx, mut s, false)?
     for thread in ended {

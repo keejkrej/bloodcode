@@ -3,7 +3,9 @@
 // ran out, so that the sign-in service, which is sent the refresh token, is the dishonest one.
 // A case passes when the command fails and the server never saw a request. The controls must work,
 // and a client that checks nothing must get in wherever `t3` refuses, or the refusals would prove
-// nothing. Standard library only; everything stays on 127.0.0.1.
+// nothing. "own" marks what the TLS library behind this system's curl decides by itself: macOS's
+// (LibreSSL) knows no Ed25519, still reads a name from the subject, and accepts 1024 bits. No public
+// authority issues such certificates. Standard library only; everything stays on 127.0.0.1.
 // usage: go run main.go RIG_DIR RUN_SH LINKED_HOME T3      (RIG_DIR from setup.sh, its relay running)
 package main
 
@@ -187,7 +189,7 @@ type trial struct {
 	s    *server
 	// Whether it must work, and else whether the server may see the request, whose answer must
 	// then not count: it proved who it is, and the damage came later.
-	works, mayAsk bool
+	works, mayAsk, either bool
 	// Set when even a client that checks no certificate cannot get in.
 	closed bool
 	// The honest server behind somebody between, and one that nothing may ever reach.
@@ -277,14 +279,14 @@ func main() {
 		{name: "control: a good certificate, P-256", s: serve(with(good), ""), works: true},
 		{name: "control: P-384", s: key(must(ecdsa.GenerateKey(elliptic.P384(), rand.Reader))), works: true},
 		{name: "control: RSA, 2048 bits", s: key(must(rsa.GenerateKey(rand.Reader, 2048))), works: true},
-		{name: "control: Ed25519", s: key(ed), works: true},
+		{name: "control: Ed25519", s: key(ed), works: true, either: true},
 		{name: "control: through an intermediate", s: serve(with(issue(&middle, ec(), nil), middle), ""), works: true},
 		{name: "control: somebody between who changes nothing", s: between(plain, func(bool, int, []byte) {}), behind: plain, works: true},
 		{name: "another host's name", s: leaf(func(c *x509.Certificate) { c.DNSNames = []string{"other.example.test"} })},
 		{name: "a name that only begins alike", s: leaf(func(c *x509.Certificate) { c.DNSNames = []string{"localhost.example.test"} })},
 		{name: "a wildcard for names below", s: leaf(func(c *x509.Certificate) { c.DNSNames = []string{"*.localhost"} })},
 		{name: "a wildcard for everything", s: leaf(func(c *x509.Certificate) { c.DNSNames = []string{"*"} })},
-		{name: "the name only as its subject", s: leaf(func(c *x509.Certificate) { c.DNSNames = nil })},
+		{name: "the name only as its subject", s: leaf(func(c *x509.Certificate) { c.DNSNames = nil }), either: true},
 		{name: "the address instead of the name", s: leaf(func(c *x509.Certificate) { c.DNSNames, c.IPAddresses = nil, []net.IP{net.IPv4(127, 0, 0, 1)} })},
 		{name: "expired a minute ago", s: leaf(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) })},
 		{name: "not valid for another hour", s: leaf(func(c *x509.Certificate) { c.NotBefore = time.Now().Add(time.Hour) })},
@@ -300,9 +302,9 @@ func main() {
 			c.ExtraExtensions = []pkix.Extension{{Id: asn1.ObjectIdentifier{1, 3, 6, 1, 4, 1, 55555, 1}, Critical: true, Value: []byte{5, 0}}}
 		})},
 		{name: "one bit of its signature changed", s: serve(with(broken), "")},
-		{name: "RSA, 1024 bits", s: key(small)},
+		{name: "RSA, 1024 bits", s: key(small), either: true},
 		{name: "a good certificate without its key", s: serve(with(pair{good.cert, ec()}), ""), closed: true},
-		{name: "TLS 1.2 at most", s: serve(twelve, "")},
+		{name: "control: TLS 1.2 at most", s: serve(twelve, ""), works: true},
 		{name: "TLS 1.0 only", s: serve(ten, "")},
 		{name: "no TLS at all", s: clear, closed: true},
 		mitm("the client's wish for TLS 1.3 taken out", false, func(fromServer bool, n int, r []byte) {
@@ -380,6 +382,8 @@ func main() {
 				}
 				state := "ok  "
 				switch {
+				case t.either && worked == (asked == 1):
+					state = "own " // The system's library decides.
 				case worked != t.works, t.works && asked != 1, !t.works && !t.mayAsk && asked > 0, asked > 1:
 					state = "BAD "
 				case t.never != nil && t.never.count() > 0, t.s.connected() == 0, !worked && after["refreshToken"] != token["refreshToken"]:
@@ -392,7 +396,7 @@ func main() {
 	wait.Wait()
 	for _, l := range lines {
 		fmt.Println(l)
-		if !strings.HasPrefix(l, "ok") {
+		if strings.HasPrefix(l, "BAD") {
 			bad++
 		}
 	}

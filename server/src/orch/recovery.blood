@@ -1,6 +1,7 @@
-/// Settles what a server that is gone left unfinished. Nothing is ever sent again on its own: a
-/// message no provider took up waits, held, for the user; work a provider had begun is cancelled.
-/// Only what tells a thread of its delegated tasks still goes out: nobody would know to send it.
+/// Settles what a server that is gone left unfinished. A message no provider took up waits, held,
+/// for the user; work a provider had begun is cancelled. What tells a thread of its delegated tasks
+/// still goes out: nobody would know to send it. What may go on by itself is noted on the way, see
+/// [[run_to_continue]] and [[may_resend]].
 namespace t3.orch
 
 /// Why the work ended, as the threads tell it.
@@ -45,17 +46,18 @@ pub fn end_deleted_work(db: sqlite.Db) needs { sqlite.Raw } fails { ReadError } 
 }
 
 /// Settles every thread, each in its own transaction. The second value names the threads that failed.
-fn recover(db: sqlite.Db, ms: i64, end: End) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
+fn recover(db: sqlite.Db, ms: i64, end: End, settings: J) -> (Tx, Vec<str>) needs { sqlite.Raw, std.sys.Random } {
     let all = Tx.new("", ms)
     let lost: Vec<str> = []
     let found = rows(db, UNSETTLED, []) catch { e => return (all, ["$e"]) }
+    let alive = (rows(db, "SELECT provider_session_id FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error')", []) catch { e => return (all, ["$e"]) }).map({ r => r[0].text() })
     for r in found {
         if r[0] is .Null { continue }
         let id = r[0].text()
         let tx = Tx.new("command:runtime-reconcile:${end.id}:$id:${iso(ms)}", ms)
         let done = try {
             begin(db)?
-            recover_thread(db, mut tx, id, end)?
+            recover_thread(db, mut tx, id, end, settings, alive)?
             mark_projected(db, tx)?
             commit(db)?
         }
@@ -86,11 +88,17 @@ pub fn threads_to_wake(db: sqlite.Db) -> Vec<str> needs { sqlite.Raw } fails { R
     out
 }
 
-fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End, settings: J, alive: Vec<str>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let at: J = .Str(tx.now.clone())
     let unsent: Vec<J> = []
     let cut: Vec<J> = []
     let wakes: Vec<str> = []
+    let thread = read_thread(db, id)? ?? J.Null
+    let crashed = end.id == RESTART.id
+    let may_go_on = goes_on(settings, thread.str_or("projectId", ""))
+    // Judged before anything is ended here.
+    let next: Option<J> = if may_go_on { run_to_continue(db, thread, alive, tx.ms)? } else { .None }
+    let again: Vec<J> = []
     for run in records(db, "runs", id, ACTIVE_RUN, [])? {
         // A run is marked running before its provider accepts the prompt, so only a provider turn
         // proves that the prompt arrived.
@@ -99,9 +107,12 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End) needs { sqlite.R
               ON attempt.attempt_id = turn.run_attempt_id WHERE attempt.run_id = ? LIMIT 1
             """, [.Text(run.str_or("id", ""))])?
         let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
-        let from_user = message.is_str("createdBy", "user") && message.lacks("scheduledTaskId") && message.lacks("notification") && message.lacks("delegatedCompletion")
+        if may_go_on && !taken && may_resend(db, thread, run, message, crashed, tx.ms)? {
+            again.push(run.clone())
+            continue
+        }
         if is_wake(message) { wakes.push(run.str_or("id", "")) }
-        if !taken && (from_user || is_wake(message)) && (run.is_str("status", "starting") || run.is_str("status", "running")) && run.lacks("restartContinuationOfRunId") {
+        if !taken && (from_user(message) || is_wake(message)) && (run.is_str("status", "starting") || run.is_str("status", "running")) && run.lacks(ORIGIN) {
             unsent.push(run.clone())
         } else { cut.push(run.clone()) }
     }
@@ -199,6 +210,11 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End) needs { sqlite.R
         WHERE thread_id = ?1 AND status IN ('pending', 'running')
           AND effect_type IN ('provider-turn.start', 'provider-turn.interrupt', 'provider-turn.steer', 'provider-turn.restart', 'runtime-request.respond', 'provider-session.detach')
         """, [.Text(id.clone()), .Text(tx.now.clone())])?
+    for run in again {
+        emit(db, mut tx, id, "run.updated", about_run(run, ""), run.clone())?
+        owe_resend(db, tx, id, run)?
+    }
+    if next is .Some(run) { owe_continuation(db, tx, id, run, crashed)? }
 }
 
 /// Questions stay open, to be answered by a message; approvals expire. Returns the nodes that stay.

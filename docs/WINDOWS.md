@@ -45,6 +45,8 @@ This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T
    powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\check.ps1 .\t3.exe
    ```
 
+   With `--without-service` at the end it leaves out all of the service, for a user who has not agreed to that.
+
 4. Then go through the list under "What was tried" by hand.
 
 To try a change, edit it in a checkout, build `t3.exe` on the Mac again and copy that one file. Stop the
@@ -106,8 +108,19 @@ What that machine settled, for itself at least:
 - Neither Defender nor SmartScreen objected to the unsigned `t3.exe`. It was unpacked from an archive that no
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
-- A real Claude Code turn asked for its command, ran it once approved and answered. The real Codex started, but it
-  wanted to read a file first, so its turn was stopped, and an approved command of it is still to be seen.
+- A real Claude Code turn asked for its command, ran it once approved and answered.
+- **An approved command of the real Codex has not worked, and that is Codex's sandbox, not this server.** In four turns
+  with `agent-check.mjs` it asked for `mkdir yes-codex` alone once; the others were stopped because it wanted to look around first.
+  The approved command ended with "access denied". `codex sandbox` 0.180.0 shows why without any model, with `windows.sandbox=unelevated`:
+  - PowerShell 7 from the Microsoft Store, which Codex picks there, cannot be started in it at all, not even to print a word
+    (`CreateProcessAsUserW failed: 5`), read-only or not.
+  - `cmd` and Windows PowerShell start, but read-only, as in a supervised thread, they may not make the folder. With
+    workspace-write they may.
+  - Codex runs an approved command in the sandbox first, and asks again to run it without only when the output has words from a
+    list, such as "permission denied". "Access is denied", as Windows says it, is not among them (its source, `sandboxing/src/violation.rs`).
+
+  So a supervised command that writes works only if Codex itself asks to run it outside the sandbox. The original sends the same
+  policy, sandbox and answer. Not tried: Codex's other sandbox on Windows, which needs an administrator to set up.
 
 ## Second: build there, only after the user's yes
 
@@ -154,8 +167,8 @@ Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A sh
 These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
 JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
 settings, and the parts about links are left out for a user who may not make links. The helpers are in
-`server/src/platform/ground.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
-also once in a copy that follows Windows' rules for paths, with `C:\...` for every file.
+`server/src/platform/ground.blood`. All of them pass on that Windows machine, in about two minutes with four jobs. As
+`PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
 
 31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
 signals, `launchd` or `systemd`. What covers the same on Windows, with the built `t3.exe`:
