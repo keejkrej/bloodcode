@@ -39,6 +39,24 @@ against the other side's assumptions.
    can reach its open terminals and apps: one check approved everything, and the agent typed into
    a live terminal pane. If an agent looks for terminals, sessions or apps outside the test
    folder, stop the turn.
+7. `gh`, Git remotes and other tools here are signed in as a real person. Never write through them:
+   no pull request, comment, review, merge, label, push, fork or issue on any real host. Read-only
+   calls may touch public repositories only. Test writes against a stand-in `gh` or a local fake
+   API, and local bare repositories. A test must fail closed if its stand-in is missing.
+8. Nothing a person at this machine would notice: no visible windows, sound, microphone, macOS
+   permission prompts, notifications, or changes to login items. Never run `launchctl` or write to
+   `~/Library/LaunchAgents`. What needs one of these stays untested, and your report says so.
+   Simulators and emulators are fine for M1, run through T3 Code's device tools.
+9. Schedules, delegated work and agent tools start real work. Run them only on fresh homes with a
+   stand-in provider; stop the server afterwards. The rules on real providers (4 and 6) still hold.
+10. The user's live T3 is linked to T3 Connect. Never read, copy or use anything in
+   `~/.t3/userdata/secrets`: a second server with that identity would take over the real tunnel.
+   Never contact the production relay, its sign-in service or the hosted app, and never sign in.
+   Tests use a local stand-in relay on a fresh home, chosen explicitly through `T3CODE_RELAY_URL`
+   and the matching sign-in settings, and fail closed when those are missing. The one run against
+   production is the user's, with the user present.
+11. `railway` here is signed in as the user. Never run it: no project, service, variable, domain or
+   deploy, and no listing of what is there. The user approves the first deployment.
 
 ## Areas
 
@@ -49,10 +67,13 @@ the smallest additive change and list it in your report.
 |---|---|
 | B1 server | `server/src/{main.blood,cli,http,rpc,auth,config}` |
 | B2 orchestration | `server/src/{store,orch}`, `server/schema` |
-| B3 providers | `server/src/{provider,vcs,terminal,files}` |
+| B3 providers | `server/src/{provider,vcs,terminal,files,pulls}` |
+| B4 agent tools | `server/src/tools`: the MCP endpoint, T3's agent tools, delegated work |
 | F1 client | `desktop/src/client`, `desktop/src/model` |
 | F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
-| F3 chat | `desktop/src/chat` |
+| F3 chat | `desktop/src/chat`, `web` |
+| M1 mobile | `mobile`: the iPhone and Android apps |
+| R1 relay | `relay`: the self-hosted way to reach a machine, its Railway setup |
 
 Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
 
