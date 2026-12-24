@@ -31,6 +31,19 @@ function answerOne(folder, method, where, body) {
   /** The pull request under the names that all queries use together. */
   const shown = (p) => ({ __typename: "PullRequest", ...p, commits: counted(p.commits), comments: list(p.comments), reviews: list(p.reviews), reviewThreads: list(), mergeQueueRemovals: { filteredCount: 0, nodes: [] }, repository: undefined, compare: undefined, baseRef: { refUpdateRule: null, compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } }, headRef: p.headGone ? null : { id: `REF_${p.number}`, target: { oid: p.headRefOid } }, stack: null });
 
+  const issues = (repository) => (state.issues ?? []).filter((i) => i.repository === repository);
+  /** An issue under the names that all queries use together. */
+  const issue = (i, r) => i && {
+    __typename: "Issue", id: i.id, number: i.number, title: i.title, body: i.body, url: `https://github.com/${i.repository}/issues/${i.number}`, state: i.state, stateReason: i.stateReason ?? null,
+    createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z", closedAt: i.state === "CLOSED" ? "2026-01-02T00:00:00Z" : null, author: { __typename: "User", login: "ann", name: "Ann", avatarUrl: "https://example.com/ann" },
+    assignees: list(i.assignees.map((login) => ({ login, name: null, avatarUrl: `https://example.com/${login}` }))), labels: list(i.labels.map((name) => ({ name, color: "ededed" }))),
+    viewerCanUpdate: i.may !== false, viewerCanClose: i.may !== false, viewerCanReopen: i.may !== false, reactionGroups: groups(i.reactions),
+    comments: { totalCount: i.comments.length, pageInfo: { hasPreviousPage: false, startCursor: null }, nodes: i.comments.map((c) => ({ id: c.id, author: { __typename: "User", login: "stand-in", avatarUrl: "https://example.com/s" }, body: c.body, createdAt: "2026-01-02T00:00:00Z", url: `https://github.com/${i.repository}/issues/${i.number}#${c.id}`, reactionGroups: groups(c.reactions) })) },
+    closedByPullRequestsReferences: list(), timelineItems: { nodes: [] },
+    ...(r.planningStatuses && { viewerCanSetStatus: i.may !== false, status: r.planningStatuses.nodes.find((x) => x.id === i.status) ?? null }),
+  };
+  const groups = (all = []) => all.map((content) => ({ content, viewerHasReacted: true, reactors: { totalCount: 1 }, named: { nodes: [{ __typename: "User", login: "stand-in" }] } }));
+
   if (where === "graphql") {
     const { query, variables: v } = body;
     const [, kind, name] = query.match(/^\s*(query|mutation)\s+(\w+)/) ?? [];
@@ -39,7 +52,7 @@ function answerOne(folder, method, where, body) {
     if (state.fail === name) answer(502, { message: "Bad gateway" });
     if (writes) {
       const [, field] = query.match(/\)\s*\{\s*(?:\w+:)?(\w+)\(/) ?? [];
-      const known = ["AddComment", "UpdatePullRequest", "UpdateIssueComment", "UpdateReviewComment", "AddPullRequestReviewThreadReply", "AddReviewThreadReply", "ResolveReviewThread", "UnresolveReviewThread", "AddReaction", "RemoveReaction", "SetFilesViewed", "RevertPullRequest", "MarkPullRequestReadyForReview", "ConvertPullRequestToDraft", "ClosePullRequest", "ReopenPullRequest", "UpdatePullRequestBranch", "EnqueuePullRequest", "DequeuePullRequest", "MergePullRequest", "EnablePullRequestAutoMerge", "DisablePullRequestAutoMerge", "DeletePullRequestBranch"];
+      const known = ["AddComment", "UpdatePullRequest", "UpdateIssueComment", "UpdateReviewComment", "AddPullRequestReviewThreadReply", "AddReviewThreadReply", "ResolveReviewThread", "UnresolveReviewThread", "SetIssueStatus", "AddReaction", "RemoveReaction", "SetFilesViewed", "RevertPullRequest", "MarkPullRequestReadyForReview", "ConvertPullRequestToDraft", "ClosePullRequest", "ReopenPullRequest", "UpdatePullRequestBranch", "EnqueuePullRequest", "DequeuePullRequest", "MergePullRequest", "EnablePullRequestAutoMerge", "DisablePullRequestAutoMerge", "DeletePullRequestBranch"];
       if (!known.includes(name)) { note({ unknown: `mutation ${name}` }); answer(500, { message: "unknown to the stand-in" }); }
       const p = state.pulls.find((x) => x.id === (v.pullRequestId ?? v.input?.pullRequestId));
       const change = {
@@ -48,6 +61,11 @@ function answerOne(folder, method, where, body) {
         UpdatePullRequestBranch: { behindBy: 0 }, UpdatePullRequest: { ...(v.title && { title: v.title }), ...(v.body !== undefined && { body: v.body }) },
       }[name];
       if (p && change) { Object.assign(p, change); save(); }
+      if (name === "SetIssueStatus") { Object.assign(state.issues.find((i) => i.id === v.issueId), { status: v.statusId }); save(); }
+      if (name === "AddReaction" || name === "RemoveReaction") {
+        const subject = (state.issues ?? []).flatMap((i) => [i, ...i.comments]).find((x) => x.id === v.subjectId);
+        if (subject) { subject.reactions = (subject.reactions ?? []).filter((c) => c !== v.content).concat(name === "AddReaction" ? [v.content] : []); save(); }
+      }
       // GitHub refuses the whole order when a branch is not where the order says.
       if (name === "DeletePullRequestBranch") {
         const { heads } = state.branches[v.input.repositoryId];
@@ -57,7 +75,7 @@ function answerOne(folder, method, where, body) {
         answer(200, { data: { updateRefs: { clientMutationId: null } } });
       }
       if (name === "RevertPullRequest") answer(200, { data: { revertPullRequest: { revertPullRequest: { id: "PR_reverting" } } } });
-      answer(200, { data: { [field]: { clientMutationId: null, pullRequest: p ? shown(p) : null } } });
+      answer(200, { data: { [field]: { clientMutationId: null, reaction: { content: v.content }, pullRequest: p ? shown(p) : null } } });
     }
     if (name === "Many") {
       const data = {};
@@ -72,10 +90,19 @@ function answerOne(folder, method, where, body) {
     if (v.owner && !repository) answer(200, { data: { repository: null }, errors: [{ type: "NOT_FOUND", path: ["repository"], message: `Could not resolve to a Repository with the name '${v.owner}/${v.name}'.` }] });
     const all = repository ? state.pulls.filter((p) => p.repository === repository.nameWithOwner) : [];
     const pull = v.number ? all.find((p) => p.number === v.number) : undefined;
-    const node = v.subjectId ? { id: v.subjectId, ...state.subjects[v.subjectId] } : v.repositoryId && state.branches[v.repositoryId] ? { __typename: "Repository", ref: state.branches[v.repositoryId].heads[v.ref] ? { target: { __typename: "Commit", oid: state.branches[v.repositoryId].heads[v.ref] } } : null, defaultBranchRef: state.branches[v.repositoryId].usual && { name: state.branches[v.repositoryId].usual } } : null;
+    const found = v.number && repository ? issue(issues(repository.nameWithOwner).find((i) => i.number === v.number), repository) : undefined;
+    // Some accounts may not ask for the statuses that a repository gave its issues.
+    if (/Status/.test(name) && repository && /planningStatuses/.test(query)) {
+      if (state.statusesRefused) answer(200, { data: { repository: null }, errors: [{ type: "undefinedField", path: ["query"], message: "Field 'planningStatuses' doesn't exist on type 'Repository'" }] });
+      repository.planningStatuses ??= { nodes: [] };
+      if (found) { found.status ??= null; found.viewerCanSetStatus ??= true; }
+    }
+    if (/^Issue/.test(name) && v.number && !found) answer(200, { data: { viewer: { login: "stand-in" }, repository: { ...repository, issue: null } }, errors: [{ type: "NOT_FOUND", path: ["repository", "issue"], message: `Could not resolve to an Issue with the number of ${v.number}.` }] });
+    const owner = v.commentId && (state.issues ?? []).find((i) => i.comments.some((c) => c.id === v.commentId));
+    const node = v.commentId ? (owner ? { __typename: "IssueComment", issue: { id: owner.id } } : null) : v.subjectId ? { id: v.subjectId, ...state.subjects[v.subjectId] } : v.repositoryId && state.branches[v.repositoryId] ? { __typename: "Repository", ref: state.branches[v.repositoryId].heads[v.ref] ? { target: { __typename: "Commit", oid: state.branches[v.repositoryId].heads[v.ref] } } : null, defaultBranchRef: state.branches[v.repositoryId].usual && { name: state.branches[v.repositoryId].usual } } : null;
     answer(200, { data: {
       viewer: { login: "stand-in", databaseId: 1 }, node,
-      repository: repository && { ...repository, pullRequest: pull ? shown(pull) : null, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
+      repository: repository && { ...repository, issue: found, issueTemplates: repository.issueTemplates ?? [], templateDirectory: repository.templateDirectory ?? null, pullRequest: pull ? shown(pull) : null, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
     } });
   }
 
@@ -114,6 +141,26 @@ function answerOne(folder, method, where, body) {
     if (method === "POST" && /^pulls\/\d+\/(reviews|requested_reviewers)$/.test(rest)) answer(201, { id: 1 });
     if (method === "DELETE" && /^pulls\/\d+\/requested_reviewers$/.test(rest)) answer(200, { id: 1 });
     if ((method === "POST" || method === "DELETE") && /^issues\/\d+\/labels/.test(rest) && find(id, rest.split("/")[1])) answer(200, []);
+    const said = (i) => ({ number: i.number, html_url: `https://github.com/${id}/issues/${i.number}`, state: i.state.toLowerCase(), labels: i.labels.map((name) => ({ name })), assignees: i.assignees.map((login) => ({ login })) });
+    // Without triage access GitHub leaves labels and assignees out, and says all is well.
+    const allowed = ["ADMIN", "MAINTAIN", "WRITE", "TRIAGE"].includes(repository.viewerPermission);
+    if (method === "POST" && rest === "issues") {
+      const number = Math.max(0, ...(state.issues ?? []).map((i) => i.number)) + 1;
+      const made = { repository: id, id: `I_${number}`, number, title: body.title, body: body.body, state: "OPEN", stateReason: null, labels: allowed ? body.labels : [], assignees: allowed ? body.assignees : [], comments: [] };
+      state.issues.push(made);
+      save();
+      answer(201, said(made));
+    }
+    const [, which, more] = rest.match(/^issues\/(\d+)(\/comments)?$/) ?? [];
+    const one = which && issues(id).find((i) => i.number === Number(which));
+    if (one && method === "POST" && more) { one.comments.push({ id: `IC_${one.number}_${one.comments.length + 1}`, body: body.body }); save(); answer(201, { id: 1 }); }
+    if (one && method === "PATCH" && !more) {
+      if (body.state && body.state.toUpperCase() !== one.state) Object.assign(one, { state: body.state.toUpperCase(), stateReason: body.state === "open" ? "REOPENED" : (body.state_reason ?? "completed").toUpperCase() });
+      for (const key of ["title", "body"]) if (key in body) one[key] = body[key];
+      if (allowed) for (const key of ["labels", "assignees"]) if (key in body) one[key] = [...new Set(body[key].map((name) => (key === "labels" ? name : name.toLowerCase())))];
+      save();
+      answer(200, said(one));
+    }
     if (method === "POST" && /^actions\/(runs\/\d+\/rerun-failed-jobs|jobs\/\d+\/rerun)$/.test(rest)) answer(201, {});
   }
   note({ unknown: `${method} ${where}` });

@@ -1,0 +1,180 @@
+/// Changes of issues on GitHub. As with pull requests, each happens once, because a person or an agent
+/// asked for exactly it, and only in the project's own repository.
+namespace t3.pulls
+
+/// Why a change was not made, in the words the user reads.
+struct IssueNo { detail: str }
+
+const NOT_OWN_ISSUE: str = "This issue belongs to a repository outside the selected project and cannot be changed from here."
+const MOST_TEXT: u64 = 65_536
+
+/// What the signed-in person may do with an issue. GitHub refuses anything else by itself.
+fn issue_permissions(repository: std.json.Value, issue: std.json.Value, has_statuses: bool) -> str {
+    let state = match t3.provider.js.opt_flag(issue, "viewerCanSetStatus") {
+        .Some(can) if has_statuses => can
+        _ => if upper(issue, "state") == "CLOSED" { t3.provider.js.flag(issue, "viewerCanReopen") } else { t3.provider.js.flag(issue, "viewerCanClose") }
+    }
+    let triage = upper(repository, "viewerPermission") is "ADMIN" | "MAINTAIN" | "WRITE" | "TRIAGE"
+    "{\"setState\":$state,\"comment\":true,\"edit\":${t3.provider.js.opt_flag(issue, "viewerCanUpdate") != .Some(false)},\"labels\":$triage,\"assignees\":$triage}"
+}
+
+/// What an order lacks, as the client reads it.
+fn wrong_issue_order(kind: str, v: std.json.Value) -> Option<str> {
+    let refs: Vec<str> = if kind is "create" | "templates" { ["projectId", "tracker", "scope"] } else { ["projectId", "tracker", "scope", "key"] }
+    if kind == "create" { refs.push("title") }
+    if kind == "setState" { refs.push("state") }
+    if kind == "react" { refs.push("content") }
+    for key in refs { if t3.provider.js.text(v, key).trim().is_empty() { return .Some("Missing key\n  at [\"$key\"]") } }
+    if kind is "create" | "comment" && t3.provider.js.opt_text(v, "body") is .None { return .Some("Missing key\n  at [\"body\"]") }
+    if kind == "comment" && t3.provider.js.text(v, "body").is_empty() { return .Some("Expected a value with a length of at least 1\n  at [\"body\"]") }
+    if kind == "react" && t3.provider.js.opt_flag(v, "reacted") is .None { return .Some("Missing key\n  at [\"reacted\"]") }
+    if kind == "react" && !REACTIONS.any({ r => r.1 == t3.provider.js.text(v, "content") }) { return .Some("Expected a reaction\n  at [\"content\"]") }
+    if units(t3.provider.js.text(v, "title").trim().clone()) > 1024 { return .Some("Expected a value with a length of at most 1024\n  at [\"title\"]") }
+    if kind == "update" && t3.provider.js.has(v, "title") && t3.provider.js.text(v, "title").trim().is_empty() { return .Some("Expected a value that is not blank\n  at [\"title\"]") }
+    if units(t3.provider.js.text(v, "body")) > MOST_TEXT { return .Some("Expected a value with a length of at most $MOST_TEXT\n  at [\"body\"]") }
+    for (key, most) in [("labels", 50u64), ("assignees", 25u64)] {
+        if !(kind is "create" | "update") || (kind == "update" && !t3.provider.js.has(v, key)) { continue }
+        let x = t3.provider.js.sub(v, key)
+        if !is_list(x) { return .Some("Missing key\n  at [\"$key\"]") }
+        let all = t3.provider.js.items(x)
+        if all.len() > most || all.any({ i => (form_word(i) ?? "").trim().is_empty() }) { return .Some("Expected at most $most names\n  at [\"$key\"]") }
+    }
+    .None
+}
+
+fn units(s: str) -> u64 { let n = 0u64; for c in s.chars() { n += if c > 0xffff { 2 } else { 1 } }; n }
+
+fn trimmed_names(v: std.json.Value, key: str) -> Vec<str> { t3.provider.js.texts(v, key).map({ s => s.trim().clone() }) }
+
+/// GitHub's REST also takes pull requests for issues, so the issue is looked up before a change.
+fn Gh.known_issue(g: Gh, p: Place, key: str) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    the_issue(g.query("IssueNodeId", naming(p, issue_number(key)?).done(), true)?)?
+}
+
+/// Whether GitHub took over exactly these names.
+fn same_names(wanted: Vec<str>, applied: Vec<str>) -> bool {
+    let (a, b): (Vec<str>, Vec<str>) = ([], [])
+    for w in wanted { let n = std.text.ascii_lower_str(w.trim().clone()); if !a.contains(n) { a.push(n) } }
+    for w in applied { let n = std.text.ascii_lower_str(w.trim().clone()); if !b.contains(n) { b.push(n) } }
+    a.len() == b.len() && a.all({ n => b.contains(n) })
+}
+
+/// Does what `kind` says and answers as its method does.
+fn Gh.change_issue(g: Gh, kind: str, p: Place, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble, IssueNo } {
+    let key = t3.provider.js.text(v, "key").trim().clone()
+    let path = "repos/${p.repository}/issues"
+    match kind {
+        "create" => {
+            let o = t3.provider.js.Obj.new()
+            o.text("title", t3.provider.js.text(v, "title").trim().clone())
+            o.text("body", t3.provider.js.text(v, "body"))
+            o.raw("labels", t3.provider.js.strings(trimmed_names(v, "labels")))
+            o.raw("assignees", t3.provider.js.strings(trimmed_names(v, "assignees")))
+            let made = t3.provider.js.parse(g.rest("POST", path, .Some(o.done()), ISSUE_JSON, true)?.body) ?? .Null
+            let number = t3.provider.js.int(made, "number") ?? 0
+            let url = t3.provider.js.word(made, "html_url") ?? ""
+            if number <= 0 || url.is_empty() { fail IssueNo { detail: "GitHub returned an unreadable create response." } }
+            return "{\"key\":\"$number\",\"displayKey\":\"#$number\",\"url\":${t3.provider.js.q(url)}}"
+        }
+        "comment" => {
+            g.known_issue(p, key)?
+            let _ = g.rest("POST", "$path/$key/comments", .Some("{\"body\":${t3.provider.js.q(t3.provider.js.text(v, "body"))}}"), ISSUE_JSON, true)?
+        }
+        "update" => {
+            g.known_issue(p, key)?
+            let o = t3.provider.js.Obj.new()
+            if t3.provider.js.has(v, "title") { o.text("title", t3.provider.js.text(v, "title").trim().clone()) }
+            if t3.provider.js.has(v, "body") { o.text("body", t3.provider.js.text(v, "body")) }
+            for name in ["labels", "assignees"] { if t3.provider.js.has(v, name) { o.raw(name, t3.provider.js.strings(trimmed_names(v, name))) } }
+            let now = t3.provider.js.parse(g.rest("PATCH", "$path/$key", .Some(o.done()), ISSUE_JSON, true)?.body) ?? .Null
+            // Without triage access GitHub leaves labels and assignees as they were, and says all is well.
+            let told = is_list(t3.provider.js.sub(now, "labels")) && is_list(t3.provider.js.sub(now, "assignees"))
+            let labels = t3.provider.js.list(now, "labels").map({ l => t3.provider.js.word(l, "name") ?? form_word(l) ?? "" })
+            let people = t3.provider.js.list(now, "assignees").map({ a => t3.provider.js.text(a, "login") })
+            if told && ((t3.provider.js.has(v, "labels") && !same_names(trimmed_names(v, "labels"), labels)) || (t3.provider.js.has(v, "assignees") && !same_names(trimmed_names(v, "assignees"), people))) {
+                fail IssueNo { detail: "GitHub did not apply the labels or assignees. Changing them needs triage access to the repository." }
+            }
+        }
+        "setState" => g.set_issue_state(p, key, t3.provider.js.text(v, "state").trim().clone())?
+        _ => {
+            let subject = t3.provider.js.text(v, "subjectId").trim().clone()
+            if subject.is_empty() { subject = t3.provider.js.text(g.known_issue(p, key)?, "id") } else {
+                // A comment is named for all of GitHub, so it has to be one of this issue.
+                let o = naming(p, issue_number(key)?)
+                o.text("commentId", subject)
+                let data = g.query("IssueCommentScope", o.done(), true)?
+                let own = t3.provider.js.text(js_at(data, ["repository", "issue"]), "id")
+                if own.is_empty() || t3.provider.js.text(js_at(data, ["node", "issue"]), "id") != own { fail IssueNo { detail: "The comment does not belong to the selected issue." } }
+            }
+            let content = ""
+            for (theirs, ours) in REACTIONS { if ours == t3.provider.js.text(v, "content") { content = theirs.clone() } }
+            g.query(if t3.provider.js.flag(v, "reacted") { "AddReaction" } else { "RemoveReaction" }, "{\"subjectId\":${t3.provider.js.q(subject)},\"content\":\"$content\"}", true)?
+        }
+    }
+    "null"
+}
+
+const ISSUE_JSON: str = "application/vnd.github+json"
+
+/// `name` is one of the states that the issue offers.
+fn Gh.set_issue_state(g: Gh, p: Place, key: str, name: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble, IssueNo } {
+    let issue = g.known_issue(p, key)?
+    let read: Result<std.json.Value, Trouble> = try g.query("IssueStatuses", naming(p, issue_number(key)?).done(), true)
+    let statuses: Vec<std.json.Value> = match read { .Ok(data) => nodes(t3.provider.js.sub(data, "repository"), "planningStatuses"), .Err(t) => { if !status_refused(t) { fail t }; [] } }
+    let status = statuses.find({ s => t3.provider.js.text(s, "name") == name })
+    let wanted: std.json.Value = .Null
+    if status is .Some(s) {
+        // A duplicate needs the first issue, which nobody named. Closing it lets GitHub pick the status.
+        if t3.provider.js.text(t3.provider.js.sub(s, "category"), "key") != "duplicate" {
+            g.query("SetIssueStatus", "{\"issueId\":${t3.provider.js.raw(issue, "id", "\"\"")},\"statusId\":${t3.provider.js.raw(s, "id", "\"\"")}}", true)?
+            return
+        }
+        wanted = t3.provider.js.parse(planning_state(s)) ?? .Null
+    } else {
+        if !statuses.is_empty() { fail IssueNo { detail: "This repository has no \"$name\" issue status." } }
+        for s in t3.provider.js.items(t3.provider.js.parse(ISSUE_STATES) ?? .Null) { if t3.provider.js.text(s, "name") == name { wanted = s.clone() } }
+        if wanted.is_null() { fail IssueNo { detail: "A GitHub issue has no \"$name\" state." } }
+    }
+    let reason = std.text.replace(t3.provider.js.text(wanted, "closeReason"), "-", "_")
+    // GitHub keeps the reason of a closed issue, and says all is well.
+    if !reason.is_empty() && t3.provider.js.text(issue, "state") == "CLOSED" && std.text.ascii_lower_str(t3.provider.js.text(issue, "stateReason")) != reason {
+        fail IssueNo { detail: "GitHub cannot change why a closed issue was closed. Reopen it, then close it again." }
+    }
+    let _ = g.rest("PATCH", "repos/${p.repository}/issues/$key", .Some("{\"state\":${t3.provider.js.raw(wanted, "category", "\"open\"")}${if reason.is_empty() { "" } else { ",\"state_reason\":\"$reason\"" }}}"), ISSUE_JSON, true)?
+}
+
+/// Answers a method that changes an issue. `own` says that it is of the project's own repository.
+fn Pulls.write_issue(p: Pulls, kind: str, place: Place, own: bool, v: std.json.Value) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if wrong_issue_order(kind, v) is .Some(why) { return .Err(issue_error(kind, why, "")) }
+    if !own { return .Err(issue_error(kind, NOT_OWN_ISSUE, "read-only")) }
+    if kind == "comment" {
+        if t3.provider.js.text(v, "body").trim().is_empty() { return .Err(issue_error(kind, "A comment needs some text.", "")) }
+        if t3.provider.js.text(v, "audience") == "internal" { return .Err(issue_error(kind, "This tracker does not support internal notes.", "")) }
+    }
+    let fields: [str; 4] = ["title", "body", "labels", "assignees"]
+    if kind == "update" && !fields.any({ key => t3.provider.js.has(v, key) }) { return .Err(issue_error(kind, "Nothing to change.", "")) }
+    let done: Result<str, str> = try { .Ok(p.gh.change_issue(kind, place, v)?) } catch {
+        Trouble { why, message, retry_at } => .Err(issue_trouble(kind, Trouble { why, message, retry_at }))
+        IssueNo { detail } => .Err(issue_error(kind, detail, ""))
+    }
+    // Also after an error: GitHub may have done it all the same.
+    if kind != "create" { p.forget_issue(place.repository, t3.provider.js.text(v, "key").trim().clone()) }
+    done
+}
+
+fn Gh.issue_templates(g: Gh, p: Place) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble, IssueNo } {
+    let repository = t3.provider.js.sub(g.query("IssueTemplates", "{\"owner\":${t3.provider.js.q(p.owner())},\"name\":${t3.provider.js.q(p.name())}}", true)?, "repository")
+    if repository.is_null() { fail gone() }
+    templates_json(repository)?
+}
+
+test "GitHub has to take over the names it was given" {
+    assert same_names(["Bug", "bug ", "Ann"], ["ann", "bug"]) && !same_names(["bug"], []) && same_names([], []) && !same_names([], ["bug"])
+}
+
+test "an order for an issue has to be whole" {
+    let v = t3.provider.js.parse(r#"{"projectId":"p","tracker":"github","scope":"o/n","title":" T ","body":"","labels":["a"],"assignees":[]}"#) ?? .Null
+    assert wrong_issue_order("create", v) is .None && wrong_issue_order("comment", v) is .Some(_)
+    let bad = t3.provider.js.parse(r#"{"projectId":"p","tracker":"github","scope":"o/n","key":"5","title":" ","labels":[" "]}"#) ?? .Null
+    assert wrong_issue_order("create", bad) is .Some(_) && wrong_issue_order("update", bad) is .Some(_) && wrong_issue_order("setState", bad) is .Some(_)
+}

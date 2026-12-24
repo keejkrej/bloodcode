@@ -2,15 +2,9 @@
 // the official one, each in front of its own stand-in for GitHub, and compares what each sent.
 // Nothing leaves this machine: tools/stand-ins.mjs says why.
 // usage: node tools/pulls-act-compare.mjs BINARY OFFICIAL_BINARY PORT    (uses PORT and PORT+1)
-import { execFileSync } from "node:child_process";
-import fs from "node:fs";
-import path from "node:path";
-import { check, finish, makeRoot, startServer } from "./test-server.mjs";
-import { aPull, standIns } from "./stand-ins.mjs";
-
-const [ours, theirs, port] = process.argv.slice(2);
-const { root } = makeRoot();
-process.once("SIGTERM", () => process.exit(143));
+import { check } from "./test-server.mjs";
+import { aPull } from "./stand-ins.mjs";
+import { outcome, plain, twoServers } from "./two-servers.mjs";
 
 const oid = (c) => c.repeat(40);
 const pull = (number, more) => aPull(number, { id: `PR_${number}`, headRefOid: oid(String(number % 10)), headRefName: `work-${number}`, state: "MERGED", mergedAt: "2026-01-02T00:00:00Z", closedAt: "2026-01-02T00:00:00Z", ...more });
@@ -41,27 +35,7 @@ const world = () => ({
   runs: [run(311, 31), run(312, 31), run(319, 31, { pull_requests: [{ number: 99 }] }), run(321, 32, { pull_requests: [] }), run(331, 33, { pull_requests: [] }), run(351, 35, { pull_requests: [] }), run(371, 37), run(372, 37), run(381, 38, { status: "action_required", conclusion: null }), run(391, 39, { repository: "acme/other" })],
 });
 
-const places = await Promise.all([ours, theirs].map(async (binary, i) => {
-  const own = path.join(root, `server${i}`);
-  fs.mkdirSync(own);
-  const place = standIns(own);
-  place.reset = (edit = () => {}) => { const w = world(); edit(w); fs.writeFileSync(place.stateFile, JSON.stringify(w)); };
-  place.reset();
-  await place.serve();
-  const app = place.at("app");
-  execFileSync("/usr/bin/git", ["init", "-q", "-b", "main", app]);
-  execFileSync("/usr/bin/git", ["-C", app, "remote", "add", "origin", "https://github.com/acme/app.git"]);
-  const server = await startServer(binary, String(Number(port) + i), { root: own, home: place.at("home"), extra: place.extra });
-  await server.call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "App", workspaceRoot: app });
-  return { ...place, server };
-}));
-const stop = async () => { await Promise.all(places.map((p) => p.server.stop())); finish(root); process.exit(); };
-
-// Nothing is changed unless both servers are seen to speak to their stand-in.
-const who = await Promise.all(places.map((p) => p.server.call("pullRequests.routingIdentity", { host: "github.com" })));
-const safe = who.every((w, i) => JSON.stringify(w.value ?? "").includes("stand-in") && places[i].requests().length > 0);
-check("both servers speak to the stand-in", safe, who);
-if (!safe) await stop();
+const { places, stop } = await twoServers(...process.argv.slice(2, 5), world);
 
 /** One action through both servers. `wanted` is what may reach GitHub, each as `[name, its variables]`. */
 async function act(what, action, number, wanted, more = {}) {
@@ -73,11 +47,9 @@ async function act(what, action, number, wanted, more = {}) {
     const got = [];
     for (let i = 0; i < times; i++) got.push(await place.server.call("pullRequests.runAction", input));
     const sent = place.requests().slice(before).filter((r) => r.writes).map((r) => [r.name, r.variables]);
-    const left = JSON.parse(fs.readFileSync(place.stateFile, "utf8"));
-    return { sent, branches: left.branches, runs: left.runs.map((r) => r.id), got: got.map((g) => (g._tag === "Success" ? "ok" : JSON.stringify(g.cause?.map?.((c) => c.error?.detail ?? c.error?._tag ?? c.defect ?? c._tag)))) };
+    const left = place.state();
+    return { sent, branches: left.branches, runs: left.runs.map((r) => r.id), got: got.map(outcome) };
   }));
-  // The two write the members of an object in different orders.
-  const plain = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "object" && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => (a < b ? -1 : 1))) : x));
   const [a, b] = seen.map((s) => plain([s.sent, s.branches, s.runs]));
   const same = seen[0].got.every((g, i) => (g === "ok") === (seen[1].got[i] === "ok"));
   check(what, a === b && same && plain(seen[0].sent) === plain(wanted), seen.map((s) => [s.sent, s.got]));
@@ -123,5 +95,4 @@ await act("one that waits without a conclusion", "approve-workflows", 38, [appro
 await act("not a run of another repository", "approve-workflows", 39, []);
 await act("an approval that GitHub fails on is sent once", "approve-workflows", 31, [approved(311)], { edit: (w) => { w.fail = "POST repos/acme/app/actions/runs/311/approve"; } });
 await act("not without write access", "approve-workflows", 11, [], { repository: "acme/readonly" });
-for (const [i, place] of places.entries()) { const odd = [...new Set(place.requests().filter((r) => r.unknown).map((r) => r.unknown))]; if (i === 0) check("we asked nothing the stand-in does not know", odd.length === 0, odd); else if (odd.length) console.log(`--   the official server also asked: ${odd.join("; ").slice(0, 300)}`); }
 await stop();
