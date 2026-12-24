@@ -1,0 +1,253 @@
+/// Talks to GitHub through the user's own `gh`, which holds the sign-in: no token passes through
+/// this process, its arguments or its errors. Documents and bodies go in on standard input.
+namespace t3.pulls
+
+pub enum Why { NoCli, SignedOut, NotFound, Forbidden, Limited, Refused, Unreachable }
+
+/// What went wrong with GitHub, in words for a person.
+pub struct Trouble { pub why: Why, pub message: str, pub retry_at: i64 = 0 }
+
+/// How much of an hourly allowance is left, as GitHub said last.
+struct Quota { limit: i64, left: i64, reset: i64 }
+
+struct Limits { quotas: Map<str, Quota>, paused_until: i64, strikes: i64 }
+
+pub struct Gh { program: str, git: t3.vcs.Git, limits: std.sync.Shared<std.sync.Mutex<Limits>> }
+
+const MISSING: str = "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`."
+const SIGNED_OUT: str = "GitHub refused the credential for github.com. Run `gh auth login --hostname github.com` and retry."
+
+pub fn Gh.new(home: str, around: t3.provider.Surroundings) -> Gh needs { std.sys.Fs } {
+    let git = t3.vcs.new_git(home, around)
+    let program = t3.provider.find_binary("gh", around.path) ?? ""
+    git.program = program.clone()
+    // It must neither ask, nor print a token while debugging, nor colour what is read here.
+    for e in ["GH_PROMPT_DISABLED=1", "GH_DEBUG=", "GH_NO_UPDATE_NOTIFIER=1", "NO_COLOR=1", "CLICOLOR_FORCE=0"] { git.env.push(e.clone()) }
+    Gh { program, git, limits: std.sync.Shared.new_mutex(Limits { quotas: Map.new(), paused_until: 0, strikes: 0 }) }
+}
+
+pub fn Gh.share(g: Gh) -> Gh { Gh { program: g.program.clone(), git: g.git.clone(), limits: g.limits.share() } }
+pub fn Gh.release(move g: Gh) {
+    let Gh { limits, .. } = move g
+    limits.release_mutex()
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
+
+/// One answer of GitHub: status, headers in small letters, and the body.
+struct Heard { status: i64, headers: Vec<(str, str)>, body: str }
+
+fn Heard.header(h: Heard, name: str) -> str {
+    for (k, v) in h.headers { if k == name { return v.clone() } }
+    ""
+}
+
+/// Splits what `gh api --include` prints. A redirect or a page before leaves only the last answer.
+fn split_answer(text: str) -> Option<Heard> {
+    if !text.starts_with("HTTP/") { return .None }
+    let rest = text.clone()
+    let status = 0i64
+    let headers: Vec<(str, str)> = []
+    loop {
+        let end = (try std.text.find(rest, "\n")).ok() ?? rest.len()
+        let line = rest[0..end].trim().clone()
+        rest = if end >= rest.len() { "" } else { rest[end + 1..rest.len()].clone() }
+        if line.is_empty() { return .Some(Heard { status, headers, body: rest }) }
+        if line.starts_with("HTTP/") {
+            let words = std.text.splitn(line, " ", 3)
+            if words.len() > 1 { status = (try std.text.parse_i64(words[1])).ok() ?? 0 }
+        } else {
+            let pair = std.text.splitn(line, ":", 2)
+            if pair.len() == 2 { headers.push((std.text.ascii_lower_str(pair[0].clone()), pair[1].trim().clone())) }
+        }
+    }
+}
+
+fn Heard.number(h: Heard, name: str) -> i64 { (try std.text.parse_i64(h.header(name))).ok() ?? -1 }
+
+fn names_limit(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text)
+    std.text.contains(t, "rate limit") || std.text.contains(t, "abuse detection mechanism")
+}
+
+/// Whether a request may go out now. `eager` is for something a person asked for: it may use up the
+/// last tenth of the allowance, and it may try during a pause that GitHub only hinted at.
+fn Gh.admit(g: Gh, resource: str, eager: bool) needs { std.sys.Clock } fails { Trouble } {
+    let now = now_ms()
+    let until = std.sync.Shared.with_mutex(g.limits, |mut l| -> i64 {
+        if l.quotas.lookup(resource) is .Some(q) {
+            if q.reset > now && (q.left <= 0 || (!eager && q.left * 10 < q.limit)) { return q.reset }
+        }
+        if !eager && l.paused_until > now { return l.paused_until }
+        0
+    })
+    if until > 0 { fail Trouble { why: .Limited, message: "GitHub API rate limit exceeded.", retry_at: until } }
+}
+
+/// Whether reads nobody waits for would go out now.
+pub fn Gh.idle_reads_allowed(g: Gh) -> bool needs { std.sys.Clock } { !g.program.is_empty() && (try g.admit("graphql", false)).ok() is .Some(_) }
+
+fn Gh.observe(g: Gh, h: Heard, resource: str, limited: bool) -> i64 needs { std.sys.Clock } {
+    let now = now_ms()
+    let limit = h.number("x-ratelimit-limit")
+    let left = h.number("x-ratelimit-remaining")
+    let reset = h.number("x-ratelimit-reset") * 1000
+    let after = h.number("retry-after")
+    let named = h.header("x-ratelimit-resource")
+    let of = if named.is_empty() { resource.clone() } else { named }
+    std.sync.Shared.with_mutex(g.limits, |mut l| -> i64 {
+        if limit > 0 && left >= 0 && reset > 0 { l.quotas.insert(of.clone(), Quota { limit, left, reset }) }
+        if !limited { l.strikes = 0; return 0 }
+        if after < 0 && left == 0 { return reset }
+        // A limit without a time: wait longer each time, from one minute to a quarter of an hour.
+        l.strikes += 1
+        let wait = if after >= 0 { after * 1000 } else { std.num.min(60_000i64 * l.strikes * l.strikes, 900_000i64) }
+        l.paused_until = std.num.max(l.paused_until, now + wait)
+        l.paused_until
+    })
+}
+
+/// The messages in a refusal's body.
+fn said(body: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if t3.provider.js.word(body, "message") is .Some(m) { out.push(m) }
+    for e in t3.provider.js.list(body, "errors") {
+        if t3.provider.js.word(e, "message") is .Some(m) { out.push(m) } else if e.as_str() is .Some(m) { out.push(m) }
+    }
+    out
+}
+
+fn trouble_of(h: Heard, body: std.json.Value) -> Trouble {
+    let words = said(body)
+    let what = std.text.join(words, "; ")
+    if h.status == 401 { return Trouble { why: .SignedOut, message: SIGNED_OUT } }
+    if h.status == 404 || h.status == 410 {
+        return Trouble { why: .NotFound, message: "GitHub could not find the requested resource, or the credential cannot see it." }
+    }
+    let message = if what.is_empty() { "GitHub returned HTTP ${h.status}." } else { "GitHub returned an error: $what" }
+    Trouble { why: if h.status == 403 { .Forbidden } else { .Refused }, message }
+}
+
+/// Runs one `gh api` call. A body of a mutation or question goes in on standard input.
+fn Gh.call(g: Gh, args: Vec<str>, input: Option<str>, resource: str, eager: bool, seconds: u64) -> Heard
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if g.program.is_empty() { fail Trouble { why: .NoCli, message: MISSING } }
+    g.admit(resource, eager)?
+    let all: Vec<str> = ["api", "--hostname", "github.com", "--include"]
+    for a in args { all.push(a.clone()) }
+    if input is .Some(_) { all.push("--input"); all.push("-") }
+    let r = g.git.run(t3.vcs.Ask { op: "github", cwd: g.git.user_home.clone(), args: all, input: input.clone(), limit: 33_554_432, seconds, plain: false })
+    let .Some(h) = split_answer(r.out) else {
+        let err = std.text.ascii_lower_str(r.err)
+        if r.code == 4 || std.text.contains(err, "gh auth login") { fail Trouble { why: .SignedOut, message: "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings → Source control & issues." } }
+        fail Trouble { why: .Unreachable, message: "Could not reach GitHub at github.com." }
+    }
+    h
+}
+
+/// A REST read or order. `accept` picks the form of the answer.
+pub fn Gh.rest(g: Gh, method: str, path: str, body: Option<str>, accept: str, eager: bool) -> Heard
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let args: Vec<str> = ["--method", method.clone(), path.clone(), "-H", "X-GitHub-Api-Version: 2022-11-28"]
+    if !accept.is_empty() { args.push("-H"); args.push("Accept: $accept") }
+    let h = g.call(args, body, "core", eager, 60)?
+    let limited = h.status == 429 || (h.status == 403 && (h.header("x-ratelimit-remaining") == "0" || names_limit(h.body)))
+    let at = g.observe(h, "core", limited)
+    if limited { fail Trouble { why: .Limited, message: "GitHub API rate limit exceeded.", retry_at: at } }
+    if h.status < 200 || h.status >= 300 { fail trouble_of(h, t3.provider.js.parse(h.body) ?? .Null) }
+    h
+}
+
+pub fn Gh.read_json(g: Gh, path: str, eager: bool) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let h = g.rest("GET", path, .None, "application/vnd.github+json", eager)?
+    t3.provider.js.parse(h.body) ?? fail Trouble { why: .Refused, message: "GitHub returned an unreadable response." }
+}
+
+/// An answer to a document: what GitHub could tell, and why the rest is missing.
+pub struct Told { pub data: std.json.Value, pub errors: Vec<std.json.Value> }
+
+/// Asks a document, and answers even when GitHub left parts out.
+pub fn Gh.ask(g: Gh, text: str, variables: str, eager: bool) -> Told needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let h = g.call(["graphql"], .Some("{\"query\":${t3.provider.js.q(text)},\"variables\":$variables}"), "graphql", eager, 45)?
+    let v = t3.provider.js.parse(h.body) ?? .Null
+    let errors = t3.provider.js.list(v, "errors")
+    let limited = h.status == 429 || (h.status == 403 && (h.header("x-ratelimit-remaining") == "0" || names_limit(h.body)))
+        || errors.any({ e => t3.provider.js.text(e, "type") == "RATE_LIMITED" || names_limit(t3.provider.js.text(e, "message")) })
+    let at = g.observe(h, "graphql", limited)
+    if limited { fail Trouble { why: .Limited, message: "GitHub API rate limit exceeded.", retry_at: at } }
+    if h.status < 200 || h.status >= 300 { fail trouble_of(h, v) }
+    let data = t3.provider.js.sub(v, "data")
+    if data.is_null() { fail refused_document(errors) }
+    Told { data, errors }
+}
+
+fn refused_document(errors: Vec<std.json.Value>) -> Trouble {
+    let words: Vec<str> = []
+    for e in errors { if t3.provider.js.word(e, "message") is .Some(m) { words.push(m) } }
+    let gone = errors.len() > 0 && !errors.any({ e => t3.provider.js.text(e, "type") != "NOT_FOUND" })
+    let what = std.text.join(words, "; ")
+    if gone { return Trouble { why: .NotFound, message: "GitHub could not find the requested resource, or the credential cannot see it. GitHub said: $what" } }
+    let barred = errors.any({ e => t3.provider.js.text(e, "type") == "FORBIDDEN" })
+    Trouble { why: if barred { .Forbidden } else { .Refused }, message: if what.is_empty() { "GitHub returned an unreadable response." } else { "GitHub returned an error: $what" } }
+}
+
+fn path_text(e: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for p in t3.provider.js.list(e, "path") { if p.as_str() is .Some(s) { out.push(s) } else { out.push("*") } }
+    std.text.join(out, ".")
+}
+
+/// Parts that may be missing without spoiling the rest: the comparison with a deleted source
+/// branch, a team the credential may not see, and checks it may not read.
+fn may_miss(e: std.json.Value) -> bool {
+    let at = path_text(e)
+    let kind = t3.provider.js.text(e, "type")
+    (kind == "NOT_FOUND" && at == "repository.pullRequest.baseRef.compare")
+        || (kind == "FORBIDDEN" && (std.text.ends_with(at, "requestedReviewer") || std.text.contains(at, "statusCheckRollup")))
+}
+
+/// Asks one of the known documents and wants all of it.
+pub fn Gh.query(g: Gh, name: str, variables: str, eager: bool) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let told = g.ask(document(name), variables, eager)?
+    if told.errors.any({ e => !may_miss(e) }) { fail refused_document(told.errors) }
+    told.data
+}
+
+/// Asks one of the known documents and takes what GitHub gives.
+pub fn Gh.query_some(g: Gh, name: str, variables: str, eager: bool) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    g.ask(document(name), variables, eager)?.data
+}
+
+/// One part of a request for many things: its variables, each as name, type and JSON.
+pub struct Part { pub variables: Vec<(str, str, str)> }
+
+/// Asks the same of many repositories or pull requests in one request. Each part answers for itself:
+/// `null` where GitHub told nothing.
+pub fn Gh.query_each(g: Gh, name: str, parts: Vec<Part>, eager: bool) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let (body, fragments) = batch(name)
+    let heads: Vec<str> = []
+    let fields: Vec<str> = []
+    let vars = t3.provider.js.Obj.new()
+    for i in 0..parts.len() {
+        // Every body starts with `repository`, which gets the alias.
+        let text = "a$i:$body"
+        for (key, kind, value) in parts[i].variables {
+            text = std.text.replace(text, "$$$key", "$$$key$i")
+            heads.push("$$$key$i:$kind")
+            vars.raw("$key$i", value)
+        }
+        fields.push(text)
+    }
+    let told = g.ask("query Many(${std.text.join(heads, " ")}){${std.text.join(fields, " ")}} $fragments", vars.done(), eager)?
+    let out: Vec<std.json.Value> = []
+    for i in 0..parts.len() { out.push(t3.provider.js.sub(told.data, "a$i")) }
+    out
+}
+
+test "an answer of gh is split into status, headers and body" {
+    let .Some(h) = split_answer("HTTP/2.0 200 OK\r\nX-Ratelimit-Remaining: 4999\r\nEtag: \"a:b\"\r\n\r\n{\"a\":\n1}") else { assert false; return }
+    assert h.status == 200 && h.header("x-ratelimit-remaining") == "4999" && h.header("etag") == "\"a:b\""
+    assert h.body == "{\"a\":\n1}"
+    assert split_answer("gh: something") is .None
+    assert split_answer("HTTP/2.0 204 No Content\r\n\r\n") is .Some(_)
+}
