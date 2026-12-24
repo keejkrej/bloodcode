@@ -14,9 +14,9 @@ const said = [];
 
 // ---- settings ----
 const refuses = async (env) => { const c = start(program, ["serve"], { PORT: "1", RELAY_DOMAIN: "connect.example.com", RELAY_DATA: root, ...env }); await until(() => c.exitCode !== null); said.push(c.said); return c; };
-const [short, both, setup, none, shared] = await Promise.all([refuses({ RELAY_KEY: KEY.slice(0, 31) }), refuses({ RELAY_KEY: KEY, RELAY_SIGNIN_ID: "x", RELAY_SIGNIN_SECRET: "y" }), refuses({ RELAY_KEY: KEY, RELAY_SETUP_CODE: SETUP }), refuses({}), refuses({ RELAY_KEY: KEY, RELAY_DOMAIN: "", RAILWAY_PUBLIC_DOMAIN: "x.up.example.com" })]);
+const [short, setup, none, shared] = await Promise.all([refuses({ RELAY_KEY: KEY.slice(0, 31) }), refuses({ RELAY_KEY: KEY, RELAY_SETUP_CODE: SETUP }), refuses({}), refuses({ RELAY_KEY: KEY, RELAY_DOMAIN: "", RAILWAY_PUBLIC_DOMAIN: "x.up.example.com" })]);
 check("a short key is refused, without showing it", short.exitCode === 2 && short.said.includes("at least 32") && !short.said.includes(KEY.slice(0, 31)), short.said);
-check("two ways in at once are refused", both.exitCode === 2 && both.said.includes("one way in") && setup.exitCode === 2 && setup.said.includes("one way in"), [both.said, setup.said]);
+check("a setup code without an account to set up is refused", setup.exitCode === 2 && setup.said.includes("RELAY_SETUP_CODE"), setup.said);
 check("no way in is refused", none.exitCode === 2 && none.said.includes("RELAY_KEY"), none.said);
 
 check("a key and one shared name need a second word", shared.exitCode === 2 && shared.said.includes("RELAY_SHARE_NAME"), shared.said);

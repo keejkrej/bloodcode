@@ -180,7 +180,7 @@ export class Device {
     return `${text}.${crypto.sign("sha256", Buffer.from(text), { key: this.pair.privateKey, dsaEncoding: "ieee-p1363" }).toString("base64url")}`;
   }
   /** What the browser opens. */
-  address_(back = "http://127.0.0.1:41999/back", more = {}) {
+  opens(back = "http://127.0.0.1:41999/back", more = {}) {
     this.verifier = crypto.randomBytes(32).toString("base64url");
     this.state = crypto.randomBytes(8).toString("hex");
     this.back = back;
@@ -198,11 +198,13 @@ export class Device {
 }
 /** Presses a button on the page for an app, and returns where the browser goes in the end. */
 export async function press(browser, page, r, more = {}) {
-  const form = Object.fromEntries([...page.body.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1], m[2].replaceAll("&#39;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&")]));
+  const form = Object.fromEntries([...page.body.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1], m[2].replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&#39;", "'").replaceAll("&quot;", '"').replaceAll("&amp;", "&")]));
   const next = await browser.open(`${r.origin}/-relay/app/authorize`, { form: { ...form, ...more } });
   const to = onward(next);
   // The page moves on by itself: to the account service first when nobody is signed in.
-  return to.includes("/oauth/auth") ? { page: await browser.open(to), to: onward(await browser.open(to)) } : { page: next, to };
+  if (!to.includes("/oauth/auth")) return { page: next, to };
+  const signedIn = await browser.open(to);
+  return { page: signedIn, to: onward(signedIn) };
 }
 
 /** Starts a connector and returns it with the code it shows. */
