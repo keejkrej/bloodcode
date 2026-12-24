@@ -241,7 +241,7 @@ Providers:
 - A message read late keeps its place in the chat, before the end of the reply it came into. Older Bloodcode versions recorded delivery on submission, so a restart cannot tell which of those messages the agent read.
 - A custom Claude model whose name is an alias such as `opus` is not kept from meaning Claude Code's own.
 - Work Claude starts by itself after a background task ends is dropped. MCP questions are cancelled, with a notice.
-- Claude's usage limits. Its models are a fixed list.
+- Claude's models are a fixed list. Its usage limits come from Claude Code (`limits.blood`) and were only tried with a stand-in's answers.
 - Codex's `/goal` and `/feedback` are not listed, because this server cannot do them.
 - The list Codex gives for no folder has 104 skills here and 149 on the official server. The lists for a folder, which clients show, are equal.
 - Skills: a deleted worktree is not replaced by its project's folder, plugin names are compared without Unicode normalization, plugins named in Claude's `--settings` argument count for skills but not for commands, and the folder list is not sent along with the server's config.
@@ -250,6 +250,7 @@ Providers:
 - After the network changed, the original closes an idle session before its next turn, so that the agent does not wait on a dead connection. This server does not.
 - On Windows, and on a Linux without `ps` and `lsof`, a server that an agent started does not keep its idle session open. A background command does.
 - Usage limits refresh only when providers are checked again, not after each turn.
+- Usage history (`server/src/usage`) reads the transcripts of Claude and Codex only. What it read is remembered until the server ends.
 
 Git:
 

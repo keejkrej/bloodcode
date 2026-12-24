@@ -194,4 +194,5 @@ Each of these is refused with a message or an error, except where noted.
 blood test server && blood test wire     # no test calls the real launchctl or systemctl
 T3=/path/to/t3 node tools/auth-probe.mjs ORIGIN HOME     # diff the output of two servers
 node server/src/cli/help.gen.mjs /path/to/official/t3    # after an update of the official CLI
+node tools/starts-check.mjs PATH/TO/bloodcode-server PORT    # new projects, clones, pins, message search
 ```
