@@ -85,7 +85,11 @@ export class Fleet {
       signal.throwIfAborted()
       if (r.status === 401) return this.expired()
       if (!r.ok) throw new Trouble(OFFLINE)
-      const doc = await r.json().catch(() => null)
+      const doc = await r.json().catch((e) => {
+        // A dropped connection while reading the body is still a network outage.
+        if (e instanceof SyntaxError) return null
+        throw e
+      })
       signal.throwIfAborted()
       if (!this.deadline(doc?.sessionExpiresAt)) return
       // The relay binds CSRF to the browser session. A different cookie in another

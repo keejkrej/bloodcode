@@ -346,6 +346,9 @@ test("unidentified jobs never bootstrap and ambiguous directory updates retire a
   env.list = () => reply({}, 503)
   await env.refresh()
   assert.equal((await ask())[0], 200)
+  env.list = () => ({ status: 200, ok: true, json: async () => { throw new TypeError("disconnected") } })
+  await env.refresh()
+  assert.equal((await ask())[0], 200)
   env.list = () => reply({ ...env.doc(), machines: [a, { ...b, environmentId: a.environmentId }] })
   await env.refresh()
   assert.ok(live.aborted)
@@ -410,4 +413,46 @@ test("the dashboard must supply a valid deadline and cannot extend one session i
     await env.refresh()
     assert.ok(env.fleet.closed && env.ended === 1)
   }
+})
+
+test("the normal web socket still uses the home cookie and no fleet subprotocol", async (t) => {
+  const events = []
+  let door, offered
+  class HomeSocket {
+    constructor(url, protocols) {
+      door = url
+      offered = protocols
+      queueMicrotask(() => this.onopen())
+    }
+    close() { queueMicrotask(() => this.onclose()) }
+  }
+  t.mock.property(globalThis, "WebSocket", HomeSocket)
+  const sockets = new Sockets((_id, kind) => events.push(kind))
+  await sockets.open(1, "", "")
+  assert.equal(door, "wss://" + location.host + "/ws?orchestrationProtocol=2&frameParts=1")
+  assert.deepEqual(offered, [])
+  assert.deepEqual(events, ["open"])
+  sockets.closeAll()
+})
+
+test("fleet sockets reject an unexpected protocol and a missing machine identity", async (t) => {
+  const env = fixture(t), [a] = env.machines
+  await env.refresh()
+  let opened = 0
+  class WrongSocket {
+    constructor() {
+      opened++
+      this.protocol = ""
+      queueMicrotask(() => this.onopen())
+    }
+    close() { queueMicrotask(() => this.onclose()) }
+  }
+  t.mock.property(globalThis, "WebSocket", WrongSocket)
+  const events = []
+  const sockets = new Sockets((id, kind) => events.push([id, kind]), env.fleet)
+  await sockets.open(1, "", location.origin)
+  await sockets.open(2, a.environmentId, a.url)
+  assert.equal(opened, 1)
+  assert.deepEqual(events, [[1, "closed"], [2, "closed"]])
+  assert.equal(sockets.all.size, 0)
 })

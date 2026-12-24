@@ -110,6 +110,8 @@ export class Host {
   listen() {
     const on = (target, name, f, options) => target.addEventListener(name, f, options)
     const resized = () => {
+      // Sign-out removes the canvas while a resize notification can still be queued.
+      if (this.stopped) return
       this.fit()
       this.push(EV.resize, 0, Math.round(this.w * 16), Math.round(this.h * 16))
       // Changing a canvas empties it, so it is drawn again before the browser shows it.
