@@ -164,6 +164,8 @@ anew, nobody had signed in, and the project was there:
 - Official 6627 → bloodcode as a service → the backup of step 3 → 6627.
 - A machine linked by an app: 6627 → bloodcode as a service → 6701 → bloodcode.
 - Bloodcode links → 6701 → bloodcode.
+- Started as a desktop app starts its server, with a machine linked in the app: 6701 → bloodcode → 6701 → bloodcode on changing ports,
+  6627 → bloodcode → the copy bloodcode kept → 6627, and both after a killed server and a killed app. A script played the app.
 
-Not rehearsed: Linux, macOS's questions, the desktop app, days of use between the steps, and everything
+Not rehearsed: Linux, macOS's questions, the desktop apps themselves, days of use between the steps, and everything
 under "What was never tried" above.
