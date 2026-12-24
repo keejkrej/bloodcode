@@ -187,6 +187,9 @@ const env = {
   BLOOD_PKG_CACHE: path.join(cache, `packages-${BLOOD}`),
   // Any 64-bit processor. Blood would otherwise assume AVX2.
   BLOOD_CPU: process.env.BLOOD_CPU ?? "generic",
+  // Blood refuses inline assembly in C code for Windows, also in headers. Three of clang's own have some of no use here;
+  // their include guards leave them out, as in the cross build (sysroot-windows.sh).
+  ...(windows ? { CCC_OVERRIDE_OPTIONS: "# +-D__SGXINTRIN_H +-D__PCONFIGINTRIN_H +-D__HRESETINTRIN_H" } : {}),
 };
 cacheDirectory(env.BLOOD_PKG_CACHE);
 const store = path.join(root, ".blood", "store-windows-src");
