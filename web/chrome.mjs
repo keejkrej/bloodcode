@@ -7,12 +7,12 @@ import { join } from "node:path"
 const MAC = process.platform === "darwin"
 const CHROME = process.env.CHROME ?? (MAC ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome")
 
-export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
+export async function open({ width = 1280, height = 860, scale = 2, args = [] } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "t3-web-chrome-"))
   const chrome = spawn(CHROME, [
     "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--use-mock-keychain", "--mute-audio", "--disable-background-networking", "--disable-component-update", "--disable-sync",
-    `--window-size=${width},${height}`, "about:blank",
+    `--window-size=${width},${height}`, ...args, "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] })
   const gone = new Promise((r) => chrome.on("exit", r)), end = () => chrome.kill()
   process.on("exit", end)

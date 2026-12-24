@@ -1,5 +1,7 @@
 // Talking to the T3 server this page came from. The browser holds the session in a cookie that no
-// script can read; the pairing code is used once and never kept, shown or logged.
+// script can read; the pairing code is used once and never kept, shown or logged. Other machines
+// are in `machines.js`; the sockets to all of them are here.
+import { doorTo, renewing } from "./machines.js"
 const NOT_THERE = "The T3 server is not answering."
 
 /** Takes the pairing code out of the address, so it is in no history entry, bookmark or picture. */
@@ -26,31 +28,38 @@ export async function pair(code) {
   } catch { return NOT_THERE }
 }
 
-/** One socket at a time; `came(kind, ...)` hears "open", "frame" and "closed" with how and why. */
-export class Socket {
-  constructor(came) { this.came = came; this.ws = null }
-  open() {
-    this.close()
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?orchestrationProtocol=2&frameParts=1`)
+/** The sockets the app has open, by its number for each. `came(socket, kind, ...)` hears "open" with
+    whether the session is only this tab's, "frame" and "closed" with how and why; nothing after `close`. */
+export class Sockets {
+  constructor(came) { this.came = came; this.all = new Map() }
+  /** Without `id` the page's own server, which knows this browser by its cookie. */
+  async open(n, id, url) {
+    const mine = { ws: null, stop: () => {} }, here = () => this.all.get(n) === mine
+    const gone = (how, why) => { if (here()) { mine.stop(); this.all.delete(n); this.came(n, "closed", how, why) } }
+    this.all.set(n, mine)
+    let brief = false, door = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?orchestrationProtocol=2&frameParts=1`
+    if (id) try { [door, brief] = await doorTo(id, url) } catch (e) { return gone(e.refused ? 2 : 1, e.message) }
+    if (!here()) return
+    let ws
+    try { ws = new WebSocket(door) } catch { return gone(1, "This browser does not allow that connection.") }
     let up = false
     const slow = setTimeout(() => ws.close(), 15000)
-    this.ws = ws
-    ws.onopen = () => { clearTimeout(slow); if (this.ws === ws) { up = true; this.came("open") } }
-    ws.onmessage = (m) => { if (this.ws === ws && typeof m.data === "string") this.came("frame", m.data) }
+    mine.ws = ws
+    ws.onopen = () => { clearTimeout(slow); if (!here()) return; up = true; if (id) mine.stop = renewing(id, url); this.came(n, "open", brief) }
+    ws.onmessage = (m) => { if (here() && typeof m.data === "string") this.came(n, "frame", m.data) }
     ws.onclose = async () => {
       clearTimeout(slow)
-      if (this.ws !== ws) return
+      if (up) return gone(0, "")
+      if (id) return gone(1, "It did not open the socket.")
       // A browser does not say why a socket was refused, so the server is asked.
-      const state = up ? "" : await signedIn()
-      if (this.ws !== ws) return
-      this.ws = null
-      if (up) this.came("closed", 0, "")
-      else if (state === "no") this.came("closed", 2, "This browser is not paired with the T3 server any more.")
-      else this.came("closed", 1, state === "yes" ? "The T3 server did not open the socket." : NOT_THERE)
+      const state = await signedIn()
+      if (state === "no") gone(2, "This browser is not paired with the T3 server any more.")
+      else gone(1, state === "yes" ? "The T3 server did not open the socket." : NOT_THERE)
     }
   }
-  send(text) { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(text) }
-  close() { const ws = this.ws; this.ws = null; ws?.close() }
+  send(n, text) { const ws = this.all.get(n)?.ws; if (ws?.readyState === WebSocket.OPEN) ws.send(text) }
+  close(n) { const s = this.all.get(n); this.all.delete(n); s?.stop(); s?.ws?.close() }
+  closeAll() { for (const n of [...this.all.keys()]) this.close(n) }
 }
 
 /** One request for the app: `[status, text or Blob]`, with status 0 and the reason without an answer. */

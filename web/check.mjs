@@ -40,11 +40,15 @@ async function stop() {
 let failed = 0
 const say = (ok, what) => { console.log(`${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failed++; return ok }
 const began = Date.now()
-let page = null
+let page = null, more = {}
+// `STEPS` names another file, to try something out.
+const steps = await import(process.env.STEPS ?? "./steps.mjs")
 try {
   await start()
   const code = JSON.parse(execFileSync(t3, ["auth", "pairing", "create", "--json", "--base-dir", home], { env, cwd: home })).credential
-  page = await open({ width: 1200, height: 800 })
+  // A step file may bring more machines: Chrome arguments that let the page trust them, and their addresses.
+  more = await steps.prepare?.({ t3, port: Number(port), home }) ?? {}
+  page = await open({ width: 1200, height: 800, args: more.args })
   const { js, mouse, key, type } = page
 
   // What the page tells screen readers is also how this check reads the screen.
@@ -76,16 +80,18 @@ try {
   const dump = async () => writeFileSync(join(out, "screen.json"), JSON.stringify(await nodes(), null, 1))
   const file = (name) => { const p = join(repo, name); return existsSync(p) ? readFileSync(p, "utf8").trim() : "" }
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
-  const steps = { page, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
+  const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
-  // `STEPS` names another file, to try something out.
-  await (await import(process.env.STEPS ?? "./steps.mjs")).default(steps)
+  await steps.default(tools)
 
-  const errors = page.errors.filter((e) => !(away && /ERR_CONNECTION_REFUSED/.test(e)))
+  // A server that is gone, or only just back, and a wrong code: Chrome notes each on its own.
+  const errors = page.errors.filter((e) => !((away || more.away?.()) && /ERR_(CONNECTION_REFUSED|FAILED)|CORS policy/.test(e)) && !(more.hosts && / 401 .*\/oauth\/token/.test(e)))
   say(errors.length === 0, `the page had no errors${errors.length ? `: ${[...new Set(errors)].slice(0, 5).join(" | ").slice(0, 600)}` : ""}`)
-  const other = page.requests.filter((u) => !/^(data|blob|about):/.test(u) && new URL(u).host !== `127.0.0.1:${port}`)
+  const other = page.requests.filter((u) => !/^(data|blob|about):/.test(u) && ![`127.0.0.1:${port}`, ...(more.hosts ?? [])].includes(new URL(u).host))
   say(other.length === 0, `nothing was asked of another address${other.length ? `: ${other.slice(0, 3)}` : ""}`)
-  say(!page.requests.some((u) => u.split("#")[0].includes(code) || /token=|ticket=/i.test(u.split("#")[0])), "no address that was asked for held a code or token")
+  // Only the socket of another machine takes a ticket, which works once: a page cannot send a header there.
+  const told = page.requests.map((u) => u.split("#")[0]).filter((u) => [code, ...(more.codes ?? [])].some((c) => u.includes(c)) || /token=|ticket=/i.test(u) && !(/^wss?:/.test(u) && more.hosts?.includes(new URL(u).host)))
+  say(told.length === 0, "no address that was asked for held a code or token")
   const missing = await js("[...t3page.missing].join(' ')")
   say(missing === "", `every icon has a drawing${missing ? `, but not ${missing}` : ""}`)
 } catch (e) {
@@ -93,6 +99,7 @@ try {
   if (page) await page.shot(join(out, "stopped.png")).catch(() => {})
 } finally {
   await page?.close()
+  await more.close?.()
   await stop()
 }
 console.log(`${failed ? `${failed} failed` : "all good"} in ${Math.round((Date.now() - began) / 1000)} s`)
