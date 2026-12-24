@@ -21,6 +21,7 @@ desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48907 out/past launch  
 desktop/src/shell/past_check.sh out/t3desktop T3_PROGRAM 48908 out/past past     # changes, rewinds, pictures, no model
 desktop/src/shell/preview_check.sh out/t3desktop 48909 out/preview               # the browser panel and a test page, 30 s
 desktop/src/shell/voice_check.sh out/t3desktop out/voice                         # dictation, reading aloud; silent, 10 s
+node desktop/src/shell/fleet_check.mjs out/t3desktop T3_PROGRAM OFFICIAL_T3 48866 out/fleet   # three machines, no model, 40 s
 desktop/bundle                                              # out/T3 Code (Blood).app
 ```
 
@@ -69,6 +70,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   two are ours: the original drives its tabs over file descriptors with Chrome's protocol, which WebKit
   lacks. The messages have the shapes of the original's `previewAutomation.ts`. A server that does not
   know the stream, like the original, is left alone.
+- Several machines: `machines.blood` (state), `machines_act.blood` (what is pressed), `machines_view.blood`
+  (Settings > Environments and its dialogs) and `machines_map.blood`. Every id names its machine, see [client.md](client.md).
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -105,6 +108,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | An agent of our server uses the panel through the `preview_*` tools, which leave with the app | `server/src/tools/check/window.mjs`: a stand-in agent, our server, the real window |
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
 | Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
+| Several machines: add by code and by link, a thread on each, offline and back, remove | Real window, one server behind TLS and an official one |
+| The filter by machine, settings of each, rename, icon, addresses, links, equal ids on two machines | Tests and PNGs |
+| The map: lines by state, links between machines, search, zoom, arrows and Tab, the same as a list | Tests and PNGs; seen in the real window |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
 | Every check above on the bundle, with its own `t3`, after merging `blood-rewrite` at 8d1e181 | Real window, 2026-12-24 |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |

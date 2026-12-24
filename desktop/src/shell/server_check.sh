@@ -9,6 +9,7 @@ if [ "$T3" = "-" ]; then set --; else set -- --t3 "$T3"; fi
 RPC=$(cd "$(dirname "$0")/../../../tools" && pwd)/rpc.mjs
 case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-window|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 rm -rf "$HOME_DIR"; mkdir -p "$HOME_DIR" "$OUT/project"
+printf 'one\ntwo\n' > "$OUT/project/hello.txt"; printf 'a\000b' > "$OUT/project/data.bin"
 "$APP" --base-dir "$HOME_DIR" "$@" --port "$PORT" --server-test "$OUT" --project "$OUT/project" & P=$!
 (
   # Once the project is there, make a thread in it over a second connection. No provider runs.

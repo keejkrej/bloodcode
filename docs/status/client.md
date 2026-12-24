@@ -11,6 +11,12 @@ Code: `desktop/src/client`, `desktop/src/model`. The API for the shell is descri
 ```sh
 blood build t3probe.main -o probe
 ./probe T3_BINARY TEST_HOME 48861 online add:/some/dir new 'send:Reply with OK' idle archive
+
+# Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
+. tools/dev-env.sh f1
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or streams, links, renew
+node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window
+STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
 ```
 
 ## How it fits together
@@ -18,6 +24,40 @@ blood build t3probe.main -o probe
 `link.blood` is the connection without I/O: frames, answers and the time go in; frames, requests and news for
 the screens come out. `worker.blood` runs it on the desktop with sockets and files, and the browser's page
 ([web.md](web.md)) with its own. Each `Link` has its own `Data`, so several can live side by side.
+
+## Several machines
+
+- Each machine has a `Link`, a store and, on the desktop, a thread of its own (`keeper.blood`), so a slow or dead
+  one holds up nobody. `machines.blood` does the same without I/O for the browser. This computer's server comes first.
+- A machine's key is the environment id its server gives. Every id the screens get is `KEY/ID` (`scope.blood`).
+  On the way back the key is taken off, only for the machine it names. An action whose ids name two machines or
+  one that is gone is refused. One test goes through every action there is, for equal ids on several machines.
+- `fleet.blood` merges the states into one `Data` and says where an action goes. One thread is open over all
+  machines. Settings belong to `Data.settings_of`, which the settings page names.
+- The list is in `userdata/native-client-machines.json` in the app's home, with no secret in it. Sessions are in the
+  login Keychain on macOS, elsewhere in files only the user can read, as in every check. `credential.blood` has the two kinds:
+  the official server ties its session to a key made here (DPoP) and we renew it before it ends; ours gives a plain
+  one for 30 days, and then asks for a new code.
+- `https` and `wss` check the certificate and the name against the system's roots. Plain `http` goes only to this
+  computer, private networks and Tailscale's range, and is shown as not encrypted. A session made over an
+  encrypted connection never goes out over a plain one.
+- A machine may have several addresses. They are tried nearest first, each has to answer with the same environment
+  id before the session is sent, and a nearer one is taken again once it answers.
+- Agents get the browser panel, and the page of a local server is offered, only for this computer's own machine.
+
+| What | Seen |
+| --- | --- |
+| Add ours over TLS with a code, the official one by link; two addresses, one of them IPv6; rename, icon, remove; back after a restart without a code | Client alone; adding and removing also in the real window and the browser |
+| Refused with a reason: a certificate nobody trusts, plain http on the internet, a wrong code, another machine's address, an unencrypted way to a machine added over TLS | Client alone; the wrong code and the name without TLS in the browser |
+| A session that was ended elsewhere: "Sign in again", and a new code brings it back | Client alone |
+| A session with the official server is renewed with the same key | Client alone |
+| One machine killed while a thread counts on another: the count never waits, only that machine is offline, its threads stay in the list, it returns by itself | Client alone, real window, browser |
+| The same message to three machines runs in the right folder on each | Client alone, real window, browser |
+| A link between two official machines made, seen and removed; our own server says it cannot | Client alone |
+| 20,000 threads on four machines, release build: merging 0.9 ms, a frame 3.4 ms, news 2.4 ms, a filter 0.5 ms, a palette search 8.5 ms | `speed_tests.blood`, `fleet.blood` |
+
+`model.blood` gained `Machine`, `Route`, `Peer`, `MachineJob` and the actions about machines; `machine` on
+`AddProject` and `PatchSettings`; `Data.machines`, `at`, `settings_of`, `settings_models` and `job`.
 
 ## Works, seen live through the client
 
@@ -89,13 +129,14 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 - Items other than user, assistant, reasoning, command and notice: file changes and their diffs, tools, plans,
   errors and the rest follow the contracts.
 - Sending while offline: messages wait and go out on reconnect.
-- `Options.remote`: never tried live.
 - Restart limits, slow starts and the exit codes for a refused home (76, 77, 78).
 
 ## Missing compared with the original
 
-- Remote servers over TLS or by host name. Only `http://` with an IPv4 address or `localhost` is
-  dialed. A remote session is not saved, so its pairing token works once per launch.
+- Machines: T3 Connect, SSH, finding machines by itself, load balancing, and sharing pull requests between them. Our
+  own server has no links between machines, no key-bound sessions and no IPv6.
+- A machine that is offline when the app starts shows no threads until it answers: nothing is kept on disk.
+- Moving a thread from one machine to another.
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
@@ -108,6 +149,12 @@ Two capabilities of the server are read. Without `commandOutputStreaming` there 
 - A message that fails to send stays as an entry with a "Not sent" notice. It does not return to
   the composer and there is no retry action.
 - WSL, Tailscale and telemetry fields of the desktop bootstrap are not sent.
+
+## Not checked for several machines
+
+- The Keychain itself: no check may touch it, so the code has never run. The first real pairing will.
+- Real networks, Tailscale, name lookups that hang, sleep. IPv6 only on loopback. Servers that only speak TLS 1.2
+  cannot be reached: only TLS 1.3 is spoken.
 
 ## Known limits
 
