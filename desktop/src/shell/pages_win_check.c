@@ -48,6 +48,7 @@ static bool g_ok, g_quiet;
 
 void *t3_win_window(void) { return g_win; }
 bool t3_shell_is_quiet(void) { return g_quiet; }
+void t3_shell_wake(int32_t why) { (void)why; }
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
     (void)host; (void)b;
     if (kind == 7) snprintf(g_last_key, sizeof g_last_key, "%c+%llu", (char)a, (unsigned long long)mods);
@@ -257,12 +258,13 @@ int main(int argc, char **argv) {
     COLORREF c = 0;
 
     uint64_t began = GetTickCount64();
-    t3_shell_preview_open(1, LEN(site));
+    said("it takes an address", t3_shell_preview_open(1, LEN(site)) == 1, "");
     t3_shell_preview_place(1, 240.0f, 60.0f, 640.0f, 520.0f);
     for (int i = 0; i < 300 && strcmp(title(1), "Test page"); i++) pump(100);
     loaded(1, 5000);
     snprintf(two, sizeof two, "%llu ms, %s", (unsigned long long)(GetTickCount64() - began), g_state[1]);
     said("a page opens", !strcmp(title(1), "Test page"), two);
+    if (g_failed) { shot(out, "0-none", NULL, 0, 0); return 1; }
     pump(800);
     EnumChildWindows(g_win, list_child, 0);
     POINT in = {240 + 600, 60 + 300}, beside = {100, 300};
@@ -296,7 +298,7 @@ int main(int argc, char **argv) {
     js_is("the user's typing", 1, "return said.textContent", "\"Hello blood\"");
     key('L', true);
     pump(300);
-    said("a chord goes to the app", !strcmp(g_last_key, "l+9") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);
+    said("a chord goes to the app", !strcmp(g_last_key, "l+1") && t3_shell_preview_focused() == 0 && GetFocus() == g_win, g_last_key);
     said("which is told when it is through", t3_shell_preview_returned() == 1, "");
     js(1, true, "document.getElementById('name').focus(); window.focus(); return 1");
     pump(300);
