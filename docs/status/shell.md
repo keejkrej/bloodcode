@@ -101,7 +101,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
 | `file:`, `mailto:`, redirects to a file and downloads are refused; the page finds nothing of the app and brings no cookies | Real window, test page |
 | An agent's snapshot, click, typing, keys, scrolling, waiting, script and picture, also in a page nobody sees, without taking the keys from the user | Real window, test page |
-| The agents' stream: offer, request, answer, a stream that ends, a server that does not know it | Tests; ran against our server and the official one, which both do not know it |
+| The agents' stream: offer, request, answer, a stream that ends, a server that does not know it | Tests; the real window against the official server, which does not know it |
+| An agent of our server uses the panel through the `preview_*` tools, which leave with the app | `server/src/tools/check/window.mjs`: a stand-in agent, our server, the real window |
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
 | Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
@@ -131,9 +132,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   original copies a web link.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
-- Agents in the browser: the server's half (`previewAutomation.*` and the `preview_*` tools) comes from
-  the agent tools, and the two have not met yet. Not offered: hover, drag, select, uploads, dialogs,
-  resizing, color scheme and recordings. Keys are sent as events of the page, so what only the system's
+- Agents in the browser: not offered are hover, drag, select, uploads, dialogs, resizing, color scheme
+  and recordings. Keys are sent as events of the page, so what only the system's
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
 - Browser: not there: find on the page, the device toolbar, picking elements and notes for the agent, recordings, picture in picture,
   profiles, `prompt()` dialogs, downloads, and tabs after a restart.
