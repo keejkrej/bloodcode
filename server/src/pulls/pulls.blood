@@ -1,0 +1,532 @@
+/// Pull requests for clients and agents. Everything here goes through one [[Pulls]]: it keeps what
+/// was read for a short time, so that many windows cost GitHub one request.
+///
+/// [[Pulls.call]] answers any method at once and is the way in for other parts of the server.
+/// [[Pulls.handle]] does the same for a client, but on a thread of [[run_pulls]].
+namespace t3.pulls
+
+pub struct Pulls {
+    gh: Gh
+    git: t3.vcs.Git
+    /// The database file, which this only reads.
+    db: str
+    shelf: std.sync.Shared<std.sync.Mutex<Shelf>>
+    atlas: std.sync.Shared<std.sync.Mutex<Atlas>>
+    crowd: std.sync.Shared<std.sync.Mutex<Crowd>>
+    jobs: std.sync.Sink<Job>
+    door: Option<t3.orch.Orchestration>
+}
+
+/// Work for a thread of [[run_pulls]]. Without a target the answer only goes on the shelf.
+pub struct Job { tag: str, v: std.json.Value, to: Option<t3.core.Target> }
+
+struct Watcher { to: t3.core.Target, kind: Watching }
+
+enum Watching { Scoped, Numbers, Linked }
+
+/// The clients that want to hear when something changed.
+struct Crowd { watchers: Vec<Watcher>, revision: i64, last: str, stream: str, linked: i64, reported: Map<str, (str, i64)>, left: Vec<t3.core.Target> = [] }
+
+pub fn Pulls.new(home: str, around: t3.provider.Surroundings, db: str, jobs: std.sync.Channel<Job>, move door: Option<t3.orch.Orchestration>) -> Pulls needs { std.sys.Fs, std.sys.Clock } {
+    let crowd = Crowd { watchers: [], revision: 0, last: "", stream: "pulls-${std.sys.Clock.wall().ns}", linked: 0, reported: Map.new() }
+    Pulls {
+        gh: Gh.new(home, around), git: t3.vcs.new_git(home, around), db: db.clone(), jobs: jobs.sink(), door: move door
+        shelf: std.sync.Shared.new_mutex(Shelf {}), atlas: std.sync.Shared.new_mutex(Atlas {}), crowd: std.sync.Shared.new_mutex(crowd)
+    }
+}
+
+pub fn Pulls.share(p: Pulls) -> Pulls {
+    let door: Option<t3.orch.Orchestration> = if p.door is .Some(d) { .Some(d.share()) } else { .None }
+    Pulls { door: move door, gh: p.gh.share(), git: p.git.clone(), db: p.db.clone(), shelf: p.shelf.share(), atlas: p.atlas.share(), crowd: p.crowd.share(), jobs: p.jobs.share() }
+}
+
+pub fn Pulls.release(move p: Pulls) {
+    let Pulls { gh, shelf, atlas, crowd, jobs, door, .. } = move p
+    match move door { .Some(d) => t3.orch.Orchestration.release(move d), .None => {} }
+    gh.release()
+    shelf.release_mutex()
+    atlas.release_mutex()
+    crowd.release_mutex()
+    jobs.release()
+}
+
+/// Sends nothing to GitHub any more. [[run_pulls]] ends once its channel is closed too.
+pub fn Pulls.stop(p: Pulls) { p.gh.stop() }
+
+// What can go wrong, as clients read it.
+
+fn operation_error(op: str, detail: str, not_found: bool) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "PullRequestOperationError")
+    o.text("operation", op)
+    o.text("detail", detail)
+    if not_found { o.text("reason", "not-found") }
+    o.done()
+}
+
+fn unavailable(reason: str, kind: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "PullRequestUnavailableError")
+    o.text("reason", reason)
+    if !kind.is_empty() { o.text("provider", kind) }
+    o.done()
+}
+
+fn requirement_of(t: Trouble) -> str { t.message.clone() }
+
+fn trouble_json(op: str, t: Trouble, list: str) -> str {
+    let o = t3.provider.js.Obj.new()
+    if t.why is .NoCli || t.why is .SignedOut {
+        o.text("_tag", "PullRequestUnavailableError")
+        o.text("reason", if t.why is .NoCli { "cli-missing" } else { "cli-unauthenticated" })
+        o.text("provider", "github")
+        o.text("requirement", t.message)
+    } else {
+        o.text("_tag", "PullRequestOperationError")
+        o.text("operation", op)
+        o.text("detail", t.message)
+        if t.why is .NotFound { o.text("reason", "not-found") }
+    }
+    if !list.is_empty() { o.raw("listResult", list) }
+    o.done()
+}
+
+// Who is signed in.
+
+/// `{accountId, viewer}` of the account that `gh` uses.
+fn Pulls.account(p: Pulls, eager: bool) -> std.json.Value needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let (held, epoch) = p.claim("viewer", 600_000)
+    if held is .Some(text) { return t3.provider.js.parse(text) ?? .Null }
+    let read = try { p.gh.whoami(eager)? }
+    match read {
+        .Ok(text) => { p.finish("viewer", epoch, .Some(text.clone())); t3.provider.js.parse(text) ?? .Null }
+        .Err(t) => { p.finish("viewer", epoch, .None); fail t }
+    }
+}
+
+fn Gh.whoami(g: Gh, eager: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let (id, login) = ("", "")
+    let user: Result<std.json.Value, Trouble> = try g.read_json("user", eager)
+    match user {
+        .Ok(v) => { id = "${t3.provider.js.int(v, "id") ?? 0}"; login = t3.provider.js.text(v, "login") }
+        // An app's credential may not read `user`, but knows its own name.
+        .Err(Trouble { why, message, retry_at }) => {
+            if !(why is .Forbidden) { fail Trouble { why, message, retry_at } }
+            let v = t3.provider.js.sub(g.query("RoutingIdentityViewer", "{}", eager)?, "viewer")
+            id = "${t3.provider.js.int(v, "databaseId") ?? 0}"
+            login = t3.provider.js.text(v, "login")
+        }
+    }
+    if id == "0" || login.is_empty() { fail unreadable("GitHub did not say who is signed in.") }
+    "{\"accountId\":${t3.provider.js.q(id)},\"viewer\":${t3.provider.js.q(login)}}"
+}
+
+fn Pulls.viewer(p: Pulls, eager: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } { t3.provider.js.text(p.account(eager)?, "viewer") }
+
+// Reading.
+
+fn scope_key(place: Place, number: i64) -> str { "pr|${std.text.ascii_lower_str(place.repository)}#$number|" }
+
+/// How long an answer is good. A merged pull request changes little.
+fn age_of(kind: str, v: std.json.Value) -> i64 {
+    match kind {
+        "checks" | "filesViewed" => 15_000
+        "diff" | "diffFileContents" => if t3.provider.js.has(v, "commit") { 600_000 } else { 60_000 }
+        _ => 60_000
+    }
+}
+
+/// What besides the pull request itself an answer depends on.
+fn detail_key(kind: str, v: std.json.Value) -> str {
+    let parts: Vec<str> = [kind.clone()]
+    for key in ["projectId", "cursor", "commit", "path", "threadId", "changeType", "oldPath", "newPath"] { parts.push(std.text.replace(t3.provider.js.text(v, key), "|", "%7C")) }
+    std.text.join(parts, "|")
+}
+
+fn is_merged(text: str) -> bool { t3.provider.js.text(t3.provider.js.parse(text) ?? .Null, "state") == "merged" }
+
+/// Reads one thing about a pull request, or takes what was read a moment ago.
+fn Pulls.about(p: Pulls, kind: str, place: Place, number: i64, v: std.json.Value) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let key = "${scope_key(place, number)}${detail_key(kind, v)}"
+    let age = age_of(kind, v)
+    // These may be shown a little old while the next answer is on its way.
+    if kind is "detail" | "diff" | "summary" && t3.provider.js.opt_flag(v, "allowStale") != .Some(false) {
+        if p.peek(key, age) is .None { if p.peek(key, STALE_MS) is .Some(old) {
+            if kind != "diff" && is_merged(old) { return old }
+            if !p.is_reading(key) { let _ = p.jobs.send(Job { tag: "pullRequests.$kind", v: with_raw(v, "allowStale", "false"), to: .None }) }
+            return old
+        } }
+    }
+    let (held, epoch) = p.claim(key, age)
+    if held is .Some(text) { return text }
+    let read = try { p.read(kind, place, number, v)? }
+    match read {
+        .Ok(text) => { p.finish(key, epoch, .Some(text.clone())); text }
+        .Err(t) => { p.finish(key, epoch, .None); fail t }
+    }
+}
+
+fn with_raw(v: std.json.Value, key: str, value: str) -> std.json.Value {
+    let o = t3.provider.js.Obj.new()
+    for k in t3.provider.js.keys(v) { if k != key { o.raw(k, t3.provider.js.raw(v, k, "null")) } }
+    o.raw(key, value)
+    t3.provider.js.parse(o.done()) ?? v.clone()
+}
+
+fn Pulls.read(p: Pulls, kind: str, place: Place, number: i64, v: std.json.Value) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let at = now_ms()
+    match kind {
+        "detail" => {
+            let who = (try p.viewer(true)).ok() ?? ""
+            let c = p.gh.core(place, number, true)?
+            p.put("${scope_key(place, number)}${detail_key("checks", v)}", checks_json(c, at))
+            detail_json(c, place, who, at)
+        }
+        "checks" => checks_json(p.gh.core(place, number, true)?, at)
+        "summary" => p.gh.summaries([(place.clone(), number)], true)?[0].clone() ?? fail gone()
+        "preview" => preview_json(the_pull(p.gh.query("PullRequestPreview", naming(place, number).done(), true)?)?, place)
+        "activity" => p.gh.activity(place, number, true)?
+        "threadComments" => p.gh.thread_comments(place, number, t3.provider.js.text(v, "threadId"), t3.provider.js.word(v, "cursor"), true)?
+        "diff" => p.gh.diff(place, number, t3.provider.js.word(v, "cursor"), t3.provider.js.word(v, "commit"), t3.provider.js.word(v, "path"))?
+        "diffFileContents" => p.gh.file_contents(place, number, t3.provider.js.word(v, "commit"), t3.provider.js.text(v, "changeType"), t3.provider.js.text(v, "oldPath"), t3.provider.js.text(v, "newPath"))?
+        "filesViewed" => p.gh.files_viewed(place, number)?
+        "changeBreakdown" => { let (files, cut) = p.gh.file_pages(place, number, "PullRequestFileStats")?; if cut { "null" } else { breakdown_json(files) } }
+        "stack" => p.gh.stack(place, number)?
+        _ => fail unreadable("This cannot be read.")
+    }
+}
+
+/// Summaries of many pull requests, up to 25 in one request. `None` for one that is not there.
+fn Gh.summaries(g: Gh, wanted: Vec<(Place, i64)>, eager: bool) -> Vec<Option<str>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let out: Vec<Option<str>> = []
+    for pr in g.many("PullRequestSummaryWithStacks", wanted, eager)? {
+        let at = now_ms()
+        let (place, _) = wanted[out.len()].clone()
+        out.push(if pr.is_null() { .None } else { .Some(summary_json(pr, place, at)) })
+    }
+    out
+}
+
+/// Asks the same of many pull requests, 25 at a time.
+fn Gh.many(g: Gh, name: str, wanted: Vec<(Place, i64)>, eager: bool) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let out: Vec<std.json.Value> = []
+    let start = 0u64
+    while start < wanted.len() {
+        let end = std.num.min(start + 25, wanted.len())
+        let parts: Vec<Part> = []
+        for (place, number) in wanted[start..end].to_vec() {
+            parts.push(Part { variables: [("owner", "String!", t3.provider.js.q(place.owner())), ("name", "String!", t3.provider.js.q(place.name())), ("number", "Int!", "$number")] })
+        }
+        for answer in g.query_each(name, parts, eager)? { out.push(t3.provider.js.sub(answer, "pullRequest")) }
+        start = end
+    }
+    out
+}
+
+fn preview_json(pr: std.json.Value, place: Place) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("projectId", place.project)
+    o.text("repository", place.repository)
+    o.int("number", number_at(pr))
+    for key in ["title", "url"] { o.text(key, t3.provider.js.text(pr, key)) }
+    o.raw("author", or_null(actor(t3.provider.js.sub(pr, "author"))))
+    o.text("state", state_of(pr))
+    o.flag("isDraft", t3.provider.js.flag(pr, "isDraft"))
+    o.text("createdAt", t3.provider.js.text(pr, "createdAt"))
+    o.done()
+}
+
+/// `PullRequestStack`, or null for a pull request outside any stack.
+fn Gh.stack(g: Gh, p: Place, number: i64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let read: Result<std.json.Value, Trouble> = try g.read_json("repos/${p.repository}/stacks?pull_request=$number", true)
+    match read {
+        .Ok(v) => { let all = t3.provider.js.items(v); if all.is_empty() { "null" } else { stack_of(all[0]) } }
+        .Err(Trouble { why, message, retry_at }) => { if why is .NotFound { return "null" }; fail Trouble { why, message, retry_at } }
+    }
+}
+
+fn stack_of(v: std.json.Value) -> str {
+    let number = number_at(v)
+    let layers: Vec<str> = []
+    for l in t3.provider.js.list(v, "pull_requests") {
+        let head = t3.provider.js.sub(l, "head")
+        let o = t3.provider.js.Obj.new()
+        o.opt("title", t3.provider.js.opt_text(l, "title"))
+        if t3.provider.js.opt_flag(l, "draft") is .Some(d) { o.flag("isDraft", d) }
+        o.opt("headSha", t3.provider.js.word(head, "sha"))
+        o.int("number", number_at(l))
+        o.text("headBranch", t3.provider.js.text(head, "ref"))
+        o.text("state", if t3.provider.js.word(l, "merged_at") is .Some(_) { "merged" } else if std.text.ascii_lower_str(t3.provider.js.text(l, "state")) == "closed" { "closed" } else { "open" })
+        layers.push(o.done())
+    }
+    let o = t3.provider.js.Obj.new()
+    o.text("id", if t3.provider.js.int(v, "id") is .Some(n) { "$n" } else { t3.provider.js.word(v, "id") ?? t3.provider.js.word(v, "node_id") ?? "$number" })
+    o.int("number", number)
+    o.text("url", t3.provider.js.word(v, "html_url") ?? t3.provider.js.text(v, "url"))
+    o.text("base", t3.provider.js.opt_text(v, "base") ?? t3.provider.js.text(t3.provider.js.sub(v, "base"), "ref"))
+    o.raw("layers", t3.provider.js.array(layers))
+    o.done()
+}
+
+/// Line counts for the rows of a list, which arrive after the rows.
+fn Pulls.stats(p: Pulls, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let wanted: Vec<(Place, i64)> = []
+    let out: Vec<str> = []
+    let all = p.places()
+    for r in t3.provider.js.list(v, "refs") {
+        let number = number_at(r)
+        let host = t3.provider.js.text(r, "host")
+        let i = all.find_index({ x => x.project == t3.provider.js.text(r, "projectId") && same_word(x.repository, t3.provider.js.text(r, "repository")) && (host.is_empty() || same_word(host, x.host)) }) ?? continue
+        if served(all[i]) is .Err(_) || number <= 0 { continue }
+        if p.peek("${scope_key(all[i], number)}stats", 60_000) is .Some(text) { out.push(stat_json(all[i], number, text)) } else if !wanted.any({ w => w.0 == all[i] && w.1 == number }) { wanted.push((all[i].clone(), number)) }
+    }
+    let start = 0u64
+    while start < wanted.len() {
+        let some = wanted[start..std.num.min(start + 25, wanted.len())].to_vec()
+        start += 25
+        let read = (try p.gh.many("PullRequestStats", some, true)).ok() ?? continue
+        for i in 0..read.len() {
+            if read[i].is_null() { continue }
+            let text = "\"additions\":${t3.provider.js.int(read[i], "additions") ?? 0},\"deletions\":${t3.provider.js.int(read[i], "deletions") ?? 0}"
+            p.put("${scope_key(some[i].0, some[i].1)}stats", text)
+            out.push(stat_json(some[i].0, some[i].1, text))
+        }
+    }
+    "{\"stats\":${t3.provider.js.array(out)}}"
+}
+
+fn stat_json(p: Place, number: i64, counts: str) -> str {
+    "{\"projectId\":${t3.provider.js.q(p.project)},\"host\":${t3.provider.js.q(p.host)},\"repository\":${t3.provider.js.q(p.repository)},\"number\":$number,$counts}"
+}
+
+/// Threads that carry a link to the pull request.
+fn Pulls.linked_threads(p: Pulls, v: std.json.Value) -> Result<str, str> needs { sqlite.Raw } {
+    let broken = operation_error("linkedThreads", "The linked threads could not be read.", false)
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return .Err(broken)
+    defer sqlite.Db.close(move db)
+    let host = t3.provider.js.opt_text(v, "host") ?? "github.com"
+    let rows = (try db.query("""
+        SELECT t.thread_id, t.project_id, t.title, t.archived_at, json_extract(t.payload_json, '$$.settledAt') IS NOT NULL OR json_extract(t.payload_json, '$$.settledOverride') IS 'settled'
+        FROM orchestration_v2_projection_threads t
+        WHERE t.deleted_at IS NULL AND json_extract(t.payload_json, '$$.lineage.sideChat') IS NOT 1 AND EXISTS (
+            SELECT 1 FROM json_each(t.payload_json, '$$.pullRequests') l
+            WHERE json_extract(l.value, '$$.number') = ? AND LOWER(json_extract(l.value, '$$.host')) = LOWER(?) AND LOWER(json_extract(l.value, '$$.repository')) = LOWER(?)
+              AND json_extract(l.value, '$$.source') IS NOT 'stack-dismissed')
+        ORDER BY t.updated_at DESC, t.thread_id
+        """, [.Int(number_at(v)), .Text(host), .Text(t3.provider.js.text(v, "repository"))])).ok() ?? return .Err(broken)
+    let out: Vec<str> = []
+    for r in rows {
+        let o = t3.provider.js.Obj.new()
+        o.text("id", r[0].text())
+        o.text("projectId", r[1].text())
+        o.text("title", r[2].text())
+        o.raw("archivedAt", if r[3] is .Null { "null" } else { t3.provider.js.q(r[3].text()) })
+        o.flag("settled", r[4].text() == "1")
+        out.push(o.done())
+    }
+    .Ok("{\"threads\":${t3.provider.js.array(out)}}")
+}
+
+// News for clients.
+
+/// Tells everybody that shows pull requests to look again. `scope` is `PullRequestRefreshScope`, or empty.
+fn Pulls.announce(p: Pulls, scope: str, reason: str, out: std.sync.Sink<t3.core.Frame>) {
+    p.crowd.with_mutex({ mut c =>
+        c.revision += 1
+        let o = t3.provider.js.Obj.new()
+        o.int("revision", c.revision)
+        o.text("streamId", c.stream)
+        if !scope.is_empty() { o.raw("scope", scope) }
+        if !reason.is_empty() { o.text("reason", reason) }
+        c.last = o.done()
+        for w in c.watchers {
+            let text = match w.kind { .Scoped => c.last.clone(), .Numbers => "${c.revision}", .Linked => continue }
+            let _ = out.send(t3.core.Frame { to: w.to.clone(), text: wire.rpc.chunk(w.to.request, "[$text]") })
+        }
+    })
+}
+
+/// Tells the lists of linked threads that a link changed.
+fn Pulls.links_changed(p: Pulls, out: std.sync.Sink<t3.core.Frame>) {
+    p.crowd.with_mutex({ mut c =>
+        c.linked += 1
+        for w in c.watchers { if w.kind is .Linked { let _ = out.send(t3.core.Frame { to: w.to.clone(), text: wire.rpc.chunk(w.to.request, "[${c.linked}]") }) } }
+    })
+}
+
+fn Pulls.join(p: Pulls, to: t3.core.Target, move kind: Watching, out: std.sync.Sink<t3.core.Frame>) {
+    p.crowd.with_mutex({ mut c =>
+        let first = match kind { .Scoped => c.last.clone(), .Numbers => if c.revision > 0 { "${c.revision}" } else { "" }, .Linked => "${c.linked}" }
+        if !first.is_empty() { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[$first]") }) }
+        c.watchers.push(Watcher { to: to.clone(), kind })
+    })
+}
+
+fn Pulls.leave(p: Pulls, to: t3.core.Target) {
+    p.crowd.with_mutex({ mut c => c.watchers.retain({ w => w.to.conn != to.conn || (!to.request.is_empty() && w.to.request != to.request) }) })
+}
+
+/// Forgets what was read of a pull request and of every list, and tells the clients.
+fn Pulls.changed(p: Pulls, place: Place, number: i64, reason: str, out: std.sync.Sink<t3.core.Frame>) {
+    p.forget([scope_key(place, number), "list|"])
+    let ids: Vec<str> = []
+    p.atlas.with_mutex({ mut a => for x in a.places { if same_word(x.repository, place.repository) && x.host == place.host && !ids.contains(x.project) { ids.push(x.project.clone()) } } })
+    let o = t3.provider.js.Obj.new()
+    o.text("projectId", place.project)
+    if !ids.is_empty() { o.raw("projectIds", t3.provider.js.strings(ids)) }
+    o.raw("repositories", "[{\"host\":${t3.provider.js.q(place.host)},\"repository\":${t3.provider.js.q(place.repository)}}]")
+    o.raw("reference", "{\"projectId\":${t3.provider.js.q(place.project)},\"host\":${t3.provider.js.q(place.host)},\"repository\":${t3.provider.js.q(place.repository)},\"number\":$number}")
+    p.announce(o.done(), reason, out)
+}
+
+// Methods.
+
+/// The methods that read one pull request, by the last part of their name.
+fn reads_one(kind: str) -> bool { kind is "summary" | "stack" | "detail" | "preview" | "checks" | "activity" | "threadComments" | "diff" | "diffFileContents" | "filesViewed" | "changeBreakdown" }
+fn writes_one(kind: str) -> bool { kind is "setFilesViewed" | "runAction" | "update" | "comment" | "updateComment" | "submitReview" | "replyToThread" | "setThreadResolution" | "setReaction" | "requestReviewers" | "setLabels" }
+
+/// Whether `ref` names one pull request.
+pub fn wrong_reference(v: std.json.Value) -> Option<str> {
+    for key in ["projectId", "repository"] { if t3.provider.js.word(v, key) is .None { return .Some("Expected a non-blank string\n  at [\"$key\"]") } }
+    if number_at(v) <= 0 { return .Some("Expected a value greater than 0\n  at [\"number\"]") }
+    .None
+}
+
+/// Refuses when the caller wants another account than the one that is signed in.
+fn Pulls.check_account(p: Pulls, v: std.json.Value) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let wanted = t3.provider.js.word(v, "expectedAccountId") ?? return .Ok(())
+    let who = (try p.account(true)).ok() ?? .Null
+    if t3.provider.js.text(who, "accountId") == wanted { .Ok(()) } else { .Err(operation_error("routeIdentity", "The signed-in account could not be verified before starting the operation.", false)) }
+}
+
+/// Answers a method of `pullRequests.` with its result or its error, both as clients read them.
+/// It may take as long as GitHub does. `out` hears about changes.
+///
+/// A method that changes something on GitHub sends that change once. Only call one because
+/// somebody asked for exactly it.
+pub fn Pulls.call(p: Pulls, tag: str, v: std.json.Value, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let kind = std.text.replace(tag, "pullRequests.", "")
+    match kind {
+        "list" => {
+            // Someone who sees the list wait a little longer rather than ask GitHub twice.
+            let key = "list|${std.json.encode<std.json.Value>(v)}"
+            let (held, epoch) = p.claim(key, 30_000)
+            if held is .Some(text) { return .Ok(text) }
+            let read = p.list(v)
+            p.finish(key, epoch, if read is .Ok(text) { .Some(text.clone()) } else { .None })
+            return read
+        }
+        "listStats" => return .Ok(p.stats(v))
+        "filterOptions" => return .Ok(p.filter_options(v))
+        "linkedThreads" => return p.linked_threads(v)
+        "reviewGuide" => return .Ok("{\"guide\":null,\"run\":null,\"currentHeadSha\":null}")
+        "artifacts" | "generateReviewGuide" => return .Err(operation_error(kind, "This server cannot do this yet.", false))
+        "routingIdentity" => {
+            if !same_word(t3.provider.js.text(v, "host"), "github.com") { return .Err(unavailable("provider-unsupported", "")) }
+            return match (try p.account(true)) { .Ok(who) => .Ok(routing_json(who, .None)), .Err(t) => .Err(trouble_json(kind, t, "")) }
+        }
+        "invalidate" => {
+            let ref = t3.provider.js.sub(v, "reference")
+            if t3.provider.js.flag(v, "filesViewedOnly") {
+                if p.place_of(ref) is .Ok(place) { p.forget(["${scope_key(place, number_at(ref))}filesViewed"]) }
+            } else if ref.is_null() { p.forget([]); p.announce("", "invalidate", out) } else if p.place_of(ref) is .Ok(place) { p.changed(place, number_at(ref), "invalidate", out); p.look_again(place, number_at(ref)) }
+            return .Ok("null")
+        }
+        "reportState" => {
+            let ref = t3.provider.js.sub(v, "reference")
+            if p.place_of(ref) is .Ok(place) { if p.is_news(place, number_at(ref), "${t3.provider.js.text(v, "state")} ${t3.provider.js.flag(v, "isDraft")}") { p.look_again(place, number_at(ref)) } }
+            return .Ok("null")
+        }
+        _ => {}
+    }
+    let place = match p.place_of(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if p.check_account(v) is .Err(e) { return .Err(e) }
+    let number = number_at(v)
+    if writes_one(kind) { return p.write(kind, place, number, v, out) }
+    let read = try {
+        match kind {
+            "routing" => routing_json(p.account(true)?, .Some(place))
+            "reviewerCandidates" => p.gh.reviewer_candidates(place, number, t3.provider.js.text(v, "query"))?
+            "labelCandidates" => p.gh.label_candidates(place, number)?
+            _ => p.about(kind, place, number, v)?
+        }
+    }
+    match read { .Ok(text) => .Ok(text), .Err(t) => .Err(trouble_json(kind, t, "")) }
+}
+
+/// A page of a pull request's changes, `PullRequestDiffResult`.
+pub fn Pulls.diff(p: Pulls, v: std.json.Value) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let place = match p.place_of(v) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    if p.check_account(v) is .Err(e) { return .Err(e) }
+    match (try p.about("diff", place, number_at(v), v)) { .Ok(text) => .Ok(text), .Err(t) => .Err(trouble_json("diff", t, "")) }
+}
+
+fn routing_json(who: std.json.Value, place: Option<Place>) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("accountId", t3.provider.js.text(who, "accountId"))
+    o.text("host", "github.com")
+    o.text("provider", "github")
+    o.text("viewer", t3.provider.js.text(who, "viewer"))
+    if place is .Some(p) { o.text("projectTitle", p.title); o.text("workspaceRoot", p.root) }
+    o.done()
+}
+
+/// Whether a client's word about a pull request says something it did not say in the last five minutes.
+fn Pulls.is_news(p: Pulls, place: Place, number: i64, what: str) -> bool needs { std.sys.Clock } {
+    let now = now_ms()
+    let key = scope_key(place, number)
+    p.crowd.with_mutex({ mut c =>
+        if c.reported.lookup(key) is .Some((said, at)) { if said == what && now - at < 300_000 { return false } }
+        if c.reported.len() > 1000 { c.reported = Map.new() }
+        c.reported.insert(key.clone(), (what.clone(), now))
+        true
+    })
+}
+
+/// Takes a client's request. The answer comes from a thread of [[run_pulls]], because GitHub may
+/// take seconds.
+pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply {
+    if tag == t3.core.CANCEL { p.leave(to); return .Unknown }
+    if !tag.starts_with("pullRequests.") { return .Unknown }
+    let v = t3.provider.js.parse(payload) ?? .Null
+    let kind = std.text.replace(tag, "pullRequests.", "")
+    match kind {
+        "subscribeRefreshes" => { p.join(to, move if t3.provider.js.flag(v, "scoped") { Watching.Scoped } else { Watching.Numbers }, out); return .Streaming }
+        "subscribeLinkedThreadRefreshes" => { p.join(to, move Watching.Linked, out); return .Streaming }
+        "list" => if !(t3.provider.js.text(v, "state") is "open" | "closed" | "merged" | "all") { return .Defect("Missing key\n  at [\"state\"]") }
+        "listStats" | "filterOptions" | "routingIdentity" | "invalidate" | "reportState" => {}
+        "linkedThreads" | "routing" | "reviewerCandidates" | "labelCandidates" | "reviewGuide" | "generateReviewGuide" | "artifacts" => if wrong_reference(v) is .Some(why) { return .Defect(why) }
+        _ => {
+            if kind == "diff" || (!reads_one(kind) && !writes_one(kind)) { return .Unknown }
+            if wrong_reference(v) is .Some(why) { return .Defect(why) }
+        }
+    }
+    if p.jobs.send(Job { tag: tag.clone(), v, to: .Some(to.clone()) }) is .Err(_) { return .Fail(operation_error(kind, "The server is stopping.", false)) }
+    .Streaming
+}
+
+const READERS: i64 = 4
+
+/// Answers clients until `jobs` closes, and keeps threads and projects up to date with GitHub.
+pub fn run_pulls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>)
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw, std.tasks.Tasks } {
+    scope {
+        let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..READERS { readers.push_linear(fork { answer_calls(p, jobs, out) }) }
+        if p.door is .Some(d) { p.keep(d, out) }
+        for t in move readers { t.join_ok() }
+    }
+}
+
+fn answer_calls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    loop {
+        let job = (try jobs.recv()).ok() ?? return
+        if p.gh.is_stopped() { continue }
+        let answer = p.call(job.tag, job.v, out)
+        let to = job.to.clone() ?? continue
+        let _ = out.send(t3.core.Frame { to: to.clone(), text: match answer { .Ok(json) => wire.rpc.success(to.request, json), .Err(e) => wire.rpc.failure(to.request, e) } })
+    }
+}

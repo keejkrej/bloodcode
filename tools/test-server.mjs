@@ -98,6 +98,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   // A check that breaks off must not leave its server behind.
   process.once("exit", () => child.kill("SIGTERM"));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
+  let token;
   const signIn = async () => {
     if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
     // The official server answers before it has let go of its new database.
@@ -111,7 +112,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
       }
     }, 15000);
     if (!issued) throw why;
-    const { token } = JSON.parse(issued);
+    token = JSON.parse(issued).token;
     const answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
     if (!answer.ok) throw new Error(`no ticket for the socket: ${answer.status}`);
     const { ticket } = await answer.json();
@@ -190,6 +191,8 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     return { type, id: made.attachmentId, name, mimeType, sizeBytes: bytes.length };
   };
   return {
+    /** For requests of this check that are not on the socket. */
+    token,
     stream,
     ask,
     upload,
