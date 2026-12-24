@@ -1,8 +1,8 @@
 # Desktop client status
 
-Code: `desktop/src/client`, `desktop/src/model`. The API for the shell is described at the top of
-`desktop/src/client/client.blood`. Checked on 2026-12-24 against our own server (`out/t3`), and on
-2026-12-23 against the official one, 0.1.18-nightly.20261222.6627.
+The desktop shell uses the API in `desktop/src/client/client.blood` and the types in
+`desktop/src/model`. The checks below use isolated homes for Bloodcode and the official
+T3 server (0.1.18-nightly.20261222.6627).
 
 ## Try it
 
@@ -14,7 +14,8 @@ blood build t3probe.main -o probe
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume, moved, account
+node tools/desktop-relay.mjs PROBE BLOODCODE RELAY
 clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
 node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window; with `connect` at the end, the way through a link
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
@@ -26,6 +27,35 @@ STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872
 the screens come out. `worker.blood` runs it on the desktop with sockets and files, and the browser's page
 ([web.md](web.md)) with its own. Each `Link` has its own `Data`, so several can live side by side.
 
+## Signing in
+
+The desktop accepts an HTTPS relay origin from the bundle or the sign-in dialog. It opens
+`/-relay/app/authorize` in the system browser and listens for one callback at
+`http://127.0.0.1:PORT/back`. The state, PKCE verifier and device proof belong to this
+attempt. The browser handles Railway sign-in. The desktop receives a short code and
+exchanges it for a DPoP session at `/-relay/app/token`.
+
+The desktop follows `/-relay/app/machines` and asks `/-relay/app/machines/ID/connect` for
+each new online machine. The machine must answer on its own subdomain of this relay,
+match the listed environment id and bind its session to the login's device key. The user
+sees the registered machine name and never needs to type a pairing code. Removing a
+machine hides it here until the user asks for it again.
+
+The keeper processes sign-outs before it saves credentials. It rejects replies from
+cancelled attempts, older sign-ins and outdated machine lists. The public thumbprint in
+`userdata/native-client-account.json` must match the key in the stored credential and
+the relay address must match as well. A restart can reconnect existing machines while
+the relay's list is unavailable. Local sign-out and remote revocation remove the account
+and its machines. This computer and separately paired machines remain.
+
+`tools/desktop-relay.mjs` runs the desktop probe, four real Bloodcode servers and a
+relay with a local signed Railway identity fixture and a loopback TLS proxy. It checks
+one browser login, encrypted routes, restart, dashboard revocation, sign-out during a
+delayed credential write and a signed-out restart. It also checks that attaching to a
+local CLI server twice only creates one device session.
+Only the probe has a special loopback DNS provider, enabled alongside the test CA.
+The Keychain in this check is a temporary stand-in.
+
 ## Several machines
 
 - Each machine has a `Link`, a store and, on the desktop, a thread of its own (`keeper.blood`), so a slow or dead
@@ -36,8 +66,8 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 - `fleet.blood` merges the states into one `Data` and says where an action goes. One thread is open over all
   machines. Settings belong to `Data.settings_of`, which the settings page names.
 - The list is in `userdata/native-client-machines.json` in the app's home, with no secret in it. Sessions are in the
-  login Keychain on macOS, elsewhere in files only the user can read, as in every check. `credential.blood` has the two kinds:
-  the official server and ours tie the session to a key made here (DPoP) and we renew it before it ends; a build of
+  login Keychain on macOS and in private files on other desktop platforms. `credential.blood` has the two kinds of session.
+  The official server and ours tie the session to a key made here (DPoP) and we renew it before it ends. A build of
   ours from before 24 December 2026 gives a plain one for 30 days, and then asks for a new code.
 - `https` and `wss` check the certificate and the name against the system's roots. Plain `http` goes only to this
   computer, private networks and Tailscale's range, and is shown as not encrypted. A session made over an
@@ -61,23 +91,39 @@ the screens come out. `worker.blood` runs it on the desktop with sockets and fil
 `model.blood` gained `Machine`, `Route`, `Peer`, `MachineJob` and the actions about machines; `machine` on
 `AddProject` and `PatchSettings`; `Data.machines`, `at`, `settings_of`, `settings_models` and `job`.
 
-## A very long thread, over a slow line
+## Long threads over a slow connection
 
-`tools/long-thread.mjs` makes one on an official server with a stand-in provider: 260 turns and 10,818 entries with 13
-compactions, 12 delegated tasks, pictures, links to threads and files. `tools/long-check.mjs PROBE T3 OFFICIAL_T3 PORT
-FOLDER open|files` uses it over a line slowed to 100 ms there and back and 10 Mbit/s:
+Use the synthetic fixture generator in a fresh temporary directory. `copyLongHome` checks
+the fixture, exports only conversation data into a new database and supplies a fresh
+repository and stand-in provider. It does not import provider executables, settings,
+sessions, workflows or tasks that could run. The probe receives the pairing credential
+through a pipe. These commands use the default 100 ms round trip and 10 Mbit/s.
 
-| What | Seen on 6627 |
-| --- | --- |
-| Open it | 350 entries, 1.2 MB, after 1.8 s |
-| Read all of it back | 75 pages, 14 MB, 33 s |
-| Copy a file of 60 MB, meanwhile a small file, a picture and a message with its answer | All of them, the small ones without waiting |
+```sh
+. tools/dev-env.sh f1
+node tools/long-thread.mjs BLOODCODE 48871 FOLDER 500 17000 60
+node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER open
+node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER work
+node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER files
+```
+
+`open` measures the first window and follows the older-page cursors to the start.
+`work` steers and interrupts the stand-in, answers an approval and question and sends
+another message after loading history. `files` exercises downloads during a conversation.
+The separate `burst` check expects a generated run of 60 large synthetic replies named
+`burst-01` through `burst-60`. It compares the final reply and each history entry against
+the original text by length and digest. The client opts into pruning off-screen message
+bodies for the first window while retaining the history cursor.
+
+On one 500-turn fixture with 60 completed delegated tasks the desktop probe opened
+289 entries in 554 ms, transferring 1,252 KiB. It read all 17,778 entries in 19 more
+pages in 22.9 seconds. Results vary with the contents and host load.
 
 ## Works, seen live through the client
 
 | What | Seen |
 | --- | --- |
-| Start a server on a fresh home and pair | Online in 0.6 to 1.2 s; session file is mode 0600 |
+| Start a server on a fresh home and pair | Online in 0.6 to 1.2 s. The file-based test vault uses mode 0600. |
 | Attach to a server already running on the home | Online in under 0.3 s; closing the client left that server running |
 | Two clients starting at once on one fresh home | One server; both online |
 | Saved session unreadable | Pairs again by itself, both as owner and attached |
@@ -166,45 +212,33 @@ browser for sending; the buttons in tests and in the picture `fleet-offline`.
 
 ## The Keychain
 
-On macOS the sessions with other machines are one generic password in the login Keychain: "T3 Code machine sessions",
-one per T3 home. One and not one per machine, because macOS asks for each item. It is read once per start. A machine's
-session never goes to a file instead: when the Keychain says no, the user is told.
+The macOS desktop keeps the relay and machine credentials in one generic password
+called “Bloodcode machine sessions” in the user's login Keychain. Each Bloodcode home
+has a separate item. Its entries hold tokens and software P-256 private keys. The bridge
+loads the item into process memory and updates it only after a successful Keychain write.
+It does not provide non-exportable hardware keys.
 
-What macOS does: an item belongs to the app that made it, known by its code signature. Ours is signed ad hoc, which
-means by the hash of the program itself (`codesign -d -r-` shows `cdhash`), so **every new build is another app to the
-Keychain and the user is asked again**. The official app has a Developer ID signature, the same for all versions, and
-is not asked again; it keeps one key in the Keychain and its list in a file encrypted with it. A paid Developer ID
-certificate would solve it for ours too. The newer Keychain without questions needs an entitlement that an ad hoc
-signature cannot have.
+The macOS desktop keeps the bootstrap credential for its bundled server in memory.
+When attaching to an independently running CLI server, it keeps a separate local
+session in the same Keychain item. Other desktop platforms and the file-based test
+vault keep their local session in `userdata/native-client-session`.
 
-| What happens | What the app does |
-| --- | --- |
-| The user presses Deny, or closes the question | The machines are offline with the reason. Nobody is asked again until "Reconnect", which asks once and then connects all of them |
-| The Keychain is locked or answers with an error | The same, with that reason. No session is lost and no new code is needed |
-| A new session cannot be saved | The machine works until the app quits, and the app says so |
-| A renewed session cannot be saved | It goes on, and says once that a restart may need a new code |
-| A session cannot be deleted with its machine | The machine is removed; the app says to revoke the session there |
-| The item holds nonsense | It counts as empty: the machines want new codes |
+Each saved route belongs to a specific proof key or bearer fingerprint. The desktop
+drops earlier unbound routes on restart and requires a fresh pairing for those
+manually added machines. A failed replacement cannot combine a previous Keychain
+item with newly saved routes.
 
-Checked: `secrets.m` itself against a pretended Keychain (`secrets_check.m`, linked without Apple's Security framework),
-and all of the above from there up in the client, with a stand-in (`fleet-check.mjs … keychain`). **The real Keychain has
-never been used**: a Keychain file of our own would be added to the user's search list, which the checks may not touch.
+Ad-hoc signatures can cause macOS to prompt for access again after an update. A denial
+or a locked Keychain stops automatic retries. The user can retry with Reconnect or sign
+in again. If a new session cannot be saved, it works in memory until the app quits and
+the app displays a warning. A deletion failure also gives a warning and explains how
+to revoke access. A damaged item is left intact.
 
-### The first try, by the user
-
-1. Open the app, Settings > Environments, "Add environment", and add one machine. No question should appear: a new item
-   belongs to the app that makes it. The machine is online.
-2. In Keychain Access, under "login", there is one item "T3 Code machine sessions". Leave it.
-3. Quit and open the app again. Still no question, and the machine comes online without a code.
-4. Install a newer build and open it. macOS asks whether it may use "T3 Code machine sessions", with the login
-   password. Press **Deny** first: the machine must be offline and name the reason, and no second question may come.
-5. Press "Reconnect" at the machine. The question comes once more. Enter the password and press **Always Allow**, not
-   "Allow": that is only for one time, and saving a renewed session would ask again. All machines come online.
-6. Quit and open the same build: no question. If any step differs, note the text in Environments; an error number in it
-   is Apple's, and `security error NUMBER` explains it.
-
-While a question is open, only what needs the sessions waits; quitting should wait for the answer too (read in the code, not
-tried).
+`secrets_check.m` uses a dictionary in place of Apple's Security framework. It checks
+storage across restarts, isolation across homes, denial, locking, failed writes,
+malformed data and removal. `fleet-check.mjs … keychain` exercises the desktop client
+against a stand-in. These checks do not touch the user's Keychain. Real macOS prompts
+and updates across ad-hoc builds remain untested.
 
 ## Encryption older than TLS 1.3
 
@@ -246,9 +280,9 @@ others, which appear in the list by themselves.
   it short as there.
 - After a sleep every connection has 4 s to show that it still works. After a change of network without a sleep the
   dead one is noticed within 20 s.
-- A machine that does not answer is also looked for where another connected machine's link says it is, 10 seconds after
-  the start and then every minute. Only a link with Full access counts, and only if the same machine answers. The new
-  address is kept. A link has the addresses from when it was made, so this helps when it was made again since.
+- A machine's public environment id alone cannot authorize a new address. The client
+  retries approved addresses and accepts new routes from the user or the authenticated
+  relay for its own machines. Links reported by other machines cannot redirect a saved session.
 
 ## Files and links of another machine
 
@@ -284,13 +318,11 @@ need the server's part (B4), which is not in this branch.
 
 ## Missing compared with the original
 
-- Machines: the account's list of T3 Connect (a machine's T3 Connect address works with a code), SSH,
-  finding machines by itself, load balancing, and sharing pull requests between them.
+- Importing a T3 Connect account, SSH discovery, load balancing and sharing pull requests
+  between machines. The Bloodcode relay has its own machine list.
 - The messages of a machine that is away: only its list is kept.
 - Moving a thread from one machine to another.
-- Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
-  new on each launch, so there is nothing to reuse. We store our own in
-  `userdata/native-client-session`.
+- Reusing the original app's sign-in. Each desktop has its own home and bootstrap secret.
 - Thread groups, `/goal` as more than a message, signing a provider in, and a file browser. A server's groups are kept
   as they are.
 - WebSocket and HTTP compression: opening a long thread takes about five times the bytes of the official client.

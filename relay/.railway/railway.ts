@@ -25,5 +25,5 @@ export default defineRailway(() => {
       RELAY_MACHINES: preserve(),
     },
   });
-  return project("homeport", { resources: [relay, data] });
+  return project("bloodcode-relay", { resources: [relay, data] });
 });

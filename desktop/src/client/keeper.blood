@@ -11,7 +11,7 @@ enum Chore {
     /// Are these nearer addresses of a machine back?
     Probe { slot: u64, id: str, urls: Vec<str> }
     /// Gets a code from `to` and has `from` use it.
-    Join { from: u64, to: u64, access: str }
+    Join { job: u64, from: u64, to: u64, access: str }
     /// Goes to a machine with a code that another one got from it.
     Enter { job: u64, via: u64, pass: Pass }
     /// The account at the user's relay, see `account.blood`.
@@ -22,6 +22,8 @@ enum Chore {
     /// A job of one machine's `Link`.
     Errand { slot: u64, job: Job, url: str, session: Option<Credential> }
 }
+
+enum PeerRequest { Pass(str), Link(str), Unlink(str) }
 
 const PROBE_NS: u64 = 60_000_000_000
 /// Soon after the start too: a machine may have moved while the app was closed.
@@ -109,7 +111,20 @@ fn keep(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, rx: std.os.Fd)
                     let slept = seen.slept()
                     if rouse(hub, slept) && slept { probe_at = std.sys.Clock.now() + FIRST_PROBE_NS }
                     let (threads, chores, closing) = manage(hub, paths, o.vault)
-                    if closing { break }
+                    if closing {
+                        // The UI can send SignOut and close in the same frame. Give just the
+                        // explicit revocations a bounded drain before cancelling the workers.
+                        for _ in 0..chores { jobs.push(fork { chore(hub.share()) }) }
+                        let deadline = std.sys.Clock.now() + 6 * SECOND
+                        while std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| h[0].departures > 0) {
+                            let left = deadline.saturating_sub(std.sys.Clock.now())
+                            if left == 0 { break }
+                            let events: Vec<std.sys.PollEvent> = []
+                            let _ = std.sys.Poll.wait(mut p, mut events, .Some(left)) ?? 0
+                            drain(rx)
+                        }
+                        break
+                    }
                     for _ in 0..threads { jobs.push(fork { tend(hub.share()) }) }
                     for _ in 0..chores { jobs.push(fork { chore(hub.share()) }) }
                     let now = std.sys.Clock.now()
@@ -256,16 +271,16 @@ fn tell(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, what: str) needs { std.s
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { h[0].lost = .Some(what.clone()); h[0].news() })
 }
 
-fn Hub.begin_job(mut h: Hub, admitting: bool = false) { h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy }; h.admitting = admitting }
-fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.admitting = false; h.job.state = state.clone(); h.news() }
+fn Hub.begin_job(mut h: Hub) { h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy } }
+fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.job.state = state.clone(); h.news() }
 
 /// Check queued UI orders as well as processed ones. A network reply must not race
 /// ahead of a cancellation while the keeper is waiting for the Keychain.
 fn Hub.job_current(h: Hub, job: u64) -> bool {
-    if h.closing || !h.admitting || h.job.n != job || !(h.job.state is .Busy) { return false }
+    if h.closing || h.job.n != job || !(h.job.state is .Busy) { return false }
     for a in h.orders {
         if a is .CancelMachineJob(id) && id == job { return false }
-        if a is .RemoveMachine(_) || a is .AddMachine { .. } || a is .AddRoute { .. } || a is .ConnectMachine { .. } || a is .SignOut { return false }
+        if a is .RemoveMachine(_) || a is .AddMachine { .. } || a is .AddRoute { .. } || a is .ConnectMachine { .. } || a is .LinkMachines { .. } || a is .UnlinkMachines { .. } || a is .SignOut { return false }
     }
     true
 }
@@ -281,13 +296,13 @@ fn Hub.pass(mut h: Hub, i: u64, a: t3desktop.model.Action) needs { std.sys.Net }
 fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { std.sys.Net } {
     match a {
         .AddMachine { address, code } => {
-            h.begin_job(true)
+            h.begin_job()
             h.chores.push(.Add { job: h.job.n, address: address.clone(), code: code.clone() })
             h.news()
         }
-        .CancelMachineJob(job) => if h.admitting && h.job.n == job { h.end_job(.Idle) }
+        .CancelMachineJob(job) => if h.job.state is .Busy && h.job.n == job { h.end_job(.Idle) }
         .AddRoute { machine, address } => {
-            h.begin_job(true)
+            h.begin_job()
             let i = h.by_id(machine) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             if h.slots[i].local { h.end_job(.Failed("This computer needs no address.")); return [] }
             h.chores.push(.Route { job: h.job.n, slot: h.slots[i].n, id: machine.clone(), address: address.clone(), sealed: h.slots[i].saved.sealed })
@@ -313,7 +328,7 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             } else { h.pass(i, .Reconnect) }
         }
         .RemoveMachine(id) => {
-            if h.admitting { h.end_job(.Idle) }
+            if h.job.state is .Busy { h.end_job(.Idle) }
             let i = h.by_id(id) ?? return []
             if h.slots[i].local { return [] }
             let name = h.members[i].machine.name.clone()
@@ -348,24 +363,25 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             let i = h.by_id(from) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             let j = h.by_id(to) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             if i == j { h.end_job(.Failed("A machine cannot be linked to itself.")); return [] }
-            h.chores.push(.Join { from: h.slots[i].n, to: h.slots[j].n, access: access.clone() })
+            h.chores.push(.Join { job: h.job.n, from: h.slots[i].n, to: h.slots[j].n, access: access.clone() })
             h.news()
         }
         .ConnectMachine { through, id } => {
-            h.begin_job(true)
+            h.begin_job()
             let i = h.by_id(through) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             h.news()
-            h.slots[i].pair_request = .Some((h.job.n, id.clone()))
+            h.slots[i].peer_request = .Some((h.job.n, .Pass(id.clone())))
             ring_raw(h.slots[i].wake)
         }
         .UnlinkMachines { from, to } => {
             h.begin_job()
             let i = h.by_id(from) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             h.news()
-            h.pass(i, .UnlinkMachines { from: "", to: to.clone() })
+            h.slots[i].peer_request = .Some((h.job.n, .Unlink(to.clone())))
+            ring_raw(h.slots[i].wake)
         }
         .SignIn { .. } | .CancelSignIn | .SignOut | .ShowMachine(_) => {
-            if h.admitting && a is .SignOut { h.end_job(.Idle) }
+            if h.job.state is .Busy && a is .SignOut { h.end_job(.Idle) }
             return h.account_order(a)
         }
         _ => ()
@@ -380,6 +396,7 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
     let next = std.sync.Shared.with_mutex<Vec<Hub>, Option<Chore>>(hub, |mut h: Vec<Hub>| {
         let c = h[0].chores.remove(0) ?? return .None
         h[0].started -= 1
+        if h[0].closing && !(c is .Leave { .. }) { return .None }
         .Some(c)
     })
     if next is .Some(c) {
@@ -409,11 +426,15 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
                     .Leave { relay, session } => {
                         let why = leave(relay, session)
                         if why != "" { tell(hub, "You are signed out here, but your relay could not be told. Sign this computer out in its dashboard.") }
+                        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+                            h[0].departures -= 1
+                            ring_raw(h[0].keeper_tx)
+                        })
                     }
-                    .Join { from, to, access } => {
-                        let trouble: str = try { join(hub, from, to, access)?; "" } catch { e => e.message() }
+                    .Join { job, from, to, access } => {
+                        let trouble: str = try { join(hub, job, from, to, access)?; "" } catch { e => e.message() }
                         // With no trouble so far the machine itself says how it went.
-                        if trouble.len() > 0 { finish(hub, .Failed(trouble)) }
+                        if trouble.len() > 0 { finish(hub, .Failed(trouble), job) }
                     }
                 }
             } }
@@ -422,9 +443,9 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
     std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
 }
 
-fn finish(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, state: t3desktop.model.JobState, job: u64 = 0) needs { std.sys.Net } {
+fn finish(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, state: t3desktop.model.JobState, job: u64) needs { std.sys.Net } {
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
-        if job == 0 && !h[0].admitting || job != 0 && h[0].job_current(job) { h[0].end_job(state) }
+        if h[0].job_current(job) { h[0].end_job(state) }
     })
 }
 
@@ -536,10 +557,11 @@ fn probe(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, id: str, url
 }
 
 /// Has machine `to` make a code for a link, and hands it to `from` with the ways to reach `to`.
-fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, from: u64, to: u64, access: str)
+fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, from: u64, to: u64, access: str)
     needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError }
 {
     let found = std.sync.Shared.with_mutex<Vec<Hub>, Option<(t3desktop.model.Machine, Option<Credential>, bool)>>(hub, |mut h: Vec<Hub>| {
+        if !h[0].job_current(job) || h[0].slot(from) is .None { return .None }
         let i = h[0].slot(to) ?? return .None
         .Some((h[0].members[i].machine.clone(), h[0].slots[i].active.clone(), h[0].slots[i].linkable))
     })
@@ -550,12 +572,17 @@ fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, from: u64, to: u64, acce
     let c = current ?? fail .Unauthorized { why: "There is no session for ${machine.name}." }
     if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(to) ?? return false
-        h[0].slots[i].incoming is .None && (machine.local || h[0].slots[i].saved.has_session(.Some(c.clone())) && h[0].slots[i].saved.urls.contains(machine.routes[active].url))
+        h[0].job_current(job) && h[0].slots[i].incoming is .None && (machine.local || h[0].slots[i].saved.has_session(.Some(c.clone())) && h[0].slots[i].saved.urls.contains(machine.routes[active].url))
     }) { fail .Unauthorized { why: "The session for this machine changed." } }
     let code = link_code(url, c, access)?
     let urls: Vec<str> = []
     for r in machine.routes { urls.push(r.url.clone()) }
     if urls.len() == 0 { return }
     let payload = link_payload(machine.id, machine.name, urls, code, access)
-    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { if h[0].slot(from) is .Some(i) { h[0].pass(i, .LinkMachines { from: "", to: "", access: payload.clone() }) } })
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        if !h[0].job_current(job) || h[0].slot(to) is .None { return }
+        let i = h[0].slot(from) ?? { h[0].end_job(.Failed("That machine is not in the list any more.")); return }
+        h[0].slots[i].peer_request = .Some((job, .Link(payload.clone())))
+        ring_raw(h[0].slots[i].wake)
+    })
 }

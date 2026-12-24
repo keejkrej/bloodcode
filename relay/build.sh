@@ -13,7 +13,7 @@ if [ "$target" = image ]; then
     [ ! -L "$dist" ] || { echo "build: relay/dist cannot be a symbolic link" >&2; exit 1; }
     mkdir -p "$dist"
     for path in "$dist/t3-relay" "$dist/t3-relay.sha256"; do
-        if [ -L "$path" ] || { [ -e "$path" ] && [ ! -f "$path" ]; }; then
+        if [ -L "$path" ] || { [ -e "$path" ] && ! perl -e 'exit((-f $ARGV[0] && (stat _)[3] == 1) ? 0 : 1)' "$path"; }; then
             echo "build: unsafe output path under relay/dist" >&2
             exit 1
         fi
