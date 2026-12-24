@@ -1,6 +1,5 @@
 package dev.bloodcode.phone;
 
-import android.content.res.AssetManager;
 import android.graphics.Canvas;
 import android.graphics.LinearGradient;
 import android.graphics.Paint;
@@ -10,9 +9,6 @@ import android.graphics.RectF;
 import android.graphics.Shader;
 import android.graphics.Typeface;
 import android.util.Half;
-import java.io.BufferedReader;
-import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
@@ -71,88 +67,6 @@ final class Painter {
             known.put(key, m = new float[] {-f.ascent, f.descent, 0, r.height() / 1000f * sixteenths / 16f});
         }
         return m;
-    }
-
-    // ---- icons
-
-    private static final class Mark { char how; Path path; }
-    private static final Map<String, Mark[]> icons = new HashMap<>();
-
-    static void load(AssetManager assets) {
-        if (!icons.isEmpty()) return;
-        try (BufferedReader r = new BufferedReader(new InputStreamReader(assets.open("icons.txt"), StandardCharsets.UTF_8))) {
-            for (String l; (l = r.readLine()) != null; ) {
-                if (l.startsWith("#") || l.isEmpty()) continue;
-                String[] parts = l.split("\t");
-                Mark[] marks = new Mark[parts.length - 1];
-                for (int i = 1; i < parts.length; i++) { marks[i - 1] = new Mark(); marks[i - 1].how = parts[i].charAt(0); marks[i - 1].path = path(parts[i].substring(1)); }
-                icons.put(parts[0], marks);
-            }
-        } catch (IOException e) { throw new IllegalStateException("icons.txt is missing", e); }
-    }
-
-    /** Reads an SVG path. The icons only use the commands below, with absolute places. */
-    static Path path(String d) {
-        Path p = new Path();
-        int[] at = {0};
-        float x = 0, y = 0, sx = 0, sy = 0, cx = 0, cy = 0;
-        char op = ' ', last = ' ';
-        while (skip(d, at)) {
-            char c = d.charAt(at[0]);
-            if (Character.isLetter(c)) { op = c; at[0]++; }
-            switch (op) {
-                case 'M' -> { p.moveTo(x = sx = num(d, at), y = sy = num(d, at)); op = 'L'; last = 'M'; continue; }
-                case 'L' -> p.lineTo(x = num(d, at), y = num(d, at));
-                case 'H' -> p.lineTo(x = num(d, at), y);
-                case 'V' -> p.lineTo(x, y = num(d, at));
-                case 'C', 'S' -> {
-                    float ax = op == 'C' ? num(d, at) : last == 'C' || last == 'S' ? 2 * x - cx : x, ay = op == 'C' ? num(d, at) : last == 'C' || last == 'S' ? 2 * y - cy : y;
-                    p.cubicTo(ax, ay, cx = num(d, at), cy = num(d, at), x = num(d, at), y = num(d, at));
-                }
-                case 'Q' -> p.quadTo(cx = num(d, at), cy = num(d, at), x = num(d, at), y = num(d, at));
-                case 'T' -> {
-                    boolean on = last == 'Q' || last == 'T';
-                    cx = on ? 2 * x - cx : x; cy = on ? 2 * y - cy : y;
-                    p.quadTo(cx, cy, x = num(d, at), y = num(d, at));
-                }
-                case 'A' -> {
-                    float r = num(d, at); num(d, at); num(d, at);
-                    boolean large = num(d, at) != 0, sweep = num(d, at) != 0;
-                    float tx = num(d, at), ty = num(d, at);
-                    arc(p, x, y, r, large, sweep, tx, ty);
-                    x = tx; y = ty;
-                }
-                case 'Z' -> { p.close(); x = sx; y = sy; }
-                default -> throw new IllegalArgumentException(d);
-            }
-            last = op;
-        }
-        return p;
-    }
-
-    private static boolean skip(String d, int[] at) {
-        while (at[0] < d.length() && (d.charAt(at[0]) == ' ' || d.charAt(at[0]) == ',')) at[0]++;
-        return at[0] < d.length();
-    }
-
-    private static float num(String d, int[] at) {
-        skip(d, at);
-        int from = at[0];
-        if (d.charAt(at[0]) == '-') at[0]++;
-        while (at[0] < d.length() && (Character.isDigit(d.charAt(at[0])) || d.charAt(at[0]) == '.')) at[0]++;
-        return Float.parseFloat(d.substring(from, at[0]));
-    }
-
-    /** Part of a circle; the icons have no ellipses. */
-    private static void arc(Path p, float x, float y, float r, boolean large, boolean sweep, float tx, float ty) {
-        double dx = tx - x, dy = ty - y, d = Math.hypot(dx, dy);
-        if (d < 1e-6) return;
-        double rr = Math.max(r, d / 2), h = Math.sqrt(Math.max(0, rr * rr - d * d / 4)) * (large == sweep ? -1 : 1);
-        double cx = x + dx / 2 - h * dy / d, cy = y + dy / 2 + h * dx / d;
-        double from = Math.toDegrees(Math.atan2(y - cy, x - cx)), to = Math.toDegrees(Math.atan2(ty - cy, tx - cx)), turn = to - from;
-        if (sweep && turn < 0) turn += 360;
-        if (!sweep && turn > 0) turn -= 360;
-        p.arcTo((float) (cx - rr), (float) (cy - rr), (float) (cx + rr), (float) (cy + rr), (float) from, (float) turn, false);
     }
 
     // ---- the frame
@@ -248,14 +162,16 @@ final class Painter {
         line.setStyle(Paint.Style.STROKE);
         for (int i = 0; i < count; i++) {
             int p = (int) order[i];
+            if (i > 0 && order[i] >> 32 != order[i - 1] >> 32) flush();
             switch ((int) (order[i] >> 32) & 255) {
                 case QUADS -> quad(p);
                 case TRIS -> tri(p);
                 case STROKES -> stroke(p);
-                case ICONS -> icon(p);
+                case ICONS -> { }
                 default -> run(p);
             }
         }
+        flush();
         c.restoreToCount(saved);
         c = null;
     }
@@ -294,6 +210,7 @@ final class Painter {
             if (x >= clip[0] + pad && y >= clip[1] + pad && x + w <= clip[0] + clip[2] - pad && y + h <= clip[1] + clip[3] - pad) any = false;
         }
         if (any == clipped && (!any || java.util.Arrays.equals(clip, held))) return true;
+        flush();
         if (clipped) c.restoreToCount(saved + 1);
         clipped = any;
         if (!any) return true;
@@ -358,57 +275,77 @@ final class Painter {
         line.setStrokeJoin(round ? Paint.Join.ROUND : Paint.Join.MITER);
     }
 
+    // Triangles of one color, and lines of one color and width, are gathered into one path. Drawn one
+    // by one, neighbours would show their seams, and joints of a see-through line would be darker.
+    private static final Path path = new Path();
+    private static boolean open, round;
+    private static int held_ink;
+    private static float held_width, endX, endY;
+
+    private static void flush() {
+        if (!open) return;
+        open = false;
+        if (held_width == 0) { fill.setColor(held_ink); c.drawPath(path, fill); }
+        else { pen(held_ink, held_width, round); line.setStrokeJoin(Paint.Join.ROUND); c.drawPath(path, line); }
+        path.rewind();
+    }
+
     private static void tri(int p) {
         float ax = b.getFloat(p), ay = b.getFloat(p + 4), bx = b.getFloat(p + 8), by = b.getFloat(p + 12), cx = b.getFloat(p + 16), cy = b.getFloat(p + 20);
         float x = Math.min(ax, Math.min(bx, cx)), y = Math.min(ay, Math.min(by, cy));
         int color = ink(p + 24);
+        boolean flat = b.getLong(p + 24) == b.getLong(p + 32) && b.getLong(p + 24) == b.getLong(p + 40);
         if (color == 0 || !within(b.getInt(p + 48), -1, x, y, Math.max(ax, Math.max(bx, cx)) - x, Math.max(ay, Math.max(by, cy)) - y)) return;
-        shape.rewind();
-        shape.moveTo(ax, ay); shape.lineTo(bx, by); shape.lineTo(cx, cy); shape.close();
-        fill.setColor(color);
-        c.drawPath(shape, fill);
+        if (!flat) {
+            // One middle color for three, and a hairline over the seam to the next triangle.
+            int second = ink(p + 32), third = ink(p + 40), mixed = 0;
+            for (int k = 0; k < 32; k += 8) mixed |= ((color >>> k & 255) + (second >>> k & 255) + (third >>> k & 255)) / 3 << k;
+            color = mixed;
+        }
+        if (open && (!flat || held_width != 0 || held_ink != color)) flush();
+        path.moveTo(ax, ay); path.lineTo(bx, by); path.lineTo(cx, cy); path.close();
+        open = true;
+        held_ink = color;
+        held_width = 0;
+        if (flat) return;
+        pen(color, 0.75f / scale, true);
+        c.drawPath(path, line);
+        flush();
     }
 
     private static void stroke(int p) {
-        float ax = b.getFloat(p), ay = b.getFloat(p + 4), d = b.getFloat(p + 8), e = b.getFloat(p + 12), x2 = b.getFloat(p + 16), y2 = b.getFloat(p + 20), width = b.getFloat(p + 24);
+        float ax = b.getFloat(p), ay = b.getFloat(p + 4), d = b.getFloat(p + 8), e = b.getFloat(p + 12), x2 = b.getFloat(p + 16), y2 = b.getFloat(p + 20), width = 2 * b.getFloat(p + 24);
         int color = ink(p + 40), how = b.getInt(p + 60);
-        if (color == 0 || !(width > 0)) return;
+        // Lines without width soften the edges of triangles elsewhere; paths here have soft edges.
+        if (color == 0 || !(width > 0.01f)) return;
         if (how == 2) box.set(ax - x2 - width, ay - x2 - width, ax + x2 + width, ay + x2 + width);
         else box.set(Math.min(ax, Math.min(d, x2)) - width, Math.min(ay, Math.min(e, y2)) - width, Math.max(ax, Math.max(d, x2)) + width, Math.max(ay, Math.max(e, y2)) + width);
         if (!within(b.getInt(p + 48), -1, box.left, box.top, box.width(), box.height())) return;
-        float s0 = half(p + 32), s1 = half(p + 34);
-        pen(color, width, (b.getInt(p + 56) & 1) != 0);
+        float s0 = half(p + 32), s1 = half(p + 34), sweep = e - d;
+        boolean ends = (b.getInt(p + 56) & 1) != 0, whole = s0 == 0 && s1 == 1, circle = how == 2 && whole && Math.abs(sweep) > 6.283f;
+        // Where this piece starts and ends, to go on with the path when the one before ended there.
+        float sx = how == 2 ? ax + x2 * (float) Math.cos(d) : ax, sy = how == 2 ? ay + x2 * (float) Math.sin(d) : ay;
+        float ex = how == 2 ? ax + x2 * (float) Math.cos(e) : x2, ey = how == 2 ? ay + x2 * (float) Math.sin(e) : y2;
+        boolean same = open && whole && held_ink == color && held_width == width, on = same && !circle && Math.hypot(sx - endX, sy - endY) < 0.06;
+        if (!on && !(same && (circle || round == ends))) flush();
+        if (!open) { open = true; held_ink = color; held_width = width; round = ends; }
+        endX = ex;
+        endY = ey;
         if (how == 2) {
             box.set(ax - x2, ay - x2, ax + x2, ay + x2);
-            float sweep = e - d;
-            c.drawArc(box, (float) Math.toDegrees(d + sweep * s0), (float) Math.toDegrees(sweep * (s1 - s0)), false, line);
-        } else if (how == 0) c.drawLine(ax + (x2 - ax) * s0, ay + (y2 - ay) * s0, ax + (x2 - ax) * s1, ay + (y2 - ay) * s1, line);
-        else { shape.rewind(); shape.moveTo(ax, ay); shape.quadTo(d, e, x2, y2); c.drawPath(shape, line); }
+            if (circle) path.addOval(box, Path.Direction.CW);
+            else path.arcTo(box, (float) Math.toDegrees(d + sweep * s0), (float) Math.toDegrees(sweep * (s1 - s0)), !on);
+        } else if (how == 0) {
+            if (!on) path.moveTo(ax + (x2 - ax) * s0, ay + (y2 - ay) * s0);
+            path.lineTo(ax + (x2 - ax) * s1 + (ax == x2 && ay == y2 ? 0.001f : 0), ay + (y2 - ay) * s1);
+        } else { if (!on) path.moveTo(ax, ay); path.quadTo(d, e, x2, y2); }
+        // The next piece must not go on from an end that was cut.
+        if (!whole) flush();
     }
 
     private static String text(int p) {
         int off = b.getInt(p + 32), len = b.getInt(p + 36);
         return len <= 0 || off < 0 || off + len > at[2 * TEXT + 1] ? "" : string(b, at[2 * TEXT] + off, len);
-    }
-
-    private static void icon(int p) {
-        int kind = b.get(p + 42) & 255, color = rgba(p + 44);
-        float x = b.getFloat(p), y = b.getFloat(p + 4), w = b.getFloat(p + 8), h = b.getFloat(p + 12);
-        if ((kind & 3) != 0 || color >>> 24 == 0 || !(w > 0.5f) || !(h > 0.5f)) return;
-        if (!within((kind & 64) != 0 ? b.getInt(p + 16) : -1, (kind & 64) != 0 ? -1 : p + 16, x, y, w, h)) return;
-        Mark[] marks = icons.get(text(p));
-        if (marks == null) marks = icons.get("circle");
-        float size = (b.getShort(p + 40) & 0xffff) / 16f;
-        if (size == 0) size = h;
-        float k = Math.min(size * 1.14f, Math.max(w, h) * 1.1f) / 16;
-        int weight = b.get(p + 43) & 7, keep = c.save();
-        c.translate(x + w / 2 - 8 * k, y + h / 2 - 8 * k);
-        c.scale(k, k);
-        for (Mark m : marks) {
-            if (m.how == 'f') { fill.setColor(color); c.drawPath(m.path, fill); }
-            else { pen(m.how == 'c' ? 0xffffffff : color, m.how == 'c' ? 1.7f : weight == 2 || weight == 3 ? 1.9f : weight == 1 ? 1.65f : 1.4f, true); c.drawPath(m.path, line); }
-        }
-        c.restoreToCount(keep);
     }
 
     private static void run(int p) {

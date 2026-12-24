@@ -20,7 +20,8 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 
 - The page stands in for the window system. The functions that `ui.WindowHost` calls (`blood_ui_*`) are
   written in JavaScript in `page/host.js`, so the desktop's `Runner`, update and drawing run unchanged.
-- `page/paint.js` draws on a 2D canvas. Fonts are the system's; the icons in `page/icons.js` are our own.
+- `page/paint.js` draws on a 2D canvas. Fonts are the system's. Icons and logos arrive as
+  strokes and triangles from `desktop/src/icons`; `page/icons.js` only stands in for a system symbol nobody expects.
 - `client/link.blood` in the desktop is the connection without any I/O: the desktop's worker and the page
   both feed it and carry out what it asks for. `shell/loop.blood` is the same for the window's loop.
 - `src/main.blood` runs one turn when the page has news, and never waits. `src/page.blood` has the calls to
