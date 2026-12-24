@@ -35,6 +35,7 @@ const KNOWN = [
   [/^detail/, /capabilities\.(artifacts|stackActions|stackAutoMerge)$/, "not built here yet"],
   [/^summary/, /\.checksState$/, "the official server answers from the detail it read before"],
   [/^changeBreakdown/, /\.(code|tests|mocks)\./, "the official build knows fewer kinds of test file than its current source"],
+  [/^issue /, /\.(capabilities|permissions|viewerPermissions)\.\w+$/, "issues are only read here"],
   [/^another host/, /\.(reason|host)$/, "another word for the same refusal"],
 ];
 
@@ -54,7 +55,7 @@ async function ask(name, tag, payload) {
   if (only.length > 0 && !only.some((start) => name.startsWith(start))) return undefined;
   const from = Date.now();
   const both = await Promise.all(servers.map(async (server, i) => {
-    if (tag !== "diff") return server.call(`pullRequests.${tag}`, typeof payload === "function" ? payload(i) : payload);
+    if (tag !== "diff") return server.call(tag.includes(".") ? tag : `pullRequests.${tag}`, typeof payload === "function" ? payload(i) : payload);
     const answer = await server.ask("POST", "/api/pull-requests/diff", { headers: { authorization: `Bearer ${server.token}`, "content-type": "application/json" }, body: Buffer.from(JSON.stringify(payload)) });
     return { status: answer.status, value: JSON.parse(answer.body) };
   }));
@@ -152,6 +153,31 @@ await ask("missing pull request", "detail", { ...ref, number: 999999999 });
 await ask("foreign repository", "summary", { ...ref, host: undefined, repository: "nobody/nothing" });
 await ask("another host", "summary", { ...ref, host: "gitlab.com" });
 await ask("another account", "summary", { ...ref, expectedAccountId: "1" });
+
+// Issues: read and searched, never changed.
+if (only.length === 0 || only.some((start) => start.startsWith("issue"))) {
+  const tracker = { projectId: "t3", tracker: "github", host: "github.com", scope: repositories.t3 };
+  const listed = (state) => JSON.parse(execFileSync("gh", ["search", "issues", "--repo", repositories.t3, "--state", state, "--sort", "comments", "--limit", "1", "--json", "number,commentsCount"], { encoding: "utf8" }));
+  for (const [name, input] of [
+    ["open", { state: "open", projectId: "t3", limit: 12 }],
+    ["closed of all", { state: "closed", limit: 5 }],
+    ["search", { state: "all", projectId: "t3", limit: 5, query: "terminal" }],
+    ["a page back", { state: "open", projectId: "t3", limit: 30, involvement: "assigned" }],
+  ]) await ask(`issue list ${name}`, "issues.list", input);
+  for (const [what, issue] of [["open", listed("open")[0]], ["closed", listed("closed")[0]]]) {
+    if (!issue) continue;
+    console.log(`--   ${what} issue: #${issue.number}, ${issue.commentsCount} comments`);
+    const place = { ...tracker, key: String(issue.number) };
+    const read = await ask(`issue detail ${what}`, "issues.detail", place);
+    check(`it shows its ${read?.comments?.length} newest comments`, read?.comments?.length > 0);
+    if (read?.commentsCursor) await ask(`issue comments ${what}`, "issues.comments", { ...place, cursor: read.commentsCursor });
+    await ask(`issue threads ${what}`, "issues.linkedThreads", place);
+  }
+  await ask("issue candidates", "issues.candidates", tracker);
+  await ask("issue missing", "issues.detail", { ...tracker, key: "999999999" });
+  await ask("issue key of no issue", "issues.detail", { ...tracker, key: "abc" });
+  await ask("issue of no project", "issues.detail", { ...tracker, projectId: "nothing", key: "1" });
+}
 
 await Promise.all(servers.map((server) => server.stop()));
 finish(place.root);
