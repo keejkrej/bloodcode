@@ -12,20 +12,26 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { longHome, threadId } from "./long-home.mjs";
-import { finish, pause, startServer, twoColours, until } from "./test-server.mjs";
+import { exportLongDb, longImage } from "./long-database.mjs";
+import { finish, pause, startServer, until } from "./test-server.mjs";
 
 const [binary, port, folder, turns = "260", pieces = "10000", tasks = ""] = process.argv.slice(2);
 const crowd = Number(tasks);
 assert([turns, pieces, tasks].every((v) => Number.isSafeInteger(Number(v)) && Number(v) >= 0) && Number(turns) > 0 && crowd <= Number(turns),
   "use a positive number of turns and at most one task per turn");
 fs.mkdirSync(folder, { recursive: false });
-const setup = longHome(fs.realpathSync(folder)), { root, repo, work, home, files } = setup;
-const server = await startServer(binary, port, setup);
+const setup = longHome(fs.realpathSync(folder), true), { root, repo, work, files } = setup;
+const home = fs.mkdtempSync(path.join(root, "generating-"));
+let server;
 try {
-  await makeThread();
-} finally {
-  await server.stop();
-}
+  server = await startServer(binary, port, { ...setup, home });
+  let about;
+  try { about = await makeThread(); } finally { await server.stop(); }
+  const file = path.join(setup.home, "userdata", "statev2.sqlite");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  exportLongDb(path.join(home, "userdata", "statev2.sqlite"), file, { oldRepo: repo, repo, turns: about.turns, images: true });
+  fs.writeFileSync(path.join(root, "about.json"), JSON.stringify(about, null, 1));
+} finally { fs.rmSync(home, { recursive: true, force: true }); }
 
 async function makeThread() {
   const id = (() => { let n = 0; return () => `long-${++n}`; })();
@@ -74,7 +80,7 @@ async function makeThread() {
     lines.push(`WORK ${n % 7 === 0 ? each * 4 : Math.ceil(each / 2)}`);
     if (n % 20 === 0) lines.push("COMPACT", "WORK 5");
     if (n % 3 === 0) lines.push("REPORT");
-    await say(lines.join("\n"), n % 40 === 3 ? [await server.upload("image", "shot.png", "image/png", twoColours([40, 160, 80], [220, 200, 40], 300))] : []);
+    await say(lines.join("\n"), n % 40 === 3 ? [await server.upload("image", "shot.png", "image/png", longImage())] : []);
     if (n % 20 === 0) console.log(`     ${n} turns after ${Math.round((Date.now() - from) / 1000)} s`);
   }
   // News of a task can still come when the last turn is over: at rest means for five seconds, and all threads.
@@ -89,7 +95,7 @@ async function makeThread() {
   const completed = db.prepare("SELECT COUNT(*) AS n FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND status = 'completed'").get(threadId).n;
   db.close();
   if (crowd) assert.equal(completed, crowd, "not all requested tasks completed");
-  fs.writeFileSync(path.join(root, "about.json"), JSON.stringify({ threadId, environmentId, turns: Number(turns), tasks: completed, files, agents }, null, 1));
   console.log(`     ${completed} tasks, ${agents.length} links, ${Math.round((Date.now() - from) / 1000)} s`);
+  return { threadId, environmentId, turns: Number(turns), tasks: completed, files, agents };
 }
 finish(path.join(root, "nothing"));
