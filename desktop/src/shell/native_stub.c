@@ -18,3 +18,14 @@ int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) { (
 int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) { (void)host; (void)ch; (void)mods; return 0; }
 int32_t t3_shell_test_menu(uint32_t tag) { (void)tag; return 0; }
 int32_t t3_shell_test_unseen(void) { return 0; }
+
+int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *url, uint64_t len) { (void)tab; (void)url; (void)len; return 0; }
+int32_t t3_shell_preview_do(uint64_t tab, uint32_t what, uint32_t n) { (void)tab; (void)what; (void)n; return 0; }
+void t3_shell_preview_place(uint64_t tab, float x, float y, float w, float h) { (void)tab; (void)x; (void)y; (void)w; (void)h; }
+uint64_t t3_shell_preview_focused(void) { return 0; }
+void t3_shell_preview_focus(uint64_t tab) { (void)tab; }
+int32_t t3_shell_preview_returned(void) { return 0; }
+uint64_t t3_shell_preview_take(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
+void t3_shell_preview_clear(void) {}
+int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const uint8_t *code, uint64_t len) { (void)tab; (void)ask; (void)among; (void)code; (void)len; return 0; }
+int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, uint64_t len) { (void)tab; (void)ask; (void)path; (void)len; return 0; }
