@@ -6,7 +6,7 @@ fn Desk.named(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails
     let me = d.me()?
     let .Some(id) = input.str_at("threadId") else { return me }
     let thread = d.thread(id)?
-    if thread.is_null() { fail wrong("thread_not_found", "The thread was not found.") }
+    if thread.is_null() { fail d.not_here(id, "The thread was not found.")? }
     thread
 }
 
@@ -14,7 +14,7 @@ fn Desk.named(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails
 fn Desk.changeable(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
     let me = d.at_work()?
     let thread = d.thread(id)?
-    if thread.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    if thread.is_null() { fail d.not_here(id, "Thread $id was not found.")? }
     t3.orch.check_target(d.db, me, id) catch {
         t3.orch.Denied { code, message } => fail wrong(code, message)
         e => fail wrong("orchestration_error", "The database could not be read.")
@@ -97,7 +97,8 @@ fn sent_text(event: t3.orch.J) -> t3.orch.J { event.copy_at("payload") ?? event.
 
 /// What a wait found: the run that answers, whether that settles it, and the last run of the work
 /// it gave out.
-struct Found { run: t3.orch.J, done: bool, result: t3.orch.J }
+/// `questions` ends the wait too: a linked machine learns that a question came or went.
+struct Found { run: t3.orch.J, done: bool, result: t3.orch.J, questions: Option<Vec<str>> = .None }
 
 /// The run to wait for. A run cut short by a restart goes on in another, and a message taken out
 /// of the queue in the run that got it.
@@ -116,18 +117,28 @@ fn awaited(d: Desk, id: str, name: str) -> t3.orch.J needs { sqlite.Raw } fails 
     run
 }
 
+/// Whether a run that ended is about to go on in another: after a restart, or once more because no
+/// provider took its prompt.
+fn Desk.goes_on_soon(d: Desk, run: str) -> bool needs { sqlite.Raw } fails { Failure } {
+    t3.orch.is_continued_soon(d.db, run) catch { e => fail unreadable(e) }
+}
+
 /// A run and those that its own tasks woke, until nothing of it is open.
 fn work_settled(d: Desk, id: str, run: t3.orch.J) -> Option<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
     let counted: Vec<str> = [run.str_or("id", "")]
     let last = run.clone()
     for later in d.records("runs", id, "ordinal > ?2", [.Int(run.int_at("ordinal") ?? 0)])? {
         let message = d.record("messages", id, "message_id = ?2", [.Text(later.str_or("userMessageId", ""))])?
-        let of = (message.copy_at("delegatedCompletion") ?? t3.orch.J.Null).str_or("parentRunId", "")
+        // Woken by one of them, or going on for one that was cut.
+        let of = later.str_at("restartContinuationOfRunId") ?? (message.copy_at("delegatedCompletion") ?? t3.orch.J.Null).str_or("parentRunId", "")
         if of.is_empty() || !counted.contains(of) { continue }
         counted.push(later.str_or("id", ""))
         if !is_over(later.str_or("status", "")) { return .None }
         last = later.clone()
     }
+    if d.goes_on_soon(last.str_or("id", ""))? { return .None }
+    let asked = t3.orch.await_answers(d.db, id) catch { e => fail unreadable(e) }
+    if asked.any({ r => counted.contains(r.str_or("id", "")) }) { return .None }
     for name in counted {
         if d.records("subagents", id, "run_id = ?2 AND origin = 'app_owned' AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')", [.Text(name.clone())])?.len() > 0 { return .None }
     }
@@ -135,12 +146,24 @@ fn work_settled(d: Desk, id: str, run: t3.orch.J) -> Option<t3.orch.J> needs { s
 }
 
 fn look(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
+    let found = look_at(d, id, name, whole)?
+    if found.run.is_null() { return found }
+    if news_of(d, id)? is .Some(ids) { Found { run: found.run, done: true, result: .Null, questions: .Some(ids.clone()) } } else { found }
+}
+
+fn look_at(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
     let run = awaited(d, id, name)?
     if run.is_null() { return Found { run, done: true, result: .Null } }
-    if !is_over(run.str_or("status", "")) { return Found { run, done: false, result: .Null } }
+    if !is_over(run.str_or("status", "")) || d.goes_on_soon(run.str_or("id", ""))? { return Found { run, done: false, result: .Null } }
     if !whole { return Found { run, done: true, result: .Null } }
     let end = if name.is_empty() { t3.orch.child_end(d.db, id) catch { e => fail unreadable(e) } } else { work_settled(d, id, run)? }
     if end is .Some(last) { Found { run, done: true, result: last.clone() } } else { Found { run, done: false, result: .Null } }
+}
+
+fn wait_time(ms: i64) -> i64 fails { Failure } {
+    if ms > LONGEST_WAIT_MS { fail wrong("invalid_request", "timeoutMs ($ms) exceeds the $LONGEST_WAIT_MS ms maximum for t3_thread_wait. Pass timeoutMs <= $LONGEST_WAIT_MS (default $WAIT_MS) and call again on timeout.") }
+    if ms < 1 { fail wrong("invalid_request", "timeoutMs ($ms) must be between 1 and $LONGEST_WAIT_MS ms for t3_thread_wait (default $WAIT_MS).") }
+    ms
 }
 
 /// `t3_thread_wait`.
@@ -148,10 +171,11 @@ fn thread_wait(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.s
     let _ = d.me()?
     let id = input.str_or("threadId", "")
     let thread = d.thread(id)?
-    if thread.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    if thread.is_null() { fail d.not_here(id, "Thread $id was not found.")? }
     let ms = input.int_at("timeoutMs") ?? WAIT_MS
-    if ms > LONGEST_WAIT_MS { fail wrong("invalid_request", "timeoutMs ($ms) exceeds the $LONGEST_WAIT_MS ms maximum for t3_thread_wait. Pass timeoutMs <= $LONGEST_WAIT_MS (default $WAIT_MS) and call again on timeout.") }
-    if ms < 1 { fail wrong("invalid_request", "timeoutMs ($ms) must be between 1 and $LONGEST_WAIT_MS ms for t3_thread_wait (default $WAIT_MS).") }
+    // An older machine asks for more, and would take a refusal as the end.
+    if d.caller.link is .Some(_) { ms = std.num.min(std.num.max(ms, 1i64), LONGEST_WAIT_MS) }
+    let _ = wait_time(ms)?
     let name = input.str_or("runId", "")
     if !name.is_empty() && d.record("runs", id, "run_id = ?2", [.Text(name.clone())])?.is_null() { fail wrong("run_not_found", "Run $name does not belong to thread $id.") }
     let whole = input.is_true("untilDelegatedWorkSettled")
@@ -161,14 +185,29 @@ fn thread_wait(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.s
     if name.is_empty() && !whole { name = found.run.str_or("id", "") }
     if !found.done {
         let until = d.begin_wait(ms)
+        // A machine that is told its time is up asks again at once. This makes it pause.
+        if until == 0 && d.caller.link is .Some(_) { fail wrong("orchestration_error", "Too many calls wait on this machine now. Try again in a moment.") }
         let looked: Result<Found, Failure> = .Ok(found.clone())
-        while (if looked is .Ok(f) { !f.done } else { false }) && d.goes_on(until) { looked = try look(d, id, name, whole) }
+        let next_check = t3.config.now_ms() + 1000
+        while (if looked is .Ok(f) { !f.done } else { false }) && d.goes_on(until) {
+            if d.caller.link is .Some(link) {
+                let now = t3.config.now_ms()
+                if !d.visible_project(thread.str_or("projectId", "")) || (now >= next_check && !t3.auth.is_live_link(d.db, link.session, now)) {
+                    // This may be a temporary database error. Re-authenticate on the next call.
+                    looked = .Err(wrong("orchestration_error", "The linked environment can no longer read this thread."))
+                    break
+                }
+                if now >= next_check { next_check = now + 1000 }
+            }
+            looked = try look(d, id, name, whole)
+        }
         d.end_wait(until)
         found = looked?
     }
     let status = state_of_wait(found.run)
     let out = t3.orch.obj([("threadId", .Str(id.clone())), ("runId", found.run.copy_at("id") ?? .Null), ("status", .Str(status.clone())), ("timedOut", .Bool(!found.done))])
     if !found.done && status != "waiting" && wakes_me(d, id)? { out.set("next", .Str(NEXT)) }
+    if found.questions is .Some(ids) { out.set("pendingQuestionRequestIds", .Arr(ids.map({ q => t3.orch.J.Str(q.clone()) }))) }
     if !found.result.is_null() { out.set("resultRun", t3.orch.obj([("runId", found.result.copy_at("id") ?? .Null), ("status", .Str(state_of_wait(found.result)))])) }
     out
 }

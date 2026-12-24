@@ -1,0 +1,394 @@
+/// The Git work of a thread as one bundle, for a move to another machine: the commits no remote has,
+/// and the files as they are, saved as a commit on top. Packing leaves the checkout, its index and its
+/// branches as they were. Unpacking makes a new worktree, moves a branch only forward, and takes
+/// everything back when a step fails. No hook runs on what another machine sent.
+namespace t3.tools
+
+const PARCEL_LIMIT: u64 = 52_428_800
+const GIT_SECONDS: u64 = 900
+/// The branches that carry the work of subagents which had a checkout of their own.
+const MOVED_BRANCHES: str = "t3code/moved/"
+const MOST_EXTRAS: u64 = 500
+const AUTHOR: Vec<str> = ["GIT_AUTHOR_NAME=T3 Code", "GIT_AUTHOR_EMAIL=t3code@users.noreply.github.com", "GIT_COMMITTER_NAME=T3 Code", "GIT_COMMITTER_EMAIL=t3code@users.noreply.github.com"]
+
+/// Work of another checkout or branch in the same bundle. Without `commit` it has nothing to carry, or
+/// `left` says why it stays behind. `pushed`: where the other machine finds it on the remote.
+@derive(Eq, Show)
+struct Extra { branch: str, cwd: str = "", commit: str = "", pushed: str = "", left: str = "", uncommitted: bool = false, staged: bool = false, lfs: bool = false }
+
+@derive(Eq, Show)
+struct Parcel { path: str, size: u64, branch: Option<str>, tip: str, snapshot: str, lfs: bool, extras: Vec<Extra> }
+
+/// A checkout and how to run Git in it without any hook.
+struct Checkout { git: t3.vcs.Git, root: str, quiet: Vec<str> }
+
+/// The files of a checkout as commits: the working tree, and what was staged if that differs.
+struct Shot { commit: str, staged: str, tree: str, uncommitted: bool }
+
+fn Checkout.run(c: Checkout, args: Vec<str>, env: Vec<str> = [], input: Option<str> = .None) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs } {
+    let all = c.quiet.clone()
+    all.append_cloned(args)
+    c.git.run(t3.vcs.Ask { op: "ThreadMove", cwd: c.root.clone(), args: all, env: env.clone(), input: input.clone(), limit: 268_435_456, seconds: GIT_SECONDS })
+}
+fn Checkout.ok(c: Checkout, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } { c.run(args).ok() }
+fn Checkout.word(c: Checkout, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } { let r = c.run(args); if r.ok() { t3.vcs.own(r.out.trim()) } else { "" } }
+
+/// Runs Git and gives what it printed, or says which step failed.
+fn Checkout.must(c: Checkout, step: str, args: Vec<str>, env: Vec<str> = [], input: Option<str> = .None) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let r = c.run(args, env, input)
+    if !r.ok() || r.cut {
+        let why = t3.vcs.own(std.text.splitn(r.err.trim(), "\n", 2)[0])
+        fail wrong("refused", if why.is_empty() || r.cut { "git $step failed." } else { "git $step failed: ${first_characters(why, 300).0}" })
+    }
+    r.out
+}
+
+/// Opens the checkout a folder is in. Hooks can also be set up by name in Git's settings.
+fn open_checkout(git: t3.vcs.Git, cwd: str) -> Option<Checkout> needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let c = Checkout { git: git.clone(), root: cwd.clone(), quiet: ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false"] }
+    let place = git.place(cwd) ?? return .None
+    c.root = place.root.clone()
+    for event in ["post-checkout", "reference-transaction", "post-merge", "post-rewrite", "post-index-change"] { c.quiet.push("-c"); c.quiet.push("hook.$event.enabled=false") }
+    let listed = c.run(["config", "--null", "--get-regexp", "^hook\\..+\\.(command|event|enabled)$"])
+    if !listed.ok() && !(listed.code == 1 && listed.out.is_empty()) { fail wrong("refused", "Could not read Git hook configuration.") }
+    let known: Vec<str> = []
+    for entry in std.text.split(listed.out, "\0") {
+        let key = std.text.splitn(entry, "\n", 2)[0]
+        let parts = std.text.split(key, ".")
+        if parts.len() < 3 { continue }
+        let name = std.text.join(parts.slice(1, parts.len() - 1), ".")
+        if name.contains("=") { fail wrong("refused", "Could not read Git hook configuration.") }
+        if !known.contains(name) { c.quiet.push("-c"); c.quiet.push("hook.$name.enabled=false"); known.push(name) }
+    }
+    .Some(c)
+}
+
+/// Submodules named in a tree, with their commit.
+fn gitlinks(c: Checkout, tree: str) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let out: Vec<(str, str)> = []
+    for entry in std.text.split(c.must("ls-tree", ["ls-tree", "-r", "-z", "--full-tree", tree.clone()])?, "\0") {
+        if !entry.starts_with("160000 ") { continue }
+        let halves = std.text.splitn(entry, "\t", 2)
+        if halves.len() == 2 { out.push((t3.vcs.own(halves[1]), t3.vcs.own(std.text.split(halves[0], " ")[2]))) }
+    }
+    out
+}
+
+/// Whether anything was changed in a repository, looking only.
+fn is_changed(c: Checkout) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let r = c.run(["--no-optional-locks", "-c", "status.showStash=false", "status", "--porcelain=v2", "-z", "--ignore-submodules=none", "--untracked-files=normal"])
+    !r.ok() || !r.out.is_empty()
+}
+
+/// A move carries the commit a submodule is at and nothing in it, so that commit must be on a remote.
+fn check_submodules(c: Checkout, tree: str) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    for (path, commit) in gitlinks(c, tree)? {
+        let folder = std.path.join(c.root, path)
+        if !((try std.sys.Fs.exists(std.path.join(folder, ".git"))).ok() ?? false) { continue }
+        let sub = open_checkout(c.git, folder)? ?? continue
+        if is_changed(sub) { fail wrong("refused", "Submodule $path has uncommitted changes. Commit and push them in the submodule, then move again.") }
+        let unpushed = sub.run(["rev-list", "-n", "1", "HEAD", "--not", "--remotes"])
+        if !unpushed.ok() || !unpushed.out.trim().is_empty() { fail wrong("refused", "Submodule $path is at commit ${first_characters(commit, 12).0}, which is not on any remote tracking branch. Push the submodule commits (or fetch/unshallow its remote branches), then move again.") }
+    }
+}
+
+/// Saves the files as they are, in an index of its own. Ignored files stay out unless the index has them.
+/// `apart`: the commit gets the staged version as its parent, because nobody restores an index from it.
+fn take_shot(c: Checkout, tip: str, name: str, message: str, apart: bool) -> Shot needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let dir = c.must("rev-parse", ["rev-parse", "--absolute-git-dir"])?
+    let index = std.path.join(t3.vcs.own(dir.trim()), "t3-handoff-index-$name")
+    defer t3.vcs.drop_index(index)
+    let env = AUTHOR.clone()
+    env.push("GIT_INDEX_FILE=$index")
+    let old = std.path.join(t3.vcs.own(dir.trim()), "index")
+    let has_index = (try std.sys.Fs.exists(old)).ok() ?? false
+    let _ = try std.sys.Fs.remove(index)
+    if has_index && (try std.sys.Fs.copy_file(old, index)).is_err() { fail wrong("refused", "git index failed.") }
+    let torn: Vec<str> = []
+    for entry in std.text.split(c.must("ls-files", ["ls-files", "-z", "--unmerged", "--full-name"], env)?, "\0") {
+        let halves = std.text.splitn(entry, "\t", 2)
+        if halves.len() == 2 { if !torn.any({ t => t == halves[1] }) { torn.push(t3.vcs.own(halves[1])) } }
+    }
+    if !torn.is_empty() { fail wrong("refused", "Resolve the merge conflicts in ${std.text.join(torn, ", ")}, then move again.") }
+    let forced = std.text.split(c.must("ls-files", ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard", "--full-name"], env)?, "\0")
+    let tip_tree = t3.vcs.own(c.must("rev-parse", ["rev-parse", "$tip^{tree}"])?.trim())
+    let index_tree = tip_tree.clone()
+    if has_index { index_tree = t3.vcs.own(c.must("write-tree", ["write-tree"], env)?.trim()) }
+    // Reading every file again is slower than trusting the copied index, but never misses an edit.
+    let _ = try std.sys.Fs.remove(index)
+    let _ = c.must("read-tree", ["read-tree", tip.clone()], env)?
+    let _ = c.must("add", ["-c", "core.safecrlf=false", "add", "--all", "--", ":/"], env)?
+    // Files somebody added although they are ignored. A folder in the place of one would bring all it holds.
+    let there = forced.filter({ f => if f.is_empty() { false } else { match (try std.sys.Fs.stat(std.path.join(c.root, f))) { .Ok(st) => !(st.kind is .Dir), .Err(_) => false } } })
+    if !there.is_empty() {
+        let list = ""
+        for f in there { list.push(f); list.push("\0") }
+        let _ = c.must("add", ["--literal-pathspecs", "-c", "core.safecrlf=false", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"], env, .Some(list))?
+    }
+    let tree = t3.vcs.own(c.must("write-tree", ["write-tree"], env)?.trim())
+    check_submodules(c, tree)?
+    let staged = ""
+    if index_tree != tip_tree && !(apart && index_tree == tree) { staged = t3.vcs.own(c.must("commit-tree", ["commit-tree", index_tree.clone(), "-p", tip.clone(), "-m", "T3 Code handoff index"], env)?.trim()) }
+    let uncommitted = tree != tip_tree || !staged.is_empty()
+    if apart && !uncommitted { return Shot { commit: tip.clone(), staged, tree, uncommitted } }
+    let parent = if apart && !staged.is_empty() { staged.clone() } else { tip.clone() }
+    let commit = t3.vcs.own(c.must("commit-tree", ["commit-tree", tree.clone(), "-p", parent, "-m", message.clone()], env)?.trim())
+    Shot { commit, staged, tree, uncommitted }
+}
+
+const POINTER_OF: str = "^version https://(git-lfs[.]github[.]com|hawser[.]github[.]com)/spec/v1"
+
+/// Whether files of these commits are Git LFS pointers. The files themselves come from the remote, so
+/// pointers that no remote has yet cannot move.
+fn check_lfs(c: Checkout, commits: Vec<str>, remote: str) -> bool needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let uses = false
+    for commit in commits { uses = uses || c.ok(["grep", "-q", "filter=lfs", commit.clone(), "--", ":(glob)**/.gitattributes"]) }
+    if !uses { return false }
+    let args: Vec<str> = ["rev-list", "--objects", "--no-object-names"]
+    args.append_cloned(commits)
+    if !remote.is_empty() { args.push("--not"); args.push("--remotes=$remote") }
+    let new = c.must("rev-list", args)?
+    let small: Vec<str> = []
+    for line in std.text.split(c.must("cat-file", ["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectname)"], [], .Some(new))?, "\n") {
+        let parts = std.text.split(line, " ")
+        if parts.len() == 3 && parts[0] == "blob" && ((try std.text.parse_u64(parts[1])).ok() ?? 1024) < 1024 { small.push(t3.vcs.own(parts[2])) }
+    }
+    let at: u64 = 0
+    while at < small.len() {
+        let to = std.num.min(at + 250, small.len())
+        let ask: Vec<str> = ["grep", "-q", "--extended-regexp", "-e", POINTER_OF]
+        ask.append_cloned(small.slice(at, to))
+        ask.push("--")
+        let r = c.run(ask)
+        if r.ok() { fail wrong("refused", "Git LFS files changed here are not on the remote yet. Commit and push them, then move again.") }
+        if r.code != 1 { fail wrong("refused", "The checkout could not be checked for Git LFS files.") }
+        at = to
+    }
+    true
+}
+
+/// What another checkout adds to the bundle: nothing when the remote or the thread's own work has it.
+fn pack_extra(main: Checkout, snapshot: str, remote: str, asked: Extra, name: str) -> Extra needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let out = asked.clone()
+    if asked.cwd.is_empty() {
+        out.commit = main.word(["rev-parse", "--verify", "--quiet", "refs/heads/${asked.branch}"])
+        if out.commit.is_empty() { out.left = "The branch no longer exists here." } else { out.lfs = check_lfs(main, [out.commit.clone()], remote)? }
+        return out
+    }
+    if !has_commit(main.git, asked.cwd, "HEAD") { out.left = "The checkout is no longer available."; return out }
+    let c = open_checkout(main.git, asked.cwd)? ?? return out
+    if c.root == main.root { return out }
+    let (mine, theirs) = (main.git.place(main.root), main.git.place(c.root))
+    if mine is .Some(m) && theirs is .Some(t) && m.common_dir != t.common_dir { out.left = "It is a checkout of another repository."; return out }
+    let tip = t3.vcs.own(c.must("rev-parse", ["rev-parse", "HEAD"])?.trim())
+    let shot = take_shot(c, tip, name, "Uncommitted work when its thread moved", true)?
+    if !shot.uncommitted {
+        if main.ok(["merge-base", "--is-ancestor", shot.commit.clone(), snapshot.clone()]) { return out }
+        if !remote.is_empty() && main.must("rev-list", ["rev-list", "-n", "1", shot.commit.clone(), "--not", "--remotes=$remote"])?.trim().is_empty() { out.pushed = shot.commit.clone(); return out }
+    }
+    out.lfs = check_lfs(c, [shot.commit.clone()], remote)?
+    out.uncommitted = shot.uncommitted
+    out.staged = !shot.staged.is_empty()
+    out.commit = shot.commit.clone()
+    out
+}
+
+fn move_ref(id: str, name: str) -> str { "refs/t3code/handoff/$id/$name" }
+
+/// Writes the bundle and gives its size. Its refs exist only meanwhile.
+fn write_bundle(c: Checkout, id: str, to: str, shot: Shot, remote: str, extras: Vec<Extra>) -> u64 needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let refs: Vec<(str, str)> = [(move_ref(id, "snapshot"), shot.commit.clone())]
+    if !shot.staged.is_empty() { refs.push((move_ref(id, "index"), shot.staged.clone())) }
+    // One commit on top of all extras also names those that were pushed since, which Git leaves out else.
+    let args: Vec<str> = ["commit-tree", shot.tree.clone()]
+    for e in extras { if !e.commit.is_empty() && !args.contains(e.commit) { args.push("-p"); args.push(e.commit.clone()) } }
+    if args.len() > 2 {
+        args.push("-m")
+        args.push("T3 Code handoff branches $id")
+        refs.push((move_ref(id, "branches"), t3.vcs.own(c.must("commit-tree", args, AUTHOR)?.trim())))
+    }
+    let made: Result<str, Failure> = try {
+        let bundle: Vec<str> = ["bundle", "create", "--quiet", to.clone()]
+        for (name, commit) in refs { let _ = c.must("update-ref", ["update-ref", name.clone(), commit.clone()])?; bundle.push(name.clone()) }
+        if !remote.is_empty() { bundle.push("--not"); bundle.push("--remotes=$remote") }
+        c.must("bundle", bundle)?
+    }
+    for (name, _) in refs { let _ = c.run(["update-ref", "-d", name.clone()]) }
+    let _ = made?
+    let st = std.sys.Fs.stat(to) catch { _ => fail wrong("refused", "The bundle was not written.") }
+    st.len
+}
+
+/// The remote that the other machine most likely has: `origin`, else the branch's own.
+fn base_remote(c: Checkout, branch: Option<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let names = ["origin", if branch is .Some(b) { c.word(["config", "--get", "branch.$b.remote"]) } else { "" }]
+    for n in names { if !n.is_empty() && !n.starts_with("-") && c.ok(["remote", "get-url", n.clone()]) { return n.clone() } }
+    ""
+}
+
+/// Packs the checkout at `cwd` into the bundle `to`. `beside` are other repositories the thread works in,
+/// with their names, which must have nothing that would stay behind.
+fn pack_checkout(git: t3.vcs.Git, cwd: str, id: str, to: str, beside: Vec<(str, str)>, asked: Vec<Extra>) -> Parcel needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    if !has_commit(git, cwd, "HEAD") { fail wrong("refused", "$cwd is not a git checkout with a commit.") }
+    let c = open_checkout(git, cwd)? ?? fail wrong("refused", "$cwd is not a git checkout with a commit.")
+    let tip = t3.vcs.own(c.must("rev-parse", ["rev-parse", "HEAD"])?.trim())
+    for (folder, name) in beside {
+        let other = open_checkout(git, folder)? ?? continue
+        if other.root != c.root && is_changed(other) { fail wrong("refused", "Tracked repository $name has uncommitted changes that a move would leave behind. Commit and push them there, then move again.") }
+    }
+    let head = c.word(["symbolic-ref", "--quiet", "HEAD"])
+    let branch: Option<str> = if head.starts_with("refs/heads/") { .Some(t3.vcs.own(head["refs/heads/".len()..])) } else { .None }
+    let shot = take_shot(c, tip, id, "T3 Code handoff $id", false)?
+    let remote = base_remote(c, branch)
+    let commits: Vec<str> = [shot.commit.clone()]
+    if !shot.staged.is_empty() { commits.push(shot.staged.clone()) }
+    let lfs = check_lfs(c, commits, remote)?
+    let extras: Vec<Extra> = []
+    let carried: u64 = 0
+    for (i, e) in numbered(asked) {
+        let out = e.clone()
+        // One that cannot travel stays behind with its reason; the thread still moves.
+        if carried >= MOST_EXTRAS { out.left = "A move carries at most $MOST_EXTRAS subagent branches." } else { match (try pack_extra(c, shot.commit, remote, e, "$id-$i")) { .Ok(x) => out = x.clone(), .Err(why) => out.left = first_characters(why.message, 512).0 } }
+        if !out.commit.is_empty() { carried += 1 }
+        extras.push(out)
+    }
+    let size = write_bundle(c, id, to, shot, remote, extras)?
+    if size > PARCEL_LIMIT && carried > 0 {
+        // The thread's own work moves even when that of its subagents does not fit beside it.
+        extras = extras.map({ e => if e.commit.is_empty() { e.clone() } else { Extra { branch: e.branch.clone(), cwd: e.cwd.clone(), left: "It did not fit in the move beside the thread's own work." } } })
+        size = write_bundle(c, id, to, shot, remote, extras)?
+    }
+    if size > PARCEL_LIMIT { fail wrong("refused", "The unpushed work is ${(size + 1_048_575) / 1_048_576} MiB, over the ${PARCEL_LIMIT / 1_048_576} MiB a handoff carries. Push the branch, then hand off again.") }
+    Parcel { path: to.clone(), size, branch, tip, snapshot: shot.commit.clone(), lfs, extras }
+}
+
+fn numbered(all: Vec<Extra>) -> Vec<(u64, Extra)> {
+    let out: Vec<(u64, Extra)> = []
+    for e in all { out.push((out.len(), e.clone())) }
+    out
+}
+
+/// What to unpack, and where. `trusted`: the sender may do everything here anyway, so submodules may come
+/// from wherever it says.
+struct Unpacking { root: str, worktree: str, id: str, bundle: str, branch: Option<str>, tip: str, snapshot: str, extras: Vec<(str, str)>, submodules: bool = true, trusted: bool = true }
+
+/// A worktree made from a bundle, and what takes it back out: refs as (name, commit now, commit before).
+struct Unpacked { branch: Option<str>, worktree: str, root: str, refs: Vec<(str, str, str)> }
+
+fn is_commit_name(text: str) -> bool { (text.len() == 40 || text.len() == 64) && !std.bytes.of_str(text).any({ b => !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) }) }
+/// The name of a move becomes part of refs and folders.
+fn is_move_name(text: str) -> bool { !text.is_empty() && text.len() <= 128 && !std.bytes.of_str(text).any({ b => !(std.text.is_ascii_alnum(b) || b == '-' || b == '_') }) }
+
+/// The branches that some worktree has checked out.
+fn is_checked_out(c: Checkout, name: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let r = c.run(["worktree", "list", "--porcelain", "-z"])
+    !r.ok() || std.text.split(r.out, "\0").any({ f => f == "branch refs/heads/$name" })
+}
+
+fn unpack(git: t3.vcs.Git, u: Unpacking) -> Unpacked needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    if !is_move_name(u.id) || !is_commit_name(u.tip) || !is_commit_name(u.snapshot) || u.extras.any({ e => !is_commit_name(e.1) }) { fail wrong("refused", "The move is not described in a way this version understands.") }
+    let c = open_checkout(git, u.root)? ?? fail wrong("refused", "${u.root} is not a git checkout with a commit.")
+    let done = Unpacked { branch: u.branch.clone(), worktree: "", root: c.root.clone(), refs: [] }
+    let tried: Result<(), Failure> = try unpack_steps(c, u, mut done)
+    for name in ["snapshot", "index", "branches"] { let _ = c.run(["update-ref", "-d", move_ref(u.id, name)]) }
+    if tried is .Err(e) { take_back(git, done); fail e.clone() }
+    done
+}
+
+/// Undoes [[unpack]]. A branch that moved on since, or that a checkout claimed, stays.
+fn take_back(git: t3.vcs.Git, done: Unpacked) needs { std.sys.Process, std.sys.Fs } {
+    let c = ((try open_checkout(git, done.root)).ok() ?? .None) ?? return
+    if !done.worktree.is_empty() { let _ = c.run(["worktree", "remove", "--force", done.worktree.clone()]) }
+    for (name, now, before) in done.refs {
+        if is_checked_out(c, t3.vcs.own(name["refs/heads/".len()..])) { continue }
+        let _ = if before.is_empty() { c.run(["update-ref", "-d", name.clone(), now.clone()]) } else { c.run(["update-ref", name.clone(), before.clone(), now.clone()]) }
+    }
+}
+
+const LACKS_BASE: str = "This checkout lacks the commits the handoff builds on, even after fetching. Push the branch where it came from, then hand off again."
+
+/// Makes sure the commits a bundle builds on are here, asking the remotes for them if not.
+fn have_base(c: Checkout, bundle: str, branch: Option<str>) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let holds: Vec<str> = ["bundle", "verify", "--quiet", bundle.clone()]
+    if c.ok(holds) { return }
+    let all = std.text.split(c.word(["remote"]), "\n").filter({ n => !n.is_empty() && !n.starts_with("-") })
+    let order: Vec<str> = []
+    for n in [if branch is .Some(b) { c.word(["config", "--get", "branch.$b.remote"]) } else { "" }, "origin"] { if all.contains(n) && !order.contains(n) { order.push(n.clone()) } }
+    for n in all { if !order.contains(n) { order.push(n.clone()) } }
+    for n in order {
+        let _ = c.run(["fetch", "--quiet", "--no-recurse-submodules", n.clone()])
+        if c.ok(holds) { return }
+    }
+    fail wrong("refused", LACKS_BASE)
+}
+
+/// Whether `commit` was made on exactly the commits `on`.
+fn sits_on(c: Checkout, commit: str, on: str) -> bool needs { std.sys.Process, std.sys.Fs } { c.word(["rev-list", "--parents", "-n", "1", commit.clone()]) == "$commit $on" }
+
+fn unpack_steps(c: Checkout, u: Unpacking, mut done: Unpacked) needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    have_base(c, u.bundle, u.branch)?
+    let (snapshot, index, branches) = (move_ref(u.id, "snapshot"), move_ref(u.id, "index"), move_ref(u.id, "branches"))
+    let has_index = !c.word(["bundle", "list-heads", u.bundle.clone(), index.clone()]).is_empty()
+    // Forced: a try that was cut off may have left the ref behind.
+    let fetch: Vec<str> = ["fetch", "--quiet", "--no-tags", "--no-recurse-submodules", u.bundle.clone(), "+$snapshot:$snapshot"]
+    if has_index { fetch.push("+$index:$index") }
+    if !u.extras.is_empty() { fetch.push("+$branches:$branches") }
+    let _ = c.must("fetch", fetch)?
+    if c.word(["rev-parse", snapshot.clone()]) != u.snapshot { fail wrong("refused", "The bundle does not hold the snapshot it was sent with.") }
+    if !sits_on(c, u.snapshot, u.tip) { fail wrong("refused", "The snapshot was not made on the commit it was sent with.") }
+    let staged = if has_index { c.word(["rev-parse", index.clone()]) } else { "" }
+    if has_index && !sits_on(c, staged, u.tip) { fail wrong("refused", "The staged changes were not made on the commit they were sent with.") }
+    if !u.extras.is_empty() {
+        let sent = std.text.split(c.word(["rev-list", "--parents", "-n", "1", branches.clone()]), " ")
+        for (name, commit) in u.extras { if !sent.slice(1, sent.len()).any({ s => s == commit }) || !name.starts_with(MOVED_BRANCHES) || !c.ok(["check-ref-format", "refs/heads/$name"]) { fail wrong("refused", "The bundle does not hold the subagent work it was sent with.") } }
+    }
+    if u.branch is .Some(b) { if b.starts_with("-") || !c.ok(["check-ref-format", "refs/heads/$b"]) { fail wrong("refused", "The moved branch has a name that Git does not accept.") } }
+    let links = gitlinks(c, u.snapshot)?
+    let modules = !links.is_empty() && u.submodules && (u.trusted || same_modules(c, u.snapshot))
+    if !links.is_empty() && !modules {
+        let before = gitlinks(c, u.tip)?
+        for (path, commit) in links { if !before.any({ b => b.0 == path && b.1 == commit }) { fail wrong("refused", if u.submodules { "Submodule $path was added or its URL changed, which requires a full-access link." } else { "This move changes submodule $path, but worktree submodules are set to Skip here. Enable submodules in project settings, then move again." }) } }
+    }
+    let moving = u.extras.clone()
+    if u.branch is .Some(b) { moving.push((b.clone(), u.tip.clone())) }
+    for (name, commit) in moving {
+        let full = "refs/heads/$name"
+        let before = c.word(["rev-parse", "--verify", "--quiet", full.clone()])
+        if is_checked_out(c, name) {
+            // The branch stays with the checkout that has it, and the moved work arrives beside it.
+            if done.branch is .Some(own) && own == name { done.branch = .None; continue }
+            if before == commit { continue }
+            fail wrong("refused", "$name is checked out in another worktree here and differs. Switch that checkout off it, then hand off again.")
+        }
+        if before == commit { continue }
+        if !before.is_empty() && !c.ok(["merge-base", "--is-ancestor", before.clone(), commit.clone()]) { fail wrong("refused", "$name here has commits the handed-off work lacks. Reconcile the branches, then hand off again.") }
+        let _ = c.must("update-ref", ["update-ref", full.clone(), commit.clone(), before.clone()])?
+        done.refs.push((full, commit.clone(), before))
+    }
+    if (try std.sys.Fs.exists(u.worktree)).ok() ?? true { fail wrong("refused", "A checkout already sits where this one would go.") }
+    done.worktree = u.worktree.clone()
+    let add: Vec<str> = ["worktree", "add", "--quiet", "--no-checkout"]
+    if done.branch is .Some(b) { add.push(u.worktree.clone()); add.push(b.clone()) } else { add.push("--detach"); add.push(u.worktree.clone()); add.push(u.tip.clone()) }
+    let _ = c.must("worktree", add)?
+    // Before any file is there: Git's filters could name one of them.
+    if !u.trusted && !t3.vcs.mark_sent(u.worktree) { fail wrong("refused", "git worktree failed.") }
+    // Settings may hold for this worktree alone, so its hooks are looked up again.
+    let w = open_checkout(c.git, u.worktree)? ?? fail wrong("refused", "git worktree failed.")
+    if w.word(["rev-parse", "HEAD"]) != u.tip { fail wrong("refused", "The branch moved while the handed-off work was being checked out.") }
+    // Git LFS files arrive as pointers: nothing is fetched from an address that the sent files name.
+    for off in ["filter.lfs.smudge=", "filter.lfs.process=", "filter.lfs.required=false"] { w.quiet.push("-c"); w.quiet.push(off.clone()) }
+    let skip: Vec<str> = ["GIT_LFS_SKIP_SMUDGE=1"]
+    let empty = w.must("ls-tree", ["ls-tree", "-z", "--name-only", u.snapshot.clone()])?.is_empty()
+    if !empty { let _ = w.must("checkout", ["checkout", "--quiet", "--no-overlay", "--ignore-skip-worktree-bits", u.snapshot.clone(), "--", "."], skip)? }
+    // While the index still holds the moved commits of the submodules.
+    if modules { let _ = w.must("submodule", ["submodule", "--quiet", "update", "--init", "--recursive"], skip)? }
+    let reset: Vec<str> = if empty { ["-c", "core.sparseCheckout=false"] } else { [] }
+    reset.append_cloned(["reset", "--quiet", if staged.is_empty() { u.tip.clone() } else { staged }, "--", "."])
+    let _ = w.must("reset", reset, skip)?
+}
+
+/// Whether the submodules sent come from where the ones here do.
+fn same_modules(c: Checkout, snapshot: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let here = c.word(["rev-parse", "--verify", "--quiet", "HEAD:.gitmodules"])
+    !here.is_empty() && here == c.word(["rev-parse", "--verify", "--quiet", "$snapshot:.gitmodules"])
+}

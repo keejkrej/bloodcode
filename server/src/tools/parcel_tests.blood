@@ -1,0 +1,179 @@
+/// Packs and unpacks the work of real repositories in a temporary folder.
+namespace t3.tools
+
+/// Two clones of one repository, as two machines have them: `near` has work, `far` does not.
+struct Clones { home: str, near: str, far: str, git: t3.vcs.Git }
+
+fn sh(g: t3.vcs.Git, cwd: str, line: str, hooks: bool = false) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(t3.vcs.Ask { op: "test", cwd: cwd.clone(), args: std.text.split(line, " ").map({ a => t3.vcs.own(a) }), hooks })
+    if r.ok() { t3.vcs.own(r.out.trim()) } else { "failed: ${r.err}" }
+}
+
+fn write(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+fn text_at(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "(none)" }
+
+fn clones(dir: str) -> Clones needs { std.sys.Process, std.sys.Fs } {
+    let home = (try std.sys.Fs.resolve(dir)).ok() ?? dir.clone()
+    let around = t3.provider.Surroundings { vars: [("HOME", home.clone()), ("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_AUTHOR_NAME", "a"), ("GIT_AUTHOR_EMAIL", "a@example.com"), ("GIT_COMMITTER_NAME", "a"), ("GIT_COMMITTER_EMAIL", "a@example.com")], user_home: home.clone(), path: "/opt/homebrew/bin:/usr/bin:/bin" }
+    let g = t3.vcs.new_git(home, around)
+    let _ = sh(g, home, "init -q --bare -b main up.git")
+    let _ = sh(g, home, "clone -q up.git near")
+    let near = "$home/near"
+    write("$near/a.txt", "one\n")
+    write("$near/gone.txt", "gone\n")
+    write("$near/.gitignore", "*.log\nsecret/\n")
+    let _ = sh(g, near, "add .")
+    let _ = sh(g, near, "commit -qm First")
+    let _ = sh(g, "$home/up.git", "fetch -q ../near HEAD:refs/heads/main")
+    let _ = sh(g, near, "fetch -q origin")
+    let _ = sh(g, home, "clone -q up.git far")
+    let _ = sh(g, near, "checkout -q -b topic/x")
+    write("$near/b.txt", "committed\n")
+    let _ = sh(g, near, "add .")
+    let _ = sh(g, near, "commit -qm Second")
+    Clones { far: "$home/far", near, git: g, home }
+}
+
+fn sent(p: Parcel, s: Clones, at: str) -> Unpacking {
+    let extras: Vec<(str, str)> = []
+    for e in p.extras { if !e.commit.is_empty() { extras.push((e.branch.clone(), e.commit.clone())) } }
+    Unpacking { root: s.far.clone(), worktree: "${s.home}/$at", id: "m1", bundle: p.path.clone(), branch: p.branch.clone(), tip: p.tip.clone(), snapshot: p.snapshot.clone(), extras }
+}
+
+fn why_not<T>(r: Result<T, Failure>) -> str { match r { .Ok(_) => "", .Err(e) => e.message.clone() } }
+
+test "work moves with its commits, its staged and its loose files, and leaves nothing behind it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = clones(dir.path())
+        let g = s.git
+        write("${s.near}/a.txt", "staged\n")
+        let _ = sh(g, s.near, "add a.txt")
+        write("${s.near}/a.txt", "staged\nand loose\n")
+        write("${s.near}/new file.txt", "new\n")
+        write("${s.near}/kept.log", "kept\n")
+        let _ = sh(g, s.near, "add -f kept.log")
+        write("${s.near}/other.log", "left\n")
+        let _ = try std.sys.Fs.remove("${s.near}/gone.txt")
+        // A hook must not run on either side.
+        for repo in [s.near.clone(), s.far.clone()] {
+            for name in ["post-checkout", "reference-transaction", "post-index-change"] {
+                let _: Result<(), std.sys.IoError> = try {
+                    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$repo/.git/hooks/$name"), .CreateNew, 0o755)?
+                    defer std.sys.Fs.close_quiet(move fd)
+                    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\ntouch ${s.home}/hooked\n"))?
+                }
+            }
+        }
+        // They work, or the test would show nothing.
+        let _ = sh(g, s.far, "checkout -q -b probe", true)
+        assert text_at("${s.home}/hooked") == ""
+        let _ = try std.sys.Fs.remove("${s.home}/hooked")
+        let _ = sh(g, s.far, "-c core.hooksPath=/dev/null checkout -q main")
+        let _ = sh(g, s.far, "-c core.hooksPath=/dev/null branch -D probe")
+        let before = (sh(g, s.near, "status --porcelain=v2 --branch"), sh(g, s.near, "for-each-ref"), sh(g, s.near, "worktree list"))
+        let _ = try std.sys.Fs.remove("${s.home}/hooked")
+        let p = pack_checkout(g, s.near, "m1", "${s.home}/m1.bundle", [], [])?
+        assert text_at("${s.home}/hooked") == "(none)"
+        assert before == (sh(g, s.near, "status --porcelain=v2 --branch"), sh(g, s.near, "for-each-ref"), sh(g, s.near, "worktree list"))
+        for e in std.sys.Fs.list("${s.near}/.git")? { assert !e.name.contains("handoff") }
+        assert p.branch == .Some("topic/x") && p.tip == sh(g, s.near, "rev-parse HEAD") && !p.lfs && p.size > 100
+        let _ = try std.sys.Fs.remove("${s.home}/hooked")
+        let done = unpack(g, sent(p, s, "moved"))?
+        assert text_at("${s.home}/hooked") == "(none)"
+        let there = "${s.home}/moved"
+        assert done.branch == .Some("topic/x") && sh(g, there, "rev-parse HEAD") == p.tip && sh(g, there, "branch --show-current") == "topic/x"
+        assert sh(g, there, "status --porcelain") == sh(g, s.near, "status --porcelain")
+        assert text_at("$there/a.txt") == "staged\nand loose\n" && sh(g, there, "show :a.txt") == "staged" && text_at("$there/new file.txt") == "new\n"
+        assert text_at("$there/kept.log") == "kept\n" && text_at("$there/other.log") == "(none)" && text_at("$there/gone.txt") == "(none)"
+        assert !sh(g, s.far, "for-each-ref").contains("handoff")
+        // The checkout there was not touched.
+        assert sh(g, s.far, "status --porcelain") == "" && sh(g, s.far, "branch --show-current") == "main"
+        // The same branch again: its checkout keeps it, and the work arrives beside it.
+        let again = unpack(g, sent(p, s, "moved-2"))?
+        assert again.branch is .None && sh(g, "${s.home}/moved-2", "rev-parse HEAD") == p.tip
+        take_back(g, again)
+        assert !((try std.sys.Fs.exists("${s.home}/moved-2")).ok() ?? true)
+        take_back(g, done)
+        assert sh(g, s.far, "for-each-ref refs/heads").contains("refs/heads/main") && !sh(g, s.far, "for-each-ref").contains("topic/x") && sh(g, s.far, "worktree list").split("\n").len() == 1
+    }
+}
+
+test "a move that cannot be unpacked changes nothing, and says why" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = clones(dir.path())
+        let g = s.git
+        assert why_not(try pack_checkout(g, s.home, "m1", "${s.home}/m1.bundle", [], [])) == "${s.home} is not a git checkout with a commit."
+        let p = pack_checkout(g, s.near, "m1", "${s.home}/m1.bundle", [], [])?
+        let good = sent(p, s, "moved")
+        let first = sh(g, s.far, "for-each-ref")
+        let other = sh(g, s.far, "rev-parse HEAD")
+        for (change, why) in [("tip", "The snapshot was not made on the commit it was sent with."), ("snapshot", "The bundle does not hold the snapshot it was sent with."), ("option", "The move is not described in a way this version understands."),
+            ("name", "The move is not described in a way this version understands."), ("branch", "The moved branch has a name that Git does not accept."), ("extra", "The bundle does not hold the subagent work it was sent with."), ("place", "A checkout already sits where this one would go.")] {
+            let bad = sent(p, s, "moved")
+            match change {
+                "tip" => bad.tip = other.clone()
+                "snapshot" => bad.snapshot = p.tip.clone()
+                "option" => bad.tip = "--exec=touch"
+                "name" => bad.id = "../../x"
+                "branch" => bad.branch = .Some("-D")
+                "place" => bad.worktree = s.near.clone()
+                _ => bad.extras = [("main", p.tip.clone())]
+            }
+            let said = why_not(try unpack(g, bad))
+            assert said == why || (change == "extra" && said.starts_with("git fetch failed"))
+            assert sh(g, s.far, "for-each-ref") == first && sh(g, s.far, "worktree list").split("\n").len() == 1 && text_at("${s.near}/a.txt") == "one\n"
+        }
+        // The branch there went its own way.
+        let _ = sh(g, s.far, "branch topic/x")
+        let _ = sh(g, s.far, "checkout -q topic/x")
+        write("${s.far}/theirs.txt", "x")
+        let _ = sh(g, s.far, "add .")
+        let _ = sh(g, s.far, "commit -qm Theirs")
+        let _ = sh(g, s.far, "checkout -q main")
+        assert why_not(try unpack(g, good)) == "topic/x here has commits the handed-off work lacks. Reconcile the branches, then hand off again."
+        // Nothing there has the commit the work builds on.
+        let _ = sh(g, s.home, "init -q -b main empty")
+        let lone = sent(p, s, "lone")
+        lone.root = "${s.home}/empty"
+        assert why_not(try unpack(g, lone)) == LACKS_BASE
+        // A conflict cannot be saved.
+        let _ = sh(g, s.near, "checkout -q -b side HEAD^")
+        write("${s.near}/b.txt", "other\n")
+        let _ = sh(g, s.near, "add .")
+        let _ = sh(g, s.near, "commit -qm Side")
+        let _ = sh(g, s.near, "merge topic/x")
+        assert why_not(try pack_checkout(g, s.near, "m2", "${s.home}/m2.bundle", [], [])) == "Resolve the merge conflicts in b.txt, then move again."
+    }
+}
+
+test "the work of subagents goes along as branches of its own" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let s = clones(dir.path())
+        let g = s.git
+        for name in ["one", "two", "three"] { let _ = sh(g, s.near, "worktree add -q -b sub/$name ../$name") }
+        write("${s.home}/one/one.txt", "staged\n")
+        let _ = sh(g, "${s.home}/one", "add .")
+        write("${s.home}/one/one.txt", "loose\n")
+        write("${s.home}/two/two.txt", "two\n")
+        let _ = sh(g, "${s.home}/two", "add .")
+        let _ = sh(g, "${s.home}/two", "commit -qm Two")
+        let _ = sh(g, "${s.home}/up.git", "fetch -q ../two HEAD:refs/heads/two")
+        let _ = sh(g, s.near, "fetch -q")
+        let asked: Vec<Extra> = []
+        for (i, name) in [("1", "one"), ("2", "two"), ("3", "three"), ("4", "lost")] { asked.push(Extra { branch: "t3code/moved/m1/$i-$name", cwd: "${s.home}/$name" }) }
+        let p = pack_checkout(g, s.near, "m1", "${s.home}/m1.bundle", [("${s.home}/one", "same")], asked) catch { e => { assert e.message.contains("Tracked repository same has uncommitted changes"); pack_checkout(g, s.near, "m1", "${s.home}/m1.bundle", [], asked)? } }
+        let e = p.extras.clone()
+        assert e[0].uncommitted && e[0].staged && !e[0].commit.is_empty() && e[1].commit.is_empty() && e[1].pushed == sh(g, "${s.home}/two", "rev-parse HEAD") && e[2].commit.is_empty() && e[2].left.is_empty() && e[3].left == "The checkout is no longer available."
+        let done = unpack(g, sent(p, s, "moved"))?
+        assert sh(g, s.far, "show t3code/moved/m1/1-one:one.txt") == "loose" && sh(g, s.far, "show t3code/moved/m1/1-one^:one.txt") == "staged"
+        assert !sh(g, s.far, "for-each-ref").contains("2-two")
+        take_back(g, done)
+        assert !sh(g, s.far, "for-each-ref").contains("moved")
+    }
+}
