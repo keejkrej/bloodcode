@@ -1,5 +1,8 @@
 # Putting bloodcode in place of the official T3
 
+**Not the plan any more.** Since 24 December 2026 Bloodcode has a home, port and service of its own beside T3 Code (see
+[PLAN.md](PLAN.md)), and nobody needs these steps. They were rehearsed with builds from before that.
+
 For the day you replace the T3 on a machine that is linked to T3 Connect. State on 2026-12-24, for
 bloodcode's target 0.1.18-nightly.20261223.6701 ("6701"). First try it beside your T3 with
 `tools/try-connect.sh`. **Never let an agent do the steps below**: stopping the server ends it halfway.
