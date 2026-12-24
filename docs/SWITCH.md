@@ -68,7 +68,7 @@ Build bloodcode, and give it the web pages of the official version, which browse
 ```
 cd /path/to/bloodcode
 mkdir -p ~/bloodcode
-~/.blood/bin/blood build server -o ~/bloodcode/t3
+~/.blood/bin/blood pkg fetch && ~/.blood/bin/blood build server -o ~/bloodcode/t3
 cp -R ~/.t3/runtime/versions/0.1.18-nightly.20261223.6701/client ~/bloodcode/client
 ~/bloodcode/t3 --version
 ```

@@ -188,9 +188,12 @@ rm -f "$try/userdata/logs/relay-client.ndjson" # What it said last time must not
 if [ -x "$bin" ]; then ok "Already built"
 elif [ -n "$rig" ]; then cp "${T3_TRY_T3:?}" "$bin"; ok "Copied"
 else
-  blood="$HOME/.blood/bin/blood"; [ -x "$blood" ] || stop_here "The Blood compiler is not in ~/.blood."
-  say "  Building it from $here ($(git -C "$here" log -1 --format=%h)). This takes some minutes."
-  "$blood" build "$here/server" -o "$bin.new" >"$try/build.log" 2>&1 || { tail -5 "$try/build.log"; stop_here "It could not be built."; }
+  blood="$HOME/.blood/bin/blood"; [ -x "$blood" ] || stop_here "The Blood compiler is not in ~/.blood." "Version 0.0.20 is needed: https://github.com/anomalyco/blood/releases"
+  # Without the command line tools macOS answers `clang` with a window that offers them.
+  if [ "$(uname)" = Darwin ]; then xcode-select -p >/dev/null 2>&1 || stop_here "Apple's command line tools are missing." "Install them with: xcode-select --install"
+  else command -v clang >/dev/null || stop_here "clang is missing. Blood needs version 16 or newer."; fi
+  say "  Building it from $here ($(git -C "$here" log -1 --format=%h)). This takes one to three minutes."
+  (cd "$here" && "$blood" pkg fetch && "$blood" build server -o "$bin.new") >"$try/build.log" 2>&1 || { tail -5 "$try/build.log"; stop_here "It could not be built."; }
   mv "$bin.new" "$bin"; ok "Built"
 fi
 t3 --version </dev/null >/dev/null 2>&1 || stop_here "The program does not start."

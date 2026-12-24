@@ -68,7 +68,7 @@ home, the attacks and the start of a trial ran against the official program of 6
 | Sign-in | By browser on port 34338 and by device code, with Ctrl+C and the change from one to the other. An expired sign-in is renewed. |
 | `--for` | Approved, rejected and cancelled.The account's limit of machines is reported in the relay's words. |
 | Tunnel | cloudflared is found, started, watched and restarted. Its token is in no argument, log or error. A stop took 1 to 2 seconds, also while the relay did not answer. |
-| cloudflared | Downloaded once for real from GitHub. The checksum matched, and the official `t3` found the same copy. `cloud.getRelayClientStatus` and `cloud.installRelayClient` give the original's shapes. |
+| cloudflared | Downloaded for real from GitHub, last through `curl`. The checksum matched, and the official `t3` found the same copy. `cloud.getRelayClientStatus` and `cloud.installRelayClient` give the original's shapes. |
 | Notifications | With `connect publish`, a turn that asks for approval and one that asks a question gave the same pushes as with the official server. So did finished work. |
 | Private network | While linked, a server without `--host` also listens on up to four private addresses and tells clients of them (`directEndpoints`). The list was the official server's on this Mac. After an unlink the addresses closed, and sockets on them ended, within 5 seconds. |
 | Device keys | The list of signed-in clients carries `proofKeyThumbprint`, the phone's own key. Revoking one session of a phone ended its other one too. |
@@ -255,5 +255,10 @@ afterwards. It asks before it begins and explains each step.
 `server/src/connect/check/try.exp` plays the person on the rig, next to a linked official 6701 that was asked
 twice a second and never missed an answer: a sign-in that fails, Ctrl+C during the sign-in and later, a closed
 terminal, a killed script, a server left over, a relay that fails during `undo`, `undo` without the sign-in, while
-it runs, and twice, work in the folder, a full account. Not run by anybody: the build step and the browser
-sign-in inside the script, and the relay's real names (on the rig they are in no DNS).
+it runs, and twice, work in the folder, a full account.
+
+**What the build needs:** Blood 0.0.20 in `~/.blood`, Apple's command line tools (`xcode-select --install`), git, about 600 MB, and
+the internet for Blood's packages. From a fresh clone with no package downloaded before, on this Mac: 20 seconds for the packages, 42 for the
+build. On a busy computer it took 2 minutes. This was run with the script's own commands, but outside the script, which refuses agents.
+
+Not run by anybody: the browser sign-in inside the script, and the relay's real names (on the rig they are in no DNS).
