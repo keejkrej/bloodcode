@@ -89,8 +89,9 @@ See [Apple’s notarization guide](https://developer.apple.com/documentation/sec
 
 Each server archive contains an installer, a `payload` directory and a file manifest.
 The payload includes the server executable, browser client and license notices. Both
-installers work in the current user's home. They check the hashes before switching
-versions, refuse a linked home or unrelated existing `bin` directory, and leave the
+installers work in the current user's home. They check the hashes and executable
+architecture before switching versions, refuse a linked home or unrelated existing
+`bin` directory, and leave the
 previous version in a backup directory printed at the end. They leave settings,
 runtime data, PATH and background services alone. They never enroll a machine or
 carry sign-in credentials.
@@ -160,7 +161,8 @@ tools/platforms/package.sh windows-x64
 
 Archives and their matching `.sha256` files land under `out/packages`. For an isolated
 installation rehearsal, use `node tools/platforms/package-check.mjs ARCHIVE` on macOS
-or Linux. Supply the path of a PowerShell 7 executable as a second argument for the
+or Linux. On Linux, use a Linux package matching the host CPU. Supply the path of a
+PowerShell 7 executable as a second argument for the
 Windows archive if `pwsh` is unavailable on PATH. The rehearsal checks replacement,
 backup, checksum failures and link refusal without executing a target binary.
 Run the platform-specific runtime checks on a matching machine separately.

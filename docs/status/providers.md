@@ -12,6 +12,7 @@ fresh test homes. Linux was not tried.
 | --- | --- |
 | Codex, through `codex app-server` | Replays of recorded sessions. Real turns on `gpt-6-luna` through the whole server: a command approved, one declined, a stop while a command ran, a follow-up, a follow-up after a restart, a steer, a question, an image, and going back to an earlier turn. |
 | Claude Code, through its stream-json protocol | The same list, on `claude-haiku-4-5`. |
+| A provider instance with a missing saved credential | Its initial and refreshed snapshots report `availability: "unavailable"`. A scripted executable records that neither status nor folder checks start it with a value from the shell. Automatic writers skip it, and restoring the credential allows the next probe. |
 | Live output of a running command (`tail.blood`) | One real turn each through the whole server, with a command that prints six lines a second apart. Claude: 0, 3, 4, 5 and 6 lines while it ran, then all six. Codex: 0 to 5, then 6; it leaves out the first line itself, as in the official server's recording. Tests cover a split character, a file that shrinks, a fast writer, a file that never comes, and an interrupt. |
 | A new title for a running session | The thread was renamed during those turns, and the title was then in the provider's own record. For Codex this was seen with the real program and a stub for its model, because the check had a mistake in the real turn: that one only shows that the title a turn starts with arrives. |
 | Skills and commands of a folder (`skills.blood`, `folders.blood`) | Against the official server in a test repository with its own skills: Claude 69 commands and 17 skills, equal in names, order and every field; Codex 105 skills, the same set. The real window shows 80 entries under `/` and 15 under `$`, as with the official server. A session that starts where something changed makes clients ask again. |
@@ -87,12 +88,16 @@ Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_serv
   Skills that are off, and servers of the agent's own configuration that are off, are left out in the same way.
 - **Variables:** `${NAME}`, `${NAME:-default}` and `${env:NAME}` are looked up in the server's environment, then in the
   login shell, again for each session. A server that names a variable that is not set is left out.
-- **Secrets** go to the agent over its standard input. The real check looked through the arguments of every process
-  during each model call, and afterwards through every file under the test's folder: only the secret store had them.
+- **Secrets** go to the agent over its standard input. During each scripted turn the check inspects arguments only
+  for its own server and descendants. It must see the provider and that thread's command server. A listing failure
+  fails the check. It also checks that only the secret store has the values in files under the test folder.
   If a saved environment value, HTTP header or OAuth client secret cannot be read, the whole affected server stays
-  unavailable. Other configured servers remain usable. Restoring the credential takes effect on the next new session.
-  Provider exits use fixed error descriptions. An integration test has each scripted CLI print the entire MCP
-  configuration to standard error and checks that no event includes its dummy credential.
+  unavailable. Codex must be able to check for a server of its own by the same name and disable it. If discovery
+  fails or the exclusion cannot be applied, the turn stops before opening the provider thread. Restoring the
+  credential takes effect on the next new session.
+  CLI exits, structured provider errors and failed text generation use fixed error descriptions. The server
+  keeps known error codes and retry information, including sign-in and usage-limit failures. The stand-ins
+  put dummy credentials in standard error, JSON failures and retries to check that no event repeats them.
 - **A server that does not start** does not stop the turn. The provider list names it (`mcpStartupFailures`), as the
   original's does, until it works, its settings change or it is switched off. The thread also gets one notice, which the
   original does not have. It says whether the server could not be started or reached, wants a sign-in, did not answer,
@@ -147,6 +152,7 @@ conversation can go back, without the rest of the server.
 - **Queued messages and steers** carry their id in `StartTurn.queued_message` or `StartTurn.steer`. The user item stays pending until the agent confirms it with `MessageRead`. A successful turn can also confirm its opening prompt. A `SteerDeclined` can come after the run ends and gives the unread message a run of its own in the original order. Stop cancels outstanding input to that run and reports unconfirmed delivery.
   - A missing receipt on restart or a `MessageUnconfirmed` from the provider pauses the message in the queue with its model, files and context. A warning asks the user to check for actions already taken. This run does not continue automatically. A new message leaves the queue held, where the original server releases it. Use `queue.resume` to release all or `queued-run.start` to send just one. The scripted check in `server/schema/oracle/turns.mjs` kills and restarts the engine twice to cover both kinds of input.
   - Both release commands require the displayed thread's `snapshotSequence` and `expectedHeldRunIds` whenever the queue is paused. Include all held runs, including automatic messages, ordered by queue position (falling back to ordinal), then ordinal. If another client edits or adds a message, the server refuses the stale command. Review the refreshed queue before trying again.
+  - Retrying setup retries the chosen workspace preparation alone. Any paused messages still need that same review. The launch comparison keeps the different behavior of the official server visible. Stop also reaches steers still awaiting a reply after their turn has ended.
   - Claude: a turn that ends with unread messages stays open, because Claude goes on with them by itself. That is one run. After a Stop it would do so too, so its process is ended at once and the next message resumes the conversation.
   - Codex: a message counts as read once Codex has recorded it. What it took but did not record by the turn's end is given back.
   - Older Claude versions without `command_lifecycle` keep the run open for up to five seconds after their last word. After that the process is stopped and the missing receipt is reported.

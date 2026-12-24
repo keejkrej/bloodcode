@@ -44,22 +44,72 @@ sub target {
     return $1;
 }
 
-# All the required .a and .lib files are regular ar archives. Before recording
-# a baseline, check for a truncated member, including in an old unsealed cache.
+# An archive can end cleanly just after its index. Skip GNU and BSD metadata,
+# require an object, and keep each object's reads within its own member.
 sub archive {
-    my ($path) = @_;
+    my ($path, $target) = @_;
     open my $in, '<:raw', $path or return 0;
     my $size = -s $in;
     my $buf;
     return 0 unless $size > 8 && read($in, $buf, 8) == 8 && $buf eq "!<arch>\n";
-    my $at = 8;
+    my ($at, $objects) = (8, 0);
     while ($at < $size) {
-        return 0 unless read($in, $buf, 60) == 60 &&
+        return 0 unless seek($in, $at, 0) && read($in, $buf, 60) == 60 &&
             substr($buf, 48) =~ /\A *(\d+) *`\n\z/;
-        $at += 60 + $1 + $1 % 2;
-        seek($in, $at, 0) or return 0;
+        my $length = $1;
+        $at += 60 + $length + $length % 2;
+        return 0 if $at > $size;
+        my $name = substr($buf, 0, 16);
+        $name =~ s/[ \0]+\z//;
+        if ($name =~ m{\A#1/(\d+)\z}) {
+            my $bytes = $1;
+            return 0 unless $bytes && $bytes <= $length && $bytes <= 4096 &&
+                read($in, $name, $bytes) == $bytes;
+            $length -= $bytes;
+            $name =~ s/[ \0]+\z//;
+        }
+        next if $name =~ m{\A(?:/|//|/SYM64/|__\.SYMDEF(?:_64)?(?: SORTED)?/?)\z};
+        return 0 unless length($name) && object($in, $target, $length);
+        ++$objects;
     }
-    return $at == $size;
+    return $objects > 0;
+}
+
+sub object {
+    my ($in, $target, $member_size) = @_;
+    return macho_object($in, $member_size) if $target eq 'openssl-mac';
+    return coff_object($in, $member_size) if $target eq 'windows-x64';
+    return elf_object($in, $target eq 'linux-x64' ? 62 : 183, $member_size);
+}
+
+# Apple silicon archives contain 64-bit Mach-O objects. Their segment and
+# symbol data must fit after the load commands and inside the member.
+sub macho_object {
+    my ($in, $size) = @_;
+    my ($base, $buf) = (tell($in), '');
+    return 0 unless $size >= 32 && read($in, $buf, 32) == 32;
+    my ($magic, $cpu, $type, $count, $bytes) = unpack('V2@12V3', $buf);
+    return 0 unless $magic == 0xfeedfacf && $cpu == 0x0100000c && $type == 1 &&
+        $count && 8 * $count <= $bytes && 32 + $bytes <= $size;
+    my ($at, $segment) = (32, 0);
+    for (1 .. $count) {
+        return 0 unless $at + 8 <= 32 + $bytes && seek($in, $base + $at, 0) && read($in, $buf, 8) == 8;
+        my ($cmd, $length) = unpack('V2', $buf);
+        return 0 if $length < 8 || $at + $length > 32 + $bytes;
+        if ($cmd == 0x19) { # LC_SEGMENT_64
+            return 0 unless $length >= 72 && read($in, $buf, 64) == 64;
+            my ($offset, $data, $sections) = unpack('@32Q<2@56V', $buf);
+            return 0 if 72 + 80 * $sections > $length || $offset > $size || $data > $size - $offset;
+            return 0 if $data && $offset < 32 + $bytes;
+            $segment = 1 if $sections;
+        } elsif ($cmd == 2) { # LC_SYMTAB
+            return 0 unless $length >= 24 && read($in, $buf, 16) == 16;
+            my ($sym, $nsyms, $str, $nbytes) = unpack('V4', $buf);
+            return 0 if $sym + 16 * $nsyms > $size || $str + $nbytes > $size;
+        }
+        $at += $length;
+    }
+    return $segment && $at == 32 + $bytes;
 }
 
 sub header {
@@ -69,26 +119,26 @@ sub header {
     return 0;
 }
 
-# Linux startup files are little-endian ELF64 relocatable objects. Check
+# Linux files are little-endian ELF64 relocatable objects. Check
 # the section table and the extent of every section backed by file bytes.
 sub elf_object {
-    my ($in, $machine) = @_;
-    my ($size, $buf) = (-s $in, '');
-    return 0 unless read($in, $buf, 64) == 64 && $buf =~ /\A\x7fELF\x02\x01\x01/;
+    my ($in, $machine, $member_size) = @_;
+    my ($base, $size, $buf) = (tell($in), $member_size // -s $in, '');
+    return 0 unless $size >= 64 && read($in, $buf, 64) == 64 && $buf =~ /\A\x7fELF\x02\x01\x01/;
     my ($type, $arch, $version, $table, $header, $entry, $count, $names) =
         unpack('@16v2V@40Q<@52v@58v3', $buf);
     return 0 unless $type == 1 && $arch == $machine && $version == 1 && $header == 64 &&
         $entry == 64 && $count > 1 && $names < $count && $table >= 64 && $table <= $size - 64 * $count;
-    seek($in, $table, 0) or return 0;
+    seek($in, $base + $table, 0) or return 0;
     my $payload = 0;
     for my $i (0 .. $count - 1) {
         return 0 unless read($in, $buf, 64) == 64;
         my ($kind, $offset, $length) = unpack('@4V@24Q<2', $buf);
         return 0 if (!$i && $kind != 0) || ($names && $i == $names && $kind != 3);
+        $payload = 1 if $kind == 1 && ($length || defined $member_size); # SHT_PROGBITS
         next if !$length || $kind == 8; # SHT_NOBITS, e.g. .bss
         return 0 if $offset < 64 || $offset > $size || $length > $size - $offset;
         return 0 if $offset < $table + 64 * $count && $offset + $length > $table;
-        $payload = 1 if $kind == 1; # SHT_PROGBITS
     }
     return $payload;
 }
@@ -96,10 +146,15 @@ sub elf_object {
 # MinGW's crt2.o is AMD64 COFF. Its symbols and strings follow the section
 # data, so a truncated file can still have an intact section table.
 sub coff_object {
-    my ($in) = @_;
-    my ($size, $buf) = (-s $in, '');
-    return 0 unless read($in, $buf, 20) == 20;
+    my ($in, $member_size) = @_;
+    my ($base, $size, $buf) = (tell($in), $member_size // -s $in, '');
+    return 0 unless $size >= 20 && read($in, $buf, 20) == 20;
     my ($arch, $count, $symbols, $nsyms, $optional) = unpack('v2@8V2v', $buf);
+    if (defined $member_size && !$arch && $count == 0xffff) { # short COFF import
+        my ($version, $machine, $bytes) = unpack('@4v2@12V', $buf);
+        return 0 unless !$version && $machine == 0x8664 && $bytes <= $size - 20 && $bytes <= 65536;
+        return read($in, $buf, $bytes) == $bytes && $buf =~ /\A[^\0]+\0[^\0]+\0/;
+    }
     my $data = 20 + 40 * $count;
     my $strings = $symbols + 18 * $nsyms;
     return 0 unless $arch == 0x8664 && $count && !$optional && $nsyms &&
@@ -113,7 +168,10 @@ sub coff_object {
         return 0 if $offset < $data || $offset + $length > $symbols;
         $code = 1 if $flags & 0x20;
     }
-    return 0 unless $code && seek($in, $strings, 0) && read($in, $buf, 4) == 4;
+    # Data-only import members and the intentional empty support libraries
+    # need no code section. The standalone crt2.o still does.
+    return 0 unless ($code || defined $member_size) && seek($in, $base + $strings, 0) &&
+        read($in, $buf, 4) == 4;
     my $length = unpack('V', $buf);
     return $length >= 4 && $strings + $length <= $size;
 }
@@ -155,17 +213,16 @@ sub complete {
         my $path = "$dir/$inc/$file";
         return 0 unless -f $path && -s _ && (!$unsealed || header($path));
     }
-    # Older v1 digests could describe a truncated startup file.
+    # Older v1 digests could describe a truncated startup file or archive.
     for my $file (@objects) {
         my $path = "$dir/$lib/$file";
         return 0 unless -f $path;
         open my $in, '<:raw', $path or return 0;
-        return 0 unless $target eq 'windows-x64' ? coff_object($in)
-            : elf_object($in, $target eq 'linux-x64' ? 62 : 183);
+        return 0 unless object($in, $target);
     }
-    for my $file (@archives) { return 0 unless -f "$dir/$lib/$file" && -s _; }
-    if ($unsealed) {
-        for my $file (@archives) { return 0 unless archive("$dir/$lib/$file"); }
+    for my $file (@archives) {
+        my $path = "$dir/$lib/$file";
+        return 0 unless -f $path && archive($path, $target);
     }
     return 1;
 }

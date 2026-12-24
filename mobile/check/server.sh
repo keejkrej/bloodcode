@@ -2,7 +2,7 @@
 # Needs PART and PORT. Everything it starts, it stops.
 : "${T3CODE_HOME:?source tools/dev-env.sh first}" "${BLOODCODE_HOME:?source tools/dev-env.sh first}"
 T3="${T3:-out/t3}"
-[ -x "$T3" ] || { echo "build the server first: blood build server.main -o out/t3" >&2; exit 1; }
+[ -x "$T3" ] || { echo "build the server first: blood build server -o out/t3" >&2; exit 1; }
 [ -x mobile/check/agent.mjs ] || { echo "the stand-in agent is missing" >&2; exit 1; }
 lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1 && { echo "port $PORT is busy" >&2; exit 1; }
 ROOT=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/t3-phone-check.XXXXXX")" && pwd -P)

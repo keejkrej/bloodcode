@@ -33,7 +33,12 @@ pub struct Peer { pub environment: str, pub label: str, pub can: Vec<str> }
 fn Peer.holds_limits(p: Peer) -> bool { p.can.contains("peerLinks") && p.can.contains("mcpModeLimitHeader") && p.can.contains("linkFence") }
 
 /// What the threads share: the tool sessions on other machines, by machine and address.
-struct Held { me: str = "", label: str = "", sessions: Map<str, str> = Map.new(), awaited: Vec<Awaited> = [], answering: Vec<str> = [], closing: bool = false, policy: t3.config.LinkPolicy = t3.config.LinkPolicy {} }
+struct Held {
+    me: str = "", label: str = "", sessions: Map<str, str> = Map.new()
+    /// Expiries the database could not yet save, by credential name.
+    expiries: Map<str, str> = Map.new()
+    awaited: Vec<Awaited> = [], answering: Vec<str> = [], closing: bool = false, policy: t3.config.LinkPolicy = t3.config.LinkPolicy {}
+}
 
 /// A thread that an agent launched on another machine and wants to hear the end of, until the
 /// millisecond `until`. Only this server's memory knows of it.
@@ -143,12 +148,12 @@ test "only a link's own kind of secret can be used" {
 /// Every link, by name.
 pub fn Peers.all(p: Peers) -> Vec<Link> needs { sqlite.Raw } fails { LinkError } {
     let out: Vec<Link> = []
-    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links ORDER BY label, environment_id", [])? { out.push(link_of(r)) }
+    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links ORDER BY label, environment_id", [])? { out.push(p.read_link(r)) }
     out
 }
 
 pub fn Peers.get(p: Peers, environment: str) -> Option<Link> needs { sqlite.Raw } fails { LinkError } {
-    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links WHERE environment_id = ?", [.Text(environment.clone())])? { return .Some(link_of(r)) }
+    for r in p.rows("SELECT $COLUMNS FROM peer_environment_links WHERE environment_id = ?", [.Text(environment.clone())])? { return .Some(p.read_link(r)) }
     .None
 }
 
@@ -192,16 +197,44 @@ fn Peers.outcome(p: Peers, environment: str, error: Option<str>, now: i64) needs
     }
 }
 
+fn Peers.pending_expiry(p: Peers, secret: str) -> Option<str> {
+    p.held.with_mutex({ mut h => (try h.expiries.get(secret)).ok() })
+}
+
+/// If reads still work while writes fail, keep the rejected key unavailable to every caller.
+/// Retry the write on the next read, outside the mutex and only for that same credential.
+fn Peers.read_link(p: Peers, row: Vec<sqlite.Val>) -> Link needs { sqlite.Raw } {
+    let l = link_of(row)
+    let .Some(at) = p.pending_expiry(l.secret) else { return l }
+    l.expires_at = at.clone()
+    l.error = .Some(REVOKED.clone())
+    if (try p.save_expiry(l, at)) is .Ok(_) {
+        p.held.with_mutex({ mut h => { let _ = h.expiries.remove(l.secret) } })
+    }
+    l
+}
+
+fn Peers.save_expiry(p: Peers, l: Link, at: str) -> bool needs { sqlite.Raw } fails { LinkError } {
+    let rows = p.rows("UPDATE peer_environment_links SET expires_at = ?, last_error = ? WHERE environment_id = ? AND secret_name = ? RETURNING environment_id",
+        [.Text(at.clone()), .Text(REVOKED.clone()), .Text(l.environment.clone()), .Text(l.secret.clone())])?
+    !rows.is_empty()
+}
+
 /// A definitive rejection applies only to the credential used by this request. A delayed reply
 /// cannot expire its replacement, and an in-flight renewal cannot revive a rejected credential.
 fn Peers.rejected(p: Peers, l: Link) needs { sqlite.Raw, std.sys.Clock } {
-    let rows = p.rows("UPDATE peer_environment_links SET expires_at = ?, last_error = ? WHERE environment_id = ? AND secret_name = ? RETURNING environment_id",
-        [.Text(t3.config.iso(t3.config.now_ms())), .Text(REVOKED.clone()), .Text(l.environment.clone()), .Text(l.secret.clone())]) catch { _ => return }
-    if !rows.is_empty() { p.retire(l) }
+    let at = t3.config.iso(t3.config.now_ms())
+    match (try p.save_expiry(l, at)) {
+        .Ok(false) => return
+        .Ok(true) => {}
+        .Err(_) => p.held.with_mutex({ mut h => h.expiries.insert(l.secret.clone(), at.clone()) })
+    }
+    p.retire(l)
 }
 
 /// Using a link renews it on the other machine, which says until when. An earlier end is not kept.
 fn Peers.renewed(p: Peers, l: Link, until: str) needs { sqlite.Raw, std.sys.Clock } {
+    if p.pending_expiry(l.secret).is_some() { return }
     let ms = t3.config.from_iso(until) ?? return
     if ms <= (t3.config.from_iso(l.expires_at) ?? 0) || ms > t3.config.now_ms() + t3.auth.SESSION_TTL_MS + 300_000 { return }
     let at = t3.config.iso(ms)

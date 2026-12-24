@@ -11,6 +11,9 @@ for part in shared crypto; do rm -rf "${1:?}/relay/$part"; cp -Rp "$root/relay/$
 rm -rf "$1/server/schema/driver"
 cp "$root"/server/schema/driver/*.blood "$1/driver/src/"
 sed -E 's/members: \[[^]]*\]/members: ["vendor\/httpd", "wire", "transport", "sqlite", "relay\/shared", "relay\/crypto", "server", "driver"]/' "$root/workspace.blood" > "$1/workspace.blood"
+# Keep the workspace's pinned revisions. Blood narrows the lock to the driver's dependencies.
+rm -f "${1:?}/package.lock"
+cp "$root/package.lock" "$1/package.lock"
 cat > "$1/driver/package.blood" <<'P'
 Package {
     name: "orch_driver"

@@ -58,6 +58,8 @@ pub struct Codex {
     priv echoes: bool = false
     /// One native user item can be announced more than once, even by older versions without client ids.
     priv receipts: Set<str>
+    /// A delayed start reply or repeated completion still belongs to the old turn.
+    priv finished_turns: Set<str>
     /// Whether the last run was stopped, so that what its subagents still begin must not run.
     priv halted: bool = false
     /// The running turn of each native child thread.
@@ -89,7 +91,8 @@ pub struct Codex {
     priv child_text: Map<str, str>
     priv child_prompt: Map<str, str>
     priv allowed: Set<str>
-    priv failure: Option<str> = .None
+    /// Public message and error item from the final error notification.
+    priv failure: Option<(str, str)> = .None
     priv retries: i64 = 0
     priv summary: str = "auto"
     priv used: CodexUsed
@@ -118,7 +121,7 @@ pub fn Codex.new(thread_id: str, resume: Option<str>) -> Codex {
         t3_thread: thread_id.clone(), resume: resume.clone(), calls: Map.new(), asks: Map.new(),
         open: std.OrderedMap.new(), streamed: Set.new(), plans: Map.new(), outputs: Map.new(),
         dirty: Set.new(), running: Set.new(), processes: Map.new(), strays: Map.new(), starting: Map.new(), child_text: Map.new(), child_prompt: Map.new(),
-        children: Map.new(), messaged: Map.new(), allowed: Set.new(), steers: std.OrderedMap.new(), steer_calls: Map.new(), receipts: Set.new(), used: CodexUsed {}
+        children: Map.new(), messaged: Map.new(), allowed: Set.new(), steers: std.OrderedMap.new(), steer_calls: Map.new(), receipts: Set.new(), finished_turns: Set.new(), used: CodexUsed {}
     }
 }
 
@@ -157,8 +160,14 @@ pub fn Codex.launched(mut c: Codex) {
     codex_unnamed(mut c)
     c.calls.clear()
     c.strays.clear()
+    c.running.clear()
+    c.open.clear()
+    c.processes.clear()
+    c.outputs.clear()
+    c.dirty.clear()
     c.children.clear()
     c.messaged.clear()
+    c.finished_turns.clear()
     c.outdated = false
     c.starting.clear()
     c.echoes = false
@@ -521,10 +530,30 @@ fn no_command_servers(config: std.json.Value) -> bool {
     true
 }
 
+/// Codex accepts an off switch only for a server it knows. An unreadable
+/// configuration cannot prove that a blocked namesake will stay off.
+fn exclusions_known(c: Codex, config: std.json.Value) -> bool {
+    if c.own_off.is_empty() { return true }
+    if !config.is_object() { return false }
+    if config.get_view("mcp_servers").is_none() { return true }
+    let own = t3.provider.js.sub(config, "mcp_servers")
+    if !own.is_object() { return false }
+    for name in c.own_off {
+        if own.get_view(name).is_none() { continue }
+        let server = t3.provider.js.sub(own, name)
+        if !server.is_object() { return false }
+        if t3.provider.js.opt_flag(server, "enabled") == .Some(false) { continue }
+        // These names cannot be addressed by codex_thread_config.
+        if name.contains(".") || is_own_name(name) { return false }
+    }
+    true
+}
+
 fn unverified_servers(mut c: Codex, mut out: Out) {
     c.phase = .New
     if c.stopping { return codex_finish(mut c, .TurnInterrupted, mut out) }
-    let message = "Codex could not confirm that MCP commands are disabled for this folder from a linked machine without full access."
+    let message = if c.http_only { "Codex could not confirm that MCP commands are disabled for this folder from a linked machine without full access." }
+        else { "Codex could not confirm that blocked MCP servers would stay off. Check the Codex configuration and saved credentials, then try again." }
     out.item("${c.run_id()}:error", "error", "failed", "", failure_data("provider_error", message, .None, .None))
     codex_finish(mut c, .TurnFailed { message }, mut out)
 }
@@ -537,10 +566,11 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
             codex_call(mut c, "config/read", "{\"cwd\":${t3.provider.js.q(cwd)},\"includeLayers\":false}", mut out)
         }
         "config/read" => {
-            if c.http_only && !no_command_servers(t3.provider.js.sub(r, "config")) { return unverified_servers(mut c, mut out) }
-            let set = t3.provider.js.text(t3.provider.js.sub(r, "config"), "model_reasoning_summary")
+            let config = t3.provider.js.sub(r, "config")
+            if (c.http_only && !no_command_servers(config)) || !exclusions_known(c, config) { return unverified_servers(mut c, mut out) }
+            let set = t3.provider.js.text(config, "model_reasoning_summary")
             if !set.is_empty() { c.summary = set }
-            let own = t3.provider.js.sub(t3.provider.js.sub(r, "config"), "mcp_servers")
+            let own = t3.provider.js.sub(config, "mcp_servers")
             c.own_servers = t3.provider.js.keys(own).map({ n => (n.clone(), t3.provider.js.has(t3.provider.js.sub(own, n), "command")) })
             codex_load_thread(mut c, mut out)
         }
@@ -567,14 +597,14 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
                 c.drop_from = id
             }
             if t3.provider.js.word(r, "nextCursor") is .Some(next) { codex_list_turns(mut c, next, mut out) } else {
-                codex_refused(mut c, "thread/revert", "the conversation no longer holds the turn to go back to", mut out)
+                codex_refused(mut c, "thread/revert", MISSING_TURN, mut out)
             }
         }
         "thread/revert" => codex_loaded(mut c, mut out)
         "turn/start" => {
             // The interrupt still waits for `turn/started`.
             let id = t3.provider.js.text(t3.provider.js.sub(r, "turn"), "id")
-            if c.turn.is_empty() && !c.stopping { c.turn = id }
+            if c.turn.is_empty() && !c.stopping && accepts_turn(c, id) { c.turn = id }
         }
         "thread/backgroundTerminals/list" => codex_end_strays(mut c, r, mut out)
         "skills/list" => {
@@ -588,6 +618,7 @@ fn codex_answered(mut c: Codex, method: str, r: std.json.Value, mut out: Out) {
 
 /// Codex can only go back in threads it stores in pages. Ones from before that stay as they are.
 const LEGACY_HISTORY: str = "the thread uses legacy history, which Codex cannot go back in"
+const MISSING_TURN: str = "the conversation no longer holds the turn to go back to"
 
 fn legacy_history(thread: std.json.Value) -> bool { if t3.provider.js.word(thread, "historyMode") is .Some(mode) { mode != "paginated" } else { false } }
 
@@ -611,8 +642,8 @@ fn codex_list_turns(mut c: Codex, cursor: str, mut out: Out) {
 
 fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
     match method {
-        // An old Codex without `config/read` can still work in an ordinary folder.
-        "config/read" => if c.http_only { unverified_servers(mut c, mut out) } else { codex_load_thread(mut c, mut out) }
+        // Older versions can still run when no exclusion needs confirmation.
+        "config/read" => if c.http_only || !c.own_off.is_empty() { unverified_servers(mut c, mut out) } else { codex_load_thread(mut c, mut out) }
         "thread/name/set" => c.named = ""
         "initialize" | "thread/start" | "thread/resume" | "thread/fork" | "thread/unarchive" | "thread/turns/list" | "thread/revert" | "turn/start" | "thread/compact/start" => {
             if method == "thread/fork" && !c.unarchived && !c.stopping && is_archived(message) {
@@ -622,11 +653,12 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
                 return
             }
             if method.starts_with("thread/") && codex_drops_servers(mut c, message, mut out) { return codex_load_thread(mut c, mut out) }
-            if codex_unforked(mut c, "Codex refused $method: $message", mut out) { return }
+            let m = if message == LEGACY_HISTORY || message == MISSING_TURN { "Codex refused $method because $message." }
+                else { diagnostic("Codex", message, "Codex refused $method. Check the provider settings and try again.") }
+            if codex_unforked(mut c, m, mut out) { return }
             // Without its rewind a turn must not run: the user believes the later part is gone.
             c.phase = if method == "turn/start" || method == "thread/compact/start" { .Ready } else { .New }
             if c.stopping { codex_finish(mut c, .TurnInterrupted, mut out) } else {
-                let m = "Codex refused $method: $message"
                 out.item("${c.run_id()}:error", "error", "failed", "", failure_data("provider_error", m, .None, .None))
                 codex_finish(mut c, .TurnFailed { message: m }, mut out)
             }
@@ -724,16 +756,20 @@ fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out)
     for message in unread { out.decline(message) }
 }
 
-/// Ends what a turn left open.
+/// A command can outlive its turn. Its real item/completed, a Stop, or a
+/// process exit ends it. Until then the orchestration layer must see it too.
 fn codex_settle(mut c: Codex, settled: str, mut out: Out) {
     let open = std.mem.replace(mut c.open, std.OrderedMap.new())
-    open.for_each { id, item => out.item(item.id, item.kind, settled, item.title, with_output(item.data, c.outputs.lookup(id) ?? "")) }
+    open.for_each { id, item =>
+        if item.kind == "command_execution" && c.running.contains(id) { c.open.insert(id.clone(), item.clone()) }
+        else { out.item(item.id, item.kind, settled, item.title, with_output(item.data, c.outputs.lookup(id) ?? "")) }
+    }
     for id in c.asks.keys() { out.emit(.RequestResolved { request_id: id.clone() }) }
     c.asks.clear()
-    c.processes.clear()
+    for id in c.processes.keys() { if !c.open.contains(id) { c.processes.remove(id) } }
     c.plans.clear()
-    c.outputs.clear()
-    c.dirty.clear()
+    for id in c.outputs.keys() { if !c.open.contains(id) { c.outputs.remove(id) } }
+    for id in c.dirty.items() { if !c.open.contains(id) { c.dirty.remove(id) } }
     c.streamed.clear()
     c.receipts.clear()
     c.child_text.clear()
@@ -775,6 +811,7 @@ fn codex_end_strays(mut c: Codex, r: std.json.Value, mut out: Out) {
 
 /// The process is gone. An active run cannot finish any more.
 pub fn Codex.exited(mut c: Codex, detail: str, mut out: Out) {
+    c.running.clear()
     if c.run.is_none() || codex_unforked(mut c, detail, mut out) { return }
     // A broken pipe says nothing about messages already written. Only those still waiting here
     // can safely be given back as declined.
@@ -841,11 +878,21 @@ fn codex_notified(mut c: Codex, method: str, p: std.json.Value, mut out: Out) {
         c.said_model = ""
         return
     }
-    if c.run.is_none() { return }
+    if c.run.is_none() {
+        if method == "item/completed" {
+            let item = t3.provider.js.sub(p, "item")
+            if t3.provider.js.text(item, "type") == "commandExecution" && c.open.contains(t3.provider.js.text(item, "id")) {
+                codex_item(mut c, item, true, mut out)
+            }
+        }
+        return
+    }
     let id = t3.provider.js.text(p, "itemId")
     match method {
         "turn/started" => {
-            c.turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
+            let turn = t3.provider.js.text(t3.provider.js.sub(p, "turn"), "id")
+            if !accepts_turn(c, turn) { return }
+            c.turn = turn
             out.emit(.TurnMark { native_id: c.turn.clone() })
             if c.stopping { codex_try_interrupt(mut c, mut out) } else {
                 let early = std.mem.replace(mut c.early, [])
@@ -914,9 +961,16 @@ fn codex_child(mut c: Codex, method: str, thread: str, p: std.json.Value, mut ou
     }
 }
 
+/// A fast turn's first notification can be its completion. Only a new id can
+/// supply a missing start, including when a skill follows within the same run.
+fn accepts_turn(c: Codex, id: str) -> bool {
+    c.phase is .Ready && !id.is_empty() && !c.finished_turns.contains(id) && (c.turn.is_empty() || id == c.turn)
+}
+
 fn codex_turn_completed(mut c: Codex, turn: std.json.Value, mut out: Out) {
     let id = t3.provider.js.text(turn, "id")
-    if !c.turn.is_empty() && !id.is_empty() && id != c.turn { return }
+    if !accepts_turn(c, id) { return }
+    c.finished_turns.insert(id.clone())
     let status = t3.provider.js.text(turn, "status")
     if c.outdated && status != "interrupted" {
         // Codex reports a tool that lost its helper only to the model.
@@ -930,8 +984,7 @@ fn codex_turn_completed(mut c: Codex, turn: std.json.Value, mut out: Out) {
         "interrupted" => codex_finish(mut c, .TurnInterrupted, mut out)
         _ => {
             let e = t3.provider.js.sub(turn, "error")
-            let message = t3.provider.js.word(e, "message") ?? "Codex ended the turn without an answer."
-            let data = c.failure.clone() ?? codex_failure(e, .None)
+            let (message, data) = c.failure.clone() ?? codex_failure(e, .None)
             out.item("$id:error", "error", "failed", "", data)
             codex_finish(mut c, .TurnFailed { message }, mut out)
         }
@@ -947,18 +1000,28 @@ fn codex_error_code(info: std.json.Value) -> Option<str> {
     .None
 }
 
-fn codex_failure(error: std.json.Value, retryable: Option<bool>) -> str {
+fn codex_failure(error: std.json.Value, retryable: Option<bool>) -> (str, str) {
     let info = t3.provider.js.sub(error, "codexErrorInfo")
-    let code = codex_error_code(info)
-    let name = code.clone() ?? ""
+    let name = codex_error_code(info) ?? ""
+    // Unknown names, like messages and additionalDetails, may be arbitrary CLI output.
+    let code: Option<str> = match name {
+        "usageLimitExceeded" | "rateLimitExceeded" | "responseTooManyFailedAttempts" | "responseStreamDisconnected" |
+        "responseStreamConnectionFailed" | "httpConnectionFailed" | "contextWindowExceeded" | "unauthorized" |
+        "badRequest" | "internalServerError" | "threadRollbackFailed" | "sandboxError" | "other" => .Some(name.clone())
+        _ => .None
+    }
     let status = t3.provider.js.int(t3.provider.js.sub(info, name), "httpStatusCode")
-    let class = if name == "usageLimitExceeded" || name == "rateLimitExceeded" || (name == "responseTooManyFailedAttempts" && status == .Some(429)) {
+    let class = if name == "usageLimitExceeded" || name == "rateLimitExceeded" || status == .Some(429) {
         "usage_limit"
     } else if status.is_none() && (name == "responseStreamDisconnected" || name == "responseStreamConnectionFailed" || name == "httpConnectionFailed") {
         "transport_error"
     } else { "provider_error" }
-    let message = t3.provider.js.word(error, "additionalDetails") ?? t3.provider.js.text(error, "message")
-    failure_data(class, message, code, retryable)
+    let message = if class == "usage_limit" { "Codex reached a usage limit. Check the account's usage before trying again." }
+        else if class == "transport_error" { "Codex lost its connection. Check the network and try again." }
+        else if name == "unauthorized" || status == .Some(401) || status == .Some(403) { "Codex could not authenticate. Check the account and credentials in settings." }
+        else if name == "contextWindowExceeded" { "Codex ran out of context. Compact the thread or start a new one." }
+        else { diagnostic("Codex", t3.provider.js.text(error, "message"), "Codex could not finish the turn. Check the provider settings and try again.") }
+    (message.clone(), failure_data(class, message, code, retryable))
 }
 
 fn codex_error(mut c: Codex, p: std.json.Value, mut out: Out) {
@@ -968,7 +1031,7 @@ fn codex_error(mut c: Codex, p: std.json.Value, mut out: Out) {
         return
     }
     c.retries += 1
-    let d = codex_failure(e, .Some(true))
+    let (_, d) = codex_failure(e, .Some(true))
     let head = d[0..d.len() - 1]
     out.item("${c.turn}:error", "error", "in_progress", "", "$head,\"retry\":{\"attempt\":${c.retries},\"maxAttempts\":null,\"retryDelayMs\":null}}")
 }
@@ -1126,8 +1189,9 @@ fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
             let o = t3.provider.js.Obj.new()
             o.text("toolName", "${t3.provider.js.text(item, "server")}.${t3.provider.js.text(item, "tool")}")
             o.raw("input", t3.provider.js.raw(item, "arguments", "{}"))
-            let error = t3.provider.js.text(t3.provider.js.sub(item, "error"), "message")
-            if !error.is_empty() { o.raw("output", "{\"error\":${t3.provider.js.q(error)}}") } else if t3.provider.js.has(item, "result") {
+            if status == "failed" || !t3.provider.js.sub(item, "error").is_null() || t3.provider.js.flag(t3.provider.js.sub(item, "result"), "isError") {
+                o.raw("output", r#"{"error":"The MCP tool failed. Check the server configuration and try again."}"#)
+            } else if t3.provider.js.has(item, "result") {
                 o.raw("output", t3.provider.js.raw(item, "result", "null"))
             }
             codex_emit(mut c, id, "dynamic_tool", status, "", o.done(), mut out)

@@ -17,18 +17,17 @@ missing() {
     expect no
     mv "$work/removed" "$1"
 }
-# A padded odd-length member and a four-byte payload (three letters and LF).
-archive() {
-    printf '!<arch>\n%-16s%-12s%-6s%-6s%-8s%-10s\140\nabc\n' odd.o/ 0 0 0 644 3
-    printf '%-16s%-12s%-6s%-6s%-8s%-10s\140\n%s\n' file.o/ 0 0 0 644 4 "$1"
-}
 header() { echo "#define TAG $1"; }
-# Synthetic relocatable objects with a four-byte tag in .text and a .bss
-# section that occupies memory but has no bytes in the file.
-startup_object() {
+# Synthetic relocatable objects with a four-byte tag in the text section.
+object_file() {
     perl -e '
         my ($target, $tag, $length) = @ARGV;
-        if ($target =~ /^windows-/) {
+        if ($target eq "openssl-mac") {
+            print pack("V8", 0xfeedfacf, 0x0100000c, 0, 1, 1, 152, 0, 0);
+            print pack("V2a16Q<4V4", 0x19, 152, "", 0, 4, 184, $length, 7, 7, 1, 0);
+            print pack("a16a16Q<2V8", "__text", "__TEXT", 0, 4, 184, 2, 0, 0, 0, 0, 0, 0);
+            print "$tag\n";
+        } elsif ($target =~ /^windows-/) {
             my $machine = $target eq "windows-x64" ? 0x8664 : 0x14c;
             print pack("v2V3v2", $machine, 2, 0, 104, 1, 0, 0);
             print pack("a8V6v2V", ".text", 0, 0, $length, 100, 0, 0, 0, 0, 0x60000020);
@@ -45,6 +44,30 @@ startup_object() {
         }
     ' "$1" "$2" "${3:-4}"
 }
+# Include a BSD extended-name index or a GNU index and long-name table.
+wrap_archive() {
+    perl -e '
+        sub member {
+            my ($name, $body) = @_;
+            printf "%-16s%-12s%-6s%-6s%-8s%-10s\x60\n", $name, 0, 0, 0, 644, length($body);
+            print $body, length($body) % 2 ? "\n" : "";
+        }
+        local $/;
+        my $object = <STDIN>;
+        print "!<arch>\n";
+        if ($ARGV[0] eq "openssl-mac") {
+            member("#1/20", pack("a20V2", "__.SYMDEF SORTED", 0, 0));
+            member("#1/12", pack("a12", "file.o") . $object);
+        } else {
+            my $names = "long-object-filename.o/\n";
+            my $at = 82 + 60 + length($names) + length($names) % 2;
+            member("/", pack("N2", 1, $at) . "start\0");
+            member("//", $names);
+            member("/0", $object);
+        }
+    ' "$target"
+}
+archive() { object_file "$target" "$1" | wrap_archive; }
 make_tree() (
     dir=$1
     tag=$2
@@ -68,7 +91,7 @@ make_tree() (
     esac
     if [ "$target" != openssl-mac ]; then
         for h in sqlite3.h stdint.h stdio.h stdlib.h string.h $headers; do header "$tag" > "$dir/$inc/$h"; done
-        for o in $objects; do startup_object "$target" "$tag" > "$dir/$lib/$o"; done
+        for o in $objects; do object_file "$target" "$tag" > "$dir/$lib/$o"; done
         mkdir "$dir/bin"
         # Expand just the wrapper template. Never run the compiler or evaluate shell input.
         root=$dest triple=${triple:-} clang=$work/unused perl -0777 -ne '
@@ -80,7 +103,15 @@ make_tree() (
         ' "$scripts/$script" > "$dir/bin/clang"
         chmod +x "$dir/bin/clang"
     fi
-    for a in $archives; do archive "$tag" > "$dir/$lib/$a"; done
+    for a in $archives; do
+        case "$a" in
+            kernel32.lib) # short import member
+                perl -e 'my $s = "symbol\0example.dll\0";
+                    print pack("v4V2v2", 0, 0xffff, 0, 0x8664, 0, length($s), 0, 4), $s' | wrap_archive ;;
+            msvcrt.lib) object_file "$target" "$tag" 0 | wrap_archive ;; # intentionally empty object
+            *) archive "$tag" ;;
+        esac > "$dir/$lib/$a"
+    done
     touch "$dir/ready"
 )
 
@@ -114,6 +145,10 @@ touch "$dest/ready"
 expect no
 make_tree "$work/bad/build" bad
 rm "$work/bad/build/lib/libbc_crypto.a"
+reject publish "$dest" "$work/bad/build"
+archive bad | head -c 96 > "$work/bad/build/lib/libbc_crypto.a" # exactly the BSD index
+reject publish "$dest" "$work/bad/build"
+object_file "$target" bad 4096 | wrap_archive > "$work/bad/build/lib/libbc_crypto.a"
 reject publish "$dest" "$work/bad/build"
 [ -f "$dest/partial" ]
 make_tree "$work/first/build" one
@@ -179,20 +214,34 @@ for target in linux-x64 linux-arm64 windows-x64; do
     for o in $objects; do
         printf x > "$dest/$lib/$o"
         expect no
-        startup_object "$target" old > "$dest/$lib/$o"
+        object_file "$target" old > "$dest/$lib/$o"
     done
     object=$dest/$lib/$startup
     perl -e 'truncate($ARGV[0], (-s $ARGV[0]) - 1) or die $!' "$object"
     expect no
-    startup_object "$wrong" old > "$object"
+    object_file "$wrong" old > "$object"
     expect no
-    startup_object "$target" old 4096 > "$object"
+    object_file "$target" old 4096 > "$object"
     expect no
-    startup_object "$target" old > "$object"
+    object_file "$target" old > "$object"
     missing "$dest/$lib/$ssl"
     missing "$dest/$lib/$runtime"
     missing "$dest/$lib/$sqlite"
     : > "$dest/$lib/$sqlite"
+    expect no
+    archive old | head -c 82 > "$dest/$lib/$sqlite" # exactly the GNU index
+    expect no
+    archive old | head -c 166 > "$dest/$lib/$sqlite" # plus the long-name table only
+    expect no
+    printf 'garbage' | wrap_archive > "$dest/$lib/$sqlite"
+    expect no
+    object_file "$wrong" old | wrap_archive > "$dest/$lib/$sqlite"
+    expect no
+    object_file "$target" old 4096 | wrap_archive > "$dest/$lib/$sqlite"
+    expect no
+    # A later member must not hide an incomplete first object.
+    object_file "$target" old | head -c 48 | wrap_archive > "$dest/$lib/$sqlite"
+    archive old | tail -c +167 >> "$dest/$lib/$sqlite"
     expect no
     archive old > "$dest/$lib/$sqlite"
     chmod -x "$dest/bin/clang"
@@ -215,9 +264,9 @@ for target in linux-x64 linux-arm64 windows-x64; do
     expect yes
     missing "$work/unused"
     missing "$dest/$lib/$startup"
-    startup_object "$target" bad > "$object"
+    object_file "$target" bad > "$object"
     expect no
-    startup_object "$target" old > "$object"
+    object_file "$target" old > "$object"
     header bad > "$dest/$inc/sqlite3.h"
     expect no
     header old > "$dest/$inc/sqlite3.h"
@@ -235,7 +284,7 @@ for target in linux-x64 linux-arm64 windows-x64; do
     printf x > "$work/$target/build/$lib/$startup"
     reject publish "$dest" "$work/$target/build"
     [ ! -e "$work/$target/build/inputs.sha256" ]
-    startup_object "$target" new > "$work/$target/build/$lib/$startup"
+    object_file "$target" new > "$work/$target/build/$lib/$startup"
     cache publish "$dest" "$work/$target/build"
     [ "$(consume)" = "$dest" ]
     header new | cmp - "$dest/$inc/sqlite3.h"

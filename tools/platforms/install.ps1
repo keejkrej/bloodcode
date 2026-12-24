@@ -179,6 +179,19 @@ try {
   }
   if ($count -ne 17 -or -not (Test-Path -LiteralPath (Join-Path $staged 'bloodcode.exe') -PathType Leaf) -or
       -not (Test-Path -LiteralPath (Join-Path $staged 'client/index.html') -PathType Leaf)) { throw 'Incomplete installation.' }
+  # Validate the DOS and PE signatures, AMD64 machine field and PE32+ optional header.
+  $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $staged 'bloodcode.exe')))
+  try {
+    if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Expected a Windows executable.' }
+    $reader.BaseStream.Position = 0x3c
+    $pe = $reader.ReadUInt32()
+    $reader.BaseStream.Position = $pe
+    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+      throw 'Wrong architecture for this Windows x64 package.'
+    }
+    $reader.BaseStream.Position = $pe + 24
+    if ($reader.ReadUInt16() -ne 0x020b) { throw 'Expected a PE32+ executable.' }
+  } finally { $reader.Dispose() }
   [IO.File]::WriteAllText((Join-Path $staged $marker), 'Bloodcode server')
   if (Test-Path -LiteralPath $dest) {
     Assert-BloodcodeDirectory $dest

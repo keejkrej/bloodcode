@@ -196,6 +196,18 @@ async function failure() {
     check("a definitive 401 expires the exact local grant", !!denied.failed && !(await named()) && saved?.status === "expired");
     await near.must("peerLinks.link", { url: there, access: "read-only", pairingCode: await linkCode(there, far.server.token, "read-only") });
     check("a fresh link uses the newly stored credential", await named() && !!(await after.call("t3_project_list", { environmentId })).projects?.length);
+    // The peer can reject a key while this machine can read its own database but cannot update it.
+    const replacement = readFileSync(join(secrets, keys().find((f) => !others.includes(f))), "utf8").trim();
+    const revocation = await fetch(there + "/oauth/mcp/revoke", { method: "POST", body: new URLSearchParams({ token: replacement }) });
+    await revocation.body?.cancel();
+    localDb.exec("CREATE TRIGGER no_expiry BEFORE UPDATE OF expires_at ON peer_environment_links BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    try {
+      const no = await after.call("t3_project_list", { environmentId });
+      check("a rejected key is unavailable even when its expiry cannot be stored", revocation.status === 200 && !!no.failed && !(await named()));
+    } finally { localDb.exec("DROP TRIGGER no_expiry"); }
+    const hidden = !(await named());
+    const row = localDb.prepare("SELECT expires_at FROM peer_environment_links WHERE environment_id = ?").get(environmentId);
+    check("the expiry is saved when storage recovers", hidden && Date.parse(row.expires_at) <= Date.now());
   } finally { localDb.close(); db.close(); await far.stop(); }
 }
 

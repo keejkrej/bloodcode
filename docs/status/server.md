@@ -39,7 +39,8 @@ The service stages its executable and any adjacent `client/` files under `runtim
 tests the new copy before stopping the old service. On macOS, Linux and Windows, the service
 manager starts the [private launcher](../../server/src/cli/launcher.blood) at
 `runtime/launcher-blood/bloodcode` (`bloodcode.exe` on Windows). At startup the launcher checks
-its file identity and its separate SHA-256 receipt. Before each server start it verifies the
+its file identity and its separate SHA-256 receipt. The CLI and launcher also check the service
+state protocol. Before each server start the launcher verifies the
 [entire selected build](../../server/src/cli/builds.blood), including the executable and all web
 client files. The CLI recognizes old 12-digit hexadecimal build IDs only for migration or removal.
 
@@ -53,7 +54,9 @@ relies on the user profile's access controls. Service files contain no relay cre
 
 The CLI checks both the registration on disk and the command loaded by the user's service
 manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
-drop-in alone. Restart also checks the selected build and launcher before stopping the service.
+drop-in alone. A restart queued from inside the macOS service repeats those checks when it runs.
+If Windows rejects an update, the CLI restores the previous task file and service state, then
+restarts a previously enabled task after verifying it. The CLI reports a failed recovery.
 A malformed signing key blocks startup and stays in place for recovery.
 
 `node server/src/way/check.mjs BLOODCODE RELAY --feed` starts a built server and relay with fresh
