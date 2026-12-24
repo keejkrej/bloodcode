@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Stands in for the `claude` program in past_check.sh and web/check.sh, so that turns can run
 // without a model. It speaks as much of Claude Code's stream-json as the server listens to, and
-// takes three orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
-// does so once it is allowed, and "QUESTION" asks which color. No network, no other files.
+// takes four orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
+// does so once it is allowed, "QUESTION" asks which color, and "COUNT n" says n numbers, ten a second.
+// No network, no other files.
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -64,6 +65,11 @@ if (args.includes("-p")) {
     if (/QUESTION/.test(text)) {
       const got = await permission("AskUserQuestion", { questions: [{ question: "Which color?", header: "Color", multiSelect: false, options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cool" }] }] });
       answer = `You chose ${Object.values(got.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`;
+    }
+    const count = text.match(/COUNT (\d+)/);
+    for (let n = 1; count && n <= Number(count[1]); n++) {
+      say(message("assistant", [{ type: "text", text: `Number ${n}.` }]));
+      await new Promise((done) => setTimeout(done, 100));
     }
     const words = answer ? answer : order ? `Wrote ${basename(order[1])}.` : `Saw ${pictures} picture${pictures === 1 ? "" : "s"}.`;
     say(message("assistant", [{ type: "text", text: words }]));

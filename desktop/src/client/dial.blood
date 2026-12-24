@@ -10,12 +10,15 @@ pub enum DialError {
     Unauthorized { why: str }
     /// It answered something a T3 server would not.
     Refused { status: u16, why: str }
+    /// It could not prove that it is the machine this address names.
+    Untrusted { why: str }
 }
 
 pub fn DialError.message(e: DialError) -> str {
     match e {
         .Unreachable { why } => why.clone()
         .Unauthorized { why } => why.clone()
+        .Untrusted { why } => why.clone()
         .Refused { status, why } => "The server answered $status. $why"
     }
 }
@@ -50,11 +53,30 @@ pub fn pairing_form(token: str) -> str {
     ])
 }
 
-fn send_http(move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { DialError } {
-    let res = try { http.Client.execute(req)? } catch {
-        http.ClientError.Request { .. } => fail .Unreachable { why: "The T3 server is not answering." }
-        http.ClientError.Response { .. } => fail .Unreachable { why: "The T3 server broke off its answer." }
+fn certificate_trouble(kind: http.TlsErrorKind) -> Option<str> {
+    match kind {
+        .UnknownCa => .Some("Its certificate is not from an authority this computer trusts.")
+        .HostnameMismatch => .Some("Its certificate is for another name.")
+        .Expired => .Some("Its certificate is not valid today.")
+        .BadCert => .Some("Its certificate is not valid.")
+        _ => .None
     }
+}
+
+fn why_no_answer(e: http.ClientError) -> DialError {
+    match e {
+        .Request { kind: .Tls { kind, .. }, .. } => {
+            if certificate_trouble(kind) is .Some(why) { return .Untrusted { why } }
+            .Unreachable { why: "No encrypted connection to the T3 server could be made." }
+        }
+        .Request { kind: .Dns { host, .. }, .. } => .Unreachable { why: "$host could not be found on the network." }
+        .Request { .. } => .Unreachable { why: "The T3 server is not answering." }
+        .Response { .. } => .Unreachable { why: "The T3 server broke off its answer." }
+    }
+}
+
+fn send_http(move req: http.ClientRequest) -> http.ClientResponse needs { http.Client } fails { DialError } {
+    let res = try { http.Client.execute(req)? } catch { e => fail why_no_answer(e) }
     if res.status == 401 || res.status == 403 {
         fail .Unauthorized { why: "The T3 server did not accept this session." }
     }
@@ -71,19 +93,107 @@ fn string_field(res: http.ClientResponse, key: str) -> str fails { DialError } {
     found ?? fail .Refused { status: res.status, why: "Its answer had no $key." }
 }
 
-/// Trades a pairing or desktop bootstrap token for a bearer token.
-pub fn pair(origin: str, token: str) -> str needs { http.Client } fails { DialError } {
-    let req = http.ClientRequest.post("$origin/oauth/token").with_text_body(pairing_form(token))
-        .with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The pairing request is malformed." }
-    let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
-    string_field(res, "access_token")?
+/// Which machine answers at an address. This is public, so it is asked before any credential goes out.
+@derive(Eq, Show)
+pub struct Card {
+    pub id: str
+    pub name: str = ""
+    pub icon: str = ""
+    pub os: str = ""
+    pub version: str = ""
+    /// It ties sessions to a key and renews them.
+    pub renews: bool = false
 }
 
-pub fn ticket(origin: str, bearer: str) -> str needs { http.Client } fails { DialError } {
-    let req = http.ClientRequest.post("$origin/api/auth/websocket-ticket/rpc").with_bearer(bearer)
-        ?? fail .Unauthorized { why: "The saved session is malformed." }
+/// A server's name for itself goes into every id we make, so it has to be plain.
+fn id_ok(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for b in std.bytes.of_str(id) { if !(letter(b) || (b >= 65 && b <= 90) || b == 45 || b == 95 || b == 46) { return false } }
+    true
+}
+
+pub fn Card.read(raw: [u8]) -> Option<Card> {
+    try {
+        let c = std.json.Cursor.new(raw)
+        let card = Card { id: text(c, "environmentId")?, name: text(c, "label")?, version: text(c, "serverVersion")? }
+        if c.opt_field("platform")? is .Some(p) { card.os = text(p, "os")?; card.icon = text(p, "machine")? }
+        if c.opt_field("capabilities")? is .Some(can) { card.renews = can.bool_or("sessionKeyPairing", false)? && can.bool_or("accessTokenRenewal", false)? }
+        if id_ok(card.id) { .Some(card) } else { .None }
+    } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn greet(url: str, timeout_ms: u64) -> Card needs { http.Client } fails { DialError } {
+    let res = send_http(move http.ClientRequest.get("$url/.well-known/t3/environment").with_timeout(http.ClientTimeout { total_ms: timeout_ms }))?
+    Card.read(res.bytes()) ?? fail .Refused { status: res.status, why: "No T3 server answers there." }
+}
+
+/// The address to use for `o`. Cleartext to a name goes to one checked private address, so that
+/// a name server cannot send credentials out to the internet.
+pub fn settled(o: Origin) -> Origin needs { http.HostLookup } fails { DialError } {
+    if o.secure || http.parse_ip(o.host) is .Some(_) { return o.clone() }
+    if o.host == "localhost" { return Origin { secure: false, host: "127.0.0.1", port: o.port } }
+    let found = http.HostLookup.resolve(o.host) ?? fail .Unreachable { why: "${o.host} could not be found on the network." }
+    for a in found { if !private_ip(a) { fail .Untrusted { why: "${o.host} is not on a private network, so it needs an encrypted (https) address." } } }
+    if found.len() == 0 { fail .Unreachable { why: "${o.host} could not be found on the network." } }
+    // Most servers listen on IPv4 only.
+    for a in found { if !a.contains(":") { return Origin { secure: false, host: a.clone(), port: o.port } } }
+    Origin { secure: false, host: found[0].clone(), port: o.port }
+}
+
+fn token_request(url: str, body: str, key: Option<[u8; 32]>) -> Credential needs { http.Client, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let place = "$url/oauth/token"
+    let req = http.ClientRequest.post(place).with_text_body(body)
+        .with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The pairing request is malformed." }
+    if key is .Some(k) {
+        req = req.with_header("dpop", proof(k, "POST", place, "", fresh_id(), std.sys.Clock.wall().ns / 1_000_000_000)) ?? fail .Unreachable { why: "The pairing request is malformed." }
+    }
+    let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
+    let token = string_field(res, "access_token")?
+    if key is .Some(k) {
+        // A server that ignores the proof gives a plain token.
+        if string_field(res, "token_type")? == "DPoP" {
+            let lasts: i64 = try { std.json.Cursor.new(res.bytes()).field("expires_in")?.as_i64()? } catch { std.json.Bad { .. } => 3600 }
+            return .Bound { token, key: k, expires_ms: std.sys.Clock.wall().ns / 1_000_000 + lasts * 1000 }
+        }
+    }
+    .Bearer(token)
+}
+
+/// Trades a pairing or desktop bootstrap token for a session. `renews` as the machine's `Card`
+/// says it, and never for the desktop's own token, which does not renew.
+pub fn pair(url: str, token: str, renews: bool) -> Credential needs { http.Client, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let key: Option<[u8; 32]> = if renews { new_key() } else { .None }
+    token_request(url, pairing_form(token), key)?
+}
+
+/// The next token of a session, for one that is about to end or has. Others come back as they are.
+pub fn renewed(url: str, c: Credential) -> Credential needs { http.Client, std.sys.Clock, std.sys.Random } fails { DialError } {
+    match c {
+        .Bearer(token) => .Bearer(token.clone())
+        .Bound { token, key, expires_ms } => {
+            if !c.stale(std.sys.Clock.wall().ns / 1_000_000) { return .Bound { token: token.clone(), key, expires_ms } }
+            let body = form([("grant_type", GRANT), ("subject_token", token.clone()), ("subject_token_type", ACCESS), ("requested_token_type", ACCESS)])
+            token_request(url, body, .Some(key))?
+        }
+    }
+}
+
+pub fn ticket(url: str, c: Credential) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let place = "$url/api/auth/websocket-ticket/rpc"
+    let req = http.ClientRequest.post(place)
+    for (name, value) in c.headers("POST", place) { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
     let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
     string_field(res, "ticket")?
+}
+
+/// A code from this machine that lets another one link to it, and nothing else.
+pub fn link_code(url: str, c: Credential, access: str) -> str needs { http.Client, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let place = "$url/api/auth/pairing-token"
+    let req = http.ClientRequest.post(place).with_text_body("{\"label\":\"T3 Code link\",\"access\":${quoted(access)},\"purpose\":\"peer-link\"}")
+        .with_header("content-type", "application/json") ?? fail .Unreachable { why: "The request is malformed." }
+    for (name, value) in c.headers("POST", place) { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
+    let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 8000 }))?
+    string_field(res, "credential")?
 }
 
 /// Whether a T3 server answers at `origin`.
@@ -96,19 +206,20 @@ pub fn ready(origin: str) -> bool needs { http.Client } {
 const MAX_FILE: u64 = 52_428_800
 
 /// Carries out one job of a `Link`, and says how it went as `Link.http_done` wants it.
-pub fn perform(origin: str, bearer: str, job: Job) -> (u16, str) needs { http.Client, std.sys.Fs, std.sys.Env } {
-    let req = if job.method == "POST" { http.ClientRequest.post("$origin${job.path}") } else { http.ClientRequest.get("$origin${job.path}") }
-    if job.session { req = req.with_bearer(bearer) ?? return (0, "The saved session is malformed.") }
+pub fn perform(url: str, session: Option<Credential>, job: Job) -> (u16, str) needs { http.Client, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+    let place = "$url${job.path}"
+    let req = if job.method == "POST" { http.ClientRequest.post(place) } else { http.ClientRequest.get(place) }
+    if job.session {
+        let .Some(c) = session else { return (0, "There is no session.") }
+        for (name, value) in c.headers(job.method, place) { req = req.with_header(name, value) ?? return (0, "The saved session is malformed.") }
+    }
     for (name, value) in job.headers { req = req.with_header(name, value) ?? return (0, "The request is malformed.") }
     if job.file.len() > 0 {
         let body = std.sys.Fs.read_regular_bounded(job.file, MAX_FILE) ?? return (0, "${job.file} could not be read, or is over 50 MB.")
         req = req.with_bytes_body(body.view_of().to_vec())
     }
     let most = if job.keep is .Some(_) { MAX_FILE } else { MAX_MESSAGE }
-    let res = try { http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: if job.file.len() > 0 { 120_000 } else if job.keep is .Some(_) { 60_000 } else { 30_000 } }).with_max_response_bytes(most))? } catch {
-        http.ClientError.Request { .. } => return (0, "The T3 server is not answering.")
-        http.ClientError.Response { .. } => return (0, "The T3 server broke off its answer.")
-    }
+    let res = try { http.Client.execute(req.with_timeout(http.ClientTimeout { total_ms: if job.file.len() > 0 { 120_000 } else if job.keep is .Some(_) { 60_000 } else { 30_000 } }).with_max_response_bytes(most))? } catch { e => return (0, why_no_answer(e).message()) }
     if res.status < 300 && job.keep is .Some((folder, name)) {
         let dir = std.path.join(std.sys.temp_dir_for(std.path.host_flavor()), folder)
         let path = std.path.join(dir, name)
@@ -117,31 +228,90 @@ pub fn perform(origin: str, bearer: str, job: Job) -> (u16, str) needs { http.Cl
     (res.status, res.text() ?? return (0, "Its answer was not text."))
 }
 
-/// `http://127.0.0.1:3773` as the address to dial. Only cleartext IPv4 literals and localhost.
-pub fn address(origin: str) -> Option<(str, std.sys.SocketAddr)> {
-    if !origin.starts_with("http://") { return .None }
-    let host = origin[7..].clone()
-    if host.ends_with("/") { host = host[..host.len() - 1].clone() }
-    let literal = if host.starts_with("localhost:") { "127.0.0.1${host[9..]}" } else { host.clone() }
-    let addr = std.sys.SocketAddr.parse(literal) ?? return .None
-    .Some((host, addr))
+/// Waits at most five seconds, and less when the app closes.
+fn open_tcp(o: Origin) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DialError } {
+    let found = http.HostLookup.resolve(o.host) ?? fail .Unreachable { why: "${o.host} could not be found on the network." }
+    let tried: u64 = 0
+    for a in found {
+        if !o.secure && !private_ip(a) { fail .Untrusted { why: "$a is not on a private network, so it needs an encrypted (https) address." } }
+        let addr = std.sys.SocketAddr.parse(if a.contains(":") { "[$a]:${o.port}" } else { "$a:${o.port}" }) ?? continue
+        let fd: Option<std.os.Fd> = try { .Some(dial_one(addr)?) } catch { std.sys.IoError { .. } => .None }
+        if move fd is .Some(open) { return move open }
+        tried += 1
+        if tried == 4 || std.tasks.scope_cancelled() { break }
+    }
+    fail .Unreachable { why: "The T3 server is not answering." }
 }
 
-pub fn Wire.open(origin: str, wsTicket: str) -> Wire
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { DialError }
+fn dial_one(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => return move fd
+        .InProgress { fd } => move fd
+    }
+    let done = try {
+        let p = std.sys.Poll.open()?
+        let ready = try {
+            std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Writable))?
+            let until = std.sys.Clock.now() + 5 * SECOND
+            let got = false
+            while !got && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
+                let events: Vec<std.sys.PollEvent> = []
+                got = std.sys.Poll.wait(mut p, mut events, .Some(100_000_000))? > 0
+            }
+            got
+        } catch { std.sys.IoError { .. } => false }
+        std.sys.Poll.close(mut p)?
+        if ready { std.sys.Net.connect_finish(fd)? }
+        ready
+    } catch { std.sys.IoError { .. } => false }
+    if done { return move fd }
+    std.sys.Net.close_quiet(move fd)
+    fail std.sys.io(.TimedOut, "connect")
+}
+
+fn handshake_trouble(e: tls.Error) -> DialError {
+    match e {
+        .Cert { fault: .UnknownIssuer, .. } => .Untrusted { why: "Its certificate is not from an authority this computer trusts." }
+        .Cert { fault: .NameMismatch, .. } => .Untrusted { why: "Its certificate is for another name." }
+        .Cert { fault: .Expired | .NotYetValid, .. } => .Untrusted { why: "Its certificate is not valid today." }
+        .Cert { .. } => .Untrusted { why: "Its certificate is not valid." }
+        _ => .Unreachable { why: "No encrypted connection to the T3 server could be made." }
+    }
+}
+
+/// Encrypts `fd` and checks that the other end is `o.host`, by the roots of `std.sys.TlsRoots`.
+fn secured(move fd: std.os.Fd, o: Origin, deadline: u64) -> http.Socket
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DialError }
 {
-    let .Some((host, addr)) = address(origin) else { fail .Refused { status: 0, why: "$origin is not a local T3 address." } }
+    let ready: (tls.ServerName, tls.TrustStore, Vec<u8>) = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        (tls.ServerName.parse(o.host)?, tls.TrustStore.system()?, std.sys.Random.bytes(32)?.view_of().to_vec())
+    } catch { _ => { std.sys.Net.close_quiet(move fd); fail .Unreachable { why: "No encrypted connection could be prepared." } } }
+    let (server_name, roots, random) = move ready
+    let seed: [u8; 32] = [0; 32]
+    for i in 0..32 { seed[i] = random[i] }
+    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }, move fd, seed, std.sys.Clock.wall())
+    try { http.Socket.handshake(move hs, deadline)? } catch {
+        std.sys.IoError { .. } => fail .Unreachable { why: "The T3 server did not open an encrypted connection." }
+        e => fail handshake_trouble(e)
+    }
+}
+
+/// Opens the socket at `o`, which `settled` has checked.
+pub fn Wire.open(o: Origin, wsTicket: str) -> Wire
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DialError }
+{
     let nonce: [u8; 16] = [0; 16]
     let random = std.sys.Random.bytes(16) ?? fail .Unreachable { why: "No random bytes for the socket." }
     for i in 0..16 { nonce[i] = random[i] }
     let target = WS_PATH.clone()
     std.enc.push_percent(mut target, wsTicket, .Component)
-    let client = http.WsClient.connect(host, target, nonce, [], .None, http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE })
+    let client = http.WsClient.connect(o.authority(), target, nonce, [], .None, http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE })
         ?? fail .Refused { status: 0, why: "The socket address is malformed." }
-    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 15, nsec: 0 })) ?? fail .Unreachable { why: "The T3 server is not answering." }
+    let fd = open_tcp(o)?
     let raw = fd.borrow().raw_fd()
-    let sock = http.Socket.from_fd(move fd) ?? fail .Unreachable { why: "The socket could not be set up." }
     let deadline = http.read_deadline(std.sys.Clock.now(), OPEN_TIMEOUT_MS)
+    let sock = if o.secure { secured(move fd, o, deadline)? } else { http.Socket.from_fd(move fd) ?? fail .Unreachable { why: "The socket could not be set up." } }
     let conn = try { http.WsConn.from_socket(move sock, move client, deadline)? } catch {
         http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }) => fail .Refused { status, why: "It did not open the socket." }
         http.WsConnError.Protocol(_e) => fail .Unreachable { why: "The T3 server refused the socket." }
@@ -183,11 +353,9 @@ test "the pairing form matches what the original desktop posts" {
     assert pairing_form("a b") == "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&subject_token=a+b&subject_token_type=urn%3At3%3Aparams%3Aoauth%3Atoken-type%3Aenvironment-bootstrap&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&client_label=T3+Code+Desktop&client_device_type=desktop"
 }
 
-test "only local cleartext origins are dialed" {
-    let .Some((host, addr)) = address("http://127.0.0.1:48860") else { assert false; return }
-    assert host == "127.0.0.1:48860" && addr == std.sys.SocketAddr.localhost(48860)
-    assert address("http://localhost:1/") is .Some(_)
-    assert address("https://example.com:443") is .None
-    assert address("http://127.0.0.1") is .None
-    assert address("http://127.0.0.1:99999") is .None
+test "a machine's card is read, and one with an odd id is not taken" {
+    let raw = "{\"environmentId\":\"env-1\",\"label\":\"Mini\",\"platform\":{\"os\":\"darwin\",\"arch\":\"arm64\",\"machine\":\"mac-mini\"},\"serverVersion\":\"1.2\",\"capabilities\":{\"sessionKeyPairing\":true,\"accessTokenRenewal\":true}}"
+    assert Card.read(std.bytes.of_str(raw)) == .Some(Card { id: "env-1", name: "Mini", icon: "mac-mini", os: "darwin", version: "1.2", renews: true })
+    assert Card.read(std.bytes.of_str("{\"environmentId\":\"a/b\",\"label\":\"\",\"serverVersion\":\"\"}")) is .None
+    assert Card.read(std.bytes.of_str("<html>")) is .None
 }
