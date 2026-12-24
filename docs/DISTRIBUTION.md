@@ -111,13 +111,18 @@ the browser, becomes the app by running the new installer.
   service or a server started by hand already has the home, the app connects to that one.
 - An update or uninstall first closes the app, after asking. A silent one (`/S`) closes the
   app too, but stops with exit code 2 if a server somebody started by hand still runs.
-- An update also refreshes a background service that is already there. A service for a custom
-  home stays: remove it first with `bloodcode service uninstall --base-dir FOLDER`.
+- An update also refreshes a background service that is already there. If that fails, or the
+  service is for a custom home, the service stays as it is, and a silent installer ends with
+  exit code 3 after installing the rest. Before you uninstall, remove a service for a custom
+  home with `bloodcode service uninstall --base-dir FOLDER`.
 - Uninstalling removes the program, the links and a background service, and keeps
   `%USERPROFILE%\.bloodcode`.
 
-The workflow goes through all of this on a Windows machine before offering the installer as
-`Bloodcode-windows`. A run also shows `windows-unchecked` for a day, which hands the installer
+Before offering the installer as `Bloodcode-windows`, the workflow runs
+[its check](../tools/platforms/setup/check.ps1) on a Windows Server machine: the silent
+installer and the one with its pages and questions, an update of a service from an older
+build, a service for a custom home, and the uninstaller. It does not cover a service update
+that fails halfway, a new sign-in to Windows, SmartScreen, or Windows 10 and 11. A run also shows `windows-unchecked` for a day, which hands the installer
 from one job to the next. Do not use that one.
 To make it locally, run `tools/platforms/package.sh windows-x64`, then
 `tools/platforms/setup/build.sh`. The second needs `makensis`. For your own relay, add
