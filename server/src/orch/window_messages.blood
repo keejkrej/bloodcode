@@ -33,6 +33,23 @@ fn message_keys(set: Map<str, bool>) -> sqlite.Val {
     .Text(id_list(set.keys()))
 }
 
+/// The prompt, steers and latest completed answer for each run. Checkpoint
+/// runs use the same rule, but only where spare room allows.
+fn reply_ids(targets: str) -> str {
+    """
+        SELECT json_extract(r.payload_json, '$$.userMessageId') FROM json_each($targets) AS target
+        CROSS JOIN orchestration_v2_projection_runs AS r ON r.run_id = target.value WHERE r.thread_id = ?1
+        UNION
+        SELECT (SELECT a.message_id FROM orchestration_v2_projection_messages AS a INDEXED BY orchestration_v2_projection_messages_run_idx
+          WHERE a.run_id = target.value AND a.thread_id = ?1 AND a.role = 'assistant' AND a.streaming = 0
+          ORDER BY a.created_at DESC, a.message_id DESC LIMIT 1) FROM json_each($targets) AS target
+        UNION
+        SELECT a.message_id FROM json_each(?5) AS near
+        CROSS JOIN orchestration_v2_projection_messages AS a ON a.message_id = near.value
+        WHERE a.thread_id = ?1 AND a.role = 'user' AND a.run_id IN (SELECT value FROM json_each($targets))
+        """
+}
+
 /// With pruning, load bodies only once the final window is known. A long run
 /// can have hundreds of replies that took no part in that window.
 fn window_messages(db: sqlite.Db, projection: J, items: Vec<Row>, runs: Vec<J>, cohort: Cohort, prune: bool) -> Vec<J>
@@ -72,8 +89,9 @@ fn window_messages(db: sqlite.Db, projection: J, items: Vec<Row>, runs: Vec<J>, 
             if task.str_at("runId") is .Some(run) { replies.insert(run, true) }
         }
     }
+    let saved: Map<str, bool> = Map.new()
     for checkpoint in members(projection, "checkpoints") {
-        if checkpoint.str_at("runId") is .Some(run) { replies.insert(run, true) }
+        if checkpoint.str_at("runId") is .Some(run) && replies.lookup(run).is_none() { saved.insert(run, true) }
     }
     for handoff in members(projection, "contextHandoffs") {
         if handoff.str_at("summaryMessageId") is .Some(summary) { named.insert(summary, true) }
@@ -87,6 +105,10 @@ fn window_messages(db: sqlite.Db, projection: J, items: Vec<Row>, runs: Vec<J>, 
     let first = is_subagent(thread) && thread.is_str("creationSource", "provider")
     // Deduplicate ids before fetching any bodies. The run index also handles
     // held inputs, runs without replies and background work outside this window.
+    // A checkpoint can outlive every row of its turn in the opening. Count
+    // those extra messages by stored size before bringing them into memory.
+    let required = reply_ids("?4")
+    let optional = reply_ids("?7")
     let sql = """
         WITH wanted(id) AS (
           SELECT value FROM json_each(?2)
@@ -95,27 +117,31 @@ fn window_messages(db: sqlite.Db, projection: J, items: Vec<Row>, runs: Vec<J>, 
           CROSS JOIN orchestration_v2_projection_messages AS a INDEXED BY orchestration_v2_projection_messages_run_idx ON a.run_id = live.value
           WHERE a.thread_id = ?1 AND (a.role = 'user' OR a.streaming = 1)
           UNION
-          SELECT json_extract(r.payload_json, '$$.userMessageId') FROM json_each(?4) AS target
-          CROSS JOIN orchestration_v2_projection_runs AS r ON r.run_id = target.value WHERE r.thread_id = ?1
-          UNION
-          SELECT (SELECT a.message_id FROM orchestration_v2_projection_messages AS a INDEXED BY orchestration_v2_projection_messages_run_idx
-            WHERE a.run_id = target.value AND a.thread_id = ?1 AND a.role = 'assistant' AND a.streaming = 0
-            ORDER BY a.created_at DESC, a.message_id DESC LIMIT 1) FROM json_each(?4) AS target
+          $required
           UNION
           SELECT a.message_id FROM json_each(?5) AS near
           CROSS JOIN orchestration_v2_projection_messages AS a ON a.message_id = near.value
-          WHERE a.thread_id = ?1 AND (a.streaming = 1 OR (a.role = 'user' AND a.run_id IN (SELECT value FROM json_each(?4)))
-            OR json_extract(a.payload_json, '$$.workflowScript') IS 1)
+          WHERE a.thread_id = ?1 AND (a.streaming = 1 OR (a.role = 'user' AND json_extract(a.payload_json, '$$.workflowScript') IS 1))
           UNION
           SELECT (SELECT message_id FROM orchestration_v2_projection_messages INDEXED BY orchestration_v2_projection_messages_latest_user_idx
             WHERE thread_id = ?1 AND role = 'user' ORDER BY updated_at DESC, message_id DESC LIMIT 1)
           UNION
           SELECT (SELECT message_id FROM orchestration_v2_projection_messages INDEXED BY orchestration_v2_projection_messages_thread_created_idx
             WHERE thread_id = ?1 AND role = 'user' ORDER BY created_at, message_id LIMIT 1) WHERE ?6
+        ), extra(id) AS (
+          $optional
+          EXCEPT SELECT id FROM wanted
+        ), sized AS (
+          SELECT m.message_id, SUM(octet_length(m.payload_json)) OVER (ORDER BY m.created_at DESC, m.message_id DESC) AS bytes
+          FROM extra CROSS JOIN orchestration_v2_projection_messages AS m ON m.message_id = extra.id
+          WHERE m.thread_id = ?1 AND octet_length(m.payload_json) <= ?8
+        ), kept(id) AS (
+          SELECT id FROM wanted UNION ALL SELECT message_id FROM sized WHERE bytes <= ?8
         )
-        SELECT m.payload_json FROM wanted CROSS JOIN orchestration_v2_projection_messages AS m ON m.message_id = wanted.id
+        SELECT m.payload_json FROM kept CROSS JOIN orchestration_v2_projection_messages AS m ON m.message_id = kept.id
         WHERE m.thread_id = ?1 $MESSAGE_ORDER
         """
-    let params: Vec<sqlite.Val> = [.Text(id), message_keys(named), message_keys(live), message_keys(replies), .Text(cohort.messages.clone()), .Int(if first { 1 } else { 0 })]
+    let params: Vec<sqlite.Val> = [.Text(id), message_keys(named), message_keys(live), message_keys(replies),
+        .Text(cohort.messages.clone()), .Int(if first { 1 } else { 0 }), message_keys(saved), .Int(OPEN_BYTES / 4)]
     rows(db, sql, params)?.map({ r => J.Raw(r[0].text()) })
 }
