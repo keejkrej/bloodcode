@@ -111,7 +111,7 @@ try {
     resize: ({ tabId, input: { mode, width, height, preset } }) => ({ value: { tabId, setting: mode === "fill" ? { _tag: mode } : mode === "preset"
       ? { _tag: mode, width: 844, height: 390, presetId: preset } : { _tag: mode, width, height }, viewport: { width: width ?? 844, height: height ?? 390 } } }),
     setColorScheme: (r) => ({ value: { tabId: r.tabId, colorScheme: r.input.colorScheme } }),
-    recordingStart: (r) => ({ value: { tabId: r.tabId, recording: true, startedAt: timestamp } }),
+    recordingStart: (r) => ({ value: { tabId: r.tabId, recording: true, startedAt: timestamp, recordingId: [host.environmentId, host.connectionId, r.requestId].join("/") } }),
     recordingStop: (r) => ({ value: { ...artifact, tabId: r.tabId } }),
     evaluate: (r) => ({ value: { big: "x".repeat(70000), list: [1, "é"], none: null, tab: { tabId: "tab-66" } }[r.input.expression] }),
   };
@@ -134,7 +134,7 @@ try {
     ["preview_resize", { mode: "fill", orientation: "landscape" }], ["preview_resize", { mode: "freeform", width: 400 }],
     ["preview_resize", { mode: "freeform", width: 3840, height: 3840 }], ["preview_resize", { mode: "preset", preset: "toaster" }],
     ["preview_resize", { mode: "freeform", width: 40, height: 500 }], ["preview_resize", { mode: "preset" }],
-    ["preview_recording_start", { threadId: "low" }], ["preview_recording_stop", { path: "other.mp4" }],
+    ["preview_recording_start", { threadId: "low" }], ["preview_recording_stop", { path: "other.mp4" }], ["preview_recording_stop", { recordingId: "forged" }],
     ["preview_recording_start", { environmentId: "another" }], ["preview_recording_stop", { transferToEnvironment: true }],
   ]) {
     const reply = await me.call(name, input);
@@ -226,16 +226,26 @@ try {
   }
 
   const started = await me.call("preview_recording_start");
+  const recordingId = [host.environmentId, host.connectionId, host.seen.at(-2)?.requestId].join("/");
   check("recording start returns the tab, timestamp and size limit", started.tabId === "tab-2" && started.recording === true && started.startedAt === timestamp && started.maxSizeBytes === 50 * 1024 * 1024 &&
-    host.seen.at(-2)?.operation === "recordingStart", started);
+    !("recordingId" in started) && host.seen.at(-2)?.operation === "recordingStart", started);
   const beforeStop = host.seen.length;
   const otherThread = await low.call("preview_recording_stop", { tabId: "tab-2" });
   const otherTab = await me.call("preview_recording_stop", { tabId: "tab-1" });
   check("a recording belongs to this thread and tab", /no recording/.test(rejected(otherThread)) && /no recording/.test(rejected(otherTab)) && host.seen.length === beforeStop, [otherThread, otherTab]);
   const { toolIcon, ...stopped } = await me.call("preview_recording_stop");
   check("stop returns the validated local result without a transfer", toolIcon?.pageUrl === clicked.toolIcon.pageUrl && isDeepStrictEqual(stopped, { ...artifact, tabId: "tab-2" }) &&
-    host.seen.at(-2)?.operation === "recordingStop" && host.seen.at(-2)?.timeoutMs === 120000 && isDeepStrictEqual(host.seen.at(-2)?.input, {}), stopped);
+    host.seen.at(-2)?.operation === "recordingStop" && host.seen.at(-2)?.timeoutMs === 120000 && isDeepStrictEqual(host.seen.at(-2)?.input, { recordingId }), stopped);
   check("a recording cannot be claimed twice", /no recording/.test(rejected(await me.call("preview_recording_stop"))));
+  const start = answers.recordingStart;
+  for (const id of [undefined, recordingId]) {
+    answers.recordingStart = (r) => ({ value: { ...start(r).value, recordingId: id } });
+    const old = await me.call("preview_recording_start");
+    const before = host.seen.length;
+    const denied = await me.call("preview_recording_stop");
+    check("a missing or stale recording identity cannot authorize a stop", old.recording && /no recording/.test(rejected(denied)) && before === host.seen.length, denied);
+  }
+  answers.recordingStart = start;
   const stop = answers.recordingStop;
   for (const patch of [{ path: outside }, { sizeBytes: 8 }, { tabId: "another" }, { uploadedAttachmentId: "foreign" }]) {
     await me.call("preview_recording_start");
