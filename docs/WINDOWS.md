@@ -154,7 +154,7 @@ Unit tests: `$env:BLOODCODE_TEST = "server wire sqlite"`, then `build.ps1`. A sh
 These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
 JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
 settings, and the parts about links are left out for a user who may not make links. The helpers are in
-`server/src/platform/ground_tests.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
+`server/src/platform/ground.blood`. **The ported tests have not run on Windows yet.** They ran on a Mac, there
 also once in a copy that follows Windows' rules for paths, with `C:\...` for every file.
 
 31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
