@@ -1,0 +1,157 @@
+/// Use the same in-memory server state and user file checks as a running server.
+/// These tests open no listener and never start a provider.
+namespace t3.web
+
+const LOCAL_SETTINGS: str = r#"{"environmentName":"chosen","defaultRuntimeMode":"approval-required","providerInstances":{"codex":{"driver":"codex","enabled":false},"claudeAgent":{"driver":"claudeAgent","enabled":false}}}"#
+const OTHER_SETTINGS: str = r#"{"environmentName":"other","defaultRuntimeMode":"full-access","enableAgentBrowserAccess":true,"providerInstances":{"other":{"driver":"codex","config":{"binaryPath":"/do-not-run"}}}}"#
+const LOCAL_KEYS: str = r#"[{"key":"mod+j","command":"commandPalette.toggle"}]"#
+const OTHER_KEYS: str = r#"[{"key":"mod+z","command":"commandPalette.toggle"}]"#
+
+fn config_snapshot(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>) -> str {
+    std.sync.Shared.with_mutex(live, |mut l| -> str { l.config(0) })
+}
+
+fn assert_rejected_config(paths: wire.Paths) needs { std.sys.Fs } {
+    let read = t3.config.load_settings(paths)
+    assert read.problem is .Some(_) && t3.config.get_str(read.value, "defaultRuntimeMode") == .Some("approval-required")
+    assert !t3.config.link_policy(read.value).enabled && t3.config.get_bool(read.value, "enableAgentBrowserAccess") == .Some(false)
+    assert t3.config.load_keybindings(paths).problem is .Some(_)
+    assert t3.provider.load_instances(paths.base_dir, "/synthetic").is_empty()
+    // Cover workers that read the raw JSON instead of loading the merged settings.
+    let settings: Option<str> = try std.sys.Fs.read_text(paths.settings)
+    let bindings: Option<str> = try std.sys.Fs.read_text(paths.keybindings)
+    assert settings is .None && bindings is .None
+}
+
+test "live config keeps the last good settings and bindings across unsafe replacements" {
+    provide { std.sys.Host, std.os.Libc, sqlite.Raw, std.tasks.PoolTasks } {
+        let root = t3.config.test_home("reload")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let home = t3.platform.join(root, "home")
+        let paths = wire.Paths.under(home)
+        t3.config.prepare_home(paths)?
+        let files = t3.config.ConfigRoot.open(paths)?
+        let external = t3.platform.join(root, "elsewhere.json")
+        let keys = t3.platform.join(root, "other-keys.json")
+        std.sys.write_text(external, OTHER_SETTINGS)?
+        std.sys.write_text(keys, OTHER_KEYS)?
+        provide { t3.config.LiveConfigFiles(files), std.sys.Stdio.Null } {
+            let live = test_live(home)?
+            defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+            let seen = t3.cli.file_stamps(paths)
+            assert t3.provider.load_instances(home, "/synthetic").len() == 2
+            t3.config.write_atomic(paths.settings, LOCAL_SETTINGS)?
+            t3.config.write_atomic(paths.keybindings, LOCAL_KEYS)?
+            assert t3.cli.reload_config(live, paths, mut seen)
+            let original = config_snapshot(live)
+            assert original.contains(r#""environmentName":"chosen""#) && original.contains(r#""command":"commandPalette.toggle","shortcut":{"key":"j""#)
+            let local = t3.provider.load_instances(home, "/synthetic")
+            assert local.len() == 2 && local.all({ i => !i.enabled })
+            for symbolic in [false, true] {
+                std.sys.Fs.remove(paths.settings)?
+                std.sys.Fs.remove(paths.keybindings)?
+                if symbolic {
+                    if !t3.platform.can_link(external, paths.settings)? { break }
+                    std.sys.Fs.symlink(keys, paths.keybindings)?
+                } else {
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(external), std.path.OsPath.from_str(paths.settings))?
+                    std.sys.Fs.link_os(std.path.OsPath.from_str(keys), std.path.OsPath.from_str(paths.keybindings))?
+                }
+                assert !t3.cli.reload_config(live, paths, mut seen)
+                // Native provider and orchestration workers are forked from the guarded host.
+                scope {
+                    let worker = fork { assert_rejected_config(paths) }
+                    worker.join_ok()
+                }
+                assert config_snapshot(live) == original && !std.sync.Shared.with_mutex(live, |mut l| -> bool { l.links.enabled })
+                assert t3.rpc.update_settings(live, t3.config.parse(r#"{"patch":{"environmentName":"write"}}"#)?) is .Fail(_)
+                assert (try t3.config.upsert_keybinding(paths, t3.config.parse(r#"{"key":"mod+t","command":"commandPalette.toggle"}"#)?)).is_err()
+                assert std.sys.Fs.read_text(external)? == OTHER_SETTINGS && std.sys.Fs.read_text(keys)? == OTHER_KEYS
+                std.sys.Fs.remove(paths.settings)?
+                std.sys.Fs.remove(paths.keybindings)?
+                t3.config.write_atomic(paths.settings, LOCAL_SETTINGS)?
+                t3.config.write_atomic(paths.keybindings, LOCAL_KEYS)?
+                assert t3.cli.reload_config(live, paths, mut seen)
+                assert config_snapshot(live) == original && std.sync.Shared.with_mutex(live, |mut l| -> bool { l.links.enabled })
+            }
+            // Either file can be edited while the other is unreadable.
+            t3.config.write_atomic(paths.settings, "[]")?
+            t3.config.write_atomic(paths.keybindings, OTHER_KEYS)?
+            assert !t3.cli.reload_config(live, paths, mut seen)
+            let kept = config_snapshot(live)
+            assert kept.contains(r#""environmentName":"chosen""#) && kept.contains(r#""command":"commandPalette.toggle","shortcut":{"key":"z""#)
+            assert t3.provider.load_instances(home, "/synthetic").is_empty()
+            t3.config.write_atomic(paths.settings, std.text.replace(LOCAL_SETTINGS, "chosen", "edited"))?
+            t3.config.write_atomic(paths.keybindings, "{}")?
+            assert t3.cli.reload_config(live, paths, mut seen)
+            let valid = config_snapshot(live)
+            assert valid.contains(r#""environmentName":"edited""#) && valid.contains(r#""command":"commandPalette.toggle","shortcut":{"key":"z""#)
+            assert !t3.cli.reload_config(live, paths, mut seen)
+        }
+    }
+}
+
+test "live config pins both parent directories and leaves workspace files alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = t3.config.test_home("config-parents")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let paths = wire.Paths.under(t3.platform.join(root, "home"))
+        t3.config.prepare_home(paths)?
+        let files = t3.config.ConfigRoot.open(paths)?
+        let repo = wire.Paths.under(t3.platform.join(root, "workspace"))
+        std.sys.Fs.make_dir_all(repo.state_dir)?
+        std.sys.write_text(repo.settings, OTHER_SETTINGS)?
+        let linked = t3.platform.can_link(repo.settings, repo.keybindings)?
+        let before: Option<std.sys.Stat> = if linked { .Some(std.sys.Fs.stat(repo.keybindings)?) } else { .None }
+        let saved = t3.platform.join(root, "saved")
+        provide { t3.config.LiveConfigFiles(files) } {
+            t3.config.write_atomic(paths.settings, LOCAL_SETTINGS)?
+            t3.config.write_atomic(paths.keybindings, LOCAL_KEYS)?
+            for dir in [paths.base_dir.clone(), paths.state_dir.clone()] {
+                std.sys.Fs.rename(dir, saved)?
+                std.sys.Fs.make_dir_all(paths.state_dir)?
+                std.sys.write_text(paths.settings, OTHER_SETTINGS)?
+                std.sys.write_text(paths.keybindings, OTHER_KEYS)?
+                assert_rejected_config(paths)
+                std.sys.Fs.remove_tree(dir)?
+                if t3.platform.can_link(saved, dir)? {
+                    assert_rejected_config(paths)
+                    std.sys.Fs.remove(dir)?
+                }
+                std.sys.Fs.rename(saved, dir)?
+                assert std.sys.Fs.read_text(paths.settings)? == LOCAL_SETTINGS
+            }
+            assert std.sys.Fs.read_text(repo.settings)? == OTHER_SETTINGS
+            if before is .Some(entry) {
+                assert std.sys.Fs.exists(repo.keybindings)? && std.sys.Fs.stat(repo.keybindings)? == entry
+                assert std.sys.Fs.read_text(repo.keybindings)? == OTHER_SETTINGS
+                std.sys.Fs.rename(repo.keybindings, saved)?
+                assert std.sys.Fs.read_text(saved)? == OTHER_SETTINGS
+            }
+        }
+    }
+}
+
+@tag("unix")
+test "live config refuses shared write permissions until the owner repairs them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = t3.config.test_home("writable-config")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let paths = wire.Paths.under(root)
+        t3.config.prepare_home(paths)?
+        t3.config.write_atomic(paths.settings, OTHER_SETTINGS)?
+        t3.config.write_atomic(paths.keybindings, OTHER_KEYS)?
+        let files = t3.config.ConfigRoot.open(paths)?
+        provide { t3.config.LiveConfigFiles(files) } {
+            for (file, safe) in [(paths.settings.clone(), 0o600u32), (paths.keybindings.clone(), 0o600u32), (paths.state_dir.clone(), 0o700u32), (paths.base_dir.clone(), 0o700u32)] {
+                let fd = std.sys.Fs.open(file, .ReadNonBlockNoFollow)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.os.fchmod(fd.borrow().raw_fd(), safe | 0o020)?
+                if file != paths.keybindings { assert t3.config.load_settings(paths).problem is .Some(_) && t3.provider.load_instances(root, "/synthetic").is_empty() }
+                if file != paths.settings { assert t3.config.load_keybindings(paths).problem is .Some(_) }
+                std.os.fchmod(fd.borrow().raw_fd(), safe)?
+                assert t3.config.load_settings(paths).problem is .None && t3.config.load_keybindings(paths).problem is .None
+            }
+        }
+    }
+}
