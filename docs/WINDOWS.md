@@ -123,7 +123,7 @@ What that machine settled, for itself at least:
 
 ## Second: build there, only after the user's yes
 
-It needs LLVM 16 or newer (`clang`, `lld-link`) and Visual Studio's
+A native build needs Strawberry Perl and NASM on the PATH for static OpenSSL, LLVM 16 or newer (`clang`, `lld-link`) and Visual Studio's
 C++ build tools with a Windows SDK, several gigabytes that stay installed. **Ask the user before installing them:**
 
 ```powershell
@@ -131,14 +131,18 @@ winget install LLVM.LLVM
 winget install Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 ```
 
-Then, in the checkout:
+Open an **x64 Native Tools Command Prompt** in the checkout. Verify that `cl.exe`, `nmake.exe`,
+`perl.exe` and `nasm.exe` are on the PATH, then run the following command.
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\build.ps1      # out\windows-x64\bloodcode.exe
 ```
 
-It fetches Blood 0.0.21 (118 MB), SQLite's source and, if there is no Node 22, Node, all pinned, into
-`%LOCALAPPDATA%\bloodcode`. It installs nothing. The first build took eight minutes, later ones one.
+It fetches Blood 0.0.21 (118 MB), SQLite and OpenSSL source and, if there is no Node 22, Node, all pinned, into
+`%LOCALAPPDATA%\bloodcode`. It installs nothing. The first build compiles OpenSSL under MSVC with `nmake build_libs`.
+The verified static libraries and headers are reused from the cache. This native Windows recipe
+needs testing on a Windows machine after the OpenSSL change. A Mac rehearsal validates the
+reduced workspace and pinned compiler using its own macOS libraries.
 
 A machine with Zig needs no LLVM: `zig clang`, `zig lld-link` and `zig ar` are the same programs. Three small
 programs named `clang.exe`, `lld-link.exe` and `llvm-ar.exe` that pass their arguments on, and `BLOOD_CC` with
