@@ -3,6 +3,8 @@
 // phone.ts DIR BASEPORT KEYFILE USER STEP...  The key stays in KEYFILE, so runs share one device.
 // Steps: list status connect exchange session socket rpc:TAG[:JSON] watch:TAG:SECONDS register activity pause:SECONDS unlink
 //        link:PORT:TOKEN, as the web and desktop apps link the server they are signed in to
+//        code:URL renew, a client without an account: a pairing link, and a new token for its session
+// USER "-" has no account: such a run never talks to the relay.
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttps from "node:https";
@@ -65,8 +67,8 @@ const print = (step: string, value: unknown) => console.log(`${step}: ${JSON.str
 const main = Effect.gen(function* () {
   const relay = yield* ManagedRelay.ManagedRelayClient;
   const sign = yield* ManagedRelay.ManagedRelayDpopSigner;
-  const { token: clerkToken } = yield* Effect.promise(() => control("/session", { userId: user }));
-  const machines = yield* relay.listEnvironments({ clerkToken });
+  const clerkToken = user === "-" ? "" : (yield* Effect.promise(() => control("/session", { userId: user }))).token;
+  const machines = user === "-" ? [] : yield* relay.listEnvironments({ clerkToken });
   // PHONE_MACHINE is the machine's id. Without it there must be only one.
   const wanted = process.env.PHONE_MACHINE;
   if (!wanted && machines.length > 1) throw new Error("several machines: set PHONE_MACHINE");
@@ -91,6 +93,21 @@ const main = Effect.gen(function* () {
         connected = yield* relay.connectEnvironment({ clerkToken, scopes: ["environment:connect"], environmentId, deviceId: "stand-in-phone" });
         print(step, { ...connected, credential: `${String(connected.credential).length} characters` });
         break;
+      case "code": {
+        const link = new URL(step.slice(5));
+        connected = { credential: new URLSearchParams(link.hash.slice(1)).get("token"),
+          endpoint: { httpBaseUrl: `${link.origin}/`, wsBaseUrl: `${link.origin.replace("http", "ws")}/ws` } };
+        print(name, link.origin);
+        break;
+      }
+      case "renew": {
+        const url = `${connected.endpoint.httpBaseUrl.replace(/\/$/, "")}/oauth/token`;
+        access = yield* Remote.exchangeRemoteDpopAccessToken({ httpBaseUrl: connected.endpoint.httpBaseUrl, credential: access.access_token,
+          credentialType: "urn:ietf:params:oauth:token-type:access_token", dpopProof: yield* sign.createProof({ method: "POST", url }) } as never);
+        print(step, { ...access, access_token: `${access.access_token.length} characters`, scope: undefined });
+        if (process.env.PHONE_SAVE) NodeFS.writeFileSync(process.env.PHONE_SAVE, JSON.stringify({ connected, access }), { mode: 0o600 });
+        break;
+      }
       case "exchange": {
         const url = `${connected.endpoint.httpBaseUrl.replace(/\/$/, "")}/oauth/token`;
         access = yield* Remote.exchangeRemoteDpopAccessToken({ httpBaseUrl: connected.endpoint.httpBaseUrl, credential: connected.credential,
