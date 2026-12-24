@@ -46,19 +46,10 @@ pub fn local_origin(host: Option<str>, port: u16) -> str {
     "http://$h:$port"
 }
 
-/// The address other devices use: with `--host 0.0.0.0`, this machine's own.
-pub fn connection_string(host: Option<str>, port: u16) -> str needs { std.sys.Net } {
-    if host == .Some("0.0.0.0") {
-        let spare: Option<str> = .None
-        let addrs: Option<Vec<std.sys.Ipv4Addr>> = try std.sys.Net.local_addrs()
-        for ip in addrs ?? [] {
-            let text = ip.text()
-            if text.starts_with("127.") || text.starts_with("169.254.") { continue }
-            // Proxies use this range for made-up addresses, so any other one is better.
-            if text.starts_with("198.18.") || text.starts_with("198.19.") { spare = .Some(text); continue }
-            return "http://$text:$port"
-        }
-        if spare is .Some(text) { return "http://$text:$port" }
+/// The address other devices use: with `--host 0.0.0.0` or `--lan`, this machine's own.
+pub fn connection_string(host: Option<str>, port: u16, lan: bool) -> str needs { std.sys.Net, std.sys.Process } {
+    if host == .Some("0.0.0.0") && best_address(addresses(), lan, !(std.os.target() is .MacOs)) is .Some(ip) {
+        return "http://${std.sys.Ipv4Addr.from_bits(ip).text()}:$port"
     }
     local_origin(host, port)
 }
@@ -237,11 +228,11 @@ fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.s
     }
 }
 
-/// The database, and the pairing token that a terminal start prints.
-fn open_db(paths: wire.Paths, desktop: bool, now: i64) -> (sqlite.Db, Option<str>) needs { sqlite.Raw, std.sys.Random } fails { Failed } {
+/// The database, and the pairing token that a terminal start prints. A `quiet` one has no terminal.
+fn open_db(paths: wire.Paths, quiet: bool, now: i64) -> (sqlite.Db, Option<str>) needs { sqlite.Raw, std.sys.Random } fails { Failed } {
     let db = sqlite.Db.open(paths.db, .ReadWrite) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
     let ready: Option<()> = try db.script("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
-    if desktop && ready is .Some(_) { return (move db, .None) }
+    if quiet && ready is .Some(_) { return (move db, .None) }
     let made: Option<t3.auth.PairingLink> = try t3.auth.create_pairing_link(db, t3.auth.admin_scopes(), t3.auth.STARTUP_SUBJECT, .None, t3.auth.PAIRING_TTL_MS, now)
     if made is .Some(link) { return (move db, .Some(link.credential.clone())) }
     sqlite.Db.close(move db)
@@ -293,6 +284,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     // Settles what an earlier server left running, before anyone can look.
     let orchestration = t3.orch.Orchestration.open(paths.db, requests, frames) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
     let around = t3.provider.read_surroundings()
+    around.vars.retain(|v| v.0 != CONTEXT_ENV)
     let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
     defer t3.provider.Wiring.release(move wiring)
     let areas = t3.rpc.Areas.new(move orchestration, t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around))
@@ -300,7 +292,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
     // Nothing after this line may fail: the listener and the database would stay open.
-    let (db, token) = open_db(paths, o.desktop, now)?
+    let (db, token) = open_db(paths, o.desktop || o.service, now)?
     let (server, handle) = bind(o) catch { Failed { message, code } => { sqlite.Db.close(move db); fail Failed { message, code } } }
     defer http.ServerHandle.release(move handle)
     let port = server.port()
@@ -328,6 +320,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer std.sync.Channel.release(move quit)
     let live = std.sync.Shared.new_mutex(t3.rpc.Live.new(setup, move db, key, desktop_of(o, now), settings.value, frames.sink(), mail.sink(), waker.share(), .Some(areas.share())))
     defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+    let files = std.sync.Shared.new_mutex(t3.web.Files.open(o.client_dir))
+    defer std.sync.Shared.release_mutex(move files)
     let out = frames.sink()
     defer std.sync.Sink.release(move out)
     let post = mail.sink()
@@ -338,13 +332,15 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let owner = t3.config.uuid()
     let record = t3.config.Runtime {
         pid: std.sys.Process.pid().to_i64(), host: o.host.clone(), port: port.to_i64(), origin: origin.clone()
-        started_at: t3.config.iso(now), version: t3.rpc.SERVER_VERSION, owner_id: .Some(owner.clone())
+        started_at: t3.config.iso(now), version: t3.rpc.SERVER_VERSION, owner_id: .Some(owner.clone()), lan: o.lan, service: o.service
     }
     if (try t3.config.write_runtime(paths, record)) is .Err(e) { log("warning: `t3 pair` cannot find this server, because ${paths.runtime_state} cannot be written: ${describe(e)}") }
     defer t3.config.clear_runtime(paths, owner)
-    announce(o, origin, connection_string(o.host, port), token)
+    announce(o, origin, connection_string(o.host, port, o.lan), token)
 
     let code: u8 = 0
+    let turned = std.sync.Shared.new_mutex(Turned {})
+    defer std.sync.Shared.release_mutex(move turned)
     scope {
         let hub_task = fork { run_hub_logged(live, mail, any, typing, commands, handover, handle) }
         let forwarder_task = fork { t3.rpc.run_forwarder(areas.orchestration.board, frames, post, waker) }
@@ -353,9 +349,9 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         let hands_task = fork { run_hands(areas, paths, around, chores, errands) }
         let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
-        let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live) } { http.WorkerPool.run(pool) } }
+        let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live, files) } { http.WorkerPool.run(pool) } }
         let watch_task = fork { watch(live, areas, paths, parent, handle, quit) }
-        let fault: Option<str> = provide { t3.web.Site(live), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+        let fault: Option<str> = provide { PrivateNet(turned, o.lan), t3.web.Site(live, files), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
             try { server.run_on_signals(signals)?; .None } catch {
                 std.sys.IoError { kind, .. } => .Some("$kind")
                 _ => .Some("two routes conflict")
@@ -393,6 +389,11 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
 
 /// Tells the terminal how to reach the server, and opens a browser for a plain `t3`.
 fn announce(o: Options, origin: str, shared: str, token: Option<str>) needs { std.sys.Stdio, std.sys.Process } {
+    if o.service {
+        // The service's log is no place for a sign-in code.
+        say("T3 Code server is ready.\nConnection string: $shared\nRun `t3 pair --base-dir ${shell_word(o.paths.base_dir)}` on this machine to connect a device.\n")
+        return
+    }
     let code = token ?? return
     if o.headless { say(headless_output(shared, code, is_loopback(o.host))); return }
     say("Authentication required. Open T3 Code using the pairing URL.\n  pairingUrl: ${pairing_url(origin, code)}")

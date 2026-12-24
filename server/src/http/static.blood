@@ -37,7 +37,7 @@ fn extension(name: str) -> str {
 
 fn media_type(path: str) -> str {
     match extension(path) {
-        "html" => "text/html; charset=utf-8"
+        "html" | "htm" => "text/html"
         "js" | "mjs" => "text/javascript"
         "css" => "text/css"
         "json" | "map" => "application/json"
@@ -55,19 +55,61 @@ fn media_type(path: str) -> str {
         "mp3" => "audio/mpeg"
         "glb" => "model/gltf-binary"
         "txt" => "text/plain"
+        "wgsl" => "text/wgsl"
+        "gltf" => "model/gltf+json"
+        "ktx2" => "image/ktx2"
+        "avif" => "image/avif"
+        "otf" => "font/otf"
+        "wav" => "audio/wav"
+        "ogg" => "audio/ogg"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        "pdf" => "application/pdf"
+        "xml" => "application/xml"
+        "md" => "text/markdown"
         _ => "application/octet-stream"
     }
 }
 
-/// Build output carries a hash in its name, as in `assets/index-Ab3_x9Qz.js`, and never changes.
-fn is_hashed(root: str, file: str) -> bool {
-    let rest = after(file, std.path.join(root, "assets/")) ?? return false
-    let dot = std.bytes.of_str(rest)
+/// The web client's files, shared by the threads that answer for them.
+pub struct Files {
+    root: Option<str>
+    /// What the client's build says it wrote, as paths inside `root`.
+    built: Set<str>
+    packed: Map<str, Packed>
+}
+
+struct Packed { etag: str, bytes: Vec<u8> }
+
+pub fn Files.open(root: Option<str>) -> Files needs { std.sys.Fs } {
+    let built: Set<str> = Set.new()
+    if root is .Some(dir) && (try std.sys.Fs.read(std.path.join(dir, ".vite/manifest.json"))) is .Ok(bytes) {
+        let manifest = (try t3.config.parse(std.text.from_utf8_lossy(bytes.view_of()))).ok() ?? .Null
+        if manifest is .Object { values, .. } {
+            for i in 0..values.len() {
+                let entry = values[i]
+                if t3.config.get_str(entry, "file") is .Some(f) { let _ = built.insert(f.clone()) }
+                for list in ["css", "assets"] {
+                    if t3.config.get(entry, list) is .Some(v) && v is .List { items } {
+                        for k in 0..items.len() { if items[k] is .Str { value } { let _ = built.insert(value.clone()) } }
+                    }
+                }
+            }
+        }
+    }
+    Files { root: root.clone(), built, packed: Map.new() }
+}
+
+/// Whether a file, named inside the client's directory, can be kept for good: the build lists it and
+/// its name carries a hash, as in `assets/index-Ab3_x9Qz.js`. The name alone proves nothing.
+fn is_immutable(built: Set<str>, name: str) -> bool {
+    let rest = after(name, "assets/") ?? return false
+    let bytes = std.bytes.of_str(rest)
     let end: u64 = 0
-    for i in 0..dot.len() { if dot[i] == '.' { end = i } }
-    if end < 10 || dot[end - 9] != '-' { return false }
-    for i in end - 8..end { if !(std.text.is_ascii_alnum(dot[i]) || dot[i] == '-' || dot[i] == '_') { return false } }
-    true
+    for i in 0..bytes.len() { if bytes[i] == '.' { end = i } }
+    if end < 10 || bytes[end - 9] != '-' { return false }
+    for i in end - 8..end { if !(std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '-' || bytes[i] == '_') { return false } }
+    built.contains(name)
 }
 
 fn http_date(t: std.time.Timestamp) -> str {
@@ -87,31 +129,80 @@ fn is_unchanged(etag: str, modified: std.time.Timestamp, if_none_match: Option<s
     false
 }
 
-pub fn static_response(root: str, path: str, if_none_match: Option<str>, if_modified_since: Option<str>) -> http.Response needs { std.sys.Fs } {
+/// What a request says about the copy it holds and the encodings it takes.
+struct Asked { if_none_match: Option<str> = .None, if_modified_since: Option<str> = .None, accept_encoding: Option<str> = .None }
+
+fn asked(req: http.Request) -> Asked {
+    Asked { if_none_match: req.header("if-none-match"), if_modified_since: req.header("if-modified-since"), accept_encoding: req.header("accept-encoding") }
+}
+
+fn static_response(files: std.sync.Shared<std.sync.Mutex<Files>>, path: str, a: Asked) -> http.Response needs { std.sys.Fs } {
+    let root = std.sync.Shared.with_mutex(files, |mut f| -> Option<str> { f.root.clone() }) ?? return http.Response.text(503, "No static directory configured and no dev URL set.")
     let wanted = file_for(root, path) ?? return http.Response.text(400, "Invalid static file path")
     let index = std.path.join(root, "index.html")
     for file in [wanted, index] {
         let stat = (try std.sys.Fs.stat(file)).ok() ?? continue
         if !(stat.kind is .File) { continue }
         if file.ends_with(".html") {
+            // Without a validator, because an update can keep a page's size and time and change what it loads.
             let page = (try std.sys.Fs.read(file)).ok() ?? break
-            return http.Response.bytes(200, page)
+            return packed(http.Response.bytes(200, page)
                 .with_content_type("text/html; charset=utf-8")
                 .with_header("cache-control", "no-cache")
                 .with_header("content-security-policy", "frame-ancestors 'none'")
-                .with_header("x-frame-options", "DENY")
+                .with_header("x-frame-options", "DENY"), a.accept_encoding)
         }
-        let etag = "W/\"${hex(stat.len)}-${hex((stat.modified.ns / 1_000_000).to_u64())}\""
-        let cache = if is_hashed(root, file) { IMMUTABLE } else { "no-cache" }
-        let same = is_unchanged(etag, stat.modified, if_none_match, if_modified_since)
-        let answer = if same {
-            http.Response.empty(304)
+        let name = after(file, if root.ends_with("/") { root } else { "$root/" }) ?? ""
+        let forever = std.sync.Shared.with_mutex(files, |mut f| -> bool { is_immutable(f.built, name) })
+        let etag = etag_of(stat, forever)
+        let kind = media_type(file)
+        let answer = if is_unchanged(etag, stat.modified, a.if_none_match, a.if_modified_since) {
+            varying(http.Response.empty(304))
         } else {
-            http.Response.bytes(200, (try std.sys.Fs.read(file)).ok() ?? break).with_content_type(media_type(file))
+            body_of(files, file, name, etag, stat.len, kind, a.accept_encoding) ?? break
         }
-        return answer.with_header("cache-control", cache).with_header("etag", etag).with_header("last-modified", http_date(stat.modified))
+        return answer
+            .with_header("cache-control", if forever { IMMUTABLE } else { "no-cache" })
+            .with_header("etag", etag)
+            .with_header("last-modified", http_date(stat.modified))
     }
     http.Response.text(404, "Not Found")
+}
+
+/// Names one version of a file. One that keeps its name across updates can also keep its size and
+/// time, when a build sets them. The time its entry last changed cannot be kept, so no stale copy
+/// passes as current.
+fn etag_of(stat: std.sys.Stat, forever: bool) -> str {
+    let replaced = if forever { "" } else { "-${hex(stat.changed.ns.to_u64())}" }
+    "W/\"${hex(stat.len)}-${hex((stat.modified.ns / 1_000_000).to_u64())}$replaced\""
+}
+
+/// A file's bytes. What was compressed once is kept, because every new browser asks for it again.
+fn body_of(files: std.sync.Shared<std.sync.Mutex<Files>>, file: str, name: str, etag: str, len: u64, kind: str, accept: Option<str>) -> Option<http.Response> needs { std.sys.Fs } {
+    if !is_packable(kind) { return .Some(http.Response.bytes(200, (try std.sys.Fs.read(file)).ok()?).with_content_type(kind)) }
+    let packing = packing_for(accept)
+    if packing is .Some(p) && len >= LEAST_PACKED {
+        let key = "${name_of(p)} $name"
+        let kept = std.sync.Shared.with_mutex(files, |mut f| -> Option<Vec<u8>> {
+            let held = (try f.packed.get(key)).ok()?
+            if held.etag == etag { .Some(held.bytes) } else { .None }
+        })
+        let bytes = match move kept {
+            .Some(b) => b
+            .None => {
+                let plain = (try std.sys.Fs.read(file)).ok()?
+                let small = pack(plain.view_of(), p)
+                // A file cut short while it was read must not become the kept copy.
+                if plain.len() == len {
+                    let copy = Packed { etag: etag.clone(), bytes: small.clone() }
+                    std.sync.Shared.with_mutex(files, |mut f| { let _ = f.packed.insert(key.clone(), copy.clone()) })
+                }
+                small
+            }
+        }
+        return .Some(varying(http.Response.bytes(200, bytes).with_content_type(kind)).with_header("content-encoding", name_of(p)))
+    }
+    .Some(varying(http.Response.bytes(200, (try std.sys.Fs.read(file)).ok()?).with_content_type(kind)))
 }
 
 fn hex(n: u64) -> str {
@@ -132,10 +223,53 @@ test "static paths stay inside the client directory" {
     assert file_for("/c", "/a/../../etc/x.y") is .None
     assert file_for("/c", "/a/..\\..\\x.y") is .None
     assert file_for("/c", "/a\0.js") is .None
-    assert is_hashed("/c", "/c/assets/index-Ab3_x9Qz.js")
-    assert !is_hashed("/c", "/c/assets/index.js")
-    assert !is_hashed("/c", "/c/index-Ab3_x9Qz.js")
-    assert media_type("/c/a.WOFF2") == "font/woff2"
+    let built: Set<str> = Set.new()
+    for f in ["assets/index-Ab3_x9Qz.js", "assets/index.js", "index-Ab3_x9Qz.js"] { let _ = built.insert(f.clone()) }
+    assert is_immutable(built, "assets/index-Ab3_x9Qz.js")
+    assert !is_immutable(built, "assets/other-Ab3_x9Qz.js")
+    assert !is_immutable(built, "assets/index.js")
+    assert !is_immutable(built, "index-Ab3_x9Qz.js")
+    assert media_type("/c/a.WOFF2") == "font/woff2" && media_type("/c/app.wasm") == "application/wasm"
+    assert media_type("/c/app.js") == "text/javascript" && media_type("/c/draw.wgsl") == "text/wgsl"
     assert http_date(std.time.Timestamp { ns: 1_797_940_493_000_000_000 }) == "Tue, 22 Dec 2026 11:54:53 GMT"
     assert hex(146750) == "23d3e"
+}
+
+test "a browser keeps only what an update cannot change" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = (try std.sys.Fs.resolve(dir.path()))?
+        (try std.sys.Fs.make_dir_all("$root/.vite"))?
+        (try std.sys.Fs.make_dir_all("$root/assets"))?
+        let code = std.text.repeat("draw();\n", 200)
+        (try std.sys.Fs.write_atomic("$root/.vite/manifest.json", std.bytes.of_str(r#"{"index.html":{"file":"assets/index-Ab3_x9Qz.js","css":["assets/index-00000000.css"]}}"#)))?
+        for name in ["index.html", "app.js", "assets/index-Ab3_x9Qz.js", "assets/mine-Ab3_x9Qz.js"] { (try std.sys.Fs.write_atomic("$root/$name", std.bytes.of_str(code)))? }
+        let files = std.sync.Shared.new_mutex(Files.open(.Some(root.clone())))
+        defer std.sync.Shared.release_mutex(move files)
+        let gzip = Asked { accept_encoding: .Some("gzip") }
+
+        let page = static_response(files, "/", gzip)
+        assert page.header("cache-control") == .Some("no-cache") && page.header("etag") is .None && page.header("content-encoding") == .Some("gzip")
+        // A page of an older build asks for a file that is gone, and must not keep what it gets instead.
+        let gone = static_response(files, "/assets/index-87654321.js", Asked {})
+        assert gone.content_type == "text/html; charset=utf-8" && gone.header("cache-control") == .Some("no-cache")
+        let built = static_response(files, "/assets/index-Ab3_x9Qz.js", gzip)
+        assert built.header("cache-control") == .Some(IMMUTABLE) && built.header("content-encoding") == .Some("gzip")
+        assert static_response(files, "/assets/index-Ab3_x9Qz.js", gzip).body == built.body
+        assert static_response(files, "/assets/mine-Ab3_x9Qz.js", gzip).header("cache-control") == .Some("no-cache")
+
+        // An update that keeps the name, the size and the time of a file still replaces it.
+        let old = static_response(files, "/app.js", gzip)
+        let again = Asked { if_none_match: old.header("etag"), accept_encoding: .Some("gzip") }
+        let same = static_response(files, "/app.js", again)
+        assert old.header("cache-control") == .Some("no-cache") && same.status == 304 && same.header("vary") == .Some("Accept-Encoding")
+        let before = (try std.sys.Fs.stat("$root/app.js"))?
+        (try std.sys.Fs.write_atomic("$root/app.js", std.bytes.of_str(std.text.repeat("wipe();\n", 200))))?
+        let after_it = (try std.sys.Fs.stat("$root/app.js"))?
+        after_it.modified = before.modified
+        assert after_it.len == before.len && etag_of(after_it, false) != etag_of(before, false)
+        let new = static_response(files, "/app.js", again)
+        assert new.status == 200 && new.body != old.body && new.header("etag") != old.header("etag")
+    }
 }
