@@ -33,7 +33,7 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Work that outlives its run: Stop ends it, a restart or a closed session names it in the next prompt | `background.mjs` against 6701, with a restart in between: equal answers, and the model was told the same. |
 | News of several checks of one watched pull request joins the message that waits (`approvalBatch`) | A unit test only. |
 | Going back and forth: 6627, ours, 6701, ours on one home, each time stopped in the middle of a turn, with queued messages, an open question and a task that came due | `switches.mjs`. At each stop the other server takes over a copy and is told the same: 96 answers and all prompts compared, 0 unexplained differences. The script names the four known ones. |
-| A long life: 330 threads, 1.09 GB, ten minutes of turns without a pause (about 1,400, none failed) | `life.mjs`. Memory follows the open agent sessions, about 1 MB each, which close after 30 idle minutes: 45 to 75 MB, 92 at most. The write-ahead log stayed under 13 MB. Sending took 9 to 11 ms, opening 27, searching 28 to 43 (medians, on a busy machine; the worst single send took 3.8 s). |
+| A long life: 330 threads, 1.09 GB, ten minutes of turns without a pause (1,931, none failed), and an hour of about four a minute (232, none failed) | `life.mjs`, a stand-in for Codex. Without a pause: 51 to 61 MB once running, 97 at most; the write-ahead log stayed under 7 MB; sending took 8 to 10 ms, opening 26, searching 26 to 40 (medians; the worst opening took 1.7 s, on a busy machine). In the slow hour memory stayed at 33 to 36 MB after the first minutes, open files at 43, and agents nobody needed were closed. |
 | Places in the event log (`eventLogId`): a cursor goes on only in the run of the server that gave it, or one that kept the log | Through the engine, across a restart. |
 | Official web client | Headless Chrome, with a throwaway build that has a scripted agent: sign in, open the project, send a message, watch the text arrive, approve a command, stop a turn, reload. Not repeated since the first round. |
 | Official CLI | `project add` and `project rename` against our server. |
@@ -184,7 +184,7 @@ Projects:
 
 ## Not verified
 
-- Titles by a real model through this server. Mobile apps. Linux. A server that runs for days.
+- Titles by a real model through this server. Mobile apps. Linux. A server that runs for longer than an hour.
 - Forks, schedules and fresh sessions with a real model. The checks used the real Codex program with a
   stand-in model, and Claude only through the scripted provider.
 
