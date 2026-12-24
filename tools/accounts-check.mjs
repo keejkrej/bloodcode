@@ -59,7 +59,7 @@ const read = async (threadId) => (await server.call("orchestration.getThreadProj
 const over = ["completed", "failed", "interrupted", "cancelled"];
 const make = (threadId, instanceId) => order("thread.create", { threadId, projectId: "p", title: threadId, modelSelection: { instanceId, model: "m" }, runtimeMode: "full-access", interactionMode: "default", branch: null, worktreePath: null });
 const settled = (threadId, runs) => until(async () => { const p = await read(threadId); return p.runs.length === runs && p.runs.every((r) => over.includes(r.status)) ? p : pause(100); }, 20000);
-const said = (p) => JSON.stringify(p?.turnItems ?? p ?? null).match(/(?:I am|Called as) [\w-]+(?:@example\.com)?\./g) ?? [];
+const said = (p) => JSON.stringify(p?.turnItems ?? p ?? null).match(/(?:I am|Called as) [\w.-]+(?:@example\.com)?\./g) ?? [];
 const say = async (threadId, runs, text = "Who are you?", more = {}) => { const sent = await order("message.dispatch", { threadId, messageId: `m${++count}`, text, attachments: [], dispatchMode: { type: "start_immediately" }, ...more }); if (sent._tag !== "Success") console.log(JSON.stringify(sent)); return settled(threadId, runs); };
 await server.call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "p", workspaceRoot: repo });
 await Promise.all(ids.map((id) => make(`t-${id}`, id)));
