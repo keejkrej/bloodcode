@@ -69,6 +69,55 @@ sub header {
     return 0;
 }
 
+# Linux startup files are little-endian ELF64 relocatable objects. Check
+# the section table and the extent of every section backed by file bytes.
+sub elf_object {
+    my ($in, $machine) = @_;
+    my ($size, $buf) = (-s $in, '');
+    return 0 unless read($in, $buf, 64) == 64 && $buf =~ /\A\x7fELF\x02\x01\x01/;
+    my ($type, $arch, $version, $table, $header, $entry, $count, $names) =
+        unpack('@16v2V@40Q<@52v@58v3', $buf);
+    return 0 unless $type == 1 && $arch == $machine && $version == 1 && $header == 64 &&
+        $entry == 64 && $count > 1 && $names < $count && $table >= 64 && $table <= $size - 64 * $count;
+    seek($in, $table, 0) or return 0;
+    my $payload = 0;
+    for my $i (0 .. $count - 1) {
+        return 0 unless read($in, $buf, 64) == 64;
+        my ($kind, $offset, $length) = unpack('@4V@24Q<2', $buf);
+        return 0 if (!$i && $kind != 0) || ($names && $i == $names && $kind != 3);
+        next if !$length || $kind == 8; # SHT_NOBITS, e.g. .bss
+        return 0 if $offset < 64 || $offset > $size || $length > $size - $offset;
+        return 0 if $offset < $table + 64 * $count && $offset + $length > $table;
+        $payload = 1 if $kind == 1; # SHT_PROGBITS
+    }
+    return $payload;
+}
+
+# MinGW's crt2.o is AMD64 COFF. Its symbols and strings follow the section
+# data, so a truncated file can still have an intact section table.
+sub coff_object {
+    my ($in) = @_;
+    my ($size, $buf) = (-s $in, '');
+    return 0 unless read($in, $buf, 20) == 20;
+    my ($arch, $count, $symbols, $nsyms, $optional) = unpack('v2@8V2v', $buf);
+    my $data = 20 + 40 * $count;
+    my $strings = $symbols + 18 * $nsyms;
+    return 0 unless $arch == 0x8664 && $count && !$optional && $nsyms &&
+        $symbols >= $data && $strings + 4 <= $size;
+    my $code = 0;
+    for (1 .. $count) {
+        return 0 unless read($in, $buf, 40) == 40;
+        my ($length, $offset, $reloc, $nreloc, $flags) = unpack('@16V3@32v@36V', $buf);
+        return 0 if $nreloc && ($reloc < $data || $reloc + 10 * $nreloc > $symbols);
+        next if !$length || ($flags & 0x80); # uninitialized data
+        return 0 if $offset < $data || $offset + $length > $symbols;
+        $code = 1 if $flags & 0x20;
+    }
+    return 0 unless $code && seek($in, $strings, 0) && read($in, $buf, 4) == 4;
+    my $length = unpack('V', $buf);
+    return $length >= 4 && $strings + $length <= $size;
+}
+
 sub complete {
     my ($dir, $dest, $target, $unsealed) = @_;
     my ($inc, $lib) = qw(include lib);
@@ -106,7 +155,15 @@ sub complete {
         my $path = "$dir/$inc/$file";
         return 0 unless -f $path && -s _ && (!$unsealed || header($path));
     }
-    for my $file (@objects, @archives) { return 0 unless -f "$dir/$lib/$file" && -s _; }
+    # Older v1 digests could describe a truncated startup file.
+    for my $file (@objects) {
+        my $path = "$dir/$lib/$file";
+        return 0 unless -f $path;
+        open my $in, '<:raw', $path or return 0;
+        return 0 unless $target eq 'windows-x64' ? coff_object($in)
+            : elf_object($in, $target eq 'linux-x64' ? 62 : 183);
+    }
+    for my $file (@archives) { return 0 unless -f "$dir/$lib/$file" && -s _; }
     if ($unsealed) {
         for my $file (@archives) { return 0 unless archive("$dir/$lib/$file"); }
     }

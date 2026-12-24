@@ -23,6 +23,28 @@ archive() {
     printf '%-16s%-12s%-6s%-6s%-8s%-10s\140\n%s\n' file.o/ 0 0 0 644 4 "$1"
 }
 header() { echo "#define TAG $1"; }
+# Synthetic relocatable objects with a four-byte tag in .text and a .bss
+# section that occupies memory but has no bytes in the file.
+startup_object() {
+    perl -e '
+        my ($target, $tag, $length) = @ARGV;
+        if ($target =~ /^windows-/) {
+            my $machine = $target eq "windows-x64" ? 0x8664 : 0x14c;
+            print pack("v2V3v2", $machine, 2, 0, 104, 1, 0, 0);
+            print pack("a8V6v2V", ".text", 0, 0, $length, 100, 0, 0, 0, 0, 0x60000020);
+            print pack("a8V6v2V", ".bss", 0, 0, 4096, 0, 0, 0, 0, 0, 0xc0000080);
+            print "$tag\n", pack("a8Vv2CCV", "start", 0, 1, 32, 2, 0, 4);
+        } else {
+            my $machine = $target eq "linux-x64" ? 62 : 183;
+            print pack("a16v2VQ<3Vv6", "\x7fELF\x02\x01\x01", 1, $machine, 1,
+                0, 0, 96, 0, 64, 0, 0, 64, 4, 3);
+            print "$tag\n", pack("a28", "\0.text\0.bss\0.shstrtab\0"), "\0" x 64;
+            print pack("V2Q<4V2Q<2", 1, 1, 6, 0, 64, $length, 0, 0, 4, 0);
+            print pack("V2Q<4V2Q<2", 7, 8, 3, 0, 68, 4096, 0, 0, 4, 0);
+            print pack("V2Q<4V2Q<2", 12, 3, 0, 0, 68, 22, 0, 0, 1, 0);
+        }
+    ' "$1" "$2" "${3:-4}"
+}
 make_tree() (
     dir=$1
     tag=$2
@@ -34,7 +56,6 @@ make_tree() (
         openssl-mac) archives='libbc_ssl.a libbc_crypto.a' ;;
         windows-x64)
             headers='windows.h winsock2.h ws2tcpip.h wincrypt.h'
-            objects=crt2.o
             archives='ssl.lib crypto.lib sqlite3.lib kernel32.lib synchronization.lib bcrypt.lib
                 ws2_32.lib ucrt.lib iphlpapi.lib advapi32.lib crypt32.lib user32.lib libmingw32.a
                 libmingwex.a vcruntime.lib msvcrt.lib legacy_stdio_definitions.lib liblibcmt.a liboldnames.a'
@@ -42,13 +63,12 @@ make_tree() (
         linux-*)
             mkdir -p "$dir/$inc/sys" "$dir/$inc/linux" "$dir/$inc/bits"
             headers='unistd.h pthread.h bits/alltypes.h sys/types.h sys/socket.h sys/mman.h linux/mman.h'
-            objects='crt1.o crti.o crtn.o crtbeginT.o crtend.o'
             archives='libssl.a libcrypto.a libsqlite3.a libc.a libgcc.a libgcc_eh.a'
             ;;
     esac
     if [ "$target" != openssl-mac ]; then
         for h in sqlite3.h stdint.h stdio.h stdlib.h string.h $headers; do header "$tag" > "$dir/$inc/$h"; done
-        for o in $objects; do echo "$tag" > "$dir/$lib/$o"; done
+        for o in $objects; do startup_object "$target" "$tag" > "$dir/$lib/$o"; done
         mkdir "$dir/bin"
         # Expand just the wrapper template. Never run the compiler or evaluate shell input.
         root=$dest triple=${triple:-} clang=$work/unused perl -0777 -ne '
@@ -138,14 +158,16 @@ expect no
 
 for target in linux-x64 linux-arm64 windows-x64; do
     case "$target" in
-        linux-x64) triple=x86_64-linux-musl ;;
-        linux-arm64) triple=aarch64-linux-musl ;;
+        linux-x64) triple=x86_64-linux-musl wrong=linux-arm64 ;;
+        linux-arm64) triple=aarch64-linux-musl wrong=linux-x64 ;;
+        windows-x64) wrong=windows-x86 ;;
     esac
     if [ "$target" = windows-x64 ]; then
-        script=sysroot-windows.sh inc=include lib=lib ssl=ssl.lib startup=crt2.o
+        script=sysroot-windows.sh inc=include lib=lib ssl=ssl.lib startup=crt2.o objects=crt2.o
         platform_header=windows.h runtime=kernel32.lib sqlite=sqlite3.lib
     else
-        script=sysroot.sh inc=usr/include/$triple lib=usr/lib/$triple ssl=libssl.a startup=crtbeginT.o
+        script=sysroot.sh inc=usr/include/$triple lib=usr/lib/$triple ssl=libssl.a startup=crt1.o
+        objects='crt1.o crti.o crtn.o crtbeginT.o crtend.o'
         platform_header=sys/socket.h runtime=libgcc.a sqlite=libsqlite3.a
     fi
     dest=$store/$target-$(cat "$scripts/$script" "$scripts/openssl.sh" | shasum -a 256 | cut -c1-12)
@@ -154,6 +176,19 @@ for target in linux-x64 linux-arm64 windows-x64; do
     missing "$dest/$inc/$platform_header"
     missing "$dest/$inc/sqlite3.h"
     missing "$dest/$lib/$startup"
+    for o in $objects; do
+        printf x > "$dest/$lib/$o"
+        expect no
+        startup_object "$target" old > "$dest/$lib/$o"
+    done
+    object=$dest/$lib/$startup
+    perl -e 'truncate($ARGV[0], (-s $ARGV[0]) - 1) or die $!' "$object"
+    expect no
+    startup_object "$wrong" old > "$object"
+    expect no
+    startup_object "$target" old 4096 > "$object"
+    expect no
+    startup_object "$target" old > "$object"
     missing "$dest/$lib/$ssl"
     missing "$dest/$lib/$runtime"
     missing "$dest/$lib/$sqlite"
@@ -180,6 +215,9 @@ for target in linux-x64 linux-arm64 windows-x64; do
     expect yes
     missing "$work/unused"
     missing "$dest/$lib/$startup"
+    startup_object "$target" bad > "$object"
+    expect no
+    startup_object "$target" old > "$object"
     header bad > "$dest/$inc/sqlite3.h"
     expect no
     header old > "$dest/$inc/sqlite3.h"
@@ -194,6 +232,10 @@ for target in linux-x64 linux-arm64 windows-x64; do
     expect no
     if consume >/dev/null 2>&1; then fail "$target reused altered wrapper"; fi
     make_tree "$work/$target/build" new
+    printf x > "$work/$target/build/$lib/$startup"
+    reject publish "$dest" "$work/$target/build"
+    [ ! -e "$work/$target/build/inputs.sha256" ]
+    startup_object "$target" new > "$work/$target/build/$lib/$startup"
     cache publish "$dest" "$work/$target/build"
     [ "$(consume)" = "$dest" ]
     header new | cmp - "$dest/$inc/sqlite3.h"
