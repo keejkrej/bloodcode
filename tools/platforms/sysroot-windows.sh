@@ -1,9 +1,10 @@
 #!/bin/sh
 # Makes the folder a Windows build on macOS or Linux links against and prints its path. usage: sysroot-windows.sh
 # It holds what mingw-w64 has of the Windows and C headers and import libraries (free to pass on, unlike
-# Microsoft's SDK), its start-up code, SQLite and a clang that finds them. It is made once per version in
+# Microsoft's SDK), its start-up code, SQLite, OpenSSL and a clang that finds them. It is made once per version in
 # ${BLOODCODE_CACHE:-~/.cache/bloodcode}. Every download is pinned by version and SHA-256.
 set -eu
+openssl=$(cd "$(dirname "$0")" && pwd)/openssl.sh
 common=mingw-w64-common_12.0.0-5_all.deb
 common_sum=97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990
 libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
@@ -14,7 +15,7 @@ debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/m
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
-root=$cache/windows-x64-$(shasum -a 256 "$0" | cut -c1-12)
+root=$cache/windows-x64-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
 if [ -f "$root/ready" ]; then echo "$root"; exit 0; fi
 
 say() { echo "sysroot: $*" >&2; }
@@ -56,7 +57,7 @@ lib=$work/root/lib
 # One package's headers are mostly links to the other's.
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
-for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
+for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
 gnu="$clang --target=x86_64-w64-windows-gnu"
@@ -96,6 +97,8 @@ say "compiling SQLite for windows-x64"
 $gnu -nostdlibinc -isystem "$work/root/include" -O2 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_COLUMN_METADATA \
     -DSQLITE_OMIT_LOAD_EXTENSION -c "$work/sqlite/$sqlite/sqlite3.c" -o "$work/sqlite3.o"
 "$ar" rcsD "$lib/sqlite3.lib" "$work/sqlite3.o"
+
+BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 
 # Blood builds for Microsoft's names and calling rules, which mingw-w64 shares on this processor. C files
 # are compiled the GNU way, as these headers want it, and a link gets the libraries and start-up code.
