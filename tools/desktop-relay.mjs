@@ -18,7 +18,7 @@ const domain = "connect.localhost:" + front;
 const origin = "https://" + domain;
 const envFor = (name) => ({
   HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name),
-  BLOODCODE_RELAY_CA: ca.pem, T3_RELAY_CA: ca.pem,
+  BLOODCODE_RELAY_CA: ca.pem,
 });
 
 async function completed(child, label) {
@@ -34,7 +34,7 @@ async function control(env, ...args) {
   return JSON.parse(await completed(cmd, "relay " + args[0]));
 }
 const machines = [];
-for (const name of ["Office", "Workshop"]) {
+for (const name of ["Office", "Workshop", "Studio", "Lab"]) {
   const env = envFor(name);
   const { key } = await control(env, "prepare");
   machines.push({ name, key, env });
@@ -76,31 +76,66 @@ const data = path.join(desktop.BLOODCODE_HOME, "userdata");
 const vault = () => fs.readdirSync(store).filter((k) => k.startsWith("item-") && fs.statSync(path.join(store, k)).size);
 const launch = async (steps, env = desktop, keychain = store) => start(probe,
   [server, env.BLOODCODE_HOME, String(await freePort()), "is:online", ...steps],
-  { ...env, RELAY: origin, RELAY_TEST_LOCAL: "yes", ROOT_PEM: ca.pem, KEYCHAIN: keychain });
+  { ...env, RELAY: origin, RELAY_TEST_LOCAL: "yes", ROOT_PEM: ca.pem, KEYCHAIN: keychain, BLOODCODE_DEVICE_NAME: "Desktop Check" });
 async function localSessions(env) {
   const rows = JSON.parse(await completed(start(server, ["auth", "session", "list", "--json"], env), "count local sessions"));
   return (rows.sessions ?? rows).map((s) => s.sessionId);
 }
-const online = ["signed-in", "count:3", "on:1", "is:online", "on:2", "is:online", "machines", "account"];
-const first = await launch(["count:1", "sign-in:", "page", ...online]);
-const url = await until(() => first.said.match(/  page (https:\/\/[^\s]+)/)?.[1], 30000);
-if (!url || new URL(url).origin !== origin) throw new Error("No authorization URL for this relay");
+const online = ["signed-in", "count:" + (machines.length + 1), ...machines.flatMap((_, i) => ["on:" + (i + 1), "is:online"]), "machines", "account"];
 const browser = new Browser();
-const { to } = await press(browser, await browser.open(url), { origin });
-const back = new URL(url).searchParams.get("redirect_uri");
-if (!/^http:\/\/127\.0\.0\.1:\d+\/back$/.test(back) || !to.startsWith(back + "?")) throw new Error("Unexpected callback address");
-const callback = await fetch(to, { redirect: "error", signal: AbortSignal.timeout(20000) });
-check("the app accepts the signed Railway sign-in", callback.ok && (await callback.text()).includes("You are signed in"));
+async function authorize(child) {
+  const url = await until(() => child.said.match(/  page (https:\/\/[^\s]+)/)?.[1], 30000);
+  if (!url || new URL(url).origin !== origin) throw new Error("No authorization URL for this relay");
+  const { to } = await press(browser, await browser.open(url), { origin });
+  const back = new URL(url).searchParams.get("redirect_uri");
+  if (!/^http:\/\/127\.0\.0\.1:\d+\/back$/.test(back) || !to.startsWith(back + "?")) throw new Error("Unexpected callback address");
+  const callback = await fetch(to, { redirect: "error", signal: AbortSignal.timeout(20000) });
+  return callback.ok && (await callback.text()).includes("You are signed in");
+}
+const begin = ["count:1", "sign-in:", "page"];
+const first = await launch([...begin, ...online]);
+check("the app accepts the signed Railway sign-in", await authorize(first));
 const output = await completed(first, "desktop login");
 const active = output.split("\n").filter((line) => /\.connect\.localhost:\d+ Reach\.Computer encrypted ACTIVE/.test(line));
-check("one login opens both remote machines under their registered names", railway.tokens === 1 && machines.every(({ name }) => active.some((line) => line.includes(" " + name + " ["))));
-check("only the Keychain holds all three remote sessions", vault().length === 3 && !fs.existsSync(path.join(data, "native-client-sessions")));
-const again = await launch([...online, "sign-out", "signed-out", "count:1", "wait:500", "error-free"]);
-await completed(again, "desktop restart");
-check("restart uses the same login and sign-out clears it", railway.tokens === 1 && vault().length === 0 && !JSON.parse(fs.readFileSync(path.join(data, "native-client-machines.json"))).machines.length);
-const last = await launch(["count:1", "signed-out", "error-free"]);
-await completed(last, "signed-out restart");
-check("the next start stays signed out", railway.tokens === 1 && vault().length === 0);
+check("one login opens four remote machines under their registered names", railway.tokens === 1 && machines.every(({ name }) => active.some((line) => line.includes(" " + name + " ["))));
+check("only the Keychain holds the relay and four machine sessions", vault().length === 5 && !fs.existsSync(path.join(data, "native-client-sessions")));
+const gone = () => vault().length === 0 && !JSON.parse(fs.readFileSync(path.join(data, "native-client-machines.json"))).machines.length;
+const again = await launch([...online, "signed-out", "count:1", "account", "wait:500"]);
+if (!await until(() => again.said.includes("> signed-out"), 30000)) throw new Error("Desktop did not restore all machines");
+check("a restart needs no new login", railway.tokens === 1);
+await browser.open(origin + "/signin");
+const logins = railway.tokens;
+const devices = (await browser.open(origin + "/devices")).body;
+const deviceId = devices.match(/<h2>Desktop Check<\/h2>[\s\S]*?name="id" value="([^"]+)"/)?.[1];
+if (!deviceId) throw new Error("Desktop not registered in dashboard");
+const prior = await Promise.all(machines.map(({ env }) => localSessions(env)));
+await browser.open(origin + "/devices/signout", { form: { id: deviceId } });
+const signedOut = await completed(again, "dashboard revocation");
+check("dashboard revocation removes the complete machine list and all credentials", gone() && signedOut.includes("You were signed out"));
+const none = await until(async () => {
+  const left = await Promise.all(machines.map(({ env }) => localSessions(env)));
+  return left.every((sessions, i) => prior[i].length > 0 && !sessions.some((id) => prior[i].includes(id)));
+});
+check("the four servers revoke their sessions", none);
+const restart = async () => completed(await launch(["count:1", "signed-out", "error-free"]), "signed-out restart");
+await restart();
+check("a revoked device stays signed out across restart", railway.tokens === logins && gone());
+const fresh = await launch([...begin, ...online, "sign-out", "signed-out", "count:1", "wait:500", "error-free"]);
+if (!await authorize(fresh)) throw new Error("Fresh account sign-in failed");
+await completed(fresh, "local sign-out");
+await restart();
+check("local sign-out also survives a restart", gone());
+
+// Hold the mock vault write across sign-out as if macOS were waiting for a user response.
+const hold = path.join(store, "hold-write");
+fs.writeFileSync(hold, "yes");
+const delayed = await launch([...begin, "signed-in", "sign-out", "wait:105", "signed-out", "count:1", "wait:500"]);
+if (!await authorize(delayed)) throw new Error("Delayed sign-in failed");
+if (!await until(() => fs.existsSync(path.join(store, "writing")) && delayed.said.includes("> wait:105"), 5000)) throw new Error("No delayed vault write");
+fs.unlinkSync(hold);
+await completed(delayed, "delayed sign-out");
+await restart();
+check("sign-out during a delayed vault write cannot restore the account", gone());
 check("repeated desktop bootstrap leaves one active session and no token file",
   (await localSessions(desktop)).length === 1 && !fs.existsSync(path.join(data, "native-client-session")));
 
