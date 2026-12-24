@@ -28,7 +28,7 @@ try {
   const tools = ["Dockerfile", "Dockerfile.prebuilt", "Dockerfile.dockerignore", "Dockerfile.prebuilt.dockerignore", "context.mjs", "build.sh", "start.sh"];
   for (const f of tools) put("relay/" + f, fs.readFileSync(path.join(import.meta.dirname, "..", f)));
   const notices = ["NOTICE.md", "docs/licenses/OpenSSL.txt", "vendor/httpd/LICENSE"];
-  const keep = ["package.lock", "workspace.blood", "relay/src/hub/test.blood", "relay/shared/src/run.blood", "relay/crypto/auth.c", "wire/src/id.blood", "transport/src/io.blood", "transport/socket.c", "tools/platforms/openssl.sh"];
+  const keep = ["package.lock", "workspace.blood", "relay/src/hub/test.blood", "relay/shared/src/run.blood", "relay/crypto/auth.c", "wire/src/id.blood", "transport/src/io.blood", "transport/socket.c", "tools/platforms/openssl.sh", "tools/platforms/cache.pl"];
   const stale = [".env", "relay/.env.local", "relay/.railway/railway.ts", "relay/dist/t3-relay-old", "relay/crypto/.openssl/lib/libcrypto.a",
     "transport/.openssl/include/private.h", "out/server", "tools/operator.env", "wire/old.key", "relay/credentials.json", "relay/src/private.db"];
   for (const f of [...notices, ...keep, ...stale]) put(f, "sentinel");
