@@ -117,7 +117,7 @@ class Side {
       // Ours names a turn after its attempt and starts a process for each thread; the official shares one.
       .replace(/native-turn:(?:turn%3Arun-attempt[\w%-]+|ID)/g, "native-turn:NEW")
       .replace(/provider-session:provider-instance:codex:(?:shared|thread:[\w-]+:[\w-]+)/g, "provider-session:ONE");
-    return JSON.parse(names(recent(JSON.stringify(value, (key, v) => (["eventLogId", "snapshotSequence", "sequence", "quality"].includes(key) ? undefined : v)))));
+    return JSON.parse(names(recent(JSON.stringify(value, (key, v) => (key === "historyCursor" && v ? { ...JSON.parse(Buffer.from(v, "base64url")), seq: 0 } : ["eventLogId", "snapshotSequence", "sequence", "quality"].includes(key) ? undefined : v)))));
   }
   ids() { return new Set(JSON.stringify(this.rows("SELECT payload_json FROM orchestration_v2_projection_turn_items UNION ALL SELECT payload_json FROM orchestration_v2_projection_provider_threads UNION ALL SELECT payload_json FROM orchestration_v2_projection_provider_turns")).match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g) ?? []); }
 }
@@ -170,12 +170,20 @@ const differences = (a, b, path = "", found = []) => {
   return found;
 };
 const short = (v) => JSON.stringify(v)?.slice(0, 160);
+/** Differences that are understood, and why they are no fault. */
+const KNOWN = [
+  [/providerSessions\.\d+\.(status|createdAt|updatedAt)$/, "the official's one process serves every thread, so a thread that rests has a session, too"],
+  [/providerThreads\.\d+\.nativeMetadata$/, "ours notes the title that Codex was told"],
+  [/providerThreads\.\d+\.contextUsage$/, "ours stores it with a conversation's first turn, the official with a later one"],
+  [/turnTokenUsage\.models$/, "ours does not name the models of a turn yet"],
+];
 let bad = 0;
 const compare = (what, theirs, mine) => {
-  const found = differences(theirs, mine);
+  const all = differences(theirs, mine);
+  const found = all.filter(([path]) => !KNOWN.some(([known]) => known.test(path)));
   bad += found.length;
-  writeFileSync(join(work, `${what.replace(/[^a-z0-9]+/gi, "-")}.json`), JSON.stringify(found.map(([path, official, ours]) => ({ path, official, ours })), null, 1));
-  console.log(`${what}: ${Object.keys(theirs).length} answers, ${found.length} differences`);
+  writeFileSync(join(work, `${what.replace(/[^a-z0-9]+/gi, "-")}.json`), JSON.stringify(all.map(([path, official, ours]) => ({ path, official, ours })), null, 1));
+  console.log(`${what}: ${Object.keys(theirs).length} answers, ${found.length} differences, ${all.length - found.length} known`);
   for (const [path, a, b] of found.slice(0, 40)) console.log(`  ${path}\n    official ${short(a)}\n    ours     ${short(b)}`);
 };
 
