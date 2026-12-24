@@ -3,13 +3,14 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fleet } from "./fleet-machines.mjs";
+import { relay } from "./stand-in-relay.mjs";
 import { check, finish, pause, running, until } from "./test-server.mjs";
 
 const [probe, ours, official, first, part, pair = "official-official"] = process.argv.slice(2);
@@ -20,8 +21,8 @@ const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${p
 const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap, slow } = fleet(root);
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
-function drive(home, port, steps, { pem, keychain, on = {} } = {}) {
-  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }) }, stdio: ["ignore", "ignore", "pipe"] });
+function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
+  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) }, stdio: ["ignore", "ignore", "pipe"] });
   children.add(child);
   const run = { lines: [], child };
   let rest = "";
@@ -291,6 +292,57 @@ const parts = {
     page.close();
     doors.forEach((d) => d.close());
     await Promise.all([one.stop(), two.stop()]);
+  },
+  /** One sign-in at the relay brings all machines, and signing out takes them away. */
+  async account() {
+    const ca = certificate("ca"), cert = certificate("leaf", "DNS:localhost,IP:127.0.0.1", ca);
+    const all = ["One", "Two", "Three"].map((name, i) => machine(name.toLowerCase(), i === 1 ? via : to, base + 1 + i, { environmentName: name }));
+    await Promise.all(all.map((m) => m.start()));
+    const at = `https://localhost:${base + 9}`, r = await relay(base + 8, at), doors = [await proxy("127.0.0.1", base + 9, base + 8, cert)];
+    for (const [i, m] of all.entries()) {
+      doors.push(await proxy("127.0.0.1", base + 5 + i, m.port, cert));
+      r.machines.push({ id: `m${i}`, environmentId: (await (await fetch(`${m.url}/.well-known/t3/environment`)).json()).environmentId, name: `Relay ${i}`, url: `https://localhost:${base + 5 + i}`, online: true, code: m.code });
+    }
+    const env = r.machines.map((m) => m.environmentId), files = () => fs.readdirSync(path.join(local, "userdata/native-client-sessions")), names = (run) => machines(run).map((l) => l.match(/machine \d+ (.*?) \[/)?.[1]);
+    r.machines[2].online = false;
+    let page, said, signedAt, run;
+    const press = async (more) => { page = await until(() => run.lines.findLast((l) => l.startsWith("  page "))?.slice(7), 5000); said = await r.press(page, more); signedAt = Date.now(); };
+    const go = async (steps, on = {}, home = local) => { run = drive(home, base, steps, { pem: ca.pem, via: at, on }); const done = await run.done; show(done); return done; };
+
+    // Somebody else's page cannot finish it, a No is said, and then it works.
+    let d = await go(["count:1", "is:online", "sign-in:", "page", "wait:101", "signed-out", "account", "sign-in:", "page", "wait:102", "signed-in", "count:3", "on:1", "is:online", "on:2", "is:online", "wait:103", "machines", "account", "wait:104", "count:4", "on:3", "is:online", "wait:300"], {
+      "wait:101": async () => { const back = new URL(new URL(await until(() => run.lines.find((l) => l.startsWith("  page "))?.slice(7), 5000)).searchParams.get("redirect_uri")); back.search = "?code=x&state=wrong"; check("a page that is not ours gets nothing", (await fetch(back)).status === 404); await press({ deny: true }); },
+      "wait:102": () => press(), "wait:103": () => { console.log(`     all there ${Date.now() - signedAt} ms after the press`); }, "wait:104": () => { r.machines[2].online = true; r.change(); },
+    });
+    check("a sign-in that is refused says so", d.lines.some((l) => /account .* out: You pressed No\./.test(l)));
+    check("one sign-in brings all machines that are on, and later the one that comes on", d.code === 0 && names(d).slice(-2).join() === "One,Two", machines(d));
+    check("the browser is told so, by a page that nobody else may use", said.status === 200 && /You are signed in/.test(said.text) && /default-src 'none'/.test(said.headers.get("content-security-policy")) && !/code=|script/.test(said.text), said.text);
+    check("four sessions are kept, each in a private file, and none is in a list", files().length === 4 && files().every((f) => (fs.statSync(path.join(local, "userdata/native-client-sessions", f)).mode & 0o777) === 0o600) && !/"token"/.test(fs.readFileSync(path.join(local, "userdata/native-client-account.json"), "utf8")), files());
+
+    // The next start needs neither the browser nor new codes. The sign-in is renewed; a machine that
+    // is removed here stays away; one that leaves the account goes; one that ended the session is entered again.
+    const asked = r.asked.length, file = path.join(local, "userdata/native-client-sessions/relay-account"), before = JSON.parse(fs.readFileSync(file, "utf8"));
+    fs.writeFileSync(file, JSON.stringify({ ...before, expiresAt: Date.now() + 1000 }));
+    d = await go(["count:4", "on:1", "is:online", "on:2", "is:online", "signed-in", "wait:600", "forget", "count:3", "wait:700", "machines", `show:${env[1]}`, "count:4", "wait:105", "count:3", "wait:106", "count:4", "on:2", "is:online", "wait:300", "machines"], {
+      "wait:105": () => { r.gone = r.machines.shift(); r.change(); }, "wait:106": () => { r.machines.unshift(r.gone); r.change(); },
+    });
+    const after = JSON.parse(fs.readFileSync(file, "utf8"));
+    check("the next start needs no sign-in, and renews it", d.code === 0 && after.token !== before.token && after.key === before.key);
+    check("a machine that is removed here stays away until it is asked for", d.lines.some((l) => l.startsWith("  expected Relay 1 online=true hidden=true")));
+    check("machines that leave the account go, and come back with it", r.asked.length === asked + 2, r.asked);
+
+    // The relay is away: the machines answer all the same. Then the session with it is ended there.
+    r.down = true;
+    d = await go(["count:4", "on:1", "is:online", "no-relay", "account", "wait:107", "signed-in", "wait:108", "signed-out", "account", "count:4", "on:2", "is:online"], { "wait:107": () => { r.down = false; }, "wait:108": () => r.signOut() });
+    check("without the relay the machines are there, and it is found again", d.code === 0, d.lines.filter((l) => l.startsWith("  account")));
+    check("a sign-in that was ended at the relay asks for a new one", d.lines.some((l) => /account .* out: You were signed out/.test(l)));
+
+    d = await go(["count:4", "sign-in:", "page", "wait:109", "signed-in", "wait:500", "sign-out", "signed-out", "count:1", "wait:800", "error-free", "account"], { "wait:109": () => press() });
+    check("signing out takes the machines and all sessions away, and the relay hears it", d.code === 0 && files().length === 0 && r.left === 1, [files(), r.left]);
+    check("no code or token was ever shown", !/"(token|code)"|token=|eyJ/.test(fs.readFileSync(path.join(root, "probe.log"), "utf8")));
+    r.close();
+    doors.forEach((x) => x.close());
+    await Promise.all(all.map((m) => m.stop()));
   },
   /** The computer sleeps, changes its network, or has none for a while. */
   async wake() {

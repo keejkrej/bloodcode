@@ -14,6 +14,11 @@ enum Chore {
     Join { from: u64, to: u64, access: str }
     /// Goes to a machine with a code that another one got from it.
     Enter { pass: Pass }
+    /// The account at the user's relay, see `account.blood`.
+    SignIn { relay: str, turn: u64 }
+    Follow { turn: u64 }
+    Admit { turn: u64, who: Listed }
+    Leave { relay: str, session: Credential }
     /// A job of one machine's `Link`.
     Errand { slot: u64, job: Job, url: str, session: Option<Credential> }
 }
@@ -71,9 +76,12 @@ fn keep(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, rx: std.os.Fd)
     let .Some(o) = options else { return }
     let paths = wire.Paths.under(wire.base_dir(o.home))
     let roster = load_roster(paths)
+    let ledger = load_account(paths, o.vault, o.relay)
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
         if o.local { h[0].admit(roster.local.clone() ?? Saved { id: "" }, true) }
         for m in roster.machines { h[0].admit(m.clone(), false) }
+        h[0].ledger = move ledger
+        h[0].follow_account()
         h[0].listed = true
         for a in std.mem.replace(mut h[0].early, []) { for fd in h[0].take(a) { ring_raw(fd) } }
         h[0].news()
@@ -142,6 +150,7 @@ fn Watch.slept(mut w: Watch) -> bool needs { std.sys.Clock } {
 fn rouse(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slept: bool) -> bool needs { std.sys.Net } {
     std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| {
         if !slept && !h[0].roused { return false }
+        h[0].rouses += 1
         h[0].roused = false
         for i in 0..h[0].slots.len() {
             if h[0].slots[i].local { continue }
@@ -153,8 +162,6 @@ fn rouse(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slept: bool) -> bool ne
         true
     })
 }
-
-fn address_of(raw: str) -> str { try { Origin.parse(raw)?.url() } catch { _ => "" } }
 
 /// Where a machine that does not answer may be found now, by the links of the others. Only one that
 /// may do everything there already is believed: a session goes to the address.
@@ -198,10 +205,13 @@ fn look_nearer(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>) -> bool {
 
 /// Carries out what has been asked of the list. Answers how many threads for machines and how
 /// many for chores to start, and whether the app is closing.
-fn manage(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths, vault: Vault) -> (u64, u64, bool) needs { std.sys.Net, std.sys.Fs, Secrets } {
+fn manage(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths, vault: Vault) -> (u64, u64, bool) needs { std.sys.Net, std.sys.Clock, std.sys.Fs, Secrets } {
     let gone: Vec<(str, str)> = []
+    let now = std.sys.Clock.now()
+    let kept: Option<Kept> = .None
     let (threads, chores, closing, learned, roster) = std.sync.Shared.with_mutex<Vec<Hub>, (u64, u64, bool, bool, Roster)>(hub, |mut h: Vec<Hub>| {
         for a in std.mem.replace(mut h[0].orders, []) { gone.append_cloned(h[0].order(a)) }
+        gone.append_cloned(h[0].settle_account(now))
         if h[0].learned {
             // This computer was also added by its address: once is enough.
             let own = h[0].roster().local
@@ -210,6 +220,7 @@ fn manage(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths, vau
         let out = (h[0].posts.len(), h[0].chores.len() - h[0].started, h[0].closing, h[0].learned, h[0].roster())
         h[0].started = h[0].chores.len()
         h[0].learned = false
+        if h[0].ledger.changed { kept = .Some(h[0].ledger.kept()); h[0].ledger.changed = false }
         out
     })
     for (id, name) in gone {
@@ -217,6 +228,7 @@ fn manage(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths, vau
         let left: str = try { vault.forget(paths, id)?; "" } catch { s => s.why() }
         if left.len() > 0 { tell(hub, "$name is removed, but the session with it could not be deleted here, because $left. Revoke it on that machine, under Sharing & access.") }
     }
+    if kept is .Some(k) { save_account(paths, k) }
     if learned { let _ = try { save_roster(paths, roster)?; true } catch { _ => false } }
     (threads, chores, closing)
 }
@@ -267,6 +279,8 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             let i = h.by_id(id) ?? return []
             if h.slots[i].local { return [] }
             let name = h.members[i].machine.name.clone()
+            // Else the account would bring it back.
+            if h.slots[i].saved.relayed != "" && !h.ledger.hidden.contains(id) { h.ledger.hidden.push(id.clone()); h.ledger.changed = true }
             h.drop_slot(i)
             h.learned = true
             h.news()
@@ -311,6 +325,7 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             h.news()
             h.pass(i, .UnlinkMachines { from: "", to: to.clone() })
         }
+        .SignIn { .. } | .CancelSignIn | .SignOut | .ShowMachine(_) => return h.account_order(a)
         _ => ()
     }
     []
@@ -347,6 +362,13 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
                     .Errand { slot, job, url, session } => {
                         let (status, body) = if job.to != "" { fetch_file(hub, slot, url, job) } else { perform(url, session, job) }
                         came(hub, slot, Came { id: job.id, status, body })
+                    }
+                    .SignIn { relay, turn } => sign_in(hub, paths, o.vault, relay, turn)
+                    .Follow { turn } => follow(hub, paths, o.vault, turn)
+                    .Admit { turn, who } => admit_machine(hub, paths, o.vault, turn, who)
+                    .Leave { relay, session } => {
+                        let why = leave(relay, session)
+                        if why != "" { tell(hub, "You are signed out here, but your relay could not be told. Sign this computer out in its dashboard.") }
                     }
                     .Join { from, to, access } => {
                         let trouble: str = try { join(hub, paths, o.vault, from, to, access)?; "" } catch { e => e.message() }
