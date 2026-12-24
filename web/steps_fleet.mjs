@@ -89,7 +89,10 @@ export default async (t) => {
   const first = await number(); await sleep(1500)
   say(await number() >= first + 8, `the other thread goes on meanwhile (${first} to ${await number()})`)
   await more.hub.start()
-  say(await reads(/Number 60\./, 12000), "to its end")
+  // A turn that has ended folds its steps away.
+  const ended60 = await reads(/COUNT 60.*Worked for/s, 15000)
+  await press(/^Worked for/); await press("Scroll to end")
+  say(ended60 && await reads(/Number 60\./), "to its end")
   await environments()
   say(await online("Hub"), "the stopped one comes back by itself")
 

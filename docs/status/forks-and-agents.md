@@ -12,6 +12,7 @@ and the phone apps share. Checked on 2026-12-24 against our own server with a st
 . tools/dev-env.sh f3
 web/build out/web
 STEPS=$PWD/web/steps_family.mjs web/check.sh out/t3 48910 out/family out/web    # all of "Seen live", 11 s
+STEPS=$PWD/web/steps_agents.mjs web/check.sh out/t3 48912 out/agents out/web    # delegated work, 15 s
 out/chatdemo --headless-render x.png --state family    # also crew agents aside fork side
 ```
 
@@ -27,16 +28,13 @@ out/chatdemo --headless-render x.png --state family    # also crew agents aside 
 | Who has gone to another thread meanwhile is not taken away from it | Tests |
 | An agent has a line of its own in the timeline: what it is doing, its state and time; its task and result fold out | Live, for an agent inside the provider |
 | Agents at work are counted above the composer, with a list | Live, the same |
-| Opening an agent's thread, "Subagent waiting" with "Open approval", stopping an agent that has a thread | Tests with made-up answers |
+| An agent with a thread of its own, given work through `delegate_task`: "Subagent waiting", opening it, answering its question there, its result in the parent | Live, `steps_agents.mjs` |
+| Stopping such an agent, while its parent goes on | Live, the same |
+| "Created thread", "Delegated task … finished" and "Launched thread completed" open the right thread | Live, the same |
+| "Open approval" for an agent that waits for one | Tests with made-up answers |
 | A side chat is still open after a reload, and links to one work | Live; tests |
 
 Forks and side chats show when the server announces `sideChats`; agents show when a thread has some.
-
-## Needs a live look once delegated work is merged
-
-- An agent with a thread of its own: opening it, its approval and question from the parent, stopping it
-  (`thread.stop`, or `run.interrupt` where the server lacks it), and its result in the parent.
-- "Created thread" and the notice that a task has finished: that they open the right thread.
 
 ## Missing compared with the original
 
