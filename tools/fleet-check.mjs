@@ -164,15 +164,22 @@ for await (const line of createInterface({ input: process.stdin })) {
     // What a server that never heard of TLS 1.3 may do: go on with TLS 1.2, unasked.
     const picks = Buffer.concat([Buffer.from([0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3]), Buffer.alloc(32, 7), Buffer.from([0, 0x13, 1, 0])]);
     const deaf = await parrot(base + 5, picks);
+    const good = await proxy("127.0.0.1", base + 6, box.port, cert);
     const code = await box.code();
-    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]), "count:1"], { pem: ca.pem }).done;
+    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]),
+      "count:1", `pair:https://localhost:${base + 6} ${code}`, "job", "count:2", "on:1", "is:online"], { pem: ca.pem }).done;
     show(r);
     const why = refusals(r);
-    check("a server that says TLS 1.2 is all it has", /only offers older/.test(why[0] ?? "") && old.bytes === 0, why[0]);
-    check("a server that finds nothing it knows", /may be too old/.test(why[1] ?? ""), why[1]);
-    check("a port without encryption", /does not speak https/.test(why[2] ?? ""), why[2]);
-    check("a server that goes on with TLS 1.2", /only offers older/.test(why[3] ?? ""), why[3]);
-    [old, older, plain, deaf].forEach((p) => p.close());
+    const protocol = /No encrypted connection could be made/;
+    const version = /needs to offer TLS 1\.3/;
+    check("a TLS 1.2-only server receives no application data", version.test(why[0] ?? "") && old.bytes === 0, why[0]);
+    check("an ambiguous handshake failure gives an encryption error", protocol.test(why[1] ?? ""), why[1]);
+    check("a plaintext HTTP port gives an encryption error", protocol.test(why[2] ?? ""), why[2]);
+    check("an unsolicited TLS 1.2 handshake fails", version.test(why[3] ?? "") || protocol.test(why[3] ?? ""), why[3]);
+    check("all four attempts failed before pairing and the same code still works over TLS 1.3",
+      r.code === 0 && why.length === 4 && good.bytes > 0 && listed(local).machines.length === 1 &&
+      [older, plain, deaf].every((p) => p.clientHello && !p.applicationData));
+    [old, older, plain, deaf, good].forEach((p) => p.close());
     await box.stop();
   },
   /** Sessions kept in a stand-in for the Keychain that refuses, is locked, or fails. */

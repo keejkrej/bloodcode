@@ -106,9 +106,26 @@ export function fleet(root) {
   }
   /** Answers whatever comes with `bytes`, and hangs up. */
   async function parrot(listen, bytes) {
-    const server = net.createServer((s) => { s.on("error", () => {}); s.once("data", () => s.end(bytes)); });
+    const observed = { clientHello: false, applicationData: false };
+    const server = net.createServer((s) => {
+      s.on("error", () => {});
+      let pending = Buffer.alloc(0);
+      s.on("data", (chunk) => {
+        pending = Buffer.concat([pending, chunk]);
+        while (pending.length >= 5) {
+          // Handshake and alert records only. No cleartext HTTP, encrypted application
+          // records or early data should ever reach one of these fake endpoints.
+          if (pending[0] !== 0x16 && pending[0] !== 0x15) { observed.applicationData = true; break; }
+          const n = pending.readUInt16BE(3) + 5;
+          if (pending.length < n) break;
+          if (pending[0] === 0x16 && pending[5] === 1) observed.clientHello = true;
+          pending = pending.subarray(n);
+        }
+      });
+      s.once("data", () => s.end(bytes));
+    });
     await new Promise((done) => server.listen(listen, "127.0.0.1", done));
-    return { close: () => server.close() };
+    return Object.assign(observed, { close: () => server.close() });
   }
 
   /** Passes everything on to `port` and notes what goes through each WebSocket: in `calls`, every
