@@ -9,7 +9,7 @@ public delegate bool Each(IntPtr window, IntPtr data);
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out System.Drawing.Rectangle ltrb);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, [Out] int[] edges);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
@@ -19,7 +19,7 @@ public static System.Collections.Generic.List<IntPtr> Of(uint wanted) {
   EnumWindows((w, d) => { uint p; GetWindowThreadProcessId(w, out p); if (p == wanted && IsWindowVisible(w)) found.Add(w); return true; }, IntPtr.Zero);
   return found;
 }
-'@ -ReferencedAssemblies System.Drawing
+'@
   [BloodcodeTry.Win]::SetProcessDPIAware() | Out-Null
 }
 # No graphics card here: Direct3D's software renderer, whatever the machine has.
@@ -72,10 +72,9 @@ function Get-Windows($Process) {
     $title = [Text.StringBuilder]::new(256); $class = [Text.StringBuilder]::new(256)
     [BloodcodeTry.Win]::GetWindowTextW($w, $title, 256) | Out-Null
     [BloodcodeTry.Win]::GetClassNameW($w, $class, 256) | Out-Null
-    $r = [Drawing.Rectangle]::Empty
-    [BloodcodeTry.Win]::GetWindowRect($w, [ref]$r) | Out-Null
-    # Windows writes the right and the bottom edge where .NET has the size.
-    [pscustomobject]@{ Handle = $w; Title = "$title"; Class = "$class"; X = $r.X; Y = $r.Y; W = $r.Width - $r.X; H = $r.Height - $r.Y }
+    $r = [int[]]::new(4) # left, top, right, bottom
+    [BloodcodeTry.Win]::GetWindowRect($w, $r) | Out-Null
+    [pscustomobject]@{ Handle = $w; Title = "$title"; Class = "$class"; X = $r[0]; Y = $r[1]; W = $r[2] - $r[0]; H = $r[3] - $r[1] }
   }
 }
 
