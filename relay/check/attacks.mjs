@@ -72,10 +72,13 @@ function machine(run) {
     ws.onmessage = (m) => { const w = wordOf(Buffer.from(m.data)); heard.push(w ?? m.data); if (w) run.word?.(ws, w); };
   });
 }
+/** One masked frame, and the words that the relay sends into a raw socket. */
+const masked = (p) => { const f = frame(p); const at = f.length - p.length; f[1] |= 0x80; return Buffer.concat([f.subarray(0, at), Buffer.alloc(4), f.subarray(at)]); };
+const messagesOf = (s, each) => { let rest = Buffer.alloc(0); s.on("data", (d) => { rest = Buffer.concat([rest, d]); for (;;) { if (rest.length < 2) return; let n = rest[1] & 127, at = 2; if (n === 126) { if (rest.length < 4) return; n = rest.readUInt16BE(2); at = 4; } if (rest.length < at + n) return; const w = wordOf(rest.subarray(at, at + n)); rest = rest.subarray(at + n); if (w) each(w); } }); };
 const publicKey = (seed) => { const k = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "hex")]), format: "der", type: "pkcs8" }); return crypto.createPublicKey(k).export({ format: "der", type: "spki" }).subarray(-32).toString("hex"); };
 const victim = publicKey(A.key.seed);
 const liar = identity();
-const hello = (key, n, wants = "Attach") => word({ Hello: { version: "1", key, nonce: n, wants, name: "x", system: "x" } });
+const hello = (key, n, wants = "Attach") => word({ Hello: { version: "2", key, nonce: n, wants, name: "x", system: "x" } });
 const refusal = (heard) => heard.find((w) => w.Refused)?.Refused.why;
 const [imitated, unknown, early, old] = await Promise.all([
   (() => { const n = nonce(); return machine({ open: (ws) => ws.send(hello(victim, n)), word: (ws, w) => w.Challenge && ws.send(word({ Proof: { signature: liar.sign("machine", transcript(victim, n, w.Challenge.key, w.Challenge.nonce)) } })) }); })(),
@@ -129,10 +132,42 @@ check("malformed and misdirected requests are refused", refused.every((x) => !x)
 check("none of them reached the machine", good.asked.length === count);
 const two = await raw(`POST /one HTTP/1.1\r\n${H}Content-Length: 2\r\n\r\nokGET /two HTTP/1.1\r\n${H}\r\n`);
 check("a second request behind the first is dropped", two.split("HTTP/1.1 ").length === 2 && good.asked.at(-1).url === "/one" && good.asked.at(-1).bytes === 2, two);
+const odd = await me.open(`${r.origin}/link`, { form: { code: "aé€é" } });
+check("a link code of odd letters is only wrong", odd.status === 404 && (await request(r.port, { host: "healthcheck.railway.app", path: "/-relay/health" })).status === 200, odd.status);
 check("the health answer reveals nothing", (await request(r.port, { host: "healthcheck.railway.app", path: "/-relay/health" })).body === "ok\n");
+
+// ---- behind a refused upgrade ----
+// A server that refuses, keeps the connection and would read whatever comes next as a request.
+let taken = "";
+const naive = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { taken += d; if (taken.includes("\r\n\r\n")) setTimeout(() => s.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), 100); }); }).listen(0, "127.0.0.1");
+await new Promise((ok) => naive.once("listening", ok));
+const fs = (await import("node:fs")).default;
+const note = path.join(good.home, "userdata", "server-runtime.json"), told = fs.readFileSync(note, "utf8");
+fs.writeFileSync(note, JSON.stringify({ ...JSON.parse(told), port: naive.address().port }));
+await pause(1500);
+const hidden = await raw(`GET /ws HTTP/1.1\r\n${H}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /evil HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n`, 800);
+fs.writeFileSync(note, told);
+naive.close();
+await pause(1500);
+check("nothing hides behind an upgrade that is refused", hidden.startsWith("HTTP/1.1 404") && taken.startsWith("GET /ws") && !taken.includes("evil"), taken);
 
 // ---- taking too much ----
 const slow = await Promise.all(Array.from({ length: 200 }, () => new Promise((done) => { const s = net.connect(r.port, "127.0.0.1", () => { s.write("GET / HTTP/1.1\r\nHost:"); done(s); }); s.on("error", () => {}); })));
+const flood = await Promise.all(Array.from({ length: 48 }, (_, i) => new Promise((done) => {
+  const key = identity(), n = nonce();
+  const s = net.connect(r.port, "127.0.0.1", () => s.write(`GET /-relay/attach HTTP/1.1\r\nHost: ${r.domain}\r\nX-Forwarded-For: 192.0.2.${i >> 2}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`));
+  s.on("error", () => {});
+  let up = false;
+  s.on("data", (d) => { if (!up) { up = true; d = d.subarray(d.indexOf("\r\n\r\n") + 4); s.write(masked(hello(key.key, n, "Link"))); messagesOf(s, (w) => { if (w.Challenge) s.write(masked(word({ Proof: { signature: key.sign("machine", transcript(key.key, n, w.Challenge.key, w.Challenge.nonce)) } }))); if (w.Linking || w.Refused) done({ s, code: w.Linking?.code }); }); } });
+  s.on("close", () => done({ s }));
+})));
+const waits = flood.filter((f) => f.code).length;
+E.child.kill("SIGKILL");
+await until(() => E.child.exitCode !== null || E.child.signalCode);
+const returned = start(program, ["run", "--home", E.home]);
+check("codes that wait do not keep a linked machine out", waits > 0 && waits <= 20 && await until(() => returned.said.includes("Online at"), 5000), { waits, said: returned.said });
+for (const f of flood) f.s.destroy();
+E.child = returned;
 const quick = Date.now();
 check("200 stuck visitors do not slow the others", (await request(r.port, { host: A.host })).status === 200 && Date.now() - quick < 500, Date.now() - quick);
 const guesses = await Promise.all(Array.from({ length: 45 }, () => thief.open(`${r.origin}/link`, { form: { code: "AAAA-AAAA" } })));
@@ -181,7 +216,7 @@ async function fakeRelay(act) {
   });
   return { origin: `http://connect.localhost:${server.address().port}`, heard, close: () => { server.closeAllConnections(); server.close(); } };
 }
-const task = { Pair: { label: "x" } };
+const task = { Pair: { label: "x", ticket: "" } };
 const commands = async () => (await import("node:fs")).readFileSync(path.join(good.home, "commands"), "utf8").trim().split("\n").length;
 await me.open(`${target}/open`, { form: {} });
 const before = await commands();

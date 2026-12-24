@@ -1,6 +1,7 @@
 // The working path once, from the first sign-in to a chat's socket, through a real `t3` server.
 // usage: node relay/check/path.mjs T3_RELAY T3 [WEB_CLIENT_FOLDER]
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { approve, Browser, check, command, finish, freePort, link, online, onward, relay, request, root, signIn, signInService, start, until } from "./stand.mjs";
 
@@ -68,15 +69,23 @@ const still = await request(r.port, { method: "POST", host: new URL(origin).host
 check("its token is worthless then", still.status === 401, still.status);
 check("made-up devices are refused", (await me.open(`${at}/signout`, { form: { id: "--help" } })).body.includes("not signed in any more"));
 
+const behind = await new Promise((done) => { let out = ""; const s = net.connect(port, "127.0.0.1", () => s.write(`GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /api/auth/session HTTP/1.1\r\nHost: y\r\n\r\n`)); s.on("data", (d) => (out += d)); s.on("error", () => {}); setTimeout(() => { s.destroy(); done(out); }, 600); });
+check("the server itself reads nothing behind an upgrade it refused", behind.startsWith("HTTP/1.1 4") && behind.split("HTTP/1.1 ").length === 2, behind);
+
 const renamed = await me.open(`${at}/rename`, { form: { title: "Attic & co" }, headers: { "hx-request": "true" } });
 check("a machine can be renamed and keeps its address", renamed.body.includes("Attic &amp; co") && renamed.body.includes(origin), renamed.body);
 
 await command(program, box.home, ["approve", "on"]);
 const waits = await me.open(`${at}/open`, { form: {} });
-check("with approval on, a new device waits", waits.status === 502 && waits.body.includes("t3-relay allow"), waits.body);
-const allowed = await command(program, box.home, ["allow"]);
+const [, number] = waits.body.match(/t3-relay allow (\d{4})</) ?? [], ticketOf = (p) => p.body.match(/name="ticket" value="([^"]+)"/)?.[1] ?? "";
+check("with approval on, a new device waits", waits.status === 403 && number && ticketOf(waits), waits.body);
+const stranger = await me.open(`${at}/open`, { form: {} });
+check("not every number is right", (await command(program, box.home, ["allow"])).code === 1 && (await command(program, box.home, ["allow", "0000"])).code === 1);
+check("before that, going on changes nothing", (await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })).body.includes(`allow ${number}<`));
+const allowed = await command(program, box.home, ["allow", number]);
 check("the machine says who waits", allowed.code === 0 && /Homeport, Chrome on Mac/.test(allowed.said), allowed.said);
-check("then it comes in once", onward(await me.open(`${at}/open`, { form: {} })) !== "" && (await me.open(`${at}/open`, { form: {} })).status === 502);
+check("another one with the same name does not get in on it", (await me.open(`${at}/open`, { form: {} })).status === 403 && (await me.open(`${at}/open`, { form: { ticket: ticketOf(stranger) } })).status === 403);
+check("then it comes in once", onward(await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })) !== "" && (await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })).status === 403);
 
 const gone = await me.open(`${at}/remove`, { form: { sure: "yes" } });
 check("a removed machine is gone at once", gone.body.includes("Add your first machine") && (await until(() => box.child.exitCode === 1)) && (await request(r.port, { host: new URL(origin).host })).status === 421, box.child.said);
