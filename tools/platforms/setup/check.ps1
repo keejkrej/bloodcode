@@ -20,6 +20,54 @@ function Run([string]$Path, [string[]]$Arguments, [int]$Expected = 0) {
   if (-not $p.WaitForExit(600000)) { Save-Screen "$Out\stuck.png"; throw "$Path did not finish." }
   if ($p.ExitCode -ne $Expected) { throw "$Path ended with exit code $($p.ExitCode), expected $Expected." }
 }
+Add-Type -Namespace BloodcodeCheck -Name Dialog -MemberDefinition @'
+public delegate bool Each(IntPtr window, IntPtr data);
+[DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr window, Each each, IntPtr data);
+[DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
+[DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+[DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+[DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int size);
+public static string Words(IntPtr window) { // what is written in it
+  var all = new System.Text.StringBuilder();
+  EnumChildWindows(window, (w, d) => { if (IsWindowVisible(w)) { var t = new System.Text.StringBuilder(2000); GetWindowTextW(w, t, 2000); all.Append(t).Append('\n'); } return true; }, IntPtr.Zero);
+  return all.ToString();
+}
+public static bool Press(IntPtr window, string name) {
+  bool done = false;
+  EnumChildWindows(window, (w, d) => {
+    var t = new System.Text.StringBuilder(200); GetWindowTextW(w, t, 200);
+    if (done || t.ToString().Replace("&", "").Trim(' ', '<', '>') != name || !IsWindowVisible(w) || !IsWindowEnabled(w)) return true;
+    done = PostMessageW(window, 0x0111, (IntPtr)GetDlgCtrlID(w), w); // WM_COMMAND, as a click sends
+    return !done;
+  }, IntPtr.Zero);
+  return done;
+}
+'@
+# Opens an installer or uninstaller that a person would see.
+function Open-Setup([string]$Path, [string]$Arguments = ' ') { $p = Start-Process -FilePath $Path -ArgumentList $Arguments -PassThru; $null = $p.Handle; $p }
+# Waits for one of its windows that says $Words, and presses a button there. $Picture is kept of it.
+function Answer($Process, [string]$Words, [string]$Button, [string]$Picture = '') {
+  $window = Wait-For "window that says '$Words'" { Get-Windows $Process | Where-Object { [BloodcodeCheck.Dialog]::Words($_.Handle) -match $Words } | Select-Object -First 1 } 180 $Process
+  if ($Picture) { Start-Sleep -Milliseconds 700; Save-Screen "$Out\$Picture.png" }
+  Wait-For "button '$Button'" { [BloodcodeCheck.Dialog]::Press($window.Handle, $Button) } 180 $Process | Out-Null
+}
+# Where it stops without having changed anything.
+function Close-Refused($Process) {
+  Answer $Process 'still running, so nothing was' 'OK'
+  $end = [DateTime]::UtcNow.AddSeconds(30)
+  while (-not $Process.WaitForExit(500)) {
+    if ([DateTime]::UtcNow -gt $end) { Save-Screen "$Out\stuck.png"; throw 'The installer did not close.' }
+    foreach ($w in @(Get-Windows $Process)) { foreach ($b in 'Yes', 'Close', 'Cancel') { if ([BloodcodeCheck.Dialog]::Press($w.Handle, $b)) { break } } }
+  }
+  if ($Process.ExitCode -ne 2) { throw "Expected exit code 2, got $($Process.ExitCode)." }
+}
+function Get-Json([string]$Path) { Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json }
+function Get-ServiceState([string]$Folder) {
+  $id = (Get-Json "$Folder\userdata\server-runtime.json").pid
+  $p = Get-Process -Id $id -ErrorAction SilentlyContinue
+  [pscustomobject]@{ Version = (Get-Json "$Folder\runtime\service-state.json").activeVersion; Pid = $id; Path = $(if ($p) { $p.Path }); Started = $(if ($p) { $p.StartTime }) }
+}
 function Test-Page { try { (Invoke-WebRequest -UseBasicParsing -TimeoutSec 5 $url).Content -match '<html' } catch { $false } }
 function Get-App { Get-Process | Where-Object { try { $_.Path -eq $appPath } catch { $false } } | Select-Object -First 1 }
 # Opens the app the way a person does, and waits for its window and a server that answers.
@@ -34,6 +82,12 @@ function Open-Installed([string]$How, [string]$Picture) {
   $colors = Measure-Colors "$Out\$Picture.png" $window
   if ($colors -lt 12) { throw "The window shows only $colors colors." }
   $app
+}
+function Assert-Uninstalled {
+  foreach ($path in @($bin, $link, $key, $links, $task, 'HKCU:\Software\Classes\AppUserModelId\Bloodcode')) { if (Test-Path -LiteralPath $path) { throw "Left behind by the uninstaller: $path" } }
+  if (Get-ChildItem -LiteralPath $base -Force -Filter '.install*') { throw 'The uninstaller left a previous program behind.' }
+  if (-not (Test-Path -LiteralPath (Join-Path $base 'userdata'))) { throw 'The uninstaller removed the user data.' }
+  if (Test-Page) { throw 'A server still answers.' }
 }
 
 try {
@@ -58,45 +112,124 @@ try {
   if (-not $app.HasExited -or (Get-Leftovers $bin)) { throw 'The update left the old app running.' }
   Pass 'an update closes the open app first'
 
-  # What the version for the browser had left.
-  Set-Content -LiteralPath "$support\Bloodcode.cmd" -Value '@echo off' -Encoding ASCII
+  $app = Open-Installed $link '2-before-questions'
+  $created = (Get-Item -LiteralPath $bin).CreationTimeUtc
+  $p = Open-Setup $Setup
+  Answer $p 'Bloodcode is open' 'Cancel' '3-asks'
+  Close-Refused $p
+  if ($app.HasExited -or -not (Test-Page) -or (Get-Item -LiteralPath $bin).CreationTimeUtc -ne $created) { throw 'An installer that was cancelled ended or replaced the app.' }
+  Pass 'the installer asks before it closes the app, and Cancel changes nothing'
+  $p = Open-Setup $Setup
+  Answer $p 'Bloodcode is open' 'OK'
+  # The page with the progress stays until Next.
+  Answer $p 'Complete' 'Next' '4-progress'
+  Answer $p 'Open Bloodcode' 'Finish' '5-finish'
+  if (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) { throw 'The installer did not end well.' }
+  if (-not $app.HasExited -or (Get-Item -LiteralPath $bin).CreationTimeUtc -eq $created) { throw 'The installer did not replace the app.' }
+  $app = Wait-For 'app opened by the finish page' { Get-App } 30
+  $null = $app.Handle
+  Wait-For 'answer of its server' { Test-Page } 90 $app | Out-Null
+  Stop-App $app
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  Pass 'with OK it closes the app, updates it, and its last page opens the new one'
+
+  # What the version for the browser had left, with its server in a console window.
+  Set-Content -LiteralPath "$support\Bloodcode.cmd" -Value "@echo off`r`n`"%USERPROFILE%\.bloodcode\bin\bloodcode.exe`" serve`r`npause" -Encoding ASCII
   Set-Content -LiteralPath "$support\bloodcode.ico" -Value 'icon' -Encoding ASCII
   $old = (New-Object -ComObject WScript.Shell).CreateShortcut($link)
   $old.TargetPath = "$support\Bloodcode.cmd"
   $old.Save()
   Remove-Item -LiteralPath $links -Recurse
-  $server = Start-Process -FilePath $program -ArgumentList 'serve' -PassThru -WindowStyle Hidden
+  $console = Start-Process -FilePath cmd.exe -ArgumentList "/c `"$support\Bloodcode.cmd`"" -PassThru -WindowStyle Minimized
+  $null = $console.Handle
+  Wait-For 'answer of a server started by hand' { Test-Page } 90 $console | Out-Null
+  $server = @(Get-Leftovers $bin)[0]
   $null = $server.Handle
-  Wait-For 'answer of a server started by hand' { Test-Page } 90 $server | Out-Null
   $before = (Get-Item -LiteralPath $bin).CreationTimeUtc
   Run $Setup @('/S') 2
   if ($server.HasExited -or (Get-Item -LiteralPath $bin).CreationTimeUtc -ne $before) { throw 'A silent update ended or replaced a server that somebody started.' }
   Pass 'a silent update refuses while a server started by hand runs'
-  $server.Kill(); $server.WaitForExit()
-  Run $Setup @('/S')
+  $p = Open-Setup $Setup
+  Answer $p 'Bloodcode is open' 'OK'
+  Answer $p 'End it now' 'No' '6-end-it'
+  Close-Refused $p
+  if ($server.HasExited -or $console.HasExited -or (Get-Item -LiteralPath $bin).CreationTimeUtc -ne $before) { throw 'The installer ended or replaced a server without a yes.' }
+  $p = Open-Setup $Setup
+  Answer $p 'Bloodcode is open' 'OK'
+  Answer $p 'End it now' 'Yes'
+  Answer $p 'Complete' 'Next'
+  if (-not $server.HasExited -or -not $console.WaitForExit(5000)) { throw 'The old server or its console window is still there.' }
+  Answer $p 'Open Bloodcode' 'Finish'
+  if (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) { throw 'The installer did not end well.' }
+  $app = Wait-For 'app opened by the finish page' { Get-App } 30
+  $null = $app.Handle
+  Wait-For 'answer of its server' { Test-Page } 90 $app | Out-Null
+  Pass 'it ends a server started by hand, and its console window, only after a second yes'
   $target = (New-Object -ComObject WScript.Shell).CreateShortcut($link).TargetPath
   if ($target -ne $appPath -or (Test-Path -LiteralPath "$support\Bloodcode.cmd") -or (Test-Path -LiteralPath "$support\bloodcode.ico") -or -not (Test-Path -LiteralPath $links)) {
     throw 'The version for the browser did not become the app.'
   }
   Pass 'an installation for the browser becomes the app'
 
-  $app = Open-Installed 'bloodcode://new?prompt=hello' '2-link'
+  $p = Open-Setup "$support\uninstall.exe" "_?=$support"
+  Answer $p 'Uninstall Bloodcode' 'Uninstall' '7-uninstall'
+  Answer $p 'Bloodcode is open' 'Cancel'
+  Close-Refused $p
+  if ($app.HasExited -or -not (Test-Path -LiteralPath $key)) { throw 'An uninstaller that was cancelled ended or removed the app.' }
+  $p = Open-Setup "$support\uninstall.exe" "_?=$support"
+  Answer $p 'Uninstall Bloodcode' 'Uninstall'
+  Answer $p 'Bloodcode is open' 'OK'
+  Answer $p 'Complete' 'Close'
+  if (-not $p.WaitForExit(30000) -or $p.ExitCode -ne 0) { throw 'The uninstaller did not end well.' }
+  if (-not $app.HasExited) { throw 'The uninstaller left the app open.' }
+  Assert-Uninstalled
+  Pass 'the uninstaller asks the same, and with OK removes the app that was open'
+  Run $Setup @('/S')
+
+  $app = Open-Installed 'bloodcode://new?prompt=hello' '8-link'
   Stop-App $app
   Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
   Pass 'a bloodcode:// link opens the app'
 
-  & $program service install 2>&1 | Tee-Object -Variable said | Out-Host
+  $other = Join-Path $env:LOCALAPPDATA 'bloodcode-setup-check-home'
+  & $program service install --base-dir $other 2>&1 | Out-Host
+  if ($LASTEXITCODE -ne 0) { throw 'The background service for another home could not be installed.' }
+  Wait-For 'answer of the service for another home' { Test-Page } 90 | Out-Null
+  $was = Get-ServiceState $other
+  Run $Setup @('/S') 3
+  Run "$support\uninstall.exe" @('/S', "_?=$support")
+  if (Test-Path -LiteralPath $bin) { throw 'The uninstaller left the program behind.' }
+  $is = Get-ServiceState $other
+  if (-not $was.Path -or "$is" -ne "$was" -or -not (Test-Page) -or -not (Test-Path -LiteralPath $task)) { throw "The service for another home changed: $was, then $is." }
+  Pass 'a service for another home is left alone, and an update says so by its exit code'
+  Run $Setup @('/S') 3
+  & $program service uninstall --base-dir $other 2>&1 | Out-Host
+  if ($LASTEXITCODE -ne 0 -or (Test-Path -LiteralPath $task)) { throw 'The service for another home could not be removed.' }
+  if (Test-Page) { throw 'The removed service still answers.' }
+  Remove-Item -LiteralPath $other -Recurse -Force
+
+  # An older build: the same program with other bytes at its end, which Windows does not read but its digest covers.
+  $file = [IO.File]::Open($program, 'Append')
+  try { $file.Write([Text.Encoding]::ASCII.GetBytes('an older build..'), 0, 16) } finally { $file.Dispose() }
+  & $program service install 2>&1 | Out-Host
   if ($LASTEXITCODE -ne 0) { throw 'The background service could not be installed.' }
   Wait-For 'answer of the background service' { Test-Page } 90 | Out-Null
-  $owner = (Get-Content -LiteralPath "$base\userdata\server-runtime.json" -Raw | ConvertFrom-Json).pid
-  $app = Open-Installed $link '3-with-service'
-  if ((Get-Content -LiteralPath "$base\userdata\server-runtime.json" -Raw | ConvertFrom-Json).pid -ne $owner -or @(Get-Leftovers $bin).Count -ne 1) {
+  $was = Get-ServiceState $base
+  $app = Open-Installed $link '9-with-service'
+  if ((Get-ServiceState $base).Pid -ne $was.Pid -or @(Get-Leftovers $bin).Count -ne 1) {
     throw 'The app did not join the background service on the same home.'
   }
   Pass 'the app joins a background service instead of starting a server'
   Run $Setup @('/S')
-  Wait-For 'answer of the updated service' { Test-Page } 120 | Out-Null
-  Pass 'an update refreshes the background service'
+  $is = Wait-For 'new server of the service' { $s = Get-ServiceState $base; if ($s.Path -and $s.Pid -ne $was.Pid -and (Test-Page)) { $s } } 120
+  Write-Output "    $($was.Version), process $($was.Pid)`n    $($is.Version), process $($is.Pid)"
+  if ($is.Version -eq $was.Version -or $is.Path -notlike "$base\runtime\versions\$($is.Version)\*") { throw 'The service did not change to the new build.' }
+  if (Get-Process -Id $was.Pid -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $was.Path }) { throw 'The server of the old build still runs.' }
+  $new = (Get-FileHash -LiteralPath $program).Hash
+  foreach ($copy in @($is.Path, "$base\runtime\launcher-blood\bloodcode.exe")) { if ((Get-FileHash -LiteralPath $copy).Hash -ne $new) { throw "Not the new program: $copy" } }
+  if (Test-Path -LiteralPath "$base\runtime\versions\$($was.Version)") { throw 'The old build is still there.' }
+  if (Test-Path -LiteralPath "$base\runtime\.restart-pending") { throw 'The update is not finished.' }
+  Pass 'an update ends the old background service and starts the new build'
 } finally {
   try { Save-Screen "$Out\last.png" } catch { Write-Output "no screenshot: $_" }
   Get-ChildItem -LiteralPath "$base\userdata\logs" -Filter '*.log' -ErrorAction SilentlyContinue | ForEach-Object { Copy-Item -LiteralPath $_.FullName -Destination $Out }
@@ -104,8 +237,5 @@ try {
 
 # With _?= the uninstaller runs from its own folder, so its end can be waited for.
 Run "$support\uninstall.exe" @('/S', "_?=$support")
-foreach ($path in @($bin, $link, $key, $links, $task, 'HKCU:\Software\Classes\AppUserModelId\Bloodcode')) { if (Test-Path -LiteralPath $path) { throw "Left behind by the uninstaller: $path" } }
-if (Get-ChildItem -LiteralPath $base -Force -Filter '.install*') { throw 'The uninstaller left a previous program behind.' }
-if (-not (Test-Path -LiteralPath (Join-Path $base 'userdata'))) { throw 'The uninstaller removed the user data.' }
-if (Test-Page) { throw 'A server still answers.' }
+Assert-Uninstalled
 Pass 'uninstalled, the data stays'

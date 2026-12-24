@@ -2,6 +2,7 @@
 ; install.ps1 put the server and the app into %USERPROFILE%\.bloodcode\bin, then adds a Start menu entry for the app,
 ; the bloodcode:// links and an uninstaller. An installation that opened the browser becomes the app this way too.
 ; The data in %USERPROFILE%\.bloodcode stays when Bloodcode is uninstalled. Made by build.sh. /S runs it silently.
+; Exit code 2: nothing was changed. 3: installed, but the background service was not updated.
 Unicode true
 !include MUI2.nsh
 !include LogicLib.nsh
@@ -110,6 +111,7 @@ Section
     nsExec::ExecToLog '"$PROFILE\.bloodcode\bin\bloodcode.exe" service install'
     Pop $0
     ${If} $0 != 0
+      SetErrorLevel 3
       MessageBox MB_ICONEXCLAMATION "Bloodcode was installed, but its background service still runs the old version. The details show the reason. To try again, run: bloodcode service install" /SD IDOK
     ${EndIf}
   ${EndIf}
