@@ -18,17 +18,19 @@ const lanes = { up: { free: 0, rate: UP }, down: { free: 0, rate: DOWN } };
 let slow = false;
 function line(from, to, lane) {
   const queue = [];
+  let mine = 0;
   from.on("data", (d) => {
     if (!slow) return void to.write(d);
     for (let at = 0; at < d.length; at += 16384) {
       const part = d.subarray(at, at + 16384), now = performance.now();
       lane.free = Math.max(lane.free, now) + part.length / lane.rate;
       queue.push(part);
-      setTimeout(() => to.write(queue.shift()), lane.free - now + DELAY);
+      mine += part.length;
+      setTimeout(() => { mine -= part.length; to.write(queue.shift()); }, lane.free - now + DELAY);
     }
-    // A home router's queue holds a tenth of a second, and the way itself what is under way on it.
+    // A home router's queue holds a tenth of a second. Whoever fills it has to wait, not everyone.
     const ahead = lane.free - performance.now();
-    if (ahead > 100) { from.pause(); setTimeout(() => from.resume(), ahead - 100); }
+    if (ahead > 100 && mine > 65536) { from.pause(); setTimeout(() => from.resume(), ahead - 100); }
   });
 }
 const proxy = net.createServer((a) => {
@@ -53,8 +55,8 @@ chat.onmessage = () => heard();
 const ask = () => new Promise((done) => { const from = performance.now(); heard = () => done(performance.now() - from); chat.send("x".repeat(200)); });
 slow = true;
 const at = (list, q) => Math.round([...list].sort((a, b) => a - b)[Math.floor((list.length - 1) * q)]);
-const down = (n) => new Promise((done, no) => { const from = performance.now(); let got = 0, half; http.get({ host: "127.0.0.1", port: front, path: `/big?n=${n}`, agent: false, headers: { host } }, (res) => { res.on("data", (d) => { got += d.length; half ??= got > n / 2 ? [performance.now(), got] : undefined; }); res.on("error", no); res.on("end", () => { const end = performance.now(); done({ whole: got === n, rate: (n * 8) / (end - from) / 1000, late: ((got - half[1]) * 8) / (end - half[0]) / 1000 }); }); }).on("error", no); });
-const up = async (n) => { const from = performance.now(); const a = await request(front, { method: "POST", host, path: "/up", body: Buffer.alloc(n, 1) }); return { whole: a.status === 200, rate: (n * 8) / (performance.now() - from) / 1000 }; };
+const down = (n) => new Promise((done, no) => { const from = performance.now(); let got = 0; http.get({ host: "127.0.0.1", port: front, path: `/big?n=${n}`, agent: false, headers: { host } }, (res) => { res.on("data", (d) => (got += d.length)); res.on("error", no); res.on("end", () => done({ whole: got === n, ms: performance.now() - from })); }).on("error", no); });
+const up = async (n) => { const from = performance.now(); const a = await request(front, { method: "POST", host, path: "/up", body: Buffer.alloc(n, 1) }); return { whole: a.status === 200, ms: performance.now() - from }; };
 const calm = []; for (let i = 0; i < 8; i += 1) calm.push(await ask());
 console.log(`     a message there and back: ${at(calm, 0.5)} ms`);
 const size = Number(process.env.SIZE ?? 25_000_000);
@@ -63,9 +65,9 @@ for (const [what, run] of [["one download", () => [down(size)]], ["two downloads
   const all = Promise.all(run()).finally(() => (moving = false));
   const took = [];
   while (moving) { took.push(await ask()); await pause(20); }
-  const got = await all, rate = got.reduce((sum, g) => sum + g.rate, 0);
-  console.log(`     ${what}: ${rate.toFixed(1)} Mbit/s${got[0].late ? `, second half ${got.reduce((sum, g) => sum + g.late, 0).toFixed(1)}` : ""}; a message beside it ${at(took, 0.5)} ms, worst twentieth ${at(took, 0.95)}, worst ${at(took, 1)}`);
-  check(`${what} uses two thirds of the line, and messages stay quick`, got.every((g) => g.whole) && rate > (37 * 2) / 3 && at(took, 0.95) < 500, [rate, at(took, 0.95)]);
+  const got = await all, rate = (size * 8) / Math.max(...got.map((g) => g.ms)) / 1000;
+  console.log(`     ${what}: ${rate.toFixed(1)} Mbit/s; a message beside it ${at(took, 0.5)} ms, worst twentieth ${at(took, 0.95)}, worst ${at(took, 1)}`);
+  check(`${what} ${what.startsWith("two") ? "use" : "uses"} two thirds of the line, and messages stay quick`, got.every((g) => g.whole) && rate > (37 * 2) / 3 && at(took, 0.95) < 500, [rate, at(took, 0.95)]);
 }
 chat.close();
 proxy.close();

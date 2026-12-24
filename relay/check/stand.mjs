@@ -243,7 +243,7 @@ export async function standInServer(home) {
     box.asked.push(seen);
     const act = box.paths[req.url.split("?")[0]];
     if (act?.early) return act(req, res, seen);
-    for await (const part of req) { seen.bytes += part.length; seen.hash.update(part); }
+    try { for await (const part of req) { seen.bytes += part.length; seen.hash.update(part); } } catch { return; }
     if (act) return act(req, res, seen);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("from the machine");
