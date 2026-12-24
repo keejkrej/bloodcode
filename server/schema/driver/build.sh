@@ -23,5 +23,5 @@ P
 cd "$1"
 out=$2
 shift 2
-[ -f package.lock ] || blood pkg lock >/dev/null
+blood pkg lock >/dev/null
 blood build driver -o "$out" "$@"

@@ -90,8 +90,8 @@ also ours and the official one. A task's run is claimed in its row before the me
 
 - An `item_id` must never repeat for one driver. It becomes part of the stored id, so a repeated one
   moves the old item into the new turn.
-- Steering is a `StartTurn` that names the run already active. If that turn ends first, the message
-  stays recorded under the ended run. It counts as taken at once.
+- Steering is a `StartTurn` with `steer` that names the run already active. If the turn ends before the
+  agent read it, `SteerDeclined` gives the message back and it gets a run of its own.
 - Text is stored every 400 ms. The original waits for the end of a paragraph.
 - What a running command prints comes as `CommandOutput` and is kept in memory only, for the last 64 commands.
 - A new title goes to the provider as `Rename`, and with each `StartTurn`.
