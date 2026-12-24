@@ -30,3 +30,9 @@ void t3_shell_preview_clear(void) {}
 int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const uint8_t *code, uint64_t len) { (void)tab; (void)ask; (void)among; (void)code; (void)len; return 0; }
 int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, uint64_t len) { (void)tab; (void)ask; (void)path; (void)len; return 0; }
 int32_t t3_shell_preview_press(uint64_t tab, float x, float y) { (void)tab; (void)x; (void)y; return 0; }
+int32_t t3_shell_voice_can(void) { return 0; }
+void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) { (void)ask; (void)language; (void)len; }
+void t3_shell_voice_finish(uint32_t keep) { (void)keep; }
+void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, uint32_t speed) { (void)ask; (void)text; (void)len; (void)language; (void)language_len; (void)speed; }
+void t3_shell_voice_hush(void) {}
+uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }

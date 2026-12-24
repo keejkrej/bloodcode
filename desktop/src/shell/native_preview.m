@@ -15,6 +15,7 @@ bool t3_preview_takes(NSEvent *e);
 enum { EV_HOTKEY = 11, EV_WAKE_PREVIEW = 7013, MAX_NEWS = 256, REFUSED = -9001, NOT_SHOWN = -9002, CRASHED = -9003 };
 
 static uint64_t g_host;
+uint64_t t3_shell_host(void) { return g_host; }
 static NSView *g_metal;
 static NSMutableDictionary<NSNumber *, id> *g_pages;
 // Ready answers and popups in order, and the tabs whose state is to be told anew.
