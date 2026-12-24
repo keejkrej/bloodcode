@@ -38,6 +38,8 @@ pub linear struct Book {
     pub sessions: Vec<Session>
     pub devices: Vec<Device>
     pub grants: Vec<Grant>
+    /// A failed transaction denies the device here while the next save retries it.
+    pub pending_ends: Vec<str> = []
     pub log: Vec<Happened>
     /// The relay's own signing key.
     pub seed: [u8; 32]
@@ -59,7 +61,8 @@ const DEVICE_SEEN_MS: i64 = 86_400_000
 pub const MAX_MACHINES: u64 = 100
 const MAX_LOG: u64 = 200
 
-const SCHEMA: [str; 6] = [
+const SCHEMA: [str; 7] = [
+    "CREATE TABLE IF NOT EXISTS proofs (mark TEXT PRIMARY KEY, until_ms INTEGER NOT NULL)"
     "CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
     "CREATE TABLE IF NOT EXISTS machines (key TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, title TEXT NOT NULL, system TEXT NOT NULL, server TEXT NOT NULL, added_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL, environment TEXT NOT NULL DEFAULT '')"
     "CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, jkt TEXT NOT NULL, name TEXT NOT NULL, made_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL)"
@@ -161,9 +164,11 @@ pub fn Book.happened(mut b: Book, what: str, now: i64) needs { std.sys.Fs, std.s
 
 pub fn Book.device(b: Book, id: str) -> Option<u64> { b.devices.find_index(|d| d.id == id) }
 
-pub fn Book.add_device(mut b: Book, d: Device) needs { std.sys.Fs, std.sys.Stdio } {
-    let _ = b.write("INSERT INTO devices (id, jkt, name, made_ms, seen_ms) VALUES (?, ?, ?, ?, ?)", [text(d.id), text(d.jkt), text(d.name), bsqlite.OwnedVal.Int(d.made_ms), bsqlite.OwnedVal.Int(d.seen_ms)])
+pub fn Book.add_device(mut b: Book, d: Device) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.pending_ends.is_empty() { return false }
+    if !b.write("INSERT INTO devices (id, jkt, name, made_ms, seen_ms) VALUES (?, ?, ?, ?, ?)", [text(d.id), text(d.jkt), text(d.name), bsqlite.OwnedVal.Int(d.made_ms), bsqlite.OwnedVal.Int(d.seen_ms)]) { return false }
     b.devices.push(d.clone())
+    true
 }
 
 /// It renewed its token. The disk learns that once a day.
@@ -174,24 +179,45 @@ pub fn Book.device_seen(mut b: Book, i: u64, now: i64) needs { std.sys.Fs, std.s
 }
 
 /// Remembers that this device asked a machine for a code.
-pub fn Book.grant(mut b: Book, device: str, machine: str) needs { std.sys.Fs, std.sys.Stdio } {
-    if b.grants.find_index(|g| g.device == device && g.machine == machine) is .Some(_) { return }
-    let _ = b.write("INSERT INTO grants (device, machine, ended) VALUES (?, ?, 0)", [text(device), text(machine)])
+pub fn Book.grant(mut b: Book, device: str, machine: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.pending_ends.is_empty() { return false }
+    if b.grants.find_index(|g| g.device == device && g.machine == machine) is .Some(i) { return !b.grants[i].ended }
+    if !b.write("INSERT INTO grants (device, machine, ended) VALUES (?, ?, 0)", [text(device), text(machine)]) { return false }
     b.grants.push(Grant { device: device.clone(), machine: machine.clone() })
+    true
 }
 
 /// Forgets a device. What it has at machines is left to do. `false` when that could not be saved.
 pub fn Book.end_device(mut b: Book, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let saved = b.save_end(id)
+    // Deny the device immediately even if the volume is full. Report the failure to the
+    // operator and hold off on new grants until this revocation is durable.
+    if !saved && !b.pending_ends.contains(id) { b.pending_ends.push(id.clone()) }
     b.devices = b.devices.filter { d => d.id != id }
     for k in 0..b.grants.len() { if b.grants[k].device == id { b.grants[k].ended = true } }
-    let marked = b.write("UPDATE grants SET ended = 1 WHERE device = ?", [text(id)])
-    b.write("DELETE FROM devices WHERE id = ?", [text(id)]) && marked
+    saved
+}
+
+fn Book.save_end(mut b: Book, id: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !b.write("BEGIN", []) { return false }
+    if b.write("UPDATE grants SET ended = 1 WHERE device = ?", [text(id)]) &&
+        b.write("DELETE FROM devices WHERE id = ?", [text(id)]) && b.write("COMMIT", []) { return true }
+    let _ = b.write("ROLLBACK", [])
+    false
+}
+
+fn Book.retry_ends(mut b: Book) needs { std.sys.Fs, std.sys.Stdio } {
+    while !b.pending_ends.is_empty() {
+        let id = b.pending_ends[0].clone()
+        if !b.save_end(id) { break }
+        let _ = b.pending_ends.try_remove(0)
+    }
 }
 
 /// A machine ended what this device had there.
 pub fn Book.forgotten(mut b: Book, device: str, machine: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.pending_ends.contains(device) || !b.write("DELETE FROM grants WHERE ended = 1 AND device = ? AND machine = ?", [text(device), text(machine)]) { return }
     b.grants = b.grants.filter { g => !(g.ended && g.device == device && g.machine == machine) }
-    let _ = b.write("DELETE FROM grants WHERE ended = 1 AND device = ? AND machine = ?", [text(device), text(machine)])
 }
 
 /// The machine that shows the common window: the chosen one, or the first.
@@ -243,8 +269,8 @@ pub fn Book.drop(mut b: Book, key: str) -> bool needs { std.sys.Fs, std.sys.Stdi
 pub fn Book.sign_in(mut b: Book, agent: str, now: i64) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let secret = relay.random_hex(32)
     let s = Session { hash: hash_of(secret), made_ms: now, agent: relay.tidy(agent, 60) }
-    if b.sessions.len() >= MAX_SESSIONS { let _ = b.sign_out(b.sessions[0].hash.clone()) }
-    let _ = b.write("INSERT INTO sessions (hash, made_ms, agent, opened) VALUES (?, ?, ?, '')", [text(s.hash), bsqlite.OwnedVal.Int(now), text(s.agent)])
+    if b.sessions.len() >= MAX_SESSIONS && !b.sign_out(b.sessions[0].hash.clone()) { return "" }
+    if !b.write("INSERT INTO sessions (hash, made_ms, agent, opened) VALUES (?, ?, ?, '')", [text(s.hash), bsqlite.OwnedVal.Int(now), text(s.agent)]) { return "" }
     b.sessions.push(s)
     secret
 }
