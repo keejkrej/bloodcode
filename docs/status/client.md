@@ -100,6 +100,10 @@ The dashboard opens the account's machines together. A registered machine appear
 `Data.machines` and keeps its thread list when it goes offline. The map and project
 picker use the machine's ID to avoid duplicate rows as it joins.
 
+A machine waiting for approval offers **Check again**. If the roster adds a new origin
+outside the current page's allowed addresses, the page asks the user to reload the
+dashboard. It stays open so an unsent draft remains available.
+
 The dashboard link takes the user back to machine management. Settings → Environments
 offers sign-out for the browser session. Pairing codes, alternate addresses and links
 between machines stay out of this view. An ordinary server page keeps its pairing controls.

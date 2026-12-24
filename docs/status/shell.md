@@ -8,6 +8,7 @@ on 2026-12-23 used the official 0.1.18-nightly.20261222.6627 server.
 
 ```sh
 . tools/dev-env.sh f2
+tools/platforms/openssl.sh mac                               # stage OpenSSL once in a new Mac checkout
 blood build desktop -o out/t3desktop
 out/t3desktop --t3 T3_PROGRAM --port 48880                  # the app, on $BLOODCODE_HOME
 out/t3desktop --headless-render home.png --state home       # one demo screen; --states lists them
@@ -33,6 +34,10 @@ in the background, with a clear window behind all others, and the check fails if
 
 The checks need absolute paths. `work_check.sh` fails when a command's output shows only after the command
 has ended.
+
+For the TLS window check, use `fleet_check.mjs`. It creates a new temporary user, a private
+Bloodcode home with only test settings, a plan and a test certificate. The launcher refuses
+`--root` outside that fixture, including if a previous account or session is present.
 
 Without `--t3`, a standalone desktop runs `bloodcode` beside itself. The Mac app runs
 `Contents/Helpers/bloodcode`. Its version 1 `Contents/Resources/relay.json` supplies the HTTPS
@@ -114,7 +119,8 @@ be opened without signing in. The account connects other machines and lists thos
 | What | Checked how |
 | --- | --- |
 | First start with or without a bundled relay | Hidden AppKit window with a fresh server and synthetic bundle |
-| Startup rejects T3 Code directories, aliases, linked files, shared write access and named pipes before creating files | Seven unsafe homes and 21 unsafe shell entries under temporary user homes |
+| Startup rejects T3 Code directories, aliases, linked files, shared write access and named pipes before creating files | Seven unsafe homes, 21 unsafe shell entries and 22 unsafe client entries under temporary user homes |
+| An invalid test flag or existing account cannot enable a custom TLS root | 30 rejected launcher fixtures and a hidden window connected to a loopback TLS proxy |
 | The Open all account view has a dashboard link and confirms sign-out. It keeps offline machines visible, with no pairing or peer management controls. | Shell input and layout tests for the account and ordinary server pages |
 | Local folder selection, Railway sign-in, cancellation, retry and sign-out | Input tests with fictitious accounts |
 | Closing an invitation cancels only its own connection request | Input tests and late job replies |
