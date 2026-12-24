@@ -40,6 +40,7 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 - A variable sent as "value kept" that has no saved value is refused. The original saves it without a value.
 - A file that keeps its name across builds has the time it was replaced in its `ETag`. The original's has only size and modification time, which a build can keep. Only files that `client/.vite/manifest.json` lists and that carry a hash are kept for good, as in the original.
 - Unknown `/.well-known/…` paths answer 404.
+- A request's head may have 2000 fields and 32 KiB; above that the answer is 431. The original's limit is 16 KiB. The server uses its own copy of Blood's `http` for this, see `vendor/httpd/ORIGIN.md`.
 - `project add` prints its error alone, without the original's stack trace.
 - Invalid payloads for settings and keybindings are typed failures. The original dies with a defect.
 - Unknown `/api/…` paths answer 404. The original serves the web client's page.
@@ -52,9 +53,6 @@ Each of these is refused with a message or an error, except where noted.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `T3CODE_TAILSCALE_SERVE` only prints a warning.
 - IPv6 listeners.
-- Large request heads. pkg/http allows 32 header fields and 8 KiB, both fixed, and answers 431 above
-  that; the official server still read a head of 15 kB. A made-up worst case, a Chrome `fetch` with
-  DPoP, tracing and the fields Cloudflare's tunnel adds, has 31 fields. A few more would be refused.
 - Running the self-hosted relay's connector inside the server. It is optional: `t3-relay` runs beside
   the server and needs none of this. `Setup.relay_key` is what an inner connector would send as
   `X-T3-Relay`; nothing sets it, so a request to the API, `/ws` or `/mcp` with that header gets 400.
