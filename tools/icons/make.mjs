@@ -146,6 +146,14 @@ ${marks.map((t) => `        ${t.name.map((n) => `"${n}"`).join(" | ")} => (${t.a
     }
 }
 
+/// The names of the drawings, without the other names they also have.
+pub const NAMES: [str; ${table.length}] = [
+${wide(table.map((t) => `"${t.name[0]}"`), 8)}
+]
+pub const MARKS: [str; ${marks.length}] = [
+${wide(marks.map((t) => `"${t.name[0]}"`), 8)}
+]
+
 /// Seven numbers a piece: its kind (0 line, 1 curve, 2 arc, 3 dot, plus 8 for round ends), then points in
 /// 1/${GRID} of a 24 by 24 grid. An arc has its middle, its radius and two angles in 1/${TURN}.
 pub const PARTS: [i16; ${flat.length}] = [
