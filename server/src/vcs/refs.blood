@@ -167,7 +167,7 @@ pub fn Git.switch_ref(g: Git, cwd: str, name: str) -> str needs { std.sys.Proces
     refuse_option("GitVcsDriver.switchRef", cwd, target)?
     // The final `--` keeps a missing branch from being taken for a file, which would undo edits.
     // No time limit: stopping a checkout halfway leaves a half-changed folder.
-    let ask = Ask { op: "GitVcsDriver.switchRef.checkout", cwd: cwd.clone(), args: ["checkout", target, "--"], seconds: 0 }
+    let ask = Ask { op: "GitVcsDriver.switchRef.checkout", cwd: cwd.clone(), args: ["checkout", target, "--"], seconds: 0, hooks: true }
     let r = g.run(ask)
     if !r.ok() { fail failure(ask, r, checkout_detail(r.err, reason(r.err))) }
     switched(g, cwd)
@@ -209,7 +209,7 @@ pub fn Git.pull(g: Git, cwd: str) -> str needs { std.sys.Process, std.sys.Fs } f
     }
     let up = upstream ?? fail command_error(op, cwd, .Some(2), "Current branch has no upstream configured. Push with upstream first.")
     let before = g.word(cwd, ["rev-parse", "HEAD"])
-    let ask = Ask { op: "GitVcsDriver.pullCurrentBranch.pull", cwd: cwd.clone(), args: ["pull", "--ff-only"], seconds: 0 }
+    let ask = Ask { op: "GitVcsDriver.pullCurrentBranch.pull", cwd: cwd.clone(), args: ["pull", "--ff-only"], seconds: 0, hooks: true }
     let r = g.run(ask)
     if !r.ok() { fail failure(ask, r, fetch_detail(r.err) ?? "git pull failed") }
     let same = before is .Some(_) && before == g.word(cwd, ["rev-parse", "HEAD"])
@@ -249,11 +249,9 @@ fn Git.fetch_command(g: Git, cwd: str) -> Option<std.sys.Command> needs { std.sy
     let named: Option<str> = if branch.is_empty() { .None } else { config(g, cwd, "branch.$branch.remote") }
     let remote = named ?? primary_remote(remote_names(g, cwd)) ?? return .None
     if remote == "." || like_option(remote) { return .None }
-    let cmd = std.sys.command(g.program)
-    cmd.args = ["fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--", remote]
-    cmd.cwd = cwd.clone()
-    cmd.env = .Some(g.env.clone())
-    .Some(cmd)
+    // Nobody asked for this one. In a sent checkout the way to the remote could name a sent file.
+    let from = if is_sent(cwd) { let p = g.place(cwd)?; p.common_dir.clone() } else { cwd.clone() }
+    command_of(g, Ask { op: "GitVcsDriver.fetch", cwd: from, args: ["fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--", remote], plain: false })
 }
 
 /// Settings that decide where new worktrees go.
@@ -282,12 +280,12 @@ fn worktree_name(branch: str, common_dir: str) -> str {
 
 /// `vcs.createWorktree`. With `new_ref` the branch is created too, and taken back if the
 /// worktree cannot be made. A worktree that Git made but calls a failure is removed again.
-pub fn Git.create_worktree(g: Git, cwd: str, from: str, new_ref: Option<str>, base: Option<str>, path: Option<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
-    g.create_worktree_unless(cwd, from, new_ref, base, path, || false)?
+pub fn Git.create_worktree(g: Git, cwd: str, from: str, new_ref: Option<str>, base: Option<str>, path: Option<str>, asker: Asker) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+    g.create_worktree_unless(cwd, from, new_ref, base, path, asker, || false)?
 }
 
 /// As [[Git.create_worktree]], but fails, and leaves nothing behind, soon after `stop` says so.
-pub fn Git.create_worktree_unless(g: Git, cwd: str, from: str, new_ref: Option<str>, base: Option<str>, path: Option<str>, stop: || -> bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
+pub fn Git.create_worktree_unless(g: Git, cwd: str, from: str, new_ref: Option<str>, base: Option<str>, path: Option<str>, asker: Asker, stop: || -> bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Refused } {
     let op = "GitVcsDriver.createWorktree"
     refuse_option(op, cwd, from)?
     if new_ref is .Some(n) { refuse_option(op, cwd, n)? }
@@ -312,22 +310,30 @@ pub fn Git.create_worktree_unless(g: Git, cwd: str, from: str, new_ref: Option<s
     if new_ref is .Some(n) {
         let _ = g.must(Ask { op: "GitVcsDriver.createWorktree.createBranch", cwd: cwd.clone(), args: ["branch", "--no-track", "--", n.clone(), from.clone()] }, "git branch failed")?
     }
-    let ask = Ask { op: op.clone(), cwd: cwd.clone(), args: ["worktree", "add", "--", folder.clone(), branch.clone()], seconds: 0 }
+    let ask = Ask { op: op.clone(), cwd: cwd.clone(), args: ["worktree", "add", "--", folder.clone(), branch.clone()], seconds: 0, hooks: asker == .Person, quiet: asker == .Link }
     let found = (try std.sys.Fs.exists(folder)).ok() ?? true
     let r = g.run_unless(ask, || stop())
-    if !r.ok() {
+    // From here on Git runs nothing of what was sent, whoever asks.
+    let kept = r.ok() && (asker != .Link || mark_sent(folder))
+    if !kept {
         // A hook that fails leaves the whole worktree behind, which also keeps the branch.
         if !found { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["worktree", "remove", "--force", "--", folder.clone()] }) }
         if new_ref is .Some(n) { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["branch", "-D", "--", n.clone()] }) }
         fail failure(ask, r, "git worktree add failed")
     }
-    let _ = g.run_unless(Ask { op: "GitVcsDriver.createWorktree.submodules", cwd: folder.clone(), args: ["submodule", "update", "--init", "--recursive"], seconds: 0 }, || stop())
+    // A link without full access does not choose where submodules come from.
+    if asker != .Link || modules_of(g, folder) == modules_of(g, cwd) {
+        let _ = g.run_unless(Ask { op: "GitVcsDriver.createWorktree.submodules", cwd: folder.clone(), args: ["submodule", "update", "--init", "--recursive"], seconds: 0, hooks: asker == .Person }, || stop())
+    }
     if based is .Some((name, full)) {
         let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base", name.clone()] })
         if full.starts_with("refs/remotes/") { let _ = g.run(Ask { op: op.clone(), cwd: cwd.clone(), args: ["config", "branch.$branch.t3-merge-base-ref", full.clone()] }) }
     }
     "{\"worktree\":{\"path\":${t3.provider.js.q(folder)},\"refName\":${t3.provider.js.q(branch)}}}"
 }
+
+/// Names the file that says where submodules come from, as it is in the commit checked out.
+fn modules_of(g: Git, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } { g.word(cwd, ["rev-parse", "--verify", "--quiet", "HEAD:.gitmodules"]) }
 
 /// A base branch as `(name on the host, full ref)`.
 pub fn branch_base(g: Git, cwd: str, name: str) -> Option<(str, str)> needs { std.sys.Process, std.sys.Fs } {
@@ -430,7 +436,7 @@ pub fn Git.push_with(g: Git, cwd: str, expected: Option<str>, hooks: bool) -> Pu
         return Pushed { pushed: false, branch, to: if tracks_it { .Some(to.clone()) } else { .None }, elsewhere: apart }
     }
     // The branch is pushed by its full name, so another checkout meanwhile cannot change what goes.
-    let ask = Ask { op: "GitVcsDriver.pushCurrentBranch.pushWithUpstream", cwd: cwd.clone(), args: ["push", if hooks { "--verify" } else { "--no-verify" }, "--", remote.clone(), "refs/heads/$branch:refs/heads/$name"], seconds: 0 }
+    let ask = Ask { op: "GitVcsDriver.pushCurrentBranch.pushWithUpstream", cwd: cwd.clone(), args: ["push", if hooks { "--verify" } else { "--no-verify" }, "--", remote.clone(), "refs/heads/$branch:refs/heads/$name"], seconds: 0, hooks }
     let r = g.run(ask)
     if !r.ok() { fail failure(ask, r, fetch_detail(r.err) ?? "Git command exited with a non-zero status.") }
     if tracks_it || elsewhere { return Pushed { pushed: true, branch, to: .Some(to.clone()), elsewhere: apart } }

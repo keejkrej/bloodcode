@@ -54,7 +54,7 @@ let turns = 0;
 /** Follows the steps in a prompt. `voice` says how this provider talks. */
 async function perform(prompt, voice, stopped) {
   mkdirSync(join(work, "prompts"), { recursive: true });
-  writeFileSync(join(work, "prompts", `${Date.now()}-${process.pid}-${++turns}.json`), JSON.stringify({ thread: voice.thread, prompt, context: voice.context }));
+  writeFileSync(join(work, "prompts", `${Date.now()}-${process.pid}-${++turns}.json`), JSON.stringify({ thread: voice.thread, prompt, context: voice.context, args, cwd: process.cwd() }));
   let last = "done";
   for (const line of prompt.split("\n").map((l) => l.replace(/^(?:Task|Prompt): /, "").trim())) {
     if (stopped()) return;
