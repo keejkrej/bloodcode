@@ -118,6 +118,25 @@ final class NetCheck {
         throw new AssertionError("No RPC response");
     }
 
+    private static void control(String what) throws IOException {
+        System.out.println("test " + what);
+        if (!"ok".equals(INPUT.readLine())) throw new AssertionError("test machine could not " + what);
+    }
+
+    private static Feed.Update nextThread(Feed feed, Net.Wire stream, String what, Directory.Machine machine) throws IOException {
+        for (int count = 0; count < 10; count++) {
+            byte[] message = stream.next();
+            if (message == null) break;
+            Feed.Update u = feed.accept(read(message));
+            if (u == null || u.roster != null) continue;
+            check("received " + what + " for the right machine and thread", u.hint != null
+                && machine.id.equals(u.hint.get("machine")) && "notification:test".equals(u.hint.get("thread"))
+                && what.equals(u.hint.get("what")) && u.hint.size() == 4);
+            return u;
+        }
+        throw new AssertionError("missing " + what);
+    }
+
     public static void main(String[] args) throws Exception {
         String origin = args[0];
         Net n = new Net();
@@ -144,7 +163,7 @@ final class NetCheck {
         Directory d = resumed.list(n, "");
         check("a restored session renews with a fresh proof and lists four live machines", resumed.restored()
             && !keys.get(account).startsWith("0 ") && d.machines.size() == 4 && d.machines.stream().allMatch(m -> m.online));
-        Directory.Machine first = d.machines.get(0);
+        Directory.Machine first = d.machines.stream().filter(m -> m.name.equals("Box 0")).findFirst().orElseThrow();
         refused("a roster cannot redirect machine credentials elsewhere", () -> new Directory(origin, Map.of("machines",
             List.of(Map.of("name", "a", "id", "box", "environmentId", "a", "url", "https://foreign.test", "online", true)))));
         Map<String, Object> ask = Map.of("t", "thread", "what", "asks", "machine", first.label, "thread", "abc");
@@ -161,6 +180,11 @@ final class NetCheck {
         for (Directory.Machine m : d.machines) {
             Relay.Route route = resumed.new Route(m);
             Net group = new Net();
+            if (m.name.equals("Box 3")) {
+                try { route.open(group); throw new AssertionError("an unapproved phone got through"); }
+                catch (Relay.Waiting pending) { check("a protected machine asks for approval without showing codes", true); }
+                control("approve");
+            }
             Net.Wire open = route.open(group);
             rpc(open);
             check("a machine accepts its DPoP socket and authenticated API", route.fetch(group, "GET", "/api/auth/session", Map.of(), null, true).status == 200);
@@ -170,13 +194,27 @@ final class NetCheck {
             refused("a cancelled connection cannot send a queued message", () -> open.write(1, new byte[0]));
             stop.run();
         }
-        if (args.length > 1 && "feed".equals(args[1])) {
-            Net feed = new Net();
-            Map<?, ?> hello = read(resumed.feed(feed, -1).next());
-            check("the authenticated feed opens with this roster", "hello".equals(hello.get("t"))
-                && new Directory(origin, hello).machines.size() == 4 && d.news(hello) != null);
-            feed.close();
-        }
+        Net feed = new Net();
+        Net.Wire stream = resumed.feed(feed, -1);
+        Feed sequence = new Feed(origin);
+        Map<?, ?> hello = read(stream.next());
+        Feed.Update initial = sequence.accept(hello);
+        check("the authenticated feed opens with this roster", initial.roster.machines.size() == 4 && initial.hint != null);
+        control("ask");
+        Feed.Update question = nextThread(sequence, stream, "asks", first);
+        feed.close();
+        control("clear");
+        Net again = new Net();
+        Net.Wire replay = resumed.feed(again, question.seq);
+        Feed second = new Feed(origin);
+        Feed.Update before = second.accept(read(replay.next()));
+        check("a resumed feed starts with a snapshot at the cursor", before.roster != null && before.seq == question.seq);
+        Feed.Update cleared = nextThread(second, replay, "clear", first);
+        check("a duplicate event cannot cause a second update", second.accept(Map.of("t", "thread", "seq", cleared.seq)) == null);
+        refused("a missed event forces a fresh connection", () -> second.accept(Map.of("t", "thread", "seq", cleared.seq + 2)));
+        control("done");
+        nextThread(second, replay, "done", first);
+        again.close();
         Delay late = new Delay();
         Keys other = new Keys();
         String another = login(origin, other);

@@ -114,6 +114,7 @@ final class Relay {
     private Map<?, ?> response(Net.Answer a, boolean relay) throws IOException {
         if (a.status == 200) return json.read(a.body);
         if (a.status == 401 && relay && "signed_out".equals(json.read(a.body).get("error"))) throw new SignedOut();
+        if (!relay && a.status == 403 && "EnvironmentConnectApprovalPendingError".equals(json.read(a.body).get("_tag"))) throw new Waiting();
         if (a.status == 401 || a.status == 403) throw new Net.Refused("The request was not authorized.");
         if (a.status == 409 || a.status == 503) throw new Offline();
         throw new IOException("Server response " + a.status);
