@@ -63,9 +63,9 @@ export function fleet(root) {
   }
 
   /** Passes what arrives over TLS on to `port`. `bytes` counts what got through decrypted. */
-  async function proxy(host, listen, port, cert) {
+  async function proxy(host, listen, port, cert, how = {}) {
     const p = { bytes: 0, sockets: new Set() };
-    p.server = tls.createServer({ key: fs.readFileSync(cert.key), cert: fs.readFileSync(cert.pem) }, (from) => {
+    p.server = tls.createServer({ key: fs.readFileSync(cert.key), cert: fs.readFileSync(cert.pem), ...how }, (from) => {
       const to = net.connect(port, "127.0.0.1");
       p.sockets.add(from);
       from.on("data", (d) => {
@@ -83,6 +83,13 @@ export function fleet(root) {
     p.close = () => { p.sockets.forEach((s) => s.destroy()); p.server.close(); };
     return p;
   }
+  /** Answers whatever comes with `bytes`, and hangs up. */
+  async function parrot(listen, bytes) {
+    const server = net.createServer((s) => { s.on("error", () => {}); s.once("data", () => s.end(bytes)); });
+    await new Promise((done) => server.listen(listen, "127.0.0.1", done));
+    return { close: () => server.close() };
+  }
+
   /** Passes everything on to `port` and notes what goes through each WebSocket: in `calls`, every
    *  request with the sizes and kinds of what came back. `cut` ends all connections. */
   async function tap(listen, port) {
@@ -132,5 +139,5 @@ export function fleet(root) {
     t.close = () => { t.cut(); t.server.close(); };
     return t;
   }
-  return { agent, children, environment, homeOf, repoOf, machine, certificate, proxy, tap };
+  return { agent, children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap };
 }

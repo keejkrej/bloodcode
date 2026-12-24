@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|streams|links|renew|resume
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|streams|links|renew|resume
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -14,11 +14,11 @@ import { check, finish, pause, running, until } from "./test-server.mjs";
 const [probe, ours, official, first, part] = process.argv.slice(2);
 const base = Number(first);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `t3-fleet-${part}-`)));
-const { children, environment, homeOf, repoOf, machine, certificate, proxy, tap } = fleet(root);
+const { children, environment, homeOf, repoOf, machine, certificate, proxy, parrot, tap } = fleet(root);
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
-function drive(home, port, steps, { pem, on = {} } = {}) {
-  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }) }, stdio: ["ignore", "ignore", "pipe"] });
+function drive(home, port, steps, { pem, keychain, on = {} } = {}) {
+  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }) }, stdio: ["ignore", "ignore", "pipe"] });
   children.add(child);
   const run = { lines: [] };
   let rest = "";
@@ -80,6 +80,85 @@ const parts = {
     check("a machine that no longer lets us in is signed in to again", t.code === 0 && machines(t).length === 2, machines(t));
     [good, bad, six].forEach((p) => p.close());
     await Promise.all([box.stop(), hub.stop()]);
+  },
+  /** Addresses where TLS 1.3 is not spoken: what is said about each, and that no code goes there. */
+  async tls() {
+    const box = machine("box", ours, base + 1);
+    const ca = certificate("ca"), cert = certificate("leaf", "DNS:localhost", ca);
+    await box.start();
+    const old = await proxy("127.0.0.1", base + 2, box.port, cert, { maxVersion: "TLSv1.2" });
+    const older = await parrot(base + 3, Buffer.from([0x15, 3, 3, 0, 2, 2, 40]));
+    const plain = await parrot(base + 4, "HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    // What a server that never heard of TLS 1.3 may do: go on with TLS 1.2, unasked.
+    const picks = Buffer.concat([Buffer.from([0x16, 3, 3, 0, 42, 2, 0, 0, 38, 3, 3]), Buffer.alloc(32, 7), Buffer.from([0, 0x13, 1, 0])]);
+    const deaf = await parrot(base + 5, picks);
+    const code = await box.code();
+    const r = await drive(local, base, ["count:1", "is:online", ...[2, 3, 4, 5].flatMap((n) => [`pair:https://localhost:${base + n} ${code}`, "badjob"]), "count:1"], { pem: ca.pem }).done;
+    show(r);
+    const why = refusals(r);
+    check("a server that says TLS 1.2 is all it has", /only offers older/.test(why[0] ?? "") && old.bytes === 0, why[0]);
+    check("a server that finds nothing it knows", /may be too old/.test(why[1] ?? ""), why[1]);
+    check("a port without encryption", /does not speak https/.test(why[2] ?? ""), why[2]);
+    check("a server that goes on with TLS 1.2", /only offers older/.test(why[3] ?? ""), why[3]);
+    [old, older, plain, deaf].forEach((p) => p.close());
+    await box.stop();
+  },
+  /** Sessions kept in a stand-in for the Keychain that refuses, is locked, or fails. */
+  async keychain() {
+    const keychain = path.join(root, "keychain"), box = machine("box", ours, base + 1), hub = machine("hub", official, base + 2), late = machine("late", ours, base + 3);
+    fs.mkdirSync(keychain);
+    const set = (n) => fs.writeFileSync(path.join(keychain, "answer"), String(n));
+    const asked = () => fs.readdirSync(keychain).filter((f) => f.startsWith("asked-")).flatMap((f) => { const l = fs.readFileSync(path.join(keychain, f), "utf8").trim().split("\n"); fs.rmSync(path.join(keychain, f)); return l; });
+    const items = () => fs.readdirSync(keychain).filter((f) => f.startsWith("item-") && fs.statSync(path.join(keychain, f)).size > 0).length;
+    const go = async (...steps) => { const r = await drive(local, base, steps, { keychain }).done; show(r); return r; };
+    await Promise.all([box.start(), hub.start(), late.start()]);
+    const both = ["on:1", "is:online", "on:2", "is:online"];
+    let r = await go("count:1", "is:online", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", `pair:http://127.0.0.1:${base + 2} ${await hub.code()}`, "job", "count:3", ...both);
+    check("two sessions are kept, and none in a file", r.code === 0 && items() === 2 && !fs.existsSync(path.join(local, "userdata/native-client-sessions")), items());
+    asked();
+    for (const [n, name, words] of [[-128, "refused", /told not to let this app/], [-25308, "locked", /Keychain is locked/], [-25291, "broken", /error -25291/]]) {
+      set(n);
+      r = await go("count:3", "on:1", "is:offline", "on:2", "is:offline", "on:0", "is:online", "wait:2500", "machines", "on:2", "redial", "wait:500", "is:offline", "keychain:0", "redial", ...both);
+      const m = machines(r).slice(1, 3), log = asked();
+      check(`${name}: both machines say why, and neither wants a new code`, r.code === 0 && m.every((l) => words.test(l) && /Reconnect/.test(l)), m);
+      // The Keychain itself is asked once for all machines, see secrets_check.m. Here: one read each at
+      // the start, one for each Reconnect, and the other machine's once the second one got through.
+      const by = (who) => log.filter((l) => l.startsWith("read") && l.endsWith(who)).length;
+      check(`${name}: only Reconnect asks again, and once it gets through both are back`, by(" itself") === 2 && by(" user") === 3 && log.length === 5, log);
+      check(`${name}: no session is lost`, items() === 2);
+    }
+    set(0);
+    r = await go("count:3", "keychain:-128", `pair:http://127.0.0.1:${base + 3} ${await late.code()}`, "job", "count:4", "on:3", "is:online", "error", "redial", "wait:500", "is:online");
+    check("a machine whose session cannot be saved works until the app quits, and that is said", r.code === 0 && r.lines.some((l) => /error: .*only until this app quits/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    set(0);
+    r = await go("count:4", "on:3", "is:signin", ...both, "keychain:-128", "forget", "count:3", "error");
+    check("after that it wants a code; one whose session cannot be deleted is removed, with a hint", r.code === 0 && r.lines.some((l) => /error: .*Revoke it on that machine/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    await Promise.all([box.stop(), hub.stop(), late.stop()]);
+  },
+  /** What is shown of a machine that is off when the app starts, and what is kept for that. */
+  async away() {
+    const box = machine("box", ours, base + 1), hub = machine("hub", official, base + 2), secret = "PLEASE COUNT TO TWENTY-SEVEN";
+    await Promise.all([box.start(), hub.start()]);
+    const work = (n, dir) => [`on:${n}`, "is:online", `add:${dir}`, "wait:1500", "new", "wait:300", "model:claudeAgent/claude-haiku-4-5", `send:${secret}`, "wait:500", "idle", `rename:Kept on ${n}`, "wait:1500"];
+    let r = await drive(local, base, ["count:1", "is:online", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", `pair:http://127.0.0.1:${base + 2} ${await hub.code()}`, "job", "count:3", ...work(1, repoOf("a")), ...work(2, repoOf("b"))]).done;
+    show(r);
+    const dir = path.join(local, "userdata/native-client-lists"), kept = () => fs.existsSync(dir) ? fs.readdirSync(dir) : [];
+    check("a list is kept for each machine, for this user only", r.code === 0 && kept().length === 2 && kept().every((f) => (fs.statSync(path.join(dir, f)).mode & 0o777) === 0o600), kept());
+    const all = kept().map((f) => fs.readFileSync(path.join(dir, f), "utf8")).join("\n");
+    check("with the threads, and without a word of the messages", /Kept on 1/.test(all) && /Kept on 2/.test(all) && !all.includes(secret) && !/eyJ|Bearer/.test(all));
+    await Promise.all([box.stop(), hub.stop()]);
+    r = await drive(local, base, ["count:3", "on:1", "is:offline", "on:2", "is:offline", "machines", "open", "wait:300", "pin", "wait:300", "archive", "wait:300"]).done;
+    show(r);
+    const m = machines(r).slice(1);
+    check("both are off, and their threads are there, marked as old", r.code === 0 && m.length === 2 && m.every((l) => /Offline/.test(l) && /threads=1 OLD/.test(l)), m);
+    const last = r.lines.filter((l) => l.includes(" | 'Kept on ")).at(-1) ?? "";
+    check("a change to one of them is not pretended", /archived=false pinned=false/.test(last), last);
+    await box.start();
+    r = await drive(local, base, ["count:3", "on:1", "is:online", "wait:500", "machines", "on:2", "forget", "count:2", "wait:500"]).done;
+    show(r);
+    check("the one that is back is no longer old", r.code === 0 && /threads=1$/.test(machines(r)[1] ?? ""), machines(r));
+    check("the list of a removed machine is gone", kept().length === 1, kept());
+    await box.stop();
   },
   /** A thread streams on one machine while another stops and comes back. */
   async streams() {
