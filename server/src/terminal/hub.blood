@@ -50,7 +50,7 @@ pub struct Setup {
     pub id: str
 }
 
-fn Setup.logs(s: Setup) -> str { std.path.join(s.home, "userdata/logs/terminals") }
+fn Setup.logs(s: Setup) -> str { t3.platform.join(s.home, "userdata/logs/terminals") }
 
 /// Output of one event, kept so a client that reconnects gets only what it missed.
 struct Delta { seq: i64, text: str, open: bool }
@@ -124,6 +124,8 @@ linear struct Hub {
     mark: i64
     quiet: u64
     now: i64
+    /// When a terminal last took or gave something. Only Windows, which must ask, looks at it.
+    busy_at: i64
     running: bool
 }
 
@@ -167,7 +169,7 @@ pub fn Desk.release(move d: Desk) {
 /// Serves terminals until [[Terminals.stop]], then ends every shell. `guard` learns of every shell,
 /// as it does of provider processes. A desk serves once.
 pub fn run_terminals(desk: Desk, setup: Setup, out: std.sync.Sink<t3.core.Frame>, guard: std.sync.Sink<str>)
-    needs { pty.PtySys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
+    needs { pty.PtySys, t3.platform.WinSys, std.os.Libc, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.tasks.Tasks }
 {
     match desk.seat.try_recv() {
         .Ok(poller) => {
@@ -190,7 +192,7 @@ fn run_hub(setup: Setup, mail: std.sync.Channel<Mail>, move poller: std.sys.Poll
 {
     let h = Hub {
         setup: setup.clone(), out, guard, scans, poller, ptys: Vec.new_linear(), sessions: [], viewers: [], listeners: []
-        answering: [], closed: [], dying: [], generations: 0, scanning: false, scan_at: 0, mark: 0, quiet: 0, now: 0, running: true
+        answering: [], closed: [], dying: [], generations: 0, scanning: false, scan_at: 0, mark: 0, quiet: 0, now: 0, busy_at: 0, running: true
     }
     while h.running { h.turn(mail) }
     h.shut()
@@ -205,7 +207,7 @@ fn run_hub(setup: Setup, mail: std.sync.Channel<Mail>, move poller: std.sys.Poll
 fn finish(move slot: Option<pty.Pty>) needs { pty.PtySys, std.os.Libc } { if move slot is .Some(p) { let _ = pty.Pty.kill_and_close(move p) } }
 
 /// Lists processes off the terminal thread, which must never wait.
-fn scan_processes(asks: std.sync.Channel<u64>, back: Terminals) needs { std.sys.Fs, std.sys.Process } {
+fn scan_processes(asks: std.sync.Channel<u64>, back: Terminals) needs { t3.platform.WinSys, std.sys.Fs, std.sys.Process } {
     while (try asks.recv()) is .Ok(_) { back.post(Mail.Processes(t3.platform.process_table())) }
 }
 
@@ -218,6 +220,7 @@ fn Hub.turn(mut h: Hub, mail: std.sync.Channel<Mail>) needs { pty.PtySys, std.os
         if e.readable || e.hangup || e.error { h.read(e.token.raw - 1) }
         if e.writable { h.pump(e.token.raw - 1) }
     }
+    if t3.platform.is_windows() { for slot in 0..h.ptys.len_linear() { h.ask(slot) } }
     while mail.try_recv() is .Ok(m) {
         match m {
             .Call { tag, payload, to } => h.call(tag, payload, to)
@@ -229,6 +232,19 @@ fn Hub.turn(mut h: Hub, mail: std.sync.Channel<Mail>) needs { pty.PtySys, std.os
     h.timers()
 }
 
+/// Reads what a terminal has and writes what it still has to take. A Windows console is no socket
+/// that a poller could wait for.
+fn Hub.ask(mut h: Hub, slot: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
+    if h.ptys[slot] is .None { return }
+    if h.sessions.any({ s => s.slot == .Some(slot) && !s.input.is_empty() }) { h.pump(slot) }
+    h.read(slot)
+}
+
+/// How long to leave Windows' terminals alone: hardly while something happens in them, and else as
+/// long as a person does not notice.
+const ASK_BUSY_MS: i64 = 8
+const ASK_IDLE_MS: i64 = 40
+
 /// How long nothing can become due, or `None` when nothing ever will without a call.
 fn Hub.wait_ns(h: Hub) -> Option<u64> {
     let due: Option<i64> = .None
@@ -239,6 +255,7 @@ fn Hub.wait_ns(h: Hub) -> Option<u64> {
         if s.paste is .Some(p) { due = sooner(due, p.at + PASTE_MS) }
         if s.slot is .Some(_) { live = true }
     }
+    if t3.platform.is_windows() && (live || h.dying.len() > 0) { due = sooner(due, h.now + if h.now < h.busy_at + 1000 { ASK_BUSY_MS } else { ASK_IDLE_MS }) }
     if h.dying.len() > 0 { due = sooner(due, h.now + 20) }
     if live && !h.scanning { due = sooner(due, h.scan_at) }
     if due is .Some(at) { .Some(if at <= h.now { 0 } else { (at - h.now).to_u64() * 1_000_000 }) } else { .None }
@@ -403,17 +420,29 @@ fn Hub.new_generation(mut h: Hub, i: u64) {
     h.sessions[i].evicted_open = !h.sessions[i].sieve.held.is_empty()
 }
 
+/// Reads without waiting. On macOS and Linux the poller has said that there is something.
+fn read_ready(mut p: pty.Pty, mut into: std.bytes.Bytes) -> u64 needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    if !t3.platform.is_windows() { return pty.Pty.read_some(mut p, mut into)? }
+    let all = pty.Pty.read_within(mut p, mut into, std.time.Duration { ns: 0 })?
+    // One read takes only part of a burst. The end shows again at the next turn.
+    while all > 0 && all < BATCH_BYTES {
+        match (try pty.Pty.read_within(mut p, mut into, std.time.Duration { ns: 0 })) { .Ok(n) => { if n == 0 { break }; all += n }, .Err(_) => break }
+    }
+    all
+}
+
 /// Reads what a shell printed. Output that follows closely on the last batch waits to join the next.
 fn Hub.read(mut h: Hub, slot: u64) needs { pty.PtySys, std.os.Libc, std.sys.Poll, std.sys.Fs } {
     if slot >= h.ptys.len_linear() { return }
     let .Some(p) = std.mem.replace(mut h.ptys[slot], .None) else { return }
     let found = h.sessions.find_index({ s => s.slot == .Some(slot) })
-    let got: Result<u64, std.sys.IoError> = if found is .Some(i) { try pty.Pty.read_some(mut p, mut h.sessions[i].raw) } else {
+    let got: Result<u64, std.sys.IoError> = if found is .Some(i) { try read_ready(mut p, mut h.sessions[i].raw) } else {
         // A stopping shell can only finish once someone reads what it still prints.
         let waste = std.bytes.Bytes.new()
-        try pty.Pty.read_some(mut p, mut waste)
+        try read_ready(mut p, mut waste)
     }
-    let over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) && !e.is_interrupted() }
+    let over = match got { .Ok(n) => n == 0, .Err(e) => !(e.kind is .WouldBlock) && !(e.kind is .TimedOut) && !e.is_interrupted() }
+    if got is .Ok(_) { h.busy_at = h.now }
     if over { if pty.Pty.wait_handle(p).as_raw_fd() is .Some(fd) { let _ = try std.sys.Poll.deregister(mut h.poller, fd) } }
     h.put(slot, move p)
     let .Some(i) = found else { return }
@@ -541,7 +570,7 @@ fn Hub.forget(mut h: Hub, i: u64) {
 /// Appends new output to the history file, or writes it whole after it was cut or cleared.
 fn Hub.save(mut h: Hub, i: u64) needs { std.sys.Fs } {
     h.sessions[i].save_at = 0
-    let path = std.path.join(h.setup.logs(), history_name(h.sessions[i].thread, h.sessions[i].id))
+    let path = t3.platform.join(h.setup.logs(), history_name(h.sessions[i].thread, h.sessions[i].id))
     if h.sessions[i].rewrite || h.sessions[i].saved > BYTE_LIMIT * 2 {
         let text = h.sessions[i].history.tail(BYTE_LIMIT)
         let _ = try std.sys.Fs.write_atomic(path, text)
@@ -576,7 +605,7 @@ fn history_name(thread: str, id: str) -> str {
 }
 
 fn Hub.saved_history(h: Hub, thread: str, id: str) -> History needs { std.sys.Fs } {
-    let path = std.path.join(h.setup.logs(), history_name(thread, id))
+    let path = t3.platform.join(h.setup.logs(), history_name(thread, id))
     if (try std.sys.Fs.read(path)).ok() is .Some(bytes) { History.of(bytes) } else { History.new() }
 }
 
