@@ -159,6 +159,7 @@ async function start(Fleet) {
     t3_web_host_zone: (ms) => BigInt(-new Date(Number(ms)).getTimezoneOffset()),
     t3_web_host_random: (at, len) => { crypto.getRandomValues(host.bytes(at, len)) },
     t3_web_host_dark: () => (dark.matches ? 1 : 0),
+    t3_web_host_day24: () => (new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12 === false ? 1 : 0),
     t3_web_host_next: () => { now = inbox.shift() ?? null; body = now?.[2] ?? new Uint8Array(); return now ? now[0] : 0 },
     t3_web_host_number: (i) => BigInt(now?.[1][i] ?? 0),
     t3_web_host_size: () => BigInt(body.length),

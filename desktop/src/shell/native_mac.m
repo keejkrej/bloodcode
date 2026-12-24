@@ -267,6 +267,17 @@ int32_t t3_shell_system_dark(void) {
     }
 }
 
+int32_t t3_shell_day24(void) {
+    @autoreleasepool {
+        NSString *hours = [NSDateFormatter dateFormatFromTemplate:@"j" options:0 locale:NSLocale.currentLocale];
+        return hours != nil && [hours rangeOfString:@"a"].location == NSNotFound ? 1 : 0;
+    }
+}
+
+void t3_shell_chime(void) {
+    @autoreleasepool { [[NSSound soundNamed:@"Glass"] play]; }
+}
+
 // The height of the screen whose bottom-left corner is AppKit's origin; window files count from its top.
 float t3_shell_screen_height(void) {
     @autoreleasepool { return (float)NSScreen.screens.firstObject.frame.size.height; }

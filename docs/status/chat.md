@@ -53,6 +53,7 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 - `diffs.blood` is the diff panel, `terminal.blood` the terminal pane.
 - The shell holds one `State` for all threads; drafts, open rows and scroll places are kept per thread in it.
   `shell/drafts.blood` writes the drafts to disk.
+- `taste.blood` is what the user chose about the pane (`Env.taste`): width, times, visible steps, the send key, diffs.
 - The shell binds the keys. With `Env.host_keys` the chat leaves stop, model and permission keys to it.
 
 ## Works

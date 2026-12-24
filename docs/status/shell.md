@@ -124,6 +124,16 @@ be opened without signing in. The account connects other machines and lists thos
   clipboard, but nothing of T3's own state.
 - Several machines: `machines.blood` (state), `machines_act.blood` (what is pressed), `machines_view.blood`
   (Settings > Environments and its dialogs) and `machines_map.blood`. Every id names its machine, see [client.md](client.md).
+- Settings are a window over the dimmed app. `settings_pages.blood` has the order, groups and icons of the pages and
+  which of them show; `settings_frame.blood` the window, its list and header; `settings_search.blood` the search;
+  `settings_kit.blood` the cards, rows and controls; `settings.blood` reading, storing and the actions;
+  `settings_rows.blood` rows made from a table, and "Applying settings for …". Each page is a file `settings_NAME.blood`
+  with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
+  `machines_view.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
+  an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
+- A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+- What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
+  (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -162,6 +172,8 @@ be opened without signing in. The account connects other machines and lists thos
 | Sidebar: pinned, active, working, settled, search, project scope, grouping, rename, keys | Tests and PNGs |
 | Bar, details, right panel, hover card, letters for accounts, and "New thread in..." in the palette, laid out as in the original (`--state work` and `work-*`) | Tests, and PNGs beside the original |
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
+| Settings window: closing in three ways, search with `/`, arrows, Tab stays inside, reset arrows, restoring defaults, a project's own settings, text fields, narrow windows | Tests; PNGs beside the original's; `web/steps_settings.mjs` in a real browser |
+| Chat width, visible steps, 24 hours, the send shortcut, opening at the last message, diffs, contrast, blue and orange, project order, toasts | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
 | Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
@@ -189,6 +201,7 @@ be opened without signing in. The account connects other machines and lists thos
 
 - Opening the installed bundle from Finder and launching it by a link, which would register the scheme.
 - A production Railway login and access to a user's Keychain. Tests use synthetic sessions.
+- System notifications, their sound and what a click on one opens, on a screen. Linux and Windows show none yet.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
 - Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
@@ -217,8 +230,12 @@ be opened without signing in. The account connects other machines and lists thos
 - Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
-- Settings can store switches and choices for features that do not exist here yet. Other values are
-  shown as stored. Keys we do not know are never dropped.
+- Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
+  dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
+  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
+  entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
+  hosts and issue trackers, storage clean-up, default actions, and one change for all environments at once.
+- Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.
 

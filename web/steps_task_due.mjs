@@ -21,11 +21,10 @@ export default async (t) => {
   await press("Prompt"); await type("WRITE watered.txt now")
   await press(/^Workspace: /); await wait("Use the project checkout"); await press("Use the project checkout"); await sleep(150)
   await press("Once", "button"); await sleep(200)
-  const field = (await wait(/^20\d\d-\d\d-\d\d \d\d:\d\d$/))
   // The next minute, or the one after when that is too close to finish the form.
   const at = new Date(Math.ceil((Date.now() + 8000) / 60000) * 60000)
   const two = (n) => String(n).padStart(2, "0")
-  await t.mouse(field.x + 20, field.y + field.h / 2); await sleep(100); await key("a", 4)
+  await press(/^20\d\d-\d\d-\d\d \d\d:\d\d$/); await key("a", 4)
   await type(`${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())} ${two(at.getHours())}:${two(at.getMinutes())}`); await sleep(100)
   await shot("form")
   await press("Create task")
