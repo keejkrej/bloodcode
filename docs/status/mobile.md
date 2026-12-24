@@ -1,121 +1,117 @@
 # Phone app status
 
-**Neither app has ever been run, on a phone, a simulator or an emulator.** Both build. On
-2026-12-24 T3 Code's device tools could open neither the Android emulator nor the iPhone simulator,
-so everything below was checked on the Mac. Expect to find faults the first time you start one.
+## Android
 
-A remote control for one T3 server on the local network: thread list with search, a thread with its
-timeline, writing and sending, approvals and questions, stop, new thread, model and permissions, light
-and dark. It never runs a server or an agent. Left out on purpose: tablets, photos and files, haptics,
-QR codes and T3 Connect.
+The Android app connects to a self-hosted Bloodcode relay. Tap **Login with Railway** and
+finish in the system browser. When Android returns to Bloodcode, the app lists the machines
+on that account. The phone needs no pairing link, device code or server address. A machine
+whose owner has enabled device approval waits for consent at that machine and retries.
 
-## Put it on your phone
+The app can search threads across machines, create a thread on a connected machine, change
+the model and access mode, send a message or photo, stop an agent, approve or decline a
+request, and answer a question. Settings shows the machines and lets the user reconnect,
+switch appearance, enable updates or sign out.
 
-You need our server on the Mac first. In one terminal, from the repository:
+### Agent updates
 
-```sh
-. tools/dev-env.sh phone
-blood build server.main -o out/t3
-out/t3 serve --host 0.0.0.0 --port 3773 --no-browser     # everyone on this network can now reach it
-```
+In **Settings → Agent updates**, enable notifications and grant Android's permission when
+asked. This is optional. While enabled, a quiet foreground notification explains what is
+running and offers **Turn off**. The app uses a WebSocket to the relay without an external
+push provider. Android may suspend networking or stop the service. Reopening the app resumes
+updates. There is no boot receiver.
 
-macOS may ask whether `t3` may accept connections; allow it. If port 3773 is taken, choose another and
-use it below as well. In a second terminal, with the Mac's address (`ipconfig getifaddr en0`):
+After the app leaves the screen it drains outgoing messages briefly and closes machine
+sockets. When updates are off, the relay connection also closes. With updates on, the
+relay sends a machine list, pending thread IDs and content-free changes. The app asks the
+corresponding machine for details and closes the connections when work is complete. A short
+relay history covers brief interruptions. After a longer gap or relay restart, a snapshot
+restores outstanding requests, but completed turns may have aged out of history.
 
-```sh
-. tools/dev-env.sh phone
-out/t3 project add ~/path/to/a/project
-out/t3 auth pairing create --base-url http://192.168.1.20:3773
-```
+Tap an alert to open its thread. A full approval offers **Approve** and **Decline**. A
+question offers **Reply**, with choices when available. Completed or failed turns can also
+take a reply. Clipped requests must be reviewed in the app. Notification content is hidden
+on the lock screen. Actions require an unlocked phone and the app checks that the current
+request still matches before it answers.
 
-The last command prints a link that works once. Send it to yourself, paste it into the app's first
-field and press Pair. A server home of its own (`tools/dev-env.sh`) keeps this away from `~/.t3`.
+### Build
 
-### Android phone (Android 9 or later, 64-bit ARM)
-
-1. `mobile/android/build.sh` makes `out/mobile/bloodcode.apk`. It uses the SDK, NDK and Java this Mac
-   has; `ANDROID_HOME`, `ANDROID_NDK_HOME` and `JAVA_HOME` name others.
-2. On the phone: Settings, About phone, press Build number seven times. Then Settings, System,
-   Developer options, turn on USB debugging. Connect the cable and accept the Mac.
-3. `/Volumes/SSD/mac-offload/Library/Android/sdk/platform-tools/adb install -r out/mobile/bloodcode.apk`
-
-The build signs with a key it makes in `out/mobile/debug.keystore`. Keep that file: an update with
-another key needs the app to be removed first, and with it the pairing.
-
-### iPhone (iOS 18 or later)
-
-1. In Xcode, Settings, Accounts, add your Apple account. A free one works; its apps stop after 7 days
-   and are then built and installed again.
-2. Find your team's id, ten letters and digits: on developer.apple.com under Membership, or in
-   Keychain Access as "Organizational Unit" of your "Apple Development" certificate.
-3. Connect the iPhone and trust the Mac. On the phone: Settings, Privacy & Security, Developer Mode, on.
-4. `mobile/ios/build.sh device TEAMID com.yourname.bloodcode` builds and lets Xcode sign it.
-5. `xcrun devicectl list devices` shows the phone's name, then
-   `xcrun devicectl device install app --device "NAME" out/mobile/ios/build/Release-iphoneos/bloodcode.app`
-6. With a free account, first allow it: Settings, General, VPN & Device Management.
-7. On the first pairing iOS asks for the local network. Allow it, or nothing can be reached.
-
-For the simulator: `mobile/ios/build.sh simulator` makes
-`out/mobile/ios/build/Release-iphonesimulator/bloodcode.app`. The build with a team has not been tried:
-this Mac has no signing identity. The same project does build for a phone without a signature.
-
-## How it fits together
-
-- `src/` is the app, in Blood, the same for both. It uses the desktop's timeline and the shared
-  `client.Link`. `src/bridge.blood` holds the eight functions a phone calls, and explains the
-  commands the app answers with.
-- `android/host.c` and `android/java` are Android's window: Canvas drawing, the system's own text
-  fields laid over the app, a small HTTP and WebSocket client, the Keystore. No Gradle, no libraries.
-- `ios/App/host.m` is the iPhone's, with the UI library's Metal renderer, UIKit text fields,
-  NSURLSession and the Keychain.
-- `shots/` draws every screen into pictures: `out/t3mobile-shots FOLDER WIDTH HEIGHT ZOOM% [STATE…]`.
-
-## Safety
-
-- The credential never enters the shared code, the saved state or a log. Android seals it with a key
-  that stays in the Keystore; the iPhone keeps it in the Keychain, for this device and only while
-  unlocked. In both it belongs to one address and is not sent to another.
-- Backups and transfers to a new phone are off on Android. The Keychain entry does not leave the iPhone.
-- The connection is **not encrypted**, and the app says so when pairing, in the list and in the
-  settings. Only private, link-local, Tailscale, loopback and `.local` addresses are accepted. Android
-  checks the address it really connects to. On the iPhone a `.local` name is trusted as it is, and
-  `NSAllowsLocalNetworking` is the only exception from the system's rule. The iPhone app uses Wi-Fi
-  only, which may also keep it from a Tailscale address.
-- "Disconnect" deletes the credential on the phone. The server still knows it: end it with
-  `out/t3 auth session list` and `out/t3 auth session revoke`.
-
-## Checked, without a phone
-
-| What | How |
-| --- | --- |
-| Press areas, layout, dialogs, pairing rules on 375x667, 402x874 and 412x915, and with large text | `blood test mobile`, 13 tests; pictures looked at |
-| Pairing, wrong code, foreign address, new thread, model, send, approve, decline, question, stop, server restart, rotation, scrolling, start again with the kept credential, disconnect | `mobile/check.sh bridge`: the shared app through its bridge, against our server on a fresh home with a stand-in agent. A Node script plays the phone |
-| Android's HTTP, WebSocket and address rules | `mobile/check.sh net`, on the Mac's Java |
-| Both apps build from their scripts | Android APK; iPhone app for the simulator, and unsigned for a phone |
-
-Both parts of `check.sh` take a few seconds and need no model:
+The test APK targets 64-bit ARM, Android 9 or later. The build uses the installed Android
+SDK platform 36, Build Tools 36.0.0, NDK 29 and Java 21. `ANDROID_HOME`, `ANDROID_NDK_HOME`,
+`ANDROID_BUILD_TOOLS` and `JAVA_HOME` can select local installations. No Gradle download
+is needed. From the repository root, replace the example with the relay's HTTPS origin.
 
 ```sh
 . tools/dev-env.sh m1
-blood build server.main -o out/t3
-blood build t3mobile_shots.main -o out/t3mobile-shots
+export BLOOD_JOBS=1
+BLOOD_DB="$PWD/.blood/m1-android" mobile/android/build.sh --relay https://relay.example.org
+```
+
+`out/mobile/Bloodcode-test.apk` has package `dev.bloodcode.phone.test` and its own test
+signing key. Building without `--relay` produces a preview that cannot sign in. The release
+path uses `--release --relay https://relay.example.org`, requires the existing release
+signing setup, and produces `out/mobile/Bloodcode.apk` under `dev.bloodcode.phone`. Both
+packages register `bloodcode://signin`. If both are installed, choose the app that started
+the sign-in. Only that app has the matching verifier and key.
+
+### Connection and data handling
+
+- The relay must support the app authorization, roster, connection and feed endpoints.
+  The relay and its machine subdomains need certificates Android trusts. The app rejects
+  cleartext transport, follows no API redirects and checks each server's environment ID.
+  The relay and TLS terminator are trusted intermediaries.
+- Authorization uses PKCE with S256 and DPoP with a P-256 key in Android Keystore.
+  The pending browser state expires in ten minutes. The host consumes the verifier before
+  exchanging the callback. Tokens stay in the host. A second Keystore key seals session
+  records, the thread cache and drafts. Android backups and device transfers are disabled.
+- The system picker grants one image. A camera app can write only to its temporary output
+  URI. The app requests neither storage nor camera permission. It re-encodes each chosen
+  photo as a JPEG up to 2048 pixels on the longer side, stripping metadata. A draft can
+  have up to eight pictures. The app drops temporary pictures on removal, successful
+  upload, sign-out or process restart. Unsent photo attachments do not survive restart.
+- Sign-out retires connections, stops alerts, clears local state and tries to revoke the
+  device on the relay before deleting its keys. An unreachable relay can leave a remote
+  session listed until the owner ends it on the dashboard.
+
+## iPhone
+
+`BLOOD_DB="$PWD/.blood/m1-ios" mobile/ios/build.sh simulator` builds
+`out/mobile/ios/build/Release-iphonesimulator/bloodcode.app`. The shared Blood app compiles
+for the simulator. The iOS host still uses the former connection interface and needs an
+implementation of the relay account, notification and attachment commands before sign-in
+will work. The simulator build is a compatibility check only.
+
+## Verification on the host
+
+Run the checks in a checkout containing the integrated server, relay and mobile changes.
+Use the isolated environment above and separate databases for the targets.
+
+```sh
+blood --db .blood/m1-check check mobile
+blood --db .blood/m1-test test mobile
+blood --db .blood/m1-lint lint mobile
+blood --db .blood/m1-server build server.main -o out/t3
+blood --db .blood/m1-relay build relay.main -o out/t3-relay
+blood --db .blood/m1-shots build t3mobile_shots.main -o out/t3mobile-shots
 mobile/check.sh net
 mobile/check.sh bridge out/mobile/pictures
 ```
 
-## Not checked
+- `net` runs the Android transport, browser state, DPoP and feed code on Java with a
+  temporary trust store, a local signed identity provider, one real relay and four
+  pre-enrolled local servers. It checks TLS rejection, callback validation, renewal,
+  machine approval, authenticated RPC and API requests, feed recovery, late replies after
+  session or route retirement, and revocation. Test events use synthetic rows in a
+  temporary server database. The test substitutes a JVM key pair and the Android SDK's
+  Gson JAR for Keystore and the Android JSON reader. The APK has no Gson dependency.
+- `bridge` drives the shared app with a stand-in agent on a fresh home. It checks writing,
+  search and navigation, approval and question actions, photo upload, disconnect and
+  restart, background behavior, notification replies and sign-out. It can save screen
+  images without starting a device.
+- The APK was built and its test signature, manifest and ZIP alignment were checked.
+  The native library links to Android's `libc.so` and `libdl.so`. The iPhone simulator
+  build also completed.
 
-- Everything in `android/java` except `Net.java`, `android/host.c` and all of `ios/App/host.m`: starting,
-  drawing, fingers, keyboard, notch and system bars, rotation, storing the credential, permission
-  questions, coming back from the background, battery use.
-- Real networks: Wi-Fi changes, sleep, a server on another machine, the official server.
-- The planned `check.sh ios|android`, which does the bridge check on a device. It needs the device tools.
-
-## Known gaps
-
-- Messages in the timeline are drawn, so TalkBack and VoiceOver cannot read them, nor select text. The
-  buttons, titles and fields are named. The desktop has the same gap.
-- No notifications: the app only knows what happens while it is open.
-- A thread started within the first second after the server starts can have no model yet. Choose one with
-  the button under the text.
-- Blood 0.0.20 does not export `JNI_OnLoad` from C, so `src/android.blood` does. Newer Blood does not need it.
+The checks above do not exercise Android's installed browser, Keystore, system permission
+dialogs, notification shade, process restart, camera, keyboard or real network changes.
+A device run is still needed. The timeline is drawn on a canvas and has limited screen
+reader and selection support.
