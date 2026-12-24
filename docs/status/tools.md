@@ -1,8 +1,9 @@
 # Agent tools and delegated work (B4)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Code: `server/src/tools`, with
-the engine's part in `server/src/orch/delegated.blood` and `agent_threads.blood`. Everything ran on
-macOS (arm64), on fresh test homes. Linux was not tried.
+State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261223.6701. Code: `server/src/tools` and
+`server/src/peers`, with the engine's part in `server/src/orch/{delegated,agent_threads,links,imported}.blood`
+and the called side of links in `server/src/{auth,http}/links.blood`. Everything ran on macOS (arm64), on
+fresh test homes. Linux was not tried.
 
 The server offers its agents an MCP endpoint at `/mcp`. Each provider process gets a credential of its
 own when it starts, handed over in its config (Codex) or on its stdin (Claude), never in the user's own
@@ -14,10 +15,11 @@ config files. It stands for one thread and ends with the process.
 | --- | --- |
 | The endpoint: protocol versions, sessions, cancelling, errors | `protocol.mjs`, as part of `compare.mjs`: the same requests to both servers |
 | `delegate_task`, `task_status`, `task_cancel`, `orchestrator_capabilities` | `work.mjs`: a stand-in agent delegates, is asked a question, gets the result, is woken, cancels, and all of it again across a restart. `compare.mjs`: answers against the official server |
-| Thread tools, `create_threads`, `send_to_user`, projects, worktrees, waiting requests | `compare.mjs`: 247 answers, every difference named in the script |
+| Thread tools, `create_threads`, `send_to_user`, projects, worktrees, waiting requests | `compare.mjs`: 286 answers, every difference named in the script |
 | Scheduled tasks | The same script, and `attack.mjs` for their limits |
 | Pull requests, checks, watching, issues | `pulls.mjs`: both servers against the same stand-in GitHub. Answers and what is sent to GitHub are alike, each change sent once. No real host was written to |
 | The app's browser (`preview_*`) | `browser.mjs`: a stand-in app over the real socket. `window.mjs`: an agent of our server in the real panel of our app, in a hidden window: open, wait, snapshot, click, type, keys, script, close |
+| Links between machines | See their own section below |
 | T3 Code's instructions for the agent | Compared with the official ones; a test checks that they name only listed tools |
 | Real Claude Code | Two turns on `claude-haiku-4-5`: it found `t3_project_list`, called it and named the project |
 | Real Codex | It loads all 38 tools offered in such a thread (asked through its app-server, without a model). See "Not verified" |
@@ -39,8 +41,8 @@ config files. It stands for one thread and ends with the process.
 
 ## Links between machines: what they need
 
-This is how the official server does it, read from its source. What is built here so far stands in
-the next section.
+This is how the official server does it, read from its source. Ours does the same; the section after
+this one says how it was checked and where it differs.
 
 ### Credentials
 
@@ -104,10 +106,47 @@ conversation goes along (at most 2,000 messages and 4 MB of text). The thread's 
 link's access. What is asked and how far it got is stored before each step, so a restart goes on from
 there and the same thread is never made twice.
 
+## Links between machines: what is built
+
+Each check runs the same scenario on four pairs of fresh servers on loopback (ours to ours, ours to the
+official one, the official one to ours, official to official) and compares every answer with the last
+pair. The agents are stand-ins.
+
+| Part | Check |
+| --- | --- |
+| Signing a machine in, renewing and revoking its key, and every refusal there | `blood test server/src/http`, `links.mjs` |
+| What a linked machine may do here, for each access, and the limits it cannot pass | `links.mjs`, compared with the official server |
+| Linking, unlinking, listing and naming machines, by agents, by the app and through a card | `cards.mjs`, `peers.mjs` |
+| `environmentId` on the thread, project and schedule tools | `peers.mjs` |
+| Delegating to a linked machine: result, failure, questions, cancel, follow-up, restarts, a lost link | `errands.mjs` |
+| Moving a thread there and back (`t3_thread_handoff`, and the app's own calls) | `moves.mjs`, also with answers lost on the way and restarts in the middle |
+| Reading a thread over a link as it goes on, and pairing an app with a linked machine | `reads.mjs` |
+
+**Where the secrets are.** The calling side keeps its key only in T3's secret store
+(`peer-link-<32 hex digits>`, mode 0600). The called side stores a hash. No key, code or secret name is
+in an answer, an event or a log; `links.mjs`, `peers.mjs` and `cards.mjs` search for them.
+
+**Different from the official server:**
+
+- Only a code made for a link can link a machine. The official server also takes an ordinary code with
+  enough rights.
+- At most 24 calls wait at once, and 8 of those places are kept for the agents of this machine. A linked
+  machine that finds none is told to try again in a moment.
+- A task over there ends as soon as its link is removed here. The official server notices after up to ten
+  minutes.
+- Moving takes project threads with a Git checkout. Scratch threads and task folders stay. Submodules
+  must be clean, with their commit on a remote.
+- A thread read over a link is sent in full. The official server can leave out what the reader already
+  has; ours ignores those wishes, which the protocol allows.
+- `t3_environment_read` says nothing about how busy the other machine is.
+
+**Not verified:** a link over T3 Connect or Tailscale, a link between two real machines, and the official
+app talking to our server about links.
+
 ## Different on purpose
 
 - The limits above; the original has none on number.
-- At most 12 calls wait at once. A 13th wait answers that its time is up, and a tool that needs GitHub or
+- At most 24 calls wait at once. One more answers that its time is up, and a tool that needs GitHub or
   the browser says that nothing was done.
 - A result wakes its parent with a turn of its own and does not steer a running one.
 - Work that ran when the server stopped is reported as interrupted. It does not go on by itself.
@@ -121,9 +160,9 @@ there and the same thread is never made twice.
 ## Missing
 
 - Tools: `create_issue`, `comment_on_issue`, `set_issue_state`; `t3_thread_group`; cloning projects,
-  worktree handoff, attachments, workflows; pull request guides; previews of HTML; in the browser hover, select, drag,
+  worktree handoff, sending attachments, workflows; pull request guides; previews of HTML; in the browser hover, select, drag,
   upload, dialogs, resizing, appearance and recordings. Also what the task left out: devices, home
-  widgets, T3 Connect, other machines, secrets.
+  widgets, T3 Connect, secrets.
 - Stacked and private pull requests, artifacts of a run, and hosts other than github.com.
 - Schedules started by a webhook, which need T3 Connect.
 - Going on with work after a restart (needs the orchestration part).
@@ -147,10 +186,13 @@ node attack.mjs T3 [4431]           # tries to break the rules
 node work.mjs T3 [4441]             # delegated work from start to end, and a restart
 node pulls.mjs T3 [4481]            # pull requests and issues, on a stand-in GitHub
 node browser.mjs T3 [4501]          # the browser tools, with a stand-in app
+node links.mjs T3 [4491]            # what a linked machine may do here
+node peers.mjs T3; node cards.mjs T3; node errands.mjs T3; node reads.mjs T3    # pairs of servers
+node moves.mjs T3 PORT whole        # moving threads; then the same with `broken`
 node window.mjs T3 APP [4521]       # the same with the real app, in a hidden window (Mac)
 node tools/agent-check.mjs T3 PORT claude tools    # from the top folder: one real turn
 ```
 
-All but the last use stand-in agents (`stand-in.mjs`), and no real one can start. The tool list is made by
+Name the official program in `T3_OFFICIAL`. All but the last use stand-in agents (`stand-in.mjs`), and no real one can start. The tool list is made by
 `node server/src/tools/catalog.gen.mjs CAPTURE.json` from what the official server answers, which
 `node pulls.mjs --tools CAPTURE.json` writes.

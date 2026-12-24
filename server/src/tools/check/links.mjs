@@ -149,6 +149,6 @@ function farAgentWait(origin, token) {
 }
 
 const [ours, theirs] = await Promise.all([run(binary, given), run(official, String(Number(given) + 1))]);
-const plain = (x) => JSON.stringify(x ?? null).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/ Thread ids belong to one environment.*?takes one\./g, "").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME").replace(/(thread|message|run):[^" ]*/g, "$1:ID");
+const plain = (x) => JSON.stringify(x ?? null).replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME").replace(/(thread|message|run):[^" ]*/g, "$1:ID");
 for (const key of new Set([...Object.keys(ours), ...Object.keys(theirs)])) check(key, plain(ours[key]) === plain(theirs[key]), `\n     ours   ${plain(ours[key]).slice(0, 700)}\n     theirs ${plain(theirs[key]).slice(0, 700)}`);
 finish(mkdtempSync(join(tmpdir(), "t3-check-")));

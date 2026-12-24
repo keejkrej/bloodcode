@@ -70,7 +70,7 @@ function plain(text) {
     .replace(/[0-9a-f]{8}-[0-9a-f-]{27}/g, "UUID").replace(/\d{4}-\d\d-\d\dT[\d:.]+Z/g, "TIME").replace(/127\.0\.0\.1:\d+/g, "HOST")
     .replace(/[0-9a-f]{64}|side-[0-9a-f]{16}|\bt3\/[0-9a-f]{8}\b/g, "HASH").replace(/(provider-thread|run-attempt|node:run|run|checkpoint):[\w-]{22}(?![\w-])/g, "$1:HASH").replace(/\(….{4}\)/g, "(…ID)")
     .replace(/command:mcp:[\w-]+:/g, "command:mcp:CALLER:").replace(/((?:message|thread):mcp:)[\w-]+:/g, "$1CALLER:")
-    .replace(/^starting$/, "running").replace(/ Thread ids belong to one environment.*?takes one\./g, "").replace(/ through an authorized client/g, "").replace(/ For linked calls, this limit[^.]*\./g, "").replace(',"extensions":{"io.modelcontextprotocol/events":{}},"events":{}', "").replace('"completions":{},', "")
+    .replace(/^starting$/, "running").replace(/ through an authorized client/g, "").replace(/ For linked calls, this limit[^.]*\./g, "").replace(',"extensions":{"io.modelcontextprotocol/events":{}},"events":{}', "").replace('"completions":{},', "")
     .replace(/ resource_metadata="[^"]*",?/, "").replace('"logging":{},', "").replace(',"completions":{}', "");
 }
 let same = 0;

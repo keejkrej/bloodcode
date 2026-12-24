@@ -40,6 +40,8 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
   const lab = {
     ...place, work, git,
     get server() { return server; },
+    /** What the server says of itself to anybody. */
+    describe: async () => (await fetch(`http://127.0.0.1:${port}/.well-known/t3/environment`)).json(),
     rpc: (tag, payload) => server.call(tag, payload),
     async must(tag, payload) {
       const exit = await server.call(tag, payload);
