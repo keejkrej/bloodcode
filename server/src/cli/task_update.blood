@@ -6,7 +6,7 @@ struct PreviousTask {
     version: str
     file: Option<Vec<u8>>
     pending: Option<Vec<u8>>
-    registered: bool
+    registration: Option<str>
     enabled: bool
     stable: bool
 }
@@ -41,28 +41,37 @@ fn Host.keep_task(h: Host, t: Task) -> PreviousTask needs { TaskHost, std.sys.Fs
         if file is .Some(bytes) && !h.owns(task_text(bytes.view_of())) { fail std.sys.io(.Denied, h.unit_path) }
         PreviousTask {
             state: state.clone(), version: version.clone(), file, pending: saved_file(h.runtime(".restart-pending"))?
-            registered: xml is .Some(_), enabled: xml is .Some(text) && !task_is_off(text), stable
+            registration: xml.clone(), enabled: xml is .Some(text) && !task_is_off(text), stable
         }
     }
     saved ?? fail bad
+}
+
+/// Undo only files changed by this update. Leave any unrelated edits in place.
+fn Host.restore_selection(h: Host, old: PreviousTask, attempted: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { Failed } {
+    let bad = Failed { message: "The previous task files could not be verified and restored." }
+    if !build_root(h.base) { fail bad }
+    h.check_unit() catch { _ => fail bad }
+    let file = saved_file(h.unit_path) catch { _ => fail bad }
+    let pending = saved_file(h.runtime(".restart-pending")) catch { _ => fail bad }
+    let state = build_text(h.runtime("service-state.json")) ?? fail bad
+    if state != old.state && state != state_text(attempted) { fail bad }
+    if file != old.file && file != .Some(task_bytes(h.render(h.plan(attempted, "")))) { fail bad }
+    if pending != old.pending && build_text(h.runtime(".restart-pending")) != .Some("$attempted\n") { fail bad }
+    let restored: Option<()> = try {
+        if state != old.state { t3.config.write_atomic(h.runtime("service-state.json"), old.state)? }
+        if pending != old.pending { restore_file(h.runtime(".restart-pending"), old.pending)? }
+        if file != old.file { restore_file(h.unit_path, old.file)? }
+    }
+    if restored is .None { fail bad }
 }
 
 fn Host.restore_task(h: Host, t: Task, old: PreviousTask, attempted: str) needs { TaskHost, std.sys.Host } fails { Failed } {
     let bad = Failed { message: "The previous task files could not be verified and restored." }
     // Never overwrite another install or adopt an unrelated task during recovery.
     let present = h.check_owner(t, "restoring the previous scheduled task")?
-    if !build_root(h.base) { fail bad }
-    let state = build_text(h.runtime("service-state.json")) ?? fail bad
-    if state != old.state && state != state_text(attempted) { fail bad }
-    if h.unit_text() is .Some(current) && !h.owns(current) { fail bad }
-    let restored: Option<()> = try {
-        h.check_unit()?
-        restore_file(h.unit_path, old.file)?
-        restore_file(h.runtime(".restart-pending"), old.pending)?
-        t3.config.write_atomic(h.runtime("service-state.json"), old.state)?
-    }
-    if restored is .None { fail bad }
-    if !old.registered {
+    h.restore_selection(old, attempted)?
+    if old.registration is .None {
         if present { h.run_step(t.step("removing the newly registered task", .Delete))? }
         return
     }
@@ -78,29 +87,38 @@ fn Host.restore_task(h: Host, t: Task, old: PreviousTask, attempted: str) needs 
     h.run_steps(h.recover_steps())?
 }
 
-/// A legacy task cannot be safely restarted. Submit the new independent launcher
-/// using temporary XML. A rejected registration leaves the old task running with
-/// its original XML, service state and pending marker untouched.
-fn Host.migrate_task(h: Host, t: Task, b: Build, previous: PreviousTask) needs { TaskHost, std.sys.Host } fails { Failed } {
-    let file = h.runtime(".migration-${t3.config.uuid()}.xml")
-    let bad = Failed { message: "Could not verify the replacement scheduled task. The service was not stopped." }
-    let staged: Option<()> = try {
-        h.prepare_unit()?
-        publish_launcher_for(h.base, b.version)?
-        let xml = h.render(h.plan(b.version, ""))
-        if std.sys.Fs.exists(file)? { fail std.sys.io(.Denied, file) }
-        t3.config.write_private(file, task_bytes(xml))?
+fn Host.same_task(h: Host, t: Task, previous: str) -> bool needs { TaskHost, std.sys.Fs } {
+    match h.registered(t) {
+        .Found { xml } => xml == previous && h.owns(xml)
+        _ => false
     }
-    if staged is .None { fail bad }
-    defer { let _ = try std.sys.Fs.remove(file) }
-    if !h.launcher_current(b.version) || build_text(h.runtime("service-state.json")) != .Some(previous.state.clone()) { fail bad }
-    let what = "registering the replacement scheduled task"
-    h.register_file(t, what, file, b.version)?
-    if !h.check_owner(t, what, true)? { fail bad }
+}
+
+/// A legacy task cannot be safely restarted. Finish all fallible writes before
+/// the scheduler can use the replacement launcher. Keep the old service running
+/// until the new registration is confirmed. Never restore an incompatible
+/// selection if a failed or ambiguous /Create may have installed the new action.
+fn Host.migrate_task(h: Host, t: Task, b: Build, previous: PreviousTask) needs { TaskHost, std.sys.Host } fails { Failed } {
+    let bad = Failed { message: "Could not verify the replacement scheduled task. The service was not stopped." }
+    let before = previous.registration ?? fail bad
     h.check_unit() catch { _ => fail bad }
     let saved = saved_file(h.unit_path) catch { _ => fail bad }
-    if saved != previous.file || build_text(h.runtime("service-state.json")) != .Some(previous.state.clone()) { fail bad }
-    h.write_selection(b.version, "") catch { _ => fail bad }
+    let pending = saved_file(h.runtime(".restart-pending")) catch { _ => fail bad }
+    if saved != previous.file || pending != previous.pending || build_text(h.runtime("service-state.json")) != .Some(previous.state.clone()) || !h.same_task(t, before) { fail bad }
+    let prepared: Result<(), Failed> = try {
+        h.write_files(b.version, "") catch { e => fail Failed { message: "Could not prepare the replacement scheduled task: ${describe(e)}" } }
+        if !h.launcher_current(b.version) || selected_version(h.base)? != b.version { fail bad }
+        h.register(t, "registering the replacement scheduled task", .Some(before.clone()))?
+    }
+    if prepared is .Err(e) {
+        if !h.same_task(t, before) {
+            fail Failed { message: "${e.message} The previous registration could not be confirmed. No task was stopped. Check `bloodcode service status` before retrying.", code: e.code }
+        }
+        h.restore_selection(previous, b.version) catch { Failed { message, .. } => {
+            fail Failed { message: "${e.message} Recovery also failed. $message", code: e.code }
+        } }
+        fail e
+    }
     h.confirm_service(true)?
     h.stop()?
     h.run_step(t.step("enabling the scheduled task", .SwitchOn))?
@@ -125,7 +143,7 @@ fn Host.replace_task(h: Host, t: Task, b: Build, previous: PreviousTask) needs {
 
 fn Host.update_task(h: Host, t: Task, b: Build) -> Change needs { TaskHost, std.sys.Host } fails { Failed } {
     let previous = h.keep_task(t)?
-    if previous.registered && !previous.stable { h.migrate_task(t, b, previous)? }
+    if previous.registration is .Some(_) && !previous.stable { h.migrate_task(t, b, previous)? }
     else { h.replace_task(t, b, previous)? }
     if h.inside { return .Queued }
     let _ = try std.sys.Fs.remove(h.runtime(".restart-pending"))

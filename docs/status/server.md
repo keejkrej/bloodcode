@@ -48,10 +48,14 @@ The CLI checks both the registration on disk and the command loaded by the user'
 manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
 drop-in alone. A restart queued from inside the macOS service repeats those checks when it runs.
 On Windows, an external install also updates an older launcher left in use by an in-task update.
-A legacy task keeps running with its original files until the scheduler accepts a replacement.
+A legacy task keeps running while the CLI prepares and verifies the replacement files. If the
+scheduler rejects the replacement and confirms the old registration, the CLI restores the old files.
+If ownership becomes uncertain after registration, the CLI leaves the verified replacement
+selection in place and stops no task.
 For an update to a verified task, the CLI restores the previous task file and service state on
 failure and restarts a previously enabled task after verifying it. If the launcher does not acquire
-its lock within ten seconds, setup fails and retains the previous build. The CLI reports a failed
+its lock within ten seconds, the CLI checks ownership again and ends the stalled instance
+before starting recovery. Setup fails and retains the previous build. The CLI reports a failed
 recovery.
 A malformed signing key blocks startup and stays in place for recovery.
 
