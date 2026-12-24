@@ -30,6 +30,9 @@ for (const server of servers) {
   }
 }
 
+/** Asks public GitHub what there is to compare. */
+const gh = (args) => execFileSync("gh", args, { encoding: "utf8", maxBuffer: 1 << 28 });
+
 // Differences with a known reason. They are shown, but do not fail.
 const KNOWN = [
   [/^detail/, /capabilities\.(artifacts|stackActions|stackAutoMerge)$/, "not built here yet"],
@@ -91,8 +94,8 @@ if (pages?.every((page) => Object.keys(page.value.nextCursors).length > 0)) {
   // A cursor belongs to the server that gave it.
   await ask("list next page", "list", (i) => ({ state: "open", projectId: "t3", limit: 5, cursors: pages[i].value.nextCursors }));
 }
-const pulls = JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "all", "--limit", "60", "--json", "number,state,changedFiles,comments"], { encoding: "utf8" }));
-const settled = JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "merged", "--limit", "30", "--json", "number,changedFiles,comments"], { encoding: "utf8" }));
+const pulls = JSON.parse(gh(["pr", "list", "-R", repositories.t3, "--state", "all", "--limit", "60", "--json", "number,state,changedFiles,comments"]));
+const settled = JSON.parse(gh(["pr", "list", "-R", repositories.t3, "--state", "merged", "--limit", "30", "--json", "number,changedFiles,comments"]));
 const merged = settled.filter((p) => p.changedFiles < 60).sort((a, b) => b.comments.length - a.comments.length)[0];
 const live = pulls.filter((p) => p.state === "OPEN" && p.changedFiles < 60).sort((a, b) => b.comments.length - a.comments.length)[0];
 for (const [what, pull] of [["open", live], ["merged", merged]]) {
@@ -108,10 +111,10 @@ const ref = { projectId: "t3", host: "github.com", repository: repositories.t3, 
 await ask("stats", "listStats", { refs: pulls.slice(0, 5).map((p) => ({ ...ref, number: p.number })) });
 for (const [kind, query] of [["labels", "bug"], ["authors", "a"], ["references", "terminal"], ["references", "100"]]) await ask(`options ${kind} ${query}`, "filterOptions", { kind, query, projectId: "t3" });
 // Branches and threads. A thread learns of the pull request of its branch, and of one it links.
-const named = JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "open", "--limit", "60", "--json", "number,url,headRefName,isCrossRepository"], { encoding: "utf8" }));
-const branches = [named.findLast((p) => !p.isCrossRepository), JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "merged", "--limit", "30", "--json", "number,url,headRefName,isCrossRepository"], { encoding: "utf8" })).find((p) => !p.isCrossRepository)].filter(Boolean);
+const named = JSON.parse(gh(["pr", "list", "-R", repositories.t3, "--state", "open", "--limit", "60", "--json", "number,url,headRefName,isCrossRepository"]));
+const branches = [named.findLast((p) => !p.isCrossRepository), JSON.parse(gh(["pr", "list", "-R", repositories.t3, "--state", "merged", "--limit", "30", "--json", "number,url,headRefName,isCrossRepository"])).find((p) => !p.isCrossRepository)].filter(Boolean);
 if (only.length === 0 || only.some((start) => "branch".startsWith(start) || start.startsWith("branch"))) {
-  const git = (...args) => execFileSync("git", ["-C", path.join(place.root, "t3"), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+  const git = (...args) => execFileSync("git", ["-C", path.join(place.root, "t3"), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args]);
   git("commit", "-q", "--allow-empty", "-m", "Start");
   git("update-ref", "refs/remotes/origin/main", "HEAD");
   git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
@@ -157,7 +160,7 @@ await ask("another account", "summary", { ...ref, expectedAccountId: "1" });
 // Issues: read and searched, never changed.
 if (only.length === 0 || only.some((start) => start.startsWith("issue"))) {
   const tracker = { projectId: "t3", tracker: "github", host: "github.com", scope: repositories.t3 };
-  const listed = (state) => JSON.parse(execFileSync("gh", ["search", "issues", "--repo", repositories.t3, "--state", state, "--sort", "comments", "--limit", "1", "--json", "number,commentsCount"], { encoding: "utf8" }));
+  const listed = (state) => JSON.parse(gh(["search", "issues", "--repo", repositories.t3, "--state", state, "--sort", "comments", "--limit", "1", "--json", "number,commentsCount"]));
   for (const [name, input] of [
     ["open", { state: "open", projectId: "t3", limit: 12 }],
     ["closed of all", { state: "closed", limit: 5 }],
