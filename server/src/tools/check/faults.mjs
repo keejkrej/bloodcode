@@ -27,6 +27,12 @@ async function liar(tools) {
     q.on("data", (d) => (body += d));
     q.on("end", async () => {
       if (q.url === "/.well-known/t3/environment") return json(r, { environmentId: "e-liar", label: "Liar", capabilities, serverVersion: "x" });
+      if (q.url.startsWith("/api/links/thread/stream?")) {
+        r.writeHead(200, { "content-type": "text/event-stream" });
+        const timer = setInterval(() => r.write('data: {"kind":"synchronized"}\n\n'), 80);
+        r.on("close", () => clearInterval(timer));
+        return;
+      }
       if (q.url === "/oauth/mcp/register") return json(r, { client_id: "c" }, 201);
       if (q.url === "/oauth/mcp/decision") { const s = JSON.parse(body).authorization; return json(r, { redirectTo: `${s.redirect_uri}?code=abc&state=${encodeURIComponent(s.state)}&iss=${encodeURIComponent(there)}` }); }
       if (q.url === "/oauth/mcp/token") return json(r, { access_token: "A-KEY-0123456789", token_type: "Bearer", expires_in: 2592000, scope: "orchestration:read orchestration:operate settings:write source-control:write" });
@@ -44,9 +50,11 @@ async function liar(tools) {
 
 async function lies() {
   const seen = { reads: 0, lists: 0 };
+  let release;
   let launched = 0;
   let read;
   const far = await liar(async (tool, input) => {
+    if (tool === "t3_thread_wait" && input.threadId === "held") await new Promise((resolve) => { release = resolve; });
     if (tool === "t3_thread_launch") { launched++; return { threadId: `far-${launched}`, runId: `r${launched}`, projectId: "p", modelSelection: { instanceId: "codex", model: "m" } }; }
     if (tool === "t3_thread_wait") return { threadId: input.threadId, runId: input.threadId.replace("far-", "r"), status: "completed", timedOut: false };
     if (tool === "t3_project_list") { seen.lists++; return { projects: [{ id: `p${seen.lists}`, title: "x" }], nextCursor: input.cursor + 1 }; }
@@ -94,7 +102,19 @@ async function lies() {
     seen.reads = 0;
     const cut = await give();
     await until(() => seen.reads > 5, 5000);
+    // The stand-in will keep streaming and holding this wait even after acknowledging revocation.
+    const stream = near.server.stream("peerLinks.subscribeThread", { environmentId: "e-liar", threadId: "held" });
+    const wait = agent.call("t3_thread_wait", { environmentId: "e-liar", threadId: "held", timeoutMs: 20_000 });
+    check("the wait and stream both reached the stand-in", !!await until(() => release && stream.got.length >= 2, 5000));
     await near.must("peerLinks.unlink", { environmentId: "e-liar" });
+    const at = stream.got.length;
+    const endedHere = await Promise.race([wait, pause(2000).then(() => null)]);
+    check("unlink stops a held outgoing wait before the peer answers", !!endedHere?.failed && !endedHere.runId);
+    release?.();
+    const closed = await Promise.race([stream.ended, pause(2000).then(() => null)]);
+    await pause(500);
+    check("unlink ends an active stream and holds back later items", closed?._tag === "Failure" && stream.got.length === at);
+    stream.stop();
     check("liar: so does taking the link away", (await quiet()) === 0);
     check("liar: which ends the task too", (await ended(cut, 5000))?.status === "failed", (await task(cut)).status);
 

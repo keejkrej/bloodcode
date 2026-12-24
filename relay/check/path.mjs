@@ -59,11 +59,11 @@ check("the phone page has an app link and a QR code", /href="t3code:\/\/pair\?pa
 
 const at = `${r.origin}/machines/${label}`;
 const devices = await me.open(`${at}/devices`, { form: {} });
-const row = devices.body.split("<li").find((x) => x.includes("<h2>Homeport, Chrome on Mac</h2>")) ?? "";
+const row = devices.body.split("<li").find((x) => x.includes("<h2>Bloodcode, Chrome on Mac</h2>")) ?? "";
 check("the dashboard lists who is signed in to the machine", row !== "", devices.body);
 const id = row.match(/name="id" value="([^"]+)"/)?.[1];
 const after = await me.open(`${at}/signout`, { form: { id } });
-check("a device can be signed out", !after.body.includes("<h2>Homeport, Chrome on Mac</h2>") && after.body.includes("Signed in to"), after.body);
+check("a device can be signed out", !after.body.includes("<h2>Bloodcode, Chrome on Mac</h2>") && after.body.includes("Signed in to"), after.body);
 const still = await request(r.port, { method: "POST", host: new URL(origin).host, path: "/api/auth/websocket-ticket/rpc", headers: { authorization: `Bearer ${bearer}` }, body: "" });
 check("its token is worthless then", still.status === 401, still.status);
 check("and its open socket ends", await until(() => socket.readyState === WebSocket.CLOSED, 3000));
@@ -96,7 +96,7 @@ const pushed = [];
 for (let i = 0; i < 25; i += 1) pushed.push((await pushy.open(`${at}/open`, { form: {} })).status);
 check("somebody's many devices take only a few places", pushed.filter((x) => x === 403).length === 5 && pushed.filter((x) => x === 429).length === 20, pushed);
 const allowed = await command(program, box.home, ["allow", number]);
-check("the machine says who waits", allowed.code === 0 && /Homeport, Chrome on Mac/.test(allowed.said), allowed.said);
+check("the machine says who waits", allowed.code === 0 && /Bloodcode, Chrome on Mac/.test(allowed.said), allowed.said);
 check("another one with the same name does not get in on it", (await me.open(`${at}/open`, { form: {} })).status === 403 && (await me.open(`${at}/open`, { form: { ticket: ticketOf(stranger) } })).status === 403);
 check("then it comes in once", onward(await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })) !== "" && (await me.open(`${at}/open`, { form: { ticket: ticketOf(waits) } })).status === 403);
 

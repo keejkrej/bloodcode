@@ -71,12 +71,12 @@ try {
     if (process.platform === "win32") link(data, path);
     else symlinkSync(outside, path, "file");
     blocked(["relay", "prepare"]);
-    blocked(["__service-launcher"]);
+    blocked(["__service-launcher"], ours);
     assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
     unlinkSync(path);
     linkSync(outside, path);
     blocked(["relay", "prepare"]);
-    blocked(["__service-launcher"]);
+    blocked(["__service-launcher"], ours);
     assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
     unlinkSync(path);
   }
