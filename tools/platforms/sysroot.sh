@@ -72,6 +72,10 @@ say "compiling SQLite for $1"
     -Wno-unused-command-line-argument -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_COLUMN_METADATA \
     -DSQLITE_OMIT_LOAD_EXTENSION -DHAVE_USLEEP=1 -DHAVE_FDATASYNC=1 -c "$work/sqlite/$sqlite/sqlite3.c" -o "$work/sqlite3.o"
 "$ar" rcsD "$lib/libsqlite3.a" "$work/sqlite3.o"
+# OpenSSL's secure heap includes linux/mman.h for MLOCK_ONFAULT. The musl
+# headers supply it in sys/mman.h, and this sysroot has no kernel headers.
+mkdir -p "$work/root/usr/include/$triple/linux"
+echo '#include <sys/mman.h>' >"$work/root/usr/include/$triple/linux/mman.h"
 BLOOD_CC="$clang" "$openssl" "$1" "$work/root/usr/include/$triple" "$lib"
 # Blood 0.0.20 compiles a package's C files without naming these headers, and passes no environment on.
 # So it gets this in place of clang. Everything else goes through unchanged.
