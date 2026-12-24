@@ -31,9 +31,16 @@ function Assert-BloodcodeDirectory([string]$Path) {
   if ($null -eq $descriptor.DiscretionaryAcl) { throw 'Bloodcode directory has unrestricted access.' }
   $write = [Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership'
   foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
-    if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band $write) -and
-        $rule.IdentityReference.Value -notin $trusted) {
+    if ($rule.AccessControlType -ne 'Allow' -or $rule.IdentityReference.Value -in $trusted) { continue }
+    # Include inheritance-only rules, which may expose a key or database created later.
+    # GenericAll and GenericWrite may still be present on an inheritable rule.
+    $rights = [int]$rule.FileSystemRights
+    if (($rights -band [int]$write) -or ($rights -band 0x50000000)) {
       throw 'Bloodcode directory grants write access to another account.'
+    }
+    if ($Path -ne $dest -and (($rights -band [int][Security.AccessControl.FileSystemRights]::Read) -or
+        ($rights -band 0x80000000))) {
+      throw 'Bloodcode directory grants read access to another account.'
     }
   }
 }

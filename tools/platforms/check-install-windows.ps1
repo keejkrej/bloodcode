@@ -36,22 +36,32 @@ try {
   if ((Get-FileHash -LiteralPath $binary).Hash -ne (Get-FileHash -LiteralPath (Join-Path $PackageDir 'payload/bloodcode.exe')).Hash) {
     throw 'Installed binary differs from the checked package.'
   }
-  # Only this disposable, empty directory gets a write rule for a fictitious SID.
+  # Only this disposable, empty directory gets rules for a fictitious SID.
   $state = Join-Path $base 'userdata'
   New-Item -ItemType Directory -Path $state | Out-Null
-  $unsafe = Get-Acl -LiteralPath $state
+  $clean = Get-Acl -LiteralPath $state
   $stranger = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-4444')
-  $unsafe.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Write', 'Allow'))
-  Set-Acl -LiteralPath $state -AclObject $unsafe
-  $initial = (Get-Acl -LiteralPath $state).Sddl
-  $refused = $false
-  try { & $installer | Out-Null } catch {
-    if ($_.Exception.Message -notmatch 'write access to another account') { throw }
-    $refused = $true
+  foreach ($kind in @('write', 'read')) {
+    $unsafe = Get-Acl -LiteralPath $state
+    $rule = if ($kind -eq 'write') {
+      [Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Write', 'Allow')
+    } else {
+      [Security.AccessControl.FileSystemAccessRule]::new(
+        $stranger, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'InheritOnly', 'Allow')
+    }
+    $unsafe.AddAccessRule($rule)
+    Set-Acl -LiteralPath $state -AclObject $unsafe
+    $initial = (Get-Acl -LiteralPath $state).Sddl
+    $refused = $false
+    try { & $installer | Out-Null } catch {
+      if ($_.Exception.Message -notmatch "$kind access to another account") { throw }
+      $refused = $true
+    }
+    if (-not $refused -or (Get-Acl -LiteralPath $state).Sddl -ne $initial) { throw 'Unsafe existing ACL was accepted or modified.' }
+    Set-Acl -LiteralPath $state -AclObject $clean
   }
-  if (-not $refused -or (Get-Acl -LiteralPath $state).Sddl -ne $initial) { throw 'Unsafe existing ACL was accepted or modified.' }
   if (Get-ChildItem -LiteralPath $env:T3CODE_HOME -Force) { throw 'Installer wrote into the T3 test directory.' }
-  Write-Output 'ok  private install, preserved ACLs on upgrade, refusal of shared write access, T3 untouched'
+  Write-Output 'ok  private install, preserved ACLs on upgrade, refusal of shared writes and inherited reads, T3 untouched'
 } finally {
   $env:USERPROFILE = $previousProfile
   $env:HOME = $previousHome

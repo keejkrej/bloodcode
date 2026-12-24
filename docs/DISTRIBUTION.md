@@ -124,7 +124,9 @@ Expand-Archive .\bloodcode-windows-x64.zip -DestinationPath .
 
 On Windows the installer creates a private directory for the current account, Local
 System and local Administrators. It refuses existing Bloodcode directories owned by
-another account or granting others write access. It leaves existing permissions alone.
+another account or granting others write access. It also checks for shared read access
+to the home, runtime, user data and secrets, including rights inherited by new files.
+The installer leaves existing permissions alone.
 The portable executable rejects linked state files and directories at startup. It does
 not audit Windows access control lists. Use a private, user-owned folder for portable
 or custom homes.
