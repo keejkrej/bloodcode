@@ -13,6 +13,8 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 | Socket | Effect RPC with numeric and string ids, the Ack window, frame parts, heartbeat, interrupts. |
 | RPC | `server.probe`, `getConfig`, `getSettings`, `updateSettings`, `upsertKeybinding`, `removeKeybinding`, `subscribeServerConfig`, `subscribeServerLifecycle`, `subscribeAuthAccess`, `reportClientActivity`, `setTelemetryTier` (refused as locked off). Edits to `settings.json` and `keybindings.json` by hand reach clients within a second or so. |
 | Provider instances | `updateSettings` creates, changes and removes Codex and Claude instances, by `providerInstanceMutation` as the official client sends it and by a whole map in `patch` as our desktop does. Settings file, secret files (name, mode 0600, content) and replies were the official server's in 11 of 15 calls. In the other four ours refuses with a typed failure that says why: a create over an existing instance (the official one refuses without a reason), two badly named inputs (it dies with a defect) and a kept value that does not exist (below). Each server then read and changed the home the other had written. Secret values showed up in no reply, subscription, log or other file. |
+| MCP servers in settings | `mcpServers`, `setProjectMcpServer`, `removeProjectMcpServer` and whole project overrides. The same changes on the official 6627 and ours left the same settings, secret files (names, contents, mode 0600) and removals. 6627 has no `setProjectMcpServer`; that one follows the source of 6701 and has our tests only. |
+| Settings file with errors | Entries under impossible instance names are skipped, logged, named by `doctor` and kept on every write (6701). A file that cannot be read is served as the original's careful values, such as approval for every new device, and never overwritten: checked on both servers. |
 | Auth | 26 requests with valid, missing, forged, expired, revoked, reused and under-scoped credentials get the official statuses and bodies. `tools/auth-probe.mjs` captures them, and `web_tests.blood` replays them. |
 | Shared sessions | One home was used by the official server, then ours, then the official one again. Sessions issued by each worked on the other, and one revoked by ours stayed revoked. The database passed `integrity_check`. |
 | Home | Ownership lock in both directions (exit 78). An older database, from migration 134 on, is upgraded at the start with a copy beside it. A newer one is refused and left byte for byte the same (exit 76). |
@@ -59,18 +61,27 @@ Each of these is refused with a message or an error, except where noted.
   The web client's files do not look at it. Tested in unit tests only.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
-  the note in `doctor` on skipped provider instances, and the check before an update that the running
-  launcher can roll back safely.
+  and the check before an update that the running launcher can roll back safely.
+- Managed policies. When an administrator's policy file or macOS configuration profile exists, `serve`, `up`,
+  `pair`, `service install`, `connect link` and the other commands that start or open the server refuse with exit
+  code 77, whatever the policy says. So `limits.mcpGateway`, `remote` and every other key are not carried out.
+  **On Windows a policy set through Group Policy or Intune (registry key `HKLM\SOFTWARE\Policies\T3Tools\T3Code`)
+  is not noticed**; only `C:\Program Files\T3Code\policy.json` is.
+- MCP servers are saved, with their secrets, but no agent gets them yet.
+- A provider instance under an impossible name is left out of the settings, but still stands in the list of
+  providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
 - `service protect` on Linux, and a service on Windows (`docs/WINDOWS.md` lists what else is missing there). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
+- New credentials other than those of provider instances and MCP servers are refused.
 - Migrations of settings from old versions, and client addresses in the session list when listening beyond loopback.
 - The read from `--bootstrap-fd` has no time limit.
 - `usage-host-id`, telemetry and model manifest files are not created in a new home.
 
 ## Not verified
 
+- The refusal under a managed policy with a policy at its real place, which needs an administrator. Tests use a file elsewhere.
 - The real desktop and mobile apps, Windows, and runs of hours under load.
 - The service with a real `launchctl` or `systemctl`: that launchd starts it at login and again after a crash, that a restart from inside the service survives, and that `up` replaces a running one. The systemd unit is only compared as text in tests.
 - `--lan` from a second device. The check that closes public addresses is tested on its own, not with a real public caller.
