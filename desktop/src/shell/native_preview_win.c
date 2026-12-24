@@ -795,6 +795,7 @@ static void clear_with(Page *p) {
     if (view) ICoreWebView2_13_Release(view);
 }
 
+static void heard_drag(Ear *e, void *a, void *b);
 static void begin(Page *p) {
     ICoreWebView2Settings *s = NULL;
     if (SUCCEEDED(ICoreWebView2_get_Settings(p->view, &s))) {
@@ -836,15 +837,12 @@ static void begin(Page *p) {
     NEWER(10, BasicAuthenticationRequested, BasicAuthenticationRequestedEventHandler, heard_login);
     NEWER(18, LaunchingExternalUriScheme, LaunchingExternalUriSchemeEventHandler, heard_scheme);
 #undef NEWER
-    ICoreWebView2DevToolsProtocolEventReceiver *said = NULL;
-    if (SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, L"Page.fileChooserOpened", &said))) {
-        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_picker);
-        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
-    }
-    said = NULL;
-    if (SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, L"Network.loadingFailed", &said))) {
-        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_net);
-        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
+    static const struct { const wchar_t *event; Heard heard; } said[] = {{L"Page.fileChooserOpened", heard_picker}, {L"Network.loadingFailed", heard_net}, {L"Input.dragIntercepted", heard_drag}};
+    for (int i = 0; i < 3; i++) {
+        ICoreWebView2DevToolsProtocolEventReceiver *from = NULL;
+        if (FAILED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, said[i].event, &from))) continue;
+        HEAR(from, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, said[i].heard);
+        ICoreWebView2DevToolsProtocolEventReceiver_Release(from);
     }
     cdp(p, L"Page.enable", (Text){0}, NULL, 0, NULL);
     // Its bodies are of no use here.
@@ -1108,7 +1106,7 @@ static void tick(void) {
 // pointer and keys stay where they are, and the page sees a real mouse.
 static void mouse(Page *p, const char *type, double x, double y, int clicks, bool down) {
     Text t = {0};
-    putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"button\":\"%s\",\"buttons\":%d,\"clickCount\":%d}", type, x * p->scale, y * p->scale, clicks || down ? "left" : "none", down ? 1 : 0, clicks);
+    putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"button\":\"%s\",\"buttons\":%d,\"clickCount\":%d}", type, x, y, clicks || down ? "left" : "none", down ? 1 : 0, clicks);
     p->pointer_x = x;
     p->pointer_y = y;
     p->pointed = now_s();
@@ -1129,18 +1127,42 @@ int32_t t3_shell_preview_press(uint64_t tab, float x, float y, uint32_t times) {
     return 1;
 }
 
-static struct { uint64_t tab, ask; double x, y, to_x, to_y; int step; } g_drag;
+// `data` is what the page gave the mouse to carry, once it did.
+static struct { uint64_t tab, ask; double x, y, to_x, to_y; int step; char *data; } g_drag;
 
+static void heard_drag(Ear *e, void *a, void *b) {
+    (void)a;
+    LPWSTR said = NULL;
+    if (!g_dragging || e->tab != g_drag.tab || FAILED(ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said))) return;
+    char *json = narrow(said);
+    CoTaskMemFree(said);
+    const char *end = NULL, *data = json ? at(json, "data", &end) : NULL;
+    free(g_drag.data);
+    g_drag.data = data ? copy(data, (size_t)(end - data)) : NULL;
+    free(json);
+}
+static void drag_done(void) {
+    g_dragging = false;
+    KillTimer(g_hub, T_DRAG);
+    free(g_drag.data);
+    g_drag.data = NULL;
+}
 static void drag_step(void) {
     enum { STEPS = 12 };
     Page *p = page(g_drag.tab);
     // The page may be gone by now.
-    if (!p || !p->view) { g_dragging = false; KillTimer(g_hub, T_DRAG); return; }
+    if (!p || !p->view) { drag_done(); return; }
     if (g_drag.step > STEPS) {
-        KillTimer(g_hub, T_DRAG);
+        // What the page gave the mouse is let go inside the page. Without an end it would get no mouse any more.
+        static const char *const steps[] = {"dragEnter", "dragOver", "drop"};
+        for (int i = 0; g_drag.data && i < 3; i++) {
+            Text t = {0};
+            putf(&t, "{\"type\":\"%s\",\"x\":%.3f,\"y\":%.3f,\"data\":%s}", steps[i], g_drag.to_x, g_drag.to_y, g_drag.data);
+            cdp(p, L"Input.dispatchDragEvent", t, NULL, 0, NULL);
+        }
         mouse(p, "mouseReleased", g_drag.to_x, g_drag.to_y, 1, false);
         cdp(p, L"Input.setInterceptDrags", args("{\"enabled\":false}"), NULL, 0, NULL);
-        g_dragging = false;
+        drag_done();
         answer(p->tab, g_drag.ask, true, "null");
         return;
     }
@@ -1775,30 +1797,3 @@ HRESULT STDAPICALLTYPE DCompositionCreateDevice(IUnknown *gpu, REFIID iid, void 
     *out = d;
     return S_OK;
 }
-
-#ifdef PAGES_CHECK
-static void got_any(Page *p, Ear *e, bool ok, const char *json) { (void)p; (void)e; printf("     inspector: %d %.300s\n", ok, json); }
-void t3_pages_inspector(uint64_t tab, const char *method, const char *params) {
-    wchar_t *name = wide(method, strlen(method));
-    printf("     %s %.200s\n", method, params);
-    if (page(tab)) cdp(page(tab), name, args(params), got_any, 0, NULL);
-    free(name);
-}
-static void heard_any(Ear *e, void *a, void *b) {
-    (void)e; (void)a;
-    LPWSTR said = NULL;
-    ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said);
-    printf("     heard %.900ls\n", said ? said : L"");
-    CoTaskMemFree(said);
-}
-void t3_pages_hear(uint64_t tab, const char *event) {
-    Page *p = page(tab);
-    wchar_t *name = wide(event, strlen(event));
-    ICoreWebView2DevToolsProtocolEventReceiver *said = NULL;
-    if (p && SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, name, &said))) {
-        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_any);
-        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
-    }
-    free(name);
-}
-#endif
