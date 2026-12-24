@@ -1,5 +1,5 @@
 // Stand in for a Unix service manager. This never registers a job, looks up a PID or calls a manager.
-// Usage: node server/src/cli/launcher-check.mjs BLOODCODE
+// Usage: node server/src/cli/launcher-check.mjs BLOODCODE [--offline]
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -7,6 +7,7 @@ import { check, finish, root, start, stop, until } from "../../../relay/check/st
 import { stageServiceBuild, stageServiceLauncher } from "../../../tools/test-server.mjs";
 
 if (process.platform === "win32") throw new Error("On Windows use tools/platforms/service-check.mjs");
+if (process.argv.length > 4 || (process.argv[3] && process.argv[3] !== "--offline")) throw new Error("Expected BLOODCODE [--offline]");
 const binary = fs.realpathSync(process.argv[2]);
 const user = path.join(root, "user");
 const base = path.join(user, ".bloodcode");
@@ -30,18 +31,55 @@ const outside = start(binary, ["__service-launcher", "--log-file", path.join(oth
 check("service rejects logs outside its home", !!await until(() => outside.exitCode === 1)
   && outside.said.includes("service log must stay") && fs.readdirSync(other).length === 0);
 const sentinel = randomBytes(32).toString("hex");
-fs.writeFileSync(path.join(base, "service.env"), [
-  "BLOODCODE_HOST=127.0.0.1", "BLOODCODE_PORT=0", "BLOODCODE_HOME=" + other, "CHECK_PRIVATE=" + sentinel, "",
-].join("\n"), { mode: 0o600 });
-
 const writeState = (version) => fs.writeFileSync(path.join(runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: version }), { mode: 0o600 });
 const entry = stageServiceLauncher(runtime, binary);
-async function selected(release, page) {
+function stage(release, page) {
   const client = path.join(root, "client");
   fs.mkdirSync(client, { recursive: true });
   fs.writeFileSync(path.join(client, "index.html"), page);
-  const { version } = stageServiceBuild(runtime, release, binary, client);
-  writeState(version);
+  const build = stageServiceBuild(runtime, release, binary, client);
+  writeState(build.version);
+  return build;
+}
+
+// An intact release reaches the child option parser and stops before opening a socket.
+async function offline() {
+  const badMode = "Invalid value for BLOODCODE_MODE";
+  const badBuild = "Cannot verify the selected bloodcode@";
+  const pending = path.join(runtime, ".restart-pending");
+  fs.writeFileSync(path.join(base, "service.env"), "BLOODCODE_MODE=invalid\nBLOODCODE_PORT=invalid\n", { mode: 0o600 });
+  async function probe(label, expected, program = entry) {
+    fs.writeFileSync(pending, "pending\n", { mode: 0o600 });
+    const child = start(program, ["__service-launcher"], { ...env, BLOODCODE_MODE: "invalid", BLOODCODE_PORT: "invalid" });
+    try {
+      check(label, !!await until(() => child.exitCode === 1) && child.said.includes(expected)
+        && child.said.includes(badMode) === (expected === badMode)
+        && fs.existsSync(pending) === (expected !== badMode) && !fs.existsSync(record));
+    } finally { await stop(child); }
+  }
+  const first = stage("0.0.1", "first page");
+  stage("0.0.2", "second page");
+  await probe("the launcher starts the chosen release", badMode);
+  writeState(first.version);
+  await probe("the launcher can roll back", badMode);
+  await probe("the staged binary cannot act as the launcher", "Cannot verify the service launcher", first.program);
+  const page = path.join(path.dirname(first.program), "client", "index.html");
+  fs.writeFileSync(page, "other page");
+  await probe("an edited web client blocks startup", badBuild);
+  fs.writeFileSync(page, "first page");
+  fs.chmodSync(first.program, 0o600);
+  await probe("a non-executable program blocks startup", badBuild);
+  fs.unlinkSync(first.program);
+  fs.symlinkSync(binary, first.program);
+  await probe("a linked copy of the right executable blocks startup", badBuild);
+  fs.unlinkSync(first.program);
+  fs.writeFileSync(first.program, "edited", { mode: 0o700 });
+  await probe("an edited executable blocks startup", badBuild);
+  check("the other home stays empty", fs.readdirSync(other).length === 0);
+}
+
+async function selected(release, page) {
+  const { version } = stage(release, page);
   const launcher = start(entry, ["__service-launcher"], env);
   try {
     const boot = await until(async () => {
@@ -61,9 +99,16 @@ async function selected(release, page) {
   } finally { await stop(launcher); }
   check("stopping the launcher ends the child cleanly", launcher.exitCode === 0 && !fs.existsSync(record));
 }
-await selected("0.0.1", "first page");
-await selected("0.0.2", "second page");
-writeState("0.0.3");
-const unrecognized = start(entry, ["__service-launcher"], env);
-check("an unrelated version cannot launch", !!await until(() => unrecognized.exitCode === 1) && !fs.existsSync(record));
+if (process.argv[3] === "--offline") {
+  await offline();
+} else {
+  fs.writeFileSync(path.join(base, "service.env"), [
+    "BLOODCODE_HOST=127.0.0.1", "BLOODCODE_PORT=0", "BLOODCODE_HOME=" + other, "CHECK_PRIVATE=" + sentinel, "",
+  ].join("\n"), { mode: 0o600 });
+  await selected("0.0.1", "first page");
+  await selected("0.0.2", "second page");
+  writeState("0.0.3");
+  const unrecognized = start(entry, ["__service-launcher"], env);
+  check("an unrelated version cannot launch", !!await until(() => unrecognized.exitCode === 1) && !fs.existsSync(record));
+}
 await finish();
