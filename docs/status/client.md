@@ -236,8 +236,9 @@ Not checked: links that start from or lead to our own server, which has none yet
 - Reusing the original app's sign-in. It keeps its token only in memory and its bootstrap secret is
   new on each launch, so there is nothing to reuse. We store our own in
   `userdata/native-client-session`.
-- Thread groups, goals, provider sign-in, a file browser and git: not in the model
-  contract yet.
+- Thread groups, goals, provider sign-in and a file browser: not in the model contract yet.
+- What is missing for pull requests and scheduled tasks is in [pull-requests.md](pull-requests.md) and
+  [scheduled-tasks.md](scheduled-tasks.md).
 - Terminals: an attach that failed is tried again only on reconnect, and very long pastes go in one write.
 - With several provider sessions in a thread, the last one alive is taken as the current one.
 - What is missing for forks, side chats and agents is in [forks-and-agents.md](forks-and-agents.md).

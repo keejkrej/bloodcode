@@ -27,10 +27,16 @@ export async function open({ width = 1280, height = 860, scale = 2, args = [] } 
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no })
     let n = 0
     const waiting = new Map(), errors = [], requests = []
-    const raw = (method, params = {}, sessionId) => new Promise((ok, no) => { const id = ++n; waiting.set(id, [ok, no]); ws.send(JSON.stringify({ id, method, params, sessionId })) })
+    const raw = (method, params = {}, sessionId) => new Promise((ok, no) => {
+      const id = ++n
+      // An answer can get lost, and a check must end all the same.
+      const late = setTimeout(() => { waiting.delete(id); no(new Error(`Chrome did not answer ${method} ${JSON.stringify(params).slice(0, 200)}`)) }, 30000)
+      waiting.set(id, [(r) => { clearTimeout(late); ok(r) }, (e) => { clearTimeout(late); no(e) }])
+      ws.send(JSON.stringify({ id, method, params, sessionId }))
+    })
     ws.onmessage = (m) => {
       const j = JSON.parse(m.data)
-      if (j.id) { const w = waiting.get(j.id); waiting.delete(j.id); if (j.error) w[1](new Error(j.error.message)); else w[0](j.result); return }
+      if (j.id) { const w = waiting.get(j.id); waiting.delete(j.id); if (!w) return; if (j.error) w[1](new Error(j.error.message)); else w[0](j.result); return }
       const p = j.params
       if (j.method === "Network.requestWillBeSent") requests.push(p.request.url)
       if (j.method === "Network.webSocketCreated") requests.push(p.url)

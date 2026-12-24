@@ -1,8 +1,10 @@
 """Fills a database with made-up long threads, for paging tests. No thread has work left to do.
-usage: long.py FROM.sqlite OUT.sqlite   (FROM is the recorded reads.sqlite)"""
+usage: long.py FROM.sqlite OUT.sqlite [THREADS]   (FROM is the recorded reads.sqlite)
+With THREADS it makes that many threads the size of a real home's instead: 90 items each on average, 6 KB an item."""
 import json, os, random, sqlite3, subprocess, sys
 
 source, out = sys.argv[1:3]
+crowd = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 subprocess.run([sys.executable, os.path.join(os.path.dirname(__file__), "empty.py"), source, out], check=True)
 db = sqlite3.connect(out)
 db.execute("ATTACH ? AS old", (source,))
@@ -159,6 +161,29 @@ class Thread:
         self.item("subagent", subagentId=helper, origin="provider_native", driver="claudeAgent", providerInstanceId="claudeAgent", childThreadId=None,
                   prompt=body["prompt"], result=body["result"])
 
+
+def make_crowd():
+    for n in range(crowd):
+        t = Thread(f"made-{n}")
+        # A few threads hold most of the work.
+        for _ in range(1 + n % 3 if n % 12 else 12):
+            t.begin(); t.ask()
+            for _ in range(rand.choice([8, 20, 45]) if n % 12 else 80):
+                kind = rand.choice(["command_execution"] * 5 + ["dynamic_tool", "dynamic_tool", "reasoning", "file_change"])
+                if kind == "command_execution": t.item(kind, input="run " + text(60), output=text(rand.choice([200, 3000, 20000])), exitCode=0)
+                elif kind == "dynamic_tool": t.item(kind, toolName="look", input={"path": text(40)}, output=text(rand.choice([300, 15000])))
+                elif kind == "reasoning": t.item(kind, text=text(700), streaming=False)
+                else: t.item(kind, fileName="src/a.ts", additions=2, deletions=1, diffStr=text(2500))
+            t.reply(2000)
+
+
+if crowd:
+    make_crowd()
+    db.execute("INSERT INTO orchestration_v2_projection_metadata (projection_name, schema_version, last_sequence, updated_at) VALUES ('thread-projections', 1, (SELECT MAX(sequence) FROM orchestration_events), ?)"
+               " ON CONFLICT (projection_name) DO UPDATE SET last_sequence = excluded.last_sequence", (now(),))
+    db.commit()
+    db.close()
+    sys.exit()
 
 few = Thread("few")
 for _ in range(3): few.begin(); few.ask(); few.work(4); few.reply()

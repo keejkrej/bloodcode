@@ -21,6 +21,7 @@ run key node relay/check/key.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
 run shared node relay/check/shared.mjs "$relay"
 run path node relay/check/path.mjs "$relay" "$t3"
+run homes node relay/check/homes.mjs "$relay" "$t3" $official
 run chat node relay/check/chat.mjs "$relay" "$t3"
 if [ -n "$official" ]; then
     run path-official node relay/check/path.mjs "$relay" "$official"
@@ -31,9 +32,11 @@ wait
 # Alone, because it measures.
 run load node relay/check/load.mjs "$relay"
 wait
+run far node relay/check/far.mjs "$relay"
+wait
 bad=0
 for name in $names; do
     if [ "$(cat "$logs/$name.end")" = ok ]; then echo "ok   $name ($(grep -c '^ok' "$logs/$name") checks)"; else bad=1; echo "FAIL $name"; grep -v '^ok' "$logs/$name" | sed 's/^/     /'; fi
 done
-grep '^     ' "$logs/load" || true
+cat "$logs/load" "$logs/far" | grep '^     ' || true
 [ $bad = 0 ] && echo "all passed" || exit 1
