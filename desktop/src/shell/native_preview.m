@@ -311,6 +311,9 @@ void t3_shell_preview_start(uint64_t host) {
     g_dirty = [NSMutableOrderedSet orderedSet];
 }
 
+// WebKit chooses its own place for what pages keep.
+void t3_shell_preview_home(const uint8_t *folder, uint64_t len) { (void)folder; (void)len; }
+
 int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *address, uint64_t len) {
     @autoreleasepool {
         NSString *text = string(address, len);

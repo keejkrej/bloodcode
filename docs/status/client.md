@@ -252,6 +252,16 @@ answers, the options of a question and Stop turn grey ("Not connected"), as the 
 keys for them, and Return in the composer, say "Not connected: message not sent"; the text stays where it is. Seen in the
 browser for sending; the buttons in tests and in the picture `fleet-offline`.
 
+## The client on Windows
+
+`model/ground.blood` says what differs by system, and tests pass the system in. The client's wake is a loopback socket pair
+there (`client/wake.blood`), and `shell/wake_win.c` tells the window's loop when it is readable, because the toolkit cannot
+watch a socket on Windows. The app holds the server's bootstrap pipe open and closes it to end the server; see
+`docs/WINDOWS.md`. `--client-test` goes the whole way once with a stand-in for Claude, on any system. It sends nothing
+unless the only provider the server found is that stand-in.
+
+Neither the app nor the server can open a file or folder in an editor, on any system.
+
 ## The Keychain
 
 The macOS desktop keeps the relay and machine credentials in one generic password
