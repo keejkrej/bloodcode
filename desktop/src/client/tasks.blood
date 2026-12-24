@@ -1,0 +1,290 @@
+/// Scheduled tasks: keeps the list while it shows, and sends what the user does with one.
+///
+/// A new task gets its id here, and keeps it until it is saved, so that saving again after a lost
+/// answer changes that task instead of making a second one. A run is never asked for twice. No I/O.
+namespace t3desktop.client
+
+/// The parts of a stored task that go back to the server as they came.
+struct TaskRaw { id: str, selection: str, strategy: str, schedule: str, interaction: str }
+
+@derive(Eq)
+struct TaskWork { id: str, what: str, on: Option<bool> = .None }
+
+pub struct TaskDesk {
+    can: bool = false
+    can_once: bool = false
+    can_stay: bool = false
+    can_steer: bool = false
+    can_gate: bool = false
+    looks: bool = false
+    asked: bool = false
+    known: bool = false
+    error: str = ""
+    list: Vec<t3desktop.model.Task> = []
+    raw: Vec<TaskRaw> = []
+    zone: str = ""
+    work: Vec<TaskWork> = []
+    saving: t3desktop.model.Saving = .None
+    /// The id of a new task that was sent and is not known to be saved.
+    fresh: str = ""
+    bases: t3desktop.model.Bases = t3desktop.model.Bases {}
+}
+
+fn TaskDesk.read_caps(mut d: TaskDesk, caps: std.json.Cursor) fails { std.json.Bad } {
+    d.can_once = caps.bool_or("oneTimeSchedules", false)?
+    d.can_stay = caps.bool_or("scheduledTaskThreadModes", false)?
+    d.can_steer = caps.bool_or("scheduledTaskSendMode", false)?
+    d.can_gate = caps.bool_or("scheduledTaskGateScripts", false)?
+    // There is no flag for tasks as such, and every server with them has at least one of these.
+    d.can = d.can_once || d.can_stay || d.can_steer || d.can_gate
+}
+
+// ---- reading
+
+/// The minute of the day in "9:05" or "09:05".
+pub fn minute_of(time: str) -> Option<u64> {
+    let parts = std.text.split(time.trim(), ":")
+    if parts.len() != 2 || parts[0].len() == 0 || parts[0].len() > 2 || parts[1].len() != 2 { return .None }
+    for p in parts { for i in 0..p.len() { if p.byte(i) < '0' || p.byte(i) > '9' { return .None } } }
+    let h = (try std.num.parse_i64(parts[0].clone())).ok() ?? return .None
+    let m = (try std.num.parse_i64(parts[1].clone())).ok() ?? return .None
+    if h > 23 || m > 59 { .None } else { .Some((h * 60 + m).to_u64()) }
+}
+
+fn read_plan(c: std.json.Cursor) -> t3desktop.model.Plan fails { std.json.Bad } {
+    let kind = text(c, "type")?
+    match kind {
+        "interval" => .Every { ms: c.field("everyMs")?.as_i64()? }
+        "once" => .Once { at_ms: millis(text(c, "runAt")?) }
+        "webhook" => .Webhook
+        "fixed_time" => {
+            let days: Vec<u64> = []
+            if c.opt_field("weekdays")? is .Some(all) {
+                while all.next_elem()? is .Some(e) { let n = e.as_i64()?; if n >= 0 && n < 7 && !days.contains(n.to_u64()) { days.push(n.to_u64()) } }
+            }
+            days.sort_by(|a, b| a.cmp(b))
+            .Daily { minute: minute_of(text(c, "timeOfDay")?) ?? return .Other(kind), days }
+        }
+        _ => .Other(kind)
+    }
+}
+
+fn read_task(c: std.json.Cursor) -> (t3desktop.model.Task, TaskRaw) fails { std.json.Bad } {
+    let selection = c.field("modelSelection")?
+    let strategy = c.field("workspaceStrategy")?
+    let schedule = c.field("schedule")?
+    let t = t3desktop.model.Task {
+        id: c.field("id")?.as_str()?, title: text(c, "title")?, prompt: text(c, "prompt")?, enabled: c.bool_or("enabled", false)?, plan: read_plan(schedule)?
+        project_id: text(c, "projectId")?, thread_id: text(c, "threadId")?, steers: text(c, "sendMode")? == "auto"
+        instance_id: text(selection, "instanceId")?, model: text(selection, "model")?, runtime_mode: text(c, "runtimeMode")?, gate: text(c, "gateScript")?
+        next_ms: millis(text(c, "nextRunAt")?), last_ms: millis(text(c, "lastRunAt")?), error: text(c, "lastRunError")?, blocked: text(c, "blockedByPolicy")?
+    }
+    t.run_in = match text(c, "threadMode")? { "new_thread" => .NewThread, "fresh_session" => .FreshSession, "continue" => .SameThread, _ => if t.thread_id.len() == 0 { .NewThread } else { .SameThread } }
+    t.folder = match text(strategy, "type")? {
+        "worktree" => .Worktree { base: text(strategy, "baseRef")?, from_origin: strategy.bool_or("startFromOrigin", false)? }
+        "existing_worktree" => .Path(text(strategy, "worktreePath")?)
+        _ => .Checkout
+    }
+    t.last = match text(c, "lastRunStatus")? {
+        "running" => .Running
+        "failed" => .Failed
+        // It began well: its message may still wait, or its turn still go on.
+        "succeeded" => if c.bool_or("lastRunQueued", false)? { .Queued } else if c.bool_or("lastRunInProgress", false)? { .Running } else { .Succeeded }
+        _ => .Never
+    }
+    if sub(c, "createdFrom")? is .Some(from) { t.made_in = text(from, "threadId")? }
+    let raw = TaskRaw { id: t.id.clone(), selection: raw_text(selection)?, strategy: raw_text(strategy)?, schedule: raw_text(schedule)?, interaction: text(c, "interactionMode")? }
+    (t, raw)
+}
+
+/// Each value of the stream is the whole list.
+fn TaskDesk.values(mut d: TaskDesk, values: str) {
+    let read = try {
+        let all = std.json.Cursor.new(std.bytes.of_str(values))
+        while all.next_elem()? is .Some(e) {
+            let list: Vec<t3desktop.model.Task> = []
+            let raw: Vec<TaskRaw> = []
+            let tasks = e.field("tasks")?
+            while tasks.next_elem()? is .Some(x) {
+                // One that cannot be read must not hide the others.
+                let _ = try { let (t, r) = read_task(x)?; list.push(t); raw.push(r); true } catch { std.json.Bad { .. } => false }
+            }
+            d.list = move list
+            d.raw = move raw
+            d.zone = text(e, "timeZone")?
+            d.known = true
+            d.error = ""
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if !read { d.error = "The scheduled tasks could not be read." }
+}
+
+fn TaskDesk.ended(mut d: TaskDesk, why: str) {
+    d.asked = false
+    // Asked again when the page opens the next time.
+    d.error = if why.len() > 0 { why.clone() } else { "The server stopped sending the scheduled tasks." }
+    d.looks = false
+}
+
+// ---- writing
+
+fn plan_json(p: t3desktop.model.Plan, stored: str) -> str {
+    match p {
+        .Every { ms } => "{\"type\":\"interval\",\"everyMs\":$ms}"
+        .Once { at_ms } => "{\"type\":\"once\",\"runAt\":${quoted(iso_of(at_ms))}}"
+        .Daily { minute, days } => {
+            let hh = "${minute / 600}${minute / 60 % 10}"
+            let mm = "${minute % 60 / 10}${minute % 10}"
+            let on = if days.len() == 0 || days.len() == 7 { "" } else { ",\"weekdays\":[${std.text.join(days.map(|x| "$x"), ",")}]" }
+            "{\"type\":\"fixed_time\",\"timeOfDay\":\"$hh:$mm\"$on}"
+        }
+        // The server keeps what is not named: the secret, the filters and the keys.
+        .Webhook => {
+            let kept = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(stored))
+                let signature = if c.opt_field("signature")? is .Some(s) { raw_text(s)? } else { "null" }
+                let age = if c.opt_field("maxDeliveryAgeMinutes")? is .Some(a) { raw_text(a)? } else { "null" }
+                "{\"type\":\"webhook\",\"signature\":$signature,\"maxDeliveryAgeMinutes\":$age}"
+            } catch { std.json.Bad { .. } => "" }
+            if kept.len() > 0 { kept } else { stored.clone() }
+        }
+        .Other(_) => stored.clone()
+    }
+}
+
+fn folder_json(f: t3desktop.model.Folder, was: Option<t3desktop.model.Folder>, stored: str) -> str {
+    // Unchanged it goes back whole, with what this app does not show.
+    if was is .Some(w) && w == f { return stored.clone() }
+    match f {
+        .Checkout => "{\"type\":\"root\"}"
+        .Path(at) => "{\"type\":\"existing_worktree\",\"worktreePath\":${quoted(at.trim())}}"
+        .Worktree { base, from_origin } => "{\"type\":\"worktree\",\"baseRef\":${quoted(base.trim())},\"startFromOrigin\":$from_origin}"
+    }
+}
+
+/// Why it cannot be saved like this, or nothing.
+fn unfit(t: t3desktop.model.Task) -> Option<str> {
+    if t.title.trim().len() == 0 || t.prompt.trim().len() == 0 || t.project_id.len() == 0 { return .Some("Add a title, prompt, project, and model.") }
+    if t.plan is .Every { ms } && ms < 60_000 { return .Some("Enter an interval of at least one minute.") }
+    if t.plan is .Once { at_ms } && at_ms <= 0 { return .Some("Pick a date and time.") }
+    if t.folder is .Path(at) && at.trim().len() == 0 { return .Some("Enter the path of the checkout to run in.") }
+    if t.folder is .Worktree { base, .. } && base.trim().len() == 0 { return .Some("Enter the branch that the worktree starts from.") }
+    .None
+}
+
+fn mode_word(m: t3desktop.model.RunIn) -> str { match m { .NewThread => "new_thread", .SameThread => "continue", .FreshSession => "fresh_session" } }
+
+fn Store.save_task(mut s: Store, t: t3desktop.model.Task) -> Vec<Out> needs { std.sys.Random } {
+    if s.tasks.saving is .Busy { return [] }
+    if unfit(t) is .Some(why) { s.tasks.saving = .Failed(why); return [] }
+    let at = s.tasks.list.find_index(|x| x.id == t.id)
+    if t.id.len() > 0 && at is .None { s.tasks.saving = .Failed("This scheduled task no longer exists."); return [] }
+    let old = if at is .Some(i) { s.tasks.list[i].clone() } else { t3desktop.model.Task {} }
+    let raw = if at is .Some(i) { TaskRaw { ..s.tasks.raw[i] } } else { TaskRaw { id: "", selection: "", strategy: "", schedule: "", interaction: "default" } }
+    if at is .None && s.tasks.fresh.len() == 0 { s.tasks.fresh = new_id() }
+    let id = if at is .None { s.tasks.fresh.clone() } else { t.id.clone() }
+    let selection = if t.instance_id.len() == 0 || t.model.len() == 0 { s.default_selection(t.project_id) } else if raw.selection.len() > 0 && old.instance_id == t.instance_id && old.model == t.model { raw.selection.clone() } else { selection_json(t.instance_id, t.model) }
+    if selection == "null" || selection.len() == 0 { s.tasks.saving = .Failed("Add a title, prompt, project, and model."); return [] }
+    let more = ""
+    if at is .Some(_) { more.push(",\"requireExisting\":true") }
+    if t.thread_id.len() == 0 && old.thread_id.len() > 0 { more.push(",\"unbindThread\":true") }
+    if s.tasks.can_stay { more.push(",\"threadMode\":\"${mode_word(t.run_in)}\"") }
+    if s.tasks.can_steer && t.steers != old.steers { more.push(",\"sendMode\":\"${if t.steers { "auto" } else { "queue" }}\"") }
+    if s.tasks.can_gate { more.push(",\"gateScript\":${if t.gate.trim().len() > 0 { quoted(t.gate.trim()) } else { "null" }}") }
+    s.tasks.saving = .Busy
+    let folder = folder_json(t.folder, if at is .Some(_) { .Some(old.folder.clone()) } else { .None }, raw.strategy)
+    [.Rpc { topic: .TaskSave, tag: "scheduledTasks.upsert", payload: "{\"id\":${quoted(id)},\"title\":${quoted(t.title.trim())},\"prompt\":${quoted(t.prompt.trim())},\"enabled\":${t.enabled},\"schedule\":${plan_json(t.plan, raw.schedule)},\"projectId\":${quoted(t.project_id)},\"threadId\":${if t.thread_id.len() > 0 { quoted(t.thread_id) } else { "null" }},\"workspaceStrategy\":$folder,\"modelSelection\":$selection,\"runtimeMode\":${quoted(t.runtime_mode)},\"interactionMode\":${quoted(if raw.interaction.len() > 0 { raw.interaction } else { "default" })}$more,\"creationSource\":\"web\"}" }]
+}
+
+fn TaskDesk.saved(mut d: TaskDesk, why: str) {
+    if why.len() > 0 { d.saving = .Failed(why.clone()); return }
+    d.saving = .Done
+    d.fresh = ""
+}
+
+fn Store.task_done(mut s: Store, id: str, what: str, why: str) {
+    s.tasks.work.retain(|w| !(w.id == id && w.what == what))
+    if why.len() == 0 { return }
+    s.error = .Some(match what { "run" => "The task was not started. $why", "delete" => "The task was not deleted. $why", _ => "The task was not changed. $why" })
+}
+
+fn Store.task_order(mut s: Store, id: str, what: str, on: Option<bool>) -> Vec<Out> {
+    if s.tasks.list.find_index(|t| t.id == id) is .None || s.tasks.work.find_index(|w| w.id == id) is .Some(_) { return [] }
+    s.tasks.work.push(TaskWork { id: id.clone(), what: what.clone(), on })
+    let (tag, more) = match what { "run" => ("scheduledTasks.runNow", ""), "delete" => ("scheduledTasks.delete", ""), _ => ("scheduledTasks.setEnabled", ",\"enabled\":${on ?? false}") }
+    [.Rpc { topic: .TaskOrder { id: id.clone(), what: what.clone() }, tag, payload: "{\"id\":${quoted(id)}$more}" }]
+}
+
+fn Store.task_act(mut s: Store, act: t3desktop.model.TaskAct, online: bool) -> Vec<Out> needs { std.sys.Random } {
+    if !s.tasks.can { return [] }
+    match act {
+        .Look(on) => { s.tasks.looks = on; if on { s.tasks.error = "" }; return if online { s.watch_tasks() } else { [] } }
+        // The task keeps its id: what failed may have been only the answer.
+        .Heard => { if s.tasks.saving is .Failed(_) { s.tasks.saving = .None }; return [] }
+        .Forget => { if !(s.tasks.saving is .Busy) { s.tasks.saving = .None; s.tasks.fresh = "" }; return [] }
+        _ => ()
+    }
+    if !online {
+        if act is .Save(_) { s.tasks.saving = .Failed("Not connected to the T3 server, so nothing was saved.") } else if !(act is .Branches(_)) { s.error = .Some("Not connected to the T3 server, so nothing was changed.") }
+        return []
+    }
+    match act {
+        .Save(t) => s.save_task(t)
+        .Turn { id, on } => s.task_order(id, "turn", .Some(on))
+        .Run(id) => s.task_order(id, "run", .None)
+        .Delete(id) => s.task_order(id, "delete", .None)
+        .Branches(project) => {
+            let cwd = s.root_of(project)
+            if cwd.len() == 0 { return [] }
+            if s.tasks.bases.project_id != project { s.tasks.bases = t3desktop.model.Bases { project_id: project.clone() } }
+            [.Rpc { topic: .TaskBases(project.clone()), tag: "vcs.listRefs", payload: "{\"cwd\":${quoted(cwd)},\"limit\":$REFS_MAX}" }]
+        }
+        _ => []
+    }
+}
+
+/// The branch new worktrees of the project start from.
+fn TaskDesk.bases_came(mut d: TaskDesk, project: str, value: str) {
+    if d.bases.project_id != project { return }
+    let r = Refs {}
+    r.answered("", "", value)
+    if r.known { d.bases = t3desktop.model.Bases { project_id: project.clone(), known: true, repo: r.repo, main: r.main.clone() } }
+}
+
+/// Keeps the list coming while the page shows. It repeats nothing.
+fn Store.watch_tasks(mut s: Store) -> Vec<Out> {
+    let want = s.tasks.can && s.tasks.looks
+    if want == s.tasks.asked { return [] }
+    s.tasks.asked = want
+    if want { [.Rpc { topic: .Tasks, tag: "scheduledTasks.subscribe", payload: "{}" }] } else { [.End(.Tasks)] }
+}
+
+fn TaskDesk.disconnected(mut d: TaskDesk) -> str {
+    d.asked = false
+    let runs = d.work.find_index(|w| w.what == "run") is .Some(_)
+    d.work = []
+    if d.saving is .Busy { d.saving = .Failed("The connection dropped before the answer came. Save it again; that makes no second one.") }
+    if runs { "The connection dropped before the task was started for certain. Look at its last run before trying again." } else { "" }
+}
+
+fn Store.show_tasks(s: Store, mut data: t3desktop.model.Data) {
+    let d = s.tasks
+    if !d.can { return }
+    let list = d.list.clone()
+    for w in d.work { if w.on is .Some(on) { for i in 0..list.len() { if list[i].id == w.id { list.items[i].enabled = on } } } }
+    let usual: Vec<t3desktop.model.Usual> = []
+    if d.looks {
+        for p in s.projects {
+            let read = try {
+                let c = std.json.Cursor.new(std.bytes.of_str(s.default_selection(p.id)))
+                (text(c, "instanceId")?, text(c, "model")?)
+            } catch { std.json.Bad { .. } => ("", "") }
+            if read.0.len() > 0 { usual.push(t3desktop.model.Usual { project_id: p.id.clone(), instance_id: read.0.clone(), model: read.1.clone() }) }
+        }
+    }
+    data.tasks = t3desktop.model.Tasks {
+        can: true, can_once: d.can_once, can_stay: d.can_stay, can_steer: d.can_steer, can_gate: d.can_gate, known: d.known, error: d.error.clone(), list, zone: d.zone.clone()
+        busy: d.work.map(|w| w.id.clone()), saving: d.saving.clone(), usual, bases: d.bases.clone()
+    }
+}

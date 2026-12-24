@@ -1,7 +1,7 @@
 // Window checks drive the real window, but nobody at this Mac may notice them. Started with any flag
 // that ends in "-test", the app stays out of the Dock and the app switcher, never becomes active, and
 // its windows are on screen but fully clear, behind everything, and deaf to the real pointer. Panels
-// close at once as if cancelled, and nothing is opened in other apps.
+// close at once as if cancelled, nothing is opened in other apps, and the clipboard is one of its own.
 #import <AppKit/AppKit.h>
 #import <crt_externs.h>
 #import <objc/runtime.h>
@@ -30,6 +30,14 @@ static BOOL say_yes(id self, SEL cmd) { (void)self; (void)cmd; return YES; }
 static BOOL is_key(NSWindow *self, SEL cmd) { (void)cmd; return ![self isKindOfClass:NSPanel.class]; }
 static NSModalResponse cancelled(id self, SEL cmd) { (void)self; (void)cmd; return NSModalResponseCancel; }
 static BOOL open_none(id self, SEL cmd, NSURL *url) { (void)self; (void)cmd; (void)url; return NO; }
+static void show_none(id self, SEL cmd, NSArray *urls) { (void)self; (void)cmd; (void)urls; }
+// What a check copies must not replace what the user copied.
+static NSPasteboard *own_board(id self, SEL cmd) {
+    (void)self; (void)cmd;
+    static NSPasteboard *board;
+    if (!board) board = [NSPasteboard pasteboardWithUniqueName];
+    return board;
+}
 static BOOL set_policy(NSApplication *self, SEL cmd, NSApplicationActivationPolicy to);
 static IMP g_set_policy;
 static BOOL set_policy(NSApplication *self, SEL cmd, NSApplicationActivationPolicy to) {
@@ -75,6 +83,8 @@ __attribute__((constructor)) static void hide_checks(void) {
         swap(NSOpenPanel.class, @selector(runModal), (IMP)cancelled);
         swap(NSAlert.class, @selector(runModal), (IMP)cancelled);
         swap(NSWorkspace.class, @selector(openURL:), (IMP)open_none);
+        swap(NSWorkspace.class, @selector(activateFileViewerSelectingURLs:), (IMP)show_none);
+        swap(object_getClass(NSPasteboard.class), @selector(generalPasteboard), (IMP)own_board);
     }
 }
 

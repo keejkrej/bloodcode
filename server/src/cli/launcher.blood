@@ -1,11 +1,16 @@
-/// `__service-launcher`: what launchd and systemd start. It runs the server of the selected build
-/// with the variables of `service.env`, keeps its log short, waits while another server owns the
-/// home, and passes a stop on.
+/// `__service-launcher`: what launchd, systemd and the Task Scheduler start. It runs the server of the
+/// selected build with the variables of `service.env`, keeps its log short, waits while another server
+/// owns the home, and passes a stop on.
+///
+/// Windows has no signals and its scheduler keeps no output, so in a task the launcher also writes the
+/// log, takes a lock that shows it runs, and gets and passes on a stop through files.
 namespace t3.cli
 
 const LAUNCHER_COMMAND: str = "__service-launcher"
 /// Tells a server that the service runs it.
 const CONTEXT_ENV: str = "T3_SERVICE_LAUNCHER_CONTEXT"
+/// Asks the server of a task to stop, and tells one under a signal that it was meant.
+const STOPPING_FILE: str = ".service-stopping"
 const LOG_LIMIT: u64 = 10_485_760
 const LOG_EVERY_NS: u64 = 600 * SECOND_NS
 const FREE_KIB: i64 = 65_536
@@ -18,14 +23,17 @@ fn is_managed() -> bool needs { std.sys.Env } {
     t3.config.get_str(t3.config.parse(text) ?? return false, "childVersion") is .Some(_)
 }
 
+/// Whether two names mean one variable. Windows writes `Path` and reads `PATH`.
+fn same_var(a: str, b: str) -> bool { a == b || (t3.platform.is_windows() && std.text.lower(a) == std.text.lower(b)) }
+
 /// This process's variables with those of `service.env` over them, except what says which service
 /// this is.
 fn launcher_env(own: Vec<(str, str)>, file: str, base: str, version: str) -> Vec<str> {
     let set: Vec<(str, str)> = []
-    for (k, v) in own { if k != CONTEXT_ENV && k != "T3CODE_HOME" { set.push((k.clone(), v.clone())) } }
+    for (k, v) in own { if !same_var(k, CONTEXT_ENV) && !same_var(k, "T3CODE_HOME") { set.push((k.clone(), v.clone())) } }
     for (k, v) in env_entries(file) {
-        if !t3.config.is_name(k, 65536, false) || ["PATH", "T3CODE_HOME", UNIT_ENV, CONTEXT_ENV].any({ n => n == k }) { continue }
-        set.retain(|e| e.0 != k)
+        if !t3.config.is_name(k, 65536, false) || ["PATH", "T3CODE_HOME", UNIT_ENV, CONTEXT_ENV].any({ n => same_var(n, k) }) { continue }
+        set.retain(|e| !same_var(e.0, k))
         set.push((k.clone(), v.clone()))
     }
     let out: Vec<str> = []
@@ -45,10 +53,9 @@ fn bound_log(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.close(move fd)
 }
 
-fn say_launcher(text: str) needs { std.sys.Stdio } { log("[service-launcher] $text") }
-
 /// KiB that this user can still write where `dir` is, or `None` when `df` does not say.
-fn free_kib(dir: str) -> Option<i64> needs { std.sys.Process } {
+fn free_kib(dir: str) -> Option<i64> needs { std.sys.Process, t3.platform.WinSys } {
+    if t3.platform.is_windows() { return .Some((t3.platform.windows_free(dir)? / 1024).to_i64()) }
     let lines = std.text.split(output_of("df", ["-Pk", dir.clone()]) ?? return .None, "\n")
     if lines.len() < 2 { return .None }
     // The device name can hold spaces, so count from the `%` column.
@@ -57,72 +64,173 @@ fn free_kib(dir: str) -> Option<i64> needs { std.sys.Process } {
     .None
 }
 
-/// Waits, but not past a request to stop. True when one came.
-fn told_to_stop(w: std.sys.SignalWatcher, ns: u64) -> bool needs { std.sys.Signals } {
-    let got: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(w, .Some(ns))
-    got is .Ok(.Some(_))
+/// What the launcher is to do next.
+enum Wish { Stop, Restart }
+
+/// How one launcher was started, and what it listens to.
+struct Runner {
+    base: str
+    runtime: str
+    log: str
+    /// The task's file, when the Task Scheduler runs it.
+    unit: Option<str> = .None
+    /// It has a console, whose end means that somebody ended the task.
+    console: bool = false
 }
 
-pub fn run_launcher(argv: Vec<str>) -> u8 needs { sqlite.Raw, std.sys.Host } {
-    try { launch(argv)? } catch { Failed { message, code } => { say_launcher(message); code } }
+/// The word after `name`.
+fn word_after(argv: Vec<str>, name: str) -> Option<str> {
+    for i in 1..argv.len() { if argv[i] == name && i + 1 < argv.len() { return nonblank(.Some(argv[i + 1].clone())) } }
+    .None
 }
 
-fn launch(argv: Vec<str>) -> u8 needs { sqlite.Raw, std.sys.Host } fails { Failed } {
-    let named: Option<str> = .None
-    for i in 1..argv.len() { if argv[i] == "--base-dir" && i + 1 < argv.len() { named = .Some(argv[i + 1].clone()) } }
-    let base = absolute(nonblank(named) ?? nonblank(std.sys.Env.var("T3CODE_HOME")) ?? fail Failed { message: "T3CODE_HOME is not set." })
-    let paths = wire.Paths.under(base)
-    let runtime = std.path.join(base, "runtime")
-    let log_path = std.path.join(paths.logs_dir, "boot-service.log")
-    let stopping = std.path.join(runtime, ".service-stopping")
-    bound_log(log_path)
-    let _ = try std.sys.Fs.remove(stopping)
-    let state = std.sys.Fs.read_text(std.path.join(runtime, "service-state.json")) ?? fail Failed { message: "Cannot read the service state in $runtime." }
-    let version = active_version(state) ?? fail Failed { message: "The service state in $runtime names no version." }
+fn launcher_of(argv: Vec<str>) -> Runner needs { std.sys.Env, std.sys.Fs, t3.platform.WinSys } fails { Failed } {
+    let base = absolute(word_after(argv, "--base-dir") ?? nonblank(std.sys.Env.var("T3CODE_HOME")) ?? fail Failed { message: "T3CODE_HOME is not set." })
+    let unit = word_after(argv, "--service-unit")
+    if unit is .Some(name) && !name.ends_with(".xml") { unit = .None }
+    Runner {
+        base: base.clone(), runtime: t3.platform.join(base, "runtime"), unit, console: t3.platform.has_console()
+        log: word_after(argv, "--log-file") ?? t3.platform.join(wire.Paths.under(base).logs_dir, "boot-service.log")
+    }
+}
+
+/// launchd and systemd send what is printed to the log. In a task nobody reads it.
+fn Runner.say(l: Runner, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let line = "[service-launcher] $text"
+    if l.unit is .None { log(line); return }
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(l.log, .Append)
+    if move fd is .Some(open) {
+        let _ = try std.sys.Fs.write_all(open, std.bytes.of_str("$line\n"))
+        let _ = try std.sys.Fs.close(move open)
+    }
+}
+
+/// Waits, but not past a wish, which it returns.
+fn Runner.wait(l: Runner, w: std.sys.SignalWatcher, ns: u64) -> Option<Wish> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, t3.platform.WinSys } {
+    let until = std.sys.Clock.now() + ns
+    while true {
+        let now = std.sys.Clock.now()
+        let slice = if now >= until { 0 } else if until - now < SECOND_NS / 4 { until - now } else { SECOND_NS / 4 }
+        let got: Result<Option<std.sys.Signal>, std.sys.IoError> = try std.sys.Signals.wait(w, .Some(slice))
+        if got is .Ok(.Some(_)) || (l.console && !t3.platform.has_console()) { return .Some(.Stop) }
+        if l.unit is .Some(_) {
+            let request = t3.platform.join(l.runtime, REQUEST_FILE)
+            let asked: Option<str> = try std.sys.Fs.read_text(request)
+            if asked is .Some(word) {
+                let _ = try std.sys.Fs.remove(request)
+                match word.trim() { "stop" => return .Some(.Stop), "restart" => return .Some(.Restart), _ => {} }
+            }
+        }
+        if slice == 0 { return .None }
+    }
+    .None
+}
+
+pub fn run_launcher(argv: Vec<str>) -> u8 needs { TaskHost, sqlite.Raw, std.sys.Host, t3.platform.WinSys } {
+    let l = launcher_of(argv) catch { Failed { message, code } => { log("[service-launcher] $message"); return code } }
+    try { l.launch()?; 0 } catch { Failed { message, code } => {
+        l.say(message)
+        if l.unit is .Some(unit) && task_of_unit(unit) is .Some(name) { end_own_task(name, l.base) }
+        code
+    } }
+}
+
+/// The version to run now, which the state file of the home names.
+fn Runner.selected(l: Runner) -> str needs { std.sys.Fs } fails { Failed } {
+    let state = std.sys.Fs.read_text(t3.platform.join(l.runtime, "service-state.json")) ?? fail Failed { message: "Cannot read the service state in ${l.runtime}." }
+    let version = active_version(state) ?? fail Failed { message: "The service state in ${l.runtime} names no version." }
     // A home the original has taken over since is not for this launcher.
-    if !version.contains(BUILD_MARK) { fail Failed { message: "The service state in $runtime selects t3@$version, which another T3 Code installed. Reinstall the service with the one you want." } }
-    if !is_complete(base, version) { fail Failed { message: "Selected t3@$version runtime is missing or incomplete." } }
-    let _ = try std.sys.Fs.remove(std.path.join(runtime, ".restart-pending"))
+    if !version.contains(BUILD_MARK) { fail Failed { message: "The service state in ${l.runtime} selects t3@$version, which another T3 Code installed. Reinstall the service with the one you want." } }
+    if !is_complete(l.base, version) { fail Failed { message: "Selected t3@$version runtime is missing or incomplete." } }
+    let _ = try std.sys.Fs.remove(t3.platform.join(l.runtime, ".restart-pending"))
+    version
+}
 
+/// Shows that a launcher runs for this home, and waits for an earlier one that is on its way out.
+fn Runner.hold(l: Runner) -> sqlite.Db needs { sqlite.Raw, std.sys.Clock } fails { Failed } {
+    for _ in 0..240 {
+        let held = t3.config.hold_lock(t3.platform.join(l.runtime, LAUNCHER_LOCK))
+        if move held is .Some(db) { return move db }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    fail Failed { message: "Another T3 Code service launcher still runs for this T3 home." }
+}
+
+fn Runner.launch(l: Runner) needs { sqlite.Raw, std.sys.Host, t3.platform.WinSys } fails { Failed } {
+    if l.unit is .None { bound_log(l.log); return l.serve_selected()? }
+    let _ = try std.sys.Fs.make_dir_all(l.runtime)
+    let held = l.hold()?
+    defer sqlite.Db.close(move held)
+    let _ = try std.sys.Fs.make_dir_all(t3.platform.parent(l.log) ?? l.runtime.clone())
+    bound_log(l.log)
+    let _ = try std.sys.Fs.remove(t3.platform.join(l.runtime, REQUEST_FILE))
+    l.serve_selected()?
+}
+
+/// How a server's run ended.
+enum Ended { Told(Wish), Exited(i64) }
+
+/// Keeps the server of the selected build running until told to stop.
+fn Runner.serve_selected(l: Runner) needs { sqlite.Raw, std.sys.Host, t3.platform.WinSys } fails { Failed } {
+    let paths = wire.Paths.under(l.base)
+    let _ = try std.sys.Fs.remove(t3.platform.join(l.runtime, STOPPING_FILE))
+    let version = l.selected()?
     let signals = std.sys.Signals.open([.Int, .Term, .Hup]) catch { e => fail Failed { message: "Cannot wait for signals: ${describe(e)}" } }
     defer { let _ = try std.sys.Signals.close(move signals) }
     let short = false
-    while free_kib(base) is .Some(free) && free < FREE_KIB {
-        if !short { say_launcher("Less than 64 MB is free for $base. The server starts once there is more."); short = true }
-        if told_to_stop(signals, 30 * SECOND_NS) { return 0 }
-    }
     while true {
-        let cmd = std.sys.command(build_entry(base, version))
-        cmd.args = ["serve"]
-        cmd.env = .Some(launcher_env(std.sys.Env.vars(), std.sys.Fs.read_text(service_env_path(base)) ?? "", base, version))
-        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
-        let child = std.sys.spawn_io(cmd, options) catch { e => fail Failed { message: "Cannot start ${cmd.program}: ${describe(e)}" } }
-        let ended: Option<std.sys.Exit> = .None
-        let checked = std.sys.Clock.now()
-        while ended is .None {
-            if told_to_stop(signals, SECOND_NS / 4) {
-                let _ = try std.sys.write_text(stopping, "")
-                let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number())
-                let last: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(STOP_GRACE_NS)
-                if last is .Ok(.Some(_)) { let _ = try child.close_exit() } else { say_launcher("The server did not stop in time, so it was ended."); child.abort() }
-                return 0
+        let wish: Option<Wish> = .None
+        if free_kib(l.base) is .Some(free) && free < FREE_KIB {
+            if !short { l.say("Less than 64 MB is free for ${l.base}. The server starts once there is more."); short = true }
+            wish = l.wait(signals, 30 * SECOND_NS)
+        } else {
+            match l.run_server(version, signals)? {
+                .Told(w) => { wish = .Some(w) }
+                .Exited(code) => {
+                    if code != t3.config.EXIT_HOME_OWNED.to_i64() { fail Failed { message: "Active child exited unexpectedly ($code)." } }
+                    l.say("Another T3 Code server owns this T3 home. This service starts again once it stops.")
+                    // Twice in a row, so that a server on its way from one version to the next is let be.
+                    let free: u64 = 0
+                    while free < 2 && wish is .None {
+                        wish = l.wait(signals, 30 * SECOND_NS)
+                        free = if t3.config.home_is_owned(paths) { 0 } else { free + 1 }
+                    }
+                    if wish is .None { l.say("The T3 home is free again. Starting the server.") }
+                }
             }
-            match (try child.try_wait()) { .Ok(e) => { ended = e }, .Err(_) => { ended = .Some(.Unknown) } }
-            if std.sys.Clock.now() > checked + LOG_EVERY_NS { checked = std.sys.Clock.now(); bound_log(log_path) }
         }
-        let _ = try child.close_exit()
-        let code: i64 = match ended { .Some(.Code { code: c }) => c.to_i64(), _ => -1 }
-        if code != t3.config.EXIT_HOME_OWNED.to_i64() { fail Failed { message: "Active child exited unexpectedly ($code)." } }
-        say_launcher("Another T3 Code server owns this T3 home. This service starts again once it stops.")
-        // Twice in a row, so that a server on its way from one version to the next is let be.
-        let free: u64 = 0
-        while free < 2 {
-            if told_to_stop(signals, 30 * SECOND_NS) { return 0 }
-            free = if t3.config.home_is_owned(paths) { 0 } else { free + 1 }
-        }
-        say_launcher("The T3 home is free again. Starting the server.")
+        if wish is .Some(.Stop) { return }
+        if wish is .Some(.Restart) { version = l.selected()?; l.say("Restarting with t3@$version.") }
     }
-    0
+}
+
+fn Runner.run_server(l: Runner, version: str, signals: std.sys.SignalWatcher) -> Ended needs { std.sys.Host, t3.platform.WinSys } fails { Failed } {
+    let stopping = t3.platform.join(l.runtime, STOPPING_FILE)
+    let _ = try std.sys.Fs.remove(stopping)
+    let cmd = std.sys.command(build_entry(l.base, version))
+    cmd.args = ["serve"]
+    let own = std.sys.Env.vars()
+    if l.unit is .Some(unit) { own.retain(|e| !same_var(e.0, UNIT_ENV)); own.push((UNIT_ENV.clone(), unit.clone())) }
+    cmd.env = .Some(launcher_env(own, std.sys.Fs.read_text(service_env_path(l.base)) ?? "", l.base, version))
+    // On Windows what the server started ends with it.
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: t3.platform.is_windows(), reset_sigpipe: true }
+    if l.unit is .Some(_) { options.stdout = .File { path: l.log.clone(), append: true }; options.stderr = .MergeStdout }
+    let child = std.sys.spawn_io(cmd, options) catch { e => fail Failed { message: "Cannot start ${cmd.program}: ${describe(e)}" } }
+    let ended: Option<std.sys.Exit> = .None
+    let checked = std.sys.Clock.now()
+    while ended is .None {
+        if l.wait(signals, SECOND_NS / 4) is .Some(wish) {
+            let _ = try std.sys.write_text(stopping, "")
+            if l.unit is .None { let _ = try std.sys.Process.kill(child.pid().to_u64(), std.sys.Signal.Term.number()) }
+            let last: Result<Option<std.sys.Exit>, std.sys.IoError> = try child.wait_within(STOP_GRACE_NS)
+            if last is .Ok(.Some(_)) { let _ = try child.close_exit() } else { l.say("The server did not stop in time, so it was ended."); child.abort() }
+            return .Told(wish)
+        }
+        match (try child.try_wait()) { .Ok(e) => { ended = e }, .Err(_) => { ended = .Some(.Unknown) } }
+        if std.sys.Clock.now() > checked + LOG_EVERY_NS { checked = std.sys.Clock.now(); bound_log(l.log) }
+    }
+    let _ = try child.close_exit()
+    .Exited(match ended { .Some(.Code { code }) => code.to_i64(), _ => -1 })
 }
 
 test "service.env adds to the environment but cannot move the service" {

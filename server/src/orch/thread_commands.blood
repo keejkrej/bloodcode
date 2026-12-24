@@ -206,7 +206,7 @@ fn background_work(db: sqlite.Db, thread: J, id: str) -> bool needs { sqlite.Raw
         if item.is_str("type", "subagent") && item.is_str("origin", "app_owned") { continue }
         items.push(OpenItem { item, instance: r[2].opt_text(), owed: r[3].int() == 1 })
     }
-    pending_background(run.str_at("id"), records(db, "provider_threads", id, "1 = 1", [])?, items, thread.str_at("activeProviderThreadId"), false, .Null).len() > 0
+    pending_background(run.str_at("status"), records(db, "provider_threads", id, "1 = 1", [])?, items, thread.str_at("activeProviderThreadId"), false, .Null).len() > 0
 }
 
 fn snooze_blocker(db: sqlite.Db, id: str) -> Option<str> needs { sqlite.Raw } fails { ReadError } {
@@ -371,7 +371,7 @@ fn check_thread(thread: J, c: J, kind: str, id: str) fails { Refusal } {
                     refuse("Thread $id $what changed before the metadata update could be applied.")?
                 }
             }
-            for key in ["linkedPullRequest", "limitRecovery", "continuation"] {
+            for key in ["linkedPullRequest", "limitRecovery"] {
                 if !c.lacks(key) || (key == "linkedPullRequest" && c.has(key)) {
                     fail Refusal.Unsupported { message: "This server cannot update \"$key\" of a thread yet." }
                 }
@@ -480,6 +480,33 @@ pub fn close_request(db: sqlite.Db, mut tx: Tx, id: str, request: J, reason: str
     }
 }
 
+/// Changes a thread's name or folder. A new folder ends the session, and with it the run that asked
+/// for the change, so the message that goes on in the new folder is queued in the same commit.
+fn update_metadata(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
+    needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let more = c.copy_at("continuation") ?? J.Null
+    let next = next_message(c, more, id)
+    if more.str_at("resumeRunId") is .Some(wanted) {
+        let run = active_run(db, id)? ?? J.Null
+        if !run.is_null() && !run.is_str("id", wanted) { refuse("Another run took over the thread during the worktree handoff.")? }
+        // What was asked for in so many words is still sent when its run ended by itself.
+        let stopped = is_stopping(db, wanted)?
+        if stopped || (!more.has("text") && (!run.is_str("status", "running") || run.lacks("providerThreadId"))) { more = J.Null }
+        else if !more.has("text") { next.set("modelSelection", run.copy_at("modelSelection") ?? .Null) }
+    }
+    change_thread(db, mut tx, c, "thread.metadata.update", id)?
+    if !more.is_null() { dispatch_message(db, setup, mut tx, next, id)? }
+}
+
+fn next_message(c: J, more: J, id: str) -> J {
+    let m = obj([("type", .Str("message.dispatch")), ("commandId", c.copy_at("commandId") ?? .Null), ("threadId", .Str(id.clone())), ("messageId", more.copy_at("messageId") ?? .Null),
+        ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("queue_after_active"))])), ("createdBy", .Str("agent"))])
+    if more.copy_at("text") is .Some(text) { return with(m, [("text", text), ("creationSource", .Str("mcp"))]) }
+    with(m, [("text", .Str("Handoff succeeded. You're in the new worktree. If work remains, continue here. Otherwise, confirm the move and stop.")),
+        ("creationSource", .Str("server")), ("senderThreadId", .Str(id.clone())),
+        ("notification", obj([("source", obj([("kind", .Str("system"))])), ("outcome", .Str("updated")), ("summary", .Str("Resumed thread")), ("sourceRunId", more.copy_at("resumeRunId") ?? .Null)]))])
+}
+
 /// Every command that leaves the thread in a new state.
 pub fn change_thread(db: sqlite.Db, mut tx: Tx, command: J, kind: str, id: str)
     needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
@@ -498,7 +525,7 @@ pub fn change_thread(db: sqlite.Db, mut tx: Tx, command: J, kind: str, id: str)
             if c.has("worktreePath") && !(c.copy_at("worktreePath") ?? J.Null).same(thread.copy_at("worktreePath") ?? J.Null) {
                 sessions = live_sessions(db, id, false)?
                 detail = "Thread workspace changed."
-                if sessions.len() > 0 && !c.has("expectedWorktreePath") && active_run(db, id)? is .Some(_) {
+                if sessions.len() > 0 && !c.has("expectedWorktreePath") && c.lacks("continuation") && active_run(db, id)? is .Some(_) {
                     refuse("Thread $id has an active turn. Stop the current turn to switch worktrees.")?
                 }
             }
@@ -627,19 +654,56 @@ pub fn dependents(db: sqlite.Db, id: str, side_only: bool) -> Vec<str> needs { s
 
 const PURGED: str = "Deleted thread"
 
-/// Removes what a deleted thread said, keeping only the record that it was there. A thread that a
-/// live fork still shows is left alone. Runs after the delete has been committed.
+/// Tables with what was said and done in a thread. What usage history reads stays with the thread.
+const CONTENT: Vec<str> = ["orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages",
+    "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents",
+    "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans",
+    "mcp_app_model_context", "projection_thread_messages"]
+
+/// Deleted threads whose content can go: `id` and the threads it was forked from, or with an empty
+/// `id` every one that still has any. One that a live thread shows or waits for is left alone.
+fn purgeable(db: sqlite.Db, id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+    let mine = "application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = thread.thread_id"
+    let from = if id.is_empty() { "SELECT thread_id FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL" } else {
+        """
+        SELECT ?1 UNION SELECT json_extract(fork.payload_json, '$$.forkedFrom.threadId') FROM candidate
+        JOIN orchestration_v2_projection_threads AS fork ON fork.thread_id = candidate.thread_id
+        WHERE json_extract(fork.payload_json, '$$.forkedFrom.type') = 'run'
+        """
+    }
+    let left = if id.is_empty() { """
+        AND (thread.title <> '$PURGED' OR json_type(thread.payload_json, '$$.guestShare') IS NOT NULL
+          OR EXISTS (SELECT 1 FROM orchestration_events INDEXED BY idx_orchestration_events_agent_stream_sequence
+            WHERE $mine AND ((event_type IN ('thread.created', 'thread.deleted') AND json_extract(payload_json, '$$.title') IS NOT '$PURGED')
+              OR (event_type NOT IN ('thread.created', 'thread.deleted') AND NOT (event_type = 'run.updated' AND json_extract(payload_json, '$$.status') = 'running'))))
+          OR EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect WHERE effect.thread_id = thread.thread_id AND effect.effect_type <> 'thread-content.purge'
+            AND (effect.status IN ('succeeded', 'cancelled') OR (effect.status = 'failed' AND effect.last_error IS NOT NULL)))
+          ${std.text.join(CONTENT.map({ t => "OR EXISTS (SELECT 1 FROM $t WHERE thread_id = thread.thread_id)" }), " ")})
+        """ } else { "" }
+    let out: Vec<str> = []
+    for r in rows(db, """
+        WITH RECURSIVE $SHOWN, candidate(thread_id) AS ($from)
+        SELECT thread.thread_id FROM candidate JOIN orchestration_v2_projection_threads AS thread ON thread.thread_id = candidate.thread_id
+        WHERE thread.deleted_at IS NOT NULL AND thread.thread_id NOT IN (SELECT thread_id FROM shown WHERE thread_id IS NOT NULL)
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect WHERE effect.thread_id = thread.thread_id
+            AND effect.status IN ('pending', 'running') AND effect.effect_type NOT IN ('thread-content.purge', 'thread-title.generate'))
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS task
+            JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
+            WHERE task.child_thread_id = thread.thread_id AND task.status IN ('idle', 'pending', 'running', 'waiting') AND parent.deleted_at IS NULL) $left
+        """, if id.is_empty() { [] } else { [.Text(id.clone())] })? { out.push(r[0].text()) }
+    out
+}
+
+/// Removes what a deleted thread said, and what the deleted threads it was forked from said if it
+/// was the last to show them. Runs after the delete has been committed.
 pub fn purge_thread(db: sqlite.Db, id: str) needs { sqlite.Raw } fails { ReadError } {
+    for one in purgeable(db, id)? { purge_content(db, one, false)? }
+}
+
+/// Keeps only the record that the thread was there. The order matters: a crash in between leaves a
+/// thread that [[purgeable]] still finds, because the new title comes last.
+fn purge_content(db: sqlite.Db, id: str, sweeping: bool) needs { sqlite.Raw } fails { ReadError } {
     let me: Vec<sqlite.Val> = [.Text(id.clone())]
-    let blocked = has_rows(db, """
-        SELECT 1 FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.forkedFrom.threadId') = ?1
-        UNION ALL SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND deleted_at IS NULL
-        UNION ALL SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('pending', 'running')
-        UNION ALL SELECT 1 FROM orchestration_v2_projection_subagents AS task
-          JOIN orchestration_v2_projection_threads AS parent ON parent.thread_id = task.thread_id
-          WHERE task.child_thread_id = ?1 AND task.status IN ('idle', 'pending', 'running', 'waiting') AND parent.deleted_at IS NULL
-        """, me)?
-    if blocked { return }
     let mine = "application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?1"
     let kept = "(event_type IN ('thread.created', 'thread.deleted') OR (event_type = 'run.updated' AND json_extract(payload_json, '$$.status') = 'running'))"
     let bare = "json_remove(json_set(payload_json, '$$.title', '$PURGED'), '$$.guestShare')"
@@ -649,14 +713,14 @@ pub fn purge_thread(db: sqlite.Db, id: str) needs { sqlite.Raw } fails { ReadErr
           payload_json = (SELECT $bare FROM orchestration_v2_projection_threads WHERE thread_id = ?1)
         WHERE sequence = (SELECT MAX(sequence) FROM orchestration_events WHERE $mine) AND NOT $kept
         """, me)?
-    for table in ["orchestration_v2_turn_item_positions", "orchestration_v2_projection_turn_items", "orchestration_v2_projection_messages",
-        "orchestration_v2_projection_nodes", "orchestration_v2_projection_runs", "orchestration_v2_projection_subagents",
-        "orchestration_v2_projection_context_handoffs", "orchestration_v2_projection_runtime_requests", "orchestration_v2_projection_plans",
-        "mcp_app_model_context", "projection_thread_messages"] {
+    for table in CONTENT {
         let _ = rows(db, "DELETE FROM $table WHERE thread_id = ?1", me)?
     }
     let _ = rows(db, "DELETE FROM orchestration_events WHERE $mine AND NOT $kept", me)?
-    let _ = rows(db, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled') AND effect_type <> 'thread-content.purge'", me)?
+    // The request for this purge is noted as done already, and the official server keeps it.
+    let but = if sweeping { "" } else { " AND effect_type <> 'thread-content.purge'" }
+    let _ = rows(db, "DELETE FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND status IN ('succeeded', 'cancelled')$but", me)?
+    let _ = rows(db, "DELETE FROM orchestration_v2_projection_metadata WHERE projection_name = '$EXPIRED' || ?1", me)?
     let _ = rows(db, """
         UPDATE orchestration_v2_effect_outbox SET last_error = NULL, payload_json = CASE
             WHEN json_type(payload_json, '$$.title') = 'text' THEN json_set(payload_json, '$$.title', '$PURGED')

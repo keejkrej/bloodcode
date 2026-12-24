@@ -7,12 +7,12 @@ import { join } from "node:path"
 const MAC = process.platform === "darwin"
 const CHROME = process.env.CHROME ?? (MAC ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome")
 
-export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
+export async function open({ width = 1280, height = 860, scale = 2, args = [] } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "t3-web-chrome-"))
   const chrome = spawn(CHROME, [
     "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--use-mock-keychain", "--mute-audio", "--disable-background-networking", "--disable-component-update", "--disable-sync",
-    `--window-size=${width},${height}`, "about:blank",
+    `--window-size=${width},${height}`, ...args, "about:blank",
   ], { stdio: ["ignore", "ignore", "pipe"] })
   const gone = new Promise((r) => chrome.on("exit", r)), end = () => chrome.kill()
   process.on("exit", end)
@@ -26,12 +26,19 @@ export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
     const ws = new WebSocket(url)
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no })
     let n = 0
-    const waiting = new Map(), errors = [], requests = []
-    const raw = (method, params = {}, sessionId) => new Promise((ok, no) => { const id = ++n; waiting.set(id, [ok, no]); ws.send(JSON.stringify({ id, method, params, sessionId })) })
+    const waiting = new Map(), errors = [], requests = [], heard = []
+    const raw = (method, params = {}, sessionId) => new Promise((ok, no) => {
+      const id = ++n
+      // An answer can get lost, and a check must end all the same.
+      const late = setTimeout(() => { waiting.delete(id); no(new Error(`Chrome did not answer ${method} ${JSON.stringify(params).slice(0, 200)}`)) }, 30000)
+      waiting.set(id, [(r) => { clearTimeout(late); ok(r) }, (e) => { clearTimeout(late); no(e) }])
+      ws.send(JSON.stringify({ id, method, params, sessionId }))
+    })
     ws.onmessage = (m) => {
       const j = JSON.parse(m.data)
-      if (j.id) { const w = waiting.get(j.id); waiting.delete(j.id); if (j.error) w[1](new Error(j.error.message)); else w[0](j.result); return }
+      if (j.id) { const w = waiting.get(j.id); waiting.delete(j.id); if (!w) return; if (j.error) w[1](new Error(j.error.message)); else w[0](j.result); return }
       const p = j.params
+      for (const [what, f] of heard) if (what === j.method) f(p)
       if (j.method === "Network.requestWillBeSent") requests.push(p.request.url)
       if (j.method === "Network.webSocketCreated") requests.push(p.url)
       if (j.method === "Runtime.exceptionThrown") errors.push(p.exceptionDetails.exception?.description ?? p.exceptionDetails.text)
@@ -64,6 +71,7 @@ export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
     }
     return {
       cdp, js, mouse, key, size, errors, requests, close,
+      on: (what, f) => heard.push([what, f]),
       go: (url) => cdp("Page.navigate", { url }),
       type: (text) => cdp("Input.insertText", { text }),
       wheel: (x, y, deltaY) => cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }),
