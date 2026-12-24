@@ -139,7 +139,7 @@ if (client !== beside) {
   fs.writeFileSync(path.join(client, "index.html"), "<!doctype html><title>stand-in client</title>");
   console.log(`     no web client in ${beside}: a page stands in for it`);
 }
-process.env.T3CODE_CLIENT_DIR = client;
+process.env.BLOODCODE_CLIENT_DIR = process.env.T3CODE_CLIENT_DIR = client;
 
 // The program itself
 const hidden = { encoding: "utf8", windowsHide: true };
@@ -242,7 +242,7 @@ check("a second server on the same home is refused", second.status === 78, { sta
 await server.stop("TERM");
 
 // On Windows whatever a shell started counts as running in it, and the check's PowerShell starts the real one.
-if (windows) process.env.T3CODE_TERMINAL_SHELL = "cmd";
+if (windows) process.env.BLOODCODE_TERMINAL_SHELL = process.env.T3CODE_TERMINAL_SHELL = "cmd";
 server = await startServer(binary, port, place);
 const kept = await thread(server);
 check("after a restart the conversation is still there", kept?.runs?.[0]?.status === "completed" && kept.turnItems.some((i) => i.text === said), { status: kept?.runs?.[0]?.status, items: kept?.turnItems?.map((i) => [i.type, i.text]), said });
@@ -269,7 +269,7 @@ if (!services) console.log("     the service was left out");
 if (linux && services) await service();
 if (windows && services) {
   // The name of a check's task for a home that is not a check's: it stops before it asks the Task Scheduler.
-  const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000, env: { ...process.env, T3CODE_CHECK_TASK: "0123456789ab" } });
+  const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000, env: { ...process.env, T3CODE_CHECK_TASK: "0123456789ab", BLOODCODE_CHECK_TASK: "0123456789ab" } });
   check("a service under a check's name is refused outside a check", asked.status === 1 && asked.stderr.includes("is not a check's"), asked.stderr || asked.stdout);
 }
 if (!linux && services) {
@@ -301,27 +301,27 @@ async function service() {
     fs.writeFileSync(path.join(bin, name), `#!/bin/sh\necho "${name} $*" >> '${asked}'\n${say}\n`, { mode: 0o755 });
   }
   const env = {
-    PATH: bin, HOME: user, XDG_CONFIG_HOME: configHome, XDG_RUNTIME_DIR: nowhere, T3CODE_HOME: base, T3CODE_CLIENT_DIR: client, T3CODE_NO_BROWSER: "1",
+    PATH: bin, HOME: user, XDG_CONFIG_HOME: configHome, XDG_RUNTIME_DIR: nowhere, T3CODE_HOME: base, BLOODCODE_HOME: base, T3CODE_CLIENT_DIR: client, BLOODCODE_CLIENT_DIR: client, T3CODE_NO_BROWSER: "1", BLOODCODE_NO_BROWSER: "1",
     DBUS_SESSION_BUS_ADDRESS: `unix:path=${nowhere}/bus`, DBUS_SYSTEM_BUS_ADDRESS: `unix:path=${nowhere}/system`,
   };
   const t3 = (...args) => spawnSync(binary, args, { env, cwd: root, encoding: "utf8", timeout: 60000 });
   const made = t3("service", "install", "--base-dir", base);
-  const unit = path.join(configHome, "systemd/user/t3code.service");
+  const unit = path.join(configHome, "systemd/user/bloodcode.service");
   const text = fs.existsSync(unit) ? fs.readFileSync(unit, "utf8") : "";
   const log = fs.existsSync(asked) ? fs.readFileSync(asked, "utf8") : "";
   check("rehearsed: the service's unit is written", made.status === 0 && text.includes("__service-launcher"), { status: made.status, said: made.stderr + made.stdout, log });
-  check("rehearsed: systemd would be told to load, enable and start it", ["daemon-reload", "enable t3code.service", "restart t3code.service"].every((what) => log.includes(`systemctl --user ${what}`)), log);
+  check("rehearsed: systemd would be told to load, enable and start it", ["daemon-reload", "enable bloodcode.service", "restart bloodcode.service"].every((what) => log.includes(`systemctl --user ${what}`)), log);
   const analyze = ["/usr/bin/systemd-analyze", "/bin/systemd-analyze"].find((f) => fs.existsSync(f));
   if (text && analyze) {
     // Only reads the file. `--man=no` keeps it from looking for manual pages.
     const seen = spawnSync(analyze, ["--user", "--man=no", "verify", unit], { env: { ...env, PATH: "/usr/bin:/bin" }, encoding: "utf8", timeout: 20000 });
-    const about = seen.stderr.split("\n").filter((line) => line.includes("t3code.service"));
+    const about = seen.stderr.split("\n").filter((line) => line.includes("bloodcode.service"));
     check("this machine's systemd-analyze finds nothing wrong with the unit", about.length === 0, about);
   } else console.log("     no systemd-analyze here: the unit was not checked");
   if (!text) return;
 
   // What the unit starts, started by hand.
-  fs.appendFileSync(path.join(base, "service.env"), `\nT3CODE_PORT=${port}\nT3CODE_HOST=127.0.0.1\n`);
+  fs.appendFileSync(path.join(base, "service.env"), `\nBLOODCODE_PORT=${port}\nBLOODCODE_HOST=127.0.0.1\n`);
   const entry = text.match(/^ExecStart=(?:"([^"]+)"|(\S+)) __service-launcher$/m);
   const child = spawn(entry?.[1] ?? entry?.[2] ?? binary, ["__service-launcher"], { env: { ...env, PATH: `${bin}:${keep.PATH}` }, cwd: user, stdio: ["ignore", "pipe", "pipe"] });
   process.once("exit", () => child.kill("SIGTERM"));

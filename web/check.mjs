@@ -19,7 +19,7 @@ writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
   providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: agent } } },
   ...own.settings,
 }))
-const env = { ...(own.env ?? process.env), T3CODE_CLIENT_DIR: client }
+const env = { ...(own.env ?? process.env), T3CODE_CLIENT_DIR: client, BLOODCODE_CLIENT_DIR: client }
 
 let server = null, away = false
 // Also when this process ends in the middle, as when nobody reads its output any more.

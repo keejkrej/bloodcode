@@ -49,7 +49,7 @@ if (client !== beside) {
   fs.mkdirSync(client);
   fs.writeFileSync(path.join(client, "index.html"), "<!doctype html><title>stand-in client</title>");
 }
-env.T3CODE_CLIENT_DIR = client;
+env.BLOODCODE_CLIENT_DIR = env.T3CODE_CLIENT_DIR = client;
 
 /** A T3 home whose service listens on this port only and starts no agent. */
 function makeHome(name) {
@@ -59,7 +59,7 @@ function makeHome(name) {
   const off = (driver) => ({ driver, enabled: false });
   fs.writeFileSync(path.join(state, "settings.json"), JSON.stringify({ providerInstances: { codex: off("codex"), claudeAgent: off("claudeAgent") } }));
   // With the mark that Windows' own editors put first.
-  fs.writeFileSync(path.join(home, "service.env"), `\ufeffT3CODE_PORT=${port}\r\nT3CODE_HOST=127.0.0.1\r\n`);
+  fs.writeFileSync(path.join(home, "service.env"), `\ufeffBLOODCODE_PORT=${port}\r\nBLOODCODE_HOST=127.0.0.1\r\n`);
   return { home, runtime: path.join(home, "runtime"), log: path.join(state, "logs", "boot-service.log") };
 }
 const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
@@ -143,7 +143,7 @@ async function asTask() {
     const said = spawnSync(binary, [...args, "--base-dir", at.home], { ...hidden, env: { ...env, ...more } });
     return { status: said.status, said: `${said.stdout}${said.stderr}` };
   };
-  const on = { T3CODE_CHECK_TASK: id };
+  const on = { T3CODE_CHECK_TASK: id, BLOODCODE_CHECK_TASK: id };
   const mark = path.join(at.home, "check-task");
 
   const unmarked = t3(on, "service", "install");

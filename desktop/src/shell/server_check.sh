@@ -5,10 +5,10 @@
 [ -n "${T3_STRICT:-}" ] || exec sh "$(dirname "$0")/strict.sh" "$0" "$@"
 set -eu
 APP=$1; T3=$2; PORT=$3; mkdir -p "$4"; OUT=$(cd "$4" && pwd)
-HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-window
+HOME_DIR=${BLOODCODE_HOME:?source tools/dev-env.sh first}-window
 if [ "$T3" = "-" ]; then set --; else set -- --t3 "$T3"; fi
 RPC=$(cd "$(dirname "$0")/../../../tools" && pwd)/rpc.mjs
-case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-window|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
+case "$HOME_DIR" in "$HOME/.t3"*|"$HOME/.bloodcode"*|*/.t3-window|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 rm -rf "$HOME_DIR"; mkdir -p "$HOME_DIR" "$OUT/project"
 printf 'one\ntwo\n' > "$OUT/project/hello.txt"; printf 'a\000b' > "$OUT/project/data.bin"
 "$APP" --base-dir "$HOME_DIR" "$@" --port "$PORT" --server-test "$OUT" --project "$OUT/project" & P=$!

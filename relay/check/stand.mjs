@@ -195,7 +195,7 @@ export async function server(program, home, { client, settings } = {}) {
   const port = await freePort();
   fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
   if (settings) fs.writeFileSync(path.join(home, "userdata", "settings.json"), JSON.stringify(settings));
-  const child = start(program, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser"], { T3CODE_HOME: home, ...(client && { T3CODE_CLIENT_DIR: client }) });
+  const child = start(program, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser"], { T3CODE_HOME: home, BLOODCODE_HOME: home, ...(client && { T3CODE_CLIENT_DIR: client, BLOODCODE_CLIENT_DIR: client }) });
   if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(() => true, () => false), 40000))) throw new Error(`the t3 server did not start: ${child.said}`);
   return { child, port, home };
 }
