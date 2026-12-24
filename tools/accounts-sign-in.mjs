@@ -12,7 +12,7 @@ export async function signIn({ server, providers, noted, say, said, mail, HOMES,
   const why = (exit) => exit.cause?.[0]?.error?.detail;
   const others = async (id) => Object.entries(await providers()).filter(([k]) => k !== id && mail[k]).every(([k, p]) => p.auth.email === mail[k]);
   const all = await providers();
-  check("both providers offer to sign in", all.codex_2.setup.canAuthenticate && all.claudeAgent.setup.canAuthenticate && !all.codex.setup.canInstall);
+  check("both providers offer to sign in", all.codex_2.setup.canAuthenticate && all.claudeAgent.setup.canAuthenticate && all.codex.setup.canInstall);
 
   // ---- Codex
   const two = watch("codex_2");
