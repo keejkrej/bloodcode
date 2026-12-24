@@ -36,9 +36,12 @@ request still matches before it answers.
 ### Build
 
 The test APK targets 64-bit ARM, Android 9 or later. The build uses the installed Android
-SDK platform 36, Build Tools 36.0.0, NDK 29 and Java 21. `ANDROID_HOME`, `ANDROID_NDK_HOME`,
-`ANDROID_BUILD_TOOLS` and `JAVA_HOME` can select local installations. No Gradle download
-is needed. From the repository root, replace the example with the relay's HTTPS origin.
+SDK platform 36, Build Tools 36.0.0, NDK 29 and Java 21. It looks for the SDK in the standard
+user folder on macOS and Linux, and for a JDK on PATH or in a registered or Homebrew
+installation on macOS. Set `ANDROID_HOME`, `ANDROID_NDK_HOME`, `ANDROID_BUILD_TOOLS` or
+`JAVA_HOME` to choose other installations. There is no Gradle download. A source archive
+defaults to version code 1. Set `BLOODCODE_VERSION_CODE` for an update without Git history.
+From the repository root, replace the example with the relay's HTTPS origin.
 
 ```sh
 . tools/dev-env.sh m1
