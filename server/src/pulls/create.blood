@@ -1,0 +1,283 @@
+/// Opens a pull request for the branch that is checked out in a folder. [[Pulls.plan]] only reads,
+/// and [[Pulls.open]] orders it from GitHub exactly once: nothing here tries a second time.
+namespace t3.pulls
+
+/// Where a branch was just pushed to, when that is not the remote it tracks.
+pub struct Sent { pub remote: str, pub name: str }
+
+/// A pull request that was opened, or was already open.
+@derive(Eq, Show)
+pub struct Opened { pub created: bool, pub number: i64, pub url: str, pub base: str, pub head: str, pub title: str, pub draft: Option<bool> = .None }
+
+/// The `pr` part of a git action's result, and what [[Pulls.create_pull_request]] answers.
+pub fn Opened.json(x: Opened) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("status", if x.created { "created" } else { "opened_existing" })
+    if x.number > 0 { o.text("url", x.url); o.int("number", x.number) }
+    o.text("baseBranch", x.base)
+    o.text("headBranch", x.head)
+    o.text("title", x.title)
+    if x.draft is .Some(d) { o.flag("isDraft", d) }
+    o.done()
+}
+
+/// What a new pull request will be made of. With `found` there is one already.
+pub struct Plan {
+    pub found: Option<Opened> = .None
+    pub cwd: str
+    pub branch: str
+    head: Head
+    pub base: str
+    /// What git compares the branch with to describe it.
+    pub range: str
+}
+
+/// `GitManagerError` with the reason that analytics and agents tell failures apart by.
+pub fn git_error(op: str, cwd: str, why: str, detail: str) -> t3.vcs.Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "GitManagerError")
+    o.text("operation", op)
+    o.text("cwd", cwd)
+    if !why.is_empty() { o.text("reason", why) }
+    o.text("detail", detail)
+    t3.vcs.Refused { json: o.done(), message: "Git manager failed in $op: $detail" }
+}
+
+/// `SourceControlProviderError` of GitHub, or of no known host.
+pub fn host_error(kind: str, op: str, cwd: str, reference: str, detail: str) -> t3.vcs.Refused {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "SourceControlProviderError")
+    o.text("provider", kind)
+    o.text("operation", op)
+    o.text("cwd", cwd)
+    if !reference.is_empty() { o.text("reference", reference) }
+    o.text("detail", detail)
+    t3.vcs.Refused { json: o.done(), message: "Source control provider $kind failed in $op: $detail" }
+}
+
+fn not_github(op: str, cwd: str) -> t3.vcs.Refused { host_error("unknown", op, cwd, "", "This folder has no repository on GitHub. Pull requests of other hosts are not supported yet.") }
+
+/// The branch as GitHub knows it once it is pushed.
+fn Pulls.head_for(p: Pulls, cwd: str, branch: str, sent: Option<Sent>) -> Option<Head> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let h = p.heads_of(cwd, [branch.clone()], true)[0].clone() ?? return .None
+    if sent is .Some(s) {
+        h.name = s.name.clone()
+        h.published = true
+        if p.tree(cwd, false) is .Some(t) { h.from = t.repository(s.remote) }
+    }
+    .Some(h)
+}
+
+fn Head.crosses(h: Head) -> bool { !h.from.is_empty() && !same_word(h.from, h.base) }
+
+/// The open pull request of a branch, into `base` if one is named. Asks GitHub now, and fails when it
+/// cannot say, since a guess could open a second one.
+fn Pulls.open_one(p: Pulls, h: Head, base: Option<str>) -> Option<Found> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let pair = std.text.splitn(h.base, "/", 2)
+    let v = p.gh.query("PullRequestsByHead", "{\"owner\":${t3.provider.js.q(pair[0])},\"name\":${t3.provider.js.q(pair[1])},\"head\":${t3.provider.js.q(h.name)},\"states\":[\"OPEN\"],\"first\":20}", true)?
+    let all = t3.provider.js.items(js_at(v, ["repository", "pullRequests", "nodes"])).filter({ pr => if base is .Some(b) { t3.provider.js.text(pr, "baseRefName") == b } else { true } })
+    let found = h.choose(all)
+    if base is .None { p.keep_found(h, .Some(found.clone())) }
+    found
+}
+
+/// The branch that a pull request goes into, and what to compare with: what the branch was made from,
+/// else what it follows, else the repository's default branch.
+fn Pulls.base_for(p: Pulls, cwd: str, branch: str, h: Head) -> (str, str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let g = p.git
+    let t = p.tree(cwd, false) ?? return ("main", "main")
+    for key in ["t3-merge-base-ref", "t3-merge-base", "gh-merge-base"] {
+        let set = t.setting("branch.$branch.$key")
+        if !set.is_empty() { if t3.vcs.branch_base(g, cwd, set) is .Some((name, full)) { return (name.clone(), if key == "t3-merge-base-ref" || set.starts_with("refs/") { full } else { name }) } }
+    }
+    let merge = t.setting("branch.$branch.merge")
+    if merge.starts_with("refs/heads/") && !h.crosses() {
+        let follows = merge["refs/heads/".len()..merge.len()].clone()
+        if follows != branch && follows != h.name { return (follows.clone(), follows) }
+    }
+    if (try p.gh.read_json("repos/${h.base}", true)).ok() is .Some(repo) { if t3.provider.js.word(repo, "default_branch") is .Some(d) { return (d.clone(), d) } }
+    let d = t.default ?? "main"
+    (d.clone(), d)
+}
+
+/// The commit range's start: the remote's copy of the base, which is newer than a local one.
+fn Pulls.range_from(p: Pulls, cwd: str, base: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    if base.starts_with("refs/") { return base.clone() }
+    if t3.vcs.primary_remote(t3.vcs.remote_names(p.git, cwd)) is .Some(r) { if t3.vcs.ref_exists(p.git, cwd, "refs/remotes/$r/$base") { return "refs/remotes/$r/$base" } }
+    base.clone()
+}
+
+/// Refuses a branch that is the base itself, before anything is committed or pushed to it.
+pub fn Pulls.check_head(p: Pulls, op: str, cwd: str, branch: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    let to = p.git.push_target(cwd, branch) ?? return
+    let h = p.head_for(cwd, branch, .Some(Sent { remote: to.remote.clone(), name: to.name.clone() })) ?? fail not_github("createChangeRequest", cwd)
+    if h.crosses() { return }
+    let (base, _) = p.base_for(cwd, branch, h)
+    if base != to.name { return }
+    match (try p.open_one(h, .None)) {
+        .Ok(.Some(_)) => {}
+        .Ok(.None) => fail git_error(op, cwd, "head-is-base", "$base is the base branch. Check out a feature branch to create a PR.")
+        .Err(t) => fail host_error("github", "listChangeRequests", cwd, branch, t.message)
+    }
+}
+
+/// Finds out what a pull request of this folder's branch would be. `expected` is the branch that has
+/// to be checked out, `sent` where it was just pushed to.
+pub fn Pulls.plan(p: Pulls, op: str, cwd: str, expected: Option<str>, sent: Option<Sent>, just_pushed: bool, base: Option<str>) -> Plan needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    let state = p.git.remote_state(cwd)
+    if expected is .Some(e) { if (state.branch ?? "") != e { fail git_error("createPullRequest", cwd, "head-moved", "$e is no longer checked out at $cwd. No pull request was opened. Try again.") } }
+    let branch = state.branch.clone() ?? fail git_error(op, cwd, "detached-head", "Cannot create a pull request from detached HEAD.")
+    let goes: Option<Sent> = sent.clone()
+    if state.upstream is .None { goes = .Some(p.verify_head(op, cwd, branch, sent)?) }
+    let h = p.head_for(cwd, branch, goes) ?? fail not_github("createChangeRequest", cwd)
+    let found = match (try p.open_one(h, base)) { .Ok(f) => f, .Err(t) => fail host_error("github", "listChangeRequests", cwd, branch, t.message) }
+    if found is .Some(f) { return Plan { found: .Some(Opened { created: false, number: f.number, url: f.url.clone(), base: f.base.clone(), head: f.head.clone(), title: f.title.clone() }), cwd: cwd.clone(), branch, base: f.base.clone(), range: "", head: h } }
+    // A pull request opened from the remote branch would leave these out.
+    if state.upstream is .Some(_) && !just_pushed && state.ahead > 0 {
+        fail git_error(op, cwd, "unpushed-commits", "The branch has ${state.ahead} unpushed commit${if state.ahead == 1 { "" } else { "s" }}. Push before opening the PR.")
+    }
+    let (name, compare) = if base is .Some(b) { (b.clone(), b.clone()) } else { p.base_for(cwd, branch, h) }
+    if name == h.name && !h.crosses() { fail git_error(op, cwd, "head-is-base", "$name is the base branch. Check out a feature branch to create a PR.") }
+    let range = p.range_from(cwd, compare)
+    Plan { cwd: cwd.clone(), branch, base: name, range, head: h }
+}
+
+/// Asks the remote itself whether it has this branch's commits, for a branch that follows nothing.
+fn Pulls.verify_head(p: Pulls, op: str, cwd: str, branch: str, sent: Option<Sent>) -> Sent needs { std.sys.Process, std.sys.Fs } fails { t3.vcs.Refused } {
+    let g = p.git
+    let target: Option<Sent> = if sent is .Some(s) { .Some(s.clone()) } else if g.push_target(cwd, branch) is .Some(t) { .Some(Sent { remote: t.remote.clone(), name: t.name.clone() }) } else { .None }
+    let none = git_error(op, cwd, "not-pushed", "Current branch has not been pushed. Push before creating a PR.")
+    let to = target ?? fail none
+    let full = "refs/heads/${to.name}"
+    let own = g.word(cwd, ["rev-parse", "--verify", "refs/heads/$branch^{commit}"]) ?? fail none
+    let r = g.run(t3.vcs.Ask { op: "GitManager.verifyPublishedPrHead", cwd: cwd.clone(), args: ["ls-remote", "--refs", "--exit-code", "--", to.remote.clone(), full.clone()], seconds: 20 })
+    if r.code != 0 && r.code != 2 { fail git_error(op, cwd, "", "Could not verify the remote branch for the pull request.") }
+    for line in r.out.split("\n") {
+        let pair = line.split("\t")
+        // Git also lists refs that only end like this one.
+        if pair.len() < 2 || pair[1] != full { continue }
+        if pair[0] == own { return to }
+        fail git_error(op, cwd, "unpushed-commits", "The remote branch points to a different commit. Push before opening the pull request.")
+    }
+    fail none
+}
+
+/// Opens it. When the answer cannot be read the pull request may exist all the same, so it is looked
+/// for and never ordered again.
+pub fn Pulls.open(p: Pulls, plan: Plan, title: str, body: str, draft: bool, out: std.sync.Sink<t3.core.Frame>) -> Opened needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { t3.vcs.Refused } {
+    let h = plan.head
+    let name = if h.crosses() { "${std.text.split(h.from, "/")[0]}:${h.name}" } else { h.name.clone() }
+    let o = t3.provider.js.Obj.new()
+    o.text("base", plan.base)
+    o.text("head", name)
+    o.text("title", title)
+    o.text("body", body)
+    o.flag("maintainer_can_modify", true)
+    if draft { o.flag("draft", true) }
+    let answer = match (try p.gh.rest("POST", "repos/${h.base}/pulls", .Some(o.done()), "application/vnd.github+json", true)) {
+        .Ok(a) => a
+        .Err(t) => { p.branch_changed(plan.cwd); fail host_error("github", "createChangeRequest", plan.cwd, name, t.message) }
+    }
+    p.branch_changed(plan.cwd)
+    let v = t3.provider.js.parse(answer.body) ?? .Null
+    let number = number_at(v)
+    if number <= 0 {
+        if (try p.open_one(h, .Some(plan.base.clone()))).ok() is .Some(.Some(f)) { return Opened { created: true, number: f.number, url: f.url.clone(), base: f.base.clone(), head: f.head.clone(), title: f.title.clone(), draft: .Some(f.draft) } }
+        return Opened { created: true, number: 0, url: "", base: plan.base.clone(), head: h.name.clone(), title: title.clone() }
+    }
+    p.announce("", "mutation", out)
+    Opened {
+        created: true, number, url: t3.provider.js.text(v, "html_url"), title: t3.provider.js.text(v, "title"), draft: .Some(t3.provider.js.flag(v, "draft"))
+        base: t3.provider.js.text(t3.provider.js.sub(v, "base"), "ref"), head: t3.provider.js.text(t3.provider.js.sub(v, "head"), "ref")
+    }
+}
+
+/// Links it to the thread that made it. The pull request is open either way.
+pub fn Pulls.link_opened(p: Pulls, thread: str, id: str, x: Opened) {
+    if thread.is_empty() || p.door is .None { return }
+    let (repository, number) = parse_pull_url(x.url) ?? return
+    let o = t3.provider.js.Obj.new()
+    o.text("type", "thread.pull-request.link")
+    o.text("commandId", "server:pr-opened-link:$thread:$id")
+    o.text("threadId", thread)
+    o.text("host", "github.com")
+    o.text("repository", repository)
+    o.int("number", number)
+    o.text("url", x.url)
+    o.text("source", "created")
+    if p.door is .Some(d) { let _ = d.ask("orchestration.dispatchCommand", o.done()) }
+}
+
+// The thread that made a change, for whoever describes it.
+
+const DIGEST_MOST: u64 = 16_000
+const DIGEST_EACH: u64 = 2_000
+
+/// What was said in a thread, newest first where there is no room for all, and the models that
+/// worked in it with the accounts they ran on. Empty when it cannot be read.
+pub fn Pulls.thread_story(p: Pulls, thread: str) -> (str, Vec<(str, str)>) needs { sqlite.Raw } {
+    let nobody: Vec<(str, str)> = []
+    if thread.is_empty() { return ("", nobody) }
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return ("", nobody)
+    defer sqlite.Db.close(move db)
+    let rows = (try db.query("""
+        SELECT role, COALESCE(json_extract(payload_json, '$$.text'), '') FROM orchestration_v2_projection_messages m
+        WHERE thread_id = ?1 AND role IN ('user', 'assistant') AND NOT streaming
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs r WHERE r.run_id = m.run_id AND r.status = 'rolled_back')
+        ORDER BY created_at DESC, message_id DESC LIMIT 400
+        """, [.Text(thread.clone())])).ok() ?? return ("", nobody)
+    let parts: Vec<str> = []
+    let used = 0u64
+    let whole = true
+    for r in rows {
+        let text = r[1].text().trim().clone()
+        if text.is_empty() { continue }
+        let part = "${if r[0].text() == "user" { "USER" } else { "ASSISTANT" }}:\n${t3.provider.middle_cut(text, DIGEST_EACH)}"
+        if used + part.len() + 2 > DIGEST_MOST { whole = false; break }
+        used += part.len() + 2
+        parts.push(part)
+    }
+    parts.reverse()
+    let story = if parts.is_empty() { "" } else { "Digest of the thread that made this change, oldest first.${if whole { "" } else { " Earlier messages are left out." }}\n\n${std.text.join(parts, "\n\n")}" }
+    let models = (try db.query("""
+        SELECT DISTINCT json_extract(payload_json, '$$.modelSelection.model'), json_extract(payload_json, '$$.modelSelection.instanceId') FROM orchestration_v2_projection_runs
+        WHERE thread_id = ?1 AND status <> 'rolled_back' AND json_extract(payload_json, '$$.startedAt') IS NOT NULL
+        """, [.Text(thread.clone())])).ok()
+    let by: Vec<(str, str)> = []
+    if models is .Some(all) { for m in all { if !(m[0] is .Null) { by.push((m[0].text(), m[1].text())) } } }
+    (story, by)
+}
+
+/// The repository's form for descriptions, as it is on the base branch.
+pub fn template_of(g: t3.vcs.Git, cwd: str, tree: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(t3.vcs.Ask { op: "gitHubChangeRequestTemplate.listTemplates", cwd: cwd.clone(), args: ["ls-tree", "-r", "-z", "--full-tree", tree.clone(), "--", ".github", "docs", "pull_request_template.md", "PULL_REQUEST_TEMPLATE.md", "pull_request_template.txt", "PULL_REQUEST_TEMPLATE.txt", "pull_request_template", "PULL_REQUEST_TEMPLATE"], limit: 1_000_000 })
+    if !r.ok() || r.cut { return "" }
+    let blobs: Vec<(str, str)> = []
+    for record in r.out.split("\0") {
+        let pair = std.text.splitn(record, "\t", 2)
+        let about = pair[0].split(" ")
+        // Only plain files: a link would name another one.
+        if pair.len() == 2 && about.len() == 3 && about[1] == "blob" && about[0].starts_with("100") { blobs.push((std.text.ascii_lower_str(pair[1].clone()), about[2].clone())) }
+    }
+    for wanted in [".github/pull_request_template.md", ".github/pull_request_template.txt", "pull_request_template.md", "pull_request_template.txt", "docs/pull_request_template.md", "docs/pull_request_template.txt"] {
+        for (path, id) in blobs { if path == wanted { let text = blob_text(g, cwd, id); if !text.is_empty() { return text } } }
+    }
+    for folder in [".github/pull_request_template/", "pull_request_template/", "docs/pull_request_template/"] {
+        let some: Vec<str> = []
+        for (path, id) in blobs {
+            if !path.starts_with(folder) || !(path.ends_with(".md") || path.ends_with(".txt")) || path[folder.len()..path.len()].contains("/") { continue }
+            let text = blob_text(g, cwd, id)
+            if !text.is_empty() { some.push(text) }
+        }
+        // Several forms leave open which one is meant.
+        if some.len() == 1 { return some[0].clone() }
+        if some.len() > 1 { return "" }
+    }
+    ""
+}
+
+fn blob_text(g: t3.vcs.Git, cwd: str, id: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(t3.vcs.Ask { op: "gitHubChangeRequestTemplate.readTemplateBlob", cwd: cwd.clone(), args: ["cat-file", "blob", id.clone()], limit: 8_000 })
+    let text = r.out.trim().clone()
+    if r.cut && !text.is_empty() { "$text\n\n[truncated]" } else if r.ok() { text } else { "" }
+}

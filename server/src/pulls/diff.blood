@@ -1,0 +1,249 @@
+/// The changes of a pull request as a patch, whole or a page of files at a time.
+namespace t3.pulls
+
+const FILES_PER_PAGE: u64 = 30
+const DIFF_BYTES: u64 = 8_388_608
+const FILE_DIFF_BYTES: u64 = 33_554_432
+const FILE_BYTES: u64 = 1_048_576
+const LINE_LENGTH: u64 = 1000
+const VIEWED_PAGES: i64 = 5
+const DIFF_FORM: str = "application/vnd.github.diff"
+
+fn is_commit(s: str) -> bool {
+    if s.len() < 7 || s.len() > 64 { return false }
+    for c in s.chars() { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) { return false } }
+    true
+}
+
+/// A path as Git writes it in a patch: in quotes when it holds a quote, a backslash or a control character.
+fn patch_path(path: str) -> str {
+    let out = ""
+    let odd = false
+    for c in path.chars() {
+        if c == 34 { out.push("\\\""); odd = true } else if c == 92 { out.push("\\\\"); odd = true } else if c == 9 { out.push("\\t"); odd = true } else if c == 10 { out.push("\\n"); odd = true } else if c == 13 { out.push("\\r"); odd = true } else if c < 32 || c == 127 { out.push("\\${c / 64}${c / 8 % 8}${c % 8}"); odd = true } else { out.push_char(c) }
+    }
+    if odd { "\"$out\"" } else { path.clone() }
+}
+
+struct Omitted { path: str, additions: i64, deletions: i64 }
+
+/// GitHub's list of files with their hunks, written as one patch. A file without hunks is named in
+/// `omitted` when it did change.
+fn files_patch(files: Vec<std.json.Value>) -> (str, Vec<Omitted>) {
+    let out = ""
+    let omitted: Vec<Omitted> = []
+    for f in files {
+        let path = t3.provider.js.text(f, "filename")
+        if path.is_empty() { continue }
+        let hunks = t3.provider.js.text(f, "patch")
+        let status = std.text.ascii_lower_str(t3.provider.js.text(f, "status").trim().clone())
+        let additions = t3.provider.js.int(f, "additions") ?? 0
+        let deletions = t3.provider.js.int(f, "deletions") ?? 0
+        if hunks.is_empty() && (additions + deletions > 0 || status == "modified") { omitted.push(Omitted { path: path.clone(), additions, deletions }) }
+        let before = if status == "renamed" { t3.provider.js.text(f, "previous_filename") } else { "" }
+        if before.is_empty() { before = path.clone() }
+        let a = patch_path("a/$before")
+        let b = patch_path("b/$path")
+        out.push("diff --git $a $b\n")
+        if status == "added" { out.push("new file mode 100644\n") }
+        if status == "removed" { out.push("deleted file mode 100644\n") }
+        if status == "renamed" {
+            out.push("similarity index ${if !hunks.is_empty() || additions + deletions > 0 { "0" } else { "100" }}%\nrename from ${patch_path(before)}\nrename to ${patch_path(path)}\n")
+        }
+        out.push("--- ${if status == "added" { "/dev/null" } else { a }}\n+++ ${if status == "removed" { "/dev/null" } else { b }}\n")
+        if !hunks.is_empty() {
+            out.push(hunks)
+            if !hunks.ends_with("\n") { out.push("\n") }
+        }
+    }
+    (out, omitted)
+}
+
+fn slice_json(patch: str, cut: bool, next: Option<str>, omitted: Vec<Omitted>, readable: bool) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("patch", patch)
+    o.flag("truncated", cut)
+    o.raw("nextCursor", or_null_word(next))
+    if !omitted.is_empty() { o.raw("omittedFileStats", t3.provider.js.array(omitted.map({ f => "{\"path\":${t3.provider.js.q(f.path)},\"additions\":${f.additions},\"deletions\":${f.deletions}}" }))) }
+    if readable { o.flag("withheldFilesReadable", true) }
+    o.done()
+}
+
+fn Gh.files_page(g: Gh, p: Place, number: i64, commit: Option<str>, page: i64, readable: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let at = if commit is .Some(c) { "commits/$c" } else { "pulls/$number/files" }
+    let v = g.read_json("repos/${p.repository}/$at?per_page=$FILES_PER_PAGE&page=$page", true)?
+    let files = if commit is .Some(_) { t3.provider.js.list(v, "files") } else { t3.provider.js.items(v) }
+    let (patch, omitted) = files_patch(files)
+    slice_json(patch, !omitted.is_empty(), if files.len() >= FILES_PER_PAGE { .Some("${page + 1}") } else { .None }, omitted, readable)
+}
+
+/// The path that a section's header names, without its `b/`: the new name, or the old one of a deleted file.
+fn section_names(header: str, path: str) -> bool {
+    let b = patch_path("b/$path")
+    let a = patch_path("a/$path")
+    let old = false
+    let new = ""
+    for raw in header.lines() {
+        let line = raw.trim_end().clone()
+        if line == "--- $a" { old = true }
+        if line.starts_with("+++ ") { new = line[4..line.len()].clone() }
+        if line.starts_with("rename to ") { return line[10..line.len()] == patch_path(path) }
+    }
+    if new.is_empty() { return header.starts_with("diff --git $a $b\n") }
+    if new == "/dev/null" { old } else { new == b }
+}
+
+/// The part of a patch about one file.
+fn file_section(patch: str, path: str) -> Option<str> {
+    let rest = patch.clone()
+    if !rest.starts_with("diff --git ") {
+        let first = (try std.text.find(rest, "\ndiff --git ")).ok() ?? return .None
+        rest = rest[first + 1..rest.len()].clone()
+    }
+    loop {
+        let end = (try std.text.find(rest, "\ndiff --git ")).ok()
+        let cut = if end is .Some(e) { e + 1 } else { rest.len() }
+        let section = rest[0..cut].clone()
+        let hunk = (try std.text.find(section, "\n@@")).ok() ?? section.len()
+        if section_names(section[0..hunk].clone(), path) { return .Some(section) }
+        if end is .None { return .None }
+        rest = rest[cut..rest.len()].clone()
+    }
+}
+
+fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    let i = 0u64
+    for c in digits.chars() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push_char(c)
+        i += 1
+    }
+    out
+}
+
+/// Cuts very long lines of the changes, and says how much was cut.
+fn cut_long_lines(patch: str) -> str {
+    let out: Vec<str> = []
+    let body = false
+    for line in std.text.split(patch, "\n") {
+        if line.starts_with("diff --git ") { body = false } else if line.starts_with("@@") { body = true }
+        if !body || line.len() <= LINE_LENGTH + 1 { out.push(line.clone()); continue }
+        let count = 0u64
+        for _ in line.chars() { count += 1 }
+        if count <= LINE_LENGTH + 1 { out.push(line.clone()); continue }
+        let kept = ""
+        let i = 0u64
+        for c in line.chars() { if i > LINE_LENGTH { break }; kept.push_char(c); i += 1 }
+        out.push("$kept …[${grouped(count - i)} more characters]")
+    }
+    std.text.join(out, "\n")
+}
+
+/// `PullRequestDiffResult`.
+pub fn Gh.diff(g: Gh, p: Place, number: i64, cursor: Option<str>, commit: Option<str>, path: Option<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if commit is .Some(c) { if !is_commit(c) { fail unreadable("The named commit was not a commit sha.") } }
+    let whole = if commit is .Some(c) { "repos/${p.repository}/commits/$c" } else { "repos/${p.repository}/pulls/$number" }
+    if path is .Some(file) {
+        let body = g.rest("GET", whole, .None, DIFF_FORM, true)?.body
+        if body.len() > FILE_DIFF_BYTES { fail unreadable("The diff for $file is too large to load.") }
+        let section = file_section(body, file) ?? fail unreadable("GitHub's diff does not include $file.")
+        return slice_json(cut_long_lines(section), false, .None, [], false)
+    }
+    if cursor is .Some(at) {
+        let page = (try std.text.parse_i64(at)).ok() ?? 0
+        if page < 1 || "$page" != at { fail unreadable("The diff cursor was not one this pull request handed out.") }
+        return g.files_page(p, number, commit, page, false)?
+    }
+    if commit is .Some(_) { return g.files_page(p, number, commit, 1, true)? }
+    let refused: Option<Trouble> = .None
+    try {
+        let body = g.rest("GET", whole, .None, DIFF_FORM, true)?.body
+        if body.len() <= DIFF_BYTES { return slice_json(body, false, .None, [], false) }
+    } catch {
+        // GitHub refuses the whole diff of a very large pull request but still lists its files.
+        Trouble { why, message, retry_at } => {
+            if !(why is .Refused || why is .Forbidden) { fail Trouble { why, message, retry_at } }
+            refused = .Some(Trouble { why, message, retry_at })
+        }
+    }
+    try { g.files_page(p, number, .None, 1, refused is .None)? } catch {
+        Trouble { why, message, retry_at } => { if refused is .Some(r) { fail Trouble { why: r.why, message: r.message.clone(), retry_at: r.retry_at } }; fail Trouble { why, message, retry_at } }
+    }
+}
+
+fn Gh.file_at(g: Gh, p: Place, path: str, commit: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let parts = std.text.split(path, "/").map({ x => encoded(x) })
+    let body = g.rest("GET", "repos/${p.repository}/contents/${std.text.join(parts, "/")}?ref=${encoded(commit)}", .None, "application/vnd.github.raw+json", true)?.body
+    if body.len() > FILE_BYTES { fail unreadable("The diff file '$path' exceeds the 1 MB expansion limit.") }
+    if body.contains("\0") { fail unreadable("The diff file '$path' is binary.") }
+    body
+}
+
+/// `PullRequestDiffFileContentsResult`: a changed file before and after, to unfold the lines around a change.
+pub fn Gh.file_contents(g: Gh, p: Place, number: i64, commit: Option<str>, kind: str, old_path: str, new_path: str) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if commit is .Some(c) { if !is_commit(c) { fail unreadable("The named commit was not a commit sha.") } }
+    let v = g.read_json(if commit is .Some(c) { "repos/${p.repository}/commits/$c" } else { "repos/${p.repository}/pulls/$number" }, true)?
+    let parents = t3.provider.js.list(v, "parents")
+    let head = if commit is .Some(_) { t3.provider.js.text(v, "sha") } else { t3.provider.js.text(t3.provider.js.sub(v, "head"), "sha") }
+    let base = if commit is .None { t3.provider.js.text(t3.provider.js.sub(v, "base"), "sha") } else if parents.is_empty() { "" } else { t3.provider.js.text(parents[0], "sha") }
+    if !is_commit(head) || (!is_commit(base) && !(commit is .Some(_) && kind == "new")) {
+        fail unreadable(if commit is .Some(c) { "Commit $c reported no usable revisions for this file." } else { "Pull request #$number reported no usable base and head revisions." })
+    }
+    if commit is .None && kind != "new" {
+        // The changes are against the commit where the branches parted, not the target's last one.
+        if (try g.read_json("repos/${p.repository}/compare/$base...$head?per_page=1&page=2", true)).ok() is .Some(c) {
+            let parted = t3.provider.js.text(t3.provider.js.sub(c, "merge_base_commit"), "sha")
+            if is_commit(parted) { base = parted }
+        }
+    }
+    let old = if kind == "new" { "" } else { g.file_at(p, old_path, base)? }
+    let new = if kind == "deleted" { "" } else { g.file_at(p, new_path, head)? }
+    let o = t3.provider.js.Obj.new()
+    o.text("oldContents", old)
+    o.text("newContents", new)
+    o.done()
+}
+
+fn Gh.file_pages(g: Gh, p: Place, number: i64, name: str) -> (Vec<std.json.Value>, bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let out: Vec<std.json.Value> = []
+    let after: Option<str> = .None
+    for _ in 0..VIEWED_PAGES {
+        let v = naming(p, number)
+        v.opt("after", after)
+        let pr = the_pull(g.query(name, v.done(), true)?)?
+        out.append_cloned(nodes(pr, "files"))
+        after = next_cursor(t3.provider.js.sub(pr, "files"))
+        if after is .None { break }
+    }
+    (out, after is .Some(_))
+}
+
+/// `PullRequestFilesViewedResult`.
+pub fn Gh.files_viewed(g: Gh, p: Place, number: i64) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let (files, cut) = g.file_pages(p, number, "PullRequestFilesViewed")?
+    let out: Vec<str> = []
+    for f in files {
+        let state = match upper(f, "viewerViewedState") { "VIEWED" => "viewed", "DISMISSED" => "dismissed", _ => "unviewed" }
+        if t3.provider.js.word(f, "path") is .Some(path) { out.push("{\"path\":${t3.provider.js.q(path)},\"state\":\"$state\"}") }
+    }
+    "{\"files\":${t3.provider.js.array(out)},\"truncated\":$cut}"
+}
+
+test "GitHub's files are written as a patch" {
+    let v = t3.provider.js.parse(r#"[{"filename":"a.txt","status":"modified","patch":"@@ -1 +1 @@\n-x\n+y","additions":1,"deletions":1},{"filename":"n\"w","previous_filename":"old","status":"renamed"},{"filename":"big","status":"added","additions":9,"deletions":0}]"#) ?? .Null
+    let (patch, omitted) = files_patch(t3.provider.js.items(v))
+    assert patch == "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\ndiff --git a/old \"b/n\\\"w\"\nsimilarity index 100%\nrename from old\nrename to \"n\\\"w\"\n--- a/old\n+++ \"b/n\\\"w\"\ndiff --git a/big b/big\nnew file mode 100644\n--- /dev/null\n+++ b/big\n"
+    assert omitted.len() == 1 && omitted[0].path == "big"
+    let .Some(s) = file_section(patch, "a.txt") else { assert false; return }
+    assert s.starts_with("diff --git a/a.txt") && s.ends_with("+y\n")
+    assert file_section(patch, "big") is .Some(_) && file_section(patch, "none") is .None && file_section(patch, "n\"w") is .Some(_)
+}
+
+test "long lines of a patch are cut" {
+    let long = ""
+    for _ in 0..2500 { long.push("é") }
+    let cut = cut_long_lines("diff --git a/x b/x\n@@ -1 +1 @@\n+$long\n end")
+    assert cut.ends_with("é …[1,500 more characters]\n end")
+}

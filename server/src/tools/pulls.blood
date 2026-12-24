@@ -1,0 +1,540 @@
+/// Pull requests of the thread's repository, for agents. What changes something on the host does so
+/// once for each call: nothing here tries again, since the host may have taken the first one.
+namespace t3.tools
+
+/// Whether the tool works through a host. In a project without one it is not listed.
+fn needs_forge(tool: str) -> bool { tool.starts_with("pull_request_") || tool.starts_with("ci_") || (is_issue_tool(tool) && tool != "list_thread_issues") }
+
+/// The sentence of an error that a part for pull requests or Git answered with.
+priv fn sentence_of(e: t3.orch.J) -> str {
+    let detail = e.str_or("detail", "")
+    match e.str_or("_tag", "") {
+        "PullRequestOperationError" => "Pull request operation ${e.str_or("operation", "")} failed: $detail"
+        "GitManagerError" => "Git manager failed in ${e.str_or("operation", "")}: $detail"
+        "SourceControlProviderError" => "Source control provider ${e.str_or("provider", "unknown")} failed in ${e.str_or("operation", "")}: $detail"
+        "PullRequestUnavailableError" => match e.str_or("reason", "") {
+            "cli-missing" => e.str_or("requirement", "The tool this host is read through is not installed or set up.")
+            "cli-unauthenticated" => e.str_or("requirement", "This host has no working credentials.")
+            "repository-without-project" => "${e.str_or("repository", "This repository")} is not a project in T3 Code. Add it as a project to read its change requests."
+            _ => "Change requests cannot be browsed for this project's host yet."
+        }
+        _ => if detail.is_empty() { e.str_or("message", "The request failed.") } else { detail }
+    }
+}
+
+fn forge_failure(message: str) -> Failure { named("PullRequestForgeError", message) }
+
+fn heard(said: Result<str, str>) -> t3.orch.J fails { Failure } { match said { .Ok(text) => t3.orch.J.stored(text), .Err(why) => fail forge_failure(sentence_of(t3.orch.J.stored(why))) } }
+
+/// The pull request that a call is about, and the thread that asks.
+struct Located { thread: t3.orch.J, project: str, target: Target }
+
+fn Located.ref(l: Located, more: Vec<(str, t3.orch.J)> = []) -> t3.orch.J {
+    let out = t3.orch.obj([("projectId", .Str(l.project.clone()))])
+    for (key, value) in l.target.fields() { out.set(key, value.clone()) }
+    for (key, value) in more { out.set(key, value.clone()) }
+    out
+}
+
+fn Desk.host(d: Desk, tag: str, payload: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } { heard(d.areas.workspace.pulls.call("pullRequests.$tag", value_of(payload), d.out))? }
+
+/// Finds the pull request a call names by number, or the one of the thread's branch.
+fn Desk.locate(d: Desk, input: t3.orch.J) -> Located needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let thread = d.me()?
+    let project = thread.str_or("projectId", "")
+    let home = d.home_of(thread)
+    let Some(h) = home else { fail named("PullRequestProjectNotFoundError", "No project in this environment is a checkout of ${input.str_or("repository", "")}, so its pull requests cannot be read here. Add one with t3_project_create.") }
+    let named_input = t3.orch.J.Obj([])
+    if input.int_at("number") is .Some(number) {
+        let repository = input.str_or("repository", h.repository)
+        named_input.set("number", t3.orch.J.int(number))
+        named_input.set("repository", .Str(repository.clone()))
+        // The address of one that is known already names its host.
+        let known = seen_links(thread).filter({ l => l.int_at("number") == .Some(number) && std.text.ascii_lower_str(l.str_or("host", "")) == std.text.ascii_lower_str(h.host) && std.text.ascii_lower_str(l.str_or("repository", "")) == std.text.ascii_lower_str(repository) })
+        if known.len() == 1 { named_input.set("url", field(known[0], "url")) }
+        return Located { target: target_of(named_input, home)?, project, thread }
+    }
+    let own = field(thread, "branchPullRequest")
+    let unread = false
+    if own.is_null() {
+        // One that this thread just opened counts before the branch is looked at again.
+        for l in t3.orch.thread_links(thread) {
+            if !l.is_str("source", "created") { continue }
+            if l.lacks("snapshot") || snapshot_of(l).str_or("headBranch", "") == thread.str_or("branch", "") { own = l.clone() }
+        }
+        unread = !own.is_null() && own.lacks("snapshot")
+    }
+    if own.is_null() { fail no_branch_pull() }
+    let found = Located { target: target_of(picked(own, ["url", "repository", "number"]), home)?, project, thread: thread.clone() }
+    if unread && !d.host("summary", found.ref())?.is_str("headBranch", thread.str_or("branch", "")) { fail no_branch_pull() }
+    found
+}
+
+fn no_branch_pull() -> Failure { named("PullRequestBranchHasNoneError", "This thread's branch has no known PR. Pass number, or open one with pull_request_create.") }
+
+fn no_cursor() -> Failure { named("PullRequestCursorInvalidError", "This cursor is not from this tool. Pass a nextCursor from its last result.") }
+
+fn cursor_of(j: t3.orch.J) -> t3.orch.J { .Str(std.enc.base64_str(j.text(), .UrlNoPad)) }
+priv fn cursor_in(text: str) -> t3.orch.J fails { Failure } {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(text), .UrlNoPad) catch { _ => fail no_cursor() }
+    let plain = std.bytes.to_str(raw) catch { _ => fail no_cursor() }
+    let j = t3.orch.J.parse(plain) catch { _ => fail no_cursor() }
+    if !(j is .Obj(_)) { fail no_cursor() }
+    j
+}
+
+fn login_of(j: t3.orch.J) -> t3.orch.J { field(field(j, "author"), "login") }
+
+fn check_counts(checks: Vec<t3.orch.J>) -> t3.orch.J {
+    let (passed, pending, skipped, neutral) = (0i64, 0i64, 0i64, 0i64)
+    let incomplete = false
+    let failed: Vec<t3.orch.J> = []
+    for c in checks {
+        if c.is_true("placeholder") { incomplete = true; continue }
+        match c.str_or("status", "") {
+            "failure" | "cancelled" => failed.push(field(c, "name"))
+            "pending" | "action-required" => { pending += 1 }
+            "skipped" => { skipped += 1 }
+            "neutral" => { neutral += 1 }
+            "success" => { passed += 1 }
+            _ => {}
+        }
+    }
+    let out = t3.orch.obj([("passed", t3.orch.J.int(passed)), ("pending", t3.orch.J.int(pending)), ("failed", .Arr(failed))])
+    if skipped > 0 { out.set("skipped", t3.orch.J.int(skipped)) }
+    if neutral > 0 { out.set("neutral", t3.orch.J.int(neutral)) }
+    if incomplete { out.set("incomplete", .Bool(true)) }
+    out
+}
+
+/// Keeps one page of a conversation near the size of a capped log.
+const TALK_CHARS: i64 = 32_000
+const THREAD_COMMENT_PAGES: u64 = 4
+
+fn maybe_int(n: Option<i64>) -> t3.orch.J { match n { .Some(i) => t3.orch.J.int(i), .None => .Null } }
+
+/// The part of the conversation from `start` on. Places count in the whole lists, whose order does
+/// not change when a thread is resolved. Review threads come first: they hold what an agent acts on.
+priv fn talk_page(threads: Vec<t3.orch.J>, comments: Vec<t3.orch.J>, start: t3.orch.J, resolved: bool) -> (Vec<t3.orch.J>, Vec<t3.orch.J>, t3.orch.J) {
+    let some_threads: Vec<t3.orch.J> = []
+    let some_comments: Vec<t3.orch.J> = []
+    let size: i64 = 0
+    let full = false
+    let at = start.int_at("threads")
+    if at is .Some(from) {
+        let i = std.num.min(std.num.max(from, 0), threads.len().to_i64())
+        while i < threads.len().to_i64() {
+            let next = threads[i.to_u64()]
+            if resolved || !next.is_true("isResolved") {
+                let n = units(next.text())
+                if size + n > TALK_CHARS && some_threads.len() > 0 { full = true; break }
+                size += n
+                some_threads.push(next.clone())
+            }
+            i += 1
+        }
+        at = .Some(i)
+    }
+    let then = start.int_at("comments")
+    if then is .Some(from) {
+        let i = std.num.min(std.num.max(from, 0), comments.len().to_i64())
+        while !full && i < comments.len().to_i64() {
+            let n = units(comments[i.to_u64()].text())
+            if size + n > TALK_CHARS && some_threads.len() + some_comments.len() > 0 { full = true; break }
+            size += n
+            some_comments.push(comments[i.to_u64()].clone())
+            i += 1
+        }
+        then = .Some(i)
+    }
+    let next: t3.orch.J = if full { t3.orch.obj([("threads", maybe_int(at)), ("comments", maybe_int(then)), ("includeResolved", .Bool(resolved))]) } else { .Null }
+    (some_threads, some_comments, next)
+}
+
+fn remark_row(c: t3.orch.J) -> t3.orch.J {
+    let out = t3.orch.obj([("author", login_of(c)), ("body", field(c, "body")), ("createdAt", field(c, "createdAt"))])
+    if !c.lacks("editedAt") { out.set("editedAt", field(c, "editedAt")) }
+    out
+}
+
+fn pull_request_read(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let cursor: t3.orch.J = if input.str_at("cursor") is .Some(c) { cursor_in(c)? } else { .Null }
+    if !cursor.is_null() && !(cursor.str_at("diff") is .Some(_)) && !(cursor.has("threads") && cursor.has("comments")) { fail no_cursor() }
+    let found = d.locate(input)?
+    // A cursor goes on with the one section it came from.
+    let sections: Vec<str> = if cursor.is_null() { strings_at(input, "include") } else if cursor.has("diff") { std.text.split("diff", " ") } else {
+        let left: Vec<str> = []
+        for key in ["threads", "comments"] { if !cursor.lacks(key) { left.push(key.clone()) } }
+        left
+    }
+    let resolved = if cursor.has("includeResolved") { cursor.is_true("includeResolved") } else { input.is_true("includeResolved") }
+    let detail = d.host("detail", found.ref())?
+    let activity = d.host("activity", found.ref())?
+    let out = found.target.json()
+    for key in ["title", "state", "isDraft"] { out.set(key, field(detail, key)) }
+    out.set("author", login_of(detail))
+    for key in ["headBranch", "baseBranch", "headSha", "mergeability", "behindBy", "autoMergeEnabled"] { out.set(key, field(detail, key)) }
+    out.set("checks", check_counts(members(detail, "checks")))
+    let threads = members(activity, "reviewThreads")
+    out.set("unresolvedThreads", t3.orch.J.int(threads.filter({ t => !t.is_true("isResolved") }).len().to_i64()))
+    if activity.is_true("reviewThreadsTruncated") { out.set("unresolvedThreadsTruncated", .Bool(true)) }
+    if sections.contains("body") { out.set("body", field(detail, "body")) }
+    if sections.contains("checks") { out.set("checkRuns", field(detail, "checks")) }
+    let (talks, says) = (sections.contains("threads"), sections.contains("comments"))
+    if talks || says {
+        let start = if cursor.is_null() { t3.orch.obj([("threads", maybe_int(if talks { .Some(0i64) } else { .None })), ("comments", maybe_int(if says { .Some(0i64) } else { .None }))]) } else { cursor.clone() }
+        let (some, remarks, next) = talk_page(threads, members(activity, "comments"), start, resolved)
+        let talk = t3.orch.J.Obj([])
+        if talks {
+            let rows: Vec<t3.orch.J> = []
+            for t in some { rows.push(d.whole_thread(found, t)) }
+            talk.set("reviewThreads", .Arr(rows))
+        }
+        if says {
+            if activity.has("currentApprovers") { talk.set("currentApprovers", .Arr(members(activity, "currentApprovers").map({ a => field(a, "login") }))) }
+            let rows: Vec<t3.orch.J> = []
+            for c in remarks {
+                let row = picked(c, ["id", "kind"])
+                if remark_row(c) is .Obj(parts) { for m in parts { row.set(m.key, m.value.clone()) } }
+                row.set("path", field(c, "path"))
+                row.set("reviewState", field(c, "reviewState"))
+                if c.has("approvalConfirmed") { row.set("approvalConfirmed", field(c, "approvalConfirmed")) }
+                rows.push(row)
+            }
+            talk.set("comments", .Arr(rows))
+        }
+        talk.set("truncated", .Bool((says && activity.is_true("commentsTruncated")) || (talks && activity.is_true("reviewThreadsTruncated"))))
+        talk.set("nextCursor", if next.is_null() { .Null } else { cursor_of(next) })
+        out.set("conversation", talk)
+    }
+    if sections.contains("diff") {
+        let ref = found.ref()
+        if cursor.str_at("diff") is .Some(after) { ref.set("cursor", .Str(after)) }
+        let diff = heard(d.areas.workspace.pulls.diff(value_of(ref)))?
+        let next: t3.orch.J = if diff.str_at("nextCursor") is .Some(c) { cursor_of(t3.orch.obj([("diff", .Str(c))])) } else { .Null }
+        out.set("diff", t3.orch.obj([("patch", field(diff, "patch")), ("truncated", field(diff, "truncated")), ("nextCursor", next)]))
+    }
+    out
+}
+
+/// A review thread with the comments that its first page left out.
+fn Desk.whole_thread(d: Desk, found: Located, t: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let comments = members(t, "comments")
+    let after = t.str_at("nextCommentsCursor")
+    for _ in 0..THREAD_COMMENT_PAGES {
+        let Some(c) = after else { break }
+        let read: Result<t3.orch.J, Failure> = try d.host("threadComments", found.ref([("threadId", field(t, "id")), ("cursor", .Str(c.clone()))]))
+        let .Ok(page) = read else { break }
+        comments.append_cloned(members(page, "comments"))
+        after = page.str_at("nextCursor")
+    }
+    let out = picked(t, ["id", "path", "line", "isResolved", "isOutdated"])
+    out.set("comments", .Arr(comments.map({ c => remark_row(c) })))
+    out.set("moreComments", .Bool(after is .Some(_)))
+    out
+}
+
+fn pull_request_list(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let me = d.me()?
+    let ask = t3.orch.obj([("projectId", field(me, "projectId")), ("state", .Str(input.str_or("state", "open"))), ("involvement", .Str(input.str_or("involvement", "all"))), ("limit", t3.orch.J.int(input.int_at("limit") ?? 30))])
+    if input.str_at("query") is .Some(q) { ask.set("query", .Str(q)) }
+    if input.str_at("cursor") is .Some(c) { ask.set("cursors", cursor_in(c)?) }
+    let listed = d.host("list", ask)?
+    let entries = members(listed, "entries")
+    let errors = members(listed, "errors")
+    if entries.is_empty() && errors.len() > 0 { fail forge_failure(errors[0].str_or("message", "The pull requests could not be read.")) }
+    let rows: Vec<t3.orch.J> = []
+    for e in entries {
+        let row = picked(e, ["number", "title", "url"])
+        row.set("author", login_of(e))
+        for key in ["headBranch", "baseBranch", "state", "isDraft", "reviewDecision", "checksState", "updatedAt"] { row.set(key, field(e, key)) }
+        rows.push(row)
+    }
+    let next = field(listed, "nextCursors")
+    let more = if next is .Obj(parts) { parts.len() > 0 } else { false }
+    t3.orch.obj([("pullRequests", .Arr(rows)), ("truncated", .Bool(listed.is_true("truncated"))), ("nextCursor", if more { cursor_of(next) } else { .Null })])
+}
+
+const LABELS_NOT_ADDED: str = "Its labels could not be added. Add them with pull_request_update, which says why if it fails."
+const HOOKS_NOT_RUN: str = "The repository's push hooks were not run, because this client cannot ask a person to approve them."
+
+fn pull_request_create(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let me = d.at_work()?
+    let project = d.project(me.str_or("projectId", ""))?
+    let cwd = me.str_at("worktreePath") ?? project.str_or("workspaceRoot", "")
+    if cwd.is_empty() { fail named("PullRequestProjectNotFoundError", "This thread has no project whose pull requests could be opened.") }
+    let order = t3.pulls.Order {
+        cwd, project: project.str_or("id", ""), thread: d.caller.thread.clone(), title: input.str_or("title", ""), body: input.str_or("body", "")
+        base: input.str_at("base"), head: input.str_at("head"), draft: input.is_true("draft"), labels: strings_at(input, "labels")
+    }
+    let made = d.areas.workspace.pulls.create_pull_request(order, d.out) catch { e => fail forge_failure(e.message) }
+    if made.opened.number <= 0 || made.opened.url.is_empty() {
+        fail forge_failure("The host accepted the PR but does not list it yet. Find it with pull_request_list.${if made.not_drafted is .Some(_) { " It was not made a draft." } else { "" }}")
+    }
+    let Some(target) = parse_address(made.opened.url) else { fail forge_failure("The PR is open at ${made.opened.url}, but its address could not be read, so it is not linked.") }
+    let notes: Vec<str> = []
+    if made.hooks_skipped { notes.push(HOOKS_NOT_RUN.clone()) }
+    if made.labeled == .Some(false) { notes.push(LABELS_NOT_ADDED.clone()) }
+    if made.not_drafted is .Some(why) { notes.push("It is open, and was not made a draft: $why Say so, and leave it open.") }
+    let out = target.json()
+    out.set("headBranch", .Str(made.opened.head.clone()))
+    out.set("created", .Bool(made.opened.created))
+    if notes.len() > 0 { out.set("note", .Str(std.text.join(notes, " "))) }
+    if is_child(me) { out.set("next", .Str(REPORT_BACK)) }
+    out
+}
+
+fn nothing(what: str) -> Failure { named("PullRequestNothingToDoError", what) }
+
+fn pull_request_update(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    if !["title", "body", "ready", "state", "addLabels", "removeLabels", "requestReviewers"].any({ k => input.has(k) }) { fail nothing("Pass title, body, ready, state, addLabels, removeLabels, or requestReviewers.") }
+    let found = d.locate(input)?
+    if input.has("title") || input.has("body") {
+        let words = found.ref()
+        for key in ["title", "body"] { if input.copy_at(key) is .Some(v) { words.set(key, v) } }
+        let _ = d.host("update", words)?
+    }
+    for (key, on) in [("addLabels", true), ("removeLabels", false)] {
+        if input.copy_at(key) is .Some(labels) { let _ = d.host("setLabels", found.ref([("labels", labels), ("applied", .Bool(on))]))? }
+    }
+    if input.has("requestReviewers") {
+        let reviewers: Vec<t3.orch.J> = []
+        for name in strings_at(input, "requestReviewers") {
+            let wanted = std.text.ascii_lower_str(name)
+            let all = members(d.host("reviewerCandidates", found.ref([("query", .Str(name.clone()))]))?, "candidates")
+            let at = all.find_index({ c => std.text.ascii_lower_str(c.str_or("login", "")) == wanted || std.text.ascii_lower_str(c.str_or("id", "")) == wanted }) ?? fail forge_failure("No reviewer named $name can be requested on this PR.")
+            reviewers.push(picked(all[at], ["id", "kind"]))
+        }
+        let _ = d.host("requestReviewers", found.ref([("reviewers", .Arr(reviewers)), ("requested", .Bool(true))]))?
+    }
+    if input.has("ready") { let _ = d.host("runAction", found.ref([("action", .Str(if input.is_true("ready") { "ready" } else { "draft" }))]))? }
+    if input.str_at("state") is .Some(state) { let _ = d.host("runAction", found.ref([("action", .Str(if state == "closed" { "close" } else { "reopen" }))]))? }
+    found.target.json()
+}
+
+fn pull_request_respond(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    let (body, thread) = (input.copy_at("body"), input.copy_at("reviewThreadId"))
+    if body is .None && (thread is .None || !input.has("resolved")) { fail nothing("Pass body, or reviewThreadId with resolved.") }
+    if thread is .None && input.has("resolved") { fail nothing("resolved needs reviewThreadId.") }
+    let found = d.locate(input)?
+    if body is .Some(words) {
+        if thread is .Some(t) { let _ = d.host("replyToThread", found.ref([("threadId", t.clone()), ("body", words.clone())]))? } else { let _ = d.host("comment", found.ref([("body", words.clone())]))? }
+    }
+    if thread is .Some(t) && input.has("resolved") {
+        let done: Result<t3.orch.J, Failure> = try d.host("setThreadResolution", found.ref([("threadId", t.clone()), ("resolved", .Bool(input.is_true("resolved")))]))
+        // Sending the words again would post the reply twice.
+        if done is .Err(f) { fail if body is .Some(_) { forge_failure("The reply was posted, but setting resolved failed: ${f.message}${if f.message.ends_with(".") { "" } else { "." }} Retry without body.") } else { f.clone() } }
+    }
+    let out = found.target.json()
+    out.set("replied", .Bool(body is .Some(_)))
+    out.set("resolved", field(input, "resolved"))
+    out
+}
+
+/// Diff pages in which the lines of a review are looked for. A larger pull request cannot be
+/// reviewed by line.
+const REVIEW_PAGES: u64 = 10
+
+/// A line somebody comments on, and where the diff shows it.
+struct Spot { path: str, side: str, line: i64, found: Option<t3.orch.J> = .None, before: str = "" }
+
+/// The path in a header line of a diff, as Git quotes it.
+fn header_path(line: str, prefix: str) -> Option<str> {
+    let raw = std.text.split(line[4..].clone(), "\t")[0].clone()
+    let path = raw.clone()
+    if raw.len() >= 2 && raw.starts_with("\"") && raw.ends_with("\"") {
+        let out: Vec<u8> = []
+        let i: u64 = 1
+        while i + 1 < raw.len() {
+            let b = raw.byte(i)
+            i += 1
+            if b != 92 || i + 1 >= raw.len() { out.push(b); continue }
+            let e = raw.byte(i)
+            if e >= 48 && e <= 51 && i + 3 < raw.len() {
+                let n: u32 = 0
+                for k in 0..3 { n = n * 8 + (raw.byte(i + k) - 48).to_u32() }
+                out.push(n.to_u8())
+                i += 3
+                continue
+            }
+            out.push(match e { 110 => 10, 116 => 9, 114 => 13, _ => e })
+            i += 1
+        }
+        path = (try std.bytes.to_str(out)).ok()?
+    }
+    if path.starts_with(prefix) { .Some(path[prefix.len()..].clone()) } else { .None }
+}
+
+/// The first lines of the old and the new file that a hunk shows.
+fn hunk_start(line: str) -> Option<(i64, i64)> {
+    let parts = std.text.split(line, " ")
+    if parts.len() < 4 || parts[0] != "@@" || parts[3] != "@@" || !parts[1].starts_with("-") || !parts[2].starts_with("+") { return .None }
+    let old: Option<i64> = try std.text.parse_i64(std.text.split(parts[1][1..].clone(), ",")[0])
+    let new: Option<i64> = try std.text.parse_i64(std.text.split(parts[2][1..].clone(), ",")[0])
+    .Some((old?, new?))
+}
+
+/// Fills in where a page of the diff shows the lines, for those it shows.
+priv fn place_spots(patch: str, mut spots: Vec<Spot>) {
+    let (before, path) = ("", "")
+    let inside = false
+    let (old, new) = (0i64, 0i64)
+    for whole in std.text.split(patch, "\n") {
+        let line = if whole.ends_with("\r") { whole[0..whole.len() - 1].clone() } else { whole.clone() }
+        if line.starts_with("diff --git ") { before = ""; path = ""; inside = false; continue }
+        if !inside && line.starts_with("--- ") { before = header_path(line, "a/") ?? ""; continue }
+        if !inside && line.starts_with("+++ ") { path = header_path(line, "b/") ?? before.clone(); continue }
+        if line.starts_with("@@") {
+            if hunk_start(line) is .Some((a, b)) { inside = true; old = a; new = b }
+            continue
+        }
+        if !inside || path.is_empty() || line.is_empty() { continue }
+        let mark = line.byte(0)
+        if !(mark is 43 | 45 | 32) { continue }
+        for i in 0..spots.len() {
+            if spots[i].found is .Some(_) || spots[i].path != path { continue }
+            let newer = spots[i].side == "new"
+            if spots[i].line != (if newer { new } else { old }) || mark == (if newer { 45 } else { 43 }) { continue }
+            let (o, n) = (t3.orch.J.int(old), t3.orch.J.int(new))
+            spots[i].found = .Some(match mark {
+                43 => t3.orch.obj([("kind", .Str("added")), ("newLine", n)])
+                45 => t3.orch.obj([("kind", .Str("deleted")), ("oldLine", o)])
+                _ => t3.orch.obj([("kind", .Str("context")), ("oldLine", o), ("newLine", n), ("side", .Str(if newer { "right" } else { "left" }))])
+            })
+            if !before.is_empty() && before != path { spots[i].before = before.clone() }
+        }
+        if mark != 43 { old += 1 }
+        if mark != 45 { new += 1 }
+    }
+}
+
+/// Line comments as the host wants them: placed by the diff, which says whether each line was added,
+/// removed or kept.
+fn Desk.place_comments(d: Desk, found: Located, comments: Vec<t3.orch.J>) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let spots: Vec<Spot> = []
+    for c in comments {
+        let side = c.str_or("side", "new")
+        // The end line comes first, then the line where the comment starts.
+        let end = c.int_at("line") ?? 0
+        for line in [end, c.int_at("startLine") ?? end] { spots.push(Spot { path: c.str_or("path", ""), side: side.clone(), line }) }
+    }
+    let after: Option<str> = .None
+    for _ in 0..REVIEW_PAGES {
+        if !spots.any({ s => s.found is .None }) { break }
+        let ref = found.ref()
+        if after is .Some(c) { ref.set("cursor", .Str(c.clone())) }
+        let page = heard(d.areas.workspace.pulls.diff(value_of(ref)))?
+        place_spots(page.str_or("patch", ""), mut spots)
+        after = page.str_at("nextCursor")
+        if after is .None { break }
+    }
+    for s in spots { if s.found is .None { fail forge_failure("${s.path} line ${s.line} (${s.side} side) is not in this PR's diff. Comment on a changed line or one shown around it.") } }
+    let out: Vec<t3.orch.J> = []
+    for i in 0..comments.len() {
+        let (end, start) = (spots[i * 2].clone(), spots[i * 2 + 1].clone())
+        let one = t3.orch.obj([("path", .Str(end.path.clone()))])
+        if !end.before.is_empty() { one.set("oldPath", .Str(end.before.clone())) }
+        one.set("position", end.found ?? .Null)
+        if comments[i].has("startLine") { one.set("startPosition", start.found ?? .Null) }
+        one.set("body", field(comments[i], "body"))
+        out.push(one)
+    }
+    .Arr(out)
+}
+
+fn pull_request_review(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    if input.is_str("verdict", "approve") && !input.has("expectedHeadSha") { fail forge_failure("Approving needs expectedHeadSha: the headSha pull_request_read reported for the commits you reviewed.") }
+    let found = d.locate(input)?
+    let review = found.ref([("verdict", field(input, "verdict")), ("body", .Str(input.str_or("body", ""))), ("comments", d.place_comments(found, members(input, "comments"))?)])
+    if input.copy_at("expectedHeadSha") is .Some(head) { review.set("expectedHeadSha", head) }
+    let _ = d.host("submitReview", review)?
+    found.target.json()
+}
+
+fn pull_request_merge(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    let found = d.locate(input)?
+    let auto = input.is_true("auto")
+    let order = found.ref([("replyWithSummary", .Bool(true)), ("action", .Str(if auto { "enable-auto-merge" } else { "merge" })), ("expectedHeadSha", field(input, "expectedHeadSha"))])
+    if input.copy_at("method") is .Some(method) { order.set("mergeMethod", method) }
+    let done = d.host("runAction", order)?
+    let out = found.target.json()
+    if done.is_str("state", "merged") { out.set("state", .Str("merged")); return out }
+    // The host has acted by now. An error here would invite a second merge.
+    let after: Result<t3.orch.J, Failure> = try d.host("summary", found.ref([("allowStale", .Bool(false))]))
+    match after {
+        .Ok(now) => out.set("state", field(now, "state"))
+        .Err(f) => {
+            out.set("state", .Null)
+            out.set("note", .Str("${if auto { "Auto-merge is on" } else { "The host accepted the merge" }}, but reading the PR afterwards failed: ${f.message} Do not ${if auto { "enable it" } else { "merge" }} again. pull_request_read shows its state."))
+        }
+    }
+    out
+}
+
+fn ci_logs(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let found = d.locate(input)?
+    let out = found.target.json()
+    out.set("checks", heard(d.areas.workspace.pulls.check_logs(value_of(found.ref()), input.str_at("check"), (input.int_at("tailLines") ?? 200).to_u64()))?)
+    out
+}
+
+fn ci_rerun(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let _ = d.at_work()?
+    let found = d.locate(input)?
+    let out = found.target.json()
+    out.set("checks", heard(d.areas.workspace.pulls.rerun_checks(value_of(found.ref()), input.str_at("check"), d.out))?)
+    out
+}
+
+/// Runs a tool that works through a host. A host may take long, and calls to it must not keep every
+/// thread of the server busy, so they count as calls that wait.
+fn with_forge(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    if !d.areas.workspace.tools.start_waiting() { fail forge_failure("T3 Code is busy with other calls. Nothing was done. Try again in a moment.") }
+    let said: Result<t3.orch.J, Failure> = try {
+        match name {
+            "pull_request_read" => pull_request_read(d, input)?
+            "pull_request_list" => pull_request_list(d, input)?
+            "pull_request_create" => pull_request_create(d, input)?
+            "pull_request_update" => pull_request_update(d, input)?
+            "pull_request_respond" => pull_request_respond(d, input)?
+            "pull_request_review" => pull_request_review(d, input)?
+            "pull_request_merge" => pull_request_merge(d, input)?
+            "ci_logs" => ci_logs(d, input)?
+            _ => ci_rerun(d, input)?
+        }
+    }
+    d.areas.workspace.tools.stop_waiting()
+    match said { .Ok(j) => j.clone(), .Err(f) => fail f.clone() }
+}
+
+priv fn spot(path: str, side: str, line: i64) -> Spot { Spot { path: path.clone(), side: side.clone(), line } }
+
+test "review comments sit on the lines that the diff shows" {
+    let patch = "diff --git a/old.txt b/new.txt\n--- a/old.txt\n+++ b/new.txt\n@@ -1,3 +1,3 @@ fn\n a\n-b\n+++ c\n d\ndiff --git a/z b/z\n--- a/z\n+++ \"b/z\"\n@@ -5 +7 @@\n+x\n"
+    let spots: Vec<Spot> = [spot("new.txt", "new", 2), spot("new.txt", "old", 2), spot("new.txt", "old", 3), spot("new.txt", "new", 9), spot("z", "new", 7), spot("old.txt", "old", 1)]
+    place_spots(patch, mut spots)
+    let shown: Vec<str> = []
+    for s in spots { shown.push("${s.before} ${(s.found ?? t3.orch.J.Null).text()}") }
+    assert shown[0] == r#"old.txt {"kind":"added","newLine":2}"# && shown[1] == r#"old.txt {"kind":"deleted","oldLine":2}"#
+    assert shown[2] == r#"old.txt {"kind":"context","oldLine":3,"newLine":3,"side":"left"}"# && shown[3] == " null"
+    assert shown[4] == r#" {"kind":"added","newLine":7}"# && shown[5] == " null"
+    assert header_path("+++ \"b/caf\\303\\251 \\\"x\\\"\"", "b/") == .Some("café \"x\"") && header_path("--- /dev/null", "a/") is .None
+}
+
+test "a long conversation comes in pages that go on where the last one ended" {
+    let threads: Vec<t3.orch.J> = []
+    for i in 0..5 { threads.push(t3.orch.obj([("id", .Str("t$i")), ("isResolved", .Bool(i == 1)), ("body", .Str(std.text.repeat("x", 12_000)))])) }
+    let comments: Vec<t3.orch.J> = [t3.orch.obj([("id", .Str("c"))])]
+    let start = t3.orch.J.parse(r#"{"threads":0,"comments":0}"#)?
+    let (one, none, next) = talk_page(threads, comments, start, false)
+    assert one.map({ t => t.str_or("id", "") }) == ["t0", "t2"] && none.is_empty() && next.text() == r#"{"threads":3,"comments":0,"includeResolved":false}"#
+    let text = match cursor_of(next) { .Str(s) => s.clone(), _ => "" }
+    let again = cursor_in(text)?
+    let (two, rest, end) = talk_page(threads, comments, again, false)
+    assert two.map({ t => t.str_or("id", "") }) == ["t3", "t4"] && rest.len() == 1 && end.is_null()
+    for bad in ["zz", "", "bnVsbA", "W10"] { let r: Result<t3.orch.J, Failure> = try cursor_in(bad); assert r is .Err(_) }
+}

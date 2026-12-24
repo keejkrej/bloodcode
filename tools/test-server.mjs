@@ -104,8 +104,9 @@ export const running = (pattern) => table().filter((p) => pattern.test(p.command
 /**
  * `settings` is written before the first start; T3_CHECK_SETTINGS names a file to use when a check
  * has none of its own. `marks` are commands only this check would run.
+ * `extra` is added to the server's environment, or replaces parts of it.
  */
-export async function startServer(binary, port, { root, home, settings, marks = [] }) {
+export async function startServer(binary, port, { root, home, settings, marks = [], extra = {} }) {
   binary = path.resolve(binary);
   const file = path.join(home, "userdata", "settings.json");
   if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
@@ -114,11 +115,12 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     fs.writeFileSync(file, JSON.stringify(settings));
   }
   const origin = `http://127.0.0.1:${port}`;
-  const env = environment(home);
+  const env = { ...environment(home), ...extra };
   const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore" });
   // A check that breaks off must not leave its server behind.
   process.once("exit", () => child.kill("SIGTERM"));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
+  let token;
   const signIn = async () => {
     if (!(await until(() => fetch(`${origin}/api/auth/session`).then(() => true, () => false)))) throw new Error("the server did not start");
     // The official server answers before it has let go of its new database.
@@ -132,8 +134,10 @@ export async function startServer(binary, port, { root, home, settings, marks = 
       }
     }, 15000);
     if (!issued) throw why;
-    const { token } = JSON.parse(issued);
-    const answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    token = JSON.parse(issued).token;
+    let answer;
+    // The official server says 503 until it has started whole.
+    await until(async () => (answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status !== 503 || pause(300).then(() => false), 15000);
     if (!answer.ok) throw new Error(`no ticket for the socket: ${answer.status}`);
     const { ticket } = await answer.json();
     const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
@@ -211,6 +215,8 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     return { type, id: made.attachmentId, name, mimeType, sizeBytes: bytes.length };
   };
   return {
+    /** For requests of this check that are not on the socket. */
+    token,
     stream,
     ask,
     upload,

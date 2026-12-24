@@ -18,9 +18,11 @@ export default defineRailway(() => {
       PORT: "8080",
       RELAY_DOMAIN: domain,
       // Set these by hand in Railway; the file never holds their values.
-      RELAY_SIGNIN_ID: preserve(),
-      RELAY_SIGNIN_SECRET: preserve(),
-      RELAY_SETUP_CODE: preserve(),
+      RELAY_KEY: preserve(),
+      // To sign in with Railway instead, replace the line above with these three.
+      // RELAY_SIGNIN_ID: preserve(),
+      // RELAY_SIGNIN_SECRET: preserve(),
+      // RELAY_SETUP_CODE: preserve(),
     },
   });
   return project("homeport", { resources: [relay, data] });

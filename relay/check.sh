@@ -17,6 +17,7 @@ run() { # NAME COMMAND...
     ( if "$@" >"$logs/$name" 2>&1; then echo ok; else echo failed; fi >"$logs/$name.end" ) &
 }
 run attacks node relay/check/attacks.mjs "$relay"
+run key node relay/check/key.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
 run shared node relay/check/shared.mjs "$relay"
 run path node relay/check/path.mjs "$relay" "$t3"

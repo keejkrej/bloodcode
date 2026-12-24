@@ -1,0 +1,254 @@
+/// Tools that change threads as a whole and make new ones.
+namespace t3.tools
+
+/// `t3_thread_update`.
+fn thread_update(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = input.str_or("threadId", d.caller.thread)
+    let _ = d.changeable(id)?
+    let action = input.str_or("action", "")
+    let command = d.command_id("thread-update:${t3.orch.encode_part(id)}:$action", input.str_at("clientRequestId"))
+    let change = if action == "rename" {
+        let title = t3.orch.opening_line(input.str_or("title", ""))
+        if title.is_empty() { fail wrong("invalid_request", "The title is empty.") }
+        ("title", t3.orch.J.Str(title))
+    } else { ("regenerateTitle", t3.orch.J.Bool(true)) }
+    let done = d.command("thread.metadata.update", command, id, [change])?
+    let now = d.thread(id)?
+    t3.orch.obj([("threadId", .Str(id)), ("action", .Str(action)), ("commandId", .Str(command)), ("sequence", field(done, "sequence")), ("title", field(now, "title")),
+        ("titleRegeneration", field(now, "titleRegeneration")), ("linkedPullRequest", field(now, "linkedPullRequest")), ("updatedAt", field(now, "updatedAt"))])
+}
+
+/// A thread snoozed without an end sleeps until this moment.
+const FOR_EVER: str = "9999-12-31T23:59:59.000Z"
+
+/// `t3_thread_organize`.
+fn thread_organize(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = input.str_or("threadId", d.caller.thread)
+    let _ = d.changeable(id)?
+    let action = input.str_or("action", "")
+    let command = d.command_id("thread-organize", .None)
+    if (action == "settle" || action == "archive") && id == d.caller.thread {
+        let run = d.record("runs", id, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
+        if !run.is_null() {
+            let _ = d.command("thread.after-run", command, id, [("action", .Str(action.clone())), ("runId", field(run, "id"))])?
+            return t3.orch.obj([(if action == "settle" { "settlesWhenTurnEnds" } else { "archivesWhenTurnEnds" }, .Bool(true))])
+        }
+    }
+    let kind = if action == "mark_unread" { "thread.mark-unread" } else { "thread.$action" }
+    let fields: Vec<(str, t3.orch.J)> = []
+    match action {
+        "snooze" => fields.push(("snoozedUntil", .Str(input.str_or("snoozedUntil", FOR_EVER))))
+        "unsnooze" | "unsettle" => fields.push(("reason", .Str("user")))
+        "pin" => {
+            let keys: Vec<str> = []
+            for r in d.rows("SELECT json_extract(payload_json, '$.pinOrderKey') FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND archived_at IS NULL AND json_extract(payload_json, '$.pinnedAt') IS NOT NULL AND json_extract(payload_json, '$.pinOrderKey') IS NOT NULL", [])? { keys.push(r[0].text()) }
+            if top_key(keys) is .Some(key) { fields.push(("orderKey", .Str(key.clone()))) }
+        }
+        _ => {}
+    }
+    d.command(kind, command, id, fields)?
+}
+
+/// A key that puts a pin above those with these keys, as the clients make them: letters that sort
+/// as a fraction. `None` when the smallest one is no such key.
+fn top_key(keys: Vec<str>) -> Option<str> {
+    let first: Option<str> = .None
+    for k in keys { if first is .Some(f) && f <= k { continue } else { first = .Some(k.clone()) } }
+    let .Some(after) = first else { return .Some("n") }
+    let tier = if after.starts_with("0") { "0" } else { "" }
+    let rest = after[tier.len()..after.len()]
+    if rest.is_empty() || rest.byte(rest.len() - 1) == 'a' { return .None }
+    for i in 0..rest.len() { if rest.byte(i) < 97 || rest.byte(i) > 122 { return .None } }
+    let out = tier.clone()
+    let i: u64 = 0
+    while rest.byte(i) == 'a' {
+        out.push("a")
+        i += 1
+    }
+    let digit = (rest.byte(i) - 97).to_u64()
+    if digit > 1 { out.push(letter((digit + 1) / 2)) } else if i + 1 < rest.len() { out.push("b") } else { out.push("an") }
+    .Some(out)
+}
+
+fn letter(n: u64) -> str { "abcdefghijklmnopqrstuvwxyz"[n..n + 1].clone() }
+
+test "a new pin goes above the others" {
+    assert top_key([]) == .Some("n") && top_key(["n"]) == .Some("h") && top_key(["t", "g"]) == .Some("d") && top_key(["b"]) == .Some("an")
+    assert top_key(["bc"]) == .Some("b") && top_key(["ac"]) == .Some("ab") && top_key(["0n", "n"]) == .Some("0h") && top_key(["ga"]) is .None && top_key(["G"]) is .None
+}
+
+/// `t3_thread_configure`.
+fn thread_configure(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let wanted = input.copy_at("modelSelection") ?? t3.orch.J.Null
+    if wanted.is_null() {
+        let thread = d.named(input)?
+        return t3.orch.obj([("threadId", field(thread, "id")), ("modelSelection", field(thread, "modelSelection")), ("runtimeMode", field(thread, "runtimeMode")), ("interactionMode", field(thread, "interactionMode"))])
+    }
+    let me = d.at_work()?
+    let thread = d.changeable(input.str_or("threadId", d.caller.thread))?
+    let picked = selection(d, me, thread.copy_at("modelSelection") ?? .Null, wanted)?
+    d.command("thread.model-selection.set", d.command_id("thread-configure", .None), thread.str_or("id", ""), [("modelSelection", picked)])?
+}
+
+/// A model an agent asks for by name, checked against what its provider offers.
+fn selection(d: Desk, me: t3.orch.J, held: t3.orch.J, wanted: t3.orch.J) -> t3.orch.J fails { Failure } {
+    let instance = wanted.str_or("instanceId", "")
+    let name = wanted.str_or("model", "")
+    let provider = t3.orch.J.Null
+    for p in d.providers() { if p.is_str("instanceId", instance) { provider = p.clone() } }
+    if provider.is_null() { fail wrong("provider_unavailable", "Provider instance $instance is not registered.") }
+    let known = find_model(provider, name)
+    if known.is_none() && members(provider, "models").len() > 0 { fail wrong("model_unavailable", "Model $name is not advertised by provider $instance. ${models_hint(provider, name)}") }
+    let model = known ?? t3.orch.J.Null
+    let options = options_list(field(wanted, "options"))
+    let bad = check_options(options, model)
+    if bad.len() > 0 { fail wrong("invalid_request", "Model $name on provider $instance rejected options: ${std.text.join(bad, " ")}") }
+    check_agent_mode(me, held, instance, options, model)?
+    let out = t3.orch.obj([("instanceId", .Str(instance)), ("model", .Str(name))])
+    if options.len() > 0 { out.set("options", .Arr(options)) }
+    out
+}
+
+/// The title of a thread that `create_threads` makes.
+fn created_title(parent: t3.orch.J, request: t3.orch.J, index: u64) -> str {
+    let title = t3.orch.opening_line(request.str_or("title", ""))
+    if title.is_empty() { title = t3.orch.opening_line(request.str_or("prompt", "")) }
+    if title.is_empty() { return "${parent.str_or("title", "")} thread ${index + 1}" }
+    if units(title) <= 80 { title } else { "${title[0..byte_at(title, 77)]}..." }
+}
+
+/// `create_threads`.
+fn create_threads(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let me = d.at_work()?
+    let mine = d.caller.thread.clone()
+    let run = d.record("runs", mine, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
+    if run.lacks("rootNodeId") || !run.is_str("providerInstanceId", d.caller.instance) { fail wrong("parent_not_active", "Thread creation requires an active run owned by this MCP provider session.") }
+    let key = input.str_at("clientRequestId") ?? t3.config.uuid()
+    let requests = members(input, "threads")
+    let out: Vec<t3.orch.J> = []
+    for i in 0..requests.len() {
+        let request = requests[i].clone()
+        let command = "${d.command_id("create-thread", .Some(key.clone()))}:$i"
+        let id = "thread:mcp:${d.name()}:${t3.orch.encode_part(key)}:$i"
+        let prompt = request.str_or("prompt", "")
+        let message = t3.orch.obj([("messageId", .Str("message${id[6..id.len()]}")), ("text", .Str(prompt.clone())), ("attachments", .Arr([]))])
+        if !d.is_repeat(command)? {
+            let model = choose_model(d, me, field(request, "target"))?
+            let (runtime, interaction) = child_modes(me, request)?
+            let fields: Vec<(str, t3.orch.J)> = [("projectId", field(me, "projectId")), ("title", .Str(created_title(me, request, i))), ("modelSelection", model), ("runtimeMode", .Str(runtime)), ("interactionMode", .Str(interaction)),
+                ("branch", field(me, "branch")), ("worktreePath", field(me, "worktreePath"))]
+            if !request.str_or("title", "").trim().is_empty() { fields.push(("titleRenamed", .Bool(true))) }
+            if !me.lacks("toolOverrides") { fields.push(("toolOverrides", field(me, "toolOverrides"))) }
+            if !prompt.is_empty() { fields.push(("initialMessage", message.clone())) }
+            told(try d.command("thread.create", command, id, fields), "Unable to create thread ${i + 1}: ")?
+        }
+        let made = d.thread(id)?
+        if made.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+        if !prompt.is_empty() && d.record("runs", id, "1 = 1", [])?.is_null() {
+            // The first try came without a prompt.
+            told(try d.command("message.dispatch", "${d.command_id("dispatch-thread", .Some(key.clone()))}:$i", id, [("messageId", field(message, "messageId")), ("text", .Str(prompt)), ("attachments", .Arr([])),
+                ("modelSelection", field(made, "modelSelection")), ("dispatchMode", t3.orch.obj([("type", .Str("start_immediately"))]))]), "Unable to start thread ${i + 1}: ")?
+        }
+        let latest = d.record("runs", id, "1 = 1", [])?
+        told(try d.command("thread.created.record", "${d.command_id("record-created-thread", .Some(key.clone()))}:$i", mine, [("runId", field(run, "id")), ("targetThreadId", .Str(id.clone())), ("targetRunId", field(latest, "id"))]),
+            "Unable to record thread ${i + 1} in the parent timeline: ")?
+        let model = field(made, "modelSelection")
+        out.push(t3.orch.obj([("threadId", .Str(id.clone())), ("link", .Str(d.link(id, made.str_or("title", "")))), ("runId", field(latest, "id")), ("status", .Str(latest.str_or("status", "idle"))), ("title", field(made, "title")),
+            ("createdBy", field(made, "createdBy")), ("creationSource", field(made, "creationSource")), ("providerInstanceId", field(model, "instanceId")), ("model", field(model, "model"))]))
+    }
+    t3.orch.obj([("threads", .Arr(out))])
+}
+
+/// Says in which step a refusal happened.
+fn told(done: Result<t3.orch.J, Failure>, step: str) fails { Failure } {
+    if done is .Err(f) { fail wrong(f.code, if f.code == "orchestration_error" { "$step${f.message}" } else { f.message }) }
+}
+
+/// Where a new worktree starts when the agent does not say: as the remote's default branch, else
+/// as what is checked out.
+fn usual_base(git: t3.vcs.Git, root: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let remotes = t3.vcs.remote_names(git, root)
+    if t3.vcs.default_branch(git, root, remotes) is .Some(branch) { return "${t3.vcs.primary_remote(remotes) ?? "origin"}/$branch" }
+    git.word(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? "HEAD"
+}
+
+/// The path of one of the project's worktrees as Git knows it. Nothing else on this machine will do.
+fn known_worktree(git: t3.vcs.Git, root: str, given: str) -> str needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    if (try std.sys.Fs.resolve(given)) is .Ok(wanted) {
+        for path in git.worktree_paths(root) { if (try std.sys.Fs.resolve(path)) is .Ok(real) && real == wanted { return path.clone() } }
+    }
+    fail wrong("invalid_request", "worktreePath must be one of the project's git worktrees. t3_worktree_list shows them.")
+}
+
+/// What to do about a worktree that cannot be made.
+fn worktree_hint(name: str, strategy: t3.orch.J) -> str {
+    match name {
+        "ThreadLaunchRepositoryUnusableError" => "Fix the repository's Git configuration, or use workspaceStrategy: {type: \"root\"}."
+        "ThreadLaunchBranchExistsError" => "Pass a branch name that does not exist yet, or omit branch to get a generated name."
+        "ThreadLaunchBranchConflictError" => {
+            let branch = strategy.str_or("branch", "")
+            let beside = branch.replace("/", "-")
+            "Use a name that does not nest under or contain an existing branch${if beside == branch { "" } else { ", such as \"$beside\"" }}."
+        }
+        _ => "Pass a branch, tag, or commit that exists there${if strategy.is_true("startFromOrigin") { "; no remote of the project has it either." } else { ", or set startFromOrigin:true if it exists only on a remote." }}"
+    }
+}
+
+/// The workspace of a launch with everything the agent left open.
+fn full_strategy(d: Desk, project: t3.orch.J, asked: t3.orch.J, repeat: bool) -> t3.orch.J needs { std.sys.Process, std.sys.Fs } fails { Failure } {
+    let out = asked.clone()
+    let git = d.areas.workspace.repos.git
+    let root = project.str_or("workspaceRoot", "")
+    if asked.is_str("type", "existing_worktree") { out.set("worktreePath", .Str(known_worktree(git, root, asked.str_or("worktreePath", ""))?)) }
+    if !asked.is_str("type", "worktree") || repeat { return out }
+    if git.word(root, ["rev-parse", "--is-inside-work-tree"]).is_none() && !(std.sys.Fs.exists(std.path.join(root, ".git")) ?? true) {
+        fail wrong("invalid_request", "Project \"${project.str_or("title", "")}\" ($root) is not a Git repository, so it cannot get a worktree. No thread was created. Use workspaceStrategy: {type: \"root\"}, or pass the projectId of a Git repository.")
+    }
+    if out.lacks("baseRef") { out.set("baseRef", .Str(usual_base(git, root))) }
+    if out.lacks("startFromOrigin") { out.set("startFromOrigin", .Bool(t3.orch.J.stored(t3.config.text_of(t3.config.load_settings(d.home.paths).value)).is_true("newWorktreesStartFromOrigin"))) }
+    out
+}
+
+/// `t3_thread_launch`.
+fn thread_launch(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Failure } {
+    let me = d.at_work()?
+    let (runtime, interaction) = child_modes(me, input)?
+    let key = input.str_at("clientRequestId")
+    let id = if key is .Some(k) { d.launch_id(k) } else { "mcp:${t3.config.uuid()}" }
+    let text = input.str_or("message", "")
+    let silent = text.trim().is_empty()
+    let names_itself = input.is_true("generateTitle")
+    if names_itself && silent { fail wrong("invalid_request", "Title generation requires a message or attachments. No thread was created.") }
+    let place = input.str_or("projectId", me.str_or("projectId", ""))
+    let before = d.thread(id)?
+    let repeat = !before.is_null()
+    if repeat && !before.is_str("projectId", place) { fail wrong("invalid_request", "A launch retry must use the original project.") }
+    let project = d.project(place)?
+    if project.is_null() { fail wrong("invalid_request", "The project was not found.") }
+    let strategy = full_strategy(d, project, input.copy_at("workspaceStrategy") ?? t3.orch.obj([("type", .Str("root"))]), repeat)?
+    let model = field(before, "modelSelection")
+    if !repeat { model = if input.lacks("modelSelection") { field(me, "modelSelection") } else { selection(d, me, field(me, "modelSelection"), field(input, "modelSelection"))? } }
+    let title = t3.orch.opening_line(input.str_or("title", ""))
+    let call = t3.orch.obj([("commandId", .Str(id.clone())), ("threadId", .Str(id.clone())), ("projectId", .Str(place)), ("title", .Str(if title.is_empty() { input.str_or("title", "") } else { title })),
+        ("modelSelection", model), ("runtimeMode", .Str(runtime)), ("interactionMode", .Str(interaction)), ("workspaceStrategy", strategy.clone()), ("createdBy", .Str("agent")), ("creationSource", .Str("mcp"))])
+    if input.copy_at("generateTitle") is .Some(v) { call.set("generateTitle", v) }
+    if !names_itself { call.set("titleRenamed", .Bool(true)) }
+    if !me.lacks("toolOverrides") { call.set("toolOverrides", field(me, "toolOverrides")) }
+    if !silent { call.set("initialMessage", t3.orch.obj([("messageId", .Str(id.clone())), ("text", .Str(text)), ("attachments", .Arr([]))])) }
+    let ready = match t3.orch.check_launch(d.db, d.areas.workspace.repos.git, call) {
+        .Ok(c) => c.clone()
+        .Err(e) => {
+            let why = field(e, "cause")
+            fail wrong("invalid_request", "${why.str_or("message", e.str_or("message", ""))} No thread was created. ${worktree_hint(why.str_or("name", ""), strategy)}")
+        }
+    }
+    let _ = d.send("orchestration.launchThread", ready)?
+    let made = d.thread(id)?
+    if made.is_null() { fail wrong("thread_not_found", "Thread $id was not found.") }
+    let run = d.record("runs", id, "json_extract(payload_json, '$.userMessageId') = ?2", [.Text(id.clone())])?
+    let link = d.link(id, made.str_or("title", ""))
+    if input.is_true("notifyOnCompletion") && !run.is_null() {
+        let _ = d.command("thread.after-run", d.command_id("launch-notice", .None), d.caller.thread, [("action", .Str("tell")), ("runId", field(run, "id")), ("launchedThreadId", .Str(id.clone())), ("link", .Str(link.clone()))])?
+    }
+    t3.orch.obj([("threadId", .Str(id)), ("link", .Str(link)), ("projectId", field(made, "projectId")), ("modelSelection", field(made, "modelSelection")), ("runId", field(run, "id")), ("status", field(run, "status"))])
+}

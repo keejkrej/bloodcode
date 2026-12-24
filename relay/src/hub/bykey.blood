@@ -1,0 +1,102 @@
+/// Signing in with one secret key, which the person who hosts the relay puts in `RELAY_KEY`. There
+/// is no account service. The relay forgets the key when it starts and keeps only its hash.
+namespace relay.hub
+
+/// Short keys are refused, because a key is all that stands before every machine.
+pub const KEY_LENGTH: u64 = 32
+/// Wrong keys from everybody together, however many addresses they come from.
+const WRONG_MS: i64 = 10_000
+const MAX_WRONG: u64 = 20
+/// How often the activity list tells of them, so that a flood does not push everything else out.
+const TOLD_MS: i64 = 600_000
+/// Marks a browser that signed in before, for as long as browsers keep a cookie.
+const KNOWN_COOKIE: str = "__Host-homeport-known"
+const KNOWN_MS: i64 = 34_560_000_000
+const MAX_KNOWN_TRIES: u64 = 10
+
+/// Wrong keys lately.
+pub struct Wrong {
+    pub count: u64 = 0
+    pub until_ms: i64 = 0
+    /// Since the activity list told of the first one.
+    pub more: u64 = 0
+    pub tell_ms: i64 = 0
+}
+
+/// The relay's seed and the key make the mark, so nobody can make one up, nothing has to be stored,
+/// and another key ends it.
+fn known_mark(seed: [u8; 32], key_hash: str, id: str) -> str { hash_of("known browser ${std.enc.hex_str(seed)} $key_hash $id") }
+
+/// The number of a browser that signed in before, or nothing.
+fn known_id(seed: [u8; 32], key_hash: str, r: relay.Request) -> str {
+    let parts = std.text.split(cookie(r, KNOWN_COOKIE), ".")
+    if parts.len() != 2 || parts[0].len() != 32 { return "" }
+    if std.crypto.ct_eq(std.bytes.of_str(parts[1]), std.bytes.of_str(known_mark(seed, key_hash, parts[0]))) { parts[0].clone() } else { "" }
+}
+
+/// Whether to look at a key at all. Strangers share one small allowance, so a flood of guesses is
+/// slow however it is spread. The owner's own browser has an allowance to itself and still gets in.
+fn Hub.may_guess(mut h: Hub, i: u64, known: str) -> bool {
+    if !known.is_empty() && h.tried("k $known", MAX_KNOWN_TRIES) { return true }
+    let from = h.conns[i].from.clone()
+    if !from.is_empty() && !h.tried("g $from", MAX_TRIES) { return false }
+    if h.wrong.until_ms <= h.now { h.wrong.count = 0; h.wrong.until_ms = h.now + WRONG_MS }
+    h.wrong.count < MAX_WRONG
+}
+
+fn Hub.enter_key(mut h: Hub, mut b: Book, i: u64, r: relay.Request, typed: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let base = h.settings.base()
+    let known = known_id(b.seed, h.settings.key_hash, r)
+    if !h.may_guess(i, known) {
+        h.answer(i, Page { status: 429, body: sign_in_page(base, true, "Too many keys were tried. Wait a minute and try again."), fields: [relay.Field { name: "retry-after", value: "60" }] })
+        return
+    }
+    if !std.crypto.ct_eq(std.bytes.of_str(hash_of(typed.trim())), std.bytes.of_str(h.settings.key_hash)) {
+        h.wrong.count += 1
+        if h.wrong.tell_ms == 0 {
+            h.wrong.tell_ms = h.now + TOLD_MS
+            let from = relay.tidy(h.conns[i].address, 45)
+            b.happened(if from.is_empty() { "A wrong key was tried" } else { "A wrong key was tried from $from" }, h.now)
+        } else { h.wrong.more += 1 }
+        h.login_failed(i, "This is not the key.")
+        return
+    }
+    let id = if known.is_empty() { relay.random_hex(16) } else { known }
+    h.let_in(mut b, i, r, [set_cookie(KNOWN_COOKIE, "$id.${known_mark(b.seed, h.settings.key_hash, id)}", KNOWN_MS / 1000)])
+}
+
+/// Once a second: sums up the wrong keys that the activity list has not told of.
+fn Hub.tell_wrong(mut h: Hub, mut b: Book) needs { std.sys.Fs, std.sys.Stdio } {
+    if h.wrong.tell_ms == 0 || h.now < h.wrong.tell_ms { return }
+    if h.wrong.more == 0 { h.wrong.tell_ms = 0; return }
+    b.happened(if h.wrong.more == 1 { "Another wrong key was tried" } else { "${h.wrong.more} more wrong keys were tried" }, h.now)
+    h.wrong.more = 0
+    h.wrong.tell_ms = h.now + TOLD_MS
+}
+
+/// Settles who may still be signed in when the relay starts: nobody who came in with another key or
+/// by another way. What proves the key is a salted hash beside the sessions. The owner's account
+/// is forgotten with a key, so going back to accounts takes the setup code again.
+pub fn Book.settle_way(mut b: Book, key_hash: str, now: i64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } fails { relay.Trouble } {
+    let was = std.text.split(b.way, " ")
+    let same = if key_hash.is_empty() { b.way == "account" || b.way.is_empty() }
+        else { was.len() == 3 && was[0] == "key" && std.crypto.ct_eq(std.bytes.of_str(hash_of("${was[1]} $key_hash")), std.bytes.of_str(was[2])) }
+    if same && !b.way.is_empty() { return }
+    let salt = relay.random_hex(16)
+    let way = if key_hash.is_empty() { "account" } else { "key $salt ${hash_of("$salt $key_hash")}" }
+    // All or nothing: an old session must not survive because half of this was saved.
+    let done: Result<(), bsqlite.Error> = try {
+        let _ = b.db.exec("BEGIN")?
+        if !same { let _ = b.db.exec("DELETE FROM sessions")? }
+        if !key_hash.is_empty() { let _ = b.db.exec("DELETE FROM facts WHERE name = 'owner'")? }
+        let _ = b.db.exec_params("INSERT OR REPLACE INTO facts (name, value) VALUES ('way', ?)", [text(way)])?
+        let _ = b.db.exec("COMMIT")?
+    }
+    if done is .Err(e) { fail relay.Trouble { message: "The relay cannot save how people sign in, so it does not start: $e" } }
+    let first = b.way.is_empty() && b.sessions.is_empty()
+    b.way = way
+    if !key_hash.is_empty() { b.owner = .None }
+    if same { return }
+    b.sessions.clear()
+    if !first { b.happened("The way to sign in changed, so everyone was signed out", now) }
+}
