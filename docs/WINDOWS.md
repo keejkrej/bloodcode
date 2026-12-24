@@ -2,14 +2,14 @@
 
 State on 2026-12-24. All of this was written on a Mac, and then run for the first time on one Windows 11
 Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. What came of it is under
-"What was tried". The background service is still missing.
+"What was tried". The background service was written after that and has never run on Windows.
 
 ## Leave the T3 Code in use alone
 
 - It lives in `%USERPROFILE%\.t3`, which is also where our `t3.exe` goes when nothing says otherwise.
   Set `$env:T3CODE_HOME` to a new folder in every shell, and also pass `--base-dir` and `--port`.
 - Never use port 3773, never stop a process you did not start, and never end one by its name.
-- Do not touch its scheduled task (`schtasks /query` only) or `%USERPROFILE%\.t3\userdata`.
+- Do not touch its scheduled task `t3code-DOMAIN-USER` (`schtasks /query` only) or `%USERPROFILE%\.t3\userdata`.
 - Listening on all addresses (`--lan`, `--host 0.0.0.0`) makes the firewall ask the person at the
   machine. Ask that person first.
 - The other rules in `docs/PLAN.md` hold too.
@@ -63,7 +63,8 @@ not show how PowerShell 7 or a real profile behaves; step 9 below does.
 `docs/PLATFORMS.md` lists what it checks. Parts of their own for Windows: Codex as npm's batch file, Claude
 Code as an unknown batch file with `&` in its name, a setup script in PowerShell, file names that
 reach hidden streams (`a.txt:x`) or leave the folder with `\`, folder junctions in place of links,
-Ctrl+C in place of SIGTERM (`ctrl-c.ps1`), and that `t3 service install` refuses.
+Ctrl+C in place of SIGTERM (`ctrl-c.ps1`), and the first part of `service-check.mjs`: the service's launcher,
+started by hand. No task is registered.
 
 `attack.mjs` and `work.mjs` in `server/src/tools/check` run on Windows too, each with a program and a free
 port: `node server\src\tools\check\work.mjs T3_BINARY PORT`. The checks of pull requests
@@ -154,12 +155,8 @@ server where that was in doubt. Porting them is still to be done.
 
 ## Known gaps
 
-Each of the first three is refused with a message.
+Each of the first two is refused with a message.
 
-- **Background service.** The original registers a task with the Task Scheduler
-  (`apps/server/src/cloud/bootService.ts`) that starts `serviceLauncher.ts`. Ours has none:
-  `t3 service install` says so, and `t3 up` falls back to a server in the terminal. This is the next thing to
-  write; see the next part.
 - `--bootstrap-fd` other than 0. A desktop app for Windows would use standard input.
 - Setup scripts when the machine has only `cmd.exe`; the original refuses the same.
 - Everything that `docs/status/server.md` lists as missing on every system.
@@ -169,60 +166,63 @@ Each of the first three is refused with a message.
 - WSL paths (`\\wsl$\...`), drives of other machines, and Windows on ARM were not considered beyond the path rules.
 - The desktop app does not build for Windows, and `tools/dev-env.sh` is for `sh` only.
 
-## The background service: what the original does, and what ours needs
+## The background service
 
-Read from the original at `6269920` (`cloud/bootService.ts`, `serviceLauncher.ts`), not tried: no task was
-registered. **Its task has one name for each Windows account, not for each home, so a test of ours on a
-machine with T3 Code in use would replace that person's service.** Test it in another account or another machine.
+`t3 service install`, `status`, `restart`, `uninstall` and `t3 up` work through a task of the Task Scheduler,
+as the original does it (`cloud/bootService.ts`, `serviceLauncher.ts`). **None of this has run on Windows.** Unit
+tests play the Task Scheduler, and the launcher ran for real on a Mac with the task's arguments.
 
-**The task.** Its name is `t3code-USERDOMAIN-USERNAME`. Its file is `%LOCALAPPDATA%\t3code\t3code-task.xml`,
-UTF-16LE with a byte order mark and without an XML declaration. Without `LOCALAPPDATA` or a user name the
-service is unsupported. The file says, as version 1.2:
+**The user's own service has the same name.** A Windows account has one task, `t3code-USERDOMAIN-USERNAME`, for the
+original and for ours. Ours writes `T3 Code server (bloodcode ID)` into the description, where `ID` stands
+for the T3 home. Before every command that changes something it reads the task again, and goes on only when it finds that
+mark or no task at all. A task without the mark, a file without it, or a Task Scheduler that does not answer clearly
+stops it. To replace the original's service, the user removes it with the T3 Code that installed it.
 
-- Triggers: at the logon of `USERDOMAIN\USERNAME`, and from 2000-01-01T00:00:00 every minute (`PT1M`). The
-  second one is the restart: `conhost` always reports 0, so restarting on failure would never happen.
-- Principal: that user, `InteractiveToken`, `LeastPrivilege`. So nothing asks for an administrator, and the
-  service runs only while the user is signed in.
-- Settings: `IgnoreNew` for a second instance, batteries do not matter, no time limit (`PT0S`), priority 5
-  (the usual 7 is below normal).
-- Action: `%SystemRoot%\System32\conhost.exe` in the user's home folder, with
-  `--headless "VERSION\t3.exe" "__service-launcher" "--base-dir" "HOME" "--log-file" "LOGS\boot-service.log" "--service-unit" "t3code-task.xml"`.
-  Each argument is quoted and backslashes at its end are doubled. `--headless` is what keeps a window away. The
-  launcher takes flags because a task can neither set variables nor redirect output.
+**The trial.** Only after the user has said yes to a scheduled task for about two minutes:
 
-**Commands**, all `%SystemRoot%\System32\schtasks.exe` with `/TN NAME`:
+```powershell
+$node = powershell -NoProfile -ExecutionPolicy Bypass -File tools\platforms\node.ps1
+& $node tools\platforms\service-check.mjs .\t3.exe 24611 --register-a-task
+```
+
+It uses a task named `bloodcode-check-` and twelve letters, which it removes at the end, and compares the user's own
+task before and after. If it is interrupted, remove its task by hand: `schtasks /Query /FO LIST | findstr bloodcode-check`
+shows the name, then `schtasks /End /TN NAME` and `schtasks /Delete /TN NAME /F`.
+
+`t3` takes that name only when both the variable `T3CODE_CHECK_TASK` and the file `check-task` in the T3 home hold the
+same twelve letters. With only one of them every service command fails; it never goes on with the real name.
+The usual home `%USERPROFILE%\.t3` cannot be a check's.
+
+**The task**, in `cli/tasks.blood`, is the original's but for the description:
+
+- The file is `%LOCALAPPDATA%\t3code\t3code-task.xml`, UTF-16LE with a byte order mark. Without `LOCALAPPDATA` or a
+  user name there is no service.
+- It starts when the user signs in, and every minute if it does not run. The second is the restart: `conhost`
+  always reports success, so restarting on failure would never happen.
+- It runs as that user without more rights, and only while the user is signed in.
+- It starts `conhost.exe --headless "VERSION\t3.exe" "__service-launcher" "--base-dir" "HOME" "--log-file" "LOG" "--service-unit" "t3code-task.xml"`.
+  `--headless` keeps a window away.
+- The Task Scheduler puts values in place of `%NAME%` and `$(NAME)`, so an install with these in a path is refused.
+
+**What the commands do:**
 
 | | |
 | --- | --- |
-| Install | Stop the old one, write the state, then the file, `/Create /XML FILE /F`, `/Run`. |
-| Stop | `/Change /DISABLE` first, or the minute trigger starts it again. Then `/End`, then wait up to 120 s until the launcher's lock is free. |
-| `/End` refused | Find the `conhost.exe` whose command line holds `"__service-launcher" "--base-dir" "HOME"` through `Win32_Process`, and `taskkill /PID N /F`. |
-| Start again | `/Change /ENABLE`, or `/Create` when it is gone, then `/Run`. |
-| Restart from inside the service | `/Create`, `/End`, `/Run`. `/End` ends only `conhost`; the old launcher stops in order while the new one waits for the lock. |
-| Install without starting | `/Create`, with `<Enabled>false</Enabled>` in the settings if the task was disabled or absent. |
-| Remove | Stop, then `/Delete /F`. |
-| Status | `/Query /XML` for whether it is disabled, the launcher's lock for whether it runs. `/Query /HRESULT` ends with `0x80070002` when there is no such task. |
+| Install | Stop, write the state and the file, `/Create`, `/Run`, wait up to 10 s for the launcher. |
+| Stop, as part of the others | `/Change /DISABLE`, so that the next minute does not start it. Ask the launcher through `runtime\.service-request`, up to 25 s. Then `/End`. |
+| `/End` refused, or without effect | Look for the `conhost.exe` that runs a build of ours for this very home, and end it by its number and start time. After 120 s in all: say so, and switch the task on again. |
+| Restart | Stop, `/Change /ENABLE` or `/Create` when the task is gone, `/Run`. |
+| Restart or install from inside the service | Only ask the launcher, which starts the build that is selected then. A command that stopped its own service would end with it. |
+| Uninstall | Stop, `/Delete`, remove the file. From inside: the same, with the stop last. |
 
-**What ours has to do**, in `cli/service.blood` and `cli/launcher.blood`:
+**The launcher** writes the server's output and its own lines to the log. It holds the original's lock
+`runtime\service-launcher.lock`, which is how the commands see that it runs. It stops the server through the file
+`runtime\.service-stopping`, which the server looks for each second, and ends it after 15 s. When its console is gone, as
+after `/End`, it does the same. What the server started ends with it.
 
-1. A third kind of `Host` beside launchd and systemd, with the file, its `UTF-16LE` form and the steps above.
-   `Step` knows only programs; waiting for the lock and disabling need steps of their own.
-2. `refuse_others` before anything else. The file cannot carry our mark as a variable, so put it into the
-   `Description`, and read home and program back out of the `Arguments`. A task that exists without
-   its file counts as another's.
-3. The launcher reads `--log-file` and `--service-unit`, and writes its own lines and the server's output
-   to that log itself.
-4. A lock in `runtime\service-launcher.lock`: an exclusive SQLite transaction, as the original's, so that
-   each sees the other. It is taken before the state is read again.
-5. A stop. `/End` kills `conhost` without a word, and the launcher learns of it only through its console. Ours
-   must notice that too, as `CTRL_CLOSE_EVENT` or as the end of its standard input, and has only
-   seconds for the first. Which of the two arrives below `conhost --headless` has to be tried.
-6. Passing the stop on. `launch` kills the server with `Signal.Term`, which on Windows ends it at once. The original
-   sends a message through a pipe. Ours could start the server in the same console and send it Ctrl+C, which it
-   understands already, or give it standard input and close that.
-7. `free_kib` asks `df`, which Windows does not have, so the launcher would never wait for space.
-8. When the launcher fails, it runs `/End` on its own task. Agents that were left behind would otherwise keep
-   `conhost`, and so the task, alive, and the minute trigger would never start it again.
-9. What the server starts ends with it, through job objects. So a `t3 service restart` that runs inside the
-   service would be ended by its own `/End` before it gets to `/Run`. It has to leave that job first, or trust
-   the minute trigger to start the service again.
+**To be found out in the trial:** whether the launcher outlives its console after `/End` long enough to stop the server in
+order (otherwise the server is ended at once, as by the Task Manager), whether `/Query /HRESULT` gives 2 for a
+missing task, and how names with umlauts come back from `schtasks`.
+
+Unlike the original: its locks for choosing a version and for "serving" are not taken, and there is no install
+without starting. `t3 service stop` does not exist there, so it does not here.
