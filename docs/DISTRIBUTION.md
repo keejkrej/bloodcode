@@ -159,6 +159,21 @@ tools/platforms/package.sh linux-arm64
 tools/platforms/package.sh windows-x64
 ```
 
+For a coordinated release, build the ordinary web client once from the clean,
+pinned checkout with an empty compiler store. Leave out `--fleet`. Review the
+client and record the commit-bound digest before packaging.
+
+```sh
+stage=$(mktemp -d)
+BLOOD_DB="$stage/web.db" web/build "$stage/client"
+node tools/platforms/package-files.mjs client-digest "$stage/client"
+```
+
+Set `BLOODCODE_RELEASE_CLIENT` to that client directory and
+`BLOODCODE_RELEASE_CLIENT_SHA256` to its approved digest for each server and app
+build. The packager checks the files, source revision and digest before and
+after copying. Leave both unset for a normal independent build.
+
 Archives and their matching `.sha256` files land under `out/packages`. For an isolated
 installation rehearsal, use `node tools/platforms/package-check.mjs ARCHIVE` on macOS
 or Linux. On Linux, use a Linux package matching the host CPU. Supply the path of a

@@ -63,6 +63,41 @@ function checkClient(dir) {
   }
 }
 
+// Release builds can reuse one reviewed, non-fleet client across all platforms.
+// The digest covers the commit as well as every allowed path and its exact bytes.
+function clientIdentity(dir) {
+  checkClient(dir);
+  scan(dir);
+  const pin = command("git", ["-C", root, "rev-parse", "HEAD"]);
+  requireOk(/^[a-f0-9]{40}$/.test(pin) && !command("git", ["-C", root, "status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"]),
+    "staging a reviewed client requires a clean source checkout");
+  const files = readdirSync(dir, { recursive: true }).filter((name) => lstatSync(join(dir, name)).isFile()).sort();
+  const hash = createHash("sha256").update("bloodcode-web-v1\0" + pin + "\0");
+  for (const name of files) {
+    const bytes = readFileSync(regular(dir, name));
+    hash.update(name + "\0" + createHash("sha256").update(bytes).digest("hex") + "\0");
+  }
+  return { digest: hash.digest("hex"), files };
+}
+
+function buildClient(dir) {
+  const { BLOODCODE_RELEASE_CLIENT: source, BLOODCODE_RELEASE_CLIENT_SHA256: expected } = process.env;
+  if (source === undefined && expected === undefined) {
+    execFileSync(join(root, "web/build"), [dir], { stdio: "inherit" });
+    return;
+  }
+  requireOk(source && /^[a-f0-9]{64}$/.test(expected ?? ""), "supply both the release client and its approved digest");
+  const input = clientIdentity(source);
+  requireOk(input.digest === expected, "release client differs from the approved digest or commit");
+  mkdirSync(dir);
+  for (const name of input.files) {
+    const out = join(dir, name);
+    mkdirSync(dirname(out), { recursive: true });
+    copyFileSync(regular(source, name), out, constants.COPYFILE_EXCL);
+  }
+  requireOk(clientIdentity(dir).digest === expected, "staged client differs from the approved digest");
+}
+
 function checkOrigin(value) {
   const match = /^https:\/\/([a-z0-9.-]+)(?::([1-9][0-9]{0,4}))?$/.exec(value);
   requireOk(match && match[0] === value && match[1].length <= 253 && Number(match[2] ?? 443) <= 65535
@@ -172,7 +207,9 @@ try {
   else if (kind === "server") serverPackage(path, option);
   else if (kind === "stage-installer" || kind === "installer") installer(path, option, kind === "stage-installer");
   else if (kind === "client") { checkClient(path); scan(path); }
-  else throw new Error("expected app, client, notices, origin, installer, stage-installer or server");
+  else if (kind === "client-digest") console.log(clientIdentity(path).digest);
+  else if (kind === "build-client") buildClient(path);
+  else throw new Error("expected app, client, client-digest, build-client, notices, origin, installer, stage-installer or server");
 } catch (error) {
   console.error("package:", error.message);
   process.exitCode = 1;

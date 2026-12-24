@@ -20,7 +20,7 @@ payload="$work/$release/payload"
 mkdir -p "$payload"
 tools/platforms/build.sh "$target" "out/$target/$program" release
 cp "out/$target/$program" "$payload/$program"
-web/build "$payload/client"
+node tools/platforms/package-files.mjs build-client "$payload/client"
 node tools/platforms/package-files.mjs notices "$payload"
 node tools/platforms/package-files.mjs server "$payload" "$target"
 node tools/platforms/package-files.mjs stage-installer "$work/$release" "$target"
