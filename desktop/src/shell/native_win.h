@@ -16,6 +16,10 @@ bool t3_win_key(uint64_t host, UINT msg, WPARAM wp, LPARAM lp);
 // The window (HWND), or NULL while there is none.
 void *t3_win_window(void);
 void t3_shell_take_drops(HWND win);
+void t3_shell_preview_start(uint64_t host);
+// A check's press or key, when it belongs to a page of the browser panel.
+bool t3_preview_test_press(float x, float y);
+bool t3_preview_test_key(uint32_t ch, uint32_t mods);
 void t3_shell_hint(HWND win, const wchar_t *text);
 bool t3_shell_hinting(void);
 
