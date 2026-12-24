@@ -192,7 +192,7 @@ final class Connections {
             case "send" -> { if (link != null) link.send(Phone.utf8(o.getString("text"))); }
             case "fetch" -> {
                 if (link != null && link.route == r && link.wire != null && r.machine.url.equals(o.getString("url"))) link.fetch(o);
-                else phone.tell(Native.FETCHED, n, "", o.getLong("job") + " 0");
+                else phone.tell(Native.FETCHED, n, "This machine changed. Reconnect and try again.", o.getLong("job") + " 0");
             }
             case "recall" -> {
                 if (r == null) { phone.tell(Native.ANSWERED, n, "", ""); return; }
@@ -297,23 +297,27 @@ final class Connections {
             JSONObject h = o.getJSONObject("headers");
             for (Iterator<String> i = h.keys(); i.hasNext(); ) { String key = i.next(); extra.put(key, h.getString(key)); }
             phone.workers.execute(() -> {
+                String problem = "The machine did not provide a valid upload address.";
                 try {
                     if (!file.isEmpty() && (signed || !"POST".equals(method) || !path.startsWith("/api/attachments/upload/")))
                         throw new IOException("Unexpected upload.");
+                    problem = "Could not read the picture. Attach it again.";
                     byte[] body = !file.isEmpty() ? Photos.read(phone, file) : method.equals("GET") ? null : Phone.utf8(text);
+                    problem = "Could not reach the machine. Check your connection.";
                     Net.Answer a = route.fetch(net, method, path, extra, body, signed);
                     phone.main.post(() -> {
                         if (!current()) return;
-                        int accepted = phone.tell(Native.FETCHED, n, a.body, Phone.utf8(job + " " + a.status));
-                        // A disconnect before this callback leaves the outbox needing the file.
-                        if (accepted != 0 && !file.isEmpty() && a.status >= 200 && a.status < 300)
-                            phone.storage.execute(() -> Photos.drop(phone, file));
+                        // An upload can succeed while the message is refused. The mobile
+                        // outbox asks us to drop a picture after acceptance or discard.
+                        phone.tell(Native.FETCHED, n, a.body, Phone.utf8(job + " " + a.status));
                     });
                 } catch (IOException e) {
+                    // Neither a signed upload URL nor a local path belongs in an error message.
+                    String reason = e instanceof SSLException ? "A secure connection to the machine failed." : problem;
                     phone.main.post(() -> {
                         if (!current()) return;
                         if (e instanceof Relay.SignedOut) phone.expired(Connections.this);
-                        else phone.tell(Native.FETCHED, n, "", job + " 0");
+                        else phone.tell(Native.FETCHED, n, reason, job + " 0");
                     });
                 }
             });

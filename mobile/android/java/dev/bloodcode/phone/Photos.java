@@ -93,8 +93,11 @@ public final class Photos extends ContentProvider {
 
     private static File chosen(Context context, String path) throws IOException {
         File file = new File(path);
-        if (!file.getName().matches("chosen-[a-f0-9-]{36}\\.jpg") || !directory(context).equals(file.getParentFile())
-            || !file.equals(file.getCanonicalFile())) throw new IOException("Unknown attachment.");
+        File folder = directory(context);
+        // Android can expose the same private cache under two equivalent user-0 paths.
+        // Resolve its parent independently so a symlink can never redirect one attachment.
+        if (!file.getName().matches("chosen-[a-f0-9-]{36}\\.jpg") || !folder.equals(file.getParentFile())
+            || !new File(folder.getCanonicalFile(), file.getName()).equals(file.getCanonicalFile())) throw new IOException("Unknown attachment.");
         return file;
     }
 
