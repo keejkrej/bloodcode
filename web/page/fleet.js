@@ -7,6 +7,7 @@ const utf8 = new TextEncoder()
 const OFFLINE = "This machine is offline."
 const WRONG = "The machine's identity changed. Waiting for the dashboard to update."
 const REFUSED = "The machine did not accept this connection. Trying again."
+const WAITING = "Waiting for approval on this machine."
 class Trouble extends Error {}
 const word = (s, max = 8192) => typeof s === "string" && s.length <= max && /^[A-Za-z0-9._~-]+$/.test(s)
 const nameOf = (s) => typeof s === "string" ? s.replace(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 512) : ""
@@ -52,23 +53,52 @@ export class Fleet {
     this.closed = false
   }
 
+  // Timers can be suspended while the tab sleeps. Check the same fixed deadline
+  // on wake and before using a route, even when the dashboard is unreachable.
+  active() {
+    if (!this.closed && this.until !== undefined && Date.now() >= this.until) this.expired()
+    return !this.closed
+  }
+
+  deadline(until) {
+    if (!Number.isSafeInteger(until) || (this.until !== undefined && this.until !== until)) {
+      this.expired()
+      return false
+    }
+    this.until = until
+    if (!this.active()) return false
+    clearTimeout(this.expiry)
+    // Thirty days won't fit in a signed 32-bit timer delay.
+    this.expiry = setTimeout(() => this.deadline(until), Math.min(0x7fffffff, until - Date.now()))
+    return true
+  }
+
   // A refresh on wake supersedes a slow poll. Neither a stale 401 nor a late successful
   // response can change the next session. Network errors alone never remove a machine.
   async refresh() {
-    if (this.closed) return
+    if (!this.active()) return
     clearTimeout(this.timer)
     this.poll?.abort()
     const { signal } = this.poll = new AbortController()
     try {
       const r = await dashboard("machines", signal)
+      signal.throwIfAborted()
       if (r.status === 401) return this.expired()
       if (!r.ok) throw new Trouble(OFFLINE)
-      const doc = await r.json()
+      const doc = await r.json().catch(() => null)
       signal.throwIfAborted()
-      const rows = directory(doc)
+      if (!this.deadline(doc?.sessionExpiresAt)) return
       // The relay binds CSRF to the browser session. A different cookie in another
       // tab cannot inherit any of the current account's open sockets or thread state.
-      if (this.csrf && this.csrf !== doc.csrf) return this.expired()
+      if (this.csrf && doc?.csrf && this.csrf !== doc.csrf) return this.expired()
+      let rows
+      try { rows = directory(doc) }
+      catch {
+        // A successful response with ambiguous identities cannot authorize use
+        // of the old addresses. Keep their rows until a valid poll replaces them.
+        for (const member of this.members.values()) member.route?.retire()
+        throw new Trouble(WRONG)
+      }
       this.csrf = doc.csrf
       const next = new Map(), expected = [], machines = []
       let back = false
@@ -107,6 +137,7 @@ export class Fleet {
     this.closed = true
     this.poll?.abort()
     clearTimeout(this.timer)
+    clearTimeout(this.expiry)
     for (const m of this.members.values()) m.route?.retire()
     this.members.clear()
     this.last = this.csrf = ""
@@ -125,9 +156,20 @@ export class Fleet {
     if (r.status !== 204 && r.status !== 401) throw new Trouble(REFUSED)
   }
 
+  // The relay pins connect-src to the machine origins known when it served the
+  // document. A newly enrolled machine can need a new document and a new policy.
+  blocked(uri) {
+    let url
+    try { url = new URL(uri) } catch { return }
+    if (url.protocol === "wss:") url.protocol = "https:"
+    for (const m of this.members.values()) if (m.url === url.origin && m.route) m.route.blocked = true
+  }
+
   find(id, url) {
+    if (!this.active()) throw new Trouble(REFUSED)
     const m = this.members.get(id)
     if (!m?.route || m.url !== url) throw new Trouble(OFFLINE)
+    if (m.route.blocked) throw new Trouble("Reload the dashboard to connect to this machine.")
     return m.route
   }
 
@@ -141,7 +183,7 @@ export class Fleet {
       const route = this.find(id, url)
       const r = await route.job(method, path, headers, body, secret)
       const result = r.ok ? (keep ? await r.blob() : await r.text()) : ""
-      route.signal.throwIfAborted()
+      route.check()
       return [r.status, result]
     } catch { return [0, "The machine could not complete this request."] }
   }
@@ -161,41 +203,51 @@ class Route {
     this.controller.abort()
     clearTimeout(this.timer)
     this.key = this.session = this.waiting = null
+    const member = this.fleet.members.get(this.id)
+    if (member?.route === this) member.route = null
+  }
+
+  check() {
+    if (!this.fleet.active()) throw new Trouble(REFUSED)
+    this.signal.throwIfAborted()
   }
 
   async call(path, init = {}, ms = 15000) {
-    this.signal.throwIfAborted()
+    this.check()
     const r = await fetch(this.url + path, {
       ...init, credentials: "omit", redirect: "error", cache: "no-store",
       signal: AbortSignal.any([this.signal, AbortSignal.timeout(ms)]),
     })
-    this.signal.throwIfAborted()
+    this.check()
     return r
   }
 
   async identify() {
     const card = await this.call("/.well-known/t3/environment")
-    if (!card.ok || (await card.json()).environmentId !== this.id) throw new Trouble(WRONG)
-    this.signal.throwIfAborted()
+    if (!card.ok) throw new Trouble(OFFLINE)
+    const id = (await card.json().catch(() => null))?.environmentId
+    this.check()
+    if (id !== this.id) { this.retire(); throw new Trouble(WRONG) }
   }
 
   async grant() {
     const key = this.key ?? await proofKey()
     const { crv, kty, x, y } = key.jwk
     const jkt = base64(await crypto.subtle.digest("SHA-256", utf8.encode(JSON.stringify({ crv, kty, x, y }))))
-    this.signal.throwIfAborted()
+    this.check()
     this.key = key
     const form = new URLSearchParams({ dpop_jkt: jkt })
     if (this.waiting) form.set("ticket", this.waiting)
     const r = await dashboard(`machines/${this.label}/connect`, this.signal, this.fleet.csrf, form)
+    this.check()
     if (r.status === 401) { this.fleet.expired(); throw new Trouble(REFUSED) }
     if (r.status === 409) throw new Trouble(OFFLINE)
     const doc = await r.json()
-    this.signal.throwIfAborted()
+    this.check()
     this.waiting = null
     if (r.status === 403 && doc.error === "waits" && word(doc.ticket, 80)) {
       this.waiting = doc.ticket
-      throw new Trouble("Waiting for approval on this machine.")
+      throw new Trouble(WAITING)
     }
     if (!r.ok || doc.url !== this.url || doc.environmentId !== this.id || !word(doc.code, 200)
       || !(Date.parse(doc.expiresAt) > Date.now())) throw new Trouble(WRONG)
@@ -210,10 +262,17 @@ class Route {
     })
     const dpop = await proof(this.key, "POST", this.url + "/oauth/token")
     const r = await this.call("/oauth/token", { method: "POST", headers: { dpop }, body })
+    if (r.status === 403) {
+      const error = await r.json().catch(() => null)
+      this.check()
+      // The machine keeps the pending request for this proof key. On retry the
+      // relay returns its grant again. No approval code needs to be stored or shown.
+      if (error?.code === "connect_approval_pending") throw new Trouble(WAITING)
+    }
     if (old && (r.status === 401 || r.status === 403)) return this.exchange(null)
     if (!r.ok) throw new Trouble(REFUSED)
     const got = await r.json()
-    this.signal.throwIfAborted()
+    this.check()
     if (got.token_type !== "DPoP" || !word(got.access_token) || !Number.isSafeInteger(got.expires_in)
       || got.expires_in < 1 || got.expires_in > 86400) throw new Trouble(REFUSED)
     const ms = got.expires_in * 1000
@@ -226,7 +285,7 @@ class Route {
 
   // A token is only exchanged once, even if a socket and an HTTP request need it at once.
   async credential(refused) {
-    this.signal.throwIfAborted()
+    this.check()
     if (this.pending) return this.pending
     if (this.session && refused !== this.session && this.session.due > Date.now()) return this.session
     try { return await (this.pending = this.exchange(this.session)) }
@@ -256,7 +315,7 @@ class Route {
     const { ticket } = await r.json()
     if (!word(ticket)) throw new Trouble(REFUSED)
     const dpop = await proof(this.key, "GET", this.url + "/ws", ticket)
-    this.signal.throwIfAborted()
+    this.check()
     // The browser offers the two one-use values in headers. Only the public protocol
     // may be selected by the server. No secret travels in a URL, even on a failed upgrade.
     const protocols = ["bloodcode.rpc.v1", "ticket." + base64(utf8.encode(ticket)), "dpop." + dpop]
@@ -264,11 +323,13 @@ class Route {
   }
 
   async job(method, path, extra, body, secret) {
+    // Jobs belong to an identified connection. They may never bootstrap a route.
+    if (!this.session) throw new Trouble(OFFLINE)
     if (!secret) {
       // The shared client speaks the server's signed file protocol. Move the one
       // capability to a header and discard the name. Never add a session to this call.
-      const upload = method === "POST" && /^\/api\/attachments\/upload\/([\w.-]+)$/.exec(path)
-      const download = method === "GET" && /^\/api\/assets\/([\w.-]+)\/[^/?#]*$/.exec(path)
+      const upload = method === "POST" && /^\/api\/attachments\/upload\/([\w-]+\.[\w-]+)$/.exec(path)
+      const download = method === "GET" && /^\/api\/assets\/([\w-]+\.[\w-]+)\/[^/?#]*$/.exec(path)
       const token = (upload || download)?.[1]
       if (!word(token)) throw new Trouble(REFUSED)
       return this.call(upload ? "/api/attachments/upload/file" : "/api/assets/file", { method, headers: { "X-Bloodcode-Asset": token }, body }, 120000)

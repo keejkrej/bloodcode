@@ -85,7 +85,15 @@ async function start(Fleet) {
     sockets.closeAll()
     memory.clear()
     files.clear()
-    document.querySelector("#app").hidden = true
+    // Navigation may fail offline. Clear the protected canvas and accessibility
+    // mirror here, before attempting to return to the dashboard.
+    const app = document.querySelector("#app")
+    app.hidden = true
+    app.replaceChildren()
+    host.nodes.clear()
+    host.painter.pictures.clear()
+    host.canvas.width = 0
+    host.input.value = ""
   }
   async function leave(signOut) {
     stop()
@@ -120,6 +128,10 @@ async function start(Fleet) {
   addEventListener("online", resume)
   document.addEventListener("visibilitychange", () => { if (!document.hidden) resume() })
   if (fleet) {
+    addEventListener("focus", () => fleet.active())
+    document.addEventListener("securitypolicyviolation", (event) => {
+      if (event.effectiveDirective === "connect-src" && event.disposition === "enforce") fleet.blocked(event.blockedURI)
+    })
     addEventListener("pagehide", () => { stop(); fleet.dispose() })
     // Never restore an old account's canvas or live connections from the back-forward cache.
     addEventListener("pageshow", (e) => { if (e.persisted) location.reload() })
