@@ -15,6 +15,11 @@ Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. Wh
 - `bloodcode service install` and `bloodcode up` register a scheduled task of our own, `bloodcode-DOMAIN-USER`. Run them only after the user's yes, or under a check's name (see "The background service").
 - The other rules in `docs/PLAN.md` hold too.
 
+## Server package
+
+See [Distribution](DISTRIBUTION.md) for a normal user installation and update.
+The separate testing bundle below includes Node and integration scripts.
+
 ## First run: with what a Mac built
 
 This installs nothing. The machine needs Windows 10 or 11 (x64) and Git, which T3 Code needs anyway.
