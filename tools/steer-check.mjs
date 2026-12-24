@@ -5,12 +5,12 @@
 // No account and no network: homes, keys and the models' address are made up.
 // usage: node tools/steer-check.mjs BINARY PORT [claude|codex|old-claude|old-codex …]    (uses PORT and PORT+1)
 import crypto from "node:crypto";
-import { answerRequests, supervised, waitForModel } from "./check-requests.mjs";
+import { supervised, waitForModel, watchTurn } from "./check-requests.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { check, finish, makeRoot, pause, startServer, until } from "./test-server.mjs";
+import { check, finish, makeRoot, pause, startServer } from "./test-server.mjs";
 
 const [binary, port, ...chosen] = process.argv.slice(2);
 const kinds = chosen.length ? chosen : ["claude", "codex", "old-claude", "old-codex"];
@@ -69,7 +69,7 @@ const address = `http://127.0.0.1:${Number(port) + 1}`;
 fs.writeFileSync(path.join(dir("codex-home"), "config.toml"), `model_provider = "local"\n[model_providers.local]\nname = "local"\nbase_url = "${address}/v1"\nenv_key = "STAND_IN"\nwire_api = "responses"\nrequest_max_retries = 0\nstream_max_retries = 0\nsupports_websockets = false\n`);
 const agent = (driver, binaryPath, homePath) => ({ driver, enabled: true, config: { binaryPath, homePath } });
 const server = await startServer(binary, port, {
-  root, home: path.join(root, "home"),
+  root, home: path.join(root, "home"), callTimeoutMs: 30000,
   settings: { providerInstances: {
     codex: agent("codex", found("codex"), dir("codex-home")), claudeAgent: agent("claudeAgent", found("claude"), dir("claude-home")),
     oldcodex: agent("codex", scripted("codex"), dir("old-codex-home")), oldclaude: agent("claudeAgent", scripted("claude"), dir("old-claude-home")),
@@ -101,13 +101,10 @@ const late = [
   () => ["APPROVE echo hi", /^decided: .*(allow|accept)/],
   (word) => [`CALL create_threads ${JSON.stringify({ threads: [{ title: `made by ${word}`, prompt: "SAY made" }] })}\nSAY late`, /^late$/],
 ];
-const settle = async (id, runs, expected, answered) => {
-  return until(async () => {
-    const p = await read(id);
-    await answerRequests(p, expected, answered, order);
-    return p.runs.length >= runs && p.runs.every(over) && !p.runtimeRequests.some((r) => r.status === "pending") ? p : pause(150);
-  }, 40000);
-};
+const settle = (threadId, dispatched, expected, seen) => watchTurn({
+  threadId, dispatched, read, order, expected: () => expected, seen,
+  ready: (p) => p.runs.length && p.runs.every(over) && !p.runtimeRequests.some((r) => r.status === "pending"),
+});
 
 /**
  * One turn, and a message for it `ms` after the moment that lets it end. With `then` "stop", Stop follows
@@ -124,31 +121,28 @@ async function race(kind, i, ms, then = "") {
   if (made._tag !== "Success") return { id, wrong: "no thread" };
   supervised(await read(id));
   const begun = say(id, `first-${word}`, real ? `say ${word}` : short ? "SAY first" : `HOLD ${word}\nSAY first`, { type: "start_immediately" });
-  const firstCall = () => waitForModel({ threadId: id, dispatched: begun, called: () => !real || asked.has(word), read, order });
   let run;
   if (then === "early") run = { id: `run:thread:${id}:ordinal:1` };
-  else if (short) {
-    await begun;
-    run = await until(async () => (await read(id)).runs[0]);
-  } else {
-    run = await firstCall();
-    if (!real) fs.writeFileSync(path.join(work, "go", word), "");
+  else {
+    run = await waitForModel({ threadId: id, dispatched: begun, called: () => !real || asked.has(word), short, read, order });
+    if (!real && !short) fs.writeFileSync(path.join(work, "go", word), "");
   }
   if (!run) return { id, wrong: "no turn" };
   if (then !== "early") await pause(ms);
   const [text, answer] = real ? [`say late${word}`, new RegExp(`^heard ${word},late${word}\\.$`)] : late[i % late.length](word);
   const steer = say(id, `late-${word}`, text, { type: "steer_active", targetRunId: run.id });
-  // For the early race put both messages on the wire before the first read.
-  const [sent] = await Promise.all([steer, then === "early" && real ? firstCall() : undefined]);
-  if (stop) await order("run.interrupt", { threadId: id, runId: run.id });
-  if (sent._tag !== "Success") return { id, wrong: sent };
+  // For the early race put both messages on the wire before the first read. Watch approvals
+  // immediately, even if the opening message or steer never gets a dispatch reply.
+  const dispatched = Promise.all([begun, steer]).then(async ([first, sent]) => {
+    if (stop) await order("run.interrupt", { threadId: id, runId: run.id });
+    return first._tag === "Success" ? sent : first;
+  });
   const expected = { kind, script: text, cwd: path.join(root, `repo${i % FOLDERS}`) };
   const answered = new Set();
-  await settle(id, 1, expected, answered);
+  await settle(id, dispatched, expected, answered);
   // Long enough for an answer that nobody wants any more.
   await pause(stop ? THINKS_MS + 900 : 500);
-  const p = await settle(id, 1, expected, answered);
-  if (!p) return { id, wrong: "no end", now: (await read(id)).runs.map((r) => r.status) };
+  const p = await settle(id, dispatched, expected, answered);
   const home = p.runs.find((r) => r.id === p.messages.find((m) => m.id === `late-${word}`)?.runId);
   const answers = p.turnItems.filter((t) => t.type === "assistant_message" && answer.test((t.text ?? "").trim()));
   const outside = p.turnItems.filter((t) => t.type === "assistant_message" || t.type === "dynamic_tool").filter((t) => { const r = p.runs.find((x) => x.id === t.runId); return !r || Date.parse(t.startedAt) > Date.parse(r.completedAt); });
