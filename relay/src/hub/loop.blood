@@ -1,0 +1,212 @@
+/// Moves bytes between sockets and the hub, on one thread.
+namespace relay.hub
+
+const LISTENER: u64 = 4_294_967_296
+const WAKER: u64 = 4_294_967_297
+const SIGNALS: u64 = 4_294_967_298
+const TICK_NS: u64 = 1_000_000_000
+const READ_VISITOR: u64 = 32_768
+const READ_MACHINE: u64 = 262_144
+/// A visitor that takes nothing for this long is gone.
+const STUCK_MS: i64 = 60_000
+
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Runs the relay until the platform stops it.
+pub fn serve(s: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.os.Libc } fails { relay.Trouble, std.sys.IoError } {
+    let now = relay.now_ms()
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { let _ = try std.sys.Signals.close(move signals) }
+    let poller = std.sys.Poll.open()?
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let waker = poller.waker(std.sys.Token { raw: WAKER })?
+    defer std.sys.Waker.release(move waker)
+    let jobs = std.sync.Channel.unbounded<SignInJob>()
+    defer std.sync.Channel.release(move jobs)
+    let done = std.sync.Channel.unbounded<SignedIn>()
+    defer std.sync.Channel.release(move done)
+    let book = Book.open(s.data, now)?
+    defer Book.close(move book)
+    let listener = std.sys.Net.listen(.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: s.port }, std.sys.ListenOptions { backlog: 512 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Net.set_nonblocking(listener, true)?
+    let raw = listener.borrow().raw_fd()
+    std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let h = Hub.new(s, book.seed, now)
+    log("The relay listens on port ${std.sys.Net.local_port(listener)?} for ${s.domain}${if s.shared { ", one machine only, because no RELAY_DOMAIN is set" } else { "" }}.")
+    if book.owner is .None { log("Nobody owns it yet. Sign in at ${s.origin()}${s.base()}/ and enter the setup code.") }
+    scope {
+        let signin = fork { run_signin(s.signin, jobs, done, waker) }
+        let ran: Result<(), std.sys.IoError> = try { turn(mut h, mut book, mut poller, listener, signals, jobs, done)? }
+        std.sync.Channel.close(jobs)
+        signin.join_ok()
+        if ran is .Err(e) { log("The relay's loop failed: $e") }
+    }
+    for c in h.conns { if c.role != .Free { std.sys.Net.close_quiet(std.os.from_raw(c.fd)) } }
+    log("The relay stops.")
+}
+
+fn turn(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, listener: std.os.Fd, signals: std.sys.SignalWatcher, jobs: std.sync.Channel<SignInJob>, done: std.sync.Channel<SignedIn>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.os.Libc } fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = []
+    let bytes = std.bytes.Bytes.new()
+    let ticked = h.now
+    while true {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+        h.now = relay.now_ms()
+        if std.sys.Signals.try_recv(signals)? is .Some(_) { return }
+        for e in events {
+            if e.token.raw == LISTENER { accept(mut h, listener); continue }
+            if e.token.raw >= LISTENER { continue }
+            let i = h.find(e.token.raw.to_u32()) ?? continue
+            if e.readable || e.hangup || e.error { read(mut h, mut b, i, mut bytes) }
+        }
+        while done.try_recv() is .Ok(d) { h.signed_in(mut b, d) }
+        while (try h.jobs.pop()) is .Ok(j) { let _ = jobs.send(move j) }
+        if h.now - ticked >= 1000 || h.now < ticked { ticked = h.now; h.tick(b) }
+        h.pump()
+        for i in 0..h.conns.len() {
+            if h.conns[i].role == .Free { continue }
+            flush(mut h, i)
+            settle(mut h, mut b, mut poller, i)
+        }
+    }
+}
+
+fn accept(mut h: Hub, listener: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
+    // A few at a time, so that a flood does not keep the others waiting.
+    for _ in 0..64 {
+        let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => { if !(e.kind is .WouldBlock) && !e.is_interrupted() { log("The relay cannot take a connection: $e") }; return } }
+        let used = h.conns.len() - h.free.len()
+        if used >= MAX_CONNS { std.sys.Net.close_quiet(move fd); continue }
+        let from: Option<u32> = try std.os.peer_addr(fd)
+        let i = h.open(std.os.into_raw(move fd))
+        // Behind a proxy this is the proxy's address, so nobody is counted by it.
+        h.conns[i].address = match from { .Some(bits) => std.sys.Ipv4Addr.from_bits(bits).text(), .None => "" }
+    }
+}
+
+fn read(mut h: Hub, mut b: Book, i: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let fd = std.os.from_raw(h.conns[i].fd)
+    bytes.clear()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut bytes, if h.conns[i].role == .Machine { READ_MACHINE } else { READ_VISITOR })
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) if n > 0 => match h.conns[i].role {
+            .Fresh | .Form => h.arrived(mut b, i, bytes.view_of())
+            .Through => h.from_visitor(i, bytes.view_of())
+            .Machine => h.from_machine(mut b, i, bytes.view_of())
+            // Nothing more is expected, so nothing more is kept.
+            .Awaiting | .Held | .Leaving | .Free => ()
+        }
+        .Ok(_) => {
+            // The visitor of an upgraded connection may say goodbye while the machine still talks.
+            if h.conns[i].role != .Through || !h.conns[i].line.live || !h.conns[i].line.ended() { h.conns[i].gone = true }
+        }
+        .Err(e) => if !(e.kind is .WouldBlock) && !e.is_interrupted() { h.conns[i].gone = true }
+    }
+}
+
+/// Moves waiting bodies into the tunnels, one piece each in turn, so that no visitor starves
+/// another.
+fn Hub.pump(mut h: Hub) {
+    let now = h.now
+    let more = true
+    while more {
+        more = false
+        for i in 0..h.conns.len() {
+            if h.conns[i].role != .Through || !h.conns[i].line.has_more() { continue }
+            let m = h.find(h.conns[i].via) ?? continue
+            // Line and tunnel sit in the same list, so the line steps out for a moment.
+            let line = std.mem.replace(mut h.conns[i].line, relay.Line {})
+            if line.pump(mut h.conns[m].tunnel, now) { more = true }
+            h.conns[i].line = move line
+        }
+    }
+}
+
+/// Writes what one socket takes now.
+fn flush(mut h: Hub, i: u64) needs { std.sys.Net } {
+    if h.conns[i].gone { return }
+    let fd = std.os.from_raw(h.conns[i].fd)
+    let now = h.now
+    let sent = if h.conns[i].role == .Machine { relay.send_out(fd, mut h.conns[i].tunnel.out) } else { relay.send_out(fd, mut h.conns[i].line.out) }
+    let _ = std.os.into_raw(move fd)
+    match sent {
+        .Gone => { h.conns[i].gone = true }
+        .Moved => { h.conns[i].moved_ms = now }
+        .Stuck => ()
+        .Idle => { h.conns[i].moved_ms = now }
+    }
+    if h.conns[i].role == .Through && h.find(h.conns[i].via) is .Some(m) {
+        let line = std.mem.replace(mut h.conns[i].line, relay.Line {})
+        line.refund(mut h.conns[m].tunnel, mut h.spare, now)
+        h.conns[i].line = move line
+    }
+}
+
+/// Closes what is over, and asks the system for exactly the news that each socket needs.
+fn settle(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, i: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let waiting = if h.conns[i].role == .Machine { h.conns[i].tunnel.out.waiting() } else { h.conns[i].line.out.waiting() }
+    let over = h.conns[i].role == .Machine && h.conns[i].tunnel.closing && waiting == 0
+    if h.conns[i].role == .Leaving && waiting == 0 && !h.conns[i].shut {
+        // What the visitor still sends is read and dropped for a moment: closing at once could
+        // make its system throw the answer away.
+        h.conns[i].shut = true
+        let fd = std.os.from_raw(h.conns[i].fd)
+        let _ = try std.sys.Net.shutdown_write(fd)
+        let _ = std.os.into_raw(move fd)
+    }
+    if h.conns[i].gone || over {
+        let _ = try std.sys.Poll.deregister(mut poller, h.conns[i].fd)
+        std.sys.Net.close_quiet(std.os.from_raw(h.conns[i].fd))
+        h.close(mut b, i)
+        return
+    }
+    let reads = match h.conns[i].role {
+        .Through => h.conns[i].line.wants_more() || (h.conns[i].line.read_all && !h.conns[i].line.live)
+        _ => true
+    }
+    let want = std.sys.Interest.empty()
+    if reads { want = want.with(.Readable) }
+    if waiting > 0 { want = want.with(.Writable) }
+    if want == h.conns[i].watched { return }
+    let token = std.sys.Token { raw: h.conns[i].id.to_u64() }
+    let asked: Result<(), std.sys.IoError> = if want.is_empty() { try std.sys.Poll.deregister(mut poller, h.conns[i].fd) }
+        else if h.conns[i].watched.is_empty() { try std.sys.Poll.register(mut poller, h.conns[i].fd, token, want) }
+        else { try std.sys.Poll.modify(mut poller, h.conns[i].fd, token, want) }
+    if asked is .Err(_) { h.conns[i].gone = true } else { h.conns[i].watched = want }
+}
+
+/// Once a second: what took too long ends.
+fn Hub.tick(mut h: Hub, b: Book) {
+    let now = h.now
+    for i in 0..h.conns.len() {
+        let late = h.conns[i].until_ms > 0 && now > h.conns[i].until_ms
+        match h.conns[i].role {
+            .Free => ()
+            .Fresh => if late { h.conns[i].gone = true }
+            .Form => if late { h.conns[i].gone = true }
+            .Awaiting => if late { h.answer(i, Page { status: 504, body: message("No answer", "The machine or the sign-in service took too long. Try again.", h.settings.base()) }) }
+            .Held => if late || h.conns[i].request is .None {
+                let host = match h.conns[i].request { .Some(r) => r.host.clone(), .None => "" }
+                match b.machines.find_index(|m| h.settings.host_of(m.label) == host) {
+                    .Some(m) => h.offline(b, i, m, false)
+                    .None => { h.conns[i].gone = true }
+                }
+            }
+            .Through => if h.conns[i].line.out.waiting() > 0 && now - h.conns[i].moved_ms > STUCK_MS { h.cut(i, relay.RESET_GONE) }
+            .Leaving => if h.conns[i].line.out.waiting() == 0 && late || now - h.conns[i].moved_ms > STUCK_MS { h.conns[i].gone = true }
+            .Machine => {
+                if !h.conns[i].tunnel.tick(now) { h.conns[i].gone = true }
+                if late {
+                    if h.conns[i].peer.step == .Linking && !h.conns[i].tunnel.closing { h.refuse(i, .Expired) } else { h.conns[i].gone = true }
+                }
+            }
+        }
+    }
+    let late = h.asks.filter { a => a.until_ms < now }
+    h.asks = h.asks.filter { a => a.until_ms >= now }
+    for a in late { if h.find(a.conn) is .Some(i) { h.answer(i, Page { status: 504, body: message("No answer", "The machine did not answer in time. Try again.", h.settings.base()) }) } }
+}

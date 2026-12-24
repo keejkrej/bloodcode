@@ -1,0 +1,311 @@
+/// How the open thread hangs together with others: forks, side chats, and the agents it started.
+///
+/// A new thread is made in two steps that may be sent again after a lost socket, because the
+/// server knows them by their command id: the command that makes it, and then its first message.
+/// It opens once the server lists it, unless the user has gone elsewhere meanwhile. No I/O.
+namespace t3desktop.client
+
+/// What the server keeps about one agent.
+struct Helper {
+    id: str
+    thread_id: str = ""
+    title: str = ""
+    note: str = ""
+    status: str = ""
+    parked: bool = false
+    started_ms: i64 = 0
+    ended_ms: i64 = 0
+}
+
+/// Context on its way from one thread to another.
+struct Carry { id: str, kind: str = "", target: str = "", status: str = "", troubled: bool = false }
+
+pub struct Kin { helpers: Vec<Helper> = [], carries: Vec<Carry> = [] }
+
+/// A command after which thread `opens` opens. `from` is where the user asked for it.
+pub struct Birth { pub key: str, what: str, payload: str, opens: str, from: str, pub sent: bool = false, pub done: bool = false }
+
+// ---- reading
+
+fn Shell.read_lineage(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
+    s.thread.kind = .Main
+    s.thread.parent = ""
+    s.root = ""
+    if !(c.kind()? is .Object) { return }
+    s.root = text(c, "rootThreadId")?
+    let how = text(c, "relationshipToParent")?
+    if c.bool_or("sideChat", false)? { s.thread.kind = .Side } else if how == "subagent" { s.thread.kind = .Agent } else if how == "fork" { s.thread.kind = .Fork } else { return }
+    s.thread.parent = text(c, "parentThreadId")?
+}
+
+fn read_helper(c: std.json.Cursor) -> Helper fails { std.json.Bad } {
+    Helper {
+        id: c.field("id")?.as_str()?, thread_id: text(c, "childThreadId")?, title: text(c, "title")?, note: agent_note(c)?, status: text(c, "status")?
+        parked: c.bool_or("parked", false)?, started_ms: millis(text(c, "startedAt")?), ended_ms: millis(text(c, "completedAt")?)
+    }
+}
+
+/// What came of an agent, or what it is doing.
+fn agent_note(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let result = text(c, "result")?
+    if result.len() > 0 { result } else { text(c, "progress")? }
+}
+
+fn Kin.read(mut k: Kin, c: std.json.Cursor) fails { std.json.Bad } {
+    for (key, kind) in [("subagents", "subagent.updated"), ("contextTransfers", "context-transfer.updated")] {
+        if c.opt_field(key)? is .Some(list) {
+            if !(list.kind()? is .Array) { continue }
+            let all = list
+            while all.next_elem()? is .Some(e) { k.event(kind, e)? }
+        }
+    }
+}
+
+/// Takes one event's record. Other kinds change nothing.
+fn Kin.event(mut k: Kin, kind: str, c: std.json.Cursor) fails { std.json.Bad } {
+    match kind {
+        "subagent.created" | "subagent.updated" => {
+            let h = read_helper(c)?
+            if k.helpers.find_index(|x| x.id == h.id) is .Some(i) { k.helpers[i] = move h } else { k.helpers.push(move h) }
+        }
+        "context-transfer.created" | "context-transfer.updated" => {
+            let t = Carry { id: c.field("id")?.as_str()?, kind: text(c, "type")?, target: text(c, "targetThreadId")?, status: text(c, "status")?, troubled: has(c, "error")? }
+            if k.carries.find_index(|x| x.id == t.id) is .Some(i) { k.carries[i] = move t } else { k.carries.push(move t) }
+        }
+        _ => ()
+    }
+}
+
+/// What a row points to.
+fn about_of(c: std.json.Cursor, kind: str) -> t3desktop.model.About fails { std.json.Bad } {
+    match kind {
+        "subagent" => {
+            let h = read_helper(c)?
+            h.id = text(c, "subagentId")?
+            if h.id.len() == 0 { return .Nothing }
+            .Agent(h.agent())
+        }
+        "thread_created" => .Thread(text(c, "targetThreadId")?)
+        "fork" => {
+            let target = text(c, "targetThreadId")?
+            if target != text(c, "threadId")? { return .Thread(target) }
+            let source = c.opt_field("source")? ?? return .Nothing
+            let id = if source.kind()? is .Object { text(source, "threadId")? } else { "" }
+            if id.len() > 0 { .Thread(id) } else { .Nothing }
+        }
+        "notification" => {
+            let source = c.opt_field("source")? ?? return .Nothing
+            let id = if source.kind()? is .Object { text(source, "childThreadId")? } else { "" }
+            if id.len() > 0 { .Thread(id) } else { .Nothing }
+        }
+        _ => .Nothing
+    }
+}
+
+fn work_of(status: str, parked: bool) -> t3desktop.model.Work {
+    match status {
+        "pending" => .Queued
+        "running" => .Running
+        "waiting" => .Waiting
+        "completed" => .Done
+        "failed" => .Failed
+        "cancelled" | "interrupted" => .Stopped
+        "idle" => if parked { .Waiting } else { .Resting }
+        _ => .Running
+    }
+}
+
+pub fn is_at_work(w: t3desktop.model.Work) -> bool { w is .Queued || w is .Running || w is .Waiting }
+
+fn Helper.agent(h: Helper) -> t3desktop.model.Agent {
+    t3desktop.model.Agent { id: h.id.clone(), title: h.title.clone(), thread_id: h.thread_id.clone(), note: h.note.clone(), work: work_of(h.status, h.parked), started_ms: h.started_ms, ended_ms: h.ended_ms }
+}
+
+// ---- the view
+
+fn Store.family_of(s: Store, id: str) -> str { if s.shell(id) is .Some(shell) { shell.root.clone() } else { "" } }
+
+/// The agent as its record and its own thread have it, starting from what `a` says.
+fn Store.agent_now(s: Store, a: t3desktop.model.Agent, kin: Kin) -> t3desktop.model.Agent {
+    let now = a.clone()
+    if kin.helpers.find_index(|h| h.id == a.id) is .Some(i) {
+        now = kin.helpers[i].agent()
+        if now.title.len() == 0 { now.title = a.title.clone() }
+        // The two arrive one after the other. What is over stays over.
+        if is_at_work(now.work) && !is_at_work(a.work) { now.work = a.work; now.ended_ms = a.ended_ms; now.note = a.note.clone() }
+    }
+    if now.thread_id.len() == 0 { return now }
+    let .Some(i) = find(s.shells, now.thread_id) else {
+        if find(s.archived, now.thread_id) is .None { now.thread_id = "" }
+        return now
+    }
+    let t = s.shells[i].thread
+    if now.title.len() == 0 { now.title = t.title.clone() }
+    if t.status is .NeedsApproval || t.status is .NeedsInput { now.needs = t.status }
+    // Asked again after it had finished, it works again.
+    if !is_at_work(now.work) && (t.status is .Running || !(now.needs is .Idle)) { now.work = .Running; now.ended_ms = 0 }
+    now.stoppable = is_at_work(now.work)
+    now
+}
+
+fn is_forkable(status: str) -> bool { status is "waiting" | "completed" | "interrupted" | "failed" | "cancelled" }
+fn is_going(status: str) -> bool { status is "preparing" | "starting" | "running" }
+
+/// The run a merge back starts from: the newest finished one, unless a newer one is going.
+fn Open.merge_run(o: Open) -> Option<str> {
+    let best: Option<u64> = .None
+    let going: i64 = -1
+    for i in 0..o.runs.len() {
+        let r = o.runs[i]
+        if is_going(r.status) && r.ordinal > going { going = r.ordinal }
+        if !(r.status is "waiting" | "completed") { continue }
+        if best is .Some(b) { if o.runs[b].ordinal >= r.ordinal { continue } }
+        best = .Some(i)
+    }
+    let b = best ?? return .None
+    if o.runs[b].ordinal < going { .None } else { .Some(o.runs[b].id.clone()) }
+}
+
+/// The rows a fork can start from: the last answer of each run that is over.
+fn Open.fork_rows(o: Open) -> Vec<u64> {
+    let over: Map<str, bool> = Map.new()
+    for r in o.runs { over.insert(r.id.clone(), is_forkable(r.status)) }
+    let out: Vec<u64> = []
+    let met: Map<str, bool> = Map.new()
+    let i = o.rows.len()
+    while i > 0 {
+        i -= 1
+        let row = o.rows[i]
+        if row.kind != "assistant_message" || row.status != "completed" || row.run_id.len() == 0 || row.entries.len() != 1 || met.contains_str(row.run_id) { continue }
+        // The runs of the thread this one came from are not known here, but they are over.
+        if !(row.inherited || (over.lookup_str(row.run_id) ?? false)) { continue }
+        met.insert(row.run_id.clone(), true)
+        out.push(i)
+    }
+    out.reverse()
+    out
+}
+
+fn Store.side_block(s: Store, o: Open, kind: t3desktop.model.Kind) -> str {
+    if !s.side_chats { return "Update this environment's T3 Code server to use side chats." }
+    if kind is .Side { return "Side chats cannot start side chats." }
+    if kind is .Agent { return "Subagent threads cannot start side chats." }
+    if o.runs.find_index(|r| r.status == "preparing") is .Some(_) { return "Available once the thread's worktree is set up." }
+    if o.runs.len() == 0 { return "Side chats start after the first message." }
+    ""
+}
+
+/// The agents, and what else ties the open thread to others.
+fn Store.show_kin(s: Store, mut data: t3desktop.model.Data) {
+    let .Some(o) = s.open else { return }
+    if s.draft(o.id) is .Some(_) { if s.side_chats { data.ties.side_block = "Side chats start after the first message." }; return }
+    for i in 0..data.entries.len() {
+        if data.entries[i].about is .Agent(a) { data.entries[i].about = .Agent(s.agent_now(a, o.kin)) }
+    }
+    let known: Vec<str> = []
+    for h in o.kin.helpers {
+        if h.thread_id.len() > 0 { known.push(h.thread_id.clone()) }
+        data.agents.push(s.agent_now(h.agent(), o.kin))
+    }
+    // An agent whose record is on a page that is not loaded still has its thread.
+    for shell in s.shells {
+        let t = shell.thread
+        if !(t.kind is .Agent) || t.parent != o.id || known.contains(t.id) { continue }
+        let work: t3desktop.model.Work = match t.status { .Running | .NeedsApproval | .NeedsInput => .Running, .Queued => .Queued, .Failed => .Failed, .Idle => .Done }
+        data.agents.push(s.agent_now(t3desktop.model.Agent { id: t.id.clone(), title: t.title.clone(), thread_id: t.id.clone(), work, ended_ms: shell.completed_ms }, Kin {}))
+    }
+    data.ties.merged = o.kin.carries.find_index(|t| t.kind == "merge_back" && t.target == o.id && t.status == "pending" && !t.troubled) is .Some(_)
+    let shell = s.shell(o.id)
+    let kind: t3desktop.model.Kind = if shell is .Some(x) { x.thread.kind } else { .Main }
+    data.ties.side_block = s.side_block(o, kind)
+    if !s.side_chats || find(s.archived, o.id) is .Some(_) { return }
+    if !(kind is .Agent) { for i in o.fork_rows() { data.ties.forks.push(o.rows[i].entries[0].id.clone()) } }
+    if shell is .Some(x) { if kind is .Fork || kind is .Side { data.ties.can_merge = find(s.shells, x.thread.parent) is .Some(_) && o.merge_run() is .Some(_) } }
+}
+
+// ---- making them
+
+fn birth_json(kind: str, key: str, source: str, target: str, more: str) -> str {
+    "{\"type\":\"$kind\",\"commandId\":${quoted(key)},\"createdBy\":\"user\",\"creationSource\":\"web\",\"sourceThreadId\":${quoted(source)},\"targetThreadId\":${quoted(target)}$more}"
+}
+
+fn Store.fork(mut s: Store, thread_id: str, entry: str) -> Vec<Out> needs { std.sys.Random } {
+    let point: Option<(str, str)> = .None
+    if s.open is .Some(o) {
+        if o.id == thread_id && s.side_chats { for i in o.fork_rows() { if o.rows[i].entries[0].id == entry { point = .Some((if o.rows[i].inherited { o.rows[i].source_thread.clone() } else { o.id.clone() }, o.rows[i].run_id.clone())) } } }
+    }
+    let .Some((source, run)) = point else { s.error = .Some("Cannot fork from this response."); return [] }
+    let key = new_id()
+    let id = new_id()
+    s.births.push(Birth { key: key.clone(), what: "Fork", payload: birth_json("thread.fork", key, source, id, ",\"sourcePoint\":{\"type\":\"run\",\"runId\":${quoted(run)}}"), opens: id, from: thread_id.clone() })
+    s.flush()
+}
+
+fn Store.side_chat(mut s: Store, thread_id: str, message: str, files: Vec<str>) -> Vec<Out> needs { std.sys.Random, std.sys.Clock } {
+    let shell = s.shell(thread_id)
+    let block = if s.open is .Some(o) { if o.id == thread_id { s.side_block(o, if shell is .Some(x) { x.thread.kind } else { .Main }) } else { "Open the thread first." } } else { "Open the thread first." }
+    if block.len() > 0 { s.error = .Some(block); return [] }
+    let id = new_id()
+    let before = s.outbox.len()
+    s.compose(id, message, files, .Auto)
+    if s.outbox.len() == before { return [] }
+    let key = new_id()
+    s.births.push(Birth { key: key.clone(), what: "Side chat", payload: birth_json("thread.fork", key, thread_id, id, ",\"sourcePoint\":{\"type\":\"latest_stable\"},\"title\":\"Side chat\",\"sideChat\":true"), opens: id, from: thread_id.clone() })
+    s.flush()
+}
+
+fn Store.merge_back(mut s: Store, id: str) -> Vec<Out> needs { std.sys.Random } {
+    let parent = if s.shell(id) is .Some(x) { x.thread.parent.clone() } else { "" }
+    let run: Option<str> = if s.open is .Some(o) { if o.id == id { o.merge_run() } else { .None } } else { .None }
+    if parent.len() == 0 || run is .None { s.error = .Some("There is nothing to merge back yet."); return [] }
+    if s.births.find_index(|b| b.from == id && b.opens == parent) is .Some(_) { return [] }
+    let key = new_id()
+    s.births.push(Birth { key: key.clone(), what: "Merge back", payload: birth_json("thread.merge_back", key, id, parent, ",\"sourcePoint\":{\"type\":\"run\",\"runId\":${quoted(run ?? "")}}"), opens: parent, from: id.clone() })
+    s.flush()
+}
+
+fn Store.stop_agent(mut s: Store, thread_id: str, agent: str) -> Vec<Out> needs { std.sys.Random } {
+    let child = agent.clone()
+    if s.open is .Some(o) { if o.id == thread_id { if o.kin.helpers.find_index(|h| h.id == agent) is .Some(i) { child = o.kin.helpers[i].thread_id.clone() } } }
+    if find(s.shells, child) is .None { s.error = .Some("This agent cannot be stopped by itself. Stop the turn instead."); return [] }
+    s.interrupt(child)
+}
+
+/// The commands that have to go out, now or again.
+fn Store.deliver(mut s: Store) -> Vec<Out> {
+    let out: Vec<Out> = []
+    for i in 0..s.births.len() {
+        if s.births[i].sent { continue }
+        s.births[i].sent = true
+        out.push(.Rpc { topic: .Command { key: s.births[i].key.clone(), what: s.births[i].what.clone() }, tag: DISPATCH, payload: s.births[i].payload.clone() })
+    }
+    out
+}
+
+/// A thread whose command is not through yet: its message has to wait.
+fn Store.is_unborn(s: Store, id: str) -> bool { s.births.find_index(|b| b.opens == id && !b.done) is .Some(_) }
+
+fn Store.birth_done(mut s: Store, key: str) {
+    if s.births.find_index(|b| b.key == key) is .Some(i) { s.births[i].done = true; s.births[i].sent = true }
+}
+
+/// Undoes a refused one. Words that were meant for it stay on screen where they were written.
+fn Store.birth_failed(mut s: Store, key: str, why: str) -> bool {
+    let i = s.births.find_index(|b| b.key == key) ?? return false
+    let b = s.births.remove(i) ?? return true
+    let at = s.outbox.find_index(|m| m.thread_id == b.opens) ?? return true
+    let m = s.outbox.remove(at) ?? return true
+    for p in 0..s.pending.len() { if s.pending[p].key == m.key { s.pending[p].key = "unsent"; s.pending[p].thread_id = b.from.clone() } }
+    s.begin("unsent", b.from, .Message(t3desktop.model.Entry { id: "${m.message_id}/unsent", body: .Notice { text: "Not sent. $why", error: true } }))
+    true
+}
+
+/// Opens what is ready, if the user still waits for it.
+pub fn Store.welcome(mut s: Store) -> Vec<Out> needs { std.sys.Random, std.sys.Clock } {
+    let i = s.births.find_index(|b| b.done && find(s.shells, b.opens) is .Some(_)) ?? return []
+    let b = s.births.remove(i) ?? return []
+    let waits = if s.open is .Some(o) { o.id == b.from } else { false }
+    if !waits { return [] }
+    s.open_thread(b.opens)
+    s.visit(true)
+}

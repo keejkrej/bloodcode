@@ -12,7 +12,8 @@ web/check.sh /ABSOLUTE/t3 48912 out/web-shots out/client # about 30 s; pictures 
 desktop/bundle                                           # puts it beside the bundled t3; then leave out/client away
 ```
 
-`web/build` needs lld and llvm 22 from Homebrew. `t3` serves the `client/` beside it, or `T3CODE_CLIENT_DIR`.
+`web/build` needs lld and llvm 22 from Homebrew; on Linux `wasm-ld`, `llc` and `llvm-nm` on the PATH (21 works), and the check
+uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it, or `T3CODE_CLIENT_DIR`.
 `STEPS=/ABSOLUTE/file.mjs web/check.sh …` runs other steps than `web/steps.mjs`.
 
 ## How it fits together
@@ -31,7 +32,8 @@ desktop/bundle                                           # puts it beside the bu
 
 ## Works
 
-All of this is in `web/check.sh`, on a real server with a stand-in for `claude`:
+All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
+are in `web/steps_family.mjs`, see [forks-and-agents.md](forks-and-agents.md).
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
@@ -47,7 +49,7 @@ keybindings, palette, model menu, light look.
 
 | Size | Bytes | Compressed |
 | --- | --- | --- |
-| `app.wasm` | 5,587,786 | 2,012,210 |
+| `app.wasm` | 5,712,206 | 2,065,623 |
 | Scripts | 60,621 | 22,087 |
 
 ## Not checked

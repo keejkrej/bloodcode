@@ -126,7 +126,7 @@ check("its script loads", (await ask("GET", `${folder}js/a.js`)).body.toString()
 const front = await ask("GET", "/");
 for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F..%2Fouter.js", "js/secret.js", ".env", "%2Fetc%2Fhosts", "js/a.js%00", ""]) {
   const seen = await ask("GET", folder + away);
-  check(`its address does not lead to ${JSON.stringify(away)}`, (seen.status !== 200 || (front.status === 200 && seen.body.equals(front.body))) && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
+  check(`its address does not lead to ${JSON.stringify(away)}`, (front.status === 200 && seen.body.equals(front.body)) || (seen.status !== 200 && !/outer|outside|KEY/.test(seen.body)), { status: seen.status, body: String(seen.body) });
 }
 for (const [what, resource] of [
   ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../secret.txt" }],
