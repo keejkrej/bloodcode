@@ -109,12 +109,18 @@ What that machine settled, for itself at least:
   browser had fetched, so SmartScreen had no reason to look.
 - `Win32_Process`, which only the check scripts use, is allowed.
 - A real Claude Code turn asked for its command, ran it once approved and answered.
-- **An approved command of the real Codex has not worked yet.** In three turns with `agent-check.mjs` it wanted to look
-  around first twice, and was stopped. Once it asked for `mkdir yes-codex` alone, and the approval reached it, but the
-  command ended with "access denied" and Codex did not ask again to run it without its sandbox, as it does on a Mac.
-  That is from Codex's own words, the exact error was not kept; the check prints it now. Not known: whether Codex's
-  sandbox (read-only in supervised threads, `windows.sandbox=unelevated` in the check) refused the new folder, or could
-  not start PowerShell 7 from the Microsoft Store, which is the `pwsh.exe` it found there.
+- **An approved command of the real Codex has not worked, and that is Codex's sandbox, not this server.** In four turns
+  with `agent-check.mjs` it asked for `mkdir yes-codex` alone once; the others were stopped because it wanted to look around first.
+  The approved command ended with "access denied". `codex sandbox` 0.180.0 shows why without any model, with `windows.sandbox=unelevated`:
+  - PowerShell 7 from the Microsoft Store, which Codex picks there, cannot be started in it at all, not even to print a word
+    (`CreateProcessAsUserW failed: 5`), read-only or not.
+  - `cmd` and Windows PowerShell start, but read-only, as in a supervised thread, they may not make the folder. With
+    workspace-write they may.
+  - Codex runs an approved command in the sandbox first, and asks again to run it without only when the output has words from a
+    list, such as "permission denied". "Access is denied", as Windows says it, is not among them (its source, `sandboxing/src/violation.rs`).
+
+  So a supervised command that writes works only if Codex itself asks to run it outside the sandbox. The original sends the same
+  policy, sandbox and answer. Not tried: Codex's other sandbox on Windows, which needs an administrator to set up.
 
 ## Second: build there, only after the user's yes
 
