@@ -30,12 +30,14 @@ while read -r line; do
       perl -MIO::Socket::INET -e 'setpgrp; my $s = IO::Socket::INET->new(LocalAddr => "127.0.0.1", LocalPort => 0, Listen => 1) or die; sleep 2; open(my $l, ">>", $ENV{FAKE_LOG}); print $l "job done\n"' > /dev/null &
       sleep 0.3
       echo '{"type":"result","subtype":"success","is_error":false}' ;;
+    *nameless*) echo '{"type":"result","subtype":"success","is_error":false}' ;;
     *'"type":"user"'*)
       echo '{"type":"system","subtype":"init","session_id":"s-1","model":"m"}'
       echo '{"type":"assistant","session_id":"s-1","message":{"id":"m","content":[{"type":"text","text":"done"}]}}'
       echo '{"type":"result","subtype":"success","is_error":false}' ;;
   esac
 done
+[ -z "$FAKE_ENDS" ] || sleep "$FAKE_ENDS"
 "#
 
 priv struct Fake { log: str, home: str }
@@ -66,7 +68,7 @@ priv fn converse(home: str, limit_ms: u64, commands: Vec<t3.core.ProviderCommand
     let asks = asked.sink()
     let host = Host.new(home, read_surroundings(), move news, move guard)
     host.interrupt_limit_ms = limit_ms
-    host.idle_limit_ms = idle_ms
+    host.patience = Patience { resumable_ms: idle_ms, lasting_ms: idle_ms }
     let seen: Vec<str> = []
     scope {
         let watch = fork { run_guard(watched) }
@@ -284,5 +286,107 @@ test "an idle process stays while its background command or its server runs, and
             assert seen.contains("r1 completed") && seen.contains("r1 exited")
             assert std.sys.Fs.read_text(fake.log)?.contains("job done") == kept
         }
+    }
+}
+
+test "a conversation without a name keeps its process longer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let cases: Vec<(str, i64, i64)> = [("one", 200, 1400), ("nameless", 1500, 6000)]
+        for (prompt, least, most) in cases {
+            let dir = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let fake = fake_provider(dir.path())?
+            let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.new(64)
+            let asked: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.new(4)
+            let watched: std.sync.Channel<str> = std.sync.Channel.new(64)
+            let host = Host.new(fake.home, read_surroundings(), events.sink(), watched.sink())
+            host.patience = Patience { resumable_ms: 200, lasting_ms: 1500 }
+            let took: i64 = -1
+            scope {
+                let work = fork { run_sessions(host, asked) }
+                let _ = asked.send(.StartTurn(fake_turn("r1", prompt, fake.home)))
+                let done: i64 = 0
+                while events.recv_timeout(10_000_000_000) is .Ok(e) {
+                    if e.kind is .TurnCompleted { done = std.sys.Clock.wall().ns }
+                    if e.kind is .Exited { .. } { took = (std.sys.Clock.wall().ns - done) / 1_000_000; break }
+                }
+                asked.close()
+                work.join_ok()
+            }
+            host.close()
+            events.release()
+            asked.release()
+            watched.release()
+            assert took >= least && took < most
+        }
+    }
+}
+
+test "a message sent while an idle process closes is answered by the next one, which resumes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.target() is .Windows { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let fake = fake_provider(dir.path())?
+        let settings = t3.platform.join(fake.home, "userdata/settings.json")
+        std.sys.Fs.write_atomic(settings, std.text.replace(std.sys.Fs.read_text(settings)?, "\"environment\":[", "\"environment\":[{\"name\":\"FAKE_ENDS\",\"value\":\"0.3\"},"))?
+        let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.new(4096)
+        let asked: std.sync.Channel<t3.core.ProviderCommand> = std.sync.Channel.new(64)
+        let watched: std.sync.Channel<str> = std.sync.Channel.new(256)
+        let host = Host.new(fake.home, read_surroundings(), events.sink(), watched.sink())
+        host.patience = Patience { resumable_ms: 500 }
+        let count: u64 = 24
+        // What each thread's runs came to, in order: `1` and `2` for a finished run, `x` for an end.
+        let story: Map<str, str> = Map.new()
+        scope {
+            let work = fork { run_sessions(host, asked) }
+            for i in 0..count {
+                let first = fake_turn("1", "one", fake.home)
+                first.thread_id = "th$i"
+                let _ = asked.send(.StartTurn(first))
+            }
+            let ready: u64 = 0
+            let sent: u64 = 0
+            let answered: u64 = 0
+            let next: i64 = 0
+            while answered < count {
+                // From 400 ms after the answers until well after the last process is gone.
+                if ready == count && sent < count && std.sys.Clock.wall().ns >= next {
+                    let second = fake_turn("2", "two", fake.home)
+                    second.thread_id = "th$sent"
+                    second.resume = .Some("s-1")
+                    let _ = asked.send(.StartTurn(second))
+                    sent += 1
+                    next += 30_000_000
+                }
+                match events.recv_timeout(if sent < count && ready == count { 5_000_000 } else { 15_000_000_000 }) {
+                    .Ok(e) => {
+                        let mark = match e.kind { .TurnCompleted => e.run_id.clone(), .Exited { .. } => "x", .TurnFailed { .. } | .TurnInterrupted => "!", _ => "" }
+                        story.insert(e.thread_id.clone(), "${story.lookup(e.thread_id) ?? ""}$mark")
+                        if mark == "1" { ready += 1; next = std.sys.Clock.wall().ns + 400_000_000 }
+                        if mark == "2" { answered += 1 }
+                    }
+                    .Err(_) => if sent == count || ready < count { break }
+                }
+            }
+            asked.close()
+            work.join_ok()
+        }
+        host.close()
+        events.release()
+        asked.release()
+        watched.release()
+        let same: u64 = 0
+        let resumed: u64 = 0
+        for i in 0..count {
+            let told = story.lookup("th$i") ?? ""
+            if told.starts_with("12") { same += 1 } else if told.starts_with("1x2") { resumed += 1 }
+        }
+        assert same + resumed == count && same > 0 && resumed > 0
+        let launches = std.sys.Fs.read_text(fake.log)?.trim().split("\n")
+        let again: u64 = 0
+        for l in launches { if l.ends_with("--resume s-1") { again += 1 } }
+        assert launches.len() == count + resumed && again == resumed
     }
 }
