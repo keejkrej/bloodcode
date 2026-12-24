@@ -33,7 +33,6 @@ against the other side's assumptions.
 | B2 | Cleanup for `deleteOldToolCalls`, `continuation` with `resumeRunId`, `thread.background-work.settle`, `approvalBatch`, restart notes that name their run |
 | B3 | The Claude and Codex adapter changes; a session is opened again when its program was replaced; a rewind puts the Git index back; worktrees pruned by path and branch; `reportedPreMergeFailures` |
 | B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
-| Clients (F1, F3, M1) | Send `eventLogId` with every cursor, or the server answers with a full snapshot |
 | F2 | `fileLinkOpenTarget`, desktop `copyFile` and `closeDevTools`, the browser recording event |
 
 Strike a line when it is done. Do not claim a capability before the server does what it promises.
