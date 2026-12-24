@@ -12,7 +12,8 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | What | How it was checked |
 | --- | --- |
 | Reads: `subscribeShell`, `subscribeThread`, `getThreadProjection`, `getArchivedShellSnapshot`, `getOlderSettledThreads`, `getTurnItem`, `getThreadTitles`, `searchThreads`; HTTP `/api/orchestration/shell`, `/threads/:id`, `/threads/:id/bounded`, `/api/projects` | 147 recorded official answers on one database: 145 equal. The other two are the order of equally good search matches, and that a stream for a missing thread fails at once. |
-| Pages of long threads: `acceptBoundedSnapshot`, `acceptHistoryGap`, HTTP `/bounded` and `/history` with `throughEntryId`, `throughStart` and `view=conversation` | 305 answers about 16 made-up threads, next to the official server on the same database: 302 equal. Three checks replace the id of an inherited cursor with an unknown id. Its fallback position in the official opening omits 241 older rows in each case. We keep the position in the whole inherited history to avoid that loss. A test also removes the actual anchor and rewinds its source run, then checks every older row in order. On a copy of a real database, following the pages of 327 threads gave all 29,461 rows once. |
+| Pages of long threads with `acceptBoundedSnapshot`, `acceptHistoryGap`, HTTP `/bounded` and `/history` with `throughEntryId`, `throughStart` and `view=conversation` | On 16 synthetic histories, 302 of 305 recorded official answers agree. The three differences involve missing inherited cursor rows, explained below. An earlier check on a copy of a real database followed all 29,461 rows of 327 threads once. |
+| Pruned messages for `subscribeThread`, `getThreadProjection` and HTTP `/bounded` | In a run with sixty 320 KiB replies, only the last large reply came with the opening. The next page ended with reply 59. Tests cover live output, queued prompts and multiple sends. |
 | Writes: `dispatchCommand`, `launchThread`, `projects.mutate`, `/api/projects/mutate` | The same 44 commands on an empty database gave 44 equal answers, 44 equal events, and equal receipts, effects and projects. |
 | Waiting messages: `queued-run.edit`, `.reorder`, `.start`, `.cancel`, `queued-message.promote-to-steer`; `subscribeCommandOutput` | 43 commands and 9 parts of a command's output against the official server's record: 0 differ. F3's `work_check.sh` passed once in the real window. |
 | Runs: follow-ups, queue, steering, replacing a turn, stop, approvals, questions (also those answered by a message), failures, a dead provider, a killed server, deletion while running, opening threads while events come | Fourteen scenarios with a scripted provider, through the engine. |
@@ -47,6 +48,96 @@ Any other command fails with a typed error and writes nothing.
 
 Speed: on the copy of a large real database an opening took 7 ms (worst 211 ms) and an older page
 6 ms (worst 55 ms). A write takes 0.4 ms, also while a thread of 8,000 items is being opened.
+
+## Reading a busy conversation
+
+- A local opening seeks up to 502 visible item headers. A normal local history page
+  reads at most 1,001 headers before its cursor. Named jumps, older cursors without an ordinal
+  and inherited history still need the full list of visible headers. An agent selecting ten rows
+  by position fetches their bodies only after choosing the rows.
+- Stored bodies are read newest first in batches of at most 1 MiB, or one larger item at a time.
+  The page limit counts bytes after trimming tool output. One row always fits so the cursor
+  advances. The opening aims for 1 MiB of items, an older page 2 MiB and a jump 8 MiB.
+  Required records, request cards and messages can take the response over these amounts.
+  A whole projection or transcript deliberately reads the full history.
+- Clients that render `visibleTurnItems` can set `acceptPrunedOffWindowMessages` on a bounded
+  thread subscription or projection request, or use `/bounded?pruneOffWindowMessages=1`.
+  Desktop, WASM and Android request this through the shared client. The opening keeps
+  referenced messages, live and queued inputs, streaming output and the latest completed
+  replies for the newest run, active runs and pending background work. Additional messages
+  kept solely for checkpoints share 256 KiB, newest first. Other clients still get all the
+  messages of the newest and active runs.
+- The pruned opening includes tasks whose cards it shows, tasks still at work and tasks with
+  deliveries outstanding. A separate 256 KiB allowance controls previews of their prompts,
+  progress and results. Long previews end with a truncation notice. The links, status and
+  control fields are kept. Loading older cards also loads their task records, counted against
+  that page's byte limit. A whole projection still includes every task in full.
+- A reconnect with the right event log replays at most 128 events. SQLite checks the total
+  payload and metadata sizes against a 1,000,000-byte limit each before reading the contents.
+  An over-limit replay returns a snapshot honoring the client's window settings.
+
+A loopback check on 2026-12-24 used 500 scripted turns, 60 completed delegated tasks and
+18,398 items in the lead thread. With message pruning on, five openings took 27.4 ms at the
+median. The 19 history requests took 372 ms in total and 17.4 ms at the median. A 16-event
+replay took 4 ms and a stale-log reopen 29 ms. Opening during work took 40 ms and included
+all four pending user inputs. Each of six subscribers saw the same 2,535 busy-turn events in
+order. All 12 sends persisted with their original text and the queued runs finished. The median
+send took 16.8 ms for the five short turns and 6.5 ms for the six requests during work.
+
+Server resident memory sampled 27.1 MiB at rest, 68.8 MiB after reading and 89.3 MiB after work.
+These samples do not measure peak usage. Timings depend on host load, content and transport.
+This check used a scripted local provider. A comparable official-server timing run did not
+complete, so the numbers describe only this server.
+
+A separate synthetic check added 48 completed task results and 12 checkpointed replies of
+320 KiB each. Before limiting those extras, the pruned opening returned 20.0 MB in 94 ms.
+With the limits it returned 1.30 MB in 14 ms, including one task and one reply. The opening
+and 12 older pages showed all 60 added items exactly once. The older pages had all 47 older
+task results in full. `window_messages_tests.blood` exercises a smaller version of this case.
+
+### Cursor recovery
+
+The item id wins while it is visible. A local cursor also carries the item's ordinal. For a
+missing inherited item we search its own section of the fork, using its recorded source position
+or the remaining source row. New inherited cursors also carry an optional source ordinal
+(`io`) in case both records disappear. It is omitted if it would exceed the 4,096-character
+cursor limit. The older fields stay usable on their own. An old inherited cursor whose source
+position and item are both gone can only fall back to its original position. If the preceding
+history changed as well, that legacy position can skip or repeat rows.
+
+In three comparison cases the test substitutes an unknown id for a real inherited anchor.
+The recorded official fallback uses a position relative to a shorter opening and loses 241
+older rows per case. We retain the position in the full inherited history. A separate check
+removes both the real anchor and the preceding row in a fork of a fork and checks the remaining
+ids in order.
+
+### Running the synthetic check
+
+Source `tools/dev-env.sh b2` and use one build job with a private build database. With a local
+server binary, two free loopback ports and an unused folder, run
+
+```sh
+node tools/long-thread.mjs "$binary" "$port1" "$folder" 500 16000 60
+PRUNE=1 node tools/long-measure.mjs "$binary" "$port2" "$folder" 6
+```
+
+The generator uses a fresh Git project and scripted provider. The measurement rebuilds a
+new home from selected synthetic tables and generated test images. It leaves out settings,
+credentials, sessions, grants, schedules, the effect outbox and source scripts. It clears
+native provider resume references from the projection and events, and rejects pending or
+claimed delegated deliveries even on completed tasks. Only supply folders made by this
+generator. `KEEP` names a new file for the same filtered export.
+`WHOLE=1` adds a full download after the usual memory samples. The check compares every
+displayed id to stored order, tests reconnects, and waits for queued sends before comparing
+live events from all subscribers at the same sequence. Subscriptions share a socket.
+
+For a shorter check with sixty 320 KiB replies in a single turn, use
+`BURST=1 node tools/long-thread.mjs "$binary" "$port1" "$folder" 3 12 0` with a new folder.
+The exported items have stable ids `burst-01` through `burst-60` for the desktop probe.
+With `PRUNE=1` this opened in 13.1 ms at the median with a 1,025 KiB response. Ten pages
+completed the history. Reconnecting 16 events behind took a new snapshot because the replay
+was too large. Reconnecting 14 events behind replayed just those events. The exporter has
+a separate test in `node --test tools/long-database.test.mjs`.
 
 ## How it fits together
 
