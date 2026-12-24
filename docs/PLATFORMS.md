@@ -5,7 +5,7 @@ State on 2026-12-24. The server is developed on macOS (arm64).
 | Target | State |
 | --- | --- |
 | Linux x64, Linux arm64 | Builds from a Mac. **Never run**: no Linux machine was available. |
-| Windows x64 | Does not build yet. |
+| Windows x64 | Builds from a Mac. **Never run**: no Windows machine was available. |
 
 ## Build for Linux
 
@@ -34,9 +34,8 @@ scp -r CLIENT BOX:t3-blood/client          # the web client's files, with index.
 ssh BOX t3-blood/t3 serve --port 3999 --base-dir '~/.t3-blood'
 ```
 
-`CLIENT` is the `client` folder of an official build of the same version, such as
-`~/.t3/runtime/versions/0.1.18-nightly.20261222.6627/client`. Without it the server works but shows
-no page. The machine needs `git`, and the Codex or Claude Code programs for turns. Give it a home of
+`CLIENT` is our own web client, made on the Mac with `web/build CLIENT`. The official client's files are
+no longer needed. Without a client the server works but shows no page. The machine needs `git`, and the Codex or Claude Code programs for turns. Give it a home of
 its own while an official T3 runs there: two servers cannot share one.
 
 ## Try it on the machine
@@ -54,7 +53,8 @@ fetches a pinned one into a temporary folder. It is safe beside a T3 in use:
 - it stops only what it started, and calls no real `systemctl`, `loginctl`, `busctl` or `systemd-run`.
 
 It checks: the program starts and needs no library; web client; name, system and processor of the
-machine; finding and starting a provider's program; a whole turn with a command; terminals and the
+machine; finding and starting a provider's program; a whole turn with a command; a new worktree with
+its setup script; terminals and the
 program running in one; file names that differ in case; one server per home; a restart;
 files, attachments, Git and leftover processes after SIGTERM and SIGKILL (`workspace-check.mjs`
 twice); the systemd unit, written to the temporary folder and read by `systemd-analyze verify`; and
@@ -122,7 +122,9 @@ no trash, port list or "open in editor" on any system yet, so there was nothing 
 
 ## Windows
 
-`--target windows-x64` does not build. It stops first at `getsockname` in `server/src/cli/lan.blood`.
-Still to write: ConPTY terminals, child processes in job objects, how Codex and Claude Code are found and
-started (`.cmd` shims, PATH with `;`), paths with drive letters, the lock on the home, a process
-table, SQLite in the build, and the service, which the official build runs through the Task Scheduler.
+`tools/platforms/build.sh windows-x64` builds `out/windows-x64/t3.exe` on a Mac in about a minute. The
+first time it downloads mingw-w64's free headers and import libraries from Debian's snapshot archive,
+pinned in `sysroot-windows.sh`. The program needs only DLLs that are part of Windows 10 and 11.
+
+It has never been run. How to build it on Windows, how to check it there, what to try first and what is
+missing is in [WINDOWS.md](WINDOWS.md).
