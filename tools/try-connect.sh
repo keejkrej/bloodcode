@@ -151,14 +151,15 @@ say "This tries bloodcode, an unofficial server for T3 Code, with your real T3 C
 say ""
 say "  It makes      a new folder $try and a new machine \"Blood try\" in your account."
 say "  It leaves     the T3 you use as it is: another folder, port, sign-in and tunnel."
-say "  You should    know that the cryptography of the Blood language is new and nobody audited it."
+say "  You should    know that it reaches T3 Connect through this computer's curl, but signs and checks"
+say "                signatures with the Blood language's own code, which is new and which nobody audited."
 say "                What that means is at the top of docs/status/connect.md."
 say "  To end it     tools/try-connect.sh undo"
 say ""
-say "First look at T3 Connect in the settings of your T3 app and count your machines there, also those"
-say "that are off now. A free account has room for 3 at a time, and a T3 that restarts gives its place"
-say "up for a moment. If this trial took the last place, a machine of yours could not come back while"
-say "the trial runs. So go on only with a place to spare: on a free account, 2 machines or fewer."
+say "It needs one more place in your account than your machines use, for as long as it runs: with four machines,"
+say "a fifth. In the T3 desktop or web app, Settings > Environments says \"4 of 10 tunnels in use\" or the like. A free"
+say "account has 3. Machines that are off now need theirs again later, so count them too. If the trial took the last"
+say "place, a machine of yours that restarts could not come back until the trial ends."
 say "Look too whether your phone reaches the machine you use, so that you can compare afterwards."
 ask "Type \"yes\" to begin:"; [ "$answer" = yes ] || stop_here "Nothing was changed."
 
@@ -187,9 +188,12 @@ rm -f "$try/userdata/logs/relay-client.ndjson" # What it said last time must not
 if [ -x "$bin" ]; then ok "Already built"
 elif [ -n "$rig" ]; then cp "${T3_TRY_T3:?}" "$bin"; ok "Copied"
 else
-  blood="$HOME/.blood/bin/blood"; [ -x "$blood" ] || stop_here "The Blood compiler is not in ~/.blood."
-  say "  Building it from $here ($(git -C "$here" log -1 --format=%h)). This takes some minutes."
-  "$blood" build "$here/server" -o "$bin.new" >"$try/build.log" 2>&1 || { tail -5 "$try/build.log"; stop_here "It could not be built."; }
+  blood="$HOME/.blood/bin/blood"; [ -x "$blood" ] || stop_here "The Blood compiler is not in ~/.blood." "Version 0.0.20 is needed: https://github.com/anomalyco/blood/releases"
+  # Without the command line tools macOS answers `clang` with a window that offers them.
+  if [ "$(uname)" = Darwin ]; then xcode-select -p >/dev/null 2>&1 || stop_here "Apple's command line tools are missing." "Install them with: xcode-select --install"
+  else command -v clang >/dev/null || stop_here "clang is missing. Blood needs version 16 or newer."; fi
+  say "  Building it from $here ($(git -C "$here" log -1 --format=%h)). This takes one to three minutes."
+  (cd "$here" && "$blood" pkg fetch && "$blood" build server -o "$bin.new") >"$try/build.log" 2>&1 || { tail -5 "$try/build.log"; stop_here "It could not be built."; }
   mv "$bin.new" "$bin"; ok "Built"
 fi
 t3 --version </dev/null >/dev/null 2>&1 || stop_here "The program does not start."
