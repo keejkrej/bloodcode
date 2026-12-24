@@ -153,7 +153,8 @@ pub fn serve(o: Options) -> u8
         defer sqlite.Db.close(move lock)
         for warning in t3.config.copy_at_first_start(o.paths, user_home()) { log("warning: $warning") }
         t3.store.open_database(o.paths)?
-        provide { httpd.DnsLookup } { run(o)? }
+        let config = t3.config.ConfigRoot.open(o.paths)?
+        provide { httpd.DnsLookup, t3.config.LiveConfigFiles(config) } { run(o)? }
     } catch {
         Failed { message, code } => fail Failed { message, code }
         t3.config.Refused { message, code } => fail Failed { message, code }
@@ -175,37 +176,17 @@ fn log_skipped(read: t3.config.Settings) needs { std.sys.Stdio } {
 
 /// Watches what can change behind the server's back: its settings files, and the desktop app that
 /// started it. Without that app nobody would stop this server and it would keep the home locked.
-fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, written: t3.config.Runtime, launcher_pid: Option<u64>, stop_file: Option<str>, stop: httpd.ServerHandle, quit: std.sync.Channel<()>)
+fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, initial: FileStamps, written: t3.config.Runtime, launcher_pid: Option<u64>, stop_file: Option<str>, stop: httpd.ServerHandle, quit: std.sync.Channel<()>)
     needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
     let record = written.clone()
-    let settings = stamp(paths.settings)
-    let keys = stamp(paths.keybindings)
+    let previous = initial.clone()
     let providers: u64 = 0
     while quit.recv_timeout(SECOND_NS) is .Err(.Timeout) {
-        let now = stamp(paths.settings)
-        if now != settings {
-            settings = now
-            let read = t3.config.load_settings(paths)
-            if read.problem is .Some(why) {
-                log("warning: ignoring settings.json and suspending links: $why")
-                std.sync.Shared.with_mutex(live, |mut l| {
-                    let safe = t3.config.with(l.settings, "linkedEnvironmentsEnabled", .Bool(false))
-                    l.settings_changed(safe)
-                })
-            }
-            else {
-                log_skipped(read)
-                std.sync.Shared.with_mutex(live, |mut l| l.settings_changed(read.value))
-                let about = std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() })
-                areas.connect.describe(about)
-                areas.peers.describe(about)
-            }
-        }
-        let bound = stamp(paths.keybindings)
-        if bound != keys {
-            keys = bound
-            std.sync.Shared.with_mutex(live, |mut l| l.keybindings_changed(t3.config.load_keybindings(paths)))
+        if reload_config(live, paths, mut previous) {
+            let about = std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() })
+            areas.connect.describe(about)
+            areas.peers.describe(about)
         }
         let checked = areas.workspace.registry.revision()
         if checked != providers {
@@ -235,9 +216,53 @@ fn stop_file(paths: wire.Paths) -> Option<str> needs { std.sys.Env } {
     if (std.sys.Env.var(UNIT_ENV) ?? "").ends_with(".xml") { .Some(t3.platform.join(t3.platform.join(paths.base_dir, "runtime"), STOPPING_FILE)) } else { .None }
 }
 
-fn stamp(path: str) -> str needs { std.sys.Fs } {
-    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
-    match s { .Some(found) => "${found.len} ${found.modified}", .None => "" }
+/// An atomic replacement can have the same size and mtime. The guarded stat also
+/// checks the parents, file identity, permissions and link count on every poll.
+@derive(Eq)
+enum FileStamp { Missing, Refused, Present(std.sys.Stat) }
+
+fn stamp(path: str) -> FileStamp needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(path)) {
+        .Ok(s) => .Present(s)
+        .Err(e) if e.kind is .NotFound => .Missing
+        .Err(_) => .Refused
+    }
+}
+
+pub struct FileStamps { settings: FileStamp, keys: FileStamp }
+
+pub fn file_stamps(paths: wire.Paths) -> FileStamps needs { std.sys.Fs } {
+    FileStamps { settings: stamp(paths.settings), keys: stamp(paths.keybindings) }
+}
+
+/// Returns true only for an accepted settings change that can update discovery.
+pub fn reload_config(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, paths: wire.Paths, mut previous: FileStamps) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let now = file_stamps(paths)
+    let accepted = false
+    if now.settings != previous.settings {
+        let read = t3.config.load_settings(paths)
+        if read.problem is .Some(why) {
+            log("warning: ignoring settings.json and suspending links: $why")
+            std.sync.Shared.with_mutex(live, |mut l| l.suspend_links())
+        } else {
+            // An RPC can commit a newer file while the watcher is reading.
+            accepted = std.sync.Shared.with_mutex(live, |mut l| -> bool {
+                if now.settings is .Refused || stamp(paths.settings) != now.settings { l.suspend_links(); return false }
+                l.settings_changed(read.value)
+                true
+            })
+            if accepted { log_skipped(read) }
+        }
+    }
+    if now.keys != previous.keys {
+        let keys = t3.config.load_keybindings(paths)
+        if keys.problem is .Some(why) { log("warning: ignoring keybindings.json: $why") }
+        else { std.sync.Shared.with_mutex(live, |mut l| {
+            if !(now.keys is .Refused) && stamp(paths.keybindings) == now.keys { l.keybindings_changed(keys) }
+        }) }
+    }
+    previous = now
+    accepted
 }
 
 /// The process that started this one, when the desktop app did.
@@ -346,6 +371,7 @@ fn run(o: Options) -> u8 needs { authcrypto.Native, sqlite.Raw, std.sys.Host, ht
     let web_origin: Option<str> = if o.desktop { .None } else { direct_web_origin(std.sys.Env.var("BLOODCODE_WEB_ORIGIN"))? }
     let now = t3.config.now_ms()
     if (try t3.config.sync_keybindings(paths)) is .Err(e) { log("warning: cannot update keybindings.json: ${e.detail}") }
+    let initial = file_stamps(paths)
     let settings = t3.config.load_settings(paths)
     if settings.problem is .Some(why) { log("warning: using default settings, because settings.json cannot be read: $why") }
     log_skipped(settings)
@@ -478,7 +504,7 @@ fn run(o: Options) -> u8 needs { authcrypto.Native, sqlite.Raw, std.sys.Host, ht
         let http_task = fork { run_requests(pool, live, files, road) }
         let tidy_task = fork { t3.orch.keep_tidy(paths.db, paths.state_dir, paths.settings, quit) }
         let stop_file: Option<str> = if o.service { stop_file(paths) } else { .None }
-        let watch_task = fork { watch(live, areas, paths, record, parent, stop_file, handle, quit) }
+        let watch_task = fork { watch(live, areas, paths, initial, record, parent, stop_file, handle, quit) }
         let doors_task = fork { provide { std.sys.Env.Snapshot } { run_doors(o, port, areas.connect, live, files, road, turned, quit_doors) } }
         let link_task = fork { provide { std.sys.Env.Snapshot } { if areas.connect.active { areas.connect.keep(road, out) } } }
         let tunnel_task = fork { provide { std.sys.Env.Snapshot, httpd.ClientFetch(t3.connect.LOCAL_NET) } { if areas.connect.active { t3.connect.run_tunnel(areas.connect) } } }
