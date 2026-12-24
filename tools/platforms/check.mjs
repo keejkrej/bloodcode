@@ -143,7 +143,9 @@ process.env.BLOODCODE_CLIENT_DIR = process.env.T3CODE_CLIENT_DIR = client;
 
 // The program itself
 const hidden = { encoding: "utf8", windowsHide: true };
-const version = spawnSync(binary, ["--version"], { ...hidden, timeout: 20000 });
+const versionAt = Date.now();
+const version = spawnSync(binary, ["--version"], { ...hidden, timeout: windows ? 600000 : 20000 });
+if (windows) console.log(`     --version took ${Date.now() - versionAt} ms`);
 check(`it starts: ${version.stdout?.trim()}`, version.status === 0 && version.stdout.startsWith("bloodcode v"), { status: version.status, signal: version.signal, error: version.error?.message, said: version.stderr });
 if (version.status !== 0) finish(root);
 if (linux) {
@@ -273,10 +275,12 @@ if (windows && services) {
   check("a service under a check's name is refused outside a check", asked.status === 1 && asked.stderr.includes("is not a check's"), asked.stderr || asked.stdout);
 }
 if (!linux && services) {
-  // The Windows check waits for three cold starts and still needs time to stop its children.
-  const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: windows ? 15 * 60000 : 180000 });
-  check("service-check", tried.status === 0);
-  console.log((tried.status === 0 ? tried.stdout.split("\n").at(-2) : tried.stdout + tried.stderr).replace(/^/gm, "       "));
+  // Allow three ten-minute Windows startup checks, the initial process creation and cleanup.
+  const serviceAt = Date.now();
+  const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: windows ? 45 * 60000 : 180000 });
+  check("service-check", tried.status === 0, { elapsedMs: Date.now() - serviceAt, status: tried.status, error: tried.error?.message });
+  const report = tried.status === 0 ? tried.stdout.split("\n").at(-2) : (tried.stdout ?? "") + (tried.stderr ?? "");
+  console.log((report ?? "").replace(/^/gm, "       "));
 }
 check(`port ${USUAL} answers as before (${usualBefore ? "something is there" : "nothing is there"})`, (await answers(USUAL)) === usualBefore);
 finish(root);

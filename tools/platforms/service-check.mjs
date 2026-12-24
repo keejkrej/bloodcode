@@ -146,7 +146,7 @@ async function byHand() {
   };
   const within = (gone, ms) => Promise.race([gone, pause(ms).then(() => "still running")]);
   // Windows can take minutes to start a newly staged executable for the first time.
-  const startupMs = windows ? 240000 : 30000;
+  const startupMs = windows ? 600000 : 30000;
 
   select(builds[0]);
   const first = start(launcher, words);
@@ -195,41 +195,46 @@ async function asTask() {
   const xml = (task) => { const said = schtasks("/Query", "/TN", task, "/XML"); return said.status === 0 ? said.stdout : ""; };
   const theirs = `t3code-${process.env.USERDOMAIN}-${process.env.USERNAME}`;
   const own = xml(theirs);
-  const t3 = (more, ...args) => {
-    const said = spawnSync(binary, [...args, "--base-dir", at.home], { ...hidden, env: { ...env, ...more } });
-    return { status: said.status, said: `${said.stdout}${said.stderr}` };
+  const t3 = (more, action, timeout = hidden.timeout) => {
+    const from = Date.now();
+    const said = spawnSync(binary, ["service", action, "--base-dir", at.home], { ...hidden, timeout, env: { ...env, ...more } });
+    return { status: said.status, elapsedMs: Date.now() - from, error: said.error?.message, said: `${said.stdout ?? ""}${said.stderr ?? ""}` };
   };
   const on = { T3CODE_CHECK_TASK: id, BLOODCODE_CHECK_TASK: id };
   const mark = path.join(at.home, "check-task");
 
-  const unmarked = t3(on, "service", "install");
+  const unmarked = t3(on, "install");
   check("the check's name is refused for a home that is not a check's", unmarked.status === 1 && unmarked.said.includes("is not a check's"), unmarked);
   fs.writeFileSync(mark, id);
   // With a made-up domain, so that even a wrong answer could not lead to the user's own task.
-  const unset = t3({ USERDOMAIN: "T3CHECK" }, "service", "install");
+  const unset = t3({ USERDOMAIN: "T3CHECK" }, "install");
   check("and a check's home is refused without the name", unset.status === 1 && unset.said.includes("belongs to a check"), unset);
   // Nothing may be registered under any other name.
   if (unmarked.status !== 1 || unset.status !== 1 || xml(theirs) !== own) return check("the user's own task is as before", xml(theirs) === own);
   try {
-    const made = t3(on, "service", "install");
+    // Leave room for stopping, a five-minute launch and recovery. Install also probes a fresh copy.
+    const restartMs = 20 * 60000;
+    const installMs = restartMs + 10 * 60000;
+    const made = t3(on, "install", installMs);
     check("install registers the task with its stable launcher", made.status === 0 && xml(name).includes("Bloodcode server (bloodcode ")
       && xml(name).includes(path.join(at.runtime, "launcher-blood", "bloodcode.exe")), made);
     const one = await served(at);
     check("and the task starts the server", one, read(at.log));
-    const status = t3(on, "service", "status");
+    const status = t3(on, "status");
     check("status finds it", /Status: installed/.test(status.said) && !status.said.includes("["), status);
-    check("a second install changes nothing", t3(on, "service", "install").said.includes("already"));
-    const again = t3(on, "service", "restart");
+    const repeated = t3(on, "install", installMs);
+    check("a second install changes nothing", repeated.status === 0 && repeated.said.includes("already"), repeated);
+    const again = t3(on, "restart", restartMs);
     const two = await served(at, one);
     check("restart starts another server", again.status === 0 && two, { ...again, log: read(at.log) });
     // What a terminal of the service's own has.
-    const inside = t3({ ...on, BLOODCODE_BOOT_SERVICE_UNIT: `${name}.xml` }, "service", "restart");
+    const inside = t3({ ...on, BLOODCODE_BOOT_SERVICE_UNIT: `${name}.xml` }, "restart", restartMs);
     const three = await served(at, two);
-    check("restart from inside is left to the launcher", inside.said.includes("Queued") && three, { ...inside, log: read(at.log) });
+    check("restart from inside is left to the launcher", inside.status === 0 && inside.said.includes("Queued") && three, { ...inside, log: read(at.log) });
     schtasks("/End", "/TN", name);
     check("ending the task ends the server", await silent(), read(at.log));
     check("and within a minute Windows starts it again", await served(at, three, 80000), read(at.log));
-    const removed = t3(on, "service", "uninstall");
+    const removed = t3(on, "uninstall");
     check("uninstall stops the server and removes the task", removed.status === 0 && (await silent()) && xml(name) === "", removed);
   } finally {
     if (xml(name) !== "") {
