@@ -93,7 +93,8 @@ for (const driver of ["cursor", "opencode", "antigravity", "fx", "kiro", "muse",
 }
 const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 // Keep each command distinct by port, but bound its lifetime if the cleanup check fails.
-const nap = (n) => windows ? `120 -w 9${port}${n}` : `120.9${port}${n}`;
+// On Windows split the marker between a sub-second reply timeout and a small packet size.
+const nap = (n) => windows ? `120 -w ${250 + Math.floor(port / 100)} -l ${3 * (port % 100) + n}` : `120.9${port}${n}`;
 const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n).replace(".", "\\.")}$`)).length > 0;
 const words = windows
   ? { answer: "for /f %i in ('set /a 6*7') do @echo made-%i", size: "mode con", folder: "echo [%cd%]", sleep: (n) => `ping -n ${nap(n)} 127.0.0.1`, behind: (n) => `start /b ping -n ${nap(n)} 127.0.0.1` }
