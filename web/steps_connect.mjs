@@ -28,10 +28,10 @@ export async function machines({ port }) {
 export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep, more } = t
   const environments = async () => { await press("Settings", "button"); await press("Environments"); await wait("Add environment", { role: "button" }) }
-  const add = async (link) => { await press("Add environment", "button"); await press("Pairing link or address"); await type(link); await key("Enter") }
+  const add = async (link) => { await press("Add environment", "button"); await press("backend.example.com"); await type(link); await key("Enter") }
   const online = (name) => wait(new RegExp(`^${name}, Online`), { ms: 15000 })
   const palette = async (what) => { await key("k", 4); await sleep(250); await type(what); await sleep(250); await key("Enter"); await sleep(300) }
-  const remove = async (name) => { await press(`Actions for ${name}`, "button"); await press(/^Remove from this app/); await press("Remove", "button"); await sleep(600) }
+  const remove = async (name) => { await press(new RegExp(`^${name}, (Online|Offline)`)); await press(`More actions for ${name}`, "button"); await press(/^Remove from this device/); await press("Remove", "button"); await sleep(600) }
   const store = (base, name) => t.js(`(async () => {
     const db = await new Promise((ok) => { const r = indexedDB.open(${JSON.stringify(base)}, 1); r.onupgradeneeded = () => r.result.createObjectStore(${JSON.stringify(name)}); r.onsuccess = () => ok(r.result) })
     const s = db.transaction(${JSON.stringify(name)}).objectStore(${JSON.stringify(name)}), of = (r) => new Promise((ok) => { r.onsuccess = () => ok(r.result) })
@@ -53,18 +53,19 @@ export default async (t) => {
   await add(`${more.tls}/pair#token=${more.codes[1]}`)
   say(await online("Two"), "and the second")
 
-  await press("Link…", "button"); await press(/^Link from/); await press(/^One/); await sleep(200)
-  await press(/^Linked to/); await press(/^Two/); await sleep(200); await press(/^Full access/); await sleep(200); await shot("link")
+  await press(/^One, Online/); await press("Link", "button"); await sleep(200)
+  await press(/^Machine/, "button"); await press("Two"); await sleep(200)
+  await press(/^What agents here may do there/, "button"); await press("Full access"); await sleep(200); await shot("link")
   await press("Link", "button")
-  say(await reads(/One → Two/, 15000), "the first is linked to the second")
+  say(await reads(/Links to 1 machine/, 15000), "the first is linked to the second")
   await remove("Two")
   say((await seen(/^Two, (Online|Offline)/)).length === 0 && (await store("t3code-machines", "sessions")).every(([k]) => k !== id), "the second is removed, with its session")
-  const button = await wait("Connect", { role: "button" })
-  say(button && await reads(/One is linked to it and can let this app in/), "the page offers to connect to it"); await shot("found")
-  await press("Connect", "button")
+  await press(/^Two, known only through a link/)
+  say(await reads(/Known only through a link/), "the page offers to connect to it"); await shot("found")
+  await press("Add environment", "button")
   say(await online("Two"), "one press connects to it, without an address or a code"); await shot("connected")
-  say((await store("t3code-machines", "sessions")).some(([k]) => k === id) && (await seen("Connect", "button")).length === 0, "with a session of its own")
-  await press(/^Back/)
+  say((await store("t3code-machines", "sessions")).some(([k]) => k === id) && (await seen(/known only through a link/)).length === 0, "with a session of its own")
+  await press("Close settings", "button")
 
   await palette("New thread on Two"); await wait("Project folder"); await type(more.dir); await sleep(100); await key("Enter"); await sleep(1200)
   await palette("New thread on Two"); await sleep(300); await reads(/ · Two/)
@@ -81,12 +82,12 @@ export default async (t) => {
   say(await reads(/Not connected: message not sent/) && (await seen("Submit message", "button")).length === 0, "and a message to it is not sent, with the reason"); await shot("unsent")
 
   await page.go(t.origin); await wait(/^(Message|New thread)/); await t.words()
-  const row = await wait(new RegExp(title.slice(0, 12).replace(/[^\w ]/g, ".")), { ms: 9000 })
+  const named = new RegExp(title.slice(0, 12).replace(/[^\w ]/g, ".")), row = await wait(named, { ms: 9000 }) && (await seen(named))[0] // The last one is the header's.
   say(row, `loaded again without it, the page still lists its thread (${title})`)
   if (row) { await t.mouse(row.x + row.w / 2, row.y + row.h / 2); await sleep(400) }
   say(await reads(/Two is away\. Only the list of its threads is kept here/, 12000) && (await seen("Message")).length === 0, "which says why its messages are not there, and takes no new one"); await shot("away")
   await environments()
-  say(await wait(/^Two, Offline/, { ms: 9000 }) && await reads(/Threads .*ago|Threads as of|Threads just/), "the machine's row says how old the list is"); await shot("old")
+  say(await wait(/^Two, Offline/, { ms: 9000 }) && await press(/^Two, Offline/) && await reads(/as of (just now|.* ago)/), "the machine's row says how old the list is"); await shot("old")
   await more.two.start()
   say(await online("Two") && Object.keys(await lists()).includes(id), "it comes back by itself")
   await remove("Two")

@@ -97,7 +97,7 @@ export default async (t) => {
 
   // A second machine has tasks of its own.
   const { box, codes, folder: there } = t.more
-  await press("Environments"); await press("Add environment", "button"); await press("Pairing link or address")
+  await press("Environments"); await press("Add environment", "button"); await press("backend.example.com")
   await type(`${box.url}/pair#token=${codes[0]}`); await key("Enter")
   if (!say(await wait(/^Box, Online/, { ms: 15000 }), "a second machine is added")) return
   await key("k", 4); await sleep(250); await type("New thread on Box"); await sleep(250); await key("Enter")

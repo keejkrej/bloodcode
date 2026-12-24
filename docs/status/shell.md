@@ -123,13 +123,19 @@ be opened without signing in. The account connects other machines and lists thos
   chat (`fileLinkOpenTarget`), `client/file.blood` reads them. "Copy file" puts the file itself on the
   clipboard, but nothing of T3's own state.
 - Several machines: `machines.blood` (state), `machines_act.blood` (what is pressed), `machines_view.blood`
-  (Settings > Environments and its dialogs) and `machines_map.blood`. Every id names its machine, see [client.md](client.md).
+  (their dialogs). Every id names its machine, see [client.md](client.md). Settings > Environments is `env_act.blood`
+  (what is on the map, chosen and dragged), `env_plan.blood` (where the map puts it: arithmetic after the original's
+  `fleetMap` layout, tested for overlaps), `env_map.blood` (drawing), `env_details.blood` (what is chosen, under the map),
+  `env_rows.blood` (the list, a machine's row and routes) and `env_several.blood` (the link dialogs; several links are
+  a queue of one job each). Below 768 points only the list shows.
 - Settings are a window over the dimmed app. `settings_pages.blood` has the order, groups and icons of the pages and
   which of them show; `settings_frame.blood` the window, its list and header; `settings_search.blood` the search;
   `settings_kit.blood` the cards, rows and controls; `settings.blood` reading, storing and the actions;
-  `settings_rows.blood` rows made from a table, and "Applying settings for …". Each page is a file `settings_NAME.blood`
+  `settings_rows.blood` rows made from a table, and "Applying settings for …"; `settings_scope.blood` the settings of all
+  machines at once. With several machines that is what a page starts with: a change goes to every connected one, and
+  where they differ the control says "Mixed". Providers, tasks and a project's own settings stay with one. Each page is a file `settings_NAME.blood`
   with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
-  `machines_view.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
+  `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
@@ -232,10 +238,10 @@ be opened without signing in. The account connects other machines and lists thos
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
+  dropped. Without a page: SnapShots, Tools, Devices. Left out of the others: language, usage data,
   font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
   entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, clean-up rules for worktrees, default actions, and one change for all environments at once.
+  hosts and issue trackers, clean-up rules for worktrees and default actions.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
