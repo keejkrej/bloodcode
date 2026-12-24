@@ -51,7 +51,7 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
     async settled(threadId, test, ms = 20000) {
       let seen;
       const found = await until(async () => { seen = await lab.read(threadId); return test(seen) && seen; }, ms);
-      if (!found) throw new Error(`${threadId} did not get there: ${JSON.stringify(seen.runs.map((r) => [r.id, r.status]))}`);
+      if (!found) throw new Error(`${threadId} did not get there: ${JSON.stringify([seen.runs.map((r) => [r.id, r.status]), seen.messages.map((m) => [m.role, m.text, m.notification?.summary])])}`);
       return found;
     },
     go: (name) => writeFileSync(join(work, "go", name), ""),

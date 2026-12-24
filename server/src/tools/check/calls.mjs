@@ -86,7 +86,7 @@ export async function callEverything(lab, keep) {
   await call(me, "t3_thread_wait", { threadId: "idle" }, "wait for nothing");
   await call(me, "t3_thread_wait", { threadId: "busy", timeoutMs: 90000 }, "wait too long");
   await call(me, "t3_thread_wait", { threadId: "busy", runId: "none" }, "wait for no run");
-  await call(me, "t3_thread_wait", { threadId: "asks" }, "wait for a question");
+  await call(me, "t3_thread_wait", { threadId: "asks", timeoutMs: 300 }, "wait for a question");
   await call(me, "t3_thread_send", { threadId: "busy", message: "SAY queued one", mode: "queue" }, "queue");
   await call(me, "t3_thread_send", { threadId: "busy", message: "SAY queued two", mode: "queue" }, "queue two");
   const queue = await call(me, "t3_queue", { action: "list", threadId: "busy" }, "queue list");
@@ -114,7 +114,7 @@ export async function callEverything(lab, keep) {
   await call(careful, "t3_thread_interrupt", { threadId: "busy" }, "interrupt from below");
   await call(me, "t3_thread_interrupt", { threadId: "busy", reason: "enough" }, "interrupt");
   await until(async () => (await lab.read("busy")).runs[0].status === "interrupted", 5000);
-  await pause(300);
+  await pause(800);
   await call(me, "t3_thread_interrupt", { threadId: "busy", stop: true }, "stop");
 
   // New threads.
@@ -148,5 +148,6 @@ export async function callEverything(lab, keep) {
   await call(careful, "t3_project_delete", { projectId: project.id ?? "x" }, "project delete from below");
   await call(me, "t3_project_delete", { projectId: "p" }, "project delete with threads");
   await call(me, "t3_project_delete", { projectId: project.id ?? "x" }, "project delete");
-  for (const id of ["me", "low", "asks"]) keep(`thread ${id}`, await lab.read(id));
+  const [child] = made.threads ?? [];
+  for (const [name, id] of [["me", "me"], ["low", "low"], ["asks", "asks"], ["busy", "busy"], ["child", child?.threadId], ["launched", launched.threadId]]) if (id) keep(`thread ${name}`, await lab.read(id));
 }
