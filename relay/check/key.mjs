@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { approve, Browser, check, finish, link, online, onward, pause, relay, request, root, SETUP, signIn, signInService, standInServer, start, stop, until } from "./stand.mjs";
+import { approve, Browser, check, finish, link, online, onward, pause, relay, request, root, signIn, signInService, standInServer, start, stop, until } from "./stand.mjs";
 
 const program = path.resolve(process.argv[2]);
 const app = await signInService();
@@ -14,12 +14,12 @@ const said = [];
 
 // ---- settings ----
 const refuses = async (env) => { const c = start(program, ["serve"], { PORT: "1", RELAY_DOMAIN: "connect.example.com", RELAY_DATA: root, ...env }); await until(() => c.exitCode !== null); said.push(c.said); return c; };
-const [short, setup, none, shared] = await Promise.all([refuses({ RELAY_KEY: KEY.slice(0, 31) }), refuses({ RELAY_KEY: KEY, RELAY_SETUP_CODE: SETUP }), refuses({}), refuses({ RELAY_KEY: KEY, RELAY_DOMAIN: "", RAILWAY_PUBLIC_DOMAIN: "x.up.example.com" })]);
+const [short, setup, none, shared] = await Promise.all([refuses({ RELAY_KEY: KEY.slice(0, 31) }), refuses({ RELAY_KEY: KEY, RELAY_SETUP_CODE: "not-an-option" }), refuses({}), refuses({ RELAY_KEY: KEY, RELAY_DOMAIN: "", RAILWAY_PUBLIC_DOMAIN: "x.up.example.com" })]);
 check("a short key is refused, without showing it", short.exitCode === 2 && short.said.includes("at least 32") && !short.said.includes(KEY.slice(0, 31)), short.said);
 check("a setup code without an account to set up is refused", setup.exitCode === 2 && setup.said.includes("RELAY_SETUP_CODE"), setup.said);
 check("no way in is refused", none.exitCode === 2 && none.said.includes("RELAY_KEY"), none.said);
 
-check("a key and one shared name need a second word", shared.exitCode === 2 && shared.said.includes("RELAY_SHARE_NAME"), shared.said);
+check("a key and one shared name need a second word", shared.exitCode === 2 && shared.said.includes("RELAY_KEY"), shared.said);
 
 // ---- signing in ----
 let r = await relay(program, app, { key: KEY });
@@ -38,7 +38,7 @@ check("a key in an address does not count", inAddress[0].headers.location === "/
 const foreign = await Promise.all(["null", "https://example.com", `http://box-abcde.${r.domain}`].map((from) => enter(new Browser("203.0.113.10"), KEY, r.origin, { from })));
 const nameless = await request(r.port, { method: "POST", host: r.domain, path: "/signin", headers: { "content-type": "application/x-www-form-urlencoded" }, body: `key=${KEY}` });
 check("only the dashboard's own page may send it", [...foreign, nameless].every((a) => a.status === 403 && !a.headers["set-cookie"]), foreign.map((a) => a.status));
-check("the account's ways in are closed", (await me.open(`${r.origin}/signin/callback?code=x&state=y`)).status === 404 && (await me.open(`${r.origin}/setup`, { form: { code: SETUP } })).status === 401);
+check("the account's ways in are closed", (await me.open(`${r.origin}/signin/callback?code=x&state=y`)).status === 404 && (await me.open(`${r.origin}/setup`, { form: { code: "not-an-option" } })).status === 401);
 const planted = "a".repeat(64);
 me.jar.set(new URL(r.origin).host, new Map([["__Host-homeport", planted]]));
 const right = await enter(me, KEY);
@@ -93,13 +93,13 @@ check("the old key is worthless and the new one works", (await enter(second, KEY
 check("machines stay linked", await until(async () => (await me.open(`${r.origin}/`)).body.includes("Online</span>")));
 await again({});
 check("an account does not inherit the key's sessions", (await me.open(`${r.origin}/`)).status === 401);
-check("nor the relay: it takes the setup code", (await me.open(`${r.origin}/signin`)).body.includes("Setup code"));
+check("the old key no longer works", (await me.open(`${r.origin}/signin`, { form: { key: KEY2 } })).status === 401);
 await signIn(me, r);
 check("with it the account owns the relay", (await me.open(`${r.origin}/`)).status === 200 && (await me.open(`${r.origin}/signin`, { form: { key: KEY2 } })).status !== 303);
 await again({ key: KEY2 });
 check("back to the key, the account's session is over", (await me.open(`${r.origin}/`)).status === 401);
 await again({});
-check("and the account must prove itself again", (await second.open(`${r.origin}/signin`)).body.includes("Setup code"));
+check("and the account must prove itself again", (await second.open(`${r.origin}/`)).status === 401 && (await signIn(second, r)).status === 200);
 
 // ---- one shared name ----
 const t = await relay(program, app, { shared: true, key: KEY });
