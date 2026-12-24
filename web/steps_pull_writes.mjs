@@ -60,18 +60,15 @@ export default async (t) => {
   await wrote(reviews, (v) => v.event === "APPROVE" && v.commit_id === t.head, "an approval needs no words")
   await shot("approved")
 
-  const rerun = await seen("Run failed checks again…", "button")
-  if (rerun.length) {
-    await press("Run failed checks again…", "button")
-    say(await wait("Run failed checks of acme/app #5 again?"), "running checks again asks first, by name")
-    await still("and starts nothing yet")
-    await press("Run again", "button")
-    for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
-    await sleep(800)
-    const now = writes().slice(before); before = writes().length
-    say(now.length > 0 && now.every((r) => /^POST repos\/acme\/app\/actions\/(runs\/900\/rerun-failed-jobs|jobs\/1[12]\/rerun)$/.test(r.name)) && new Set(now.map((r) => r.name)).size === now.length, "only the failed checks run again, each once")
-    say(await reads(/The +failed +checks +run +again/), "and it says so")
-  } else say(true, "this server cannot run checks again, so it is not offered")
+  await press("Run failed checks again…", "button")
+  say(await wait("Run failed checks of acme/app #5 again?"), "running checks again asks first, by name")
+  await still("and starts nothing yet")
+  await press("Run again", "button")
+  for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
+  await sleep(800)
+  const now = writes().slice(before); before = writes().length
+  say(now.length > 0 && now.every((r) => /^POST repos\/acme\/app\/actions\/(runs\/900\/rerun-failed-jobs|jobs\/1[12]\/rerun)$/.test(r.name)) && new Set(now.map((r) => r.name)).size === now.length, "only the failed checks run again, each once")
+  say(await reads(/The +failed +checks +run +again/), "and it says so")
 
   // Its checks failed, so the host may only merge it later.
   await press("Auto-merge (merge)…", "button")
