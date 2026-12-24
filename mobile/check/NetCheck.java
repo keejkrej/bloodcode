@@ -156,6 +156,12 @@ final class NetCheck {
     }
 
     private static void noticeQueue() {
+        String command = "Run a command\ntouch approved.txt";
+        check("only a complete, verified and displayable command offers approval",
+            NoticeQueue.approval(true, "q", command) && !NoticeQueue.approval(false, "q", command)
+            && !NoticeQueue.approval(true, "", command) && !NoticeQueue.approval(true, "q", "Run a command")
+            && !NoticeQueue.approval(true, "q", command + "\nsecond") && !NoticeQueue.approval(true, "q", command + "\u202e")
+            && !NoticeQueue.approval(true, "q", command + "...") && !NoticeQueue.approval(true, "q", command + "x".repeat(80)));
         NoticeQueue queue = new NoticeQueue();
         NoticeQueue.Action tap = new NoticeQueue.Action("a", "m/tap", null, 0);
         NoticeQueue.Action first = new NoticeQueue.Action("a", "m/one", "first", 1);
@@ -201,7 +207,7 @@ final class NetCheck {
         String old = keys.get(account);
         String state = "state " + origin;
         keys.keep(state, "pending draft");
-        Map<String, String> before = Map.copyOf(keys.saved);
+        Map<String, String> beforeRead = Map.copyOf(keys.saved);
         for (String item : List.of(account, state)) {
             keys.unreadable = item;
             refused("a temporary " + (item.equals(account) ? "account" : "draft") + " read failure blocks startup",
@@ -212,7 +218,7 @@ final class NetCheck {
         refused("a missing Keystore key blocks startup", () -> new Relay(origin, keys, NetCheck::read).restoreState(state));
         keys.keyUnavailable = false;
         check("retry restores the original grant and unsent draft without signing in again",
-            keys.saved.equals(before) && "pending draft".equals(new Relay(origin, keys, NetCheck::read).restoreState(state)));
+            keys.saved.equals(beforeRead) && "pending draft".equals(new Relay(origin, keys, NetCheck::read).restoreState(state)));
         keys.forget(account);
         refused("a remembered account with a missing grant cannot start empty", () -> new Relay(origin, keys, NetCheck::read).restoreState(state));
         check("a missing grant leaves the draft intact", "pending draft".equals(keys.get(state)));

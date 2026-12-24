@@ -21,6 +21,21 @@ final class NoticeQueue {
         long remaining(long now) { return Math.max(1, Math.min(40_000, expires - now)); }
     }
 
+    /** The shared client checks the request against the live command. The notification
+     * must also be able to display all of it without clipping or hidden instructions. */
+    static boolean approval(boolean complete, String request, String text) {
+        String title = "Run a command\n";
+        if (!complete || request.isEmpty() || !text.startsWith(title)) return false;
+        String command = text.substring(title.length());
+        if (command.isEmpty() || !command.equals(command.trim()) || command.length() > 80 || command.endsWith("...")) return false;
+        for (int i = 0; i < command.length(); i++) {
+            char c = command.charAt(i);
+            // Review multiline, directional or visually ambiguous text inside the thread.
+            if (c < ' ' || c > '~') return false;
+        }
+        return true;
+    }
+
     private final ArrayDeque<Action> actions = new ArrayDeque<>();
 
     void add(Action action) { actions.addLast(action); }

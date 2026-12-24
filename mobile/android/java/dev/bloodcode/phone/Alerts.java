@@ -101,6 +101,11 @@ final class Alerts {
         return b.build();
     }
 
+    private PendingIntent tap(Alert a) {
+        Intent open = new Intent(app, MainActivity.class).setAction(OPEN).setData(Uri.parse(a.id("open")));
+        return PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
+    }
+
     private Notification.Builder base(Alert a) {
         Bundle extra = new Bundle();
         extra.putString("thread", a.thread);
@@ -108,10 +113,8 @@ final class Alerts {
         extra.putString("machine", a.machine);
         extra.putBoolean("pending", a.pending);
         extra.putString("request", a.request);
-        Intent open = new Intent(app, MainActivity.class).setAction(OPEN).setData(Uri.parse(a.id("open")));
-        PendingIntent tap = PendingIntent.getActivity(app, 0, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_ONE_SHOT);
         return new Notification.Builder(app, UPDATES).setSmallIcon(R.drawable.notice).setExtras(extra)
-            .setContentIntent(tap).setVisibility(Notification.VISIBILITY_SECRET).setCategory(Notification.CATEGORY_MESSAGE);
+            .setContentIntent(tap(a)).setVisibility(Notification.VISIBILITY_SECRET).setCategory(Notification.CATEGORY_MESSAGE);
     }
 
     /** Keep a non-actionable status until this exact reply is confirmed. */
@@ -129,23 +132,30 @@ final class Alerts {
         String thread = o.getString("thread"), what = o.getString("what"), text = o.getString("text");
         Alert a = new Alert(thread, o.getString("request"), UUID.randomUUID().toString(), machine.label,
             "asks".equals(what) || "question".equals(what) || "approval".equals(what));
+        boolean complete = Boolean.TRUE.equals(o.opt("complete"));
+        boolean approval = "approval".equals(what) && NoticeQueue.approval(complete, a.request, text);
+        boolean question = "question".equals(what) && complete && !a.request.isEmpty() && !text.trim().isEmpty();
+        boolean review = a.pending && !approval && !question;
+        if (review && "approval".equals(what)) text = "Open the thread to review this request.";
         Notification.Builder b = base(a)
             .setContentTitle(o.getString("title")).setSubText(o.getString("place")).setContentText(text)
             .setStyle(new Notification.BigTextStyle().bigText(text));
-        if (o.optBoolean("complete")) {
-            if ("approval".equals(what) && !a.request.isEmpty()) {
-                b.addAction(action(a, "accept", "Approve", null));
-                b.addAction(action(a, "decline", "Decline", null));
-            } else if ("question".equals(what) && !a.request.isEmpty() || "done".equals(what) || "failed".equals(what)) {
-                RemoteInput.Builder input = new RemoteInput.Builder(ANSWER).setLabel("Reply");
-                JSONArray choices = o.getJSONArray("options");
-                if (choices.length() > 0) {
-                    String[] labels = new String[Math.min(5, choices.length())];
-                    for (int i = 0; i < labels.length; i++) labels[i] = choices.getString(i);
-                    input.setChoices(labels);
-                }
-                b.addAction(action(a, "text", "Reply", input.build()));
+        if (review) {
+            Notification.Action.Builder open = new Notification.Action.Builder(null, "Open to review", tap(a));
+            if (Build.VERSION.SDK_INT >= 31) open.setAuthenticationRequired(true);
+            b.addAction(open.build());
+        } else if (approval) {
+            b.addAction(action(a, "accept", "Approve", null));
+            b.addAction(action(a, "decline", "Decline", null));
+        } else if (question || complete && ("done".equals(what) || "failed".equals(what))) {
+            RemoteInput.Builder input = new RemoteInput.Builder(ANSWER).setLabel("Reply");
+            JSONArray choices = o.getJSONArray("options");
+            if (choices.length() > 0) {
+                String[] labels = new String[Math.min(5, choices.length())];
+                for (int i = 0; i < labels.length; i++) labels[i] = choices.getString(i);
+                input.setChoices(labels);
             }
+            b.addAction(action(a, "text", "Reply", input.build()));
         }
         quiet(thread);
         active.put(thread, a);
