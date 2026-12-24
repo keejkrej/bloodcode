@@ -15,12 +15,13 @@ pub struct Pulls {
     crowd: std.sync.Shared<std.sync.Mutex<Crowd>>
     heads: std.sync.Shared<std.sync.Mutex<Heads>>
     wishes: std.sync.Shared<std.sync.Mutex<Wishes>>
+    guides: std.sync.Shared<std.sync.Mutex<Guides>>
     jobs: std.sync.Sink<Job>
     repos: Option<t3.vcs.Repos>
     door: Option<t3.orch.Orchestration>
 }
 
-/// Work for a thread of [[run_pulls]]. Without a target the answer only goes on the shelf.
+/// Work for a thread of [[run_pulls]].
 pub struct Job { tag: str, v: std.json.Value, to: Option<t3.core.Target> }
 
 struct Watcher { to: t3.core.Target, kind: Watching }
@@ -36,17 +37,18 @@ pub fn Pulls.new(home: str, around: t3.provider.Surroundings, db: str, jobs: std
         gh: Gh.new(home, around), git: t3.vcs.new_git(home, around), db: db.clone(), jobs: jobs.sink(), repos: move repos, door: move door
         shelf: std.sync.Shared.new_mutex(Shelf {}), atlas: std.sync.Shared.new_mutex(Atlas {}), crowd: std.sync.Shared.new_mutex(crowd)
         heads: std.sync.Shared.new_mutex(Heads {}), wishes: std.sync.Shared.new_mutex(Wishes {})
+        guides: std.sync.Shared.new_mutex(Guides {})
     }
 }
 
 pub fn Pulls.share(p: Pulls) -> Pulls {
     let door: Option<t3.orch.Orchestration> = if p.door is .Some(d) { .Some(d.share()) } else { .None }
     let repos: Option<t3.vcs.Repos> = if p.repos is .Some(r) { .Some(r.share()) } else { .None }
-    Pulls { door: move door, repos: move repos, gh: p.gh.share(), git: p.git.clone(), db: p.db.clone(), shelf: p.shelf.share(), atlas: p.atlas.share(), crowd: p.crowd.share(), heads: p.heads.share(), wishes: p.wishes.share(), jobs: p.jobs.share() }
+    Pulls { door: move door, repos: move repos, gh: p.gh.share(), git: p.git.clone(), db: p.db.clone(), shelf: p.shelf.share(), atlas: p.atlas.share(), crowd: p.crowd.share(), heads: p.heads.share(), wishes: p.wishes.share(), guides: p.guides.share(), jobs: p.jobs.share() }
 }
 
 pub fn Pulls.release(move p: Pulls) {
-    let Pulls { gh, shelf, atlas, crowd, heads, wishes, jobs, repos, door, .. } = move p
+    let Pulls { gh, shelf, atlas, crowd, heads, wishes, guides, jobs, repos, door, .. } = move p
     match move door { .Some(d) => t3.orch.Orchestration.release(move d), .None => {} }
     match move repos { .Some(r) => t3.vcs.Repos.release(move r), .None => {} }
     gh.release()
@@ -55,6 +57,7 @@ pub fn Pulls.release(move p: Pulls) {
     crowd.release_mutex()
     heads.release_mutex()
     wishes.release_mutex()
+    guides.release_mutex()
     jobs.release()
 }
 
@@ -147,7 +150,8 @@ fn age_of(kind: str, v: std.json.Value) -> i64 {
 /// What besides the pull request itself an answer depends on.
 fn detail_key(kind: str, v: std.json.Value) -> str {
     let parts: Vec<str> = [kind.clone()]
-    for key in ["projectId", "cursor", "commit", "path", "threadId", "changeType", "oldPath", "newPath"] { parts.push(std.text.replace(t3.provider.js.text(v, key), "|", "%7C")) }
+    for key in ["projectId", "cursor", "commit", "path", "threadId", "changeType", "oldPath", "newPath", "headSha"] { parts.push(std.text.replace(t3.provider.js.text(v, key), "|", "%7C")) }
+    if t3.provider.js.int(v, "page") is .Some(n) { parts.push("$n") }
     std.text.join(parts, "|")
 }
 
@@ -162,7 +166,10 @@ fn Pulls.about(p: Pulls, kind: str, place: Place, number: i64, v: std.json.Value
     if kind is "detail" | "diff" | "summary" && t3.provider.js.opt_flag(v, "allowStale") != .Some(false) {
         if p.peek(key, age) is .None { if p.peek(key, STALE_MS) is .Some(old) {
             if kind != "diff" && is_merged(old) { return old }
-            if !p.is_reading(key) { let _ = p.jobs.send(Job { tag: "pullRequests.$kind", v: with_raw(v, "allowStale", "false"), to: .None }) }
+            if !p.is_reading(key) {
+                let job = Job { tag: "pullRequests.$kind", v: with_raw(v, "allowStale", "false"), to: .None }
+                p.wishes.with_mutex({ mut w => if !w.refresh.any({ r => r.0 == key }) { w.refresh.push((key.clone(), job.clone())) } })
+            }
             return old
         } }
     }
@@ -202,6 +209,7 @@ fn Pulls.read(p: Pulls, kind: str, place: Place, number: i64, v: std.json.Value)
         "filesViewed" => p.gh.files_viewed(place, number)?
         "changeBreakdown" => { let (files, cut) = p.gh.file_pages(place, number, "PullRequestFileStats")?; if cut { "null" } else { breakdown_json(files) } }
         "stack" => p.gh.stack(place, number)?
+        "artifacts" => p.gh.artifacts(place, number, v)?
         _ => fail unreadable("This cannot be read.")
     }
 }
@@ -376,11 +384,28 @@ fn Pulls.leave(p: Pulls, to: t3.core.Target) {
     p.crowd.with_mutex({ mut c => c.watchers.retain({ w => w.to.conn != to.conn || (!to.request.is_empty() && w.to.request != to.request) }) })
 }
 
+/// The projects that hold the repository of `place`, as a list for clients.
+fn Pulls.holders(p: Pulls, place: Place) -> Vec<str> {
+    let ids: Vec<str> = []
+    p.atlas.with_mutex({ mut a => for x in a.places { if same_word(x.repository, place.repository) && x.host == place.host && !ids.contains(x.project) { ids.push(x.project.clone()) } } })
+    ids
+}
+
+/// Forgets everything, because a change touched several pull requests, and tells the clients.
+fn Pulls.repository_changed(p: Pulls, place: Place, out: std.sync.Sink<t3.core.Frame>) {
+    p.forget([])
+    let o = t3.provider.js.Obj.new()
+    o.text("projectId", place.project)
+    let ids = p.holders(place)
+    if !ids.is_empty() { o.raw("projectIds", t3.provider.js.strings(ids)) }
+    o.raw("repositories", "[{\"host\":${t3.provider.js.q(place.host)},\"repository\":${t3.provider.js.q(place.repository)}}]")
+    p.announce(o.done(), "mutation", out)
+}
+
 /// Forgets what was read of a pull request and of every list, and tells the clients.
 fn Pulls.changed(p: Pulls, place: Place, number: i64, reason: str, out: std.sync.Sink<t3.core.Frame>) {
     p.forget([scope_key(place, number), "list|"])
-    let ids: Vec<str> = []
-    p.atlas.with_mutex({ mut a => for x in a.places { if same_word(x.repository, place.repository) && x.host == place.host && !ids.contains(x.project) { ids.push(x.project.clone()) } } })
+    let ids = p.holders(place)
     let o = t3.provider.js.Obj.new()
     o.text("projectId", place.project)
     if !ids.is_empty() { o.raw("projectIds", t3.provider.js.strings(ids)) }
@@ -392,7 +417,7 @@ fn Pulls.changed(p: Pulls, place: Place, number: i64, reason: str, out: std.sync
 // Methods.
 
 /// The methods that read one pull request, by the last part of their name.
-fn reads_one(kind: str) -> bool { kind is "summary" | "stack" | "detail" | "preview" | "checks" | "activity" | "threadComments" | "diff" | "diffFileContents" | "filesViewed" | "changeBreakdown" }
+fn reads_one(kind: str) -> bool { kind is "summary" | "stack" | "detail" | "preview" | "checks" | "activity" | "threadComments" | "diff" | "diffFileContents" | "filesViewed" | "changeBreakdown" | "artifacts" }
 fn writes_one(kind: str) -> bool { kind is "setFilesViewed" | "runAction" | "update" | "comment" | "updateComment" | "submitReview" | "replyToThread" | "setThreadResolution" | "setReaction" | "requestReviewers" | "setLabels" }
 
 /// Whether `ref` names one pull request.
@@ -430,8 +455,6 @@ pub fn Pulls.call(p: Pulls, tag: str, v: std.json.Value, out: std.sync.Sink<t3.c
         "listStats" => return .Ok(p.stats(v))
         "filterOptions" => return .Ok(p.filter_options(v))
         "linkedThreads" => return p.linked_threads(v)
-        "reviewGuide" => return .Ok("{\"guide\":null,\"run\":null,\"currentHeadSha\":null}")
-        "artifacts" | "generateReviewGuide" => return .Err(operation_error(kind, "This server cannot do this yet.", false))
         "routingIdentity" => {
             if !same_word(t3.provider.js.text(v, "host"), "github.com") { return .Err(unavailable("provider-unsupported", "")) }
             return match (try p.account(true)) { .Ok(who) => .Ok(routing_json(who, .None)), .Err(t) => .Err(trouble_json(kind, t, "")) }
@@ -454,11 +477,15 @@ pub fn Pulls.call(p: Pulls, tag: str, v: std.json.Value, out: std.sync.Sink<t3.c
     if p.check_account(v) is .Err(e) { return .Err(e) }
     let number = number_at(v)
     if writes_one(kind) { return p.write(kind, place, number, v, out) }
+    if kind == "rerunChecks" { return p.rerun_checks(v, t3.provider.js.word(v, "check"), out) }
+    if kind == "reviewGuide" { return p.read_guide(place, number, v) }
+    if kind == "generateReviewGuide" { return p.start_guide(place, number, v, out) }
     let read = try {
         match kind {
             "routing" => routing_json(p.account(true)?, .Some(place))
             "reviewerCandidates" => p.gh.reviewer_candidates(place, number, t3.provider.js.text(v, "query"))?
             "labelCandidates" => p.gh.label_candidates(place, number)?
+            "artifacts" => shown_artifacts(p.about(kind, place, number, v)?, t3.provider.js.sub(v, "html"))
             _ => p.about(kind, place, number, v)?
         }
     }
@@ -508,7 +535,8 @@ pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: s
     if tag.starts_with("issues.") {
         let kind = std.text.replace(tag, "issues.", "")
         if !(kind is "list" | "detail" | "comments" | "summaries" | "candidates" | "linkedThreads" | "templates" | "create" | "comment" | "update" | "setState" | "react") { return .Unknown }
-        if kind is "list" | "detail" | "comments" | "candidates" | "linkedThreads" { if wrong_issue_input(kind, v) is .Some(why) { return .Defect(why) } }
+        let wrong: Option<str> = if kind is "list" | "detail" | "comments" | "candidates" | "linkedThreads" { wrong_issue_input(kind, v) } else if kind == "summaries" { .None } else { wrong_issue_order(kind, v) }
+        if wrong is .Some(why) { return .Defect(why) }
         if p.jobs.send(Job { tag: tag.clone(), v, to: .Some(to.clone()) }) is .Err(_) { return .Fail(issue_error(kind, "The server is stopping.", "")) }
         return .Streaming
     }
@@ -518,10 +546,16 @@ pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: s
         "subscribeLinkedThreadRefreshes" => { p.join(to, move Watching.Linked, out); return .Streaming }
         "list" => if !(t3.provider.js.text(v, "state") is "open" | "closed" | "merged" | "all") { return .Defect("Missing key\n  at [\"state\"]") }
         "listStats" | "filterOptions" | "routingIdentity" | "invalidate" | "reportState" => {}
-        "linkedThreads" | "routing" | "reviewerCandidates" | "labelCandidates" | "reviewGuide" | "generateReviewGuide" | "artifacts" => if wrong_reference(v) is .Some(why) { return .Defect(why) }
+        "linkedThreads" | "routing" | "reviewerCandidates" | "labelCandidates" | "reviewGuide" | "generateReviewGuide" => if wrong_reference(v) is .Some(why) { return .Defect(why) }
+        "rerunChecks" => {
+            if wrong_reference(v) is .Some(why) { return .Defect(why) }
+            // Without a name every failed check starts again, so a blank one must not pass for none.
+            if t3.provider.js.has(v, "check") && t3.provider.js.word(v, "check") is .None { return .Defect("Expected a non-blank string\n  at [\"check\"]") }
+        }
         _ => {
             if kind == "diff" || (!reads_one(kind) && !writes_one(kind)) { return .Unknown }
             if wrong_reference(v) is .Some(why) { return .Defect(why) }
+            if kind == "artifacts" && (t3.provider.js.int(v, "page") ?? 0) <= 0 { return .Defect("Expected a value greater than 0\n  at [\"page\"]") }
         }
     }
     if p.jobs.send(Job { tag: tag.clone(), v, to: .Some(to.clone()) }) is .Err(_) { return .Fail(operation_error(kind, "The server is stopping.", false)) }
@@ -530,6 +564,9 @@ pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: s
 
 /// Calls answered at once. One page of the web client asks about six things together.
 const READERS: i64 = 8
+/// Refreshes of what was answered from memory. They have places of their own, so that nothing a person
+/// clicked waits for them.
+const REFRESHERS: i64 = 2
 
 /// Answers clients until `jobs` closes, and keeps threads and projects up to date with GitHub.
 pub fn run_pulls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>)
@@ -537,12 +574,20 @@ pub fn run_pulls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.co
     scope {
         let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..READERS { readers.push_linear(fork { answer_calls(p, jobs, out) }) }
+        for _ in 0..REFRESHERS { readers.push_linear(fork { refresh_answers(p, out) }) }
         if p.door is .Some(d) {
             let watcher = fork { p.watch(d) }
             p.keep(d, out)
             watcher.join_ok()
         }
         for t in move readers { t.join_ok() }
+    }
+}
+
+fn refresh_answers(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    while !p.gh.is_stopped() {
+        let next: Option<(str, Job)> = p.wishes.with_mutex({ mut w => if w.refresh.is_empty() { .None } else { let first = w.refresh[0].clone(); w.refresh = w.refresh[1..w.refresh.len()].to_vec(); .Some(first) } })
+        if next is .Some((_, job)) { let _ = p.call(job.tag, job.v, out) } else { std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 }) }
     }
 }
 

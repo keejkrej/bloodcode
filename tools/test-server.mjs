@@ -101,7 +101,7 @@ const listed = (out) => out.split("\n").map((line) => line.trim().split(" ")).fi
 const table = () => {
   if (windows) return listed(execFileSync(powershell, listing, quiet));
   if (process.platform !== "linux") {
-    return execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
+    return execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8", timeout: 20000 })
       .split("\n")
       .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
       .filter(Boolean)
@@ -129,6 +129,8 @@ export const running = (pattern) => table().filter((p) => pattern.test(p.command
  * whichever one is sent, so Ctrl+C is pressed in the hidden console that the program has to itself.
  */
 export function send(child, signal) {
+  // Once Node knows that it ended, Windows may give its number to another program.
+  if (child.exitCode !== null || child.signalCode !== null) return;
   if (!windows || signal === "KILL") return void child.kill(`SIG${signal}`);
   try {
     execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fileURLToPath(new URL("platforms/ctrl-c.ps1", import.meta.url)), String(child.pid)], quiet);
@@ -192,6 +194,14 @@ export async function startServer(binary, port, { root, home, settings, marks = 
 
   const open = new Map();
   let ids = 0;
+  let stopping = false;
+  // Without this a check would wait forever for answers that can no longer come.
+  socket.onclose = ({ code, reason }) => {
+    if (stopping || child.exitCode !== null || child.signalCode !== null) return;
+    const waiting = [...open.values()].filter((r) => !r.over);
+    check("the server keeps the socket open", false, { code, reason, waiting: waiting.map((r) => r.tag) });
+    for (const r of waiting) r.end({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "SocketClosed" } }] });
+  };
   socket.onmessage = ({ data }) => {
     for (const m of [JSON.parse(data)].flat()) {
       const request = open.get(m.requestId);
@@ -204,15 +214,30 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   /** Starts a call. `got` grows as values arrive, and `ended` is its exit. */
   const stream = (tag, payload = {}) => {
     const id = String(++ids);
-    const request = { got: [] };
-    request.ended = new Promise((done) => (request.end = done));
+    const request = { tag, got: [], over: false };
+    request.ended = new Promise((done) => (request.end = (exit) => { request.over = true; done(exit); }));
     request.stop = () => socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
     open.set(id, request);
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
     return request;
   };
 
-  const call = (tag, payload) => stream(tag, payload).ended;
+  /** A call that waits this long says what the server does meanwhile, and goes on waiting. */
+  const LONG_MS = 90000;
+  const explain = async (tag) => {
+    const answers = await Promise.race([stream("server.getConfig").ended.then(() => "answers"), pause(5000).then(() => "does not answer")]);
+    console.log(`     ${tag} has waited ${LONG_MS / 1000} s. The server ${answers} other requests. Its children: ${JSON.stringify(family().map((p) => p.command.slice(0, 80)))}`);
+    if (process.platform !== "darwin") return;
+    const file = path.join(os.tmpdir(), `t3-waits-${child.pid}.txt`);
+    // `sample` itself has hung on macOS.
+    execFile("/usr/bin/sample", [String(child.pid), "2", "-file", file], { timeout: 20000 }, (error) => console.log(error ? "     No sample could be taken." : `     Where its threads are: ${file}`));
+  };
+  const call = (tag, payload) => {
+    const request = stream(tag, payload);
+    const late = setTimeout(() => void explain(tag), LONG_MS);
+    late.unref();
+    return request.ended.finally(() => clearTimeout(late));
+  };
 
   const family = (rows = table()) => {
     const born = new Map(rows.map((p) => [p.pid, p.born]));
@@ -266,6 +291,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     family,
     /** Stops the server and checks that nothing it started is left anywhere. */
     async stop(signal = "TERM") {
+      stopping = true;
       remember();
       watching = false;
       clearInterval(watch);

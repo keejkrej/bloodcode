@@ -1,0 +1,207 @@
+/// Merges, arms and rebases the layers of a stack together. As with every change on GitHub, each
+/// happens once because somebody asked for it, and only to the heads that this somebody saw.
+namespace t3.pulls
+
+const STACK_MOVED: str = "The stack changed. Refresh it before trying again."
+const STACK_REFUSED: str = "This stack action is not supported or has no expected head revision."
+const STACK_UNSUPPORTED: str = "This operation is not supported for this stack."
+const STACK_UNREADABLE: str = "GitHub returned an unreadable stack operation response."
+/// How long to wait for a merge that GitHub does step by step.
+const STACK_MERGE_MS: i64 = 300_000
+
+@derive(Eq, Show)
+struct Layer { number: i64, branch: str, head: str, state: str, draft: bool }
+
+/// The layers a change touches that are not merged yet, and the commit the merged one below them ended with.
+struct Touched { base: str, open: Vec<Layer>, below: str }
+
+/// Whether a stack takes this order at all, before anything is read.
+fn stack_order_is_whole(action: str, v: std.json.Value) -> bool {
+    match action {
+        "disable-auto-merge" => true
+        "merge" | "enable-auto-merge" => t3.provider.js.has(v, "expectedStackHeads")
+        "update-branch" => t3.provider.js.has(v, "expectedStackHeads") && t3.provider.js.text(v, "updateMethod") == "rebase"
+        _ => false
+    }
+}
+
+/// Checks that the stack is still what the caller saw, and picks the layers that `action` touches:
+/// all for a rebase, which starts at the top, and otherwise those up to the pull request.
+fn touched_by(stack: std.json.Value, action: str, number: i64, v: std.json.Value) -> Touched fails { Trouble } {
+    let layers: Vec<Layer> = []
+    for l in t3.provider.js.list(stack, "layers") {
+        layers.push(Layer { number: number_at(l), branch: t3.provider.js.text(l, "headBranch"), head: t3.provider.js.text(l, "headSha"), state: t3.provider.js.text(l, "state"), draft: t3.provider.js.flag(l, "isDraft") })
+    }
+    let at = layers.find_index({ l => l.number == number }) ?? fail no(STACK_MOVED)
+    if t3.provider.js.int(stack, "number") != t3.provider.js.int(v, "stackNumber") { fail no(STACK_MOVED) }
+    let rebase = action == "update-branch"
+    if rebase && at + 1 != layers.len() { fail no(STACK_MOVED) }
+    let some = if rebase { layers.clone() } else { layers[0..at + 1].to_vec() }
+    if !rebase && layers[at].state != "open" { fail no(STACK_UNSUPPORTED) }
+    let open = some.filter({ l => l.state != "merged" })
+    let seen = t3.provider.js.list(v, "expectedStackHeads")
+    let same = seen.len() == open.len() && open.all({ l => !l.head.is_empty() && seen.any({ s => number_at(s) == l.number && t3.provider.js.text(s, "headSha") == l.head }) })
+    if !same { fail no(STACK_MOVED) }
+    if open.is_empty() || open.any({ l => l.state != "open" }) { fail no(STACK_UNSUPPORTED) }
+    if !rebase && open.any({ l => l.draft }) { fail no(STACK_UNSUPPORTED) }
+    let first = layers.find_index({ l => l.number == open[0].number }) ?? 0
+    Touched { base: t3.provider.js.text(stack, "base"), open, below: if first > 0 { layers[first - 1].head.clone() } else { "" } }
+}
+
+/// Does `action` to the stack that holds the pull request. The caller's permission was checked.
+fn Gh.act_on_stack(g: Gh, p: Place, number: i64, action: str, v: std.json.Value) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if action == "disable-auto-merge" {
+        g.query("DisableStackAutoMerge", "{\"pullRequestId\":${t3.provider.js.q(g.node_id(p, number)?)}}", true)?
+        return
+    }
+    let stack = t3.provider.js.parse(g.stack(p, number)?) ?? .Null
+    if stack.is_null() { fail no(STACK_MOVED) }
+    let t = touched_by(stack, action, number, v)?
+    if action == "update-branch" { g.rebase_stack(p, number, t)?; return }
+    let rules = t3.provider.js.parse("{\"stack\":{\"baseRefName\":${t3.provider.js.q(t.base)}}}") ?? .Null
+    let method = choose_method(g.merge_methods(p, .Null, rules, true)?, t3.provider.js.word(v, "mergeMethod"), t.base)?
+    let head = t.open[t.open.len() - 1].head.clone()
+    if action == "merge" { g.merge_stack(p, number, method, head)?; return }
+    let vars = "{\"input\":{\"pullRequestId\":${t3.provider.js.q(g.node_id(p, number)?)},\"mergeMethod\":\"${std.text.ascii_upper_str(method)}\",\"expectedHeadOid\":${t3.provider.js.q(head)},\"includeStack\":true}}"
+    let armed: Result<std.json.Value, Trouble> = try g.query("EnablePullRequestAutoMerge", vars, true)
+    if armed is .Err(Trouble { why, message, retry_at }) {
+        // Nothing to wait for: GitHub armed nothing, and the stack merges now as `gh pr merge --auto` would.
+        if !message.contains("already mergeable") { fail Trouble { why, message, retry_at } }
+        g.act_on_stack(p, number, "merge", v)?
+    }
+}
+
+/// Orders the merge once, then only asks how it goes.
+fn Gh.merge_stack(g: Gh, p: Place, number: i64, method: str, head: str) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let path = "repos/${p.repository}/pulls/$number/merge-async"
+    let order = "{\"merge_method\":${t3.provider.js.q(method)},\"merge_action\":\"default\",\"sha\":${t3.provider.js.q(head)}}"
+    let told = t3.provider.js.parse(g.rest("PUT", path, .Some(order), "application/vnd.github+json", true)?.body) ?? fail no(STACK_UNREADABLE)
+    let until = now_ms() + STACK_MERGE_MS
+    let wait = 1_000i64
+    loop {
+        match t3.provider.js.text(told, "status") {
+            "merged" | "enqueued" => return
+            "failed" => fail no("GitHub refused the stack merge. Check the stack's branch rules and merge requirements.")
+            "pending" => if now_ms() >= until { fail no("The merge is still running on GitHub. Check its status there before submitting another request.") }
+            _ => fail no(STACK_UNREADABLE)
+        }
+        let id = t3.provider.js.word(t3.provider.js.sub(told, "details"), "uuid") ?? fail no(STACK_UNREADABLE)
+        let next = now_ms() + wait
+        while now_ms() < next && !g.is_stopped() { std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 }) }
+        wait = std.num.min(wait * 2, 10_000)
+        told = t3.provider.js.parse(g.rest("GET", "$path/${encoded(id)}", .None, "application/vnd.github+json", true)?.body) ?? fail no(STACK_UNREADABLE)
+    }
+}
+
+fn is_object_id(s: str) -> bool { (s.len() == 40 || s.len() == 64) && std.bytes.of_str(s).all({ b => (b >= 48 && b <= 57) || (b >= 97 && b <= 102) }) }
+
+/// Rebases each layer onto the one below, in a repository of its own, and pushes each branch only
+/// if it is still where the caller saw it. GitHub has no order for that.
+fn Gh.rebase_stack(g: Gh, p: Place, number: i64, t: Touched) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let parts: Vec<Part> = []
+    for l in t.open { parts.push(Part { variables: [("owner", "String!", t3.provider.js.q(p.owner())), ("name", "String!", t3.provider.js.q(p.name())), ("number", "Int!", "${l.number}")] }) }
+    for r in g.query_each("PullRequestBranchAccess", parts, true)? {
+        let pr = t3.provider.js.sub(r, "pullRequest")
+        let head = t3.provider.js.sub(pr, "headRepository")
+        if head.is_null() || !(t3.provider.js.flag(pr, "maintainerCanModify") || can_write(upper(head, "viewerPermission"))) {
+            fail no("You cannot update every branch in this stack. Check write access and fork maintainer permissions before retrying.")
+        }
+    }
+    if t.open.any({ l => !is_object_id(l.head) }) { fail no(STACK_UNREADABLE) }
+    let caches = t3.platform.join(g.git.home, "caches")
+    let place = t3.platform.join(caches, "stack-rebase-$number-${std.sys.Clock.now()}")
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(caches)?; std.sys.Fs.create_dir_mode(place, 0o700)? }
+    if made is .None { fail stopped_at("preparing", number, 0) }
+    defer { let _ = try std.sys.Fs.remove_tree(place) }
+    let git = g.git.clone()
+    git.program = g.git_program.clone()
+    cascade(Bench { git, place: place.clone(), env: rebase_settings(g.program) }, "https://github.com/${p.repository}.git", t, || g.is_stopped())?
+}
+
+fn stopped_at(step: str, number: i64, done: u64) -> Trouble { no("Stack rebase stopped at PR #$number while $step. $done layers were rebased.") }
+
+/// Git's settings for a rebase, as variables. `gh` hands its sign-in to git itself, so no token
+/// passes through here, and T3 Code cannot sign as the user.
+fn rebase_settings(gh: str) -> Vec<str> {
+    let helper = "!'${std.text.replace(gh, "'", "'\\''")}' auth git-credential"
+    let settings = [("credential.helper", ""), ("credential.helper", helper), ("user.name", "T3 Code"), ("user.email", "noreply@t3.codes"), ("commit.gpgsign", "false")]
+    let out: Vec<str> = ["GIT_CONFIG_COUNT=${settings.len()}"]
+    for i in 0..settings.len() { out.push("GIT_CONFIG_KEY_$i=${settings[i].0}"); out.push("GIT_CONFIG_VALUE_$i=${settings[i].1}") }
+    out
+}
+
+/// An empty folder in which git works with these variables.
+struct Bench { git: t3.vcs.Git, place: str, env: Vec<str> }
+
+fn Bench.run(b: Bench, args: Vec<str>, stop: || -> bool) -> t3.vcs.Ran needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    b.git.run_unless(t3.vcs.Ask { op: "github", cwd: b.place.clone(), args: args.clone(), env: b.env.clone(), seconds: 120 }, || stop())
+}
+
+/// The rebase itself.
+fn cascade(b: Bench, remote: str, t: Touched, stop: || -> bool) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let first = t.open[0].number
+    if !b.run(["init", "--quiet"], || stop()).ok() || !b.run(["remote", "add", "origin", remote.clone()], || stop()).ok() { fail stopped_at("preparing", first, 0) }
+    let fetch: Vec<str> = ["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/${t.base}:refs/remotes/origin/${t.base}"]
+    for l in t.open { fetch.push("+refs/heads/${l.branch}:refs/remotes/origin/${l.branch}") }
+    if !b.run(fetch, || stop()).ok() { fail stopped_at("fetching", first, 0) }
+    // Leave out what belongs to the layer below: for the lowest one what was merged already, which a
+    // squash keeps out of the base's history, or else what it shares with the base.
+    let old = ""
+    if is_object_id(t.below) && b.run(["merge-base", "--is-ancestor", t.below.clone(), t.open[0].head.clone()], || stop()).ok() { old = t.below.clone() } else {
+        let shared = b.run(["merge-base", "origin/${t.base}", t.open[0].head.clone()], || stop())
+        if !shared.ok() { fail stopped_at("reading the fork point", first, 0) }
+        old = t3.vcs.own(shared.out.trim())
+    }
+    let onto = "origin/${t.base}"
+    for i in 0..t.open.len() {
+        let l = t.open[i].clone()
+        if !b.run(["checkout", "--quiet", "--detach", l.head.clone()], || stop()).ok() { fail stopped_at("checking out", l.number, i) }
+        if !b.run(["rebase", "--quiet", "--onto", onto.clone(), old.clone()], || stop()).ok() {
+            let torn = !b.run(["ls-files", "--unmerged"], || stop()).out.trim().is_empty()
+            let _ = b.run(["rebase", "--abort"], || stop())
+            if torn { fail no("PR #${l.number} conflicts with the layer below it. $i layers were rebased; resolve #${l.number} with `gh stack rebase` and push.") }
+            fail stopped_at("rebasing", l.number, i)
+        }
+        let now = b.run(["rev-parse", "HEAD"], || stop())
+        if !now.ok() { fail stopped_at("rebasing", l.number, i) }
+        let new = t3.vcs.own(now.out.trim())
+        if new != l.head && !b.run(["push", "--quiet", "--force-with-lease=refs/heads/${l.branch}:${l.head}", "origin", "$new:refs/heads/${l.branch}"], || stop()).ok() { fail stopped_at("pushing", l.number, i) }
+        old = l.head.clone()
+        onto = new
+    }
+}
+
+fn told_of(stack: std.json.Value, action: str, number: i64, heads: str) -> str {
+    let v = t3.provider.js.parse("{\"stackNumber\":7,\"expectedStackHeads\":[$heads]}") ?? .Null
+    match (try touched_by(stack, action, number, v)) {
+        .Ok(t) => "${std.text.join(t.open.map({ l => l.branch.clone() }), " ")} on ${t.base}${if t.below.is_empty() { "" } else { " after ${t.below}" }}"
+        .Err(e) => e.message
+    }
+}
+
+test "a stack is touched only as it was seen" {
+    let text = r#"{"number":7,"base":"main","layers":[{"number":1,"headBranch":"a","headSha":"a1","state":"merged"},{"number":2,"headBranch":"b","headSha":"b1","state":"open"},{"number":3,"headBranch":"c","headSha":"c1","state":"open"}]}"#
+    let stack = t3.provider.js.parse(text) ?? .Null
+    let (two, three) = (r#"{"number":2,"headSha":"b1"}"#, r#"{"number":3,"headSha":"c1"}"#)
+    assert told_of(stack, "merge", 2, two) == "b on main after a1"
+    assert told_of(stack, "merge", 3, "$two,$three") == "b c on main after a1"
+    assert told_of(stack, "update-branch", 3, "$three,$two") == "b c on main after a1"
+    // Not from the middle, not with a layer left out, twice or moved, and not another stack.
+    assert told_of(stack, "update-branch", 2, two) == STACK_MOVED
+    assert told_of(stack, "merge", 3, three) == STACK_MOVED && told_of(stack, "merge", 3, "$two,$two") == STACK_MOVED && told_of(stack, "merge", 2, r#"{"number":2,"headSha":"b2"}"#) == STACK_MOVED
+    assert told_of(stack, "merge", 9, two) == STACK_MOVED
+    assert told_of(stack, "merge", 1, "") == STACK_UNSUPPORTED
+    let draft = t3.provider.js.parse(std.text.replace(text, "\"state\":\"open\"}", "\"state\":\"open\",\"isDraft\":true}")) ?? .Null
+    assert told_of(draft, "merge", 2, two) == STACK_UNSUPPORTED && told_of(draft, "update-branch", 3, "$two,$three") == "b c on main after a1"
+    let closed = t3.provider.js.parse(std.text.replace(text, "\"headSha\":\"b1\",\"state\":\"open\"", "\"headSha\":\"b1\",\"state\":\"closed\"")) ?? .Null
+    assert told_of(closed, "merge", 3, "$two,$three") == STACK_UNSUPPORTED
+}
+
+test "which orders a stack takes" {
+    let heads = t3.provider.js.parse(r#"{"stackNumber":1,"expectedStackHeads":[],"updateMethod":"rebase"}"#) ?? .Null
+    let bare = t3.provider.js.parse(r#"{"stackNumber":1,"updateMethod":"rebase"}"#) ?? .Null
+    let merge = t3.provider.js.parse(r#"{"stackNumber":1,"expectedStackHeads":[],"updateMethod":"merge"}"#) ?? .Null
+    assert ["merge", "update-branch", "enable-auto-merge", "disable-auto-merge"].all({ a => stack_order_is_whole(a, heads) })
+    assert ["merge", "update-branch", "enable-auto-merge"].all({ a => !stack_order_is_whole(a, bare) }) && stack_order_is_whole("disable-auto-merge", bare)
+    assert !stack_order_is_whole("update-branch", merge) && !stack_order_is_whole("delete-branch", heads) && !stack_order_is_whole("close", heads)
+}

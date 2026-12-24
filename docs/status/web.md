@@ -96,6 +96,13 @@ The page's own server comes first; others are added in Settings > Environments, 
 | A machine that ties sessions to a key (the official server and ours) | IndexedDB, with a WebCrypto key that cannot be exported: a copy of the database file or of the token is of no use alone | Renewed as long as the page is used once in 30 days |
 | A machine with plain sessions (a build of ours from before 24 December 2026) | `sessionStorage` | Until the tab is closed; the machine's row says so |
 
+What a machine showed last is kept too, so that its threads are there, marked as old, when it is off as the page loads: the
+names of its projects, threads and branches and their folders, and no message. It is in IndexedDB beside the session
+(`t3code-threads`), only for a machine whose session is kept there, and goes when the machine is removed. Other sites
+cannot read it. **Anyone who uses this browser profile can read these names**, also while the machine is off: they are not
+encrypted. On a shared computer use a private window, or remove the machine afterwards. Nothing is kept of the page's own
+server, because without it there is no page.
+
 - A script running in the page could still use a session while the page is open. So the page's policy allows no
   script but our own files. `connect-src` had to be widened to `https: wss: http: ws:`.
 - A page cannot set headers on a socket, so the ticket, which works once, and the proof travel in the address.
@@ -104,8 +111,10 @@ The page's own server comes first; others are added in Settings > Environments, 
 - A nearer address is not looked for while another one works.
 - The machine has to allow other origins on `/api` and `/oauth`; both servers do.
 - `web/steps_fleet.mjs` checks this with one of our servers behind a TLS proxy and an official one.
+- `web/steps_connect.mjs` links two official ones from the page, removes the second, connects to it again through the
+  link with one press, and then loads the page while it is off.
 
-Not checked: linking two machines from the browser, Safari and Firefox (keys in IndexedDB, `navigator.locks`).
+Not checked: Safari and Firefox (keys in IndexedDB, `navigator.locks`).
 
 ## Known limits
 
