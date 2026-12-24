@@ -3,9 +3,9 @@
 //   build.ps1 [OUT_FILE]          default: out\windows-x64\bloodcode.exe
 //   $env:BLOODCODE_TEST = "server/src/platform wire"; build.ps1     runs the tests of these folders instead
 //
-// It fetches the first Blood that exists for Windows, and SQLite's source, each pinned by its SHA-256,
+// It fetches the first Blood that exists for Windows, plus SQLite and OpenSSL source, each pinned by its SHA-256,
 // into %LOCALAPPDATA%\bloodcode (or BLOODCODE_CACHE). Nothing is installed and PATH stays as it is.
-// The machine must have Git, LLVM and Visual Studio's C++ build tools, as docs/WINDOWS.md says.
+// The machine must have Git, LLVM, Perl, NASM and Visual Studio's C++ build tools, as docs/WINDOWS.md says.
 //
 // The rest of this project is made with an older Blood, so the server is built in a copy of its own
 // packages, out/windows-src, with a workspace and lock file of its own. Change code in the checkout,
@@ -18,6 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { copyPackage, replaceSource, sourcePath } from "./build-inputs.mjs";
 
 const BLOOD = "0.0.21";
 const kinds = {
@@ -33,7 +34,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "../..");
 const windows = process.platform === "win32";
 const out = path.resolve(process.argv[2] ?? path.join(root, "out", windows ? "windows-x64/bloodcode.exe" : "windows-try/bloodcode"));
-const cache = process.env.BLOODCODE_CACHE ?? (windows ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData/Local"), "bloodcode") : path.join(os.homedir(), ".cache/bloodcode"));
+const cache = path.resolve(process.env.BLOODCODE_CACHE ?? (windows ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData/Local"), "bloodcode") : path.join(os.homedir(), ".cache/bloodcode")));
 const downloads = path.join(cache, "downloads");
 fs.mkdirSync(downloads, { recursive: true });
 
@@ -70,16 +71,61 @@ const [bloodFile, sqliteFile] = await Promise.all([
 const blood = unpacked(bloodFile, `blood-${BLOOD}-${process.platform}-${process.arch}`);
 const sqlite = path.join(unpacked(sqliteFile, SQLITE), SQLITE);
 
-const copy = path.join(root, "out/windows-src");
+// No POSIX shell is needed on Windows. The archive and checksum come from the same
+// pin as the cross builds. nmake produces static MSVC libraries in the temporary tree.
+async function nativeOpenSSL() {
+  const script = fs.readFileSync(path.join(here, "openssl.sh"), "utf8");
+  const version = script.match(/^version=([0-9.]+)\r?$/m)?.[1];
+  const sum = script.match(/^sum=([0-9a-f]{64})\r?$/m)?.[1];
+  if (!version || !sum) stop("cannot find the OpenSSL version and checksum in openssl.sh");
+  const name = "openssl-" + version;
+  const archive = await fetched("https://github.com/openssl/openssl/releases/download/" + name + "/" + name + ".tar.gz", name + ".tar.gz", sum);
+  const sdk = path.join(cache, name + "-msvc-x64-" + sum.slice(0, 12));
+  if (fs.existsSync(sdk)) return sdk;
+  const temp = fs.mkdtempSync(path.join(cache, ".ssl-"));
+  const source = path.join(temp, name);
+  const make = (program, args, cwd) => {
+    const done = spawnSync(program, args, { cwd, windowsHide: true, stdio: "inherit" });
+    if (done.status !== 0) throw new Error(program + " failed. Use an x64 Native Tools Command Prompt, Strawberry Perl and NASM. See docs/WINDOWS.md.");
+  };
+  try {
+    make(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe"), ["-xf", archive], temp);
+    make("perl.exe", ["Configure", "VC-WIN64A", "no-shared", "no-module", "no-dso", "no-engine",
+      "no-autoload-config", "no-legacy", "no-async", "no-sock", "no-apps", "no-docs", "no-tests"], source);
+    make("nmake.exe", ["build_libs"], source);
+    const staged = path.join(temp, "sdk");
+    fs.mkdirSync(path.join(staged, "lib"), { recursive: true });
+    fs.cpSync(path.join(source, "include/openssl"), path.join(staged, "include/openssl"), { recursive: true });
+    for (const lib of ["ssl", "crypto"]) {
+      fs.copyFileSync(path.join(source, "lib" + lib + ".lib"), path.join(staged, "lib", lib + ".lib"));
+    }
+    fs.renameSync(staged, sdk);
+  } finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+  }
+  return sdk;
+}
+
+fs.mkdirSync(path.join(root, "out"), { recursive: true });
+const copy = path.join(sourcePath(root, "out"), "windows-src");
 fs.rmSync(copy, { recursive: true, force: true });
 // All local dependencies of the server must be in both the copy and its workspace.
-const members = ["vendor/httpd", "wire", "sqlite", "server", "relay/shared"];
-for (const name of members) fs.cpSync(path.join(root, name), path.join(copy, name), { recursive: true });
+const cryptoPackages = ["relay/crypto", "transport"].filter((p) => fs.existsSync(path.join(root, p, "package.blood")));
+const members = ["vendor/httpd", "wire", "sqlite", "server", "relay/shared", ...cryptoPackages];
+for (const name of members) copyPackage(root, copy, name);
+fs.copyFileSync(sourcePath(root, "workspace.blood"), path.join(copy, "workspace.blood"));
+const sdk = windows ? await nativeOpenSSL() : null;
+if (!windows && spawnSync("sh", [path.join(here, "openssl.sh"), "mac"], { cwd: root, stdio: "inherit" }).status !== 0) stop("cannot prepare the Mac OpenSSL libraries");
+for (const name of cryptoPackages) {
+  const dest = path.join(copy, name, ".openssl");
+  if (windows) fs.cpSync(sdk, path.join(dest, "windows"), { recursive: true });
+  else fs.cpSync(path.join(root, name, ".openssl"), dest, { recursive: true });
+}
 /** Changes one place in a file, and fails when the file no longer has it. */
 const change = (name, from, to) => {
-  const text = fs.readFileSync(path.join(root, name), "utf8");
+  const text = fs.readFileSync(sourcePath(copy, name), "utf8");
   if (!from.test(text)) stop(`${name} is not as this script knows it: ${from}`);
-  fs.writeFileSync(path.join(copy, name), text.replace(from, to));
+  replaceSource(copy, name, text.replace(from, to));
 };
 change("workspace.blood", /members: \[[^\]]*\]\s+toolchain: "[^"]*"/, `members: ${JSON.stringify(members)}\n    toolchain: "${BLOOD}"`);
 fs.copyFileSync(path.join(here, "windows-package.lock"), path.join(copy, "package.lock"));
@@ -111,10 +157,10 @@ run(["pkg", "fetch"], "It needs Git and a way to github.com.");
 // implementation in this private build only, keeping the server's request-limit patches.
 const stream = "server/reactor_stream.blood";
 const hash = fs.readFileSync(path.join(copy, "package.lock"), "utf8").match(/name: "http"\s[^}]*hash: "blake3:([0-9a-f]{64})"/)?.[1];
-const dest = path.join(copy, "vendor/httpd", stream);
-if (!hash || fs.readFileSync(dest, "utf8").includes("BLOODCODE")) stop("review vendor/httpd before updating this build");
+const dest = "vendor/httpd/" + stream;
+if (!hash || fs.readFileSync(sourcePath(copy, dest), "utf8").includes("BLOODCODE")) stop("review vendor/httpd before updating this build");
 const source = fs.readFileSync(path.join(env.BLOOD_PKG_CACHE, hash, stream), "utf8");
-fs.writeFileSync(dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
+replaceSource(copy, dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
 // What a tag calls "unix" needs a Unix shell, its signals or its services.
 if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" "), ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
 else {

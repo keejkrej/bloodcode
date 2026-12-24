@@ -1,9 +1,9 @@
 // Reject unexpected files (including links) before packaging, signing or reusing a build.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync } from "node:fs";
+import { copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -22,6 +22,22 @@ function regular(dir, name) {
   const stat = lstatSync(path);
   requireOk(stat.isFile() && stat.nlink === 1, "expected a regular, unlinked " + name);
   return path;
+}
+
+const notices = ["NOTICE.md", "docs/licenses/OpenSSL.txt", "vendor/httpd/LICENSE"];
+function copyNotices(dir) {
+  for (const name of notices) {
+    mkdirSync(dirname(join(dir, name)), { recursive: true });
+    copyFileSync(regular(root, name), join(dir, name));
+  }
+}
+
+function checkNotices(dir) {
+  entries(join(dir, "docs"), ["licenses"]);
+  entries(join(dir, "docs/licenses"), ["OpenSSL.txt"]);
+  entries(join(dir, "vendor"), ["httpd"]);
+  entries(join(dir, "vendor/httpd"), ["LICENSE"]);
+  for (const name of notices) requireOk(text(regular(dir, name)) === text(join(root, name)), "incorrect notice");
 }
 
 function checkClient(dir) {
@@ -82,17 +98,34 @@ function checkApp(app, relay) {
   checkMacProgram(regular(join(c, "MacOS"), "Bloodcode"));
   checkMacProgram(regular(join(c, "Helpers"), "bloodcode"));
   const resources = join(c, "Resources");
-  const license = join(root, "docs/licenses/OpenSSL.txt");
-  entries(resources, ["icon.icns", "NOTICE.md", "client", ...(existsSync(license) ? ["OpenSSL.txt"] : []), ...(relay ? ["relay.json"] : [])]);
-  if (existsSync(license)) requireOk(text(regular(resources, "OpenSSL.txt")) === text(license), "incorrect OpenSSL notice");
+  entries(resources, ["icon.icns", "NOTICE.md", "docs", "vendor", "client", ...(relay ? ["relay.json"] : [])]);
   regular(resources, "icon.icns");
-  requireOk(text(regular(resources, "NOTICE.md")) === text(join(root, "NOTICE.md")), "incorrect notice");
+  checkNotices(resources);
   if (relay) {
     checkOrigin(relay);
     const raw = text(regular(resources, "relay.json"));
     requireOk(raw === JSON.stringify({ version: 1, url: relay }) + "\n", "unexpected relay configuration");
   }
   checkClient(join(resources, "client"));
+}
+
+function serverPackage(dir, target) {
+  const name = target === "windows-x64" ? "bloodcode.exe" : "bloodcode";
+  const expected = {
+    "linux-x64": /ELF 64-bit .*x86-64.*statically linked/,
+    "linux-arm64": /ELF 64-bit .*aarch64.*statically linked/,
+    "windows-x64": /PE32\+ executable .*x86-64/,
+  }[target];
+  entries(dir, [name, "client", "docs", "vendor", "NOTICE.md"]);
+  const binary = regular(dir, name);
+  requireOk(expected && expected.test(command("file", ["-b", binary])), "wrong executable for " + target);
+  checkNotices(dir);
+  checkClient(join(dir, "client"));
+  scan(dir);
+  const files = readdirSync(dir, { recursive: true }).filter((file) => lstatSync(join(dir, file)).isFile());
+  requireOk(files.length === 17, "review the installer inventory");
+  const sums = files.sort().map((file) => createHash("sha256").update(readFileSync(join(dir, file))).digest("hex") + "  " + file);
+  writeFileSync(join(dirname(dir), "SHA256SUMS"), sums.join("\n") + "\n", { flag: "wx" });
 }
 
 // Build inputs may embed absolute paths even when the file list is correct.
@@ -110,11 +143,13 @@ function scan(dir) {
 }
 
 try {
-  const [kind, path, relay] = process.argv.slice(2);
-  if (kind === "origin") checkOrigin(path);
-  else if (kind === "app") { checkApp(path, relay); scan(path); }
+  const [kind, path, option] = process.argv.slice(2);
+  if (kind === "notices") copyNotices(path);
+  else if (kind === "origin") checkOrigin(path);
+  else if (kind === "app") { checkApp(path, option); scan(path); }
+  else if (kind === "server") serverPackage(path, option);
   else if (kind === "client") { checkClient(path); scan(path); }
-  else throw new Error("expected app, client or origin");
+  else throw new Error("expected app, client, notices, origin or server");
 } catch (error) {
   console.error("package:", error.message);
   process.exitCode = 1;

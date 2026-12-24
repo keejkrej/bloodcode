@@ -28,6 +28,7 @@ const texts = (await Promise.all(commands.map((c) => run([...c.split(" ").filter
 rmSync(home, { recursive: true, force: true });
 texts[0] = texts[0].replace(/^  up +.*$/m, "  up             Install or update the Bloodcode background service.").replace(/^  connect +.*$/m, "  relay          Manage access through your own Bloodcode relay.");
 for (const [i, command] of commands.entries()) {
+  if (command === "serve") texts[i] = texts[i].replace(/^  Run Bloodcode in this terminal.*$/m, "  Run Bloodcode without opening a browser. Only an interactive terminal receives pairing details. For a service, use `bloodcode pair` locally or sign in to a configured relay.");
   if (command.startsWith("auth")) texts[i] = texts[i].replaceAll("through T3 Connect", "through your relay").replaceAll("T3 Connect device", "relay device");
 }
 

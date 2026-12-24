@@ -1,0 +1,170 @@
+/// What a thread takes along to another machine besides its files: the conversation as history, and
+/// what its subagents were asked and reported, because they stay behind.
+namespace t3.tools
+
+const MOST_SUBAGENTS: u64 = 500
+const REPORT_CHARACTERS: u64 = 8_000
+const REPORTS_BYTES: u64 = 150_000
+const LISTING_BYTES: u64 = 190_000
+const REPORT_MESSAGE_BYTES: u64 = 12_000
+const NAMES_BYTES: u64 = 4_000
+const MOVED_MESSAGES: u64 = 2_000
+const HISTORY_BYTES: u64 = 4_194_304
+const MESSAGE_CHARACTERS: u64 = 200_000
+
+/// A subagent of the thread, the thread it ran in, and what it last said.
+struct Helper { task: t3.orch.J, child: t3.orch.J, said: str }
+
+/// The newest of a thread's subagents, oldest first, and how many earlier ones there were.
+fn helpers_of(db: sqlite.Db, thread: str) -> (Vec<Helper>, u64) needs { sqlite.Raw } fails { Failure } {
+    let all = t3.orch.records(db, "subagents", thread, "1 = 1", []) catch { e => fail unreadable(e) }
+    let left = if all.len() > MOST_SUBAGENTS { all.len() - MOST_SUBAGENTS } else { 0u64 }
+    let out: Vec<Helper> = []
+    for i in left..all.len() {
+        let id = all[i].str_or("childThreadId", "")
+        let child = if id.is_empty() { t3.orch.J.Null } else { (t3.orch.read_thread(db, id) catch { e => fail unreadable(e) }) ?? t3.orch.J.Null }
+        let said = ""
+        if !child.is_null() && all[i].str_or("result", "").trim().is_empty() {
+            let last = t3.orch.rows(db, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role = 'assistant' ORDER BY created_at DESC, message_id DESC LIMIT 1", [.Text(id.clone())]) catch { e => fail unreadable(e) }
+            for r in last { said = t3.orch.J.stored(r[0].text()).str_or("text", "").trim().clone() }
+        }
+        out.push(Helper { task: all[i].clone(), child, said })
+    }
+    (out, left)
+}
+
+/// The branch there for the work of a subagent, another one for each move and each checkout.
+fn moved_branch(id: str, index: u64, from: str) -> str {
+    let slug = ""
+    for i in 0..from.len() {
+        if std.text.is_ascii_alnum(from.byte(i)) || from.byte(i) == '_' { slug.push(from[i..i + 1]) } else if !slug.is_empty() && !slug.ends_with("-") { slug.push("-") }
+    }
+    while slug.ends_with("-") { let n = slug.len() - 1; slug = slug[0..n].clone() }
+    if slug.len() > 80 { slug = slug[0..80].clone() }
+    "$MOVED_BRANCHES${first_characters(id, 8).0}/${index + 1}-${if slug.is_empty() { "subagent" } else { slug }}"
+}
+
+/// The other work a move carries: branches that came along with an earlier move, and the checkouts of
+/// the subagents, newest first.
+fn beside_work(thread: t3.orch.J, id: str, cwd: str, helpers: Vec<Helper>) -> Vec<Extra> {
+    let out: Vec<Extra> = strings_at(thread, "movedSubagentBranches").map({ b => Extra { branch: b.clone() } })
+    let seen: Vec<str> = []
+    for i in 0..helpers.len() {
+        let child = helpers[helpers.len() - 1 - i].child.clone()
+        let folder = child.str_or("worktreePath", "")
+        if folder.is_empty() || folder == cwd || seen.contains(folder) { continue }
+        out.push(Extra { branch: moved_branch(id, seen.len(), child.str_or("branch", "")), cwd: folder.clone() })
+        seen.push(folder)
+    }
+    out
+}
+
+/// Where the work of a subagent is now, or "" when it had no checkout of its own.
+fn whereabouts(extras: Vec<Extra>, folder: str) -> str {
+    let i = extras.find_index({ e => !folder.is_empty() && e.cwd == folder }) ?? return ""
+    let e = extras[i].clone()
+    if !e.pushed.is_empty() { return "Its work is on the remote at commit ${e.pushed}." }
+    if !e.left.is_empty() { return "The work in its own checkout stayed on that machine. ${e.left}" }
+    if e.commit.is_empty() { return "" }
+    let at = "The work from its own checkout is here as the branch ${e.branch}"
+    if e.staged { "$at. Its last commit holds the working tree and its parent holds the staged version." } else if e.uncommitted { "$at, whose last commit holds what was uncommitted when the thread moved." } else { "$at." }
+}
+
+fn one_line(text: str) -> str {
+    let words: Vec<str> = []
+    for w in std.text.split(text.replace("\n", " ").replace("\t", " ").replace("\r", " "), " ") { if !w.is_empty() { words.push(w.clone()) } }
+    std.text.join(words, " ")
+}
+
+/// The reports as messages. The first holds the overview.
+fn reports_of(helpers: Vec<Helper>, earlier: u64, extras: Vec<Extra>) -> Vec<str> {
+    if helpers.is_empty() && extras.is_empty() { return [] }
+    let sections: Vec<str> = []
+    let (full, listing, unfit): (u64, u64, u64) = (0, 0, 0)
+    // With too many to carry in full, the older ones keep one line.
+    for i in 0..helpers.len() {
+        let h = helpers[helpers.len() - 1 - i].clone()
+        let title = first_characters(h.task.str_at("title") ?? h.child.str_or("title", "Subagent"), 200).0
+        let place = whereabouts(extras, h.child.str_or("worktreePath", ""))
+        let task = h.task.str_or("prompt", "").trim().clone()
+        let said = "It reported nothing."
+        for text in [h.task.str_or("progress", ""), h.said.clone(), h.task.str_or("result", "")] { if !text.trim().is_empty() { said = text.trim().clone() } }
+        let head = "$title (${h.task.str_or("status", "")})"
+        let section = if full < REPORTS_BYTES { "## $head\n\nTask: ${first_characters(task, 2_000).0}\n\n${if place.is_empty() { "" } else { "$place\n\n" }}${first_characters(said, REPORT_CHARACTERS).0}" }
+            else { one_line("- $head Task: ${first_characters(task, 100).0} Report: ${first_characters(said, 160).0} $place") }
+        if listing + section.len() > LISTING_BYTES { unfit += 1; continue }
+        full += section.len()
+        listing += section.len() + 2
+        sections.push(section)
+    }
+    let branches: Vec<str> = []
+    let missing: Vec<str> = []
+    for e in extras {
+        if !e.commit.is_empty() { branches.push("${e.branch}${if e.lfs { " (Git LFS pointers)" } else { "" }}") }
+        if e.cwd.is_empty() && !e.left.is_empty() { missing.push("${e.branch} stayed behind. ${e.left}") }
+    }
+    let names = std.text.join(branches, ", ")
+    let overview = "Subagents this thread started before it moved stayed on the source machine. Their reports are in the imported conversation."
+    if !names.is_empty() { overview.push(if names.len() <= NAMES_BYTES { "\n\nBranches carried by this move: $names." } else { "\n\nThis move carried ${branches.len()} branches. List them with git branch --list 't3code/moved/*'." }) }
+    if !missing.is_empty() { overview.push("\n\n${missing.len()} previously carried branches did not move this time.") }
+    if earlier + unfit > 0 { overview.push("\n\n${earlier + unfit} earlier subagents are not listed.") }
+    sections.append_cloned(missing)
+    if names.len() > NAMES_BYTES { for b in branches { sections.push("- $b") } }
+    // The other side drops whole messages when there are too many, so none may grow too long.
+    let out: Vec<str> = [overview.clone()]
+    let bytes = written(overview)
+    for s in sections {
+        let size = written(s) + 4
+        if bytes + size > REPORT_MESSAGE_BYTES { out.push(s.clone()); bytes = size } else { let n = out.len() - 1; out[n].push("\n\n$s"); bytes += size }
+    }
+    out
+}
+
+fn written(text: str) -> u64 { t3.orch.J.Str(text.clone()).text().len() }
+
+fn moved_message(role: str, text: str, at: str) -> t3.orch.J { t3.orch.obj([("role", .Str(role.clone())), ("text", .Str(text.clone())), ("createdAt", .Str(at.clone()))]) }
+
+/// The conversation, oldest first, with the reports before its last exchange. What agents and this
+/// server told the thread's agent is no part of it.
+fn conversation(db: sqlite.Db, thread: str, reports: Vec<str>, now: str) -> Vec<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
+    let notes: Vec<t3.orch.J> = reports.map({ r => moved_message("assistant", r, now) })
+    let bytes: u64 = 0
+    for n in notes { bytes += n.text().len() + 1 }
+    let kept: Vec<t3.orch.J> = []
+    let found = t3.orch.rows(db, "SELECT payload_json FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role IN ('user', 'assistant') ORDER BY created_at DESC, message_id DESC LIMIT $MOVED_MESSAGES", [.Text(thread.clone())]) catch { _ => fail wrong("failed", "The conversation could not be read.") }
+    for r in found {
+        if kept.len() + notes.len() == MOVED_MESSAGES { break }
+        let m = t3.orch.J.stored(r[0].text())
+        if m.is_true("streaming") || !m.lacks("notification") || !m.lacks("delegatedCompletion") || m.str_or("text", "").trim().is_empty() { continue }
+        let one = moved_message(if m.is_str("role", "user") { "user" } else { "assistant" }, first_characters(m.str_or("text", ""), MESSAGE_CHARACTERS).0, m.str_or("createdAt", now))
+        bytes += one.text().len() + 1
+        if bytes > HISTORY_BYTES { break }
+        kept.push(one)
+    }
+    let after: u64 = 0
+    for role in ["user", "assistant"] { if kept.find_index({ m => m.is_str("role", role) }) is .Some(i) { after = std.num.max(after, i + 1) } }
+    // Newest first up to here, and the reports go in the same way.
+    let out: Vec<t3.orch.J> = []
+    for i in after..kept.len() { out.push(kept[kept.len() - 1 - (i - after)].clone()) }
+    for i in 0..notes.len() { out.push(notes[notes.len() - 1 - i].clone()) }
+    for i in 0..after { out.push(kept[after - 1 - i].clone()) }
+    out
+}
+
+fn done_helper(title: str, folder: str) -> Helper {
+    Helper { task: t3.orch.obj([("title", .Str(title.clone())), ("status", .Str("completed")), ("prompt", .Str("Do it")), ("result", .Str("Done"))]), child: t3.orch.obj([("worktreePath", .Str(folder.clone())), ("branch", .Str("b"))]), said: "" }
+}
+
+test "subagents that stay behind leave their reports, and their work gets branches of its own" {
+    assert moved_branch("0123456789ab", 0, "t3code/fix the bug!") == "t3code/moved/01234567/1-t3code-fix-the-bug" && moved_branch("01234567", 2, "") == "t3code/moved/01234567/3-subagent"
+    let helpers: Vec<Helper> = [done_helper("One", "/w/1"), done_helper("Two", "/w/2")]
+    let work = beside_work(t3.orch.J.stored("{\"movedSubagentBranches\":[\"old\"]}"), "abcdefgh1", "/w/1", helpers)
+    assert work.len() == 2 && work[0].branch == "old" && work[1].cwd == "/w/2" && work[1].branch == "t3code/moved/abcdefgh/1-b"
+    work[1].commit = "c1"
+    work[1].uncommitted = true
+    work[0].left = "It is gone."
+    let said = reports_of(helpers, 3, work)
+    assert said.len() == 1 && said[0].contains("Branches carried by this move: t3code/moved/abcdefgh/1-b.") && said[0].contains("3 earlier subagents") && said[0].contains("old stayed behind. It is gone.")
+    assert said[0].contains("## Two (completed)\n\nTask: Do it\n\nThe work from its own checkout is here as the branch t3code/moved/abcdefgh/1-b, whose last commit holds what was uncommitted when the thread moved.\n\nDone")
+    assert reports_of([], 0, []).is_empty()
+}

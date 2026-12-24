@@ -54,7 +54,8 @@ against the other side's assumptions.
 | --- | --- |
 | B1 | Managed policies, with the new keys `mcpGateway` and `remote`: a server with a policy refuses to start, on Windows also for one in the registry. Stays so until somebody needs policies |
 | B2 | Calling `Git.restore_worktree` and `Git.forget_worktree` when a thread's worktree is gone |
-| B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
+| B4 | The CommandRelay and StdioMcp changes, together with handing the user's own MCP servers to agents at all: today they are only saved (`eager` too), and no agent gets them. A task of its own |
+| B4 | The workflow trigger query, together with workflows, which this server does not have |
 
 Strike a line when it is done. Do not claim a capability before the server does what it promises.
 

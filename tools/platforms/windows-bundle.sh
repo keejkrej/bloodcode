@@ -15,6 +15,8 @@ mkdir -p "$out/tools/platforms" "$out/node"
 out=$(cd "$out" && pwd)
 "$here/build.sh" windows-x64 "$out/bloodcode.exe"
 "$root/web/build" "$out/client"
+node "$here/package-files.mjs" client "$out/client"
+node "$here/package-files.mjs" notices "$out"
 cp "$root/tools/test-server.mjs" "$root/tools/workspace-check.mjs" "$out/tools/"
 for f in check.ps1 node.ps1 ctrl-c.ps1 own-shell.ps1 check.mjs service-check.mjs stand-in.mjs; do cp "$here/$f" "$out/tools/platforms/"; done
 cp "$root/docs/WINDOWS.md" "$out/"

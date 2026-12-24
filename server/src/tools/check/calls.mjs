@@ -181,6 +181,17 @@ export async function callEverything(lab, keep) {
   await call(careful, "t3_project_delete", { projectId: project.id ?? "x" }, "project delete from below");
   await call(me, "t3_project_delete", { projectId: "p" }, "project delete with threads");
   await call(me, "t3_project_delete", { projectId: project.id ?? "x" }, "project delete");
+  // Ids that name no thread, but nearly do.
+  const here = (await lab.describe()).environmentId;
+  const hash = "0f".repeat(32);
+  for (const id of ["mcp:pie", `mcp:launch:${hash}`, "thread:delegated-task:command%3Amcp%3Atart", "th:in%20link"]) await lab.create(id, "codex", { title: "Near" });
+  const near = { gone: "nobody", bare: "pie", hash, context: "thread_mcp:pie", "context bare": "thread_pie", child: "thread:delegated-task:command:mcp:tart", "child none": "thread:delegated-task:command:mcp:none",
+    link: `t3-thread://v2/${here}/mcp:pie`, markdown: `[Near](t3-thread://v2/${here}/th:in%2520link)`, "old link": "t3-thread://v1/two", hosted: `https://app.t3.codes/threads/${here}/mcp%3Apie`, "link elsewhere": "t3-thread://v2/other/two", "this machine": here };
+  for (const [name, id] of Object.entries(near)) {
+    await call(me, "t3_thread_read", { threadId: id }, `near read ${name}`);
+    await call(me, "t3_thread_send", { threadId: id, message: "SAY x" }, `near send ${name}`);
+    await call(me, "t3_pending_request", { action: "list", threadId: id }, `near request ${name}`);
+  }
   const [child] = made.threads ?? [];
   for (const [name, id] of [["me", "me"], ["low", "low"], ["asks", "asks"], ["busy", "busy"], ["child", child?.threadId], ["launched", launched.threadId]]) if (id) keep(`thread ${name}`, await lab.read(id));
 }

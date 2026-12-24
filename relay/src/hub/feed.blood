@@ -1,0 +1,151 @@
+/// A native device gets one authenticated WebSocket for all machines.
+/// The relay keeps only a bounded window of identifiers and transitions, in RAM.
+namespace relayd.hub
+
+const MAX_HISTORY: u64 = 256
+const MAX_FEEDS: u64 = 16
+const MAX_FEEDS_PER_DEVICE: u64 = 2
+const FEED_QUEUE: u64 = 8_388_608
+const FEED_PING_MS: i64 = 180_000
+const FEED_SILENCE_MS: i64 = 240_000
+
+pub struct Update { pub seq: i64, pub machine: str, pub event: relay.Notice }
+
+fn Hub.events(mut h: Hub, b: Book, m: u64, open: Vec<str>, news: Vec<relay.Notice>) {
+    let k = b.machine(h.conns[m].peer.key) ?? return
+    if h.online(b.machines[k].key) != .Some(m) { return }
+    // Validate the entire batch before recording any part of it. The authenticated peer,
+    // never a value inside a notification, determines the machine identity.
+    if open.len() > relay.MAX_OPEN || news.len() > relay.MAX_NEWS ||
+        open.find_index(|id| !relay.thread_id(id)) is .Some(_) || news.find_index(|n| !n.valid()) is .Some(_) {
+        h.conns[m].gone = true
+        return
+    }
+    if h.conns[m].peer.open_threads != open { h.conns[m].peer.open_threads = open.clone(); h.feed_changed = true }
+    for event in news {
+        if h.history.len() >= MAX_HISTORY { let _ = h.history.try_remove(0) }
+        h.feed_seq += 1
+        h.history.push(Update { seq: h.feed_seq, machine: b.machines[k].label.clone(), event: event.clone() })
+        h.feed_changed = true
+    }
+}
+
+fn Hub.hello(mut h: Hub, b: Book, i: u64, seq: i64) {
+    let out = "{\"t\":\"hello\",\"seq\":$seq,\"machines\":${h.machine_list(b)},\"open\":["
+    let comma = false
+    for machine in b.machines {
+        let m = h.reachable(b, machine.key) ?? continue
+        for id in h.conns[m].peer.open_threads {
+            if comma { out.push(",") }
+            out.push("{\"machine\":${json_str(machine.label)},\"thread\":${json_str(id)}}")
+            comma = true
+        }
+    }
+    out.push("]}")
+    h.send_feed(i, out)
+}
+
+fn Hub.send_feed(mut h: Hub, i: u64, json: str) {
+    if h.conns[i].gone { return }
+    if h.conns[i].line.out.waiting() + json.len() + 10 > FEED_QUEUE { h.conns[i].gone = true; return }
+    http.ws_encode_frame_into(mut h.conns[i].line.out.bytes, true, http.WS_OPCODE_TEXT, std.bytes.of_str(json), .None)
+}
+
+/// A cursor from a different relay lifetime, or one older than the history, gets just the snapshot.
+fn Hub.open_feed(mut h: Hub, b: Book, i: u64, r: relay.Request, device: str) {
+    let accept = http.websocket_accept_key(relay.field(r.fields, "sec-websocket-key") ?? "")
+    if !r.upgrade || accept.is_empty() || relay.field(r.fields, "sec-websocket-version") != .Some("13") || !h.conns[i].rx.is_empty() {
+        h.answer(i, trouble(400, "upgrade", "This address requires a WebSocket."))
+        return
+    }
+    let count: u64 = 0
+    let mine: Vec<u64> = []
+    for k in 0..h.conns.len() {
+        if h.conns[k].role != .Feed || h.conns[k].gone { continue }
+        count += 1
+        if h.conns[k].polls == device { mine.push(k) }
+    }
+    if mine.len() >= MAX_FEEDS_PER_DEVICE {
+        let oldest = mine[0]
+        for k in mine { if h.conns[k].feed_order < h.conns[oldest].feed_order { oldest = k } }
+        h.conns[oldest].gone = true
+    } else if count >= MAX_FEEDS { h.answer(i, too_many()); return }
+    h.feed_order += 1
+    h.conns[i].feed_order = h.feed_order
+    h.conns[i].role = .Feed
+    h.conns[i].polls = device.clone()
+    h.conns[i].request = .None
+    h.conns[i].pinged_ms = h.now
+    relay.write_reply(mut h.conns[i].line.out.bytes, relay.Reply { status: 101, upgrade: true, fields: [relay.Field { name: "sec-websocket-accept", value: accept }] }, false)
+    let after: i64 = std.text.parse_i64(param(query_of(r.target), "after")) ?? 0
+    let resume = !h.history.is_empty() && after >= h.history[0].seq - 1 && after < h.feed_seq
+    h.conns[i].feed_seq = if resume { after } else { h.feed_seq }
+    h.hello(b, i, h.conns[i].feed_seq)
+    if resume { h.feed_updates(b, i); h.hello(b, i, h.feed_seq) }
+}
+
+fn Hub.feed_updates(mut h: Hub, b: Book, i: u64) {
+    let after = h.conns[i].feed_seq
+    if after == h.feed_seq { return }
+    h.conns[i].feed_seq = h.feed_seq
+    for u in h.history {
+        if u.seq <= after || b.labelled(u.machine) is .None { continue }
+        let line = "{\"t\":\"thread\",\"seq\":${u.seq},\"machine\":${json_str(u.machine)},\"thread\":${json_str(u.event.thread)},\"what\":${json_str(u.event.what)},\"at\":${u.event.at}}"
+        h.send_feed(i, line)
+    }
+}
+
+/// One snapshot per turn, even if several machines reported changes at once.
+fn Hub.tell_feeds(mut h: Hub, b: Book) {
+    h.feed_changed = false
+    for i in 0..h.conns.len() {
+        if h.conns[i].role != .Feed || h.conns[i].gone { continue }
+        if b.active_device(h.conns[i].polls, h.now) is .None || h.conns[i].until_ms <= h.now { h.conns[i].gone = true; continue }
+        h.feed_updates(b, i)
+        h.hello(b, i, h.feed_seq)
+    }
+}
+
+fn Hub.tick_feed(mut h: Hub, b: Book, i: u64) {
+    if h.conns[i].until_ms <= h.now || b.active_device(h.conns[i].polls, h.now) is .None ||
+        h.now - h.conns[i].heard_ms > FEED_SILENCE_MS || h.now - h.conns[i].moved_ms > STUCK_MS {
+        h.conns[i].gone = true
+    } else if h.now - h.conns[i].pinged_ms >= FEED_PING_MS {
+        h.conns[i].pinged_ms = h.now
+        http.ws_encode_frame_into(mut h.conns[i].line.out.bytes, true, http.WS_OPCODE_PING, [], .None)
+    }
+}
+
+/// Read-only feed. Clients send only masked, bounded WebSocket control frames.
+fn Hub.feed_read(mut h: Hub, i: u64, bytes: [u8]) {
+    h.conns[i].rx.push_bytes(bytes)
+    let at: u64 = 0
+    let sent = false
+    while at < h.conns[i].rx.len() {
+        match http.ws_decode_frame(h.conns[i].rx.view_range(at, h.conns[i].rx.len()), 125) {
+            .Incomplete => break
+            .Frame { frame, consumed } => {
+                at += consumed
+                if !frame.fin || !frame.masked { h.conns[i].gone = true; return }
+                match frame.opcode {
+                    8 => {
+                        let normal: [u8; 2] = [3, 232]
+                        http.ws_encode_frame_into(mut h.conns[i].line.out.bytes, true, http.WS_OPCODE_CLOSE, normal[0..2], .None)
+                        h.conns[i].role = .Leaving
+                        h.conns[i].until_ms = h.now + LEAVE_MS
+                        return
+                    }
+                    9 => if !sent && h.conns[i].line.out.waiting() < FEED_QUEUE {
+                        http.ws_encode_frame_into(mut h.conns[i].line.out.bytes, true, http.WS_OPCODE_PONG, frame.payload.view_of(), .None)
+                        sent = true
+                    }
+                    10 => ()
+                    _ => { h.conns[i].gone = true; return }
+                }
+            }
+            _ => { h.conns[i].gone = true; return }
+        }
+    }
+    h.conns[i].rx.consume(at)
+    if h.conns[i].rx.len() > 139 { h.conns[i].gone = true }
+}

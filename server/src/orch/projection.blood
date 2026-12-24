@@ -113,16 +113,48 @@ fn bodies_of(db: sqlite.Db, ids: Vec<str>) -> Map<str, J> needs { sqlite.Raw } f
     out
 }
 
-/// `list` with bodies from the row `first` on.
-fn with_bodies(db: sqlite.Db, list: Vec<Row>, first: u64 = 0) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
-    let ids: Vec<str> = []
-    for i in first..list.len() { if list[i].body.is_null() { ids.push(list[i].source_item.clone()) } }
-    let bodies = bodies_of(db, ids)?
-    let out: Vec<Row> = []
-    for i in 0..list.len() {
-        let row = list[i].clone()
-        if i >= first && row.body.is_null() { row.body = bodies.lookup(row.source_item) ?? J.Null }
-        out.push(row)
+/// A stored tool can have much more output than a client sees. Bound each
+/// batch by stored bytes, but decide when to stop by bytes after wire trimming.
+/// At least the newest row must always be available, even if it alone is huge.
+/// An older null body in a bounded read marks a row that cannot fit.
+fn with_bodies(db: sqlite.Db, list: Vec<Row>, first: u64 = 0, budget: i64 = 0) -> Vec<Row> needs { sqlite.Raw } fails { ReadError } {
+    let sizes: Map<str, i64> = Map.new()
+    if budget > 0 {
+        let ids: Vec<str> = []
+        for i in first..list.len() { if list[i].body.is_null() { ids.push(list[i].source_item.clone()) } }
+        for r in rows(db, """
+            SELECT item.turn_item_id, octet_length(item.payload_json) FROM json_each(?) AS wanted
+            CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value
+            """, [.Text(id_list(ids))])? { sizes.insert(r[0].text(), r[1].int()) }
+    }
+    let out = list.clone()
+    let end = list.len()
+    let used: i64 = 0
+    while end > first {
+        let at = end
+        let stored: i64 = 0
+        let ids: Vec<str> = []
+        while at > first {
+            let row = list[at - 1].clone()
+            if row.body.is_null() {
+                let size = sizes.lookup(row.source_item) ?? 0
+                if stored > 0 && stored + size > OPEN_BYTES { break }
+                // A body that passes through unchanged can be ruled out on
+                // size alone. An older item is never taken across this one.
+                if budget > 0 && at < list.len() && !item_needs_wire(row.kind) && used + size > budget { break }
+                ids.push(row.source_item.clone())
+                stored += size
+            }
+            at -= 1
+        }
+        if at == end { break }
+        let bodies = bodies_of(db, ids)?
+        for i in at..end {
+            if out[i].body.is_null() { out[i].body = bodies.lookup(out[i].source_item) ?? J.Null }
+            if out[i].body is .Raw(s) { used += s.len().to_i64() }
+        }
+        if budget > 0 && used > budget { break }
+        end = at
     }
     out
 }
@@ -311,30 +343,6 @@ fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs {
     out
 }
 
-/// A message, and whether an opening holds it whatever it shows: a finished helper's report and a
-/// workflow's script are read from elsewhere in a client.
-struct Spoken { id: str, run_id: str, always: bool, body: J }
-
-/// Messages in the order of the turn items that show them; the rest follow by age.
-fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
-    // The expression index gives the first ordinal even if that item lies outside
-    // the window. Unary + removes the column's TEXT affinity, so SQLite can
-    // use both keys of the expression index instead of scanning the thread per message.
-    let sql = """
-        SELECT message_id, payload_json, COALESCE(run_id, ''),
-          json_extract(payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(payload_json, '$$.workflowScript') IS 1
-        FROM orchestration_v2_projection_messages AS m WHERE thread_id = ?1 AND KEPT
-        ORDER BY COALESCE((
-          SELECT min(i.ordinal) FROM orchestration_v2_projection_turn_items AS i INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
-          WHERE i.thread_id = ?1 AND i.type IN ('user_message', 'assistant_message') AND json_valid(i.payload_json)
-            AND json_extract(i.payload_json, '$$.messageId') = +m.message_id
-        ), 9007199254740991), created_at ASC, message_id ASC
-        """
-    kept_rows(db, thread_id, window, "messages", sql)?.map({ r =>
-        Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
-    })
-}
-
 /// The latest event of one thread.
 pub fn thread_sequence(db: sqlite.Db, thread_id: str) -> i64 needs { sqlite.Raw } fails { ReadError } {
     let sql = "SELECT MAX(sequence) FROM orchestration_events WHERE application_event_version = 2 AND aggregate_kind = 'thread' AND stream_id = ?"
@@ -363,7 +371,7 @@ fn slim_handoffs(db: sqlite.Db, thread_id: str, window: Option<Cohort>) -> Vec<J
 fn parsed(records: Vec<J>) -> Vec<J> { records.map({ r => J.stored(r.text()) }) }
 
 /// The projection of `thread_id` in wire form, and where what it leaves out can be read.
-pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
+pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent, prune: bool = false) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
     let windowed = extent != .Whole
     let local = if windowed {
         let .Some(thread) = read_thread(db, thread_id)? else { fail .NotFound { thread_id: thread_id.clone() } }
@@ -403,8 +411,7 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
     out.set("providerThreads", .Arr(provider_threads))
     out.set("providerTurns", .Arr(table(db, thread_id, window, "provider_turns", "provider_thread_id ASC, ordinal ASC")?))
     out.set("runtimeRequests", .Arr(table(db, thread_id, window, "runtime_requests", "created_at ASC, runtime_request_id ASC")?))
-    let messages = read_messages(db, thread_id, window)?
-    out.set("messages", .Arr(messages.map({ m => m.body.clone() })))
+    out.set("messages", .Arr(if windowed { [] } else { read_messages(db, thread_id, .None)?.map({ m => m.body.clone() }) }))
     out.set("plans", .Arr(table(db, thread_id, window, "plans", "plan_id ASC")?))
     // An opening chooses its items at the end.
     let own: Map<str, J> = Map.new()
@@ -428,7 +435,7 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
         "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE (source_thread_id = ?1 OR target_thread_id = ?1) AND KEPT ORDER BY rowid ASC")?.map({ r => J.Raw(r[0].text()) })))
     out.set("visibleTurnItems", .Null)
     out.set("updatedAt", local.thread.copy_at("updatedAt") ?? J.Null)
-    if windowed {
+    if window is .Some(cohort) {
         let by_turns = extent is .Opening { .. }
         let asked = open_cards(db, thread_id)?
         let cards: Vec<Item> = if asked.is_empty() { [] } else {
@@ -437,9 +444,9 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
         }
         let prompt: Option<(Row, bool)> = if extent == (Extent.Opening { prompt: true }) { leading_prompt(db, local.thread, near)? } else { .None }
         let choice = near_rows(db, local, near, by_turns)?
-        let choice_bodies = with_bodies(db, choice, opening_reach(choice))?
+        let choice_bodies = with_bodies(db, choice, opening_reach(choice), OPEN_BYTES)?
         let requests = items_with_bodies(db, near.items.filter({ i => i.kind == "run_interrupt_request" }))?
-        let rest = cut_to_window(mut out, near, choice_bodies, requests, items_with_bodies(db, cards)?, prompt, messages, thread_sequence(db, thread_id)?)
+        let rest = cut_to_window(db, mut out, near, choice_bodies, requests, items_with_bodies(db, cards)?, prompt, cohort, prune, thread_sequence(db, thread_id)?)?
         return (out, rest)
     }
     let visible: Vec<J> = []
@@ -468,8 +475,8 @@ pub fn provider_thread_defaults(mut t: J) {
 pub struct Snapshot { pub sequence: i64, pub projection: J, pub rest: Rest }
 
 /// The projection with the thread's sequence. A deleted thread is gone.
-pub fn read_snapshot(db: sqlite.Db, thread_id: str, extent: Extent) -> Snapshot needs { sqlite.Raw } fails { ReadError } {
-    let (projection, rest) = read_projection(db, thread_id, extent)?
+pub fn read_snapshot(db: sqlite.Db, thread_id: str, extent: Extent, prune: bool = false) -> Snapshot needs { sqlite.Raw } fails { ReadError } {
+    let (projection, rest) = read_projection(db, thread_id, extent, prune)?
     if projection.get("thread") is .Some(t) && !t.lacks("deletedAt") { fail .NotFound { thread_id: thread_id.clone() } }
     Snapshot { sequence: thread_sequence(db, thread_id)?, projection, rest }
 }

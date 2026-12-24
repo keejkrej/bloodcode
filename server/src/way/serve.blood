@@ -10,6 +10,7 @@ const SLICE_NS: u64 = 100_000_000
 
 /// What this server is, for the relay.
 pub struct About {
+    pub db: str
     pub environment: str
     pub version: str
     pub system: str
@@ -20,8 +21,15 @@ pub struct About {
 }
 
 /// The loop's view of this server. `turn` is the wish that the connection is for.
-layer Here(w: Way, turn: u64, about: About, bell: std.sync.Channel<()>): relay.Beside needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+layer Here(w: Way, turn: u64, about: About, bell: std.sync.Channel<()>, feed: std.sync.Shared<std.sync.Mutex<Feed>>): relay.Beside needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
     fn server() -> Option<relay.Here> { .Some(relay.Here { port: about.port ?? return .None, version: about.version.clone(), environment: about.environment.clone() }) }
+
+    fn setting(name: str) -> Option<str> { std.sys.Env.var("BLOODCODE_RELAY_$name") }
+
+    fn events(first: bool) -> Option<(Vec<str>, Vec<relay.Notice>)> {
+        if w.is_over(turn) { return .None }
+        std.sync.Shared.with_mutex(feed, |mut f| -> Option<(Vec<str>, Vec<relay.Notice>)> { f.take(first) })
+    }
 
     fn keep(link: relay.Link) {
         let _ = w.keep(turn, link)
@@ -65,7 +73,7 @@ layer ByChild(w: Way, program: str): relay.Names needs { std.sys.Process } {
         let options = std.sys.SpawnOptions.piped()
         options.stdin = .Null
         options.stderr = .Null
-        let child = std.sys.spawn_io(cmd, options) catch { _ => return [] }
+        let child = std.sys.spawn_io(cmd, options) ?? return []
         let said = std.bytes.Bytes.new()
         for _ in 0..LOOKUP_NS / SLICE_NS {
             match (try child.read_stdout_within(mut said, SLICE_NS)) {
@@ -85,7 +93,7 @@ pub const RESOLVE_COMMAND: str = "__resolve"
 
 pub fn run_resolve(argv: Vec<str>) -> u8 needs { std.sys.Dns, std.sys.Stdio } {
     let found: Vec<str> = std.sys.Dns.resolve(if argv.len() > 1 { argv[1].clone() } else { "" }) ?? []
-    let _ = try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${std.text.join(found, "\n")}\n"))
+    if (try std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str("${std.text.join(found, "\n")}\n"))) is .Err(_) { return 1 }
     if found.is_empty() { 1 } else { 0 }
 }
 
@@ -97,10 +105,20 @@ pub fn run(w: Way, about: About, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Liv
     defer { let _ = try std.sys.Poll.close(mut poller) }
     let program = std.sys.Process.self_path() ?? "bloodcode"
     while w.wish() is .Some((joined, turn)) {
-        let j = joined ?? { let _ = try bell.recv(); continue }
+        let j = joined ?? { if (try bell.recv()) is .Err(_) { return }; continue }
         let first = j.link.origin.is_empty()
-        let end: Result<relay.End, relay.Trouble> = provide { Here(w, turn, about, bell), Owner(live, w, turn), ByChild(w, program) } {
-            try relay.run(j.link, .Attach, j.name, about.system, about.mark, mut poller, w.waker)
+        let feed = std.sync.Shared.new_mutex(Feed {})
+        defer std.sync.Shared.release_mutex(move feed)
+        let quit = std.sync.Channel.unbounded<()>()
+        defer std.sync.Channel.release(move quit)
+        let end: Result<relay.End, relay.Trouble> = scope {
+            let notices = fork { watch_feed(about.db, feed, quit) }
+            let result = provide { Here(w, turn, about, bell, feed), Owner(live, w, turn), ByChild(w, program) } {
+                try relay.run(j.link, .Attach, j.name, about.system, about.mark, mut poller, w.waker)
+            }
+            std.sync.Channel.close(quit)
+            notices.join_ok()
+            result
         }
         if w.is_over(turn) { continue }
         let (why, gone) = match end {
@@ -116,10 +134,10 @@ pub fn run(w: Way, about: About, live: std.sync.Shared<std.sync.Mutex<t3.rpc.Liv
             let ended = std.sync.Shared.with_mutex(live, |mut l| -> bool {
                 if w.is_over(turn) { return false }
                 let done = try end_relayed(mut l, .None, t3.config.now_ms())
-                let _ = try std.sys.Fs.remove(w.link_file())
-                done is .Ok(_)
+                let removed = try std.sys.Fs.remove(w.link_file())
+                done is .Ok(_) && (removed is .Ok(_) || removed is .Err(std.sys.IoError { kind: .NotFound, .. }))
             })
-            if !ended && !w.is_over(turn) { std.sys.Stdio.eprintln("warning: could not revoke all relay sessions.") }
+            if !ended && !w.is_over(turn) { std.sys.Stdio.eprintln("warning: could not clear all relay sessions and registration.") }
         }
         let _ = w.update(turn, |mut s| {
             s.problem = why.clone()

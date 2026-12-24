@@ -1,0 +1,214 @@
+/// Cards in which an agent asks its user for something only the user can do: link another machine, or
+/// move the thread to one. And the move of a thread itself, as this machine records it.
+namespace t3.orch
+
+/// A new card is asked by a turn that runs, at its root.
+fn card_run(db: sqlite.Db, id: str, c: J, existing: J, missing: str) -> J needs { sqlite.Raw } fails { ReadError, Refusal } {
+    let name = c.str_or("runId", "")
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? J.Null
+    if run.is_null() { refuse("Run $name $missing.")? }
+    if existing.is_null() && !run.is_str("rootNodeId", c.str_or("nodeId", "")) { refuse("Node ${c.str_or("nodeId", "")} is not the root of run $name.")? }
+    run
+}
+
+/// The parts every card shares. An update keeps where and when it was asked.
+fn card_of(db: sqlite.Db, tx: Tx, id: str, c: J, run: J, existing: J, state: (str, str)) -> J needs { sqlite.Raw } fails { ReadError } {
+    let (status, title) = state
+    let at: J = .Str(tx.now.clone())
+    let turn = if existing.is_null() { record(db, "provider_turns", id, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null } else { J.Null }
+    let card = obj([("id", c.copy_at("turnItemId") ?? .Null), ("threadId", .Str(id.clone())), ("runId", run.copy_at("id") ?? .Null), ("nodeId", c.copy_at("nodeId") ?? .Null),
+        ("providerThreadId", run.copy_at("providerThreadId") ?? .Null), ("providerTurnId", turn.copy_at("id") ?? .Null),
+        ("nativeItemRef", .Null), ("parentItemId", .Null), ("ordinal", J.int(0)), ("status", .Str(status.clone())), ("title", .Str(title.clone())), ("startedAt", at.clone()),
+        ("completedAt", if status == "waiting" { .Null } else { at.clone() }), ("updatedAt", at)])
+    if !existing.is_null() { for key in ["nodeId", "providerThreadId", "providerTurnId", "startedAt"] { card.set(key, existing.copy_at(key) ?? .Null) } }
+    card
+}
+
+fn put_card(db: sqlite.Db, mut tx: Tx, id: str, run: J, card: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    emit(db, mut tx, id, "turn-item.updated", if run.is_null() { About { run: card.str_or("runId", ""), node: card.str_or("nodeId", "") } } else { about_run(run, card.str_or("nodeId", "")) }, card.clone())?
+}
+
+fn card_named(db: sqlite.Db, id: str, name: str) -> J needs { sqlite.Raw } fails { ReadError } { record(db, "turn_items", id, "turn_item_id = ?2", [.Text(name.clone())])? ?? J.Null }
+
+/// Whether a link that was made is what an older card had asked for as well.
+fn asked_for_same(card: J, linked: J) -> bool {
+    if card.str_or("requestedAccess", "") != linked.str_or("requestedAccess", "") { return false }
+    if card.str_at("environmentId") is .Some(environment) { return linked.is_str("linkedEnvironmentId", environment) }
+    if card.str_at("url") is .Some(url) { return linked.is_str("url", url) }
+    let hint = card.str_or("hint", "").trim().lower()
+    !hint.is_empty() && hint == linked.str_or("hint", "").trim().lower() && hint == linked.str_or("linkedLabel", "").trim().lower()
+}
+
+const LINK_FIELDS: Vec<str> = ["url", "reason", "environmentId", "label", "hint", "requestedAccess", "linkStatus", "linkedEnvironmentId", "linkedLabel", "linkedAccess", "failure"]
+const MOVE_FIELDS: Vec<str> = ["environmentId", "label", "projectId", "continuationPrompt", "handoffStatus", "acceptedEnvironmentId", "acceptedLabel"]
+
+/// `link_request.record`: the card for a link, asked or answered. The code that makes the link is
+/// never part of it. The answer that closes the card tells the agent.
+fn record_link(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let name = c.str_or("turnItemId", "")
+    let thread = read_thread(db, id)? ?? fail ReadError.NotFound { thread_id: id.clone() }
+    let old = card_named(db, id, name)?
+    let run = card_run(db, id, c, old, "was not found")?
+    if !old.is_null() && !old.is_str("type", "link_request") { refuse("Turn item $name is not a link request.")? }
+    if !old.is_null() && !old.is_str("runId", run.str_or("id", "")) { refuse("Link request $name belongs to another run.")? }
+    if old.is_null() && (!is_active_run(run.str_or("status", "")) || is_stopping(db, run.str_or("id", ""))?) { refuse("Run ${run.str_or("id", "")} is not active.")? }
+    let state = c.str_or("linkStatus", "")
+    if !old.is_null() && (!old.is_str("linkStatus", "pending") || state == "pending") {
+        // Answered once; a repeat finds the card as it is.
+        put_card(db, mut tx, id, run, old)?
+        return
+    }
+    let status = match state { "pending" => "waiting", "linked" => "completed", "failed" => "failed", _ => "cancelled" }
+    let card = card_of(db, tx, id, c, run, old, (status, c.str_at("label") ?? c.str_at("url") ?? "Link an environment"))?
+    card.set("type", .Str("link_request"))
+    for key in LINK_FIELDS { if c.copy_at(key) is .Some(v) { card.set(key, v) } }
+    if state == "linked" && !thread.lacks("snoozedUntil") {
+        let awake = with(thread, [("snoozedUntil", .Null), ("snoozedAt", .Null), ("updatedAt", .Str(tx.now.clone()))])
+        emit(db, mut tx, id, "thread.unsnoozed", instance_of(thread), awake)?
+    }
+    put_card(db, mut tx, id, run, card)?
+    if state == "linked" {
+        let busy = strings_of(c, "answeringTurnItemIds")
+        for other in records(db, "turn_items", id, "type = 'link_request' AND status = 'waiting' AND ordinal < (SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?2)", [.Text(name.clone())])? {
+            if other.is_str("linkStatus", "pending") && !busy.contains(other.str_or("id", "")) && asked_for_same(other, c) { drop_link_card(db, mut tx, id, other)? }
+        }
+    }
+    let wake = c.copy_at("wake") ?? J.Null
+    if wake.is_null() || !thread.lacks("archivedAt") || !thread.lacks("deletedAt") { return }
+    let notice = wake.copy_at("notification") ?? J.Null
+    notice.set("sourceRunId", run.copy_at("id") ?? .Null)
+    dispatch_message(db, setup, mut tx, obj([("type", .Str("message.dispatch")), ("commandId", .Str(tx.command.clone())), ("threadId", .Str(id.clone())), ("messageId", wake.copy_at("messageId") ?? .Null),
+        ("text", wake.copy_at("text") ?? .Null), ("notification", notice), ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("queue_after_active"))])), ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]), id)?
+}
+
+fn strings_of(c: J, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if c.get(key) is .Some(.Arr(all)) { for v in all { if v is .Str(s) { out.push(s.clone()) } } }
+    out
+}
+
+fn drop_link_card(db: sqlite.Db, mut tx: Tx, id: str, card: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let at: J = .Str(tx.now.clone())
+    put_card(db, mut tx, id, .Null, with(card, [("status", .Str("cancelled")), ("linkStatus", .Str("cancelled")), ("completedAt", at.clone()), ("updatedAt", at)]))?
+}
+
+/// Ends the cards for links that nobody answered. Whoever stops, settles or archives a thread is done
+/// with it, so nobody is told.
+fn close_link_cards(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for card in records(db, "turn_items", id, "type = 'link_request' AND status = 'waiting'", [])? {
+        if card.is_str("linkStatus", "pending") { drop_link_card(db, mut tx, id, card)? }
+    }
+}
+
+const ANSWERED: str = "This request to move the thread was already answered."
+
+/// `handoff_request.record`: the card in which an agent asks to move its thread. An answered card stays so.
+fn record_move_card(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let name = c.str_or("turnItemId", "")
+    let state = c.str_or("handoffStatus", "")
+    let _ = live_thread(db, id)?
+    let old = card_named(db, id, name)?
+    if !old.is_null() {
+        if !old.is_str("type", "handoff_request") || !old.is_str("runId", c.str_or("runId", "")) { refuse("Turn item $name is not a move request of run ${c.str_or("runId", "")}.")? }
+        if !old.is_str("handoffStatus", "pending") {
+            if state == "declined" { refuse(ANSWERED)? }
+            return
+        }
+        if state == "pending" { return }
+    }
+    let run = card_run(db, id, c, old, "does not exist")?
+    let status = match state { "pending" => "waiting", "accepted" => "completed", _ => "cancelled" }
+    let card = card_of(db, tx, id, c, run, old, (status, "Move this thread"))?
+    card.set("type", .Str("handoff_request"))
+    for key in MOVE_FIELDS { if c.copy_at(key) is .Some(v) { card.set(key, v) } }
+    put_card(db, mut tx, id, run, card)?
+}
+
+/// Where a thread is on its way to another machine, or "" when it is not.
+fn move_state(thread: J) -> str { (thread.copy_at("handoff") ?? J.Null).str_or("state", "") }
+
+/// Nothing new begins in a thread that is leaving or has left.
+fn refuse_moved(thread: J) fails { Refusal } {
+    let label = (thread.copy_at("handoff") ?? J.Null).str_or("label", "")
+    match move_state(thread) {
+        "departing" => fail Refusal.Named { name: MOVED, message: "This thread is moving to $label." }
+        "departed" => fail Refusal.Named { name: MOVED, message: "This thread moved to $label. Continue it there." }
+        _ => {}
+    }
+}
+const MOVED: str = "OrchestratorThreadMovedError"
+
+/// `thread.handoff.update`: takes the thread's move from the state `expected` to the next one, and
+/// notes on the card that asked for it how it went.
+fn update_move(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let current = move_state(thread)
+    let expected = c.str_or("expected", "")
+    if current != expected {
+        refuse(if current.is_empty() { "This thread is not being moved." } else { "This thread's move is $current, not ${if expected.is_empty() { "absent" } else { expected.clone() }}." })?
+    }
+    let next = c.copy_at("handoff") ?? J.Null
+    let state = next.str_or("state", "")
+    if state == "departing" && has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status IN ('preparing', 'starting', 'running', 'waiting', 'queued')", [.Text(id.clone())])? {
+        refuse("A thread moves only while no turn runs or waits on it.")?
+    }
+    let at: J = .Str(tx.now.clone())
+    if c.str_at("acceptRequestId") is .Some(name) {
+        if !(state is "pending" | "departing") { refuse("A move request can only be accepted when starting a move.")? }
+        let card = card_named(db, id, name)?
+        if !card.is_str("type", "handoff_request") || !card.is_str("handoffStatus", "pending") { refuse(ANSWERED)? }
+        let run = record(db, "runs", id, "run_id = ?2", [.Text(card.str_or("runId", ""))])? ?? J.Null
+        if run.is_null() { refuse("The move request's run no longer exists.")? }
+        put_card(db, mut tx, id, run, with(card, [("handoffStatus", .Str("accepted")), ("status", .Str("completed")), ("completedAt", at.clone()), ("updatedAt", at.clone()),
+            ("acceptedEnvironmentId", next.copy_at("environmentId") ?? .Null), ("acceptedLabel", next.copy_at("label") ?? .Null), ("acceptedHandoffId", next.copy_at("handoffId") ?? .Null)]))?
+    }
+    // The agent that asked reads its card, not the thread's move.
+    if state == "failed" {
+        for card in records(db, "turn_items", id, "type = 'handoff_request' AND json_extract(payload_json, '$$.handoffStatus') = 'accepted' AND json_extract(payload_json, '$$.acceptedHandoffId') = ?2", [.Text(next.str_or("handoffId", ""))])? {
+            if card.has("failure") { continue }
+            let run = record(db, "runs", id, "run_id = ?2", [.Text(card.str_or("runId", ""))])? ?? continue
+            put_card(db, mut tx, id, run, with(card, [("failure", next.copy_at("lastError") ?? .Null), ("updatedAt", at.clone())]))?
+        }
+    }
+    let after = thread.clone()
+    if next.is_null() { after.remove("handoff") } else { after.set("handoff", next) }
+    after.set("updatedAt", at)
+    emit(db, mut tx, id, "thread.metadata-updated", instance_of(thread), after)?
+    // What was sent while the move waited for its turn begins now.
+    if state is "" | "failed" { start_queued(db, setup, mut tx, id)? }
+}
+
+/// `thread.link-origin.adopt`: a thread that arrived over a link becomes one of this machine's own.
+fn adopt_moved(db: sqlite.Db, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let thread = live_thread(db, id)?
+    let origin = thread.copy_at("linkOrigin") ?? J.Null
+    if origin.is_null() || origin.is_true("adopted") { return }
+    origin.set("adopted", .Bool(true))
+    emit(db, mut tx, id, "thread.metadata-updated", instance_of(thread), with(thread, [("linkOrigin", origin), ("updatedAt", .Str(tx.now.clone()))]))?
+}
+
+/// A card as it is stored, unless its thread was deleted.
+pub fn Orchestration.card(o: Orchestration, thread: str, name: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => fail ReadError.Store { message: e.message.clone() } }
+    patient(db)
+    let found: Result<Option<J>, ReadError> = try {
+        let owner = read_thread(db, thread)? ?? J.Null
+        if owner.is_null() { fail ReadError.NotFound { thread_id: thread.clone() } }
+        let entry = record(db, "turn_items", thread, "turn_item_id = ?2", [.Text(name.clone())])?
+        if !owner.lacks("deletedAt") || fence_of(owner).is_some() { Option<J>.None }
+        else if entry is .Some(item) { .Some(with(item, [("projectId", owner.copy_at("projectId") ?? .Null)])) }
+        else { .None }
+    }
+    sqlite.Db.close(move db)
+    found?
+}
+
+/// Whether only this server itself gives this command.
+fn is_card_command(kind: str) -> bool { kind is "link_request.record" | "handoff_request.record" | "thread.handoff.update" | "thread.link-origin.adopt" | "thread.import" }
+
+test "a link answers the older cards that asked for the same machine and access" {
+    let linked = J.stored("{\"url\":\"http://a\",\"hint\":\"Attic\",\"linkedEnvironmentId\":\"e1\",\"linkedLabel\":\"attic\",\"requestedAccess\":\"full-access\"}")
+    for (card, same) in [("{\"environmentId\":\"e1\",\"requestedAccess\":\"full-access\"}", true), ("{\"environmentId\":\"e1\"}", false), ("{\"environmentId\":\"e2\",\"requestedAccess\":\"full-access\"}", false),
+        ("{\"url\":\"http://a\",\"requestedAccess\":\"full-access\"}", true), ("{\"url\":\"http://b\",\"requestedAccess\":\"full-access\"}", false), ("{\"hint\":\" ATTIC \",\"requestedAccess\":\"full-access\"}", true),
+        ("{\"hint\":\"cellar\",\"requestedAccess\":\"full-access\"}", false), ("{\"requestedAccess\":\"full-access\"}", false)] { assert asked_for_same(J.stored(card), linked) == same }
+}

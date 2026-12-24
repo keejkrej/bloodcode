@@ -8,10 +8,12 @@ import { mcp } from "./mcp.mjs";
 import { makeRoot, pause, startServer, until, windows } from "../../../../tools/test-server.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const official = "/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/t3";
+/** Comparisons need an explicitly supplied reference binary. Never open an installed app. */
+export const official = process.env.T3_OFFICIAL;
 
 /** `prepare` gets the folders before the server starts and answers with what its environment needs. */
 export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settings = {}, prepare = () => ({}) } = {}) {
+  if (!binary) throw new Error("Set T3_OFFICIAL to an isolated reference binary for a comparison.");
   const place = makeRoot();
   const work = join(place.root, "work");
   for (const name of ["", "go", "sessions", "prompts", "codex-home", "claude-home"]) mkdirSync(join(work, name), { recursive: true });
@@ -40,13 +42,26 @@ export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settin
     textGenerationModelSelection: { instanceId: "codex", model: "gpt-6-luna" },
     ...settings,
   };
-  const extra = prepare(place);
+  const extra = {
+    HOME: work, CODEX_HOME: join(work, "codex-home"), CLAUDE_CONFIG_DIR: join(work, "claude-home"),
+    ...(!windows && { SHELL: "/bin/sh", PATH: `${work}:/usr/bin:/bin:/usr/sbin:/sbin`, GIT_SSH_COMMAND: "/usr/bin/false" }),
+    ...prepare(place),
+    GIT_ALLOW_PROTOCOL: "file", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0",
+    T3CODE_RELAY_URL: "https://localhost:1", T3CODE_HOSTED_APP_URL: "https://localhost:1",
+    T3CODE_CLERK_PUBLISHABLE_KEY: `pk_test_${Buffer.from("localhost:1$").toString("base64")}`, T3CODE_CLERK_CLI_OAUTH_CLIENT_ID: "stand-in",
+  };
+  if (!windows && extra.HOME === work) {
+    // Login shells can put the user's tools ahead of the stand-ins on macOS.
+    for (const name of [".profile", ".zprofile", ".bash_profile"]) writeFileSync(join(work, name), `export PATH='${extra.PATH}'\n`);
+  }
   const marks = [new RegExp(work.replace(/[\\^$.*+?()[\]{}|]/g, "\\$&"))];
   let server = await startServer(binary, port, { ...place, settings: all, marks, extra });
   let step = 0;
   const lab = {
     ...place, work, git,
     get server() { return server; },
+    /** What the server says of itself to anybody. */
+    describe: async () => (await fetch(`http://127.0.0.1:${port}/.well-known/t3/environment`)).json(),
     rpc: (tag, payload) => server.call(tag, payload),
     async must(tag, payload) {
       const exit = await server.call(tag, payload);

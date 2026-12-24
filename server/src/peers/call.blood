@@ -1,0 +1,220 @@
+/// Calls the agents' tools of a linked machine. Every call says in which modes the agent here runs,
+/// and the other machine allows no more than that and the link's own access.
+namespace t3.peers
+
+const PROTOCOL: str = "2025-06-18"
+const SENDER_TITLE: u64 = 200
+/// A launch there may first have to make a checkout, so a call has far more time than the sign-in.
+const CALL_MS: i64 = 600_000
+const TOOL_BYTES: u64 = 16_777_216
+
+const NOTHING_SENT: str = "The call did not run there. Retry once in a moment; if it fails again, tell the user instead of retrying."
+const OUTCOME_UNKNOWN: str = "The call may still have run there. Retry a read once. Do not repeat a send or launch unless reading there shows it did not arrive; if you cannot tell, tell the user the outcome is unknown."
+const REVOKED: str = "The linked environment no longer accepts this link. It may have been revoked there; link it again."
+const OFF_THERE: str = "The linked environment has linked environments turned off, by its organization's policy or, on an older version, in its Settings → Labs."
+
+/// One call. `runtime` and `interaction` are the modes of the agent it is for. `sender` is that
+/// agent's thread here, as environment, thread and title.
+pub struct Errand {
+    pub environment: str
+    pub project: str
+    pub tool: str
+    pub change: bool
+    pub input: t3.orch.J
+    pub runtime: str
+    pub interaction: str
+    pub sender: Option<(str, str, str)> = .None
+    pub questions: Option<str> = .None
+    /// How long the tool may take there.
+    pub limit_ms: i64 = CALL_MS
+}
+
+/// A mode limit can lower a link's grant, never raise it. A planning agent does not get the
+/// machine-wide privileges of an unrestricted link.
+pub fn grant(access: str, runtime: str, interaction: str) -> str {
+    if access == "read-only" || !is_access(access) || t3.orch.runtime_rank(runtime) > 3 || t3.orch.interaction_rank(interaction) > 1 { return "read-only" }
+    let mode = if t3.orch.runtime_rank(runtime) < t3.orch.runtime_rank(access) { runtime.clone() } else { access.clone() }
+    if mode == "full-access" && interaction == "plan" { "approval-required" } else { mode }
+}
+
+/// Used by both ends of a call. Limited links get only thread and project tools. Check the action
+/// too, since the same tool can read a queue or change it.
+pub fn permits(access: str, tool: str, change: bool) -> bool {
+    if !is_access(access) || (change && access == "read-only") { return false }
+    match tool {
+        "t3_environment_link" | "t3_environment_links" | "t3_environment_unlink" | "t3_thread_handoff" => false
+        "orchestrator_capabilities" | "t3_thread_list" | "t3_thread_read" | "t3_thread_search" | "t3_thread_wait" |
+        "t3_queue" | "t3_pending_request" | "t3_thread_configure" | "t3_project_list" | "t3_project_read" | "t3_worktree_list" => true
+        "t3_thread_launch" | "t3_thread_send" | "t3_thread_interrupt" | "t3_thread_update" | "t3_thread_organize" |
+        "t3_attachment_prepare_upload" | "t3_attachment_discard" | "t3_thread_import" => access != "read-only"
+        _ => access == "full-access"
+    }
+}
+
+test "an agent cannot send or receive a tool outside a link's grant" {
+    assert grant("read-only", "full-access", "default") == "read-only"
+    assert grant("auto", "full-access", "default") == "auto"
+    assert grant("full-access", "auto-accept-edits", "default") == "auto-accept-edits"
+    assert grant("full-access", "full-access", "plan") != "full-access"
+    assert grant("other", "auto", "default") == "read-only"
+    assert permits("read-only", "t3_queue", false) && !permits("read-only", "t3_queue", true)
+    assert permits("auto", "t3_thread_launch", true) && !permits("read-only", "t3_thread_launch", true)
+    assert !permits("auto", "schedule_task", true) && !permits("auto", "preview_open", false)
+    assert !permits("auto", "unknown", false) && !permits("full-access", "t3_environment_unlink", true)
+}
+
+/// Why a call gave no result. `transport`: the machine was not reached or its answer was lost, so
+/// this says nothing about the link. `stray`: that link is unknown here.
+@derive(Eq, Show)
+pub struct Refused { pub code: str, pub message: str, pub transport: bool = false, pub gone: bool = false }
+
+fn turned_away(code: str, message: str) -> Refused { Refused { code: code.clone(), message: message.clone() } }
+fn lost(message: str) -> Refused { Refused { code: "orchestration_error", message: message.clone(), transport: true } }
+
+/// A problem with the link, as the agent that asked hears it.
+pub fn LinkError.told(e: LinkError) -> Refused {
+    match e.reason {
+        "unreachable" => lost("${e.message} It may be offline or asleep, or its address may have changed, and the call did not run there. Retrying right away rarely helps: go on with other work and try again later, or tell the user it is unreachable.")
+        "unknown_link" => Refused { code: "invalid_request", message: e.message.clone(), gone: true }
+        "expired" | "incompatible" => turned_away("capability_denied", e.message)
+        _ => turned_away("orchestration_error", e.message)
+    }
+}
+
+/// A 5xx mostly comes from a tunnel or proxy that speaks for a machine behind it.
+fn gateway(status: u16, sent: bool) -> Refused {
+    lost("The linked environment's address answered HTTP $status instead of T3 Code. That is usually a tunnel or proxy in front of it reporting that T3 Code there is down, restarting, or took too long. ${if sent { OUTCOME_UNKNOWN } else { NOTHING_SENT }}")
+}
+
+fn encoded(text: str) -> str { let out = ""; std.url.encode_component(mut out, text); out }
+
+fn first_chars(text: str, most: u64) -> str {
+    let out = ""
+    let n: u64 = 0
+    for c in std.text.chars(text) { if n == most { break }; out.push_char(c); n += 1 }
+    out
+}
+
+/// The JSON of an answer, which may come as one server-sent event.
+fn body_of(kind: str, text: str) -> str {
+    if !kind.contains("text/event-stream") { return text.clone() }
+    let out = ""
+    for line in std.text.split(text, "\n") { if line.starts_with("data:") { out.push(line[5..].trim()) } }
+    out
+}
+
+/// What the headers of every request to a machine say.
+struct Greeting { headers: Vec<(str, str)> }
+
+fn greeting(p: Peers, e: Errand) -> Greeting {
+    let headers: Vec<(str, str)> = [("t3-mode-limit", "${e.runtime}/${e.interaction}")]
+    if e.sender is .Some((environment, thread, title)) { headers.push(("t3-sender-thread", "${encoded(environment)}/${encoded(thread)}/${encoded(first_chars(title, SENDER_TITLE))}")) }
+    if e.questions is .Some(cursor) { headers.push(("t3-question-cursor", cursor.clone())) }
+    headers.push(("t3-link-label", encoded(p.client_name())))
+    Greeting { headers }
+}
+
+fn post(r: Ready, body: str, g: Greeting, session: Option<str>, limit_ms: i64) -> Option<httpd.ClientResponse> needs { httpd.Client } {
+    let ask = httpd.ClientRequest.post("${r.url}/mcp").with_timeout(waits(limit_ms)).with_max_response_bytes(TOOL_BYTES).with_json_body(body)
+    try {
+        ask = (move ask).with_bearer(r.token)?.with_header("accept", "application/json, text/event-stream")?
+        for (name, value) in g.headers { ask = (move ask).with_header(name, value)? }
+        if session is .Some(id) { ask = (move ask).with_header("mcp-session-id", id)?.with_header("mcp-protocol-version", PROTOCOL)? }
+        .Some(httpd.Client.execute(ask)?)
+    } catch { _ => .None }
+}
+
+fn failed_status(status: u16, sent: bool, other: str) -> Refused {
+    match status { 401 => turned_away("capability_denied", REVOKED), 403 => turned_away("orchestration_error", OFF_THERE), s => if s >= 500 { gateway(s, sent) } else { turned_away("orchestration_error", other) } }
+}
+
+/// Starts a session for the tools there. Only this part has little time.
+fn Peers.greet(p: Peers, r: Ready, g: Greeting) -> str needs { sqlite.Raw, httpd.Client, std.sys.Clock } fails { Refused } {
+    let silent = lost("The linked environment answered a reachability check, then did not start a session. It may be waking up or restarting. $NOTHING_SENT")
+    let end = t3.config.now_ms() + patience(r.url)
+    let hello = r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t3code-peer","version":"1"}}}"#
+    let said = post(r, hello, g, .None, end - t3.config.now_ms()) ?? fail silent
+    let refused = "The linked environment refused to start an MCP session (HTTP ${said.status})."
+    if said.status != 200 { fail failed_status(said.status, false, refused) }
+    let id = said.header("mcp-session-id") ?? fail turned_away("orchestration_error", refused)
+    if said.header("t3-link-expires-at") is .Some(until) { p.renewed(r.link, until) }
+    let noted = post(r, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, g, .Some(id.clone()), end - t3.config.now_ms()) ?? fail silent
+    if noted.status >= 500 { fail gateway(noted.status, false) }
+    id
+}
+
+/// What the answer to a tool call means. A refusal keeps the other machine's own code.
+fn outcome_of(text: str) -> t3.orch.J fails { Refused } {
+    let odd = turned_away("orchestration_error", "The linked environment answered in an unexpected shape.")
+    let v = t3.orch.J.parse(text) ?? fail odd
+    if v.get("error") is .Some(e) { fail Refused { code: "invalid_request", message: e.str_at("message") ?? fail odd } }
+    let result = v.get("result") ?? fail turned_away("orchestration_error", "The linked environment returned no result.")
+    let words = ""
+    if result.get("content") is .Some(.Arr(parts)) { for part in parts { words.push(part.str_or("text", "")) } } else { fail odd }
+    if result.is_true("isError") {
+        let why = t3.orch.J.stored(words)
+        if why.str_at("code") is .Some(code) && why.str_at("message") is .Some(message) { fail turned_away(code, message) }
+        fail turned_away("orchestration_error", if words.is_empty() { "The linked environment refused the call." } else { words })
+    }
+    t3.orch.J.parse(words) ?? fail turned_away("orchestration_error", "The linked environment's answer did not match this version. Update both environments.")
+}
+
+fn Peers.held_session(p: Peers, key: str) -> Option<str> { p.held.with_mutex({ mut h => (try h.sessions.get(key)).ok() }) }
+fn Peers.keep_session(p: Peers, key: str, id: str) { p.held.with_mutex({ mut h => h.sessions.insert(key.clone(), id.clone()) }) }
+
+fn Peers.ask(p: Peers, r: Ready, e: Errand) -> t3.orch.J needs { sqlite.Raw, httpd.Client, std.sys.Clock } fails { Refused } {
+    let g = greeting(p, e)
+    let key = "${r.link.secret} ${r.url}"
+    let body = t3.orch.obj([("jsonrpc", .Str("2.0")), ("id", t3.orch.J.int(1)), ("method", .Str("tools/call")), ("params", t3.orch.obj([("name", .Str(e.tool.clone())), ("arguments", e.input.clone())]))]).text()
+    let gone = lost("The connection to the linked environment dropped before its reply arrived. $OUTCOME_UNKNOWN")
+    let session = match p.held_session(key) { .Some(id) => id, .None => { let id = p.greet(r, g)?; p.keep_session(key, id); id } }
+    let said = post(r, body, g, .Some(session), e.limit_ms) ?? fail gone
+    if said.status == 404 {
+        // It started again since, and knows none of its sessions.
+        let id = p.greet(r, g)?
+        p.keep_session(key, id)
+        said = post(r, body, g, .Some(id), e.limit_ms) ?? fail gone
+    }
+    if said.status != 200 { fail failed_status(said.status, true, "The linked environment answered HTTP ${said.status}.") }
+    if said.header("t3-link-expires-at") is .Some(until) { p.renewed(r.link, until) }
+    outcome_of(body_of(said.header("content-type") ?? "", lossy(said.bytes())))?
+}
+
+/// Calls a tool there and gives what it answered. `can` is what that machine is able to do.
+fn Peers.call_with(p: Peers, e: Errand) -> (t3.orch.J, Vec<str>) needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    if !p.allows(e.project) { fail turned_away("orchestration_error", "Linked environments are turned off for the calling project.") }
+    let r = p.ready(e.environment) catch { LinkError { reason, message, answered_as } => {
+        if reason != "unreachable" { p.outcome(e.environment, .Some(message.clone()), t3.config.now_ms()) }
+        fail LinkError { reason, message, answered_as }.told()
+    } }
+    if !p.allows(e.project) { fail turned_away("orchestration_error", "Linked environments are turned off for the calling project.") }
+    if !permits(grant(r.link.access, e.runtime, e.interaction), e.tool, e.change) {
+        fail turned_away("capability_denied", "The calling agent or link does not have permission for this tool.")
+    }
+    let said: Result<t3.orch.J, Refused> = try p.ask(r, e)
+    match said {
+        .Ok(v) => { p.outcome(e.environment, .None, t3.config.now_ms()); (v.clone(), r.can.clone()) }
+        .Err(why) => {
+            // A tool's refusal is an answer: the link works.
+            let link_failed = why.message == REVOKED || why.message == OFF_THERE
+            if !why.transport { p.outcome(e.environment, if link_failed { .Some(why.message.clone()) } else { .None }, t3.config.now_ms()) }
+            fail why.clone()
+        }
+    }
+}
+
+const UPLOADS: str = "/api/attachments/upload/"
+
+/// Sends a file to the address another machine gave for it. The address is a key by itself, so it is in
+/// no error, and the link's token does not go with it. Gives the status and what was said with it.
+fn Peers.send_file_with(p: Peers, environment: str, path: str, kind: str, bytes: [u8]) -> (u16, str) needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    if !path.starts_with(UPLOADS) || path.contains("..") || path.contains("#") || path.contains("\\") { fail turned_away("orchestration_error", "The linked environment answered in an unexpected shape.") }
+    let r = p.ready(environment) catch { LinkError { reason, message, answered_as } => fail LinkError { reason, message, answered_as }.told() }
+    let owned = std.slice.to_vec(bytes)
+    let said: Option<httpd.ClientResponse> = try {
+        let ask = httpd.ClientRequest.post("${r.url}$path").with_timeout(waits(CALL_MS)).with_max_response_bytes(PROBE_BYTES).with_bytes_body(move owned).with_header("content-type", kind)?
+        .Some(httpd.Client.execute(ask)?)
+    } catch { _ => .None }
+    let answer = said ?? fail lost("The linked environment stopped answering mid-upload.")
+    (answer.status, lossy(answer.bytes()).trim().clone())
+}

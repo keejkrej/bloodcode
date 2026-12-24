@@ -1,14 +1,16 @@
 // Check and time a synthetic conversation made by long-thread.mjs. No model or outside service.
 //   node tools/long-measure.mjs BINARY PORT FOLDER [SUBSCRIPTIONS]
 // The JSON line gives milliseconds, KiB and server RSS in MiB. Subscriptions share a socket.
+// PRUNE=1 opts into the desktop's bounded message selection.
 // WHOLE=1 also downloads the unbounded projection separately, after the normal memory readings.
-// KEEP=FILE saves the resulting database. The source server must have stopped.
+// KEEP=FILE saves only the resulting synthetic conversation data. The source server must have stopped.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { exportLongDb } from "./long-database.mjs";
 import { copyLongHome, threadId } from "./long-home.mjs";
 import { finish, pause, startServer } from "./test-server.mjs";
 
@@ -17,7 +19,8 @@ const subscriptions = Number(count);
 assert(Number.isSafeInteger(subscriptions) && subscriptions >= 1);
 const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-measure-")));
 const file = path.join(root, "home", "userdata", "statev2.sqlite");
-const out = { subscriptions };
+const prune = process.env.PRUNE === "1";
+const out = { subscriptions, prune };
 const timed = async (work) => { const t = performance.now(); const got = await work(); return [performance.now() - t, got]; };
 const spread = (list) => {
   const values = [...list].sort((a, b) => a - b);
@@ -53,7 +56,7 @@ async function measure(server) {
   };
   const stop = (s) => { s.stop(); s.got.length = 0; };
   const shell = () => open("orchestration.subscribeShell");
-  const thread = (args) => open("orchestration.subscribeThread", { threadId, acceptBoundedSnapshot: true, acceptHistoryGap: true, ...args });
+  const thread = (args) => open("orchestration.subscribeThread", { threadId, acceptBoundedSnapshot: true, acceptHistoryGap: true, acceptPrunedOffWindowMessages: prune, ...args });
   const shells = [], opens = [];
   for (let i = 0; i < 5; i++) {
     const [a, list] = await timed(shell); shells.push(a); out.shellKb = kb(list.got); stop(list);
@@ -66,7 +69,7 @@ async function measure(server) {
 
   // Walk backwards without a leading prompt. Every generated row must appear exactly
   // once and in the order stored, even across a very large command or a long turn.
-  const snapshot = JSON.parse(await get("/bounded"));
+  const snapshot = JSON.parse(await get(prune ? "/bounded?pruneOffWindowMessages=1" : "/bounded"));
   const { eventLogId, snapshotSequence } = snapshot;
   const pages = [];
   const db = new DatabaseSync(file, { readOnly: true });
@@ -168,6 +171,11 @@ async function measure(server) {
     // common watermark, including the short turns immediately before the long one.
     const logged = new DatabaseSync(file, { readOnly: true });
     try {
+      // A send during work can either steer the active run or queue its own.
+      // Let those runs finish before taking the final watermark or saving a copy.
+      const unfinished = logged.prepare("SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id=? AND status NOT IN ('completed','cancelled','interrupted','failed') LIMIT 1");
+      await wait(first, () => { read(); return !unfinished.get(threadId); }, "queued turns");
+      assert.equal(logged.prepare("SELECT count(*) n FROM orchestration_v2_projection_runs WHERE thread_id=? AND status <> 'completed'").get(threadId).n, 0);
       const expected = logged.prepare("SELECT sequence FROM orchestration_events WHERE aggregate_kind='thread' AND application_event_version=2 AND stream_id=? AND sequence>? ORDER BY sequence")
         .all(threadId, snapshotSequence).map((r) => r.sequence);
       await wait(first, () => { read(); return watchers.every((w) => w.events.at(-1) >= expected.at(-1)); }, "other subscribers");
@@ -202,7 +210,7 @@ try {
   try {
     assert.equal(db.prepare("SELECT count(*) n FROM orchestration_v2_projection_messages WHERE thread_id=? AND (message_id LIKE 'mid-%' OR message_id LIKE 'short-%' OR message_id='long-turn')").get(threadId).n, 12);
   } finally { db.close(); }
-  if (process.env.KEEP) fs.copyFileSync(file, process.env.KEEP, fs.constants.COPYFILE_EXCL | fs.constants.COPYFILE_FICLONE);
+  if (process.env.KEEP) exportLongDb(file, process.env.KEEP, { oldRepo: setup.repo, repo: setup.repo, turns: out.turns });
   console.log(JSON.stringify(out));
 } finally { fs.rmSync(root, { recursive: true, force: true }); }
 finish(root);
