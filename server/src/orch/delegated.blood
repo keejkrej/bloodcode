@@ -51,12 +51,15 @@ pub fn agent_thread(db: sqlite.Db, caller: J) -> J needs { sqlite.Raw } fails { 
     me
 }
 
-/// Every open task under a thread, at any depth, with its child thread.
-fn tasks_below(db: sqlite.Db, id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
+/// A thread and those of every open task below it, at any depth.
+fn tasks_below(db: sqlite.Db, id: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } { family(db, id, OPEN)? }
+
+/// A thread and those of the tasks below it for which `which` holds, at any depth.
+fn family(db: sqlite.Db, id: str, which: str) -> Vec<str> needs { sqlite.Raw } fails { ReadError } {
     let out: Vec<str> = [id.clone()]
     let at: u64 = 0
     while at < out.len() && out.len() < 1000 {
-        for r in rows(db, "SELECT child_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND child_thread_id IS NOT NULL AND $OPEN", [.Text(out[at].clone())])? {
+        for r in rows(db, "SELECT child_thread_id FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND child_thread_id IS NOT NULL AND $which", [.Text(out[at].clone())])? {
             if !out.contains(r[0].text()) { out.push(r[0].text()) }
         }
         at += 1
@@ -113,7 +116,7 @@ fn check_agent(db: sqlite.Db, caller: J, tag: str, c: J) needs { sqlite.Raw } fa
         // All or none: a task that cannot be stopped to the end keeps running as it is.
         if task.str_at("childThreadId") is .Some(child) { for below in tasks_below(db, child)? { check_target(db, me, below)? } }
     }
-    if kind is "run.interrupt" | "thread.stop" { for below in tasks_below(db, id)? { check_target(db, me, below)? } }
+    if kind == "thread.stop" || (kind == "run.interrupt" && c.is_true("holdQueue")) { for below in tasks_below(db, id)? { check_target(db, me, below)? } }
     // Side chats are archived with their thread.
     if kind == "thread.archive" { for beside in dependents(db, id, true)? { check_target(db, me, beside)? } }
     if kind is "thread.created.record" | "thread.after-run" && id != mine { deny("capability_denied", "An agent can only do this in its own thread.")? }
@@ -282,13 +285,10 @@ fn own_task(db: sqlite.Db, c: J, id: str) -> J needs { sqlite.Raw } fails { Read
     record(db, "subagents", id, "subagent_id = ?2 AND origin = 'app_owned'", [.Text(name.clone())])? ?? fail Refusal.Reason { message: "No delegated task with id $name exists on thread $id." }
 }
 
-/// Stops what a thread does and every task it gave out. What the user typed there stays queued.
-fn stop_tree(db: sqlite.Db, mut tx: Tx, id: str, reason: str, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
-    for thread in tasks_below(db, id)? {
-        for w in waiting_runs(db, thread)? { if !w.message.is_str("createdBy", "user") { drop_queued(db, mut tx, thread, w.run)? } }
-        if active_run(db, thread)? is .Some(run) { if !is_stopping(db, run.str_or("id", ""))? { stop_run(db, mut tx, thread, run, .Some(reason.clone()), by)? } }
-        for task in records(db, "subagents", thread, "origin = 'app_owned' AND $OPEN", [])? { let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])? }
-    }
+/// Stops the threads of every task given out below a thread, over or not: one that has given its
+/// result may work on something it was asked later.
+fn stop_below(db: sqlite.Db, mut tx: Tx, id: str, reason: Option<str>, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for thread in family(db, id, "1")? { if thread != id { halt(db, mut tx, thread, reason, by)? } }
 }
 
 fn drop_queued(db: sqlite.Db, mut tx: Tx, id: str, run: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
@@ -303,15 +303,19 @@ fn cancel_task(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std
     let child = task.str_or("childThreadId", "")
     let run = active_run(db, child)? ?? J.Null
     if is_task_over(task) && run.is_null() { return acknowledge(db, mut tx, task, "disposed", "")? }
-    if run.is_null() && waiting_runs(db, child)?.len() == 0 { refuse("Delegated task ${task.str_or("id", "")} has no interruptible child run.")? }
+    if run.is_null() && waiting_runs(db, child)?.len() == 0 && continued_soon(db, child)?.len() == 0 { refuse("Delegated task ${task.str_or("id", "")} has no interruptible child run.")? }
     if is_task_over(task) { acknowledge(db, mut tx, task, "disposed", "")? } else {
         let _ = put_task(db, mut tx, task, [("cancelledRunId", run.copy_at("id") ?? .Null), ("completionDelivery", delivered_as("disposed"))])?
     }
-    stop_tree(db, mut tx, child, c.str_at("reason") ?? STOPPED_BY_AGENT, c.copy_at("stoppedBy") ?? .Null)?
+    let (reason, by) = (c.str_at("reason") ?? STOPPED_BY_AGENT, c.copy_at("stoppedBy") ?? J.Null)
+    halt(db, mut tx, child, .Some(reason.clone()), by)?
+    // What the user typed there waits for the user; what the parent asked for is cancelled with the task.
+    for w in waiting_runs(db, child)? { if !w.message.is_str("createdBy", "user") { drop_queued(db, mut tx, child, w.run)? } }
+    stop_below(db, mut tx, child, .Some(reason), by)?
 }
 
-/// Ends the tasks of a run that is stopped, and keeps their results from starting anything.
-fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+/// Keeps the results of a stopped run's tasks from starting anything. The tasks themselves go on.
+fn dispose_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let name = run.str_or("id", "")
     let given = records(db, "subagents", id, "run_id = ?2 AND origin = 'app_owned'", [.Text(name.clone())])?
     if given.len() == 0 { return }
@@ -322,7 +326,6 @@ fn stop_tasks(db: sqlite.Db, mut tx: Tx, id: str, run: J, by: J) needs { sqlite.
     for task in given {
         if delivery_of(task) is "acknowledged" | "delivered" | "disposed" { continue }
         let _ = put_task(db, mut tx, task, [("completionDelivery", delivered_as("disposed"))])?
-        if !is_task_over(task) { stop_tree(db, mut tx, task.str_or("childThreadId", ""), "Stopped with the run that delegated this task", by)? }
     }
 }
 
@@ -433,12 +436,15 @@ pub fn child_end(db: sqlite.Db, child: str) -> Option<J> needs { sqlite.Raw } fa
         SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status = 'queued' AND COALESCE(json_extract(payload_json, '$$.queueHeld'), 0) = 0
         UNION ALL SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ?1 AND origin = 'app_owned'
           AND (status IN ('pending', 'running', 'waiting') OR completion_delivery_state = 'pending')
-        """, [.Text(child.clone())])? { return .None }
+        """, [.Text(child.clone())])? || continued_soon(db, child)?.len() > 0 { return .None }
     let found = parsed_rows(db, """
         SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND status IN ('completed', 'failed', 'cancelled', 'interrupted', 'rolled_back')
         ORDER BY json_extract(payload_json, '$$.startedAt') IS NULL, completed_at DESC, ordinal DESC LIMIT 1
         """, [.Text(child.clone())])?
-    if found.len() == 0 { .None } else { .Some(found[0].clone()) }
+    if found.len() == 0 { return .None }
+    let last = found[0].str_or("id", "")
+    if await_answers(db, child)?.any({ r => r.is_str("id", last) }) { return .None }
+    .Some(found[0].clone())
 }
 
 /// What a run has to say: its last words, or why it has none. And the transcript row of the words.

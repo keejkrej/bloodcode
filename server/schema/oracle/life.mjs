@@ -2,6 +2,7 @@
 // opening old threads and searching, and every ten seconds it notes what the server uses.
 // usage: node life.mjs T3 HOME_DATABASE PORT SECONDS [THREADS_AT_ONCE [TURNS_PER_THREAD [SETTINGS]]] > samples.jsonl
 // HOME_DATABASE comes from `long.py FROM OUT 330`; the server works on a copy in a temporary folder.
+// PAUSE=SECONDS rests that long after each turn, and looks and measures once a minute.
 // The turns come from this file itself, which stands in for Codex and reaches no provider.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -15,6 +16,7 @@ if (process.argv[2] === "codex") await standIn();
 const [t3, database, port, seconds, wide = "8", length = "40", more = "{}"] = process.argv.slice(2);
 if (!seconds) { console.error("usage: node life.mjs T3 HOME_DATABASE PORT SECONDS [THREADS_AT_ONCE [TURNS_PER_THREAD [SETTINGS]]]"); process.exit(2); }
 
+const rest = Number(process.env.PAUSE ?? 0) * 1000;
 const place = makeRoot();
 const { root, repo, home } = place;
 execFileSync("git", ["-C", repo, "-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit", "-q", "--allow-empty", "-m", "first"]);
@@ -61,6 +63,7 @@ async function live(slot) {
       ended.clear();
       times.turn.push(performance.now() - from);
       turns += 1;
+      if (rest) await pause(Math.min(rest, Math.max(0, over - Date.now())));
     }
     seen.stop();
   }
@@ -73,7 +76,7 @@ async function look() {
     await timed("open", () => until(() => view.got.length > 0, 10000));
     view.stop();
     await timed("search", () => server.call("orchestration.searchThreads", { query: "gamma delta" }));
-    await pause(1000);
+    await pause(rest ? Math.min(60000, Math.max(0, over - Date.now())) : 1000);
   }
 }
 const middle = (list, part) => { const s = list.splice(0).sort((x, y) => x - y); return s.length ? Math.round(s[Math.min(s.length - 1, Math.floor(s.length * part))] * 10) / 10 : null; };
@@ -92,7 +95,7 @@ async function measure() {
       ...Object.fromEntries(Object.entries(times).flatMap(([k, v]) => { const all = [...v]; v.length = 0; return [[k, middle([...all], 0.5)], [`${k}95`, middle(all, 0.95)]]; })),
     }));
     if (Date.now() >= over) return;
-    await pause(Math.min(10000, Math.max(0, over - Date.now())));
+    await pause(Math.min(rest ? 60000 : 10000, Math.max(0, over - Date.now())));
   }
 }
 await Promise.all([look(), measure(), ...Array.from({ length: Number(wide) }, (_, i) => live(i))]);

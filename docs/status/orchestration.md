@@ -23,10 +23,13 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Tasks that run by themselves: all `scheduledTasks.*` calls, time zones and daylight saving, "run now", new thread, same thread or fresh session, queueing or joining a turn, gate commands, runs missed or cut short while the server was off | `schedules.mjs`: 120,000 questions about the next run in 15 time zones, 0 differ. `tasks.mjs` against both servers with a stand-in model: the same runs, prompts, threads, rows and receipts, also after a restart with 16 tasks that were due, late, missed or cut short. Differences are listed below. In the official web client's settings page I made a task from a template, ran it and changed it, on both servers. |
 | Threads that settle by themselves: after some days, when a linked pull request is done, delegated threads, and silent scheduled runs | `settles.mjs` ages 19 threads while the server is off: the same 11 settled at the same times. Silent scheduled runs have no check of their own. |
 | Thread groups: `thread.group.set`, new threads, forks | `settles.mjs groups`: 14 commands, the resulting threads and events are equal. |
-| Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Two servers starting at once: one upgrades, the other refuses. |
+| Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Going back: the real 6627, started on the copy ours keeps after ours had changed a thread, said the same as before (three homes, 57 answers), and no other file had changed. Two servers starting at once: one upgrades, the other refuses. |
 | Following a release: `server/schema/release/follow.mjs` shows new migrations, tables, calls and fields, and records a new version | Used for 6627 to 6701. |
 | Old history is cleared at the official pace: events older than a day, effects older than a week, what deleted threads left, free pages. With `deleteOldToolCalls` on and more than 1 GiB in use, also the finished tool calls and reasoning of threads left alone for 30 days (2 for delegated ones), and output from before a compaction | `tidy.mjs` runs the original's own code beside ours on made-up homes (nine seeds) and on a copy of a large real database: 0 rows differ, 64,492 deleted. The setting is read again during the work; missing, unreadable or turned off, nothing goes. An upgrade deletes nothing by itself. |
 | Going on after a run that was cut: `continuation` with `resumeRunId` | `continues.mjs` against 6701: 0 answers differ. |
+| Going on by itself after a restart (`continueThreadsAfterServerUpdate`, on unless turned off, also per project): a turn the restart cut, a thread that waited for background work, a message no provider took up, and delegated tasks with the thread that waits for them. Not: a turn someone stopped, a settled thread, one with an open question. Each cut run once, also when the server is killed again at once; after three crashes in a row it stays interrupted | `restarts.mjs` (ended, killed, killed twice, killed in a loop) and `restart-tasks.mjs` against 6701: 0 differences but the two below. |
+| Stop and `run.interrupt`: a person's Stop (`holdQueue`) also ends the tasks below, watches and the wait for a limit; an interrupt ends only the turn | The same scripts, and B4's `work.mjs`. |
+| `forceStopThread` | `force-stop.mjs`, with an agent that is suspended: 14 answers, 0 differences. |
 | Work that outlives its run: Stop ends it, a restart or a closed session names it in the next prompt | `background.mjs` against 6701, with a restart in between: equal answers, and the model was told the same. |
 | News of several checks of one watched pull request joins the message that waits (`approvalBatch`) | A unit test only. |
 | Going back and forth: 6627, ours, 6701, ours on one home, each time stopped in the middle of a turn, with queued messages, an open question and a task that came due | `switches.mjs`. At each stop the other server takes over a copy and is told the same: 96 answers and all prompts compared, 0 unexplained differences. The script names the four known ones. |
@@ -73,6 +76,12 @@ Speed: on the copy of a large real database an opening took 7 ms (worst 211 ms) 
 
 - Invalid input to a schedule is refused with a readable error; the original calls it a defect.
 - A schedule that cannot be read is left out of the list; the original then shows no list at all.
+- After a restart, a thread whose folder is gone is left alone, with a line in the log. The original
+  starts a run that fails, and tries again after 60 and 180 seconds.
+- A task's question waits as a message of its own in its parent. The original adds it to the running
+  turn, where a restart loses it.
+- An agent that does not answer a stop is ended after 10 seconds. Clients offer force stop only for one
+  that hangs longer, so they rarely show it. The answer is always `released`.
 
 Two servers never share a home: both refuse to start while the other holds `server-owner.sqlite`,
 also ours and the official one. A task's run is claimed in its row before the message goes out.
@@ -145,7 +154,7 @@ Settling:
 
 Other threads and runs:
 
-- Resending or continuing work by itself after a restart (`continueThreadsAfterServerUpdate`).
+- Going on by itself after a provider's process ended unexpectedly while the server ran.
 - Threads for a provider's own subagents. They appear only as items in the parent.
 - Goals, output schemas, guest messages, idle compaction, and feedback with an approval.
 - Files attached to answers, text copies of attachments, and removing attachments with their thread.
@@ -154,9 +163,9 @@ Other threads and runs:
 
 New in 6701 and not done here:
 
-- `thread.background-work.settle` as a call from a provider's session. Ours ends that work itself when
-  the session closes.
-- `forceStopThread` is not claimed. An agent that does not answer a stop is ended after 10 seconds.
+- The tool `t3_thread_force_stop`, which the original offers only to agents outside T3 Code.
+- `thread.background-work.settle` is no gap: no client sends it. The original's own provider sessions
+  do, and ours ends that work itself when the session closes.
 
 Reads:
 
@@ -200,7 +209,10 @@ These need a server on a fresh home, and compare best with a second, official on
 - `tidy.mjs`: clearing old history, with the driver and the original's code. It needs no server.
 - `continues.mjs`, `background.mjs`: going on after a cut run, and work that outlives its run.
 - `switches.mjs`: servers of three releases take turns on one home, about a minute. It starts them itself.
-- `life.mjs`: ten minutes of turns on a home that `long.py` made, with memory, log and times.
+- `restarts.mjs`, `restart-tasks.mjs`, `force-stop.mjs`: what goes on after a restart, the same with
+  delegated tasks, and an agent that hangs. They start both servers through `sides.mjs`.
+- `life.mjs`: minutes or hours of turns on a home that `long.py` made, with memory, log and times.
+  `PAUSE=30` makes it slow.
 - `web-client.mjs`: the official web client in headless Chrome.
 - `rewind-real.mjs`: two short turns and a question with a real provider. Only when needed.
 

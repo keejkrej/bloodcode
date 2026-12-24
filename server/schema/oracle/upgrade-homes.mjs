@@ -3,10 +3,13 @@
 // usage: node upgrade-homes.mjs OUR_T3 OFFICIAL_T3 WORK_DIR PORT HOME…
 // HOME is an isolated test home whose server is stopped, with nothing in it that would start work
 // by itself: no schedules, no waiting messages. PORT and the next three are used, home by home.
+// T3_BEFORE=PROGRAM, the release the homes come from, also goes back: it starts again on the copy that
+// ours kept beside the database, after work ours did, and must say what it said before.
 // `follow.mjs official VERSION` fetches OFFICIAL_T3; its folder also holds the web client ours serves.
 import { spawn, spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { bearer, connect } from "./client.mjs";
 
@@ -14,6 +17,8 @@ const [ours, official, workDir, firstPort, ...homes] = process.argv.slice(2);
 const work = resolve(workDir);
 if (work.includes("/.t3/userdata") || homes.some((h) => /\/\.t3\/?$/.test(resolve(h)))) throw new Error("refusing the live home");
 mkdirSync(work, { recursive: true });
+const older = process.env.T3_BEFORE;
+const isPlain = (f) => !/server-(owner|runtime)|\.sock$/.test(f) && (statSync(f).isFile() || statSync(f).isDirectory());
 const running = new Set();
 process.on("exit", () => running.forEach((child) => child.kill("SIGTERM")));
 
@@ -27,7 +32,7 @@ async function up(kind, home, port) {
   const folder = join(home, "empty");
   mkdirSync(folder, { recursive: true });
   const file = openSync(log, "w", 0o600);
-  const child = spawn(kind === "ours" ? ours : official, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser", folder], { env, stdio: ["ignore", file, file] });
+  const child = spawn({ ours, official, before: older }[kind], ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", home, "--no-browser", folder], { env, stdio: ["ignore", file, file] });
   running.add(child);
   const gone = new Promise((done) => child.on("exit", () => (running.delete(child), done())));
   const origin = `http://127.0.0.1:${port}`;
@@ -40,7 +45,7 @@ async function up(kind, home, port) {
 }
 
 /** All a client can read about the threads, without what differs from run to run. */
-async function told(server) {
+async function told(server, namesLog = true) {
   const client = await connect(server.origin, server.token);
   const get = async (path) => {
     const answer = await fetch(server.origin + path, { headers: { authorization: `Bearer ${server.token}`, "x-t3-orchestration-protocol": "2" } });
@@ -48,7 +53,7 @@ async function told(server) {
   };
   const out = {};
   const shell = await get("/api/orchestration/shell");
-  if (!/^[0-9a-f]{16}$/.test(shell.body.eventLogId)) throw new Error(`no name for the log: ${JSON.stringify(shell).slice(0, 300)}`);
+  if (namesLog && !/^[0-9a-f]{16}$/.test(shell.body.eventLogId)) throw new Error(`no name for the log: ${JSON.stringify(shell).slice(0, 300)}`);
   out.shell = shell;
   out.archived = await client.call("orchestration.getArchivedShellSnapshot", {});
   const all = [...shell.body.threads, ...(out.archived.value?.threads ?? [])].map((t) => t.id).sort();
@@ -79,6 +84,43 @@ const differences = (a, b, path = "", found = []) => {
   return found;
 };
 
+/** Every file of the server's folder but the database, its copies and the logs, by content. */
+function filesIn(dir) {
+  const files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).map((e) => relative(dir, join(e.parentPath, e.name)));
+  return Object.fromEntries(files.filter((f) => !/^statev2|^logs\/|^server-(owner|runtime)/.test(f)).sort().map((f) => [f, createHash("sha256").update(readFileSync(join(dir, f))).digest("hex")]));
+}
+
+/** What the older release says before ours was there, and after ours was there and the copy is back. */
+async function goBack(home, port) {
+  const state = join(home, "userdata");
+  const during = async (kind, work) => {
+    const server = await up(kind, home, port);
+    try {
+      return await work(server);
+    } finally {
+      await server.stop();
+      rmSync(`${home}.${kind}.bearer`, { force: true });
+    }
+  };
+  const first = await during("before", (server) => told(server, false));
+  const files = filesIn(state);
+  await during("ours", async (server) => {
+    const client = await connect(server.origin, server.token);
+    const [thread] = first.shell.body.threads;
+    const sent = await client.call("orchestration.dispatchCommand", { type: "thread.metadata.update", commandId: "going-back", threadId: thread.id, title: "Renamed by ours" });
+    if (sent._tag !== "Success") throw new Error(`ours did not rename: ${JSON.stringify(sent).slice(0, 300)}`);
+    client.close();
+  });
+  const changed = Object.entries(filesIn(state)).filter(([f, hash]) => files[f] !== hash).map(([f]) => f);
+  const lost = Object.keys(files).filter((f) => !existsSync(join(state, f)));
+  // As `server/schema/release/README.md` tells the user.
+  mkdirSync(join(home, "aside"));
+  for (const end of ["", "-wal", "-shm"]) if (existsSync(join(state, `statev2.sqlite${end}`))) renameSync(join(state, `statev2.sqlite${end}`), join(home, "aside", `statev2.sqlite${end}`));
+  const copy = readdirSync(state).find((f) => /migration-\d+\.backup\.sqlite$/.test(f));
+  cpSync(join(state, copy), join(state, "statev2.sqlite"));
+  return { first, again: await during("before", (server) => told(server, false)), changed, lost };
+}
+
 let bad = 0;
 async function check(home, at) {
   const name = basename(home);
@@ -96,15 +138,15 @@ async function check(home, at) {
   for (const kind of ["ours", "official"]) {
     both[kind] = join(work, `${name}.${kind}`);
     rmSync(both[kind], { recursive: true, force: true });
-    cpSync(home, both[kind], { recursive: true, filter: (f) => !/server-(owner|runtime)|\.sock$/.test(f) && (statSync(f).isFile() || statSync(f).isDirectory()) });
+    cpSync(home, both[kind], { recursive: true, filter: isPlain });
   }
-  // A command that only reads must leave an old home as it is.
+  // Any other command refuses an old home and leaves it as it is.
   const db = join(both.ours, "userdata/statev2.sqlite");
   const before = [readFileSync(db), existsSync(`${db}-wal`) ? readFileSync(`${db}-wal`) : ""].map(String).join();
-  const refused = spawnSync(ours, ["project", "list", "--base-dir", both.ours], { encoding: "utf8", env: { ...process.env, T3CODE_HOME: both.ours } });
+  const refused = spawnSync(ours, ["auth", "session", "list", "--base-dir", both.ours], { encoding: "utf8", env: { ...process.env, T3CODE_HOME: both.ours } });
   const same = [readFileSync(db), existsSync(`${db}-wal`) ? readFileSync(`${db}-wal`) : ""].map(String).join() === before;
-  lines.push(`a command that only reads: exit ${refused.status}, the database ${same ? "unchanged" : "CHANGED"}`);
-  if (!same) bad++;
+  lines.push(`another command: exit ${refused.status}, the database ${same ? "unchanged" : "CHANGED"}`);
+  if (!same || refused.status !== 76) bad++;
 
   const [a, b] = await Promise.all([one("ours", both.ours, at), one("official", both.official, at + 1)]);
   lines.push(`copies beside ours: ${readdirSync(join(both.ours, "userdata")).filter((f) => f.includes("migration-")).join(", ")}`);
@@ -113,6 +155,16 @@ async function check(home, at) {
     const found = differences(x, y);
     bad += found.length;
     lines.push(`${what}: ${Object.keys(x).length} answers, ${found.length} differences`, ...found.slice(0, 12).map((l) => `  ${l}`));
+  }
+  if (older) {
+    const copy = join(work, `${name}.back`);
+    rmSync(copy, { recursive: true, force: true });
+    cpSync(home, copy, { recursive: true, filter: isPlain });
+    const { first, again, changed, lost } = await goBack(copy, at);
+    const found = differences(first, again);
+    bad += found.length + lost.length;
+    lines.push(`going back: ${Object.keys(first).length} answers, ${found.length} differences`, ...found.slice(0, 12).map((l) => `  ${l}`));
+    lines.push(`other files ours changed or made: ${changed.join(", ") || "none"}; removed: ${lost.join(", ") || "none"}`);
   }
   console.log(`== ${name}\n${lines.join("\n")}`);
 }
