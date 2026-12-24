@@ -1,0 +1,171 @@
+/// Machines: how they prove who they are, join and take their place.
+namespace relay.hub
+
+/// No letters or digits that look alike.
+const CODE_LETTERS: str = "23456789ABCDEFGHJKMNPQRSTVWXYZ"
+const CODE_LENGTH: u64 = 8
+
+fn new_code() -> str needs { std.sys.Random } {
+    let out = std.bytes.Bytes.new()
+    let letters = std.bytes.of_str(CODE_LETTERS)
+    while out.len() < CODE_LENGTH {
+        let bytes: Vec<u8> = std.sys.Random.bytes(16) ?? []
+        assert bytes.len() == 16
+        // 240 is a multiple of 30, so every letter is as likely as the others.
+        for c in bytes { if c < 240 && out.len() < CODE_LENGTH { out.push_byte(letters[c.to_u64() % letters.len()]) } }
+    }
+    out.into_str_lossy()
+}
+
+/// A code as the owner may have typed it.
+pub fn tidy_code(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(std.text.ascii_upper_str(s)) { if c != ' ' && c != '-' && out.len() < 20 { out.push_byte(c) } }
+    out.into_str_lossy()
+}
+
+pub fn shown_code(code: str) -> str { if code.len() == CODE_LENGTH { "${code[0..4]}-${code[4..8]}" } else { code.clone() } }
+
+/// Accepts a machine's connection, still without knowing who it is.
+fn Hub.greet(mut h: Hub, i: u64, r: relay.Request) {
+    let strangers: u64 = 0
+    for c in h.conns { if c.role == .Machine && c.peer.step != .Ready { strangers += 1 } }
+    let accept = http.websocket_accept_key(relay.field(r.fields, "sec-websocket-key") ?? "")
+    if accept == "" || relay.field(r.fields, "sec-websocket-version") != .Some("13") { h.answer(i, plain(400, "This is not a WebSocket request.")); return }
+    if strangers >= MAX_STRANGERS { h.answer(i, plain(503, "Too many machines are connecting.")); return }
+    let now = h.now
+    h.conns[i].role = .Machine
+    h.conns[i].until_ms = now + PROOF_MS
+    h.conns[i].tunnel = relay.Tunnel.accepted(now)
+    relay.write_reply(mut h.conns[i].tunnel.out.bytes, relay.Reply { status: 101, upgrade: true, fields: [relay.Field { name: "sec-websocket-accept", value: accept }] }, false)
+}
+
+fn Hub.refuse(mut h: Hub, m: u64, why: relay.Refusal) {
+    h.conns[m].tunnel.say(.Refused { why })
+    h.conns[m].tunnel.close()
+    h.conns[m].until_ms = h.now + LEAVE_MS
+}
+
+fn Hub.heard(mut h: Hub, mut b: Book, m: u64, word: relay.Word) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let step = h.conns[m].peer.step
+    match word {
+        .Hello { version, key, nonce, wants, name, system } if step == .Hello => {
+            if version != relay.PROTOCOL { h.refuse(m, .Version); return }
+            if relay.key_of(key) is .None || nonce.len() != 64 { h.refuse(m, .Proof); return }
+            let mine = relay.random_hex(32)
+            let about = relay.transcript(key, nonce, h.key, mine)
+            let signature = relay.sign(b.seed, relay.BY_RELAY, about, "")
+            h.conns[m].peer = Peer { step: .Proof, key: key.clone(), about, wants, name: relay.tidy(name, 60), system: relay.tidy(system, 60) }
+            h.conns[m].tunnel.say(.Challenge { key: h.key.clone(), nonce: mine, signature })
+        }
+        .Proof { signature } if step == .Proof => {
+            if !relay.is_signed(h.conns[m].peer.key, relay.BY_MACHINE, h.conns[m].peer.about, "", signature) { h.refuse(m, .Proof); return }
+            if b.machine(h.conns[m].peer.key) is .Some(k) { h.ready(mut b, m, k); return }
+            if h.conns[m].peer.wants != .Link { h.refuse(m, .Unknown); return }
+            if b.machines.len() >= MAX_MACHINES { h.refuse(m, .Crowded); return }
+            let code = new_code()
+            h.conns[m].peer.code = code.clone()
+            h.conns[m].peer.step = .Linking
+            h.conns[m].until_ms = h.now + LINK_MS
+            h.conns[m].tunnel.say(.Linking { code: shown_code(code), page: "${h.settings.origin()}${h.settings.base()}/link", seconds: (LINK_MS / 1000).to_u64() })
+        }
+        .Answer { number, value, problem } if step == .Ready => h.answered(mut b, m, number, value, problem)
+        .Report { server } if step == .Ready => {
+            h.conns[m].peer.server = relay.tidy(server, 40)
+            if b.machine(h.conns[m].peer.key) is .Some(k) && b.machines[k].server != h.conns[m].peer.server {
+                b.machines[k].server = h.conns[m].peer.server.clone()
+                b.save(k)
+            }
+        }
+        _ => { h.conns[m].gone = true }
+    }
+}
+
+/// Gives a proven machine its place. The newest connection wins, because an old one may hang after
+/// a machine slept; one that was replaced asks more politely, so that two copies do not fight.
+fn Hub.ready(mut h: Hub, mut b: Book, m: u64, k: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let key = h.conns[m].peer.key.clone()
+    if h.online(key) is .Some(old) {
+        if h.conns[m].peer.wants == .Return { h.refuse(m, .Taken); return }
+        h.refuse(old, .Replaced)
+        h.lose(old)
+    }
+    h.conns[m].peer.step = .Ready
+    h.conns[m].peer.code = ""
+    h.conns[m].until_ms = 0
+    b.machines[k].seen_ms = h.now
+    if !h.conns[m].peer.system.is_empty() { b.machines[k].system = h.conns[m].peer.system.clone() }
+    b.save(k)
+    h.conns[m].tunnel.say(.Welcome { origin: h.settings.origin_of(b.machines[k].label) })
+    // Visitors who came while it was away.
+    let host = h.settings.host_of(b.machines[k].label)
+    for i in 0..h.conns.len() {
+        let waits = h.conns[i].role == .Held && match h.conns[i].request { .Some(r) => r.host == host, .None => false }
+        if waits { h.connect(i, m) }
+    }
+}
+
+/// Ends what a machine's connection served.
+fn Hub.lose(mut h: Hub, m: u64) {
+    let id = h.conns[m].id
+    for i in 0..h.conns.len() {
+        if h.conns[i].role != .Through || h.conns[i].via != id { continue }
+        let before = !h.conns[i].answered
+        h.conns[i].via = 0
+        h.leave(i, relay.RESET_GONE)
+        if before { h.answer(i, plain(502, "The computer behind this address went away.")) } else { h.conns[i].gone = true }
+    }
+}
+
+fn Hub.machine_left(mut h: Hub, mut b: Book, m: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    h.lose(m)
+    if h.conns[m].peer.step != .Ready { return }
+    if b.machine(h.conns[m].peer.key) is .Some(k) { b.machines[k].seen_ms = h.now; b.save(k) }
+    for a in h.asks { if a.machine == h.conns[m].peer.key && h.find(a.conn) is .Some(i) { h.answer(i, Page { status: 502, body: message("The machine went away", "It left before it could answer. Try again in a moment.", h.settings.base()) }) } }
+    h.asks = h.asks.filter { a => a.machine != h.conns[m].peer.key }
+}
+
+/// Puts a question to a machine for the dashboard. The visitor waits for the answer.
+fn Hub.ask(mut h: Hub, b: Book, i: u64, k: u64, session: str, purpose: Purpose, task: relay.Task) {
+    let m = h.online(b.machines[k].key) ?? { h.answer(i, Page { status: 503, body: message("The machine is not connected", "It may be asleep, switched off or without a network.", h.settings.base()) }); return }
+    h.conns[m].peer.asked += 1
+    let number = h.conns[m].peer.asked
+    let signature = relay.sign(b.seed, relay.BY_RELAY, h.conns[m].peer.about, relay.ask_text(number, task))
+    h.conns[m].tunnel.say(.Ask { number, task: task.clone(), signature })
+    h.conns[i].role = .Awaiting
+    h.conns[i].until_ms = h.now + ASK_MS + 1000
+    h.asks.push(Asked { conn: h.conns[i].id, machine: b.machines[k].key.clone(), number, purpose, until_ms: h.now + ASK_MS, session: session.clone() })
+}
+
+fn Hub.answered(mut h: Hub, mut b: Book, m: u64, number: u64, value: str, problem: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let key = h.conns[m].peer.key.clone()
+    let at = h.asks.find_index(|a| a.machine == key && a.number == number) ?? return
+    let a = h.asks.try_remove(at) ?? return
+    let i = h.find(a.conn) ?? return
+    let k = b.machine(key) ?? return
+    let base = h.settings.base()
+    if problem != "" { h.answer(i, Page { status: 502, body: message("${b.machines[k].title} said no", relay.tidy(problem, 300), base) }); return }
+    let origin = h.settings.origin_of(b.machines[k].label)
+    match a.purpose {
+        .Open | .Phone => {
+            if !is_credential(value) { h.answer(i, Page { status: 502, body: message("The machine sent something odd", "Its answer was no pairing code.", base) }); return }
+            let url = "$origin/pair#token=$value"
+            if a.purpose == .Phone { h.answer(i, Page { body: phone_page(base, b.machines[k].title, url, app_link(url)) }); return }
+            if b.sessions.find_index(|s| s.hash == a.session) is .Some(s) { b.opened(s, b.machines[k].label) }
+            h.answer(i, redirect(url))
+        }
+        .Devices | .SignOut => h.answer(i, Page { body: message("Devices", value, base) })
+    }
+}
+
+/// Pairing codes are short and plain. Anything else must not get into an address.
+fn is_credential(s: str) -> bool {
+    for c in std.bytes.of_str(s) { if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' || c == '_') { return false } }
+    s.len() >= 6 && s.len() <= 200
+}
+
+fn app_link(url: str) -> str {
+    let out = "t3code://pair?pairingUrl="
+    std.enc.push_percent(mut out, url, .Form)
+    out
+}

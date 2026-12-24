@@ -1,0 +1,188 @@
+/// What the relay remembers: its owner, machines, sign-ins and what happened. Everything is held
+/// in memory and written through to one SQLite file. No tokens of a machine and no traffic.
+namespace relay.hub
+
+pub struct Machine {
+    /// Its public key, which is its identity.
+    pub key: str
+    /// Its host name's first part. It never changes, so saved addresses stay good.
+    pub label: str
+    pub title: str
+    pub system: str
+    pub server: str = ""
+    pub added_ms: i64
+    pub seen_ms: i64
+}
+
+/// A browser signed in to the dashboard. Only the hash of its cookie is kept.
+pub struct Session { pub hash: str, pub made_ms: i64, pub agent: str, pub opened: Vec<str> = [] }
+
+@derive(Eq, Show)
+pub struct Happened { pub at_ms: i64, pub what: str }
+
+pub linear struct Book {
+    db: bsqlite.Database
+    pub owner: Option<str>
+    pub machines: Vec<Machine>
+    pub sessions: Vec<Session>
+    pub log: Vec<Happened>
+    /// The relay's own signing key.
+    pub seed: [u8; 32]
+}
+
+struct Read { owner: Option<str>, machines: Vec<Machine>, sessions: Vec<Session>, log: Vec<Happened>, seed: [u8; 32] }
+
+pub const SESSION_MS: i64 = 2_592_000_000
+const MAX_SESSIONS: u64 = 50
+pub const MAX_MACHINES: u64 = 100
+const MAX_LOG: u64 = 200
+
+const SCHEMA: [str; 4] = [
+    "CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS machines (key TEXT PRIMARY KEY, label TEXT NOT NULL UNIQUE, title TEXT NOT NULL, system TEXT NOT NULL, server TEXT NOT NULL, added_ms INTEGER NOT NULL, seen_ms INTEGER NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS sessions (hash TEXT PRIMARY KEY, made_ms INTEGER NOT NULL, agent TEXT NOT NULL, opened TEXT NOT NULL)"
+    "CREATE TABLE IF NOT EXISTS log (id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, what TEXT NOT NULL)"
+]
+
+fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+fn cell_text(rows: bsqlite.RowSet, r: u64, c: u64) -> str {
+    match rows.cell(r, c) { .Some(v) => (v.as_str() ?? "").clone(), .None => "" }
+}
+fn cell_int(rows: bsqlite.RowSet, r: u64, c: u64) -> i64 {
+    match rows.cell(r, c) { .Some(v) => v.as_i64() ?? 0, .None => 0 }
+}
+
+pub fn hash_of(secret: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(secret))) }
+
+pub fn Book.open(folder: str, now: i64) -> Book needs { std.sys.Fs, std.sys.Random } fails { relay.Trouble } {
+    let path = std.path.join(folder, "relay.db")
+    let db = bsqlite.Database.open_rw(path) catch { e => fail relay.Trouble { message: "Cannot open $path: $e" } }
+    let started: Result<Read, bsqlite.Error> = try {
+        for sql in SCHEMA { let _ = db.exec(sql)? }
+        let facts = db.query("SELECT name, value FROM facts")?
+        let owner: Option<str> = .None
+        let seed: Option<[u8; 32]> = .None
+        for r in 0..facts.len() {
+            match cell_text(facts, r, 0) {
+                "owner" => { owner = .Some(cell_text(facts, r, 1)) }
+                "seed" => { seed = relay.key_of(cell_text(facts, r, 1)) }
+                _ => ()
+            }
+        }
+        if seed is .None {
+            let made = relay.random_hex(32)
+            let _ = db.exec_params("INSERT OR REPLACE INTO facts (name, value) VALUES ('seed', ?)", [text(made)])?
+            seed = relay.key_of(made)
+        }
+        let machines: Vec<Machine> = []
+        let found = db.query("SELECT key, label, title, system, server, added_ms, seen_ms FROM machines ORDER BY added_ms")?
+        for r in 0..found.len() {
+            machines.push(Machine { key: cell_text(found, r, 0), label: cell_text(found, r, 1), title: cell_text(found, r, 2), system: cell_text(found, r, 3), server: cell_text(found, r, 4), added_ms: cell_int(found, r, 5), seen_ms: cell_int(found, r, 6) })
+        }
+        let sessions: Vec<Session> = []
+        let known = db.query("SELECT hash, made_ms, agent, opened FROM sessions ORDER BY made_ms")?
+        for r in 0..known.len() {
+            let opened: Vec<str> = []
+            for label in std.text.split(cell_text(known, r, 3), " ") { if !label.is_empty() { opened.push(label.clone()) } }
+            sessions.push(Session { hash: cell_text(known, r, 0), made_ms: cell_int(known, r, 1), agent: cell_text(known, r, 2), opened })
+        }
+        let log: Vec<Happened> = []
+        let past = db.query("SELECT at_ms, what FROM (SELECT id, at_ms, what FROM log ORDER BY id DESC LIMIT 200) ORDER BY id")?
+        for r in 0..past.len() { log.push(Happened { at_ms: cell_int(past, r, 0), what: cell_text(past, r, 1) }) }
+        Read { owner, machines, sessions, log, seed: seed ?? [0; 32] }
+    }
+    match move started {
+        .Err(e) => { bsqlite.Database.close(move db); fail relay.Trouble { message: "Cannot read $path: $e" } }
+        .Ok(r) => {
+            let Read { owner, machines, sessions, log, seed } = move r
+            let book = Book { db: move db, owner: move owner, machines: move machines, sessions: move sessions, log: move log, seed }
+            book.expire(now)
+            move book
+        }
+    }
+}
+
+pub fn Book.close(move b: Book) needs { std.sys.Fs } {
+    let Book { db, .. } = move b
+    bsqlite.Database.close(move db)
+}
+
+/// Writes one change. A full disk must not stop traffic, so a failure is only told.
+fn Book.write(mut b: Book, sql: str, params: Vec<bsqlite.OwnedVal>) needs { std.sys.Fs, std.sys.Stdio } {
+    let done: Result<i64, bsqlite.Error> = try b.db.exec_params(sql, params.view_of())
+    if done is .Err(e) { std.sys.Stdio.eprintln("The relay cannot save its state: $e") }
+}
+
+pub fn Book.happened(mut b: Book, what: str, now: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    b.log.push(Happened { at_ms: now, what: what.clone() })
+    if b.log.len() > MAX_LOG { let _ = b.log.try_remove(0) }
+    b.write("INSERT INTO log (at_ms, what) VALUES (?, ?)", [bsqlite.OwnedVal.Int(now), text(what)])
+    b.write("DELETE FROM log WHERE id <= (SELECT MAX(id) FROM log) - ?", [bsqlite.OwnedVal.Int(MAX_LOG.to_i64())])
+}
+
+pub fn Book.own(mut b: Book, who: str) needs { std.sys.Fs, std.sys.Stdio } {
+    b.owner = .Some(who.clone())
+    b.write("INSERT OR REPLACE INTO facts (name, value) VALUES ('owner', ?)", [text(who)])
+}
+
+pub fn Book.machine(b: Book, key: str) -> Option<u64> { b.machines.find_index(|m| m.key == key) }
+pub fn Book.labelled(b: Book, label: str) -> Option<u64> { b.machines.find_index(|m| m.label == label) }
+
+/// The part of a host name for a new machine: its own name, and enough chance to be unique.
+pub fn label_for(name: str, chance: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in std.bytes.of_str(std.text.ascii_lower_str(name)) {
+        if out.len() >= 20 { break }
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { out.push_byte(c) }
+        else if !out.is_empty() && out.byte(out.len() - 1) != '-' { out.push_byte('-') }
+    }
+    while !out.is_empty() && out.byte(out.len() - 1) == '-' { out.truncate(out.len() - 1) }
+    let plain = out.into_str_lossy()
+    "${if plain.is_empty() { "machine" } else { plain }}-${chance}"
+}
+
+pub fn Book.add(mut b: Book, m: Machine) needs { std.sys.Fs, std.sys.Stdio } {
+    b.write("INSERT OR REPLACE INTO machines (key, label, title, system, server, added_ms, seen_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [text(m.key), text(m.label), text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.added_ms), bsqlite.OwnedVal.Int(m.seen_ms)])
+    b.machines.push(m.clone())
+}
+
+/// Saves what changed about a machine.
+pub fn Book.save(mut b: Book, i: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let m = b.machines[i].clone()
+    b.write("UPDATE machines SET title = ?, system = ?, server = ?, seen_ms = ? WHERE key = ?", [text(m.title), text(m.system), text(m.server), bsqlite.OwnedVal.Int(m.seen_ms), text(m.key)])
+}
+
+pub fn Book.drop(mut b: Book, i: u64) needs { std.sys.Fs, std.sys.Stdio } {
+    let m = b.machines.try_remove(i) ?? return
+    b.write("DELETE FROM machines WHERE key = ?", [text(m.key)])
+}
+
+/// Signs a browser in and returns the value of its cookie.
+pub fn Book.sign_in(mut b: Book, agent: str, now: i64) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    let secret = relay.random_hex(32)
+    let s = Session { hash: hash_of(secret), made_ms: now, agent: relay.tidy(agent, 60) }
+    if b.sessions.len() >= MAX_SESSIONS { b.sign_out(b.sessions[0].hash.clone()) }
+    b.write("INSERT INTO sessions (hash, made_ms, agent, opened) VALUES (?, ?, ?, '')", [text(s.hash), bsqlite.OwnedVal.Int(now), text(s.agent)])
+    b.sessions.push(s)
+    secret
+}
+
+pub fn Book.session(b: Book, secret: str, now: i64) -> Option<u64> {
+    if secret.len() != 64 { return .None }
+    let hash = hash_of(secret)
+    b.sessions.find_index(|s| s.hash == hash && s.made_ms + SESSION_MS > now)
+}
+
+pub fn Book.opened(mut b: Book, session: u64, label: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.sessions[session].opened.contains(label) { return }
+    b.sessions[session].opened.push(label.clone())
+    b.write("UPDATE sessions SET opened = ? WHERE hash = ?", [text(std.text.join(b.sessions[session].opened, " ")), text(b.sessions[session].hash)])
+}
+
+pub fn Book.sign_out(mut b: Book, hash: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if b.sessions.find_index(|s| s.hash == hash) is .Some(i) { let _ = b.sessions.try_remove(i) }
+    b.write("DELETE FROM sessions WHERE hash = ?", [text(hash)])
+}
+
+fn Book.expire(mut b: Book, now: i64) { b.sessions = b.sessions.filter { s => s.made_ms + SESSION_MS > now } }

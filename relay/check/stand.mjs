@@ -1,0 +1,177 @@
+// What the relay's checks share: a stand-in for Railway's sign-in service, the programs under
+// test, and visitors who behave like browsers. Everything stays on 127.0.0.1.
+import { spawn } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
+
+export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+export async function until(test, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await pause(25)) {
+    const got = await test();
+    if (got) return got;
+  }
+  return undefined;
+}
+
+let failures = 0;
+export function check(what, ok, seen) {
+  if (!ok) failures += 1;
+  console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${String(typeof seen === "string" ? seen : JSON.stringify(seen)).slice(0, 2500)}`}`);
+  return ok;
+}
+
+export const freePort = () => new Promise((done) => { const s = net.createServer().listen(0, "127.0.0.1", () => { const { port } = s.address(); s.close(() => done(port)); }); });
+
+const children = new Set();
+const cleanups = [];
+export const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "relay-check-")));
+process.once("exit", () => { for (const c of children) c.kill("SIGKILL"); fs.rmSync(root, { recursive: true, force: true }); });
+for (const s of ["SIGINT", "SIGTERM"]) process.once(s, () => process.exit(1));
+
+/** Stops everything this check started, and ends. */
+export async function finish() {
+  for (const f of cleanups) f();
+  await Promise.all([...children].map((c) => stop(c)));
+  console.log(failures ? `${failures} failed` : "all passed");
+  process.exit(failures ? 1 : 0);
+}
+export async function stop(child, signal = "SIGTERM") {
+  if (child.exitCode !== null || child.signalCode) return children.delete(child);
+  const gone = new Promise((done) => child.once("exit", done));
+  child.kill(signal);
+  await Promise.race([gone, pause(8000).then(() => child.kill("SIGKILL"))]);
+  children.delete(child);
+}
+
+/** Runs a program with only the environment given, so nothing of the user's leaks in. */
+export function start(program, args, env = {}) {
+  const base = Object.fromEntries(["PATH", "USER", "LANG", "TMPDIR"].filter((n) => process.env[n]).map((n) => [n, process.env[n]]));
+  const child = spawn(program, args, { cwd: root, env: { ...base, HOME: path.join(root, "nobody"), DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false", ...env }, stdio: ["ignore", "pipe", "pipe"] });
+  child.said = "";
+  child.stdout.on("data", (d) => (child.said += d));
+  child.stderr.on("data", (d) => (child.said += d));
+  children.add(child);
+  return child;
+}
+
+/** Stands in for Railway's sign-in service, and is as strict as its documentation says. */
+export async function signInService() {
+  const port = await freePort();
+  const app = { id: "rlwy_app", secret: "s3cret:/+ value", person: "person-1", codes: new Map(), tokens: new Map(), asked: [] };
+  app.url = `http://127.0.0.1:${port}/oauth`;
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, app.url);
+    let body = "";
+    for await (const part of req) body += part;
+    const json = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (url.pathname === "/oauth/auth") {
+      const q = url.searchParams;
+      app.asked.push(q);
+      if (q.get("client_id") !== app.id || q.get("response_type") !== "code" || q.get("code_challenge_method") !== "S256") return json(400, { error: "invalid_request" });
+      const code = crypto.randomBytes(12).toString("hex");
+      app.codes.set(code, { challenge: q.get("code_challenge"), back: q.get("redirect_uri"), person: app.person });
+      res.writeHead(302, { location: `${q.get("redirect_uri")}?code=${code}&state=${q.get("state")}&iss=${encodeURIComponent(app.url)}` });
+      return res.end();
+    }
+    if (url.pathname === "/oauth/token") {
+      const [id, secret] = Buffer.from((req.headers.authorization ?? "").replace("Basic ", ""), "base64").toString().split(":").map((x) => decodeURIComponent(x.replaceAll("+", " ")));
+      const q = new URLSearchParams(body);
+      const known = app.codes.get(q.get("code"));
+      app.codes.delete(q.get("code"));
+      const challenge = crypto.createHash("sha256").update(q.get("code_verifier") ?? "").digest("base64url");
+      if (id !== app.id || secret !== app.secret) return json(401, { error: "invalid_client" });
+      if (!known || known.back !== q.get("redirect_uri") || known.challenge !== challenge || q.get("grant_type") !== "authorization_code") return json(400, { error: "invalid_grant" });
+      const token = crypto.randomBytes(12).toString("hex");
+      app.tokens.set(token, known.person);
+      return json(200, { access_token: token, token_type: "Bearer", expires_in: 3600, id_token: "x.y.z", scope: "openid" });
+    }
+    if (url.pathname === "/oauth/me") {
+      const person = app.tokens.get((req.headers.authorization ?? "").replace("Bearer ", ""));
+      return person ? json(200, { sub: person, email: "someone@example.com", name: null }) : json(401, { error: "invalid_token" });
+    }
+    json(404, {});
+  }).listen(port, "127.0.0.1");
+  cleanups.push(() => server.close());
+  return app;
+}
+
+/** One request with full control over its head. `host` decides what the relay sees. */
+export function request(port, { method = "GET", host, path: where = "/", headers = {}, body, agent } = {}) {
+  return new Promise((done, failed) => {
+    const req = http.request({ host: "127.0.0.1", port, method, path: where, agent, headers: { host, ...headers, ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) } }, (res) => {
+      const parts = [];
+      res.on("data", (p) => parts.push(p));
+      res.on("end", () => done({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString() }));
+      res.on("error", failed);
+    });
+    req.on("error", failed);
+    req.end(body);
+  });
+}
+
+/** Keeps cookies by host name and follows redirects, as a browser does. */
+export class Browser {
+  constructor(address) { this.address = address; this.jar = new Map(); }
+  cookies(host) { return [...(this.jar.get(host) ?? new Map())].map(([n, v]) => `${n}=${v}`).join("; "); }
+  /** Opens a URL; with `form`, sends it as the page `from` would. */
+  async open(to, { form, from, headers = {}, follow = true } = {}) {
+    for (let hops = 0; ; hops += 1) {
+      const url = new URL(to);
+      const cookie = this.cookies(url.host);
+      const body = form && new URLSearchParams(form).toString();
+      const res = await request(url.port, {
+        method: form ? "POST" : "GET", host: url.host, path: url.pathname + url.search, body,
+        headers: { accept: "text/html", "user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/143 Safari/537.36", ...(this.address && { "x-forwarded-for": this.address }), ...(cookie && { cookie }), ...(form && { "content-type": "application/x-www-form-urlencoded", origin: from ?? url.origin }), ...headers },
+      });
+      for (const line of res.headers["set-cookie"] ?? []) {
+        const [pair, ...rest] = line.split(";");
+        const [name, value] = [pair.slice(0, pair.indexOf("=")), pair.slice(pair.indexOf("=") + 1)];
+        if (!this.jar.has(url.host)) this.jar.set(url.host, new Map());
+        if (rest.some((r) => r.trim().toLowerCase() === "max-age=0")) this.jar.get(url.host).delete(name); else this.jar.get(url.host).set(name, value);
+      }
+      if (!follow || !(res.status >= 301 && res.status <= 303) || !res.headers.location || hops > 8) return { ...res, url: to };
+      to = new URL(res.headers.location, url).href;
+      form = undefined;
+    }
+  }
+}
+
+/** Starts a relay with a fresh state folder, or an earlier one. */
+export async function relay(program, app, { port, data = fs.mkdtempSync(path.join(root, "data-")), env = {}, shared = false } = {}) {
+  port ??= await freePort();
+  const domain = `connect.localhost:${port}`;
+  const child = start(program, ["serve"], {
+    PORT: String(port), RELAY_DATA: data, RELAY_SIGNIN_URL: app.url, RELAY_SIGNIN_ID: app.id, RELAY_SIGNIN_SECRET: app.secret, RELAY_SETUP_CODE: "setup-code-of-this-check",
+    RELAY_ADDRESS_HEADER: "x-forwarded-for", ...(shared ? { RAILWAY_PUBLIC_DOMAIN: domain } : { RELAY_DOMAIN: domain }), ...env,
+  });
+  const up = await until(() => request(port, { host: "healthcheck.railway.app", path: "/-relay/health" }).then((r) => r.status === 200, () => child.exitCode !== null));
+  if (!up || child.exitCode !== null) throw new Error(`the relay did not start: ${child.said}`);
+  return { child, port, data, domain, origin: `http://${domain}` };
+}
+
+export const SETUP = "setup-code-of-this-check";
+
+/** Signs a browser in as the owner, with the setup code the first time. */
+export async function signIn(browser, r) {
+  let page = await browser.open(`${r.origin}/signin`);
+  if (page.body.includes("Setup code")) page = await browser.open(`${r.origin}/setup`, { form: { code: SETUP } });
+  return page;
+}
+
+/** Starts a connector and returns it with the code it shows. */
+export async function link(program, r, home, { base, name, t3 } = {}) {
+  const child = start(program, ["link", r.origin, "--home", home, ...(base ? ["--base-dir", base] : []), ...(name ? ["--name", name] : []), ...(t3 ? ["--t3", t3] : [])]);
+  const code = await until(() => child.said.match(/enter the code\s+(\S+)/)?.[1]);
+  if (!code) throw new Error(`the connector showed no code: ${child.said}`);
+  return { child, code, home };
+}
+export async function approve(browser, r, code, answer = "yes") {
+  const seen = await browser.open(`${r.origin}/link`, { form: { code } });
+  const done = await browser.open(`${r.origin}/link/answer`, { form: { code, answer } });
+  return { seen, done };
+}
+export const online = (connector) => until(() => connector.child.said.match(/Online at (\S+)/)?.[1]);
