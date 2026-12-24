@@ -25,6 +25,11 @@ function checkSource(db, oldRepo, turns) {
   assert.equal(count(prefix + "runs WHERE status NOT IN ('completed','cancelled','interrupted','failed') OR provider_instance_id IS NOT 'claudeAgent'"), 0);
   assert.equal(count(prefix + "provider_threads WHERE status NOT IN ('idle','closed') OR provider_instance_id IS NOT 'claudeAgent' OR json_array_length(payload_json,'$.pendingBackgroundTasks')>0"), 0);
   assert.equal(count(prefix + "subagents WHERE status <> 'completed'"), 0);
+  // A completed task can still start a new turn on server startup. Check
+  // both representations, even if the projected column and JSON disagree.
+  assert.equal(count(prefix + `subagents WHERE completion_delivery_state IN ('pending','claimed')
+    OR json_extract(payload_json,'$.completionDelivery.state') IN ('pending','claimed')`), 0, "unfinished delegated delivery");
+  assert.equal(count(prefix + "runs WHERE json_extract(payload_json,'$.delegatedCompletion.delivery') IS NOT NULL"), 0, "unfinished delegated delivery");
   const threads = db.prepare("SELECT thread_id, project_id, provider_instance_id, payload_json FROM src." + prefix + "threads").all();
   assert(threads.some((t) => t.thread_id === threadId));
   for (const row of threads) {
@@ -60,7 +65,60 @@ function writeImages(db, folder) {
   }
 }
 
-export function exportLongDb(src, file, { oldRepo, repo, turns, images = false }) {
+// A provider can resume from a native thread or turn even without a session.
+// Apply the same replacements before inserting projection rows and replay events.
+const detached = {
+  provider_threads: `json_set(payload_json,'$.providerSessionId',NULL,'$.nativeThreadRef',NULL,
+    '$.nativeConversationHeadRef',NULL,'$.nativeMetadata',NULL,'$.forkedFrom',NULL)`,
+  provider_turns: "json_remove(json_set(payload_json,'$.nativeTurnRef',NULL),'$.nativeThreadRef')",
+  run_attempts: "json_remove(payload_json,'$.nativeThreadId')",
+  subagents: "json_replace(payload_json,'$.nativeTaskRef',NULL)",
+  context_transfers: `json_remove(payload_json,'$.sourcePoint.providerThreadRef','$.sourcePoint.providerTurnRef',
+    '$.basePoint.providerThreadRef','$.basePoint.providerTurnRef')`,
+};
+
+function columns(db, table, payload) {
+  // Names come from the checked-in destination schema only.
+  return db.prepare("PRAGMA main.table_info(" + table + ")").all().map(({ name }) => {
+    if (name === "provider_session_id") return "NULL";
+    if (name === "payload_json" && payload) return payload;
+    return name;
+  }).join(",");
+}
+
+// The stand-in emits normal provider ids. Give the 60 scripted replies stable
+// names for the desktop probe and keep the event log and ordinal lookup in sync.
+function labelBurst(db) {
+  const replies = db.prepare(`SELECT m.message_id, i.turn_item_id, i.run_id, substr(json_extract(m.payload_json,'$.text'),1,15) AS head
+    FROM orchestration_v2_projection_turn_items AS i JOIN orchestration_v2_projection_messages AS m
+      ON m.message_id=json_extract(i.payload_json,'$.messageId') AND m.thread_id=i.thread_id
+    WHERE i.thread_id=? AND i.type='assistant_message' AND m.role='assistant'
+      AND octet_length(json_extract(m.payload_json,'$.text'))=327680 AND json_extract(m.payload_json,'$.text') LIKE 'Large reply %'
+    ORDER BY i.ordinal`).all(threadId);
+  assert.equal(replies.length, 60, "the stand-in did not finish its large replies");
+  db.exec("CREATE TEMP TABLE burst(label TEXT PRIMARY KEY, old_message TEXT UNIQUE, old_item TEXT UNIQUE)");
+  const name = db.prepare("INSERT INTO burst VALUES(?,?,?)");
+  for (const [i, row] of replies.entries()) {
+    const n = String(i + 1).padStart(2, "0");
+    assert.equal(row.head, "Large reply " + n + ".");
+    assert.equal(row.run_id, replies[0].run_id);
+    name.run("burst-" + n, row.message_id, row.turn_item_id);
+  }
+  db.exec(`
+    UPDATE orchestration_v2_projection_messages SET message_id='message:'||label,
+      payload_json=json_set(payload_json,'$.id','message:'||label) FROM burst WHERE message_id=old_message;
+    UPDATE orchestration_v2_projection_turn_items SET turn_item_id=label,
+      payload_json=json_set(payload_json,'$.id',label,'$.messageId','message:'||label) FROM burst WHERE turn_item_id=old_item;
+    UPDATE orchestration_v2_turn_item_positions SET turn_item_id=label FROM burst WHERE turn_item_id=old_item;
+    UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.id','message:'||label) FROM burst
+      WHERE event_type='message.updated' AND json_extract(payload_json,'$.id')=old_message;
+    UPDATE orchestration_events SET payload_json=json_set(payload_json,'$.id',label,'$.messageId','message:'||label) FROM burst
+      WHERE event_type='turn-item.updated' AND json_extract(payload_json,'$.id')=old_item;
+    DROP TABLE burst;
+  `);
+}
+
+export function exportLongDb(src, file, { oldRepo, repo, turns, images = false, burst = false }) {
   assert.equal(fs.realpathSync(src), src, "expected a regular fixture database at its original path");
   assert(!fs.existsSync(src + "-wal") || !fs.statSync(src + "-wal").size, "stop the fixture server first");
   fs.closeSync(fs.openSync(file, "wx", 0o600));
@@ -76,23 +134,32 @@ export function exportLongDb(src, file, { oldRepo, repo, turns, images = false }
     for (const kind of tables) {
       const table = prefix + kind;
       const where = kind === "threads" ? "" : "WHERE thread_id IN (SELECT thread_id FROM main.orchestration_v2_projection_threads)";
-      db.exec(`INSERT INTO main.${table} SELECT * FROM src.${table} ${where} ORDER BY rowid`);
+      db.exec(`INSERT INTO main.${table} SELECT ${columns(db, table, detached[kind])} FROM src.${table} ${where} ORDER BY rowid`);
     }
+    const event = `CASE event_type
+      WHEN 'provider-thread.updated' THEN ${detached.provider_threads}
+      WHEN 'provider-turn.updated' THEN ${detached.provider_turns}
+      WHEN 'run-attempt.created' THEN ${detached.run_attempts}
+      WHEN 'run-attempt.updated' THEN ${detached.run_attempts}
+      WHEN 'subagent.updated' THEN ${detached.subagents}
+      WHEN 'context-transfer.created' THEN ${detached.context_transfers}
+      ELSE payload_json END`;
     db.exec(`
-      UPDATE orchestration_v2_projection_provider_threads SET provider_session_id=NULL, payload_json=json_set(payload_json,'$.providerSessionId',NULL);
-      INSERT INTO orchestration_v2_projection_context_transfers SELECT * FROM src.orchestration_v2_projection_context_transfers
+      INSERT INTO orchestration_v2_projection_context_transfers
+        SELECT ${columns(db, prefix + "context_transfers", detached.context_transfers)} FROM src.orchestration_v2_projection_context_transfers
         WHERE source_thread_id IN (SELECT thread_id FROM main.orchestration_v2_projection_threads)
           AND target_thread_id IN (SELECT thread_id FROM main.orchestration_v2_projection_threads);
       INSERT INTO orchestration_v2_turn_item_positions SELECT thread_id,turn_item_id,ordinal FROM orchestration_v2_projection_turn_items;
-      INSERT INTO orchestration_events SELECT * FROM src.orchestration_events
+      INSERT INTO orchestration_events SELECT ${columns(db, "orchestration_events", event)} FROM src.orchestration_events
         WHERE application_event_version=2 AND aggregate_kind='thread' AND stream_id IN (SELECT thread_id FROM main.orchestration_v2_projection_threads)
           AND event_type IN ('thread.created','thread.metadata-updated','thread.settled','message.updated','turn-item.updated','node.updated',
             'run.created','run.updated','run-attempt.created','run-attempt.updated','checkpoint-scope.created','checkpoint.captured',
             'provider-thread.updated','provider-turn.updated','subagent.updated','context-transfer.created')
         ORDER BY sequence;
       INSERT OR REPLACE INTO orchestration_v2_projection_metadata SELECT 'thread-projections',2,max(sequence),max(occurred_at) FROM orchestration_events;
-      COMMIT;
     `);
+    if (burst) labelBurst(db);
+    db.exec("COMMIT");
     if (images) writeImages(db, path.join(path.dirname(file), "attachments"));
     const tasks = db.prepare("SELECT count(*) n FROM orchestration_v2_projection_subagents WHERE thread_id=?").get(threadId).n;
     const items = db.prepare("SELECT count(*) n FROM orchestration_v2_projection_turn_items WHERE thread_id=?").get(threadId).n;

@@ -44,3 +44,75 @@ test "message pruning keeps running and queued inputs, live output and the newes
         assert (wide.items[0].copy_at("projection") ?? J.Null).len_at("messages") == 17
     }
 }
+
+test "message pruning budgets checkpoint replies and reads only shown or unfinished tasks" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("pruned-checkpoints")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script(r#"
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+              VALUES ('t','p','','','','','','','{"id":"t"}');
+            WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10)
+              INSERT INTO orchestration_v2_projection_runs (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+              SELECT 'r'||i,'t',i,'','completed','',json_object('id','r'||i,'ordinal',i,'status','completed') FROM n;
+            INSERT INTO orchestration_v2_projection_checkpoints
+              (checkpoint_id,thread_id,scope_id,run_id,node_id,ordinal_within_scope,status,captured_at,payload_json)
+              SELECT 'c'||ordinal,'t','scope',run_id,'node',ordinal,'ready','',json_object('id','c'||ordinal,'runId',run_id)
+              FROM orchestration_v2_projection_runs;
+            INSERT INTO orchestration_v2_projection_messages (message_id,thread_id,run_id,role,streaming,created_at,updated_at,payload_json)
+              SELECT 'm'||ordinal,'t',run_id,'assistant',0,printf('%02d',ordinal),'',
+                json_object('id','m'||ordinal,'text',printf('%.*c',CASE WHEN ordinal BETWEEN 6 AND 8 THEN 130000 ELSE 300000 END,'x'))
+              FROM orchestration_v2_projection_runs;
+            INSERT INTO orchestration_v2_projection_turn_items (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+              SELECT 'i'||message_id,'t',run_id,100+CAST(substr(message_id,2) AS INTEGER),'assistant_message','completed','',
+                json_set(payload_json,'$.id','i'||message_id,'$.messageId',message_id,'$.type','assistant_message')
+              FROM orchestration_v2_projection_messages;
+            INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id,thread_id,run_id,parent_node_id,provider,origin,status,updated_at,payload_json)
+              SELECT 'a'||ordinal,'t','r10','node','','app_owned','completed','',
+                json_object('id','a'||ordinal,'childThreadId','child'||ordinal,'status','completed','result',printf('%.*c',300000,'y'))
+              FROM orchestration_v2_projection_runs;
+            INSERT INTO orchestration_v2_projection_turn_items (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+              SELECT 'i'||subagent_id,'t',run_id,CASE WHEN subagent_id='a10' THEN 111 ELSE CAST(substr(subagent_id,2) AS INTEGER) END,
+                'subagent','completed','',json_set(payload_json,'$.id','i'||subagent_id,'$.type','subagent','$.subagentId',subagent_id)
+              FROM orchestration_v2_projection_subagents;
+            INSERT INTO orchestration_v2_projection_subagents
+              (subagent_id,thread_id,run_id,parent_node_id,provider,origin,status,updated_at,payload_json,completion_delivery_state)
+              VALUES ('busy','t','r1','node','','app_owned','running','','{"id":"busy","status":"running","progress":"working"}',NULL),
+                ('wake','t','r1','node','','app_owned','completed','','{"id":"wake","status":"completed"}','pending');
+        "#)?
+        let opening = Extent.Opening { prompt: false }
+        let legacy = read_snapshot(db, "t", opening)?
+        assert legacy.projection.len_at("subagents") == 12
+        let small = read_snapshot(db, "t", opening, true)?
+        assert small.projection.text().len() < 2 * 1048576 && small.projection.len_at("visibleTurnItems") == 2
+        assert small.projection.len_at("checkpoints") == 10
+        assert members(small.projection, "messages").map({ m => m.str_or("id", "") }) == ["m7", "m8", "m10"]
+        let tasks = members(small.projection, "subagents")
+        assert tasks.map({ a => a.str_or("id", "") }) == ["a10", "busy", "wake"]
+        assert tasks[0].is_str("childThreadId", "child10") && tasks[0].str_or("result", "").ends_with(TRUNCATED)
+        assert tasks[1].is_str("progress", "working")
+        let cursor = small.rest.cursor.clone()
+        let older: u64 = 0
+        let agents: u64 = 0
+        while cursor is .Some(next) {
+            let .Some(place) = read_place(next) else { assert false; return }
+            let page = read_history(db, "t", Wish { place })?
+            let items = members(page, "items")
+            assert !items.is_empty() && older < 18
+            if older == 0 { assert items[items.len() - 1].is_str("sourceItemId", "im9") }
+            older += items.len()
+            for a in members(page, "subagents") {
+                assert a.str_or("result", "").len() == 300000
+                agents += 1
+            }
+            cursor = page.str_at("nextCursor")
+        }
+        assert older == 18 && agents == 9
+    }
+}
