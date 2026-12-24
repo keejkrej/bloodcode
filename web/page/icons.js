@@ -77,6 +77,7 @@ const ICONS = {
   "pin": s(PIN, "M8 9.2V14.4"),
   "pin.fill": [["f", PIN], ["s", "M8 9V14.4"]],
   "pin.slash": [["s", PIN], ["s", "M8 9.2V14.4"], ...SLASH],
+  "play": s("M4.8 3.2L12.6 8L4.8 12.8Z"),
   "plus": s("M8 2.6V13.4M2.6 8H13.4"),
   "plus.forwardslash.minus": s("M4.4 2.4V7M2.1 4.7H6.7M9.4 11.6H13.8M12.4 2.6L3.8 13.4"),
   "questionmark.circle": [["s", CIRCLE], ["s", "M6 6.4Q6 4.4 8 4.4T10 6.3Q10 7.4 8.8 8Q8 8.4 8 9.4"], ["f", DOT(8, 11.5, 0.9)]],
