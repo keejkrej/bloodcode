@@ -1,0 +1,233 @@
+/// What a linked T3 Code machine may ask of the tools here. It signs in with the session its link
+/// got, never with an agent's credential, and says for which agent it calls. Its link's access is
+/// the most it gets; what it says about itself can only take away from that.
+namespace t3.tools
+
+/// A linked machine behind a call. `runtime` and `interaction` are the widest modes the call may use.
+@derive(Eq, Show)
+pub struct LinkCall {
+    pub session: str
+    pub label: str
+    pub access: str
+    pub runtime: str
+    pub interaction: str
+    /// The agent's thread on that machine, as JSON for a transcript. Empty when it was not told.
+    pub sender: str = ""
+    /// What the machine knows of the questions of the thread it waits for.
+    pub questions: Option<str> = .None
+}
+
+const BAD_LIMIT: str = r#"{"error":"invalid_mode_limit","message":"T3-Mode-Limit must be <runtimeMode>/<interactionMode>, e.g. auto/default."}"#
+const LABEL_CHARS: u64 = 100
+
+fn decoded(text: str) -> Option<str> {
+    let out = ""
+    if (try std.url.decode_component(text, mut out)) is .Err(_) { return .None }
+    .Some(out)
+}
+
+/// The caller a request of a linked machine stands for, or why it is no request.
+priv fn link_call(who: t3.auth.LinkedCaller, a: Ask) -> Result<LinkCall, Answer> {
+    let out = LinkCall { session: who.session.clone(), label: who.label.clone(), access: who.access.clone(), runtime: if who.access == "read-only" { "approval-required" } else { who.access.clone() }, interaction: "default", questions: a.questions.clone() }
+    if a.mode_limit is .Some(limit) {
+        let parts = std.text.split(limit, "/")
+        if parts.len() != 2 || t3.orch.runtime_rank(parts[0]) > 3 || t3.orch.interaction_rank(parts[1]) > 1 {
+            return .Err(Answer { status: 400, body: BAD_LIMIT, headers: [("content-type", "application/json"), ("cache-control", "no-store")] })
+        }
+        if t3.orch.runtime_rank(parts[0]) < t3.orch.runtime_rank(out.runtime) { out.runtime = parts[0].clone() }
+        out.interaction = parts[1].clone()
+    }
+    if a.label is .Some(given) { if decoded(given) is .Some(label) {
+        let (name, cut) = first_characters(label.trim(), LABEL_CHARS)
+        if !name.is_empty() && !cut { out.label = name }
+    } }
+    if a.sender is .Some(given) {
+        let parts = std.text.split(given, "/")
+        if parts.len() == 3 {
+            let (environment, thread, title) = (decoded(parts[0]) ?? "", decoded(parts[1]) ?? "", decoded(parts[2]))
+            if !environment.is_empty() && !thread.is_empty() && title.is_some() { out.sender = t3.orch.obj([("environmentId", .Str(environment)), ("threadId", .Str(thread)), ("title", .Str(title ?? ""))]).text() }
+        }
+    }
+    .Ok(out)
+}
+
+/// The linked machine that a request's token belongs to.
+fn linked_by(home: Home, a: Ask, now: i64) -> Option<t3.auth.LinkedCaller> needs { sqlite.Raw } {
+    let token = bearer_of(a) ?? return .None
+    let db = (try sqlite.Db.open(home.db, .ReadWrite)).ok() ?? return .None
+    let _ = try t3.orch.rows(db, "PRAGMA busy_timeout = 10000", [])
+    let who: Result<t3.auth.LinkedCaller, t3.auth.Refusal> = try t3.auth.linked_caller(db, home.key, token, now)
+    sqlite.Db.close(move db)
+    who.ok()
+}
+
+/// How the engine is told who calls.
+fn LinkCall.json(l: LinkCall) -> t3.orch.J {
+    let link = t3.orch.obj([("sessionId", .Str(l.session.clone())), ("label", .Str(l.label.clone())), ("access", .Str(l.access.clone()))])
+    let out = t3.orch.obj([("link", link), ("runtimeMode", .Str(l.runtime.clone())), ("interactionMode", .Str(l.interaction.clone()))])
+    if !l.sender.is_empty() { out.set("sender", t3.orch.J.stored(l.sender)) }
+    out
+}
+
+/// Tools that act as the thread that calls them. A linked machine has none here.
+fn is_own_thread(tool: str) -> bool { tool is "delegate_task" | "task_status" | "task_cancel" | "create_threads" | "send_to_user" | "t3_worktree_status" || !browser_need(tool).is_empty() }
+
+/// The tools for pull requests that work only from a thread's branch or project.
+fn works_from_thread(tool: str) -> bool { tool.starts_with("pull_request_") || tool.starts_with("ci_") }
+
+/// What a tool changes here, if it needs more than its own check of threads.
+fn changes_forge(tool: str) -> bool { tool is "pull_request_create" | "pull_request_update" | "pull_request_respond" | "pull_request_review" | "pull_request_merge" | "ci_rerun" }
+
+fn is_change(tool: str, input: t3.orch.J) -> bool {
+    match tool {
+        "t3_queue" => !(input.str_or("action", "") is "list" | "read")
+        "t3_pending_request" => input.is_str("action", "respond")
+        "t3_thread_configure" => !input.lacks("modelSelection")
+        "t3_thread_update" | "t3_thread_organize" | "t3_thread_launch" | "schedule_task" => true
+        _ => changes_forge(tool) || tool is "link_pull_request" | "link_pull_requests" | "unlink_pull_request" | "unlink_pull_requests" | "watch_pull_request" | "unwatch_pull_request" | "link_issue" | "unlink_issue"
+    }
+}
+
+const FROM_LINKED: str = "explicitly for calls to a linked environment."
+
+/// Refuses what a linked machine may not do, and a call that leaves open which thread or project it
+/// means: only a thread here could stand for those.
+fn check_linked(d: Desk, tool: str, input: t3.orch.J) needs { sqlite.Raw } fails { Failure } {
+    if d.caller.link is .None { return }
+    if is_change(tool, input) {
+        let me = d.at_work()?
+        if changes_forge(tool) { t3.orch.check_not_linked(me, "start work here that is not its link's") catch { t3.orch.Denied { code, message } => fail wrong(code, message) } }
+        if tool == "schedule_task" && input.lacks("scheduledTaskId") { t3.orch.check_not_linked(me, "schedule tasks in this environment") catch { t3.orch.Denied { code, message } => fail wrong(code, message) } }
+    }
+    if works_from_thread(tool) { fail named("PullRequestThreadRequiredError", "This tool acts on the calling thread, so it cannot run in a linked environment.") }
+    let thread = input.str_at("threadId").is_some()
+    let project = input.str_at("projectId").is_some()
+    match tool {
+        "t3_thread_list" => if !project && !input.is_true("allProjects") { fail wrong("target_required", "Pass projectId, or allProjects: true for every project, $FROM_LINKED") }
+        "t3_thread_launch" => if !project { fail wrong("target_required", "Pass projectId $FROM_LINKED") }
+        "schedule_task" => {
+            if !project && input.lacks("scheduledTaskId") { fail wrong("target_required", "Pass projectId $FROM_LINKED") }
+            if input.is_true("bindToCurrentThread") { fail wrong("invalid_request", "bindToCurrentThread needs an agent running inside a T3 thread.") }
+        }
+        "t3_thread_update" | "t3_thread_organize" | "t3_thread_configure" | "t3_queue" | "t3_pending_request" | "t3_worktree_list" => if !thread { fail wrong("target_required", "Pass threadId $FROM_LINKED") }
+        "link_pull_request" | "link_pull_requests" | "unlink_pull_request" | "unlink_pull_requests" | "watch_pull_request" | "unwatch_pull_request" | "list_thread_pull_requests" => if !thread { fail named("PullRequestThreadRequiredError", "Pass threadId $FROM_LINKED") }
+        "link_issue" | "unlink_issue" | "list_thread_issues" => if !thread { fail named("IssueThreadRequiredError", "Pass threadId: this MCP client is not running inside a T3 thread.") }
+        "list_issues" => if !project { fail named("IssueProjectRequiredError", "Pass projectId: this MCP client is not running inside a T3 thread.") }
+        "read_issue" => if !project && input.lacks("url") { fail named("IssueProjectRequiredError", "Pass projectId: this MCP client is not running inside a T3 thread.") }
+        _ => {}
+    }
+}
+
+/// The settings that hold in a project.
+fn project_settings(all: t3.orch.J, project: str) -> t3.orch.J {
+    let out = all.clone()
+    if field(field(all, "projectSettingsOverrides"), project) is .Obj(own) { for m in own { out.set(m.key.clone(), m.value.clone()) } }
+    out
+}
+
+/// What a launch from outside a thread leaves open, as a user's new thread in the project gets it:
+/// there is no thread to take it from. The mode stays within the link's.
+fn launch_defaults(d: Desk, project: t3.orch.J, mut input: t3.orch.J, runtime: str) -> str needs { std.sys.Fs } fails { Failure } {
+    let settings = project_settings(d.home.settings(), project.str_or("id", ""))
+    if input.lacks("modelSelection") {
+        let usual = if project.lacks("defaultModelSelection") { field(settings, "defaultModelSelection") } else { field(project, "defaultModelSelection") }
+        if usual.is_null() { fail wrong("invalid_request", "Pass modelSelection: the project has no default model. orchestrator_capabilities lists providers and models.") }
+        input.set("modelSelection", usual)
+    }
+    if input.lacks("workspaceStrategy") {
+        let place = project.str_at("defaultThreadEnvMode") ?? settings.str_or("defaultThreadEnvMode", "")
+        if place == "worktree" { input.set("workspaceStrategy", t3.orch.obj([("type", .Str("worktree"))])) }
+    }
+    let usual = settings.str_or("defaultRuntimeMode", runtime)
+    if input.lacks("runtimeMode") && t3.orch.runtime_rank(usual) < t3.orch.runtime_rank(runtime) { usual } else { runtime.clone() }
+}
+
+/// The questions that hold up a thread's work, in the order a digest of them needs.
+fn open_questions(d: Desk, id: str) -> Vec<str> needs { sqlite.Raw } fails { Failure } {
+    let out: Vec<str> = []
+    if d.record("runs", id, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?.is_null() { return out }
+    for r in d.records("runtime_requests", id, "status = 'pending' AND kind = 'user_input'", [])? { if field(r, "responseCapability").is_str("type", "live") { out.push(r.str_or("id", "")) } }
+    out.sort()
+    out
+}
+
+/// The open questions of a thread, when the machine that waits for it does not know them as they are.
+fn news_of(d: Desk, id: str) -> Option<Vec<str>> needs { sqlite.Raw } fails { Failure } {
+    let .Some(link) = d.caller.link else { return .None }
+    let .Some(known) = link.questions else { return .None }
+    let now = open_questions(d, id)?
+    if digest_of(now) == known { .None } else { .Some(now) }
+}
+
+/// The original's short digest of a list of names, by which two machines compare what they know.
+fn digest_of(names: Vec<str>) -> str {
+    let list: Vec<t3.orch.J> = []
+    for n in names { list.push(.Str(n.clone())) }
+    let h: u64 = 0xcbf2_9ce4_8422_2325
+    for unit in std.utf16.utf8_to_utf16(t3.orch.J.Arr(list).text()) {
+        for byte in [unit & 0xff, unit >> 8] { h = (h ^ byte.to_u64()).wrapping_mul(0x100_0000_01b3u64) }
+    }
+    let bytes: Vec<u8> = []
+    for i in 0..8 { bytes.push(((h >> (56 - 8 * i.to_u32())) & 0xff).to_u8()) }
+    std.enc.hex_str(bytes)
+}
+
+priv fn machine(access: str) -> Option<t3.auth.LinkedCaller> { .Some(t3.auth.LinkedCaller { session: "s1", label: "Desk", access: access.clone(), expires_ms: 9 }) }
+
+priv fn limited(access: str, limit: str) -> str {
+    let a = Ask { mode_limit: if limit.is_empty() { .None } else { .Some(limit.clone()) } }
+    match link_call(machine(access) ?? return "", a) { .Ok(l) => "${l.runtime}/${l.interaction}", .Err(e) => "${e.status}" }
+}
+
+test "a linked machine gets what its link allows, or less" {
+    assert limited("full-access", "") == "full-access/default" && limited("auto", "") == "auto/default" && limited("read-only", "") == "approval-required/default"
+    assert limited("full-access", "auto-accept-edits/plan") == "auto-accept-edits/plan"
+    // It cannot talk itself up.
+    assert limited("auto", "full-access/default") == "auto/default" && limited("read-only", "full-access/default") == "approval-required/default"
+    for bad in ["auto", "auto/", "/default", "auto/default/x", "root/default", "auto/any", "auto%2Fdefault", " auto/default"] { assert limited("auto", bad) == "400" }
+}
+
+test "what a linked machine says about its agent is taken as text, or not at all" {
+    let who = machine("auto") ?? return
+    let told = link_call(who, Ask { sender: .Some("env%201/thread%3Aa%2Fb/Fix%20%22it%22"), label: .Some("%20Laptop%20") }).ok() ?? return
+    assert told.label == "Laptop" && told.sender == r#"{"environmentId":"env 1","threadId":"thread:a/b","title":"Fix \"it\""}"#
+    let long = std.text.repeat("x", 101)
+    for bad in ["a/b", "a/b/c/d", "/b/c", "a//c", "%zz/b/c", "a/%/c"] {
+        let l = link_call(who, Ask { sender: .Some(bad.clone()), label: .Some(long.clone()) }).ok() ?? return
+        assert l.sender.is_empty() && l.label == "Desk"
+    }
+    assert told.json().text() == r#"{"link":{"sessionId":"s1","label":"Laptop","access":"auto"},"runtimeMode":"auto","interactionMode":"default","sender":{"environmentId":"env 1","threadId":"thread:a/b","title":"Fix \"it\""}}"#
+}
+
+test "a linked machine may call from anywhere, an agent here only from here" {
+    provide { std.sys.Random.Live } {
+        let b = Toolbox.new()
+        defer Toolbox.release(move b)
+        b.listen(4000)
+        let own = issued(b, "a", 0)?
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\"}"
+        let from_far = Ask { host: .Some("desk.example.ts.net"), authorization: .Some("Bearer far"), body: hello.clone() }
+        assert read_request(b, from_far, 1, "s", machine("auto")) is .Done(a) && a.status == 200
+        // Without a link, the machine there learns that its link ended.
+        assert read_request(b, from_far, 1, "s") is .Done(a) && a.status == 401
+        let taken = from_far.clone()
+        taken.authorization = .Some("Bearer ${own.token}")
+        assert read_request(b, taken, 1, "s", machine("auto")) is .Done(a) && a.status == 403
+        let page = from_far.clone()
+        page.origin = .Some("https://desk.example.ts.net")
+        assert read_request(b, page, 1, "s", machine("auto")) is .Done(a) && a.status == 403
+        // A call says for whom it is, and the thread of an agent here is never it.
+        let call = from_far.clone()
+        call.session = .Some("s")
+        call.body = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"t3_thread_list\",\"arguments\":{}}}"
+        assert read_request(b, call, 1, "x", machine("auto")) is .Call(c) && c.caller.thread.is_empty() && c.caller.link is .Some(l) && l.access == "auto"
+    }
+}
+
+test "tools of a thread are not offered to a machine, and two machines agree on what is new" {
+    let far = Sight { forge: true, linked: true }
+    for own in ["delegate_task", "task_status", "task_cancel", "create_threads", "send_to_user", "t3_worktree_status", "preview_open", "t3_preview_close", "pull_request_create", "ci_logs"] { assert !far.shows(own) }
+    for shared in ["t3_thread_launch", "t3_thread_read", "t3_project_list", "link_pull_request", "list_issues", "schedule_task", "orchestrator_capabilities"] { assert far.shows(shared) }
+    // Computed by the original's code.
+    assert digest_of([]) == "ec35c3659743dc6b" && digest_of(["request:1"]) == "f6f12c2f1ba8c539" && digest_of(["a", "ü🍞"]) == "7fce319c69ea1dd9"
+}

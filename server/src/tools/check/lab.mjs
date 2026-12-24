@@ -8,7 +8,8 @@ import { mcp } from "./mcp.mjs";
 import { makeRoot, pause, startServer, until } from "../../../../tools/test-server.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
-export const official = "/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/t3";
+/** Another version is named by T3_OFFICIAL, as for `tools/oracle.sh`. */
+export const official = process.env.T3_OFFICIAL ?? "/Volumes/SSD/mac-offload/.t3/runtime/versions/0.1.18-nightly.20261222.6627/t3";
 
 /** `prepare` gets the folders before the server starts and answers with what its environment needs. */
 export async function openLab(binary, port, { files = { "a.txt": "a\n" }, settings = {}, prepare = () => ({}) } = {}) {

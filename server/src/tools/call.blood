@@ -3,7 +3,8 @@
 namespace t3.tools
 
 /// What the tools need to know about this server. `about` is the environment as clients see it.
-pub struct Home { pub environment: str, pub about: str, pub db: str, pub paths: wire.Paths }
+/// `key` signs the sessions of clients. Never print it.
+pub struct Home { pub environment: str, pub about: str, pub db: str, pub paths: wire.Paths, pub key: Vec<u8> }
 
 /// What one call works with.
 /// `out` leads to the clients.
@@ -11,14 +12,23 @@ linear struct Desk { db: sqlite.Db, areas: t3.rpc.Areas, home: Home, caller: Cal
 
 /// Answers one request to the endpoint.
 pub fn answer(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, ask: Ask, now: i64) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
-    match read_request(areas.workspace.tools, ask, now, t3.config.uuid()) {
-        .Done(a) => a
+    let link: Option<t3.auth.LinkedCaller> = .None
+    if ask.origin is .None && areas.workspace.tools.caller(bearer_of(ask) ?? "", now) is .None { link = linked_by(home, ask, now) }
+    let said = answer_step(areas, home, out, read_request(areas.workspace.tools, ask, now, t3.config.uuid(), link))
+    // So the other machine knows how long its link still lasts.
+    if link is .Some(who) { said.headers.push(("t3-link-expires-at", t3.config.iso(who.expires_ms))) }
+    said
+}
+
+fn answer_step(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, step: Step) -> Answer needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    match step {
+        .Done(a) => a.clone()
         .List(l) => {
             let sight = sight_of(areas, home, l.caller)
             write_list(l, { name => sight.shows(name) })
         }
         .Call(c) => {
-            let hidden = (needs_forge(c.name) || is_watch(c.name)) && !sight_of(areas, home, c.caller).shows(c.name)
+            let hidden = if c.caller.link is .Some(_) { is_own_thread(c.name) } else { (needs_forge(c.name) || is_watch(c.name)) && !sight_of(areas, home, c.caller).shows(c.name) }
             let said = if hidden { unknown_tool(c) } else { write_answer(c, run_call(areas, home, out, c)) }
             areas.workspace.tools.end_call(c.caller.call)
             said
@@ -28,12 +38,14 @@ pub fn answer(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>
 
 /// Which of the tools a caller sees that not everyone does. `forge`: its project is on a host whose
 /// pull requests can be read here. `child`: it works for another thread, which owns what is watched.
-/// `browser`: what a connected app lets it do in its browser.
-struct Sight { forge: bool = false, child: bool = false, browser: Vec<str> = [] }
+/// `browser`: what a connected app lets it do in its browser. `linked`: it is another machine, and
+/// has no thread of its own here.
+struct Sight { forge: bool = false, child: bool = false, browser: Vec<str> = [], linked: bool = false }
 
-fn Sight.shows(s: Sight, tool: str) -> bool { (s.forge || !needs_forge(tool)) && !(s.child && is_watch(tool)) && (browser_need(tool).is_empty() || s.browser.contains(browser_need(tool))) }
+fn Sight.shows(s: Sight, tool: str) -> bool { !(s.linked && (is_own_thread(tool) || works_from_thread(tool))) && (s.forge || !needs_forge(tool)) && !(s.child && is_watch(tool)) && (browser_need(tool).is_empty() || s.browser.contains(browser_need(tool))) }
 
 fn sight_of(areas: t3.rpc.Areas, home: Home, caller: Caller) -> Sight needs { sqlite.Raw, std.sys.Fs, std.sys.Clock } {
+    if caller.link is .Some(_) { return Sight { forge: true, linked: true } }
     let db = (try sqlite.Db.open(home.db, .ReadOnly)).ok() ?? return Sight {}
     let found: Option<Option<t3.orch.J>> = (try t3.orch.read_thread(db, caller.thread)).ok()
     sqlite.Db.close(move db)
@@ -59,6 +71,7 @@ fn run_call(areas: t3.rpc.Areas, home: Home, out: std.sync.Sink<t3.core.Frame>, 
 
 fn run_tool(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { Failure } {
     if input.str_at("environmentId") is .Some(other) { d.here(other)? }
+    check_linked(d, name, input)?
     match name {
         "orchestrator_capabilities" => capabilities(d, input)?
         "delegate_task" => delegate_task(d, input)?
@@ -140,14 +153,21 @@ fn Desk.project(d: Desk, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Fail
     if project.lacks("deletedAt") { project } else { .Null }
 }
 
-/// The caller's own thread. Even an agent that only reads must still have one.
+/// The caller's own thread. Even an agent that only reads must still have one. A linked machine is
+/// described the same way, without a project or a model.
 fn Desk.me(d: Desk) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    if d.caller.link is .Some(l) { return t3.orch.link_shape(l.json()) }
     let me = d.thread(d.caller.thread)?
     if me.is_null() { fail wrong("thread_not_found", "The calling thread was not found.") }
     me
 }
 
-fn Desk.caller_json(d: Desk) -> t3.orch.J { t3.orch.obj([("threadId", .Str(d.caller.thread.clone())), ("instanceId", .Str(d.caller.instance.clone()))]) }
+fn Desk.caller_json(d: Desk) -> t3.orch.J {
+    if d.caller.link is .Some(l) { return l.json() }
+    t3.orch.obj([("threadId", .Str(d.caller.thread.clone())), ("instanceId", .Str(d.caller.instance.clone()))])
+}
+/// The caller's thread for an answer: none for a linked machine.
+fn Desk.own_id(d: Desk) -> t3.orch.J { if d.caller.thread.is_empty() { .Null } else { .Str(d.caller.thread.clone()) } }
 
 /// The caller's thread, if the agent is at work in it. What changes something asks this first; the
 /// engine asks it again.
@@ -198,7 +218,8 @@ fn Desk.command_id(d: Desk, operation: str, key: Option<str>) -> str needs { std
 
 /// The caller's thread in an id. A child's id holds its parent's, so without a limit the ids of
 /// tasks below tasks would grow without end.
-fn Desk.name(d: Desk) -> str { short_name(d.caller.thread) }
+fn Desk.name(d: Desk) -> str { short_name(d.whose()) }
+fn Desk.whose(d: Desk) -> str { match d.caller.link { .Some(l) => "client:${l.session}", .None => d.caller.thread.clone() } }
 fn short_name(thread: str) -> str {
     let whole = t3.orch.encode_part(thread)
     if whole.len() <= 64 { whole } else { hash_of(thread)[0..32].clone() }

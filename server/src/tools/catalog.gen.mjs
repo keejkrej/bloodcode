@@ -29,7 +29,7 @@ export const changes = {
   },
   t3_thread_wait: { without: ["untilOutput"] },
   t3_thread_launch: {
-    without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "delegatedFrom", "workflowRun", "workspaceStrategy.repositories"],
+    without: ["scratch", "reviewPullRequest", "attachments", "outputSchema", "workflowRun", "workspaceStrategy.repositories"],
     words: [[" Outside a thread: `projectId` or `scratch`.", ""], ["Omit it and `attachments` for idle.", "Omit it for idle."]],
   },
   // Stacks, private pull requests and reports on them are not there yet.
