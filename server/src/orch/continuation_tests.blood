@@ -279,6 +279,64 @@ priv fn Trial.next(mut t: Trial, db: sqlite.Db, id: str) -> Vec<t3.core.Provider
     tx.provider
 }
 
+/// What a second client would have seen, without using the delivery lane ordering.
+priv fn reviewed(db: sqlite.Db, id: str, c: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    let runs = rows(db, """
+        SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'queued'
+          AND json_extract(payload_json, '$$.queueHeld') = 1
+        ORDER BY COALESCE(json_extract(payload_json, '$$.queuePosition'), ordinal), ordinal
+        """, [.Text(id.clone())])?
+    with(c, [("snapshotSequence", J.int(thread_sequence(db, id)?)), ("expectedHeldRunIds", J.Arr(runs.map({ r => J.Str(r[0].text()) })))])
+}
+
+priv fn Trial.refused(t: Trial, db: sqlite.Db, c: J, reason: str) -> bool needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let done = dispatch_command(db, t.setup, c, t.ms)
+    if done.reply is .Fail(e) { e.contains("OrchestratorDispatchError") && e.contains(reason) && done.tx.provider.is_empty() && done.tx.sent.is_empty() } else { false }
+}
+
+test "a paused queue releases only the messages and thread revision that the client reviewed" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stale-resume")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        let id = "shared"
+        let queue = r#"{"type":"queue_after_active"}"#
+        let reason = "The paused queue changed."
+        t.begin(db, id, "start", "{}", "{}")?
+        t.hear(db, id, TAKEN)?
+        let _ = t.tell(db, sent(id, "a", queue))?
+        let _ = t.tell(db, J.stored(r#"{"type":"run.interrupt","commandId":"stop","threadId":"shared","runId":"run:thread:shared:ordinal:1","holdQueue":true}"#))?
+        let bare = J.stored(r#"{"type":"queue.resume","commandId":"bare","threadId":"shared"}"#)
+        let first = reviewed(db, id, with(bare, [("commandId", .Str("first"))]))?
+        assert first.len_at("expectedHeldRunIds") == 1
+        let _ = t.tell(db, sent(id, "b", queue))?
+        t.hear(db, id, .TurnInterrupted)?
+        assert t.refused(db, bare, reason) && t.refused(db, first, reason)
+        let start = J.stored(r#"{"type":"queued-run.start","commandId":"start","threadId":"shared","runId":"run:thread:shared:ordinal:2"}"#)
+        let old = reviewed(db, id, start)?
+        assert old.len_at("expectedHeldRunIds") == 2
+        // The ids still match. Only the sequence catches an edit at the same timestamp.
+        let _ = t.tell(db, J.stored(r#"{"type":"queued-run.edit","commandId":"edit","threadId":"shared","runId":"run:thread:shared:ordinal:2","text":"changed"}"#))?
+        assert t.refused(db, old, reason)
+        let stale_order = reviewed(db, id, with(bare, [("commandId", .Str("stale-order"))]))?
+        let _ = t.tell(db, J.stored(r#"{"type":"queued-run.reorder","commandId":"move","threadId":"shared","runId":"run:thread:shared:ordinal:3","beforeRunId":"run:thread:shared:ordinal:2"}"#))?
+        stale_order.set("snapshotSequence", J.int(thread_sequence(db, id)?))
+        assert t.refused(db, stale_order, reason)
+        let fresh = reviewed(db, id, with(bare, [("commandId", .Str("fresh"))]))?
+        assert t.refused(db, with(fresh, [("commandId", .Str("empty")), ("expectedHeldRunIds", .Arr([]))]), reason)
+        assert waiting_runs(db, id)?.all({ w => w.run.is_true("queueHeld") }) && t.next(db, id)?.is_empty()
+        let _ = t.tell(db, fresh)?
+        assert t.tell(db, fresh)?.sent.is_empty()
+        assert t.refused(db, with(fresh, [("commandId", .Str("second-client"))]), reason)
+        let sent = t.next(db, id)?
+        assert sent.len() == 1 && (if sent[0] is .StartTurn(s) { s.prompt == "b" } else { false })
+    }
+}
+
 test "a restart parks a late steer once, preserving its place, attachments and model until reviewed" {
     provide { std.sys.Host, sqlite.Raw } {
         let paths = wire.Paths.under(t3.config.test_home("late-steer")?)
@@ -325,7 +383,7 @@ test "a restart parks a late steer once, preserving its place, attachments and m
             assert t.next(db, id)?.is_empty()
             let name = all[1].id()
             let _ = t.tell(db, J.stored("{\"type\":\"queued-run.edit\",\"commandId\":\"edit-$id\",\"threadId\":\"$id\",\"runId\":\"$name\",\"text\":\"checked\"}"))?
-            let _ = t.tell(db, J.stored("{\"type\":\"queued-run.start\",\"commandId\":\"start-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            let _ = t.tell(db, reviewed(db, id, J.stored("{\"type\":\"queued-run.start\",\"commandId\":\"start-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?)?
             let next = t.next(db, id)?
             assert next.len() == 1 && (if next[0] is .StartTurn(s) {
                 s.run_id == name && s.queued_message == "lost-$id" && s.model == "selected" && s.prompt.starts_with("checked") && s.prompt.contains("keep this") && s.images.len() == 1
@@ -333,7 +391,7 @@ test "a restart parks a late steer once, preserving its place, attachments and m
             t.hear(db, id, .MessageRead { message_id: "lost-$id" })?
             t.hear(db, id, .TurnCompleted)?
             assert t.next(db, id)?.is_empty() && waiting_runs(db, id)?.len() == 2
-            let _ = t.tell(db, J.stored("{\"type\":\"queue.resume\",\"commandId\":\"resume-$id\",\"threadId\":\"$id\"}"))?
+            let _ = t.tell(db, reviewed(db, id, J.stored("{\"type\":\"queue.resume\",\"commandId\":\"resume-$id\",\"threadId\":\"$id\"}"))?)?
             for (text, wanted) in [("before", "m"), ("after", "newer")] {
                 let ready = t.next(db, id)?
                 assert ready.len() == 1 && (if ready[0] is .StartTurn(s) { s.prompt == text && s.model == wanted } else { false })

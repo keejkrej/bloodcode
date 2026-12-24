@@ -9,6 +9,7 @@ import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { bearer, connect } from "./client.mjs";
+import { reviewedQueue } from "./reviewed-queue.mjs";
 
 const [origin, tokenFile, file, work, out] = process.argv.slice(2);
 const COMMAND = "sh count.sh";
@@ -102,7 +103,7 @@ await promote("promote-command-again", c, first);
 await promote("promote-unknown", "nope", first);
 await promote("promote-running", first, first);
 await promote("promote-to-unknown", b, "nope");
-const start = (name, runId) => command(name, { type: "queued-run.start", runId });
+const start = (name, runId, review = {}) => command(name, { type: "queued-run.start", runId, ...review });
 await start("start-while-running", a);
 await start("start-unknown", "nope");
 await promote("promote-b", b, first);
@@ -140,7 +141,7 @@ await wait(500);
 p = await read();
 console.log(p.runs.map((r) => `${r.userMessageId}:${r.status}:${r.queuePosition}:${r.queueHeld ?? ""}`).join(" "));
 if (p.runs[0].status === "interrupted") {
-  await start("start-a", a);
+  await start("start-a", a, await reviewedQueue(client, id));
   await until("second turn", (x) => x.runs.find((r) => r.id === a).status !== "queued");
   await command("stop-a", { type: "run.interrupt", runId: a, holdQueue: true });
   await until("end of the second turn", (x) => ["interrupted", "completed"].includes(x.runs.find((r) => r.id === a).status));
