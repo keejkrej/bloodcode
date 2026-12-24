@@ -5,6 +5,25 @@ place: same `~/.t3` files, same database, same flags, same wire protocol. The co
 T3 `0.1.18-nightly.20261223.6701`: database migration 181, orchestration protocol 2. Homes from migration
 134 on are upgraded when the server starts. `server/schema/release/README.md` says how to follow the next release.
 
+## Since 2026-12-24: beside T3 Code, not in its place
+
+T3 Connect lets only the official apps sign in, so the user decided for an own solution, apart from T3 Code. This
+overrides everything else in this repository that speaks of replacing it in place:
+
+- **An identity of its own**, defined in one place: app "Bloodcode", command `bloodcode`, home `~/.bloodcode`, variable
+  `BLOODCODE_HOME`, port 4773, own names for the background service, the link scheme and the app. Installing, running, updating
+  and removing it never touches T3 Code: not its home, service, port, command or links. **`T3CODE_HOME` is not our home**: the official
+  T3 sets it for its agents and terminals, and following it would open the user's live data. `--base-dir` still names any folder.
+- **Settings are copied once, data never.** At the first start the settings of T3 Code are read, if there are any: preferences, keys,
+  themes, provider instances with what they need to run, MCP servers. No threads, projects, database, sessions, machine identity,
+  links or anything of T3 Connect. The official home is only read.
+- **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
+- **Machines are reached through our relay** with a Google sign-in in the app: sign in once, see all machines, connected. No codes
+  for a person to carry. T3 Connect code stays in the tree but is off and not offered.
+- **What stays:** the wire protocol, the database format and the comparisons with the official server. They are how we know that things work, and
+  they let our app talk to an official server and the other way round.
+- The repository is public. No personal names, addresses, machine names or domains in files or commits.
+
 **The wire protocol is the seam.** The server must satisfy the official web client, and the desktop
 app must work against the official server. So each side is tested against the real thing, not
 against the other side's assumptions.
