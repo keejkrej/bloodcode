@@ -47,7 +47,7 @@ try {
   if ($target -ne $appPath) { throw "The Start menu entry opens $target." }
   if ((Get-ItemProperty -LiteralPath "$links\shell\open\command").'(default)' -ne "`"$appPath`" `"%1`"") { throw 'bloodcode:// links do not open the app.' }
   $info = (Get-Item -LiteralPath $appPath).VersionInfo
-  if ($info.ProductName -ne 'Bloodcode' -or "$version" -notmatch [regex]::Escape($info.ProductVersion)) { throw "Unexpected version of the app: $($info.ProductName) $($info.ProductVersion)" }
+  if ($info.ProductName -ne 'Bloodcode' -or $info.ProductVersion -ne (Get-ItemProperty -LiteralPath $key).DisplayVersion) { throw "Unexpected version of the app: $($info.ProductName) $($info.ProductVersion)" }
   Pass "installed, $version"
 
   $app = Open-Installed $link '1-start-menu'
