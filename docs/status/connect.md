@@ -1,6 +1,6 @@
 # T3 Connect, the host half (B1)
 
-State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. "The rig" is the original
+State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627 or 0.1.18-nightly.20261223.6701, as named. "The rig" is the original
 relay's own code on local ports (as of 0.1.18-nightly.20261223.6701, like its clients' code), with stand-ins for the sign-in service, Cloudflare's API, its edge
 and cloudflared. **Nothing here has run against production.** The last section is how to do that.
 
@@ -9,14 +9,15 @@ using them in production. What rests on them, what was tested and what a replace
 [Cryptography](#cryptography). Read that before using this build with the real relay.
 
 **Target: 0.1.18-nightly.20261223.6701.** Everything it changed for T3 Connect on the host is in. Its
-paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. No binary of
-6701 ran here: comparisons with "official" used 6627, and 6701 was read as source.
+paths, bodies and errors are those of 6627, only moved to `environmentConnectHttp.ts`. Taking over a
+home, the attacks and the start of a trial ran against the official program of 6701 too; the rest was compared with 6627.
 
 ## Works on the rig
 
 | Area | What was seen |
 | --- | --- |
 | In place | A home linked by the official server goes on with ours, without signing in or linking again, and back again. The same holds for a home that ours linked, and for a request to join an account that ours filed and the official server finished. Files in `userdata/secrets` have the original's names and formats. |
+| In place, with the database's upgrade | `takeover.sh`, all as wanted: 6627 (links) → ours → 6701 → ours → 6701, and ours (links) → 6701 → ours. Each time the machine kept its id, keys and public name, the phone went on with its old sign-in and could connect anew, nobody signed in, and the project was there. **6627 cannot come back after ours or 6701**: it refuses the upgraded database (migration 181, it knows 178). |
 | One server at a time | Both servers take the home's lock, so the second does not start (exit 78). |
 | A phone | The original's client library gets status, connects, exchanges its credential with a DPoP proof, opens the socket and makes RPC calls through the tunnel. |
 | `t3 connect` | `login`, `link`, `publish`, `status` (text and JSON), `unlink`, `logout`, `--for`, `request status`, `request cancel`. `status` gives the official text apart from the path of the binary. Each binary unlinked a home the other had linked, and the relay forgot the machine. |
@@ -33,8 +34,8 @@ paths, bodies and errors are those of 6627, only moved to `environmentConnectHtt
 
 `server/src/connect/check/attack.mjs` tries 78 cases in the relay's name to both servers:
 replayed, expired, long-lived, for another machine, person, relay or purpose, signed with another
-key, altered, and twelve equal ones at once. None that should fail got in, and the answers were the
-official ones. `lies.mjs` brings 21 false links and link proofs, which both servers treat alike.
+key, altered, and twelve equal ones at once. None that should fail got in, and the answers were those of
+the official 6627 and 6701. `lies.mjs` brings 21 false links and link proofs, which both servers treat alike.
 Links that are false are refused. A redirect from the relay is not followed. DPoP proofs are
 attacked in `auth/dpop_tests.blood` and `http/bound_tests.blood`.
 
@@ -159,14 +160,16 @@ right if those must go too.
 # RELAYSRC: a copy of the original source with its packages installed. Ports 48810 to 48813.
 sh server/src/connect/check/setup.sh DIR RELAYSRC
 server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run without the local addresses
+# HOME must be new. The first program links, each later one takes over, the last one unlinks.
+server/src/connect/check/takeover.sh DIR RELAYSRC HOME PORT NAME=BINARY NAME=BINARY …
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
 # Needs Go, and HOME linked and signed in through run.sh. About 20 s.
 go run server/src/connect/check/tls/main.go DIR server/src/connect/check/run.sh HOME BINARY
 ```
 
-**Without `run.sh` this build talks to production**, as the official one does. A failsafe worth adding
-to `tools/dev-env.sh`: set `T3CODE_RELAY_URL=https://localhost:1` unless it is set.
+**Without `run.sh` this build talks to production**, as the official one does. `tools/dev-env.sh` sets
+`T3CODE_RELAY_URL=https://localhost:1` as a failsafe.
 
 ## Trying it against production
 
