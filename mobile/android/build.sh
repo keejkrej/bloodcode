@@ -1,32 +1,56 @@
 #!/bin/bash
-# Builds out/mobile/bloodcode.apk from a clean checkout: the app in Blood, the window in Java.
-# No Gradle and no downloads. Override the variables for another machine.
+# Builds the Android app from a clean checkout: the app in Blood, the window in Java. No Gradle and
+# no downloads.
+#   build.sh [--relay https://NAME]             out/mobile/Bloodcode-test.apk, for an emulator
+#   build.sh --release --relay https://NAME     out/mobile/Bloodcode.apk, to give away
+# A release is signed with the key that key.sh made once. Android takes an update only when it is
+# signed with the key of the app that is there. The two kinds have different package names, so a
+# test never meets the real one. The relay's address goes into the app and into nothing else here.
 set -euo pipefail
+umask 022
+RELEASE= RELAY=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --release) RELEASE=1; shift ;;
+        --relay) RELAY="${2:?an address follows --relay}"; shift 2 ;;
+        *) echo "usage: build.sh [--release] [--relay https://NAME]" >&2; exit 2 ;;
+    esac
+done
+[ -z "$RELAY" ] || [[ "$RELAY" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || { echo "The relay is https:// and a name, with nothing after it." >&2; exit 2; }
 cd "$(dirname "$0")/../.."
 export ANDROID_HOME="${ANDROID_HOME:-/Volumes/SSD/mac-offload/Library/Android/sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
 export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
 TOOLS="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/36.0.0}"
 JAR="$ANDROID_HOME/platforms/android-36/android.jar"
-SRC=mobile/android OUT=out/mobile/android APK=out/mobile/bloodcode.apk
+SRC=mobile/android OUT=out/mobile/android
+VERSION=0.2.0 CODE=$(git rev-list --count HEAD)
+if [ -n "$RELEASE" ]; then
+    KEYS="${BLOODCODE_KEYS:-$HOME/.config/bloodcode-signing}" APK=out/mobile/Bloodcode.apk ID=dev.bloodcode.phone
+    KEY="$KEYS/android.p12" PASS="file:$KEYS/android.password"
+    [ -f "$KEY" ] || { echo "There is no signing key at $KEY. Copy the one you have there, or make the first with mobile/android/key.sh" >&2; exit 1; }
+else
+    APK=out/mobile/Bloodcode-test.apk ID=dev.bloodcode.phone.test KEY=out/mobile/test.p12 PASS=pass:test-only
+fi
 mkdir -p "$OUT/lib/arm64-v8a" "$OUT/classes"
 
 blood build mobile --emit cdylib --target android-arm64 -o "$OUT/lib/arm64-v8a/libt3mobile.so" --db .blood/android
 "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm -D --defined-only "$OUT/lib/arm64-v8a/libt3mobile.so" | grep -q " T JNI_OnLoad$" || { echo "the library does not export JNI_OnLoad" >&2; exit 1; }
 "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-debug "$OUT/lib/arm64-v8a/libt3mobile.so"
 
+rm -rf "$OUT/more" && mkdir -p "$OUT/more/values"
+printf '<resources><string name="relay" translatable="false">%s</string><string name="app" translatable="false">Bloodcode%s</string></resources>\n' "$RELAY" "$([ -n "$RELEASE" ] || echo ' test')" > "$OUT/more/values/build.xml"
 "$TOOLS/aapt2" compile --dir $SRC/res -o "$OUT/res.zip"
+"$TOOLS/aapt2" compile --dir "$OUT/more" -o "$OUT/more.zip"
 "$TOOLS/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest $SRC/AndroidManifest.xml -A $SRC/assets \
-    --min-sdk-version 28 --target-sdk-version 36 --version-code 1 --version-name 0.1 --java "$OUT/gen" "$OUT/res.zip"
+    --min-sdk-version 28 --target-sdk-version 36 --version-code "$CODE" --version-name "$VERSION" --rename-manifest-package $ID $([ -n "$RELEASE" ] || echo --debug-mode) "$OUT/res.zip" "$OUT/more.zip"
 rm -rf "$OUT/classes" && mkdir "$OUT/classes"
 "$JAVA_HOME/bin/javac" -nowarn -Xlint:-options --release 17 -cp "$JAR" -d "$OUT/classes" $SRC/java/dev/bloodcode/phone/*.java
 "$TOOLS/d8" --release --min-api 28 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
 (cd "$OUT" && "$JAVA_HOME/bin/jar" uf0 base.apk classes.dex lib/arm64-v8a/libt3mobile.so)
 "$TOOLS/zipalign" -f -P 16 4 "$OUT/base.apk" "$OUT/aligned.apk"
 
-# A key for this machine only. A phone that already has the app wants the same key for updates.
-KEY="${ANDROID_KEYSTORE:-out/mobile/debug.keystore}"
-[ -f "$KEY" ] || "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEY" -storepass android -keypass android -alias bloodcode \
-    -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=bloodcode debug" 2>/dev/null
-"$TOOLS/apksigner" sign --ks "$KEY" --ks-pass pass:android --out "$APK" "$OUT/aligned.apk"
-"$TOOLS/apksigner" verify "$APK" && echo "ok: $APK"
+[ -n "$RELEASE" ] || [ -f "$KEY" ] || "$JAVA_HOME/bin/keytool" -genkeypair -keystore "$KEY" -storetype PKCS12 -storepass test-only -alias bloodcode \
+    -keyalg EC -groupname secp256r1 -validity 10000 -dname "CN=Bloodcode test" 2>/dev/null
+"$TOOLS/apksigner" sign --ks "$KEY" --ks-pass "$PASS" --v4-signing-enabled false --out "$APK" "$OUT/aligned.apk"
+"$TOOLS/apksigner" verify --min-sdk-version 28 "$APK" && echo "ok: $APK, version $VERSION ($CODE), $ID"
