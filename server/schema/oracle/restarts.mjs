@@ -99,7 +99,7 @@ const both = await Promise.all(["official", "ours"].map(async (kind, n) => {
   for (let round = 1; round <= (loop ? 6 : part === "twice" ? 1 : 0); round++) {
     await s.up();
     Object.assign(s.model, { slow: again, long: 40_000 });
-    for (const end = Date.now() + 15_000; Date.now() < end && (heard(s, again) < (loop ? 1 : 3) || !busy.every((id) => s.runs(id).at(-1) !== "starting")); ) await sleep(20);
+    for (const end = Date.now() + 15_000; Date.now() < end && (heard(s, again) < (loop ? 1 : 3) || !busy.every((id) => (loop ? s.runs(id).at(-1) === "running" : s.runs(id).at(-1) !== "starting"))); ) await sleep(20);
     const went = heard(s, again);
     await down("SIGKILL");
     if (went === 0) break;

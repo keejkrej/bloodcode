@@ -25,7 +25,8 @@ fn parse_ps(output: str, pid: i64) -> Option<Seen> {
     .None
 }
 
-fn observe(pid: i64) -> Option<Seen> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn observe(pid: i64) -> Option<Seen> needs { std.sys.Process, std.sys.Fs, std.sys.Env, t3.platform.WinSys } {
+    if t3.platform.is_windows() { return observe_windows(pid).0.clone() }
     if !(std.os.target() is .MacOs) { return observe_proc(pid) }
     let cmd = std.sys.command("/bin/ps")
     cmd.args = ["-ww", "-o", "pid=,stat=,lstart=,args=", "-p", "$pid"]
@@ -36,6 +37,17 @@ fn observe(pid: i64) -> Option<Seen> needs { std.sys.Process, std.sys.Fs, std.sy
     cmd.timeout_ns = 5_000_000_000
     let out: std.sys.Output = (try std.sys.Process.run(cmd)).ok()?
     parse_ps(out.stdout, pid)
+}
+
+/// The process, and whether the number is surely nobody's. Windows does not say a command line without
+/// more questions, and its start time is exact to 100 ns, so that alone tells a process apart.
+fn observe_windows(pid: i64) -> (Option<Seen>, bool) needs { t3.platform.WinSys } {
+    let found: Result<Option<t3.platform.Running>, std.NotFound> = try t3.platform.look_for(pid.to_u64())
+    match found {
+        .Ok(.Some(r)) if r.at > 0 => (.Some(Seen { pid, started: "${r.at}", command: "", zombie: false }), false)
+        .Ok(.None) => (.None, true)
+        _ => (.None, false)
+    }
 }
 
 fn observe_proc(pid: i64) -> Option<Seen> needs { std.sys.Fs } {
@@ -53,11 +65,14 @@ fn observe_proc(pid: i64) -> Option<Seen> needs { std.sys.Fs } {
 @derive(Eq, Copy)
 enum Fate { Same, Gone, Unclear }
 
-fn fate(who: std.json.Value) -> Fate needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+fn fate(who: std.json.Value) -> Fate needs { std.sys.Process, std.sys.Fs, std.sys.Env, t3.platform.WinSys } {
     let pid = t3.config.get_i64(who, "pid") ?? return .Unclear
     match observe(pid) {
         // It is there but cannot be read, so nothing may be concluded.
-        .None => if t3.config.pid_alive(pid) { .Unclear } else { .Gone }
+        .None => {
+            let gone = if t3.platform.is_windows() { observe_windows(pid).1 } else { !t3.config.pid_alive(pid) }
+            if gone { .Gone } else { .Unclear }
+        }
         .Some(s) => {
             let command = t3.config.get_str(who, "command")
             if !s.zombie && t3.config.get_str(who, "startTime") == .Some(s.started.clone()) && (command is .None || command == .Some(s.command.clone())) { .Same } else { .Gone }
@@ -66,7 +81,7 @@ fn fate(who: std.json.Value) -> Fate needs { std.sys.Process, std.sys.Fs, std.sy
 }
 
 /// Writes down a cloudflared that this process started.
-fn track(state_dir: str, pid: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random } {
+fn track(state_dir: str, pid: i64) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, t3.platform.WinSys } {
     let _: Option<()> = try {
         let client = observe(pid) ?? return
         let owner = observe(std.sys.Process.pid().to_i64()) ?? return
@@ -80,7 +95,7 @@ fn forget(state_dir: str, pid: i64) needs { std.sys.Fs } { let _ = try std.sys.F
 
 /// Stops what earlier servers left running. Only a process that still has the recorded number,
 /// start time and command line is touched.
-fn reap(state_dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn reap(state_dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, t3.platform.WinSys } {
     let dir = t3.platform.join(state_dir, LEDGER)
     let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(dir)).ok() ?? []
     for e in entries {
@@ -96,12 +111,15 @@ fn reap(state_dir: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sy
     }
 }
 
-fn stop_left(client: std.json.Value) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn stop_left(client: std.json.Value) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Clock, t3.platform.WinSys } {
     let state = fate(client)
     let pid = t3.config.get_i64(client, "pid") ?? return true
     for signal in [std.os.SIGTERM, 9] {
         if state != .Same { break }
-        let _ = try std.sys.Process.kill(pid.to_u64(), signal)
+        if t3.platform.is_windows() {
+            let at = std.num.parse_u64(t3.config.get_str(client, "startTime") ?? "") ?? 0
+            let _ = t3.platform.end_exactly(pid.to_u64(), at)
+        } else { let _ = try std.sys.Process.kill(pid.to_u64(), signal) }
         for _ in 0..40 {
             std.time.sleep(std.time.Duration { ns: 50_000_000 })
             state = fate(client)
@@ -116,4 +134,41 @@ test "ps lines are read as the original reads them" {
     let seen = parse_ps(line, 4711) ?? return
     assert seen.started == "Thu Dec  4 05:06:07 2026" && seen.command == "/a b/cloudflared tunnel run" && !seen.zombie
     assert parse_ps(line, 4712) is .None && parse_ps("", 1) is .None
+}
+
+test "only the very program a dead server left is ended" {
+    provide { std.sys.Host, t3.platform.WinSys } {
+        let dir = std.test.TempDir.with_prefix("ledger")?
+        defer dir.close_quiet()
+        let cmd = std.sys.command(if t3.platform.is_windows() { "C:\\Windows\\System32\\ping.exe" } else { "/bin/sleep" })
+        cmd.args = if t3.platform.is_windows() { ["-n", "30", "127.0.0.1"] } else { ["30"] }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer child.abort()
+        let pid = child.pid().to_i64()
+        let file = t3.platform.join(t3.platform.join(dir.path(), LEDGER), "$pid.json")
+        track(dir.path(), pid)
+        let text = std.sys.Fs.read_text(file)?
+        let v = t3.config.parse(text) ?? .Null
+        let client = t3.config.get_str(t3.config.get(v, "client") ?? .Null, "startTime") ?? ""
+        let owner = t3.config.get_str(t3.config.get(v, "owner") ?? .Null, "startTime") ?? ""
+        assert client != "" && owner != ""
+
+        // Its server lives.
+        reap(dir.path())
+        assert child.try_wait()? is .None && std.sys.Fs.exists(file)?
+
+        // Its server is gone, and so is the program: another one has the number now.
+        let owner_gone = "\"owner\":{\"pid\":2147480000,\"startTime\":\"1\"}"
+        let head = text[0..std.text.find(text, "\"owner\"") ?? 0].clone()
+        let other = std.text.replace(head, "\"startTime\":${quoted(client)}", "\"startTime\":\"7\"")
+        std.sys.write_text(file, "$other$owner_gone}")?
+        reap(dir.path())
+        assert child.try_wait()? is .None && !std.sys.Fs.exists(file)?
+
+        // Its server is gone and it still runs.
+        std.sys.write_text(file, "$head$owner_gone}")?
+        reap(dir.path())
+        assert child.wait_within(5_000_000_000)? is .Some(_)
+        assert !std.sys.Fs.exists(file)?
+    }
 }
