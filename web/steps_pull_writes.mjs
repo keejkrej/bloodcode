@@ -80,13 +80,20 @@ export default async (t) => {
   say((await seen("Rebase and merge")).length === 0, "a way the repository does not allow is not there")
   await press("Squash and merge")
   await press("Auto-merge (squash and merge)…", "button"); await wait("Auto-merge acme/app #5?")
+  // From here the host needs seconds for each answer, so the panel reads for a while after a write.
+  change((s) => { s.slow = 1500 })
   await press("Auto-merge (squash and merge)", "button")
   await wrote("EnablePullRequestAutoMerge", (v) => JSON.stringify(v).includes("SQUASH") && JSON.stringify(v).includes("PR_5"), "a second press gives the host the order, with the chosen way")
   say(await reads(/The +Git +host +merges +it +once +its +rules +allow/), "and it says that the host will do it")
+  say((await seen(/^Auto-merge .*…$/, "button")).length === 0, "until it was read again, the same order is not offered twice")
   await press("Pull request actions", "button")
+  say(await wait("Reading it again…"), "and a menu says that it is being read"); await shot("reading")
+  say(await wait(/^Disable auto-merge…/, { ms: 30000 }), "the open menu gets the new entries by itself")
   await press(/^Disable auto-merge…/); await wait("Disable auto-merge of acme/app #5?")
   await press("Disable auto-merge", "button")
   await wrote("DisablePullRequestAutoMerge", () => true, "and it can be taken back")
+  say(await wait(/^Auto-merge .*…$/, { role: "button", ms: 30000 }), "then it is offered again")
+  change((s) => { s.slow = 0 })
 
   // Everything is fine now, and then someone pushes.
   const checks = (c) => rollup([["unit", 11, c], ["lint", 12, c], ["build", 13, "SUCCESS"]])

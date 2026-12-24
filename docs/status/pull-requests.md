@@ -50,6 +50,10 @@ dialog that names repository and number, with the focus on Cancel. Reviews and m
 out. When the connection drops before the answer, the panel says that it may have gone through, and reads the pull
 request again. The text of a comment stays until the host has taken it.
 
+After an order the panel offers no other one until the host was read again, because what it knows is older than the
+order. It says "Reading it again…" meanwhile, and a menu that is open gets the new entries by itself. The live steps
+make the host slow at that point.
+
 ## Missing compared with the original
 
 - Remarks on lines, replies and resolving; asking for reviewers; editing the title, the text and labels; updating the
