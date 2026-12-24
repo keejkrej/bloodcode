@@ -36,9 +36,9 @@ Railway account or this service can use every machine that is linked to it, just
   read theirs or the dashboard's. Link only machines you trust.
 - The TLS library is Blood's own. It speaks TLS 1.3 only, and nobody has audited it.
 
-What would remove this trust is TLS that ends on your computer: Railway's TCP proxy would pass bytes
-that it cannot read, and the certificate would live on the machine. That needs a certificate and a
-port for each machine. It is not built.
+TLS that ends on your computer would hide the traffic from someone who only looks on. It is not built, and
+whoever controls the relay and the domain could still get a certificate of their own.
+`docs/status/relay.md` says what it would cost.
 
 ## What it costs
 
@@ -109,12 +109,12 @@ cd ..
 railway up --service relay
 ```
 
-The build compiles the relay and takes several minutes. If the builder fails, build the program on
-your computer and send only that. First change `dockerfilePath` in `railway.ts` to
-`Dockerfile.prebuilt` and apply it, then:
+The build compiles the relay and takes several minutes. You can also build on your computer and send
+only the programs. **The dashboard then offers the connector to you**, for each system that you built. First
+change `dockerfilePath` in `railway.ts` to `Dockerfile.prebuilt` and apply it, then:
 
 ```sh
-relay/build.sh linux-x64 relay/dist/t3-relay
+relay/build.sh image
 railway up relay --service relay --path-as-root --no-gitignore
 ```
 
@@ -149,8 +149,13 @@ the key also forgets the owner's account, so going back takes the setup code aga
 The connector is one program. It runs beside the official T3 Code, changes none of its files, and
 leaves T3 Connect and links between your machines as they are, so you can move one machine at a time.
 
-Build it with `relay/build.sh mac`, `linux-x64` or `linux-arm64`, and copy the result to the machine.
-Then, there:
+**If the dashboard has the button "Get the connector"**, press it and paste the line for your system into a
+terminal on the machine. It fetches the program, compares its checksum, links the machine and starts the
+service. It works for 15 minutes. Only you get such a line, and without it nobody can download anything. The
+checksum shows that the file arrived whole. It comes from the same relay, so it does not prove who built it.
+
+Otherwise build it with `relay/build.sh mac`, `linux-x64` or `linux-arm64`, and copy the result to the
+machine. Then, there:
 
 ```sh
 ./t3-relay link https://connect.example.com --service
@@ -203,6 +208,14 @@ ones you made with other addresses stay as they are.
   terminals use WebSockets, which have no such limit, and clients reconnect by themselves.
 - One address may hold 256 connections, and one machine serves 480 visitors at once. When it is full, the
   address with the most gives one up. An upload that sends nothing for a minute ends. Sign-ins and codes are limited to a few dozen a minute.
+- When the relay itself is full, it cuts requests without an answer first, never an open WebSocket. Your linked
+  machines have places that strangers cannot take, up to 4 for each key.
+- **Two addresses can hold all 8 places for linking a machine**, for ten minutes at a time. Then `t3-relay link` says that
+  too many codes wait; try again later. Machines that are linked already do not notice.
+- With `approve on`, one browser or address can have 5 devices waiting at a time. More are refused until one of them was let in or
+  ten minutes have passed.
+- Files leave a little of the line unused so that messages stay quick: a file alone gets about nine tenths of it, and a
+  message beside files takes 0.1 to 0.2 seconds longer. On a line that loses packets files are much slower.
 - **There must be exactly one relay.** `railway scale REGION=1` adds a copy beside the one in another region.
   To move it, name both in one command: `railway scale OLD=0 NEW=1`. A second relay on the same volume waits
   ten seconds, says so in its log and does not start.
