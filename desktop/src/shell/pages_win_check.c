@@ -385,7 +385,7 @@ int main(int argc, char **argv) {
     said("a file is not opened", !strcmp(title(1), "Pressed 4"), g_state[1]);
     click(1, "moved");
     pump(800);
-    said("nor by a redirect", !strstr(g_state[1], "file:"), g_state[1]);
+    said("nor by a redirect", !strstr(g_state[1], "file:") && strstr(g_state[1], "\"failed\":\"http://127.0.0.1:48791/to-file\""), g_state[1]);
     t3_shell_preview_open(1, LEN(site));
     loaded(1, 8000);
     pump(300);
