@@ -13,10 +13,15 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 PART="${1:?net or bridge}"
 case "$PART" in net) PORT="${PORT:-38731}" ;; bridge) PORT="${PORT:-38732}" ;; *) echo "net or bridge" >&2; exit 2 ;; esac
+if [ "$PART" = net ]; then
+    . mobile/android/env.sh
+    bloodcode_java_home
+    bloodcode_android_home
+fi
 . mobile/check/server.sh
 if [ "$PART" = net ]; then
-    JAVA="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}/bin"
-    SDK="${ANDROID_HOME:-/Volumes/SSD/mac-offload/Library/Android/sdk}"
+    JAVA="$JAVA_HOME/bin"
+    SDK="$ANDROID_HOME"
     GSON=$(find "$SDK/cmdline-tools" -type f -name 'gson-[0-9]*.jar' | sort | tail -1)
     [ -n "$GSON" ] || { echo "missing the Android SDK's Gson (JVM check only)" >&2; exit 1; }
     SRC=mobile/android/java/dev/bloodcode/phone
