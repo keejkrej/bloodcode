@@ -32,7 +32,9 @@ fresh test homes. Linux was not tried.
 | Another provider, fresh context, `/compact` | Orchestration's check (`server/schema/driver/check.sh`), with the real Codex program and a stand-in model. |
 | Pull requests and issues on GitHub | See below. |
 | Provider list | Both CLIs' version, sign-in, models, skills and (Codex) usage limits, compared field by field with the official server on the same machine. `server.getConfig`, `server.refreshProviders`, `providerStatuses` events, and `provider.auth.subscribe` / `provider.install.subscribe`, which always say idle. |
-| Several accounts of one provider | Each instance has a home folder, variables, sessions, models and status of its own. `tools/accounts-check.mjs` runs two of each driver with `tools/stand-in-account.mjs` against both servers. |
+| Several accounts of one provider | Each instance has a home folder, variables, sessions, models and status of its own. `tools/accounts-check.mjs` runs two of each driver with `tools/stand-in-account.mjs` against both servers. `tools/accounts-add.mjs` starts with the usual two and adds a second and a third account of Codex and of Claude with the calls the app makes, signs each in through a stand-in, runs a thread as each and removes one. |
+| Updating and installing provider programs | `upkeep.blood`: the newest version from npm, an update the way the program was installed (npm, pnpm, bun, Homebrew, its own updater), an install with the maker's script, and updates by itself while no agent works, if chosen. Tested with stand-ins only: no real program was installed or updated. |
+| Codex accounts beside a shared home | `shadow.blood`: `shadowHomePath` keeps the sign-in apart and links the rest, laid out as the original does. |
 | Signing in and out, per instance | The provider's own program does it with the instance's home (`sign_in.blood`): the browser page, a device code, a pasted code or a key given straight to it. The server keeps none of them. `tools/accounts-sign-in.mjs`; no real account was used, and Windows was not tried. |
 | Terminals | One script of 14 calls against both servers gave the same frames, except how output is cut into pieces. |
 | Git | `vcs.*`, `git.*`, `review.*`: status and branch subscriptions, branches, worktrees, pull, commit and push, branch and commit diffs. The replies follow answers recorded from the official server. |
@@ -232,8 +234,7 @@ Providers:
   its mark cannot be read.
 - Threads of delegated work report failing MCP servers like any other. In the original they do not.
 - Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
-- Installing or updating a provider's program from T3 Code. It fails with a typed error.
-- For an account: `shadowHomePath` (such an instance is refused), `autoCompactWindow` and `idleCompaction`, and
+- For an account: `idleCompaction`, and
   anything that uses `usageAccess`, which is only kept.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.

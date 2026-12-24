@@ -141,6 +141,13 @@ All of the program's names are in `wire/src/identity.blood`. `pair` without
 - Unknown `/api/…` paths answer 404. The original serves the web client's page.
 - Telemetry is reported as locked off. Browser traces are accepted and dropped.
 
+## What the settings for threads do
+
+- `autoResumeLimitedThreads`, `snoozeLimitedThreads`: `orch/limits.blood`. `keepAwakeWhileAgentsWork`: `orch/awake.blood`
+  runs `caffeinate` or `systemd-inhibit`, and on Windows a PowerShell that asks for it (not run there). `responseStreamingMode`: `orch/streaming.blood`.
+- `promptSuggestionsEnabled`: `orch/suggestions.blood`. `providerHealthRefreshInterval`: `provider/health.blood`.
+- Kept without an effect: `idleCompaction`, `usageLimitSources`, `textGenerators`, `enableAgentDeviceAccess`.
+
 ## Missing
 
 Each of these is refused with a message or an error, except where noted.

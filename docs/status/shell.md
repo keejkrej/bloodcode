@@ -133,7 +133,12 @@ be opened without signing in. The account connects other machines and lists thos
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
-  (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
+  (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`. `proactive.blood`
+  opens a panel by itself, once for each turn and never against the user. New browser tabs, a person's and an
+  agent's, get their size, zoom and look from `App.usual_tab` (`settings_browser.blood`).
+- Settings → Providers: `settings_provider_care.blood` has updates, installs and the check interval, `model_editor.blood`
+  own models with their options, `settings_models.blood` the model and effort buttons that other pages use too.
+  Settings → Tools: `settings_tools.blood` and the form in `tool_form.blood`; the page is absent without `mcpServers`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -232,10 +237,11 @@ be opened without signing in. The account connects other machines and lists thos
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
-  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
-  entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, storage clean-up, default actions, and one change for all environments at once.
+  dropped. Without a page: SnapShots, Devices, Sharing & access. Left out of the others: language, usage data,
+  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, thread
+  details, side chat target, editing keybindings, hosts and issue trackers, storage clean-up, default actions, load
+  balancing, usage providers and text generators, browser profiles, the floating preview, key and mouse presses in
+  recordings, and one change for all environments at once. Panels do not open by themselves for subagents.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.
