@@ -60,8 +60,38 @@ try {
     if (-not $refused -or (Get-Acl -LiteralPath $state).Sddl -ne $initial) { throw 'Unsafe existing ACL was accepted or modified.' }
     Set-Acl -LiteralPath $state -AclObject $clean
   }
+  # Protected legacy files can have access rules independent of a safe parent.
+  $secrets = Join-Path $state 'secrets'
+  New-Item -ItemType Directory -Path $secrets | Out-Null
+  foreach ($file in @((Join-Path $state 'statev2.sqlite'), (Join-Path $secrets 'synthetic-key.BIN'))) {
+    [IO.File]::WriteAllText($file, 'unchanged')
+    $private = Get-Acl -LiteralPath $file
+    $legacy = Get-Acl -LiteralPath $file
+    $legacy.SetAccessRuleProtection($true, $true)
+    $legacy.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Read', 'Allow'))
+    Set-Acl -LiteralPath $file -AclObject $legacy
+    $initial = (Get-Acl -LiteralPath $file).Sddl
+    $refused = $false
+    try { & $installer | Out-Null } catch {
+      if ($_.Exception.Message -notmatch 'read access to another account' -or
+          -not $_.Exception.Message.Contains($file)) { throw }
+      $refused = $true
+    }
+    if (-not $refused -or (Get-Acl -LiteralPath $file).Sddl -ne $initial -or
+        [IO.File]::ReadAllText($file) -ne 'unchanged') { throw 'Unsafe legacy file was accepted or modified.' }
+    Set-Acl -LiteralPath $file -AclObject $private
+  }
   if (Get-ChildItem -LiteralPath $env:T3CODE_HOME -Force) { throw 'Installer wrote into the T3 test directory.' }
-  Write-Output 'ok  private install, preserved ACLs on upgrade, refusal of shared writes and inherited reads, T3 untouched'
+  [IO.Directory]::Delete($env:T3CODE_HOME)
+  New-Item -ItemType Junction -Path $env:T3CODE_HOME -Target $base | Out-Null
+  $refused = $false
+  try { & $installer | Out-Null } catch {
+    if ($_.Exception.Message -notmatch 'overlapping Bloodcode and T3 Code') { throw }
+    $refused = $true
+  } finally { [IO.Directory]::Delete($env:T3CODE_HOME) }
+  if (-not $refused -or -not (Test-Path -LiteralPath $binary)) { throw 'Unsafe reverse junction was accepted.' }
+  Write-Output 'ok  private install and upgrade, unsafe directory and file ACLs refused, reverse junction refused'
+
 } finally {
   $env:USERPROFILE = $previousProfile
   $env:HOME = $previousHome
