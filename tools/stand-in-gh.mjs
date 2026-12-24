@@ -1,4 +1,5 @@
-// Answers `gh api` from a file instead of GitHub, for tools/pulls-write-check.mjs. It never opens a
+// Answers `gh api` from a file instead of GitHub, for tools/pulls-write-check.mjs
+// and tools/pulls-watch-check.mjs. It never opens a
 // connection. Every request is written to a log, and one it does not know is refused and marked
 // there, so that a check can fail on it.
 // T3_STAND_IN_GH names the folder with `state.json` and `requests.ndjson`.
@@ -26,8 +27,11 @@ function answer(status, value) {
 }
 const find = (repository, number) => state.pulls.find((p) => p.repository === repository && p.number === Number(number));
 const known = (owner, name) => (state.repositories[`${owner}/${name}`] ? { nameWithOwner: `${owner}/${name}`, ...state.repositories[`${owner}/${name}`] } : null);
+const totals = (nodes, key) => Object.entries(Object.groupBy(nodes, (n) => n[key] ?? n.status)).map(([state, all]) => ({ state, count: all.length }));
+const counted = (commits) => ({ nodes: commits.nodes.map(({ commit: { statusCheckRollup: { state, contexts } } }) => ({ commit: { statusCheckRollup: { state, contexts: { ...contexts, checkRunCountsByState: totals(contexts.nodes, "conclusion"), statusContextCountsByState: [] } } } })) });
+const list = (nodes = []) => ({ totalCount: nodes.length, nodes, pageInfo: { hasNextPage: false } });
 /** The pull request under the names that all queries use together. */
-const shown = (p) => ({ __typename: "PullRequest", ...p, repository: undefined, compare: undefined, baseRef: { compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false } } }, headRef: p.headGone ? null : { target: { oid: p.headRefOid } } });
+const shown = (p) => ({ __typename: "PullRequest", ...p, commits: counted(p.commits), comments: list(p.comments), reviews: list(p.reviews), reviewThreads: list(), mergeQueueRemovals: { filteredCount: 0, nodes: [] }, repository: undefined, compare: undefined, baseRef: { compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false } } }, headRef: p.headGone ? null : { target: { oid: p.headRefOid } } });
 
 if (args[0] !== "api" || after("--hostname") !== "github.com" || !args.includes("--include")) {
   note({ unknown: args.join(" ") });

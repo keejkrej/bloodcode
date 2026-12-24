@@ -2,30 +2,18 @@
 // the remotes are local, and nothing leaves this machine. It counts what was sent, since each
 // change may happen only once.
 // usage: node tools/pulls-write-check.mjs BINARY PORT
-//
-// No real account can be reached, even if a stand-in were missing. The server's home, its search
-// path and its sign-in for `gh` are made up, and its way to the network leads nowhere. Before the
-// first change the check also asks who is signed in, and gives up unless it is the stand-in.
+// tools/stand-ins.mjs says why no real account can be reached. Before the first change the check also
+// asks who is signed in, and gives up unless it is the stand-in.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { check, finish, makeRoot, pause, startServer, until } from "./test-server.mjs";
+import { aPull, standIns } from "./stand-ins.mjs";
 
 const [binary, port] = process.argv.slice(2);
-const here = import.meta.dirname;
 const { root } = makeRoot();
 process.once("SIGTERM", () => process.exit(143));
-const at = (...parts) => path.join(root, ...parts);
-for (const folder of ["bin", "user", "state", "gh-config", "tmp"]) fs.mkdirSync(at(folder));
-for (const [name, script] of [["gh", "stand-in-gh.mjs"], ["codex", "stand-in-codex.mjs"]]) fs.writeFileSync(at("bin", name), `#!/bin/sh\nexec '${process.execPath}' '${path.join(here, script)}' "$@"\n`, { mode: 0o755 });
-const PATH = `${at("bin")}:/usr/bin:/bin:/usr/sbin:/sbin`;
-// A login shell would otherwise put this machine's own programs first.
-fs.writeFileSync(at("user", ".profile"), `PATH='${PATH}'\nexport PATH\n`);
-fs.writeFileSync(at("user", ".gitconfig"), `[user]\n\tname = T\n\temail = t@example.com\n[init]\n\tdefaultBranch = main\n${["acme", "guest"].map((o) => `[url "file://${at(o)}.git"]\n\tinsteadOf = https://github.com/${o}/app.git\n\tinsteadOf = https://github.com/${o}/app\n`).join("")}`);
-const extra = {
-  PATH, HOME: at("user"), SHELL: "/bin/sh", TMPDIR: at("tmp"), CODEX_HOME: at("user", ".codex"), CLAUDE_CONFIG_DIR: at("user", ".claude"), T3_STAND_IN_GH: at("state"),
-  GH_CONFIG_DIR: at("gh-config"), GH_TOKEN: "stand-in", GITHUB_TOKEN: "stand-in", HTTPS_PROXY: "http://127.0.0.1:1", HTTP_PROXY: "http://127.0.0.1:1", https_proxy: "http://127.0.0.1:1", http_proxy: "http://127.0.0.1:1", GIT_SSH_COMMAND: "/usr/bin/false",
-};
+const { at, extra, PATH, requests, stateFile, change } = standIns(root);
 const git = (folder, ...args) => execFileSync("/usr/bin/git", ["-C", folder, ...args], { encoding: "utf8", env: { PATH, HOME: extra.HOME }, stdio: ["ignore", "pipe", "ignore"] }).trim();
 const put = (folder, name, text) => { fs.mkdirSync(path.dirname(path.join(folder, name)), { recursive: true }); fs.writeFileSync(path.join(folder, name), text); };
 const commit = (folder, name, text, message) => { put(folder, name, text); git(folder, "add", "-A"); git(folder, "commit", "-q", "-m", message); return git(folder, "rev-parse", "HEAD"); };
@@ -49,17 +37,8 @@ for (const [branch, to, ref] of [["fix-five", "acme", "refs/heads/fix-five"], ["
 }
 git(app, "checkout", "-q", "main");
 
-const requests = () => fs.existsSync(at("state", "requests.ndjson")) ? fs.readFileSync(at("state", "requests.ndjson"), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
 const sent = () => requests().filter((r) => r.writes);
-const stateFile = at("state", "state.json");
-const change = (edit) => { const state = JSON.parse(fs.readFileSync(stateFile, "utf8")); edit(state); fs.writeFileSync(stateFile, JSON.stringify(state)); };
-const pull = (number, more) => ({
-  repository: "acme/app", id: `PR_${number}`, number, title: `Pull ${number}`, body: "Body", url: `https://github.com/acme/app/pull/${number}`, state: "OPEN", isDraft: false, baseRefName: "main", headRefName: "fix-five", headRefOid: heads["acme fix-five"],
-  mergedAt: null, closedAt: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-02T00:00:00Z", isCrossRepository: false, headRepository: { id: "R_1", name: "app", nameWithOwner: "acme/app", viewerPermission: "WRITE" }, headRepositoryOwner: { __typename: "User", login: "acme" },
-  mergeStateStatus: "BLOCKED", mergeable: "MERGEABLE", viewerCanUpdate: true, viewerCanUpdateBranch: true, viewerDidAuthor: false, author: { __typename: "User", login: "someone" }, autoMergeRequest: null, isInMergeQueue: false, isMergeQueueEnabled: false, behindBy: 2,
-  reviewRequests: { nodes: [] }, commits: { nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { pageInfo: { hasNextPage: false }, nodes: [["unit", 11, "FAILURE"], ["lint", 12, "FAILURE"], ["build", 13, "SUCCESS"]].map(([name, job, conclusion]) => ({ __typename: "CheckRun", id: `C_${job}`, name, status: "COMPLETED", conclusion, detailsUrl: `https://github.com/acme/app/actions/runs/900/job/${job}`, isRequired: false })) } } } }] },
-  ...more,
-});
+const pull = (number, more) => aPull(number, { headRefOid: heads["acme fix-five"], ...more });
 fs.writeFileSync(stateFile, JSON.stringify({
   fail: null,
   repositories: Object.fromEntries(["acme/app", "guest/app"].map((name) => [name, { viewerPermission: "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false }])),
