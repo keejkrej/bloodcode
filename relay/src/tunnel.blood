@@ -1,0 +1,181 @@
+/// The one connection between a machine and the relay, as a value: bytes in, frames out and back.
+/// It shares the way fairly: words and live streams go at once, long transfers only while the
+/// network keeps up.
+namespace relay
+
+/// Without a byte for this long, the other side is gone.
+const SILENCE_MS: i64 = 45_000
+const PING_MS: i64 = 15_000
+/// Long transfers wait while more than this waits here, so that live bytes never queue far back.
+const QUEUE: u64 = 32_768
+/// More unsent bytes than flow control ever allows.
+const MAX_QUEUE: u64 = 67_108_864
+const PIPE_MIN: u64 = 65_536
+const PIPE_START: u64 = 262_144
+const PIPE_MAX: u64 = 8_388_608
+/// How much slower than its best an answer may be before the way counts as full.
+const SLACK_MS: i64 = 60
+
+/// Bytes on their way into a socket.
+pub struct Out { pub bytes: std.bytes.Bytes = std.bytes.Bytes.new(), pub taken: u64 = 0 }
+
+pub fn Out.waiting(o: Out) -> u64 { o.bytes.len() - o.taken }
+
+/// Forgets what the socket took. A buffer that once grew large is given back.
+pub fn Out.took(mut o: Out, n: u64) {
+    o.taken += n
+    if o.taken == o.bytes.len() {
+        if o.bytes.cap() > 262_144 { o.bytes = std.bytes.Bytes.new() } else { o.bytes.clear() }
+        o.taken = 0
+    } else if o.taken > 262_144 {
+        o.bytes.consume(o.taken)
+        o.taken = 0
+    }
+}
+
+/// How many bulk bytes may be on their way at once. It grows while answers come back as fast as
+/// the fastest did, and shrinks once they queue somewhere.
+struct Pipe {
+    sent: u64 = 0
+    acked: u64 = 0
+    room: u64 = PIPE_START
+    /// The total whose answer is being timed, and since when.
+    mark: u64 = 0
+    since: i64 = 0
+    best: i64 = 1_000_000
+    best_at: i64 = 0
+    full: bool = false
+}
+
+fn Pipe.left(p: Pipe) -> u64 { let on_way = p.sent - p.acked; if on_way >= p.room { 0 } else { p.room - on_way } }
+
+fn Pipe.add(mut p: Pipe, n: u64, now: i64) {
+    p.sent += n
+    if p.mark <= p.acked { p.mark = p.sent; p.since = now }
+    if p.left() < PIECE { p.full = true }
+}
+
+fn Pipe.answered(mut p: Pipe, total: u64, now: i64) {
+    if total <= p.acked || total > p.sent { return }
+    p.acked = total
+    if total < p.mark { return }
+    let took = now - p.since
+    // Routes change, so an old best does not count for ever.
+    if took < p.best || now - p.best_at > 30_000 { p.best = took; p.best_at = now }
+    if took > p.best * 2 + SLACK_MS { p.room = std.num.max(PIPE_MIN, p.room / 4 * 3) }
+    else if p.full { p.room = std.num.min(PIPE_MAX, p.room + p.room / 4) }
+    p.full = false
+    if p.sent > p.acked { p.mark = p.sent; p.since = now }
+}
+
+pub struct Tunnel {
+    /// The side that dialled masks what it sends, as RFC 6455 asks.
+    mask: Option<std.rand.Rng> = .None
+    rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    part: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub out: Out = Out {}
+    pipe: Pipe = Pipe {}
+    got: u64 = 0
+    told: u64 = 0
+    heard: i64 = 0
+    pinged: i64 = 0
+    /// Set once nothing more may be sent and `out` is the last.
+    pub closing: bool = false
+    /// What the other side did wrong.
+    pub broken: Option<str> = .None
+}
+
+/// The side that accepted the connection.
+pub fn Tunnel.accepted(now: i64) -> Tunnel { Tunnel { heard: now, pinged: now } }
+
+/// The side that dialled it.
+pub fn Tunnel.dialled(seed: u64, now: i64) -> Tunnel { Tunnel { mask: .Some(std.rand.seeded(seed)), heard: now, pinged: now } }
+
+fn Tunnel.frame(mut t: Tunnel, opcode: u8, payload: [u8]) {
+    let key: Option<[u8; 4]> = .None
+    if t.mask is .Some(_) {
+        let rng = t.mask ?? std.rand.seeded(0)
+        let n = rng.next()
+        t.mask = .Some(rng)
+        key = .Some([(n & 255).to_u8(), ((n >> 8) & 255).to_u8(), ((n >> 16) & 255).to_u8(), ((n >> 24) & 255).to_u8()])
+    }
+    http.ws_encode_frame_into(mut t.out.bytes, true, opcode, payload, key)
+    if t.out.waiting() > MAX_QUEUE { t.broken = .Some("the connection is too slow") }
+}
+
+pub fn Tunnel.send(mut t: Tunnel, f: Frame, now: i64) {
+    if t.closing { return }
+    if f is .Data { bulk, bytes, .. } && bulk { t.pipe.add(bytes.len(), now) }
+    t.frame(http.WS_OPCODE_BINARY, encode(f).view_of())
+}
+
+pub fn Tunnel.say(mut t: Tunnel, w: Word) {
+    if !t.closing { t.frame(http.WS_OPCODE_BINARY, encode(.Say(w.clone())).view_of()) }
+}
+
+/// Ends the connection once everything said so far is out.
+pub fn Tunnel.close(mut t: Tunnel) {
+    if t.closing { return }
+    let normal: [u8; 2] = [3, 232]
+    t.frame(http.WS_OPCODE_CLOSE, normal[0..2])
+    t.closing = true
+}
+
+/// How much of a long transfer may go out now.
+pub fn Tunnel.bulk_room(t: Tunnel) -> u64 { if t.closing || t.out.waiting() > QUEUE { 0 } else { std.num.min(PIECE, t.pipe.left()) } }
+
+/// Takes bytes from the socket and returns the frames they complete.
+pub fn Tunnel.receive(mut t: Tunnel, bytes: [u8], now: i64) -> Vec<Frame> {
+    let out: Vec<Frame> = []
+    if t.broken is .Some(_) { return out }
+    t.heard = now
+    t.rx.push_bytes(bytes)
+    let at: u64 = 0
+    while t.broken is .None {
+        match http.ws_decode_frame(t.rx.view_range(at, t.rx.len()), MAX_MESSAGE) {
+            .Incomplete => break
+            .TooLarge { .. } => { t.broken = .Some("a message is too long") }
+            .Malformed => { t.broken = .Some("not a WebSocket frame") }
+            .Frame { frame, consumed } => {
+                at += consumed
+                try { t.take(frame, mut out, now)? } catch { Broken { why } => { t.broken = .Some(why) } }
+            }
+        }
+    }
+    t.rx.consume(std.num.min(at, t.rx.len()))
+    if t.got > t.told { t.told = t.got; t.send(.Ack { total: t.got }, now) }
+    out
+}
+
+fn Tunnel.take(mut t: Tunnel, frame: http.WsFrame, mut out: Vec<Frame>, now: i64) fails { Broken } {
+    // The side that dialled masks, the other does not.
+    if frame.masked == (t.mask is .Some(_)) { fail Broken { why: "a wrongly masked frame" } }
+    match frame.opcode {
+        8 => { t.close(); return }
+        9 => { if !t.closing { t.frame(http.WS_OPCODE_PONG, frame.payload.view_of()) }; return }
+        10 => return
+        0 | 2 => ()
+        _ => fail Broken { why: "a frame of the wrong kind" }
+    }
+    // Proxies on the way may cut messages into several frames.
+    if t.part.len() + frame.payload.len() > MAX_MESSAGE { fail Broken { why: "a message is too long" } }
+    t.part.push_bytes(frame.payload.view_of())
+    if !frame.fin { return }
+    let f = decode(t.part.view_of())?
+    t.part.clear()
+    match f {
+        .Ack { total } => t.pipe.answered(total, now)
+        .Data { bulk, bytes, .. } => { if bulk { t.got += bytes.len() }; out.push(f) }
+        _ => out.push(f)
+    }
+}
+
+/// Called about once a second. `false` means that the other side is gone.
+pub fn Tunnel.tick(mut t: Tunnel, now: i64) -> bool {
+    if now - t.heard > SILENCE_MS { return false }
+    if t.mask is .Some(_) && !t.closing && now - t.pinged >= PING_MS {
+        t.pinged = now
+        t.frame(http.WS_OPCODE_PING, [])
+    }
+    true
+}

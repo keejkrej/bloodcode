@@ -61,8 +61,14 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   our own (macOS 14), and checks keep none.
 - Agents in the browser panel: `App.browse(BrowseAsk { id, thread_id, tab, act })` in `browse.blood`, with
   the answer in `App.browsed` under the same id. It can list tabs, open, go back, forward and reload,
-  take a snapshot, click, type, evaluate and make a picture. It works only in tabs of that thread. A
-  page nobody looks at is woken behind the window for half a minute.
+  take a snapshot, click, type, press a key, scroll, evaluate and make a picture. It works only in tabs
+  of that thread. A page nobody looks at is woken behind the window for half a minute, and a page gets
+  the keys only from the user's click or from the app, never from a script.
+- `serve.blood` does that work for the server's agents. `client/browse.blood` offers the panel on the
+  stream `previewAutomation.connect` and answers each request with `previewAutomation.respond`. These
+  two are ours: the original drives its tabs over file descriptors with Chrome's protocol, which WebKit
+  lacks. The messages have the shapes of the original's `previewAutomation.ts`. A server that does not
+  know the stream, like the original, is left alone.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -94,11 +100,12 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
 | `file:`, `mailto:`, redirects to a file and downloads are refused; the page finds nothing of the app and brings no cookies | Real window, test page |
-| An agent's snapshot, click, typing, script and picture, also in a page nobody sees | Real window, test page |
+| An agent's snapshot, click, typing, keys, scrolling, waiting, script and picture, also in a page nobody sees, without taking the keys from the user | Real window, test page |
+| The agents' stream: offer, request, answer, a stream that ends, a server that does not know it | Tests; ran against our server and the official one, which both do not know it |
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
 | Reading an answer aloud, without code and addresses | Real window; the system voice wrote into memory; tests |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
-| Every check above on the bundle, with its own `t3` | Real window, 2026-12-24 |
+| Every check above on the bundle, with its own `t3`, after merging `blood-rewrite` at 8d1e181 | Real window, 2026-12-24 |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |
 
 ## Not checked
@@ -124,8 +131,11 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   original copies a web link.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
-- Browser: nothing connects `App.browse` to the server yet, so agents cannot reach it. Not there: find on
-  the page, the device toolbar, picking elements and notes for the agent, recordings, picture in picture,
+- Agents in the browser: the server's half (`previewAutomation.*` and the `preview_*` tools) comes from
+  the agent tools, and the two have not met yet. Not offered: hover, drag, select, uploads, dialogs,
+  resizing, color scheme and recordings. Keys are sent as events of the page, so what only the system's
+  own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
+- Browser: not there: find on the page, the device toolbar, picking elements and notes for the agent, recordings, picture in picture,
   profiles, `prompt()` dialogs, downloads, and tabs after a restart.
 - Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a

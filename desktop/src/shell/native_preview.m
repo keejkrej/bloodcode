@@ -59,8 +59,19 @@ static WKWebsiteDataStore *store(void) {
 // The window of a check is never active, and AppKit keeps the first click into such a window to itself.
 @interface T3WebView : WKWebView
 @end
+static bool g_give;
+static NSView *metal(void);
 @implementation T3WebView
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return t3_shell_is_quiet() || [super acceptsFirstMouse:e]; }
+// WebKit takes the keys whenever a script moves the focus in a page. Only the user's click or the
+// app may give them away, or what the user types elsewhere would end up in a page an agent uses.
+- (BOOL)becomeFirstResponder {
+    NSEventType now = NSApp.currentEvent.type;
+    if (g_give || now == NSEventTypeLeftMouseDown || now == NSEventTypeRightMouseDown || now == NSEventTypeOtherMouseDown) return [super becomeFirstResponder];
+    NSWindow *win = self.window;
+    dispatch_async(dispatch_get_main_queue(), ^{ if (win.firstResponder == win) [win makeFirstResponder:metal()]; });
+    return NO;
+}
 @end
 
 @interface T3Page : NSObject <WKNavigationDelegate, WKUIDelegate>
@@ -283,7 +294,7 @@ static void stage(T3Page *p) {
 
 // A click at a point of the page, in its own points from the top left. The user's pointer stays
 // where it is, and the page sees a real click.
-int32_t t3_shell_preview_press(uint64_t tab, float x, float y) {
+int32_t t3_shell_preview_press(uint64_t tab, float x, float y, uint32_t times) {
     @autoreleasepool {
         T3Page *p = page(tab);
         NSWindow *win = p.view.window;
@@ -294,10 +305,14 @@ int32_t t3_shell_preview_press(uint64_t tab, float x, float y) {
         number++;
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
         NSResponder *keys = win.firstResponder;
+        g_give = true;
         [p.view mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:at modifierFlags:0 timestamp:now windowNumber:win.windowNumber context:nil eventNumber:number clickCount:0 pressure:0.0f]];
-        [p.view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:at modifierFlags:0 timestamp:now windowNumber:win.windowNumber context:nil eventNumber:number clickCount:1 pressure:1.0f]];
-        [p.view mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:at modifierFlags:0 timestamp:now + 0.05 windowNumber:win.windowNumber context:nil eventNumber:number clickCount:1 pressure:0.0f]];
+        for (NSInteger i = 1; i <= (NSInteger)MIN(times, 3u); i++) {
+            [p.view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:at modifierFlags:0 timestamp:now windowNumber:win.windowNumber context:nil eventNumber:number clickCount:i pressure:1.0f]];
+            [p.view mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:at modifierFlags:0 timestamp:now + 0.05 windowNumber:win.windowNumber context:nil eventNumber:number clickCount:i pressure:0.0f]];
+        }
         if (win.firstResponder != keys) [win makeFirstResponder:keys];
+        g_give = false;
         return 1;
     }
 }
@@ -319,7 +334,9 @@ void t3_shell_preview_focus(uint64_t tab) {
     @autoreleasepool {
         NSView *base = metal();
         T3Page *p = page(tab);
+        g_give = true;
         if (p && !p.view.hidden) [base.window makeFirstResponder:p.view]; else if (page_at_keys(base.window)) [base.window makeFirstResponder:base];
+        g_give = false;
     }
 }
 
@@ -398,18 +415,29 @@ int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const u
     }
 }
 
-// Writes what the page shows to a PNG file. The answer is {"ask", "ok", "value"} with its size as "WxH".
+// Writes what the page shows to a PNG file. The answer is {"ask", "ok", "value"} with its size as
+// "WxH". Without a path the value is JSON with the picture in it, one pixel for each point.
 int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, uint64_t len) {
     @autoreleasepool {
         T3Page *p = page(tab);
         NSString *file = string(path, len);
-        if (!p || file.length == 0) return 0;
+        if (!p || !file) return 0;
         stage(p);
         WKSnapshotConfiguration *how = [[WKSnapshotConfiguration alloc] init];
         how.afterScreenUpdates = !p.view.hidden && !t3_shell_is_quiet();
         [p.view takeSnapshotWithConfiguration:how completionHandler:^(NSImage *image, NSError *e) {
             CGImageRef pixels = [image CGImageForProposedRect:NULL context:nil hints:nil];
             NSBitmapImageRep *rep = pixels ? [[NSBitmapImageRep alloc] initWithCGImage:pixels] : nil;
+            if (rep && file.length == 0) {
+                NSBitmapImageRep *small = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:NULL pixelsWide:(NSInteger)MAX(1.0, ceil(image.size.width)) pixelsHigh:(NSInteger)MAX(1.0, ceil(image.size.height)) bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:0 bitsPerPixel:0];
+                NSGraphicsContext *to = [NSGraphicsContext graphicsContextWithBitmapImageRep:small];
+                CGContextSetInterpolationQuality(to.CGContext, kCGInterpolationHigh);
+                CGContextDrawImage(to.CGContext, CGRectMake(0.0, 0.0, small.pixelsWide, small.pixelsHigh), pixels);
+                NSData *made = [small representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+                NSString *json = [NSString stringWithFormat:@"{\"mimeType\":\"image/png\",\"width\":%ld,\"height\":%ld,\"data\":\"%@\"}", (long)small.pixelsWide, (long)small.pixelsHigh, [made base64EncodedStringWithOptions:0]];
+                tell(@{ @"tab" : @(p.tab), @"ask" : @(ask), @"ok" : @((bool)(made != nil)), @"value" : made ? json : @"the picture could not be made" });
+                return;
+            }
             NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
             bool ok = png && [png writeToFile:file atomically:YES];
             NSString *said = ok ? [NSString stringWithFormat:@"%ldx%ld", (long)rep.pixelsWide, (long)rep.pixelsHigh] : (e.localizedDescription ?: @"the picture could not be written");
