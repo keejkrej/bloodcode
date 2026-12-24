@@ -1,10 +1,11 @@
 // Stands in for `codex` without a model. As `codex exec` it writes commit messages, titles and
 // descriptions. As an app-server it says OK to every message, and pretends to have run the commands
 // that a message orders with lines such as `run: git push`, or, after three seconds and in vain,
-// `fail: git push`; after `wait` it goes on until it is stopped. It runs nothing. What it was asked goes to `prompts.ndjson`.
+// `fail: git push`; after `wait` it goes on until it is stopped. It writes review guides too. It runs nothing. What it was asked goes to `prompts.ndjson`.
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { guide, note } from "./stand-in-guide.mjs";
 
 const args = process.argv.slice(2);
 const after = (name) => args[args.indexOf(name) + 1];
@@ -14,7 +15,13 @@ if (args.includes("app-server")) await serve();
 if (args[0] !== "exec") process.exit(1);
 const prompt = fs.readFileSync(0, "utf8");
 fs.appendFileSync(path.join(process.env.T3_STAND_IN_GH, "prompts.ndjson"), `${JSON.stringify({ prompt, source: after("--thread-source") })}\n`);
-const wanted = Object.keys(JSON.parse(fs.readFileSync(after("--output-schema"), "utf8")).properties);
+const asks = JSON.parse(fs.readFileSync(after("--output-schema"), "utf8"));
+if (asks.properties.stops) {
+  note({ args: args.map((a, i) => (["--output-schema", "--output-last-message"].includes(args[i - 1]) ? "FILE" : a)), schema: asks, prompt });
+  fs.writeFileSync(after("--output-last-message"), JSON.stringify(await guide(prompt)));
+  process.exit(0);
+}
+const wanted = Object.keys(asks.properties);
 const words = { title: "Add the written thing", body: "## Summary\n- It \"works\"\n\n## Testing\n- Not run", subject: "Write the thing.", branch: "written thing", needsRefinement: false };
 fs.writeFileSync(after("--output-last-message"), JSON.stringify(Object.fromEntries(wanted.map((key) => [key, words[key]]))));
 

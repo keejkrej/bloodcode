@@ -1,4 +1,4 @@
-// A place where a server meets stand-ins instead of `gh`, `codex` and GitHub's repositories.
+// A place where a server meets stand-ins instead of `gh`, `codex`, `claude` and GitHub's repositories.
 //
 // No real account can be reached, even if a stand-in were missing. The server's home, its search
 // path and its sign-in for `gh` are made up, and its way to the network leads nowhere.
@@ -11,7 +11,7 @@ export function standIns(root) {
   const here = import.meta.dirname;
   const at = (...parts) => path.join(root, ...parts);
   for (const folder of ["bin", "user", "state", "gh-config", "tmp"]) fs.mkdirSync(at(folder));
-  for (const [name, script] of [["gh", "stand-in-gh.mjs"], ["codex", "stand-in-codex.mjs"]]) fs.writeFileSync(at("bin", name), `#!/bin/sh\nexec '${process.execPath}' '${path.join(here, script)}' "$@"\n`, { mode: 0o755 });
+  for (const [name, script] of [["gh", "stand-in-gh.mjs"], ["codex", "stand-in-codex.mjs"], ["claude", "stand-in-claude.mjs"]]) fs.writeFileSync(at("bin", name), `#!/bin/sh\nexec '${process.execPath}' '${path.join(here, script)}' "$@"\n`, { mode: 0o755 });
   const PATH = `${at("bin")}:/usr/bin:/bin:/usr/sbin:/sbin`;
   // A login shell would otherwise put this machine's own programs first.
   fs.writeFileSync(at("user", ".profile"), `PATH='${PATH}'\nexport PATH\n`);

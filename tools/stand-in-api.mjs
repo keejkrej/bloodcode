@@ -26,10 +26,10 @@ function answerOne(folder, method, where, body, accept) {
   const find = (repository, number) => state.pulls.find((p) => p.repository === repository && p.number === Number(number));
   const known = (owner, name) => (state.repositories[`${owner}/${name}`] ? { nameWithOwner: `${owner}/${name}`, ...state.repositories[`${owner}/${name}`] } : null);
   const totals = (nodes, key) => Object.entries(Object.groupBy(nodes, (n) => n[key] ?? n.status)).map(([state, all]) => ({ state, count: all.length }));
-  const counted = (commits) => ({ nodes: commits.nodes.map(({ commit: { statusCheckRollup: { state, contexts } } }) => ({ commit: { statusCheckRollup: { state, contexts: { ...contexts, checkRunCountsByState: totals(contexts.nodes, "conclusion"), statusContextCountsByState: [] } } } })) });
   const list = (nodes = []) => ({ totalCount: nodes.length, nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const counted = (commits) => ({ nodes: commits.nodes.map(({ commit: { statusCheckRollup: { state, contexts } } }) => ({ commit: { id: "CM_1", oid: "c".repeat(40), messageHeadline: "Work", committedDate: "2026-01-01T00:00:00Z", parents: { totalCount: 1 }, authors: list(), statusCheckRollup: { state, contexts: { ...contexts, checkRunCountsByState: totals(contexts.nodes, "conclusion"), statusContextCountsByState: [] } } } })) });
   /** The pull request under the names that all queries use together. */
-  const shown = (p) => ({ __typename: "PullRequest", ...p, commits: counted(p.commits), comments: list(p.comments), reviews: list(p.reviews), reviewThreads: list(), mergeQueueRemovals: { filteredCount: 0, nodes: [] }, repository: undefined, compare: undefined, baseRef: { refUpdateRule: null, compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } }, headRef: p.headGone ? null : { id: `REF_${p.number}`, target: { oid: p.headRefOid } }, stack: null });
+  const shown = (p) => ({ __typename: "PullRequest", reactionGroups: [], latestReviews: list(), reviewDismissals: list(), ...p, commits: counted(p.commits), comments: list(p.comments), reviews: list(p.reviews), reviewThreads: list(p.reviewThreads), mergeQueueRemovals: { filteredCount: 0, nodes: [] }, repository: undefined, compare: undefined, baseRef: { refUpdateRule: null, compare: { behindBy: p.behindBy ?? 0 }, rules: { nodes: [], pageInfo: { hasNextPage: false, endCursor: null } } }, headRef: p.headGone ? null : { id: `REF_${p.number}`, target: { oid: p.headRefOid } }, stack: null });
 
   const issues = (repository) => (state.issues ?? []).filter((i) => i.repository === repository);
   /** An issue under the names that all queries use together. */
@@ -129,11 +129,13 @@ function answerOne(folder, method, where, body, accept) {
     // `patch` of a pull request in the state is its whole diff.
     const patch = method === "GET" && accept.includes("application/vnd.github.diff") && find(id, rest.match(/^pulls\/(\d+)$/)?.[1])?.patch;
     if (patch) answer(200, patch);
-    if (method === "GET" && rest.startsWith("stacks?pull_request=")) {
-      const number = Number(rest.slice(20));
-      const one = (state.stacks ?? []).find((x) => x.repository === id && x.pulls.includes(number));
+    if (method === "GET" && /^stacks(\/\d+$|\?pull_request=)/.test(rest)) {
+      const [, by, number] = rest.match(/^stacks(\/|\?pull_request=)(\d+)/);
+      const one = (state.stacks ?? []).find((x) => x.repository === id && (by === "/" ? x.number === Number(number) : x.pulls.includes(Number(number))));
       const layer = (p) => ({ number: p.number, title: p.title, draft: p.isDraft, state: p.state === "OPEN" ? "open" : "closed", merged_at: p.mergedAt, head: { ref: p.headRefName, sha: p.headRefOid } });
-      answer(200, one ? [{ id: 70 + one.number, number: one.number, url: `https://api.github.com/repos/${id}/stacks/${one.number}`, html_url: `https://github.com/${id}/stacks/${one.number}`, base: { ref: one.base }, pull_requests: one.pulls.map((n) => layer(find(id, n))) }] : []);
+      const whole = one && { id: 70 + one.number, number: one.number, url: `https://api.github.com/repos/${id}/stacks/${one.number}`, html_url: `https://github.com/${id}/stacks/${one.number}`, base: { ref: one.base }, pull_requests: one.pulls.map((n) => layer(find(id, n))) };
+      if (by !== "/") answer(200, whole ? [whole] : []);
+      answer(whole ? 200 : 404, whole ?? { message: "Not Found" });
     }
     // `merges` in the state is how a merge goes on: the answer to the order, and then to each question.
     if (/^pulls\/\d+\/merge-async(\/|$)/.test(rest) && (method === "PUT" || method === "GET")) {

@@ -13,8 +13,8 @@ export const plain = (v) => JSON.stringify(v, (_, x) => (x && typeof x === "obje
 /** How a call ended: `ok`, or why it did not. */
 export const outcome = (exit) => (exit._tag === "Success" ? "ok" : JSON.stringify(exit.cause?.map?.((c) => c.error?.detail ?? c.error?._tag ?? (c.defect ? "defect" : c._tag))));
 
-/** `world` makes the state of GitHub. Ends the check unless both servers are seen to speak to their stand-in. */
-export async function twoServers(ours, theirs, port, world) {
+/** `world` makes the state of GitHub, `settings` the servers' first ones. Ends the check unless both servers are seen to speak to their stand-in. */
+export async function twoServers(ours, theirs, port, world, settings) {
   const { root } = makeRoot();
   process.once("SIGTERM", () => process.exit(143));
   const places = await Promise.all([ours, theirs].map(async (binary, i) => {
@@ -28,7 +28,7 @@ export async function twoServers(ours, theirs, port, world) {
     const app = place.at("app");
     execFileSync("/usr/bin/git", ["init", "-q", "-b", "main", app]);
     execFileSync("/usr/bin/git", ["-C", app, "remote", "add", "origin", "https://github.com/acme/app.git"]);
-    const server = await startServer(binary, String(Number(port) + i), { root: own, home: place.at("home"), extra: place.extra });
+    const server = await startServer(binary, String(Number(port) + i), { root: own, home: place.at("home"), extra: place.extra, settings });
     await server.call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "App", workspaceRoot: app });
     return { ...place, server };
   }));
