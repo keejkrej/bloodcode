@@ -67,7 +67,7 @@ for step in "$@"; do
       RUN_ENV="PATH=/usr/bin:/bin:/usr/sbin:/sbin T3CODE_CLOUDFLARED_PATH=$home.check/bin/cloudflared" node "$here/desktop.mjs" "$port" "$home" "$here/run.sh" "$dir" "$home" "$bin" </dev/null >"$home.check/$name.log" 2>&1 & app=$!
       until pid=$(sed -n 's/^desktop: server pid //p' "$home.check/$name.log") && [ -n "$pid" ]; do sleep 0.05; done ;;
     service*)
-      printf 'T3CODE_PORT=%s\nT3CODE_HOST=127.0.0.1\n' "$port" >"$home/service.env"; service="$bin"
+      printf 'T3CODE_PORT=%s\nT3CODE_HOST=127.0.0.1\nBLOODCODE_PORT=%s\nBLOODCODE_HOST=127.0.0.1\n' "$port" "$port" >"$home/service.env"; service="$bin"
       as_service install || { tail -3 "$home.check/$name.log"; service=""; exit 1; }
       pid=$(cat "$user/launchd/pid") ;;
     *) "$here/run.sh" "$dir" "$home" "$bin" serve --host 127.0.0.1 --port "$port" --no-browser </dev/null >"$home.check/$name.log" 2>&1 & pid=$! ;;

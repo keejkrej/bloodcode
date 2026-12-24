@@ -48,6 +48,43 @@ export default async (t) => {
   say(await reads(/Comment +posted/), "and it says so")
   await shot("comment")
 
+  // A text that was begun outlives the panel and the page.
+  const open = async () => { await press("Open pull requests", "button"); await press(/^Teach it five, #5/); await wait(/#5( with 1 remark)?$/, { role: "button", ms: 20000 }) }
+  await press(box); await type("Half a thought"); await sleep(600)
+  await press("Close pull requests", "button")
+  say(!/Half +a/.test(await t.words()), "closing the panel puts a begun comment away")
+  await press("Open pull requests", "button")
+  if (await wait(/^Teach it five, #5/, { ms: 1500 })) await press(/^Teach it five, #5/)
+  say(await reads(/Half +a +thought/), "and it is there again when the panel opens")
+  await page.go(t.origin); await wait("Message"); await open()
+  say(await reads(/Half +a +thought/), "also after the app was closed"); await shot("kept")
+  await still("and none of it went out")
+
+  // A remark on a line waits for the review.
+  await press("Show changes", "button")
+  await press("Remark on line 1 of five.txt", "button"); await shot("line")
+  await type("Count to `six`"); await sleep(100)
+  say(await reads(/Count +to +`six`/), "the number of a line opens a box for a remark on it, ready to write")
+  await press("Add to review", "button")
+  say(await wait("Finish review", { role: "button" }) && await wait("Show the remarks on line 1 of five.txt"), "it is marked, and waits for the review"); await shot("waiting")
+  await still("and nothing went out yet")
+  await sleep(700); await page.go(t.origin); await wait("Message"); await open()
+  say(await reads(/five\.txt:1/) && await reads(/Count +to +`six`/), "it is still there after a reload")
+  await press("Review", "button"); await shot("review")
+  await press("Submit review of #5 with 1 remark", "button")
+  await wrote(reviews, (v) => v.event === "COMMENT" && v.body === "Half a thought" && v.commit_id === t.head && JSON.stringify(v.comments) === JSON.stringify([{ path: "five.txt", line: 1, side: "RIGHT", body: "Count to `six`" }]), "one press sends the review with its remark, in one piece")
+  say(await reads(/Review +submitted/) && !/six/.test(await t.words()), "and then both are gone from here")
+
+  // Someone answers on a line, and gets an answer.
+  const person = { __typename: "User", login: "someone", avatarUrl: "https://example.com/a" }
+  change((s) => { s.subjects.T_1 = { __typename: "PullRequestReviewThread", threadPullRequest: { id: "PR_5" } } })
+  edit({ reviewThreads: [{ id: "T_1", isResolved: false, isOutdated: false, path: "five.txt", line: 1, diffSide: "RIGHT", comments: { totalCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "PullRequestReviewComment", id: "RC_1", author: person, body: "Since when?", createdAt: "2026-01-03T00:00:00Z", lastEditedAt: null, url: "https://github.com/acme/app/pull/5#r1", isMinimized: false, pullRequestReview: null, reactionGroups: [] }] } }] })
+  await press("Refresh", "button")
+  await press("Reply", "button"); await sleep(200); await type("Since today"); await shot("reply")
+  await still("a reply is not sent by writing it")
+  await press("Reply on #5", "button")
+  await wrote("AddReviewThreadReply", (v) => v.threadId === "T_1" && v.body === "Since today", "a press sends it to its conversation, once")
+  say(await reads(/Reply +posted/), "and it says so"); await shot("replied")
 
   await press("Request changes", "button")
   await press("Request changes on #5", "button")

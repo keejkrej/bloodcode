@@ -49,7 +49,7 @@ export default async (t) => {
   await type("Tidy up")
   await press("Create task")
   say(await wait(/prompt/i) && tasks().length === 0, "one without a prompt is not made"); await shot("no-prompt")
-  await press("Prompt"); await type("WRITE made.txt first"); await key("Enter"); await type("and no more")
+  await press("Prompt"); await type("W"); await sleep(200); say(!/Add +a +(title|prompt)/.test(await t.words()), "the note about it goes when the prompt is written"); await type("RITE made.txt first"); await key("Enter"); await type("and no more")
   say(await wait(/^Reasoning: /), "the model's options are there"); await choose(/^Reasoning: /, "High")
   say((await seen("On webhook")).length === 0, "a webhook is not offered")
   await shot("filled"); await t.dump()

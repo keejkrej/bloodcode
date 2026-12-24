@@ -12,7 +12,7 @@ client share. Checked on 2026-12-24 against our own server with a stand-in for `
 ```sh
 . tools/dev-env.sh f3
 web/build out/client
-STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 28 s; also uses the next port
+STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 36 s; also uses the next port
 STEPS=$PWD/web/steps_task_due.mjs web/check.sh /ABSOLUTE/t3 48904 out/task-due out/client    # a run by the clock, 30 to 90 s
 out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none task task-new task-narrow fleet-tasks
 ```
@@ -28,6 +28,7 @@ out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none 
 | The model's options, such as its effort, as the server lists them. Another model starts without any | Live, in the server's database; tests |
 | A task starts because its time has come, with the page closed: its thread appears in the list by itself, once | Live |
 | Changing one, also after a refusal | Live |
+| The note about a missing field goes as soon as the field is filled | Live; tests |
 | Pausing, going on, deleting after a question | Live |
 | Running at once: one press, one run, never repeated by itself | Live: counted in the database; tests |
 | A new thread for each run, in a new worktree, also in a project without a remote | Live |

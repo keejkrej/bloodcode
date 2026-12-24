@@ -112,7 +112,7 @@ export async function enlist(url, id, code, bound) {
   }
   let got
   try {
-    got = await trade(url, { subject_token: code, subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", client_label: "T3 Code in a browser", client_device_type: "unknown" }, s)
+    got = await trade(url, { subject_token: code, subject_token_type: "urn:t3:params:oauth:token-type:environment-bootstrap", client_label: "Bloodcode in a browser", client_device_type: "unknown" }, s)
   } catch (e) { throw e.refused ? new Trouble("The machine did not accept this code. Codes work once and end after a few minutes: make a new one there.", true) : e }
   if (got.key) try { await wait((await sessions("readwrite")).put(got, id)); sessionStorage.removeItem(TAB + id); return } catch { throw new Trouble("This browser does not let the page keep a session, so the machine cannot be added.") }
   await forget(id)
