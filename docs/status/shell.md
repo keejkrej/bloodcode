@@ -51,6 +51,29 @@ On a new home, the local server imports selected preferences before writing its 
 The window reads them when that ID appears and shows the import notice once. A local project can
 be opened without signing in. The account connects other machines and lists those still offline.
 
+## The window on Windows
+
+`native_win.c` puts a window procedure of its own in front of the toolkit's while the window is made
+(`t3_shell_claim` or `t3_shell_place` prepare that, so they come before the window). The window has the
+system's frame, shadow, snapping and animations but no title bar: the app's top bar moves it, and
+`chrome.blood` draws the three buttons at the right end from what `t3_shell_caption` tells. Their
+place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 shows its snap layouts there.
+`App.lights_w`, `App.head_left` and `App.caption_w` are the only questions the views ask about either system.
+
+- Alt opens a menu with the Mac menu bar's commands. F11 is full screen. Ctrl+Q follows the quit setting;
+  the X and Alt+F4 end the app at once, as in the original.
+- One app runs per Bloodcode home. A second start hands its `bloodcode://` link over (`t3_shell_claim`), shows the
+  window and ends. Beside a link every other argument is ignored, because a web page may have written it.
+- `native_win_files.c` has dropped files, thumbnails (WIC) and the hint for Ctrl+Q; `native_win_toast.c` the
+  notifications, through WinRT. A click opens the thread's link, so the scheme has to be registered.
+- `notify.blood` decides what is worth a notification. The Mac has none yet.
+- `secrets_win.c` keeps sessions in `native-client-sessions.sealed`, sealed with the user's Data Protection key.
+  `secrets_win_check.c` checks it.
+- Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen: the
+  toolkit's own `screenshot` writes nothing for a real window on Windows, only for a render without one.
+
+`tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
+
 ## How it fits together
 
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends
@@ -112,6 +135,19 @@ be opened without signing in. The account connects other machines and lists thos
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
   the system voice writes into memory.
+- On Windows the panel is `native_preview_win.c`, with a page of Microsoft Edge WebView2 for each tab in a
+  child window over the drawing. The runtime is found through Edge's updater, as Microsoft's loader does;
+  only the SDK's header is needed to build, pinned in `sysroot-windows.sh`. Pages keep their data in
+  `browser` in the state folder, have no web messages or host objects, and the rules of the Mac. The
+  toolkit wants its drawing above all child windows; our `DCompositionCreateDevice` puts it beneath them.
+  Agents work through DevTools calls inside the process, no port is opened. Without the runtime the panel
+  says so and links to Microsoft's page.
+- Voice on Windows is `native_voice_win.c`: SAPI, whose recogniser and voices work without a network. The
+  newer recogniser of Windows sends free dictation to Microsoft and is not used, so dictation is there only
+  for languages whose older recogniser is installed, and is less exact than on the Mac. Without one the
+  microphone's button stays away.
+- `pages_win_check.sh OUT_EXE` builds both without Blood into a program that tries them on Windows with a real
+  mouse and keys; `windows-try/40-preview.ps1` and `50-voice.ps1` run the app's own checks there.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
 
 ## Works
