@@ -119,6 +119,8 @@ await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, l
   const parent = await a.agent("later");
   const cut = await parent.call("delegate_task", { task: "HOLD never", title: "Cut", target });
   await b.settled(cut.remoteChild.threadId, (p) => p.runs.at(-1)?.status === "running");
+  // A run cut before its agent had the prompt is sent again only after a minute.
+  if (!(await until(() => b.prompts().some((p) => p.thread === cut.remoteChild.threadId), 20_000))) throw new Error("no prompt came");
   await b.restart();
   keep("after a restart there", brief(await ended("later", cut.taskId, 45_000)));
   const last = await parent.call("delegate_task", { task: "HOLD never", title: "Last", target });
