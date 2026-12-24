@@ -6,13 +6,19 @@
 #        check.sh bridge [PICTURES] the shared app through the functions the phones call: signs in,
 #                                   writes, approves, answers, stops, loses the server, rotates,
 #                                   starts again and signs out. Draws into PICTURES.
-# Build first: blood build server.main -o out/t3
-#              blood build relay.main -o out/t3-relay
+#        check.sh apk [PATH]       latest local Android build, native libraries and offline lint
+# Build first: blood build server -o out/t3
+#              blood build relayd.main -o out/t3-relay
 #              blood build t3mobile_shots.main -o out/t3mobile-shots
 set -euo pipefail
 cd "$(dirname "$0")/.."
-PART="${1:?net or bridge}"
-case "$PART" in net) PORT="${PORT:-38731}" ;; bridge) PORT="${PORT:-38732}" ;; *) echo "net or bridge" >&2; exit 2 ;; esac
+PART="${1:?net, bridge or apk}"
+case "$PART" in
+    apk) exec mobile/check/apk.sh "${2:-out/mobile/Bloodcode-test.apk}" ;;
+    net) PORT="${PORT:-38731}" ;;
+    bridge) PORT="${PORT:-38732}" ;;
+    *) echo "net, bridge or apk" >&2; exit 2 ;;
+esac
 if [ "$PART" = net ]; then
     . mobile/android/env.sh
     bloodcode_java_home
