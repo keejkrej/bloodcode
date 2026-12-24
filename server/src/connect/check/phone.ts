@@ -135,6 +135,15 @@ const main = Effect.gen(function* () {
         break;
       case "activity": print(step, yield* relay.getAgentActivitySnapshot({ clerkToken })); break;
       case "pause": yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, Number(tag) * 1000))); break;
+      case "asks": print(step, ((yield* relay.listHostRequests({ clerkToken })) as any)); break;
+      case "approve": case "reject": {
+        // What a person does on the T3 Connect screen with the machine PHONE_MACHINE names.
+        const asked = ((yield* relay.listHostRequests({ clerkToken })) as any).find((r: any) => r.environmentId === environmentId);
+        if (!asked) { print(step, "nothing to decide"); break; }
+        print(step, (yield* name === "approve" ? relay.approveHostRequest({ clerkToken, requestId: asked.requestId, hostKeyThumbprint: tag || asked.hostKeyThumbprint } as never)
+          : relay.rejectHostRequest({ clerkToken, requestId: asked.requestId } as never) as any).status);
+        break;
+      }
       case "unlink": print(step, yield* relay.unlinkEnvironment({ clerkToken, environmentId })); break;
       default: throw new Error(`unknown step ${step}`);
     }
