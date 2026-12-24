@@ -3,6 +3,7 @@
 //
 // A prompt says what its turn does, one step a line:
 //   WORK n          n pieces of work: thoughts, words, commands with their output, files read and changed
+//   BULK n          a command that prints n KB
 //   REPORT          a long answer with a table, code, and links to agents' threads and files
 //   COMPACT         the context is compacted
 //   LATER name      a command in the background that ends when the file WORK/go/name is there
@@ -101,6 +102,15 @@ if (args.includes("-p")) {
       const [, step, rest = ""] = line.match(/^(?:Task: |Prompt: )?([A-Z]+) ?(.*)$/) ?? [];
       await read();
       if (step === "WORK") for (let i = 0; i < Number(rest) && !mine.stopped; i++) { await piece(); if (i % 5 === 0) { await read(); await pause(1); } }
+      else if (step === "BULK") {
+        const lines = [];
+        for (let size = 0; size < Number(rest) * 1024;) {
+          const line = words(12);
+          lines.push(line);
+          size += line.length + 1;
+        }
+        await tool("Bash", { command: `cat ${words(1)}.log`, description: words(4) }, lines.join("\n"));
+      }
       else if (step === "REPORT") last = report();
       else if (step === "SAY") last = rest;
       else if (step === "LATER") later(rest);

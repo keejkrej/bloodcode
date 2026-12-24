@@ -108,7 +108,7 @@ const agent = (driver, name) => ({ driver, enabled: kinds.includes(name), config
 const server = await startServer(binary, port, {
   root, home: path.join(root, "home"),
   settings: { providerInstances: { codex: agent("codex", "codex"), claudeAgent: agent("claudeAgent", "claude") } },
-  extra: { HOME: dir("user"), CODEX_HOME: dir("codex-home"), CLAUDE_CONFIG_DIR: dir("claude-home"), T3CODE_RELAY_URL: "https://127.0.0.1:1",
+  extra: { HOME: dir("user"), T3CODE_THREAD_ID: "outer", BLOODCODE_THREAD_ID: "outer", CODEX_HOME: dir("codex-home"), CLAUDE_CONFIG_DIR: dir("claude-home"), T3CODE_RELAY_URL: "https://127.0.0.1:1",
     HTTP_PROXY: "http://127.0.0.1:1", ALL_PROXY: "http://127.0.0.1:1", ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", ENABLE_TOOL_SEARCH: "false", SHELL: shell, HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
 });
 const stdio = (command, args, env = []) => ({ transport: { type: "stdio", command, args, env: [{ name: "STARTED", value: started }, ...env] } });
@@ -232,6 +232,7 @@ await Promise.all(kinds.map(first));
 await change({ mcpServers: { bad: stdio(node, [stub, "bad"]) } });
 await Promise.all(kinds.map(changed));
 await slow;
+check("no command server inherited the launching thread", starts().length > 0 && starts().every((s) => !s.inherited && s.thread !== "outer"));
 check("secrets arrive in the header they are for", headers.length > 0 && headers.every((h) => h === HEADER), headers.length);
 check("no process has a secret in its arguments", lines.length > 5 && !lines.some((l) => l.includes(SECRET) || l.includes(HEADER)), lines.length);
 await pause(300);

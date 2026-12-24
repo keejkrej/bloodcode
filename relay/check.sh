@@ -16,10 +16,14 @@ run() { # NAME COMMAND...
     name=$1; shift; names="$names $name"
     ( if "$@" >"$logs/$name" 2>&1; then echo ok; else echo failed; fi >"$logs/$name.end" ) &
 }
+run context node relay/check/context.mjs
 run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
 run oidc node relay/check/oidc.mjs "$relay"
 run app node relay/check/app.mjs "$relay"
+run feed node relay/check/feed.mjs "$relay"
+run browser node relay/check/browser.mjs "$relay" "$t3"
+run integrated node relay/check/integrated.mjs "$relay" "$t3"
 run provision node relay/check/provision.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
 run programs node relay/check/programs.mjs "$relay"
@@ -34,7 +38,9 @@ if [ -n "$official" ]; then
     if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then run window node relay/check/window.mjs "$relay" "$official"; fi
 fi
 wait
-# Alone, because it measures.
+# Give the large transfers a steady load while measuring delivery times.
+run embedded node relay/check/chat.mjs "$relay" "$t3" --embedded
+wait
 run load node relay/check/load.mjs "$relay"
 wait
 run far node relay/check/far.mjs "$relay"

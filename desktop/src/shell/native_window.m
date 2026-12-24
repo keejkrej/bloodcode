@@ -15,9 +15,10 @@ void t3_shell_show_window(void) {
     @autoreleasepool {
         g_away = false;
         NSWindow *win = g_win;
-        if (!win || win.visible) return;
+        if (!win || (win.visible && win.keyWindow && NSApp.active)) return;
+        if (win.miniaturized) [win deminiaturize:nil];
         [win makeKeyAndOrderFront:nil];
-        [NSApp activateIgnoringOtherApps:YES];
+        if (!NSApp.active) [NSApp activateIgnoringOtherApps:YES];
     }
 }
 

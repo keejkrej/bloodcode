@@ -1,0 +1,105 @@
+namespace t3desktop.client
+
+const CHECK_RELAY: str = "https://relay.example.com"
+
+fn test_session(token: str) -> Credential { .Bound { token: token.clone(), key: [7u8; 32], expires_ms: 500_000 } }
+
+test "only current sign-ins and renewals reach the vault and restart" {
+    provide { std.sys.Host, Secrets.Nowhere } {
+        let dir = std.test.TempDir.with_prefix("account")?
+        defer dir.close_quiet()
+        let paths = wire.Paths.under(dir.path())
+        let h = Hub {}
+        let _ = h.order(.SignIn { relay: CHECK_RELAY })
+        let first = h.ledger.turn
+        let _ = h.order(.CancelSignIn)
+        assert !h.accept_session(first, CHECK_RELAY, test_session("late"), true)
+        let _ = h.order(.SignIn { relay: CHECK_RELAY })
+        assert !h.accept_session(h.ledger.turn, "https://other.example.com", test_session("other"), true)
+        assert h.accept_session(h.ledger.turn, CHECK_RELAY, test_session("current"), true)
+        let turn = h.ledger.turn
+        h.relay_failed(first, CHECK_RELAY, .Unauthorized { why: "old" })
+        h.relay_failed(turn, "https://other.example.com", .Unauthorized { why: "wrong relay" })
+        assert !h.ledger.revoked && !h.accept_session(first, CHECK_RELAY, test_session("late"), false)
+        assert !h.accept_session(turn, CHECK_RELAY, .Bound { key: [8u8; 32], token: "wrong device", expires_ms: 10 }, false)
+        assert load_account(paths, .Files, .None).session is .None
+        let hub = std.sync.Shared.new_mutex<Vec<Hub>>([move h])
+        defer std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+        let _ = manage(hub, paths, .Files)
+        let kept = load_account(paths, .Files, .Some("https://other.example.com"))
+        assert kept.account.relay == CHECK_RELAY && kept.session is .Some(.Bound { token: "current", .. })
+        let changed = kept.kept()
+        changed.relay = "https://other.example.com"
+        save_account(paths, changed)?
+        assert load_account(paths, .Files, .None).session is .None
+        changed = kept.kept()
+        changed.jkt = ""
+        save_account(paths, changed)?
+        assert load_account(paths, .Files, .None).session is .None
+        save_account(paths, kept.kept())?
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut all: Vec<Hub>| {
+            let _ = all[0].accept_session(turn, CHECK_RELAY, test_session("renewed"), false)
+            all[0].orders.push(.SignOut)
+        })
+        let _ = manage(hub, paths, .Files)
+        assert load_account(paths, .Files, .None).session is .None
+        assert Vault.Files.load(paths, RELAY_SESSION, false, CHECK_RELAY)? is .None
+    }
+}
+
+test "only an outstanding machine admission on this login can replace the slot" {
+    provide { std.sys.Host } {
+        let h = hub_signed_in([])
+        h.ledger.session = .Some(test_session("relay"))
+        h.admit(Saved { id: "" }, true)
+        let item = Listed { id: "office", env: "env", url: "https://office.relay.example.com", online: true }
+        h.ledger.hear([item.clone()])
+        let _ = h.settle_account(SECOND)
+        let earlier = h.ledger.listed[0].clone()
+        h.accept_machine(4, CHECK_RELAY, earlier, .Err(.Unreachable { why: "offline" }), SECOND)
+        assert h.slots.len() == 1 && h.slots[0].local && !h.slots[0].saved.account && h.slots[0].saved.relayed == ""
+        h.ledger.hear([])
+        let _ = h.settle_account(2 * SECOND)
+        assert h.slots.len() == 1
+        h.ledger.hear([item.clone()])
+        let _ = h.settle_account(3 * SECOND)
+        let current = h.ledger.listed[0].clone()
+        assert earlier.attempt != current.attempt
+        let card = Card { id: "env" }
+        h.accept_machine(4, CHECK_RELAY, earlier, .Ok((card.clone(), test_session("late"))), 3 * SECOND)
+        h.accept_machine(3, CHECK_RELAY, current, .Ok((card.clone(), test_session("previous login"))), 3 * SECOND)
+        assert h.slots.len() == 1
+        h.accept_machine(4, CHECK_RELAY, current, .Ok((card.clone(), test_session("new"))), 3 * SECOND)
+        h.accept_machine(4, CHECK_RELAY, earlier, .Ok((card.clone(), test_session("late"))), 3 * SECOND)
+        assert h.slots.len() == 2 && h.slots[1].saved.account && h.slots[1].pending is .Some(VaultWrite { c: .Bound { token: "new", .. }, .. })
+        assert h.slots[1].saved.has_session(.Some(test_session("new")))
+        assert !h.slots[1].saved.has_session(.Some(.Bound { key: [8u8; 32], token: "old", expires_ms: 10 }))
+        let old = h.roster()
+        old.for_account(Ledger {})
+        assert old.machines.len() == 0
+        h.slots[0].saved.account = true
+        assert h.drop_unlisted([]).len() == 1 && h.slots.len() == 1 && h.slots[0].local
+    }
+}
+
+test "a relay and public machine ids cannot redirect another session or alias its account" {
+    for name in [".", "..", "relay-account", "Relay-Account", "relay-account."] {
+        assert Card.read(std.bytes.of_str("{\"environmentId\":\"$name\"}")) is .None
+        assert Roster.read(Roster { machines: [Saved { id: name.clone(), urls: ["https://one.example"] }] }.text()).machines.len() == 0
+    }
+    assert at_relay(CHECK_RELAY, "office", "https://office.relay.example.com")
+    for url in ["https://office.relay.example.com:8443", "https://office.relay.example.com.evil", "https://relay.example.com", "https://other.relay.example.com", "http://office.relay.example.com"] {
+        assert !at_relay(CHECK_RELAY, "office", url)
+    }
+    provide { std.sys.Host, Secrets.Nowhere } {
+        let dir = std.test.TempDir.with_prefix("vault")?
+        defer dir.close_quiet()
+        let paths = wire.Paths.under(dir.path())
+        assert (try Vault.Files.save(paths, RELAY_SESSION, test_session("wrong"), false)) is .Err(_)
+        assert (try Vault.Files.save(paths, RELAY_SESSION, .Bearer("unbound"), false, CHECK_RELAY)) is .Err(_)
+        Vault.Files.forget(paths, "missing")?
+        let file = vault_file(paths, "undeletable")
+        std.sys.Fs.make_dir_all(std.path.join(file, "inside"))?
+        assert (try Vault.Files.forget(paths, "undeletable")) is .Err(_)
+    }
+}

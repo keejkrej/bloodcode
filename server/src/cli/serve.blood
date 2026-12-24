@@ -160,8 +160,13 @@ pub fn serve(o: Options) -> u8
     }
 }
 
-/// Whether this machine's own loopback address leads to the server, as a tunnel needs.
-fn answers_locally(host: Option<str>) -> bool { is_loopback(host) || host == .Some("0.0.0.0") }
+/// The connector always dials 127.0.0.1. Another 127/8 address could have a different owner.
+fn answers_locally(host: Option<str>) -> bool { host is .None || host == .Some("127.0.0.1") || host == .Some("0.0.0.0") }
+
+test "a relay may only forward to a listener bound on its exact loopback address" {
+    assert answers_locally(.None) && answers_locally(.Some("127.0.0.1")) && answers_locally(.Some("0.0.0.0"))
+    assert !answers_locally(.Some("127.0.0.2")) && !answers_locally(.Some("192.0.2.1"))
+}
 
 fn log_skipped(read: t3.config.Settings) needs { std.sys.Stdio } {
     if !read.skipped.is_empty() { log("warning: skipped provider instances with invalid names in settings.json: ${std.json.encode<Vec<str>>(read.skipped)}") }
@@ -285,8 +290,11 @@ fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.s
 /// The database, and the pairing token that a terminal start prints. A `quiet` one has no terminal.
 fn open_db(paths: wire.Paths, quiet: bool, now: i64) -> (sqlite.Db, Option<str>) needs { sqlite.Raw, std.sys.Random } fails { Failed } {
     let db = sqlite.Db.open(paths.db, .ReadWrite) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
-    let ready: Option<()> = try t3.store.tune(db)
-    if quiet && ready is .Some(_) { return (move db, .None) }
+    if (try t3.store.tune(db)) is .Err(_) {
+        sqlite.Db.close(move db)
+        fail Failed { message: "Cannot prepare ${paths.db}." }
+    }
+    if quiet { return (move db, .None) }
     let made: Option<t3.auth.PairingLink> = try t3.auth.create_pairing_link(db, t3.auth.admin_scopes(), t3.auth.STARTUP_SUBJECT, .None, t3.auth.PAIRING_TTL_MS, now)
     if made is .Some(link) { return (move db, .Some(link.credential.clone())) }
     sqlite.Db.close(move db)
@@ -351,12 +359,13 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
     let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
     defer t3.provider.Wiring.release(move wiring)
     let workspace = t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, paths.db, around, move Option.Some(orchestration.share()))
-    let areas = t3.rpc.Areas.new(move orchestration, move workspace, t3.connect.Connect.open(paths, environment, answers_locally(o.host), o.desktop, machine.os, machine.arch), t3.way.Way.open(paths.secrets_dir, bell.sink(), way_waker.share()))
+    let areas = t3.rpc.Areas.new(move orchestration, move workspace, t3.connect.Connect.open(paths, environment, answers_locally(o.host), o.desktop, machine.os, machine.arch), t3.way.Way.open(paths.secrets_dir, bell.sink(), way_waker.share(), answers_locally(o.host)))
     defer t3.rpc.Areas.release(move areas)
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
     // Nothing after this line may fail: the listener and the database would stay open.
-    let (db, token) = open_db(paths, o.desktop || o.service, now)?
+    // A pairing link is an administrative credential. Never mint one for a log or pipe.
+    let (db, token) = open_db(paths, o.desktop || o.service || !at_terminal(), now)?
     // After an interruption between leaving and revocation, complete it before listening.
     if !areas.way.linked() && (try t3.auth.forget_relay(db, .None, now)) is .Err(e) {
         sqlite.Db.close(move db)
@@ -371,7 +380,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
     let (cookie, old_cookie) = cookie_of(paths, environment, o.host, o.desktop, port)
     let orchestration_setup = t3.rpc.orchestration_setup(paths, machine.home, settings.value)
     let mark = relay.random_hex(32)
-    let about = t3.way.About { environment: environment.clone(), version: t3.rpc.SERVER_VERSION, system: "${if machine.os == "darwin" { "macOS" } else if machine.os == "windows" { "Windows" } else { "Linux" }}, ${machine.arch}", port: if answers_locally(o.host) { .Some(port) } else { .None }, mark: mark.clone() }
+    let about = t3.way.About { db: paths.db.clone(), environment: environment.clone(), version: t3.rpc.SERVER_VERSION, system: "${if machine.os == "darwin" { "macOS" } else if machine.os == "windows" { "Windows" } else { "Linux" }}, ${machine.arch}", port: if answers_locally(o.host) { .Some(port) } else { .None }, mark: mark.clone() }
     let setup = t3.rpc.Setup {
         relay_key: .Some(mark), paths: paths.clone(), cwd: o.cwd.clone(), host: o.host.clone(), port, origin: origin.clone(), desktop: o.desktop
         environment_id: environment, machine, cookie, old_cookie
@@ -431,8 +440,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
         let stop_file: Option<str> = if o.service { stop_file(paths) } else { .None }
         let watch_task = fork { watch(live, areas, paths, record, parent, stop_file, handle, quit) }
         let doors_task = fork { provide { std.sys.Env.Snapshot } { run_doors(o, port, areas.connect, live, files, road, turned, quit_doors) } }
-        let link_task = fork { provide { std.sys.Env.Snapshot } { areas.connect.keep(road, out) } }
-        let tunnel_task = fork { provide { std.sys.Env.Snapshot, httpd.ClientFetch(t3.connect.LOCAL_NET) } { t3.connect.run_tunnel(areas.connect) } }
+        let link_task = fork { provide { std.sys.Env.Snapshot } { if areas.connect.active { areas.connect.keep(road, out) } } }
+        let tunnel_task = fork { provide { std.sys.Env.Snapshot, httpd.ClientFetch(t3.connect.LOCAL_NET) } { if areas.connect.active { t3.connect.run_tunnel(areas.connect) } } }
         let way_task = fork { provide { std.sys.Env.Snapshot } { t3.way.run(areas.way, about, live, bell, way_handover) } }
         let fault: Option<str> = provide { PrivateNet(turned, o.lan), t3.web.Site(live, files, 0), httpd.Ticker.None, httpd.SseHub.None, httpd.WorkerLane.FromPool(pool), httpd.PipeLane.None } {
             try { server.run_on_signals(signals)?; .None } catch {
@@ -483,8 +492,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, httpd.HostLookup, std
 
 /// Tells the terminal how to reach the server, and opens a browser for a plain `t3`.
 fn announce(o: Options, origin: str, shared: str, token: Option<str>) needs { std.sys.Env, std.sys.Stdio, std.sys.Process } {
-    if o.service {
-        // The service's log is no place for a sign-in code.
+    if o.service || (!o.desktop && token is .None) {
+        // An unattended server announces only its address and how to ask for a login.
         say("Bloodcode server is ready.\nConnection string: $shared\nRun `bloodcode pair --base-dir ${shell_word(o.paths.base_dir)}` on this machine to connect a device.\n")
         return
     }

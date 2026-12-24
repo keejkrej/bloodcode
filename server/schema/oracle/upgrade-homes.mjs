@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { bearer, connect } from "./client.mjs";
+import { bearer, connect, pairingForTest } from "./client.mjs";
 
 const [ours, official, workDir, firstPort, ...homes] = process.argv.slice(2);
 const work = resolve(workDir);
@@ -37,7 +37,7 @@ async function up(kind, home, port) {
   const gone = new Promise((done) => child.on("exit", () => (running.delete(child), done())));
   const origin = `http://127.0.0.1:${port}`;
   for (let i = 0; ; i++) {
-    const token = /(?:token=|Token: )([A-Za-z0-9]+)/.exec(readFileSync(log, "utf8"))?.[1];
+    const token = pairingForTest(log, kind === "ours" && ours, env);
     if (token) return { origin, token: await bearer(origin, `${home}.${kind}.bearer`, token), stop: () => (child.kill("SIGTERM"), gone), log };
     if (i > 300 || child.exitCode !== null) throw new Error(`${kind} did not start on ${home}, see ${log}`);
     await sleep(100);

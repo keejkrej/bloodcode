@@ -128,6 +128,8 @@ await stop(r.child);
 r = await relay(program, service, { port: r.port, data: r.data, env });
 check("a restart of the relay signs nobody out", (await desk.ask("GET", "/machines")).status === 200 && (await phone.renew()).status === 200);
 
+check("a restart cannot revive a spent proof", (await desk.ask("GET", "/machines", { proof: once })).json?.reason === "replay");
+
 // ---- signing out ----
 await boss.open(`${r.origin}/signin`);
 const shown = (await boss.open(`${r.origin}/devices`)).body;

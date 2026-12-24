@@ -17,6 +17,8 @@ pub enum Role {
     Through
     /// It is a machine.
     Machine
+    /// A signed-in program's notification WebSocket.
+    Feed
     /// It gets its last bytes.
     Leaving
 }
@@ -36,6 +38,7 @@ pub struct Peer {
     pub name: str = ""
     pub system: str = ""
     pub server: str = ""
+    pub open_threads: Vec<str> = []
     /// The code its owner must type, without the hyphen.
     pub code: str = ""
     pub asked: u64 = 0
@@ -73,6 +76,9 @@ pub struct Conn {
     /// It is a program, which reads JSON. And the device that waits for news of the machines.
     pub app: bool = false
     pub polls: str = ""
+    pub feed_seq: i64 = 0
+    pub feed_order: u64 = 0
+    pub pinged_ms: i64 = 0
     pub tunnel: relay.Tunnel = relay.Tunnel.accepted(0)
     pub trace: relay.Trace = relay.Trace {}
     pub peer: Peer = Peer {}
@@ -99,6 +105,8 @@ pub enum Purpose {
 
 pub struct Asked {
     pub conn: u32
+    /// The authenticated tunnel that received this question. Numbers restart on reconnect.
+    pub via: u32 = 0
     pub machine: str
     pub number: u64
     pub purpose: Purpose
@@ -130,6 +138,10 @@ pub struct Hub {
     /// Rises with every change that a list of machines would show. `told` is what programs know.
     pub revision: i64
     pub told: i64
+    pub feed_seq: i64
+    pub feed_order: u64 = 0
+    pub history: Vec<Update> = []
+    pub feed_changed: bool = false
     /// Questions for the sign-in service, taken by the loop.
     pub jobs: Vec<SignInJob> = []
     pub programs: Vec<Program> = []
@@ -176,7 +188,7 @@ const MAX_HELD: u64 = 64
 const ASK_MS: i64 = 20_000
 const LEAVE_MS: i64 = 2_000
 
-pub fn Hub.new(settings: Settings, seed: [u8; 32], now: i64) -> Hub { Hub { settings: settings.clone(), key: relay.public_of(seed), now, revision: now, told: now } }
+pub fn Hub.new(settings: Settings, seed: [u8; 32], now: i64) -> Hub { Hub { settings: settings.clone(), key: relay.public_of(seed), now, revision: now, told: now, feed_seq: now * 1000 } }
 
 pub fn Hub.find(h: Hub, id: u32) -> Option<u64> {
     let i = (id & 0xffff).to_u64()
@@ -224,6 +236,11 @@ pub fn Hub.cut(mut h: Hub, i: u64, code: u8) {
     h.conns[i].gone = true
 }
 
+/// A public request must wait until the machine has confirmed every outstanding revocation.
+fn Hub.reachable(h: Hub, b: Book, key: str) -> Option<u64> {
+    if b.blocked(key) { .None } else { h.online(key) }
+}
+
 /// The machine with this key, when it is connected.
 pub fn Hub.online(h: Hub, key: str) -> Option<u64> { h.conns.find_index(|c| c.role == .Machine && c.peer.step == .Ready && c.peer.key == key && !c.tunnel.closing && !c.gone) }
 
@@ -267,7 +284,7 @@ fn Hub.answer_with(mut h: Hub, i: u64, page: Page, length: u64) {
 // ---- a request arrives ----
 
 /// Reads a visitor's first bytes until its request is complete.
-pub fn Hub.arrived(mut h: Hub, mut b: Book, i: u64, bytes: [u8]) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+pub fn Hub.arrived(mut h: Hub, mut b: Book, i: u64, bytes: [u8]) needs { authcrypto.Native, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     h.conns[i].rx.push_bytes(bytes)
     if h.conns[i].role == .Form { h.form_arrived(mut b, i); return }
     match relay.parse_request(h.conns[i].rx.view_of()) {
@@ -292,7 +309,7 @@ pub fn Hub.arrived(mut h: Hub, mut b: Book, i: u64, bytes: [u8]) needs { std.sys
 
 fn path_of(target: str) -> str { std.text.split(target, "?")[0].clone() }
 
-fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { authcrypto.Native, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let path = path_of(r.target)
     if path == "$INSIDE/health" { h.answer(i, plain(200, "ok")); return }
     if h.crowded(i) || !h.may_try(i, r.method, path) { h.answer(i, too_many()); return }
@@ -321,7 +338,7 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
 /// Sends a visitor to a machine, or waits a moment when it has just left.
 fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
     if !h.make_room(i, 0, MAX_THROUGH) { h.answer(i, full()); return }
-    if h.online(b.machines[m].key) is .Some(at) {
+    if h.reachable(b, b.machines[m].key) is .Some(at) {
         if h.make_room(i, h.conns[at].id, MAX_VISITORS) { h.connect(i, at) } else { h.answer(i, full()) }
         return
     }
@@ -332,7 +349,7 @@ fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
         h.conns[i].until_ms = h.now + HOLD_MS
         return
     }
-    h.offline(b, i, m, false)
+    h.offline(i, false)
 }
 
 /// Says in a field what happened, for programs that asked for something else than a page.
@@ -386,9 +403,9 @@ fn Hub.most_of(h: Hub, here: Vec<u64>, kind: u64, from: str) -> Option<u64> {
     who
 }
 
-fn Hub.offline(mut h: Hub, b: Book, i: u64, m: u64, running: bool) {
+fn Hub.offline(mut h: Hub, i: u64, running: bool) {
     let page = wants_page(h.conns[i].request)
-    let answer = told(if page { Page { status: 503, body: offline_page(b.machines[m].title, "${h.settings.origin()}${h.settings.base()}", running) } } else { plain(503, "The computer behind this address cannot be reached right now.") }, if running { "no-server" } else { "offline" })
+    let answer = told(if page { Page { status: 503, body: offline_page("${h.settings.origin()}${h.settings.base()}", running) } } else { plain(503, "The computer behind this address cannot be reached right now.") }, if running { "no-server" } else { "offline" })
     // Its page is under the machine's name, so the style comes from there too.
     answer.fields.push(relay.Field { name: "retry-after", value: "5" })
     if page { answer.fields.push(relay.Field { name: "refresh", value: "5" }) }
@@ -457,7 +474,7 @@ pub fn Hub.from_machine(mut h: Hub, mut b: Book, m: u64, bytes: [u8]) needs { st
     let now = h.now
     let frames = h.conns[m].tunnel.receive(bytes, now)
     for f in frames {
-        if h.conns[m].role != .Machine || h.conns[m].tunnel.closing { return }
+        if h.conns[m].role != .Machine || h.conns[m].gone || h.conns[m].tunnel.closing { return }
         match f {
             .Say(word) => h.heard(mut b, m, word)
             _ => if h.conns[m].peer.step == .Ready { h.stream_frame(mut b, m, f) } else { h.conns[m].gone = true }
@@ -511,7 +528,7 @@ fn Hub.stream_frame(mut h: Hub, mut b: Book, m: u64, f: relay.Frame) {
             h.leave(i, code)
             if !before { h.conns[i].gone = true; return }
             let at = b.machine(h.conns[m].peer.key)
-            if code == relay.RESET_NO_SERVER && at is .Some(k) { h.offline(b, i, k, true) } else { h.answer(i, told(plain(502, "The computer behind this address did not answer."), "gone")) }
+            if code == relay.RESET_NO_SERVER && at is .Some(_) { h.offline(i, true) } else { h.answer(i, told(plain(502, "The computer behind this address did not answer."), "gone")) }
         }
         .Credit { stream, more } => { if h.visitor(m, stream) is .Some(i) { h.conns[i].line.credited(more) } }
         _ => { h.conns[m].gone = true }
