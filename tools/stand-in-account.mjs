@@ -95,9 +95,10 @@ async function serveCodex() {
     if (id === undefined || !method) continue;
     const who = account();
     const answer = (result) => say({ id, result });
-    if (method === "account/read") answer({ requiresOpenaiAuth: true, account: who ? { type: "chatgpt", email: who.email, planType: who.plan } : null });
+    if (method === "initialize") answer({ userAgent: "stand-in/0.180.0", codexHome: home, platformFamily: "unix", platformOs: "macos" });
+    else if (method === "account/read") answer({ requiresOpenaiAuth: true, account: who ? { type: "chatgpt", email: who.email, planType: who.plan } : null });
     else if (method === "account/rateLimits/read") who ? answer(used(who)) : say({ id, error: { code: 1, message: "signed out" } });
-    else if (method === "model/list") answer({ data: who ? [{ model: `gpt-${path.basename(home).replace(/^\./, "")}`, displayName: `Only ${who.email}`, hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low" }], defaultReasoningEffort: "low", inputModalities: ["text"], serviceTiers: [] }] : [] });
+    else if (method === "model/list") answer({ data: who ? [{ id: "only", model: `gpt-${path.basename(home).replace(/^\./, "")}`, displayName: `Only ${who.email}`, description: "", hidden: false, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: "low", description: "" }], defaultReasoningEffort: "low", inputModalities: ["text"], serviceTiers: [] }] : [] });
     else if (method === "account/logout") { note("logout"); fs.rmSync(login, { force: true }); answer({}); }
     else if (method === "account/login/start") {
       note("login", { params: { ...params, apiKey: params.apiKey && "given" } });
@@ -131,7 +132,7 @@ async function serveCodex() {
       const text = await reply(params.input.map((part) => part.text ?? "").join("\n"), server);
       tell("item/completed", { ...at, item: { type: "agentMessage", id: `${turn}-said`, text } });
       tell("turn/completed", { ...at, turn: { id: turn, status: "completed" } });
-    } else answer(method === "config/read" ? { config: {} } : { data: [] });
+    } else answer(method === "config/read" ? { config: {}, origins: {} } : { data: [] });
   }
   process.exit(0);
 }
