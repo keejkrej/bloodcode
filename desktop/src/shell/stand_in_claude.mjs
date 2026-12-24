@@ -38,7 +38,7 @@ if (args.includes("-p")) {
       waiting.delete(m.response.request_id);
     }
     if (m.type === "control_request") {
-      const response = m.request.subtype === "initialize" ? { commands: [], models: [], account: { email: "stand-in@example.com", subscriptionType: "max", tokenSource: "claude.ai" } } : {};
+      const response = m.request.subtype === "initialize" ? { commands: [], models: [], account: { email: "stand-in@example.com", subscriptionType: "max", tokenSource: "claude.ai" } } : m.request.subtype === "mcp_set_servers" ? { added: [], removed: [], errors: {} } : {};
       say({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response } });
     }
     if (m.type !== "user") return;
@@ -47,7 +47,8 @@ if (args.includes("-p")) {
     const parts = typeof m.message.content === "string" ? [{ type: "text", text: m.message.content }] : m.message.content;
     const text = parts.filter((p) => p.type === "text").map((p) => p.text).join("\n");
     const pictures = parts.filter((p) => p.type === "image").length;
-    const order = text.match(/WRITE (\S+) (\S+)/);
+    // The last one: a server that starts a new session puts the earlier messages in front.
+    const order = [...text.matchAll(/WRITE (\S+) (\S+)/g)].at(-1);
     if (order) {
       const file_path = join(process.cwd(), basename(order[1]));
       const id = `toolu_${randomUUID()}`;
