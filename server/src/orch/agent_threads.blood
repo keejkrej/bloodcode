@@ -1,0 +1,96 @@
+/// What an agent does with whole threads: it stops one, notes in its own transcript that it made
+/// one, and asks for something to happen once a run has ended.
+namespace t3.orch
+
+/// `thread.stop`: ends the thread's run and everything it gave out, and holds back what waits.
+fn stop_thread(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let _ = live_thread(db, id)?
+    let by = c.copy_at("stoppedBy") ?? J.Null
+    let active = active_run(db, id)? ?? J.Null
+    if !active.is_null() && !is_stopping(db, active.str_or("id", ""))? { stop_run(db, mut tx, id, active, c.str_at("reason"), by)? }
+    let owners: Vec<J> = parsed_rows(db, """
+        SELECT run.payload_json FROM orchestration_v2_projection_runs AS run WHERE run.thread_id = ?1 AND EXISTS (
+          SELECT 1 FROM orchestration_v2_projection_subagents AS task WHERE task.thread_id = ?1 AND task.run_id = run.run_id AND task.origin = 'app_owned'
+            AND (task.status IN ('pending', 'running', 'waiting') OR task.completion_delivery_state IN ('pending', 'claimed')))
+        ORDER BY run.ordinal
+        """, [.Text(id.clone())])?
+    for run in owners { stop_tasks(db, mut tx, id, run, by)? }
+    for q in records(db, "runs", id, "status = 'queued'", [])? {
+        if q.is_true("queueHeld") { continue }
+        emit(db, mut tx, id, "run.updated", about_run(q, ""), with(q, [("queueHeld", .Bool(true))]))?
+    }
+}
+
+/// `thread.created.record`: a row in the caller's transcript that leads to the thread it made.
+fn record_created(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let _ = live_thread(db, id)?
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(c.str_or("runId", ""))])? ?? J.Null
+    if run.is_null() { refuse("The run that made the thread was not found.")? }
+    let made = live_thread(db, c.str_or("targetThreadId", ""))?
+    let model = made.copy_at("modelSelection") ?? J.Null
+    let turn = record(db, "provider_turns", id, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+    let at: J = .Str(tx.now.clone())
+    emit(db, mut tx, id, "turn-item.updated", about_run(run, run.str_or("rootNodeId", "")), obj([
+        ("id", .Str(join_id("turn-item:created-thread", [tx.command.clone()]))), ("threadId", .Str(id.clone())), ("runId", run.copy_at("id") ?? .Null), ("nodeId", run.copy_at("rootNodeId") ?? .Null),
+        ("providerThreadId", run.copy_at("providerThreadId") ?? .Null), ("providerTurnId", turn.copy_at("id") ?? .Null), ("nativeItemRef", .Null), ("parentItemId", .Null), ("ordinal", J.int(0)),
+        ("status", .Str("completed")), ("title", made.copy_at("title") ?? .Null), ("startedAt", at.clone()), ("completedAt", at.clone()), ("updatedAt", at), ("type", .Str("thread_created")),
+        ("targetThreadId", made.copy_at("id") ?? .Null), ("targetRunId", c.copy_at("targetRunId") ?? .Null), ("targetProviderInstanceId", model.copy_at("instanceId") ?? .Null), ("targetModel", model.copy_at("model") ?? .Null)]))?
+}
+
+/// Something to do once a thread has nothing left to run. Like the original's, it is lost when the
+/// server stops.
+struct Later { action: str, thread: str, run: str, caller: str, link: str }
+
+/// `thread.after-run`, which [[check_agent]] has allowed.
+fn later_of(mail: J) -> Option<Later> {
+    let c = mail.copy_at("payload") ?? J.Null
+    if !c.is_str("type", "thread.after-run") { return .None }
+    let mine = (mail.copy_at("caller") ?? J.Null).str_or("threadId", "")
+    let action = c.str_or("action", "")
+    .Some(Later { thread: if action == "tell" { c.str_or("launchedThreadId", "") } else { mine }, run: c.str_or("runId", ""), link: c.str_or("link", ""), caller: mine, action })
+}
+
+/// The command to send now, or whether to go on waiting for the moment.
+enum Moment { Wait, Never, Now(J) }
+
+fn moment_of(db: sqlite.Db, l: Later) -> Moment needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let thread = read_thread(db, l.thread)? ?? J.Null
+    if thread.is_null() || !thread.lacks("deletedAt") || (!thread.lacks("archivedAt") && l.action != "tell") { return .Never }
+    if l.action == "tell" {
+        let .Some(run) = child_end(db, l.thread)? else { return .Wait }
+        let caller = read_thread(db, l.caller)? ?? J.Null
+        if caller.is_null() || !caller.lacks("deletedAt") || !caller.lacks("archivedAt") { return .Never }
+        let status = match run.str_or("status", "") { "rolled_back" => "cancelled", s => s.clone() }
+        let outcome = match status { "completed" | "failed" => status.clone(), "cancelled" | "interrupted" => "cancelled", _ => "unknown" }
+        let key = "here:${l.thread}:${l.run}"
+        return .Now(obj([("type", .Str("message.dispatch")), ("commandId", .Str("server:launch-notice:$key")), ("threadId", .Str(l.caller.clone())), ("messageId", .Str("message:launch-notice:$key")),
+            ("text", .Str("The thread you launched, ${l.link}, ended: $status. Read it with t3_thread_read threadId ${l.thread}.")),
+            ("notification", obj([("source", obj([("kind", .Str("system")), ("launchedThreadId", .Str(l.thread.clone()))])), ("threads", .Arr([obj([("threadId", .Str(l.thread.clone()))])])),
+                ("outcome", .Str(outcome)), ("summary", .Str("Launched thread $status"))])),
+            ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("queue_after_active"))])), ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]))
+    }
+    if active_run(db, l.thread)?.is_some() { return .Wait }
+    // The user went on with the thread, so it is not done.
+    if has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs AS run JOIN orchestration_v2_projection_messages AS message ON message.message_id = json_extract(run.payload_json, '$$.userMessageId')
+        WHERE run.thread_id = ?1 AND run.ordinal > (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?2) AND run.status <> 'cancelled'
+          AND json_extract(message.payload_json, '$$.createdBy') = 'user'
+        """, [.Text(l.thread.clone()), .Text(l.run.clone())])? { return .Never }
+    if waiting_runs(db, l.thread)?.len() > 0 { return .Wait }
+    .Now(obj([("type", .Str("thread.${l.action}")), ("commandId", .Str("server:${l.action}-after-run:${l.run}:${thread_sequence(db, l.thread)?}")), ("threadId", .Str(l.thread.clone()))]))
+}
+
+/// A row as an agent reads it: its place among all that the thread shows, and its item.
+pub struct TimelineRow { pub position: i64, pub visibility: str, pub thread: str, pub item: str, pub kind: str, pub body: J }
+
+/// Everything a thread shows, oldest first. Long parts of items may be cut.
+pub fn read_timeline(db: sqlite.Db, id: str) -> Vec<TimelineRow> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<TimelineRow> = []
+    for row in visible_rows(db, read_local(db, id)?, [])? {
+        out.push(TimelineRow { position: out.len().to_i64(), visibility: row.visibility.clone(), thread: row.source_thread.clone(), item: row.source_item.clone(), kind: row.kind.clone(), body: row.body.clone() })
+    }
+    out
+}
+
+/// The runs that wait in a thread with their messages, in the order they will start.
+pub fn read_queue(db: sqlite.Db, id: str) -> Vec<(J, J)> needs { sqlite.Raw } fails { ReadError } { waiting_runs(db, id)?.map({ w => (w.run.clone(), w.message.clone()) }) }
