@@ -113,6 +113,17 @@ function Measure-Colors([string]$Path, $Window = $null) {
 }
 
 # Closes the window as the taskbar does; 30-shell.ps1 clicks the X itself. The app and its server must then end by themselves.
+# What a process that hangs is waiting for, where the machine has a debugger.
+function Show-Stacks($Process) {
+  $Process.Refresh()
+  $Process.Threads | ForEach-Object { "thread $($_.Id) $($_.ThreadState) $($_.WaitReason)" }
+  $cdb = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
+  $lldb = "$env:ProgramFiles\LLVM\bin\lldb.exe"
+  if (Test-Path $cdb) { & $cdb -pv -p $Process.Id -c '~*k 40; lm m Bloodcode; qd' 2>&1 | Select-Object -Last 260 }
+  elseif (Test-Path $lldb) { & $lldb --batch -p $Process.Id -o 'bt all' -o 'image list Bloodcode.exe' -o detach 2>&1 | Select-Object -Last 260 }
+  else { 'no debugger here' }
+}
+
 function Stop-App($Process, [int]$Seconds = 30) {
   foreach ($w in Get-Windows $Process) { [BloodcodeTry.Win]::PostMessageW($w.Handle, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
   if (-not $Process.WaitForExit($Seconds * 1000)) { throw "The app did not end within $Seconds seconds of closing its window." }
