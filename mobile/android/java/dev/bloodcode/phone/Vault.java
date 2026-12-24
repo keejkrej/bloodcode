@@ -94,14 +94,16 @@ final class Vault implements Relay.Store {
         } catch (Exception e) { return null; }
     }
 
-    @Override public synchronized void forget(String name) { prefs.edit().remove(name).commit(); }
+    @Override public void forget(String name) { remove(name); }
+
+    synchronized boolean remove(String name) { return prefs.edit().remove(name).commit(); }
 
     /** Local sign-out precedes the best-effort network call. Keep the signing key only
      * until that final request finishes, then remove it as well. */
-    synchronized void clearTexts() { prefs.edit().clear().commit(); }
+    synchronized boolean clearTexts() { return prefs.edit().clear().commit(); }
 
     synchronized void forgetAll() {
-        prefs.edit().clear().commit();
+        clearTexts();
         try { KeyStore ks = keys(); ks.deleteEntry(SEAL); ks.deleteEntry(DEVICE); } catch (Exception e) { /* The sealed texts are gone already. */ }
     }
 }

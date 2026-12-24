@@ -16,7 +16,19 @@ while [ $# -gt 0 ]; do
         *) echo "usage: build.sh [--release] [--relay https://NAME]" >&2; exit 2 ;;
     esac
 done
-[ -z "$RELAY" ] || [[ "$RELAY" =~ ^https://[a-z0-9.-]+(:[0-9]+)?$ ]] || { echo "The relay is https:// and a name, with nothing after it." >&2; exit 2; }
+if [ -n "$RELAY" ]; then
+    RELAY=$(python3 -I - "$RELAY" <<'PY_ORIGIN'
+import re, sys
+label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+match = re.fullmatch(r"https://(" + label + r"(?:\." + label + r")*)(?::([1-9][0-9]{0,4}))?", sys.argv[1])
+if not match or len(match[1]) > 253 or int(match[2] or 443) > 65535:
+    sys.exit("Use an HTTPS relay name with an optional port and no path.")
+print("https://" + match[1] + (":" + match[2] if match[2] and match[2] != "443" else ""))
+PY_ORIGIN
+)
+elif [ -n "$RELEASE" ]; then
+    echo "A release needs --relay https://NAME." >&2; exit 2
+fi
 cd "$(dirname "$0")/../.."
 export ANDROID_HOME="${ANDROID_HOME:-/Volumes/SSD/mac-offload/Library/Android/sdk}"
 export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
@@ -34,18 +46,19 @@ else
 fi
 mkdir -p "$OUT/lib/arm64-v8a" "$OUT/classes"
 
-blood build mobile --emit cdylib --target android-arm64 -o "$OUT/lib/arm64-v8a/libt3mobile.so" --db .blood/android
+blood build mobile --emit cdylib --target android-arm64 -o "$OUT/lib/arm64-v8a/libt3mobile.so" --db "${BLOOD_DB:-.blood/android}"
 "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-nm -D --defined-only "$OUT/lib/arm64-v8a/libt3mobile.so" | grep -q " T JNI_OnLoad$" || { echo "the library does not export JNI_OnLoad" >&2; exit 1; }
 "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-debug "$OUT/lib/arm64-v8a/libt3mobile.so"
 
-rm -rf "$OUT/more" && mkdir -p "$OUT/more/values"
+rm -rf "$OUT/more" "$OUT/gen" && mkdir -p "$OUT/more/values" "$OUT/gen"
+sed "s/dev\\.bloodcode\\.phone\\.photos/$ID.photos/g" "$SRC/AndroidManifest.xml" >"$OUT/AndroidManifest.xml"
 printf '<resources><string name="relay" translatable="false">%s</string><string name="app" translatable="false">Bloodcode%s</string></resources>\n' "$RELAY" "$([ -n "$RELEASE" ] || echo ' test')" > "$OUT/more/values/build.xml"
 "$TOOLS/aapt2" compile --dir $SRC/res -o "$OUT/res.zip"
 "$TOOLS/aapt2" compile --dir "$OUT/more" -o "$OUT/more.zip"
-"$TOOLS/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest $SRC/AndroidManifest.xml -A $SRC/assets \
+"$TOOLS/aapt2" link -o "$OUT/base.apk" -I "$JAR" --manifest "$OUT/AndroidManifest.xml" --java "$OUT/gen" --custom-package dev.bloodcode.phone -A $SRC/assets \
     --min-sdk-version 28 --target-sdk-version 36 --version-code "$CODE" --version-name "$VERSION" --rename-manifest-package $ID $([ -n "$RELEASE" ] || echo --debug-mode) "$OUT/res.zip" "$OUT/more.zip"
 rm -rf "$OUT/classes" && mkdir "$OUT/classes"
-"$JAVA_HOME/bin/javac" -nowarn -Xlint:-options --release 17 -cp "$JAR" -d "$OUT/classes" $SRC/java/dev/bloodcode/phone/*.java
+"$JAVA_HOME/bin/javac" -nowarn -Xlint:-options --release 17 -cp "$JAR" -d "$OUT/classes" $SRC/java/dev/bloodcode/phone/*.java "$OUT/gen/dev/bloodcode/phone/R.java"
 "$TOOLS/d8" --release --min-api 28 --lib "$JAR" --output "$OUT" $(find "$OUT/classes" -name '*.class')
 (cd "$OUT" && "$JAVA_HOME/bin/jar" uf0 base.apk classes.dex lib/arm64-v8a/libt3mobile.so)
 "$TOOLS/zipalign" -f -P 16 4 "$OUT/base.apk" "$OUT/aligned.apk"

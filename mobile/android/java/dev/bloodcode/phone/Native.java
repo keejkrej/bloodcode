@@ -5,7 +5,8 @@ final class Native {
     static { System.loadLibrary("t3mobile"); }
     private Native() {}
 
-    static final int TYPED = 1, DRAFT_HEIGHT = 2, BACK = 3, PAIRED = 4, OPENED = 5, CLOSED = 6, FRAME = 7, ANSWERED = 8, TRY_NOW = 9;
+    static final int TYPED = 1, DRAFT_HEIGHT = 2, BACK = 3, ANSWERED = 4, OPENED = 5, CLOSED = 6, FRAME = 7, FETCHED = 8, TRY_NOW = 9;
+    static final int ACCOUNT = 10, HIDDEN = 11, SHOWN = 12, SHOW = 13, REPLIED = 14, FEED = 15, PICKED = 16, ROSTER = 17, WATCHING = 18, NOTICE = 19;
     static final int WANTS_FRAME = 1, HAS_COMMANDS = 2;
     static final int MOVE = 3, DOWN = 4, UP = 5, SCROLL = 6;
 
