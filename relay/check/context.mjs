@@ -55,6 +55,11 @@ try {
     fs.unlinkSync(file("relay/start.sh"));
     fs.symlinkSync(file(".env"), file("relay/start.sh"));
     stage("source", false);
+    fs.unlinkSync(file("relay/start.sh"));
+    fs.linkSync(file(".env"), file("relay/start.sh"));
+    stage("source", false);
+    fs.unlinkSync(file("relay/start.sh"));
+    put("relay/start.sh", "runner");
     fs.unlinkSync(file(image));
     fs.symlinkSync(file(".env"), file(image));
     stage("prebuilt", false);
@@ -64,10 +69,16 @@ try {
     assert.equal(fs.readFileSync(file(".env"), "utf8"), "sentinel");
     assert.ok(fs.existsSync(file(sum)));
     fs.unlinkSync(file(image));
+    fs.linkSync(file(".env"), file(image));
+    stage("prebuilt", false);
+    assert.notEqual(failed().status, 0);
+    assert.equal(fs.readFileSync(file(".env"), "utf8"), "sentinel");
+    assert.ok(fs.existsSync(file(sum)));
+    fs.unlinkSync(file(image));
     put(image, elf);
     assert.notEqual(failed().status, 0);
     assert.ok(!fs.existsSync(file(sum)));
-    console.log("ok   symbolic links are rejected and a failed replacement cannot reuse the previous checksum");
+    console.log("ok   symbolic links and hard links are rejected and a failed replacement cannot reuse the previous checksum");
   }
 } finally {
   fs.rmSync(root, { recursive: true, force: true });

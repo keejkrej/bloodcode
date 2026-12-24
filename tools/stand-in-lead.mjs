@@ -10,7 +10,8 @@
 //   HOLD name       goes on when that file is there
 //   CALL tool {…}   only during generation, delegates or sends a message back to the lead
 //   ASK question    asks which of two
-//   COUNT n ms      says n numbers, one every ms
+//   COUNT n ms WHAT says n numbers, one every ms, as "WHAT 1." or "Number 1."
+//   RUN touch approved   asks for permission, then writes a marker in this test's repository
 //   SAY text        a last word
 // A message that comes while a turn is at work is read between two steps, and said to be.
 import { randomUUID } from "node:crypto";
@@ -118,8 +119,14 @@ if (args.includes("-p")) {
         await pause(50);
         await emit({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 190000, post_tokens: 31000 } });
       } else if (step === "COUNT") {
-        const [n, ms = 100] = rest.split(" ").map(Number);
-        for (let i = 1; i <= n && !mine.stopped; i++) { await speak([{ type: "text", text: `Number ${i}.` }]); await read(); await pause(ms); }
+        const [n, ms = 100, what = "Number"] = rest.split(" ");
+        for (let i = 1; i <= Number(n) && !mine.stopped; i++) { await speak([{ type: "text", text: `${what} ${i}.` }]); await read(); await pause(Number(ms)); }
+      } else if (step === "RUN" && rest === "touch approved" && process.env.LONG_THREAD_GENERATING === "0") {
+        const got = await permission("Bash", { command: rest, description: "Asked for by the check" });
+        const allowed = got.behavior === "allow";
+        if (allowed) fs.writeFileSync(path.join(work, "..", "repo", "approved"), "", { flag: "wx" });
+        await answered(got.tool_use_id, allowed ? "(no output)" : "no");
+        last = allowed ? "It ran." : "It was not allowed.";
       } else if (step === "ASK") {
         const got = await permission("AskUserQuestion", { questions: [{ question: rest, header: "Which", multiSelect: false, options: [{ label: "The first", description: "One" }, { label: "The second", description: "Two" }] }] });
         await answered(got.tool_use_id, JSON.stringify(got.updatedInput?.answers ?? {}));

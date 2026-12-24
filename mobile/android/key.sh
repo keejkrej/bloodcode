@@ -5,7 +5,8 @@
 set -euo pipefail
 umask 077
 KEYS="${BLOODCODE_KEYS:-$HOME/.config/bloodcode-signing}"
-JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
+. "$(dirname "$0")/env.sh"
+bloodcode_java_home
 [ ! -e "$KEYS/android.p12" ] || { echo "There is a key already: $KEYS/android.p12" >&2; exit 1; }
 case "$KEYS/" in "$(cd "$(dirname "$0")/../.." && pwd -P)"/*) echo "Not in the repository." >&2; exit 1 ;; /*) ;; *) echo "Give a full path." >&2; exit 1 ;; esac
 mkdir -p "$(dirname "$KEYS")"

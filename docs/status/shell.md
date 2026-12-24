@@ -1,7 +1,8 @@
 # Desktop shell status
 
-Code: `desktop/src/main.blood`, `desktop/src/shell`, `desktop/bundle`. Checked on 2026-12-24
-against our own server (`out/t3`), and on 2026-12-23 against the official one, 0.1.18-nightly.20261222.6627.
+The desktop shell lives in `desktop/src/main.blood`, `desktop/src/shell` and `desktop/bundle`.
+Checks on 2026-12-24 used Bloodcode's server and isolated homes. Earlier compatibility checks
+on 2026-12-23 used the official 0.1.18-nightly.20261222.6627 server.
 
 ## Try it
 
@@ -12,6 +13,8 @@ out/t3desktop --t3 T3_PROGRAM --port 48880                  # the app, on $BLOOD
 out/t3desktop --headless-render home.png --state home       # one demo screen; --states lists them
 desktop/src/shell/shots.sh                                  # all of them, dark and light, to out/shots
 out/t3desktop --self-test out/live                          # clicks through a real window, demo data, 4 s
+mkdir -p out/startup
+out/t3desktop --startup-test "$PWD/out/startup" --t3 "$PWD/out/bloodcode" --base-dir "$(mktemp -d)" --port 48922
 desktop/src/shell/server_check.sh out/t3desktop T3_PROGRAM 48880 out/server   # the same on a real server
 desktop/src/shell/terminal_check.sh out/t3desktop T3_PROGRAM 48903 out/term   # real shells
 desktop/src/shell/menu_check.sh out/t3desktop T3_PROGRAM 48906 out/menu       # menus and drafts, over a restart
@@ -31,7 +34,16 @@ in the background, with a clear window behind all others, and the check fails if
 The checks need absolute paths. `work_check.sh` fails when a command's output shows only after the command
 has ended.
 
-Without `--t3` the app runs the `t3` beside itself, which is where the bundle puts it.
+Without `--t3`, a standalone desktop runs `bloodcode` beside itself. The Mac app runs
+`Contents/Helpers/bloodcode`. Its version 1 `Contents/Resources/relay.json` supplies the HTTPS
+origin for Railway sign-in. A standalone desktop can learn this address in Settings → Environments.
+The Mac app uses Keychain for sessions. Hidden checks use files under their isolated home.
+Both paths check the home before opening a window. A link to another directory or any location
+inside the user's T3 Code home is refused.
+
+On a new home, the local server imports selected preferences before writing its environment ID.
+The window reads them when that ID appears and shows the import notice once. A local project can
+be opened without signing in. The account connects other machines and lists those still offline.
 
 ## How it fits together
 
@@ -46,14 +58,15 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   one step, written at most every 300 ms and when the app quits. A draft goes when its thread is
   deleted, or after 30 days without that thread. The original keeps its drafts in its browser storage
   (`t3code:composer-drafts:v1`), which we neither read nor write.
-- Which threads have an open terminal drawer, and its height, is in our `userdata/bloodcode-shell.json`.
-- `snooze.blood` has the snooze times, taken from the `snoozePresets` setting, and the labels.
+- `userdata/bloodcode-shell.json` remembers open terminal drawers, their heights and split proportions.
+- `snooze.blood` reads `snoozePresets`. `nap.blood` parses a custom local time or duration.
   `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
 - `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
   the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
-  strip, `t3code://` links, which screens exist, dropped files and small pictures.
+  strip, `bloodcode://` links, which screens exist, dropped files and small pictures.
+  `native_window.m` hides the window on close and brings it back from the Dock.
 
 - Themes: `desktop/src/theme` has the palettes, their JSON, contrast and the VS Code import, without I/O;
   `themes.blood` picks and edits, `paint.blood` makes the window's, the code's and the terminal's
@@ -62,7 +75,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   `native_preview.m` with a `WKWebView` for each tab, laid over the window's own view. Pages get no
   script handler, http and https only, no camera, microphone or downloads. The page gives way while a
   menu over it, the palette or a dialog is open, because it lies above everything the window draws. Cookies are in a store of
-  our own (macOS 14), and checks keep none.
+  our own (macOS 14), and checks keep none. Find on Page uses WebKit's own search. The window
+  drops the query when the user leaves the tab and ignores results from earlier queries.
 - Agents in the browser panel: `App.browse(BrowseAsk { id, thread_id, tab, act })` in `browse.blood`, with
   the answer in `App.browsed` under the same id. It does everything the original's tools name: `BROWSE_CAN`
   in `serve.blood` is the list. It works only in tabs of that thread. A page nobody looks at is woken behind the window for half a minute, and a page gets
@@ -98,18 +112,28 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 | What | Checked how |
 | --- | --- |
+| First start with or without a bundled relay | Hidden AppKit window with a fresh server and synthetic bundle |
+| Startup rejects T3 Code directories, aliases and linked preferences before creating files | Seven unsafe paths under a temporary user home |
+| Local folder selection, Railway sign-in, cancellation, retry and sign-out | Input tests with fictitious accounts |
+| Closing an invitation cancels only its own connection request | Input tests and late job replies |
+| Settings → Providers reports installation, sign-in and readiness. Rescan targets the selected machine, even while chatting on another. | Per-machine input tests and light and dark renders |
+| New tasks and missing or unknown thread permissions require approval | Model, draft and task tests |
+| Active and offline machines, hidden machines, opening a project on the selected machine while others join | Input and state tests, dark and light renders at 2× |
 | Connect, add a project, new draft, a thread made elsewhere appears, open, rename, pin, archive | Real window, official server |
 | Pick a model, send, read the answer, answer an approval | Real window, official server, Claude Haiku |
 | Chat and shell share the keys: Enter, Escape, arrows, Cmd+K, Cmd+B, Cmd+1 to 9, rebound keys | Tests |
 | Changes beside the chat, or over it in a window under 980 pt | Tests and PNGs |
 | Terminal drawer: Cmd+J, `echo hi`, resize, split with Cmd+D, reconnect, Cmd+W with its question, `exit`; 3 shells started, none left | Real window, official server |
 | Drafts and unsent threads are back after a restart, and gone from disk once deleted | Real window, two runs |
-| Snooze with the preset times or until woken, wake, mark unread, new title, in a thread's menu and the palette; snoozed threads have a section of their own | Real window, our server; tests |
+| Resize a horizontal or vertical terminal split and reopen it with the same proportions | Pointer and persistence tests |
+| Busy terminal indicators, custom snooze times and sidebar ordering by activity, pin and settlement times | Input and state tests |
+| Snooze with presets or until woken, wake, mark unread and change a title in the thread menu or palette | Real window and tests |
 | A failed action shows the reason until dismissed, at the top right as in the original | Real window, both servers; test |
-| The server stops with the window | Real window; the port was busy during and free after |
+| Closing the window hides it, the Dock brings it back and quitting stops the local server | Hidden AppKit check and listener check |
 | A server that cannot run: reason, log path, Reconnect | Real window with a program that exits |
-| `t3` found beside the program | Real window, release build |
-| Right-click menu, title-bar buttons, menu bar, opening a `t3code://threads/ENV/THREAD` link | Real window, real AppKit events |
+| The Mac app finds the bundled `bloodcode` helper | Hidden AppKit window in a temporary app layout |
+| Right-click menu, title-bar buttons, menu bar and opening a `bloodcode://threads/ENV/THREAD` link over 4 KiB | Hidden window with AppKit events |
+| Legacy T3 Code thread links, new-thread prompts up to 8,000 Unicode characters and pairing invitations that need confirmation | Input and parsing tests |
 | Window place and size kept between runs | Real window |
 | Sidebar: pinned, active, working, settled, search, project scope, grouping, rename, keys | Tests and PNGs |
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
@@ -118,6 +142,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
 | Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
+| Find on Page with Cmd+F, Enter and Shift+Enter, no matches and Escape back to the page | Hidden WebKit window with a local test page and input tests |
 | `file:`, `mailto:`, redirects to a file and downloads are refused; the page finds nothing of the app and brings no cookies | Real window, test page |
 | An agent's snapshot, click, typing, keys, scrolling, waiting, script and picture, also in a page nobody sees, without taking the keys from the user | Real window, test page |
 | An agent hovers, chooses in lists, drags (with the page's own drag events or the mouse), gives files, answers what a page asks, sets size and appearance, and records | Real window, test page; the recording was opened and looked at once by hand |
@@ -132,12 +157,13 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | The filter by machine, settings of each, rename, icon, addresses, links, equal ids on two machines | Tests and PNGs |
 | The map: lines by state, links between machines, search, zoom, arrows and Tab, the same as a list | Tests and PNGs; seen in the real window |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
-| Every check above on the bundle, with its own `t3`, after merging `main` at 8d1e181 | Real window, 2026-12-24 |
+| Earlier compatibility checks on the bundle with its own `t3` at 8d1e181 | Real window, 2026-12-24 |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |
 
 ## Not checked
 
-- The app opened from the bundle, and a link that starts the app: both would register the scheme here.
+- Opening the installed bundle from Finder and launching it by a link, which would register the scheme.
+- A production Railway login and access to a user's Keychain. Tests use synthetic sessions.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
 - Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
@@ -149,31 +175,24 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 ## Missing compared with the original
 
-- Terminals: dividers cannot be dragged, none in the right panel, no mark in the sidebar while one runs,
-  no "add selection to composer", and the size of a grid shared with another client is not drawn. A
+- Terminals in the right panel, "add selection to composer" and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
-- Snooze has no "Custom…" time.
 - Thread groups, moving a thread to another project: not in the model.
-- Threads sort by last update. The original also orders by when a thread was pinned or became active,
-  which the model does not carry.
-- Links: `new` and `pair` links only say they are not available. Copied links use `t3code://`; the
-  original copies a web link.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
 - Agents in the browser: only the left button. Sign-in questions of a server (HTTP authentication) cannot
   be answered. Recordings show the pointer but no pressed keys. Uploads, recordings, "Copy file" and Finder
   need the server on this Mac. Keys are sent as events of the page, so what only the system's
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
-- Browser: not there: find on the page, the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
+- The browser panel lacks the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
   profiles, downloads, and tabs after a restart.
 - Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings can store switches and choices for features that do not exist here yet. Other values are
   shown as stored. Keys we do not know are never dropped.
-- Commands for missing features (`preview.find` and others) have no effect, and their
-  keys stay free.
-- Closing the window quits the app. That a window was maximized is not remembered, only its size.
+- Commands for missing features have no effect, and their keys stay free.
+- The window remembers its size and position. Maximized state is still missing.
 
 ## Known limits
 

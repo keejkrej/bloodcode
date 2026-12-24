@@ -13,7 +13,9 @@ const dockerfile = "relay/Dockerfile" + (mode === "prebuilt" ? ".prebuilt" : "")
 const filter = dockerfile + ".dockerignore";
 function checked(f) {
   const file = path.join(root, f);
-  if (!file.startsWith(root + path.sep) || fs.realpathSync(file) !== file || !fs.lstatSync(file).isFile()) throw new Error("Invalid build input " + f);
+  if (!file.startsWith(root + path.sep) || fs.realpathSync(file) !== file) throw new Error("Invalid build input " + f);
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile() || stat.nlink !== 1) throw new Error("Linked or non-regular build input " + f);
   return file;
 }
 const rules = fs.readFileSync(checked(filter), "utf8").split(/\r?\n/).map((s) => s.trim()).filter((s) => s && !s.startsWith("#"));
@@ -21,7 +23,7 @@ if (rules.shift() !== "**" || !rules.length || rules.some((s) => !s.startsWith("
   throw new Error("Expected an explicit Docker context allowlist");
 }
 // Source input is restricted further to files known to Git. Only the two generated prebuilt
-// files are allowed outside the index. Hidden directories and symbolic links are never copied.
+// files are allowed outside the index. Hidden directories, symbolic links and hard links are excluded.
 const generated = mode === "prebuilt" ? ["relay/dist/t3-relay", "relay/dist/t3-relay.sha256"] : [];
 const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0");
 const files = [dockerfile, filter, ...new Set([...tracked, ...generated].filter((f) =>

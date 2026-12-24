@@ -30,13 +30,17 @@ elif [ -n "$RELEASE" ]; then
     echo "A release needs --relay https://NAME." >&2; exit 2
 fi
 cd "$(dirname "$0")/../.."
-export ANDROID_HOME="${ANDROID_HOME:-/Volumes/SSD/mac-offload/Library/Android/sdk}"
-export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/29.0.14206865}"
-export JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@21/libexec/openjdk.jdk/Contents/Home}"
+. mobile/android/env.sh
+bloodcode_java_home
+bloodcode_android_home
+export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-$ANDROID_HOME/ndk/29.0.14206865}}"
 TOOLS="${ANDROID_BUILD_TOOLS:-$ANDROID_HOME/build-tools/36.0.0}"
 JAR="$ANDROID_HOME/platforms/android-36/android.jar"
 SRC=mobile/android OUT=out/mobile/android
-VERSION=0.2.0 CODE=$(git rev-list --count HEAD)
+VERSION=0.2.0
+# A source archive has no Git history. Distributors can supply an increasing code.
+CODE="${BLOODCODE_VERSION_CODE:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
+[[ "$CODE" =~ ^[1-9][0-9]{0,9}$ ]] && [ "$CODE" -le 2100000000 ] || { echo "Invalid Android version code." >&2; exit 2; }
 if [ -n "$RELEASE" ]; then
     KEYS="${BLOODCODE_KEYS:-$HOME/.config/bloodcode-signing}" APK=out/mobile/Bloodcode.apk ID=dev.bloodcode.phone
     KEY="$KEYS/android.p12" PASS="file:$KEYS/android.password"
