@@ -35,7 +35,7 @@ export default async (t) => {
   const give = (title, task) => `CALL delegate_task ${JSON.stringify({ title, task })}`
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
 
   await send(give("Paint", "ASK Blue or red?"), "HOLD one", "SAY The painter is busy")

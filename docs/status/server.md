@@ -152,8 +152,13 @@ All of the program's names are in `wire/src/identity.blood`. `pair` without
 
 Each of these is refused with a message or an error, except where noted.
 
+- Storage clean-up deletes old browser captures and rotated logs (`server/src/care`). It never removes a worktree:
+  a thread whose worktree is gone could not go on yet. The report says so when such a rule is on.
+- Diagnostics: no traces, no battery or lock state, read and write figures only on Linux, and no processes on Windows.
+  Only program names are sent, as arguments can hold secrets.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
+- Going on by itself when a usage limit ends (`limitRecovery`, `usageLimitContinuationOfRunId`), and answers in a given shape (`outputSchema`).
 - IPv6 listeners.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
@@ -169,6 +174,7 @@ Each of these is refused with a message or an error, except where noted.
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
+- Machine load (`server.getHostResources`) on Windows: the method answers with a failure, so clients show no load.
 - `service protect` on Linux (`docs/WINDOWS.md` lists what is missing on Windows, where the service has not run yet). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
 - New credentials other than those of provider instances and MCP servers are refused.
