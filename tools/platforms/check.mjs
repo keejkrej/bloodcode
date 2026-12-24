@@ -1,4 +1,5 @@
-// Tries a built `t3` on the machine it is meant for. Start it with check.sh, which finds Node.
+// Tries a built `t3` on the machine it is meant for. Start it with check.sh, or check.ps1 on Windows,
+// which find Node.
 //
 //   check.sh T3_BINARY [PORT]
 //
@@ -9,6 +10,9 @@
 //   - runs no real Codex or Claude Code: settings name stand-ins by their full path (stand-in.mjs);
 //   - never reaches systemd: for the part about the service, the only programs to be found are
 //     stand-ins of its commands, and the addresses of its buses lead nowhere;
+//   - on Windows: opens PowerShell in one terminal and for one setup script, as T3 Code does, so
+//     the user's own profile runs there and its history keeps the few lines typed. Nothing else
+//     reaches the user's folders, and `t3 service` is only asked to refuse;
 //   - stops only processes it started;
 //   - connects to port 3773 before and after, only to see that what answered there still does.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
@@ -16,8 +20,8 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import { check, finish, makeRoot, pause, startServer, until } from "../test-server.mjs";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { check, finish, makeRoot, pause, startServer, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const linux = process.platform === "linux";
@@ -25,7 +29,7 @@ const USUAL = 3773;
 const refuse = (why) => { console.error(`check: ${why}`); process.exit(2); };
 
 const [given, wanted] = process.argv.slice(2);
-if (!given) refuse("usage: check.sh T3_BINARY [PORT]");
+if (!given) refuse(`usage: ${windows ? "check.ps1" : "check.sh"} T3_BINARY [PORT]`);
 if (process.getuid?.() === 0) refuse("run this as an ordinary user, not as root");
 if (!fs.existsSync(given)) refuse(`there is no ${given}`);
 const binary = fs.realpathSync(given);
@@ -40,7 +44,8 @@ const answers = (port) => new Promise((done) => {
 const isFree = (port) => new Promise((done) => {
   const server = net.createServer();
   server.on("error", () => done(false));
-  server.listen(port, "0.0.0.0", () => server.close(() => done(true)));
+  // On Windows a program that listens on all addresses makes the firewall ask the user.
+  server.listen(port, windows ? "127.0.0.1" : "0.0.0.0", () => server.close(() => done(true)));
 });
 /** Three free ports in a row, none of them the usual one. */
 const threeFrom = async (port) => {
@@ -59,7 +64,7 @@ const usualBefore = await answers(USUAL);
 const place = makeRoot();
 const { root, repo, home } = place;
 for (const own of [".t3", ".codex", ".claude"].map((name) => path.join(realHome, name))) {
-  if (`${root}/`.startsWith(`${own}/`)) refuse(`the temporary folder ${root} is inside ${own}`);
+  if (!path.relative(own, root).startsWith("..") && !path.isAbsolute(path.relative(own, root))) refuse(`the temporary folder ${root} is inside ${own}`);
 }
 console.log(`${binary}\nports ${port} to ${port + 2}, everything else in ${root}`);
 
@@ -68,18 +73,40 @@ const user = path.join(root, "user");
 const temp = path.join(root, "tmp");
 fs.mkdirSync(user);
 fs.mkdirSync(temp);
-const keep = Object.fromEntries(["PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL"].filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
+const keep = Object.fromEntries(["PATH", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", ...(windows ? WINDOWS_NEEDS : [])].filter((name) => process.env[name]).map((name) => [name, process.env[name]]));
 for (const name of Object.keys(process.env)) delete process.env[name];
-Object.assign(process.env, keep, { HOME: user, TMPDIR: temp, TERM: "xterm-256color", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" });
+const roaming = path.join(user, "AppData", "Roaming");
+const local = path.join(user, "AppData", "Local");
+if (windows) for (const dir of [roaming, local]) fs.mkdirSync(dir, { recursive: true });
+Object.assign(process.env, keep, windows ? { USERPROFILE: user, APPDATA: roaming, LOCALAPPDATA: local, TEMP: temp, TMP: temp } : { HOME: user, TMPDIR: temp });
+Object.assign(process.env, { TERM: "xterm-256color", GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0" });
 // A shell of the test's own: the user's start files could start anything.
-for (const file of [".zshrc", ".bashrc", ".profile"]) fs.writeFileSync(path.join(user, file), "");
+if (!windows) for (const file of [".zshrc", ".bashrc", ".profile"]) fs.writeFileSync(path.join(user, file), "");
 
 const stand = {};
-for (const who of ["codex", "claude"]) {
+if (windows) {
+  // Codex as npm installs it, whose batch file names a script for Node that the server starts
+  // directly. Claude as a batch file of no known kind, which has to go through cmd.exe.
+  const npm = path.join(root, "npm folder");
+  const script = path.join(npm, "node_modules", "@openai", "codex", "bin", "codex.js");
+  fs.mkdirSync(path.dirname(script), { recursive: true });
+  fs.writeFileSync(script, `process.argv.splice(2, 0, "codex");\nimport(${JSON.stringify(pathToFileURL(path.join(here, "stand-in.mjs")).href)});\n`);
+  stand.codex = path.join(npm, "codex.cmd");
+  fs.writeFileSync(stand.codex, ["@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "", 'IF EXIST "%dp0%\\node.exe" (',
+    '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"', "  SET PATHEXT=%PATHEXT:;.JS;=;%", ")", "",
+    'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\node_modules\\@openai\\codex\\bin\\codex.js" %*', ""].join("\r\n"));
+  stand.claude = path.join(root, "stand-in & claude.cmd");
+  fs.writeFileSync(stand.claude, `@echo off\r\nchcp 65001 >nul\r\n"${process.execPath}" "${path.join(here, "stand-in.mjs")}" claude %*\r\n`);
+  // The first of these is found through PATH, as for a user.
+  process.env.PATH = [path.dirname(process.execPath), process.env.PATH].join(path.delimiter);
+} else for (const who of ["codex", "claude"]) {
   stand[who] = path.join(root, `stand-in-${who}`);
   fs.writeFileSync(stand[who], `#!/bin/sh\nexec '${process.execPath}' '${path.join(here, "stand-in.mjs")}' ${who} "$@"\n`, { mode: 0o755 });
 }
+// Typed into the user's kind of shell when a worktree is new. Its quote and its two lines must arrive whole.
+const setup = windows ? "$said = \"it's made\"\nSet-Content -Path made.txt -Value $said -Encoding ascii" : "said=\"it's made\"\necho \"$said\" > made.txt";
 const settings = {
+  defaultProjectScripts: [{ id: "make", name: "Make", command: setup, icon: "play", runOnWorktreeCreate: true, async: false }],
   providerInstances: {
     codex: { driver: "codex", enabled: true, environment: [{ name: "CODEX_HOME", value: path.join(user, ".codex") }], config: { binaryPath: stand.codex } },
     claudeAgent: { driver: "claudeAgent", enabled: true, environment: [{ name: "CLAUDE_CONFIG_DIR", value: path.join(user, ".claude") }], config: { binaryPath: stand.claude } },
@@ -99,7 +126,8 @@ if (client !== beside) {
 process.env.T3CODE_CLIENT_DIR = client;
 
 // The program itself
-const version = spawnSync(binary, ["--version"], { encoding: "utf8", timeout: 20000 });
+const hidden = { encoding: "utf8", windowsHide: true };
+const version = spawnSync(binary, ["--version"], { ...hidden, timeout: 20000 });
 check(`it starts: ${version.stdout?.trim()}`, version.status === 0 && version.stdout.startsWith("t3 v"), { status: version.status, signal: version.signal, error: version.error?.message, said: version.stderr });
 if (version.status !== 0) finish(root);
 if (linux) {
@@ -121,11 +149,15 @@ if (script) check(`and its program ${script}`, (await ask("GET", script)).body.e
 const config = (await call("server.getConfig")).value;
 const platform = config.environment?.platform;
 const arch = { x64: "x64", arm64: "arm64" }[process.arch];
-check(`it knows this machine: ${JSON.stringify(platform)}, called ${JSON.stringify(config.environment?.label)}`, platform?.os === process.platform && platform?.arch === arch && config.environment.label !== "", config.environment);
+check(`it knows this machine: ${JSON.stringify(platform)}, called ${JSON.stringify(config.environment?.label)}`, platform?.os === (windows ? "windows" : process.platform) && platform?.arch === arch && config.environment.label !== "", config.environment);
 
 const providers = (await call("server.refreshProviders", {})).value.providers;
 const codex = providers.find((p) => p.instanceId === "codex");
 check("it finds, starts and asks a provider's program", codex?.status === "ready" && codex.version === "0.157.0" && codex.models.some((m) => m.slug === "stand-in"), codex);
+if (windows) {
+  const claude = providers.find((p) => p.instanceId === "claudeAgent");
+  check("it also runs one that is only a batch file", claude?.version === "2.1.0", claude);
+}
 
 // A turn
 await call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Check", workspaceRoot: repo });
@@ -150,17 +182,29 @@ const items = (done || (await thread(server)))?.turnItems ?? [];
 const said = items.filter((i) => i.type === "assistant_message").map((i) => i.text).join("");
 check("the turn runs a command and is answered", done?.runs?.[0]?.status === "completed" && said === "The stand-in ran its command (one two)." && items.some((i) => i.type === "command_execution" && i.status === "completed"), { run: done?.runs?.[0], items });
 
+// A thread in a new worktree, whose setup script runs before the turn
+const launched = await call("orchestration.launchThread", {
+  commandId: "w", threadId: "w", creationSource: "web", projectId: "p", title: "Worktree", modelSelection, runtimeMode: "full-access", interactionMode: "default",
+  workspaceStrategy: { type: "worktree", baseRef: "main", branch: "check-worktree" }, initialMessage: { text: "Run your command.", attachments: [] },
+});
+const branched = await until(async () => { const t = (await call("orchestration.getThreadProjection", { threadId: "w" })).value; return ["completed", "failed", "interrupted"].includes(t?.runs[0]?.status) && t; }, 60000);
+const tree = branched?.thread?.worktreePath;
+check("a thread gets a worktree and runs there", branched?.runs?.[0]?.status === "completed" && !!tree && fs.existsSync(path.join(tree, "a.txt")), launched._tag === "Success" ? branched?.runs : launched);
+const made = tree && fs.existsSync(path.join(tree, "made.txt")) ? fs.readFileSync(path.join(tree, "made.txt"), "utf8").trim() : "";
+check("the project's setup script ran in it", made === "it's made", made);
+
 // Terminals: the server reads from the system which program runs in one.
 const metadata = stream("subscribeTerminalMetadata", {});
 const nap = `8${port}`;
+const program = windows ? "ping" : "sleep";
 const at = { threadId: "t", terminalId: "one" };
 await call("terminal.open", { ...at, cwd: repo, cols: 80, rows: 24 });
 const view = stream("terminal.attach", { ...at, cols: 80, rows: 24 });
 const screen = () => view.got.map((v) => v.data ?? v.snapshot?.history ?? "").join("");
-await call("terminal.write", { ...at, data: "echo made-$((6*7)); tty\r" });
-check("a terminal runs a shell on a tty", await until(() => /made-42/.test(screen()) && /\/dev\/(pts\/|tty)/.test(screen())), screen());
-await call("terminal.write", { ...at, data: `sleep ${nap}\r` });
-check("the program in a terminal is noticed", await until(() => JSON.stringify(metadata.got).includes('"sleep"')), metadata.got);
+await call("terminal.write", { ...at, data: windows ? "\"made-$(6*7) piped-$([Console]::IsOutputRedirected)\"\r" : "echo made-$((6*7)); tty\r" });
+check(windows ? "a terminal runs PowerShell on a console" : "a terminal runs a shell on a tty", await until(() => /made-42/.test(screen()) && /\/dev\/(pts\/|tty)|piped-False/.test(screen())), screen());
+await call("terminal.write", { ...at, data: `${windows ? `ping -n ${nap} 127.0.0.1` : `sleep ${nap}`}\r` });
+check("the program in a terminal is noticed", await until(() => JSON.stringify(metadata.got).toLowerCase().includes(`"${program}"`)), metadata.got);
 
 // Names that differ only in case are two files on most Linux file systems.
 if (linux) {
@@ -171,18 +215,18 @@ if (linux) {
 }
 
 // One home, one server
-const second = spawnSync(binary, ["serve", "--host", "127.0.0.1", "--port", String(port + 1), "--base-dir", home], { encoding: "utf8", timeout: 20000, cwd: root });
+const second = spawnSync(binary, ["serve", "--host", "127.0.0.1", "--port", String(port + 1), "--base-dir", home], { ...hidden, timeout: 20000, cwd: root });
 check("a second server on the same home is refused", second.status === 78, { status: second.status, signal: second.signal, said: second.stderr });
 await server.stop("TERM");
 
 server = await startServer(binary, port, place);
 const kept = await thread(server);
-check("after a restart the conversation is still there", kept?.runs?.[0]?.status === "completed" && kept.turnItems.some((i) => i.text === said), kept);
+check("after a restart the conversation is still there", kept?.runs?.[0]?.status === "completed" && kept.turnItems.some((i) => i.text === said), { status: kept?.runs?.[0]?.status, items: kept?.turnItems?.map((i) => [i.type, i.text]), said });
 await server.stop("TERM");
 
 // Terminals, files, attachments, Git and stopping, in both ways a server can end.
 const workspace = (how, on) => new Promise((ended) => {
-  const child = spawn(process.execPath, [path.join(here, "../workspace-check.mjs"), binary, String(on), how], { stdio: ["ignore", "pipe", "pipe"] });
+  const child = spawn(process.execPath, [path.join(here, "../workspace-check.mjs"), binary, String(on), how], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   process.once("exit", () => child.kill("SIGTERM"));
   let out = "";
   for (const s of [child.stdout, child.stderr]) s.on("data", (part) => (out += part));
@@ -194,6 +238,10 @@ for (const { how, code, out } of await Promise.all([workspace("TERM", port + 1),
 }
 
 if (linux) await service();
+if (windows) {
+  const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000 });
+  check("it says that it has no background service on Windows", asked.status === 1 && /not available on Windows/.test(asked.stderr), asked.stderr || asked.stdout);
+}
 check(`port ${USUAL} answers as before (${usualBefore ? "something is there" : "nothing is there"})`, (await answers(USUAL)) === usualBefore);
 finish(root);
 

@@ -9,7 +9,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { check, finish, makeRoot, pause, running, startServer, twoColours, until } from "./test-server.mjs";
+import { check, finish, makeRoot, pause, running, startServer, twoColours, until, windows } from "./test-server.mjs";
 
 const [binary, port, signal = "TERM"] = process.argv.slice(2);
 const place = makeRoot();
@@ -17,11 +17,24 @@ const { root, repo } = place;
 const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8" });
 // Distinct for each port, so that two runs side by side do not see each other's programs.
 const nap = (n) => `9${port}${n}`;
-const sleeper = (n) => running(new RegExp(`^sleep ${nap(n)}$`)).length > 0;
+const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n)}$`)).length > 0;
+// The plainest shell of the system: on Windows PowerShell would run the user's profile and keep what is typed in the user's history.
+if (windows) process.env.T3CODE_TERMINAL_SHELL ??= "cmd";
+const words = windows
+  ? { answer: "for /f %i in ('set /a 6*7') do @echo made-%i", size: "mode con", folder: "echo [%cd%]", sleep: (n) => `ping -n ${nap(n)} 127.0.0.1`, behind: (n) => `start /b ping -n ${nap(n)} 127.0.0.1` }
+  : { answer: "echo made-$((6*7))", size: "stty size", folder: "echo \"[$(pwd -P)]\"", sleep: (n) => `sleep ${nap(n)}`, behind: (n) => `sleep ${nap(n)} &` };
+/** A link that leads out of the repository. Files need a special right for that on Windows, folders do not. */
+const link = (where) => {
+  if (windows) fs.symlinkSync(path.join(root, "outside"), path.join(repo, where), "junction");
+  else fs.symlinkSync(path.join(root, "outside"), path.join(repo, where));
+};
 
 fs.writeFileSync(path.join(repo, "a.txt"), "one\n");
-fs.writeFileSync(path.join(root, "secret.txt"), "outside\n");
-fs.symlinkSync(path.join(root, "secret.txt"), path.join(repo, "link.txt"));
+const secret = path.join(root, "outside", "secret.txt");
+fs.mkdirSync(path.dirname(secret));
+fs.writeFileSync(secret, "outside\n");
+if (!windows) fs.symlinkSync(secret, path.join(repo, "link.txt"));
+link("linked");
 git("add", "a.txt");
 git("-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit", "-qm", "first");
 
@@ -60,14 +73,15 @@ const opened = await call("terminal.open", { ...at, cwd: repo, cols: 80, rows: 2
 check("terminal.open runs a shell", opened.value?.status === "running" && opened.value.pid > 0, opened);
 const view = stream("terminal.attach", { ...at, cols: 80, rows: 24 });
 const screen = () => view.got.map((v) => v.data ?? v.snapshot?.history ?? "").join("");
-await typed("echo made-$((6*7))\r");
+await typed(`${words.answer}\r`);
 check("typed input runs and its output arrives", await until(() => screen().includes("made-42")), screen());
 await call("terminal.resize", { ...at, cols: 101, rows: 33 });
-await typed("stty size\r");
-check("terminal.resize reaches the shell", await until(() => screen().includes("33 101")), screen());
-await typed("pwd -P\r");
-check("the shell starts in the asked folder", await until(() => screen().includes(`${repo}\r\n`)), screen());
-await typed(`sleep ${nap(1)}\r`);
+await typed(`${words.size}\r`);
+check("terminal.resize reaches the shell", await until(() => (windows ? /\b33\b[^]*\b101\b/ : /33 101/).test(screen())), screen());
+await typed(`${words.folder}\r`);
+const plain = () => screen().replace(/\x1b\[[0-9;?]*[A-Za-z]|[\r\n]/g, "");
+check("the shell starts in the asked folder", await until(() => plain().includes(`[${repo}]`)), screen());
+await typed(`${words.sleep(1)}\r`);
 check("a program runs in the terminal", await until(() => sleeper(1)));
 await call("terminal.close", { ...at, deleteHistory: true });
 check("terminal.close ends the shell and its program", await until(() => !sleeper(1)));
@@ -78,12 +92,12 @@ const wrote = await call("projects.writeFile", { ...file, contents: "hello\n" })
 check("projects.writeFile creates a file", wrote._tag === "Success" && fs.readFileSync(path.join(repo, file.relativePath), "utf8") === "hello\n", wrote);
 const read = await call("projects.readFile", file);
 check("projects.readFile returns it", read.value?.contents === "hello\n", read);
-for (const relativePath of ["../secret.txt", path.join(root, "secret.txt"), "link.txt"]) {
+for (const relativePath of ["../outside/secret.txt", secret, "linked/secret.txt", ...(windows ? ["..\\outside\\secret.txt", "a.txt:hidden"] : ["link.txt"])]) {
   const name = relativePath.replace(root, "ROOT");
   const seen = await call("projects.readFile", { cwd: repo, relativePath });
   check(`reading ${name} is refused`, seen._tag === "Failure" && reason(seen)._tag === "ProjectReadFileError", seen);
   const put = await call("projects.writeFile", { cwd: repo, relativePath, contents: "x" });
-  check(`writing ${name} is refused`, put._tag === "Failure" && fs.readFileSync(path.join(root, "secret.txt"), "utf8") === "outside\n", put);
+  check(`writing ${name} is refused`, put._tag === "Failure" && fs.readFileSync(secret, "utf8") === "outside\n", put);
 }
 
 // Attachments and assets. These addresses need no session, so what they are signed for must hold.
@@ -116,7 +130,7 @@ fs.writeFileSync(path.join(repo, "site/index.html"), "<script src=js/a.js></scri
 fs.writeFileSync(path.join(repo, "site/js/a.js"), "1");
 fs.writeFileSync(path.join(repo, "site/.env"), "KEY=1");
 fs.writeFileSync(path.join(repo, "outer.js"), "outer");
-fs.symlinkSync(path.join(root, "secret.txt"), path.join(repo, "site/js/secret.js"));
+link("site/js/up");
 const site = await assetUrl({ _tag: "draft-workspace-file", cwd: repo, path: "site/index.html" });
 const folder = site.relativeUrl.replace(/index\.html$/, "");
 const page = await ask("GET", site.relativeUrl);
@@ -124,12 +138,14 @@ check("a page opens in a sandbox", page.status === 200 && /^sandbox /.test(page.
 check("its script loads", (await ask("GET", `${folder}js/a.js`)).body.toString() === "1");
 // A server with a web client answers an address it does not know with the client's page.
 const front = await ask("GET", "/");
-for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F..%2Fouter.js", "js/secret.js", ".env", "%2Fetc%2Fhosts", "js/a.js%00", ""]) {
+for (const away of ["../outer.js", "%2e%2e/outer.js", "..%2Fouter.js", "js/..%2F..%2Fouter.js", "js/up/secret.txt", ".env", "%2Fetc%2Fhosts", "js/a.js%00", "",
+  // These name the same files to Windows.
+  "..%5Couter.js", "js%5C..%5C..%5Couter.js", ".env.", ".env%20", ".env%3A%3A$DATA", "js/a.js%3A%3A$DATA", "C%3A%5CWindows%5Cwin.ini"]) {
   const seen = await ask("GET", folder + away);
   check(`its address does not lead to ${JSON.stringify(away)}`, (seen.status !== 200 || (front.status === 200 && seen.body.equals(front.body))) && !/outer|outside|KEY/.test(seen.body), { status: seen.status, body: String(seen.body) });
 }
 for (const [what, resource] of [
-  ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../secret.txt" }],
+  ["a file outside", { _tag: "draft-workspace-file", cwd: repo, path: "../outside/secret.txt" }],
   ["the server's own database", { _tag: "draft-workspace-file", cwd: repo, path: path.join(place.home, "userdata/statev2.sqlite") }],
   ["an attachment that is a path", { _tag: "attachment", attachmentId: "../userdata/statev2" }],
 ]) check(`no address is made for ${what}`, (await assetUrl(resource)).error?._tag?.startsWith("Asset"), resource);
@@ -161,7 +177,7 @@ execFileSync("git", ["clone", "-q", repo, stalled]);
 execFileSync("git", ["-C", stalled, "remote", "set-url", "origin", `git://127.0.0.1:${silent.address().port}/x`]);
 stream("subscribeVcsStatus", { cwd: stalled });
 check("a fetch waits for its server", await until(() => server.family().some((p) => / fetch /.test(p.command))));
-for (const [n, line] of [["two", `sleep ${nap(2)}\r`], ["three", `sleep ${nap(3)} &\r`]]) {
+for (const [n, line] of [["two", `${words.sleep(2)}\r`], ["three", `${words.behind(3)}\r`]]) {
   await call("terminal.open", { ...at, terminalId: n, cwd: repo, cols: 80, rows: 24 });
   await typed(line, n);
 }

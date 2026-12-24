@@ -1,11 +1,14 @@
 // Runs a server on a home of its own in a temporary folder, and talks to it as a client does.
 // Used by the checks beside it.
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
+
+export const windows = process.platform === "win32";
 
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
 /** Waits long enough for a login shell: on a busy Mac one can take ten seconds to start. */
@@ -50,7 +53,8 @@ export function check(what, ok, seen) {
 
 /** A temporary folder with an empty home and an empty git repository. */
 export function makeRoot() {
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-")));
+  // The native one also replaces short names such as `RUNNER~1`, which programs do not print back.
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "t3-check-")));
   const repo = path.join(root, "repo");
   execFileSync("git", ["init", "-q", "-b", "main", repo]);
   return { root, repo, home: path.join(root, "home") };
@@ -58,17 +62,27 @@ export function makeRoot() {
 
 /** Removes the folder, reports, and ends this process: 1 for a failure, 3 if something stayed open. */
 export function finish(root) {
-  fs.rmSync(root, { recursive: true, force: true });
+  // Windows keeps a folder for a moment after the last program in it has ended.
+  try {
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 250 });
+  } catch (error) {
+    check(`the temporary folder ${root} can be removed`, false, error.message);
+  }
   const open = unsure === 0 ? "" : `${unsure} inconclusive`;
   console.log(failures > 0 ? [`${failures} failed`, open].filter(Boolean).join(", ") : open || "all passed");
   process.exit(failures > 0 ? 1 : unsure > 0 ? 3 : 0);
 }
 
+/** What programs on Windows cannot do without. None of it is about the user's own files. */
+export const WINDOWS_NEEDS = ["SystemRoot", "SystemDrive", "windir", "ComSpec", "PATHEXT", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "USERNAME", "USERDOMAIN",
+  "COMPUTERNAME", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "PSModulePath"];
+
 /**
  * What a server gets from this shell. The rest stays out: an agent that inherits the address of a
  * terminal multiplexer or of another agent's session can reach it.
  */
-const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_CLIENT_DIR"];
+const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_CLIENT_DIR",
+  ...(windows ? WINDOWS_NEEDS : []), ...(windows ? ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "T3CODE_TERMINAL_SHELL"] : [])];
 const environment = (home) => ({
   ...Object.fromEntries(passed.filter((name) => process.env[name]).map((name) => [name, process.env[name]])),
   DO_NOT_TRACK: "1",
@@ -76,7 +90,16 @@ const environment = (home) => ({
   T3CODE_HOME: home,
 });
 
+const powershell = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "";
+const quiet = { encoding: "utf8", windowsHide: true, maxBuffer: 1 << 26 };
+// The command line comes in base64, because PowerShell writes through an old code page.
+const listing = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command",
+  "Get-CimInstance Win32_Process | ForEach-Object { '{0} {1} {2} {3}' -f $_.ProcessId, $_.ParentProcessId, $_.CreationDate.Ticks, [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)) }"];
+const listed = (out) => out.split("\n").map((line) => line.trim().split(" ")).filter((words) => words.length >= 3)
+  .map(([pid, parent, born, command = ""]) => ({ pid, parent, born: BigInt(born || 0), command: Buffer.from(command, "base64").toString("utf8") }));
+
 const table = () => {
+  if (windows) return listed(execFileSync(powershell, listing, quiet));
   if (process.platform !== "linux") {
     return execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
       .split("\n")
@@ -102,6 +125,19 @@ const table = () => {
 export const running = (pattern) => table().filter((p) => pattern.test(p.command));
 
 /**
+ * Asks a program to stop, or ends it. Windows knows no signals, and Node ends a program there
+ * whichever one is sent, so Ctrl+C is pressed in the hidden console that the program has to itself.
+ */
+export function send(child, signal) {
+  if (!windows || signal === "KILL") return void child.kill(`SIG${signal}`);
+  try {
+    execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fileURLToPath(new URL("platforms/ctrl-c.ps1", import.meta.url)), String(child.pid)], quiet);
+  } catch (error) {
+    check("Ctrl+C can be sent", false, error.message);
+  }
+}
+
+/**
  * `settings` is written before the first start; T3_CHECK_SETTINGS names a file to use when a check
  * has none of its own. `marks` are commands only this check would run.
  */
@@ -115,7 +151,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   }
   const origin = `http://127.0.0.1:${port}`;
   const env = environment(home);
-  const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore" });
+  const child = spawn(binary, ["serve", "--host", "127.0.0.1", "--port", port, "--base-dir", home], { cwd: root, env, stdio: "ignore", windowsHide: true });
   // A check that breaks off must not leave its server behind.
   process.once("exit", () => child.kill("SIGTERM"));
   const gone = new Promise((done) => child.on("exit", (code, signal) => done(signal ?? code)));
@@ -125,7 +161,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     let why;
     const issued = await until(() => {
       try {
-        return execFileSync(binary, ["auth", "session", "issue", "--base-dir", home, "--json"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+        return execFileSync(binary, ["auth", "session", "issue", "--base-dir", home, "--json"], { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
       } catch (error) {
         why = error;
         return pause(500);
@@ -174,20 +210,25 @@ export async function startServer(binary, port, { root, home, settings, marks = 
 
   const call = (tag, payload) => stream(tag, payload).ended;
 
-  const family = () => {
-    const rows = table();
+  const family = (rows = table()) => {
+    const born = new Map(rows.map((p) => [p.pid, p.born]));
     const found = new Set([String(child.pid)]);
     for (let grew = true; grew; ) {
       grew = false;
-      for (const { pid, parent } of rows) if (found.has(parent) && !found.has(pid)) { found.add(pid); grew = true; }
+      // Windows gives a dead process's number to a new one, which then looks like the parent of its orphans.
+      for (const { pid, parent } of rows) if (found.has(parent) && !found.has(pid) && !(born.get(pid) < born.get(parent))) { found.add(pid); grew = true; }
     }
     found.delete(String(child.pid));
     return rows.filter(({ pid }) => found.has(pid));
   };
   // A process that leaves the server's tree is remembered from when it was in it.
   const seen = new Map();
-  const remember = () => { for (const p of family()) seen.set(`${p.pid} ${p.command}`, p); };
-  const watch = setInterval(remember, 300);
+  const remember = (rows) => { for (const p of family(rows)) seen.set(`${p.pid} ${p.command}`, p); };
+  // A list takes about a second on Windows, so there it is made beside the check and not in its way.
+  let watching = true;
+  const later = () => watching && execFile(powershell, listing, quiet, (error, out) => { if (!error && watching) remember(listed(out)); setTimeout(later, 500).unref(); });
+  if (windows) later();
+  const watch = windows ? undefined : setInterval(remember, 300);
   /** Everything on this machine that comes from this check, wherever it hangs in the process tree. */
   const leftovers = () =>
     table().filter((p) => p.pid !== String(process.pid) && p.pid !== String(child.pid) &&
@@ -220,11 +261,12 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     /** Stops the server and checks that nothing it started is left anywhere. */
     async stop(signal = "TERM") {
       remember();
+      watching = false;
       clearInterval(watch);
       const from = Date.now();
-      child.kill(`SIG${signal}`);
+      send(child, signal);
       const how = await Promise.race([gone, pause(15000).then(() => "still running")]);
-      check(`the server ends on SIG${signal} (${how}, ${Date.now() - from} ms)`, how !== "still running");
+      check(`the server ends on ${windows && signal !== "KILL" ? "Ctrl+C" : `SIG${signal}`} (${how}, ${Date.now() - from} ms)`, how !== "still running");
       await until(() => leftovers().length === 0, 5000);
       // Reported and left alone: only the server is ours to kill.
       check(`none of the ${seen.size} processes seen below it is left on this machine`, leftovers().length === 0, leftovers());
