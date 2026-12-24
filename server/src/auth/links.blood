@@ -1,0 +1,267 @@
+/// How another T3 Code server signs in to this one: the original's OAuth for its `/mcp` endpoint,
+/// with a one-time code instead of a browser page. The session it gets opens `/mcp` and the few
+/// routes made for linked machines, and nothing else here accepts it.
+///
+/// General MCP clients, which need the page, are not served: see `docs/status/tools.md`.
+namespace t3.auth
+
+/// What the linking server calls its software, so that this one knows the client for a machine.
+pub const LINK_SOFTWARE: str = "t3code-peer-link"
+/// The subject of a code that links a machine, followed by the access it gives.
+pub const LINK_SUBJECT: str = "mcp-approval:peer-link:"
+const CODE_LIFE_MS: i64 = 60_000
+const RENEW_STEP_MS: i64 = 86_400_000
+const MAX_CODES: u64 = 64
+const MAX_REDIRECT: u64 = 512
+
+/// What a linked machine may do here, from the least to the most.
+pub const LINK_ACCESS: [str; 5] = ["read-only", "approval-required", "auto-accept-edits", "auto", "full-access"]
+
+pub fn is_link_access(access: str) -> bool {
+    for a in LINK_ACCESS { if a == access { return true } }
+    false
+}
+
+/// The access of a session signed in through `/mcp`, as its token says it.
+@derive(Eq, Show)
+pub struct Ceiling { pub access: str, pub link: bool }
+
+/// A linked machine that asks for something.
+@derive(Eq, Show)
+pub struct LinkedCaller {
+    pub session: str
+    pub label: str
+    pub access: str
+    pub expires_ms: i64
+}
+
+/// An error of this sign-in, which a client reads by its name.
+@derive(Eq, Show)
+pub struct LinkRefusal { pub error: str, pub why: str }
+
+fn turned_away(error: str, why: str) -> LinkRefusal { LinkRefusal { error: error.clone(), why: why.clone() } }
+
+/// A code that was approved and not yet traded for a session. Only its hash is kept, and in memory.
+@derive(Eq)
+pub struct LinkCode { hash: str, client: str, name: str, redirect: str, challenge: str, resource: str, access: str, expires_ms: i64 }
+
+fn hashed(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text))) }
+
+fn same(a: str, b: str) -> bool { std.crypto.ct_eq(std.bytes.of_str(a), std.bytes.of_str(b)) }
+
+fn signature(key: Vec<u8>, domain: str, body: str) -> str {
+    let mac = std.crypto.hmac_sha256(key.view_of(), std.bytes.of_str("$domain.$body"))
+    b64(mac[0..32])
+}
+
+/// Registers a client. What it says is signed into its id, so nothing is stored for a stranger.
+/// The answer is the whole body for it.
+pub fn register_link(key: Vec<u8>, body: str) -> str fails { LinkRefusal } {
+    let v = t3.config.parse(body) catch { _ => fail turned_away("invalid_client_metadata", "Invalid client metadata: it is not JSON.") }
+    if !t3.config.is_object(v) { fail turned_away("invalid_client_metadata", "Invalid client metadata: it is not an object.") }
+    if t3.config.get_str(v, "software_id") != .Some(LINK_SOFTWARE.clone()) {
+        fail turned_away("invalid_client_metadata", "This server signs in only linked T3 Code environments.")
+    }
+    let given = (t3.config.get_str(v, "client_name") ?? "").trim().clone()
+    let name = if given.is_empty() { "MCP client" } else { first_letters(given, 100) }
+    let redirects: Vec<str> = []
+    for item in t3.config.items_of(t3.config.get(v, "redirect_uris") ?? .Null) {
+        if item is .Str { value } { redirects.push(value.clone()) } else { fail turned_away("invalid_client_metadata", "Invalid client metadata: redirect_uris must be texts.") }
+    }
+    if redirects.is_empty() || redirects.len() > 10 { fail turned_away("invalid_redirect_uri", "Register between 1 and 10 redirect URIs.") }
+    for r in redirects { if redirect_parts(r) is .None { fail turned_away("invalid_redirect_uri", "Redirect URIs must be https, or http on localhost, 127.0.0.1 or [::1].") } }
+    let payload = b64(std.bytes.of_str("{\"v\":1,\"n\":${json_str(name)},\"r\":${json_list(redirects)},\"p\":1}"))
+    let id = "$payload.${signature(key, "mcp-client-id", payload)}"
+    if redirects.len() > 5 && id.len() > 10_240 { fail turned_away("invalid_redirect_uri", "Redirect URIs are too long to fit in an authorization request.") }
+    "{\"client_id\":\"$id\",\"client_name\":${json_str(name)},\"redirect_uris\":${json_list(redirects)},\"grant_types\":[\"authorization_code\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"}"
+}
+
+fn first_letters(s: str, most: u64) -> str {
+    let taken: u64 = 0
+    for (at, _) in s.char_indices() {
+        if taken == most { return s[0..at].clone() }
+        taken += 1
+    }
+    s.clone()
+}
+
+/// What two redirect addresses must share. Programs on this machine take any free port, so theirs
+/// is left out.
+fn redirect_parts(uri: str) -> Option<str> {
+    if uri.len() > MAX_REDIRECT || uri.contains("#") || uri.contains("\\") { return .None }
+    for b in std.bytes.of_str(uri) { if b <= ' ' || b >= 127 { return .None } }
+    let secure = uri.starts_with("https://")
+    if !secure && !uri.starts_with("http://") { return .None }
+    let rest = uri[if secure { 8u64 } else { 7u64 }..].clone()
+    let end = rest.len()
+    for mark in ["/", "?"] { end = std.num.min(end, std.text.find(rest, mark) ?? end) }
+    let host = std.text.ascii_lower_str(rest[0..end].clone())
+    if host.is_empty() || host.contains("@") { return .None }
+    let tail = if end == rest.len() { "/" } else { rest[end..].clone() }
+    if secure { return .Some("https://$host$tail") }
+    let name = if host.starts_with("[") { "[${std.text.split(host[1..].clone(), "]")[0]}]" } else { std.text.split(host, ":")[0].clone() }
+    if name != "localhost" && name != "127.0.0.1" && name != "[::1]" { return .None }
+    .Some("http://$name$tail")
+}
+
+/// The name and the redirect addresses that a client id was signed with.
+fn known_client(key: Vec<u8>, id: str) -> Option<(str, Vec<str>)> {
+    let parts = std.text.split(id, ".")
+    if parts.len() != 2 || !same(signature(key, "mcp-client-id", parts[0]), parts[1]) { return .None }
+    let v: Option<std.json.Value> = try {
+        let raw = std.enc.base64_decode_vec(std.bytes.of_str(parts[0]), .UrlNoPad)?
+        t3.config.parse(std.text.from_utf8(raw)?)?
+    }
+    let read = v?
+    if t3.config.get_i64(read, "p") != .Some(1) { return .None }
+    let redirects: Vec<str> = []
+    for item in t3.config.items_of(t3.config.get(read, "r") ?? .Null) { if item is .Str { value } { redirects.push(value.clone()) } }
+    .Some((t3.config.get_str(read, "n")?, redirects))
+}
+
+fn with_query(uri: str, params: Vec<(str, Option<str>)>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str(uri)
+    let mark = if uri.contains("?") { "&" } else { "?" }
+    for p in params {
+        if p.1 is .Some(value) { 
+            let encoded = ""
+            std.url.encode_component(mut encoded, value)
+            out.push_str("$mark${p.0}=$encoded")
+            mark = "&"
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// Where a client's errors go once its address is known to be its own.
+struct SaidBack { redirect: str, state: Option<str>, origin: str }
+fn SaidBack.error(b: SaidBack, error: str, why: str) -> str {
+    with_query(b.redirect, [("error", .Some(error.clone())), ("error_description", if why.is_empty() { .None } else { .Some(why.clone()) }), ("state", b.state.clone()), ("iss", .Some(b.origin.clone()))])
+}
+
+/// Spends a pairing code for a client and answers where to send it, with a code of its own in the
+/// address. `origin` is this server as the client reached it. An `Err` with a `redirect_uri` never
+/// happens for an address the client did not register.
+pub fn approve_link(db: sqlite.Db, key: Vec<u8>, mut codes: Vec<LinkCode>, origin: str, body: std.json.Value, now: i64) -> str
+    needs { sqlite.Raw, std.sys.Random } fails { LinkRefusal, Refusal }
+{
+    let ask = t3.config.get(body, "authorization") ?? .Null
+    let id = t3.config.get_str(ask, "client_id") ?? ""
+    let (name, registered) = known_client(key, id) ?? fail turned_away("page", "This sign-in link names an unknown app. Start the sign-in again from it.")
+    let redirect = t3.config.get_str(ask, "redirect_uri") ?? ""
+    let parts = redirect_parts(redirect)
+    if parts is .None || !registered.any({ r => redirect_parts(r) == parts }) { fail turned_away("page", "This sign-in link sends you to an address the app did not register.") }
+    let state = t3.config.get_str(ask, "state")
+    let said_back = SaidBack { redirect: redirect.clone(), state: state.clone(), origin: origin.clone() }
+    if t3.config.get_str(ask, "response_type") != .Some("code") { return said_back.error("unsupported_response_type", "Only response_type=code is supported.") }
+    let challenge = t3.config.get_str(ask, "code_challenge") ?? ""
+    if t3.config.get_str(ask, "code_challenge_method") != .Some("S256") || !is_web_safe(challenge, 43, 43, "-_") { return said_back.error("invalid_request", "PKCE with code_challenge_method=S256 is required.") }
+    if !same_resource(origin, t3.config.get_str(ask, "resource")) { return said_back.error("invalid_target", "This server only issues tokens for $origin/mcp.") }
+    let decision = t3.config.get(body, "decision") ?? .Null
+    let said = t3.config.get_str(decision, "_tag") ?? ""
+    if said == "deny" { return said_back.error("access_denied", "") }
+    if said != "pairing-code" { fail turned_away("page", "Your session cannot approve this request. Enter a pairing code instead.") }
+    let access = t3.config.get_str(decision, "access") ?? ""
+    if !is_link_access(access) { fail turned_away("body", "access") }
+    spend_link_code(db, t3.config.get_str(decision, "code") ?? "", access, now)?
+    let random = std.sys.Random.bytes(32) catch { _ => fail Refusal.Internal("no randomness") }
+    let code = b64(random.view_of())
+    codes.retain({ c => c.expires_ms > now })
+    if codes.len() >= MAX_CODES { fail turned_away("page", "Too many sign-ins at once. Try again in a minute.") }
+    codes.push(LinkCode { hash: hashed(code), client: id, name, redirect: redirect.clone(), challenge, resource: "$origin/mcp", access, expires_ms: now + CODE_LIFE_MS })
+    with_query(redirect, [("code", .Some(code)), ("state", state.clone()), ("iss", .Some(origin.clone()))])
+}
+
+/// Uses up a one-time code made for linking with exactly this access. No other code links: one that
+/// signs in a client would let a machine in with it, and one for an app is for that app.
+fn spend_link_code(db: sqlite.Db, given: str, access: str, now: i64) needs { sqlite.Raw } fails { LinkRefusal, Refusal } {
+    let code = normal_code(given.trim())
+    let spent = changed(db, "UPDATE auth_pairing_links SET consumed_at = ?1 WHERE credential = ?2 AND subject = ?3 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1 RETURNING id", [at(now), text(code), .Text("$LINK_SUBJECT$access")])?
+    if !spent.is_empty() { return }
+    let open = rows_of(db, "SELECT subject FROM auth_pairing_links WHERE credential = ?2 AND revoked_at IS NULL AND consumed_at IS NULL AND expires_at > ?1", [at(now), text(code)])?
+    if open.is_empty() { fail turned_away("page", "That pairing code is unknown, expired, or already used.") }
+    let subject = open[0][0].text()
+    fail turned_away("page", if subject.starts_with(LINK_SUBJECT) { "That pairing code links with ${subject[LINK_SUBJECT.len()..]} access. It has not been used, so choose that access, or create another code." } else { "Linking needs a code made for linking an environment. This one has not been used." })
+}
+
+/// Text of `least` to `most` letters, digits and `more`.
+fn is_web_safe(text: str, least: u64, most: u64, more: str) -> bool {
+    if text.len() < least || text.len() > most { return false }
+    let others = std.bytes.of_str(more)
+    for c in std.bytes.of_str(text) {
+        let plain = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+        if !plain && !others.contains(c) { return false }
+    }
+    true
+}
+
+fn same_resource(origin: str, given: Option<str>) -> bool {
+    let named = match given { .Some(g) => g.clone(), .None => return true }
+    while named.ends_with("/") { named = named[0..named.len() - 1].clone() }
+    named == "$origin/mcp"
+}
+
+/// Trades a code for a session, once: a code that was shown is spent even if the rest is wrong.
+/// `form` reads a field of the request.
+pub fn trade_link_code(db: sqlite.Db, key: Vec<u8>, session_key: Vec<u8>, mut codes: Vec<LinkCode>, origin: str, form: |str| -> Option<str>, client: Client, now: i64) -> Issued
+    needs { sqlite.Raw, std.sys.Random } fails { LinkRefusal, Refusal }
+{
+    if form("grant_type") != .Some("authorization_code") { fail turned_away("unsupported_grant_type", "Only authorization_code is supported.") }
+    let code = form("code") ?? ""
+    let redirect = form("redirect_uri") ?? ""
+    let id = form("client_id") ?? ""
+    let verifier = form("code_verifier") ?? ""
+    if code.is_empty() || redirect.is_empty() || id.is_empty() || verifier.is_empty() { fail turned_away("invalid_request", "code, redirect_uri, client_id and code_verifier are required.") }
+    if known_client(key, id) is .None { fail turned_away("invalid_client", "The client is unknown.") }
+    let wrong = turned_away("invalid_grant", "The authorization code is invalid or expired.")
+    let hash = hashed(code)
+    let place = codes.find_index({ c => same(c.hash, hash) }) ?? fail wrong
+    let held = codes.remove(place) catch { _ => fail wrong }
+    let proof = std.crypto.sha256(std.bytes.of_str(verifier))
+    let proven = is_web_safe(verifier, 43, 128, "-._~") && same(b64(proof[0..32]), held.challenge)
+    if held.expires_ms <= now || held.client != id || held.redirect != redirect || held.resource != "$origin/mcp" || !same_resource(origin, form("resource")) || !proven { fail wrong }
+    let machine = client.clone()
+    machine.label = .Some(held.name.clone())
+    machine.device = "bot"
+    issue_session(db, session_key, MCP_CLIENT, "bearer-access-token", mcp_client_scopes(held.access), machine, .Nothing, now, SESSION_TTL_MS, .None, .Some(Ceiling { access: held.access.clone(), link: true }))?
+}
+
+/// The linked machine that a token stands for. Each day it is used moves its end out again.
+pub fn linked_caller(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> LinkedCaller needs { sqlite.Raw } fails { Refusal } {
+    let claims = signed_claims(key, token) ?? fail Refusal.Invalid
+    if !claims_are(claims, "session") || t3.config.get_i64(claims, "plk") != .Some(1) || t3.config.get(claims, "jkt") is .Some(_) { fail Refusal.Invalid }
+    if t3.config.get_str(claims, "sub") != .Some(MCP_CLIENT.clone()) || t3.config.get_str(claims, "method") != .Some("bearer-access-token") { fail Refusal.Invalid }
+    let s = live_session(db, t3.config.get_str(claims, "sid") ?? "", now)?
+    if !is_link_session(s) { fail Refusal.Invalid }
+    let label = rows_of(db, "SELECT client_label FROM auth_sessions WHERE session_id = ?", [text(s.id)])?
+    // Both the signed ceiling and the current session must authorize the requested access.
+    // A missing or unreadable ceiling never grants permission to start work.
+    let access = t3.config.get_str(claims, "rtc") ?? "read-only"
+    if !is_link_access(access) { fail Refusal.Invalid }
+    let needed = mcp_client_scopes(access)
+    if missing_scope(s.scopes, needed).is_some() || missing_scope(scopes_in(t3.config.text_of(t3.config.get(claims, "scopes") ?? .Null)), needed).is_some() { fail Refusal.Invalid }
+    let ends = s.expires_ms
+    if now + SESSION_TTL_MS - ends >= RENEW_STEP_MS {
+        ends = now + SESSION_TTL_MS
+        if changed(db, "UPDATE auth_sessions SET expires_at = ?1 WHERE session_id = ?2 AND revoked_at IS NULL AND expires_at > ?3 RETURNING session_id", [at(ends), text(s.id), at(now)])?.is_empty() { fail Refusal.Invalid }
+    }
+    LinkedCaller { session: s.id, label: if label.is_empty() { "MCP client" } else { label[0][0].opt_text() ?? "MCP client" }, access, expires_ms: ends }
+}
+
+fn is_link_session(s: Session) -> bool {
+    s.subject == MCP_CLIENT && s.method == "bearer-access-token" && s.thumbprint.is_none() && s.scopes.contains(READ)
+}
+
+/// Whether the session of a linked machine still stands, for a connection that stays open.
+pub fn is_live_link(db: sqlite.Db, session: str, now: i64) -> bool needs { sqlite.Raw } {
+    let found: Result<Session, Refusal> = try live_session(db, session, now)
+    match found { .Ok(s) => is_link_session(s), .Err(_) => false }
+}
+
+/// Ends the session of a token, which its holder may always do. Answers which one ended.
+pub fn end_link(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> Vec<str> needs { sqlite.Raw } fails { Refusal } {
+    let claims = signed_claims(key, token) ?? return []
+    if !claims_are(claims, "session") || t3.config.get_i64(claims, "plk") != .Some(1) || t3.config.get_str(claims, "sub") != .Some(MCP_CLIENT.clone()) { return [] }
+    changed(db, "UPDATE auth_sessions SET revoked_at = ?1 WHERE session_id = ?2 AND subject = '$MCP_CLIENT' AND revoked_at IS NULL RETURNING session_id", [at(now), .Text(t3.config.get_str(claims, "sid") ?? "")])?
+}

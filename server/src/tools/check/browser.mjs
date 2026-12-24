@@ -76,7 +76,8 @@ try {
   const host = await app(lab, "desktop", answers);
   check("an app that connects brings the tools", sorted(await names(me)) === sorted(tools), await names(me));
   await Promise.all([lab.agent("shown"), lab.agent("told", "claude")]);
-  const taught = (id) => JSON.stringify(lab.prompts().find((p) => p.thread === id)?.context).includes("## T3 Code browser");
+  const taught = (id) => JSON.stringify(lab.prompts().find((p) => p.thread === id)?.context ?? "").includes("## T3 Code browser");
+  await until(() => ["shown", "told"].every((id) => lab.prompts().some((p) => p.thread === id)), 5000);
   check("only agents that started with an app are told how to use it", taught("shown") && taught("told") && !taught("me") && !taught("low"), ["shown", "told", "me", "low"].map(taught));
 
   const opened = await me.call("preview_open", { url: "http://localhost:3000/x" });
