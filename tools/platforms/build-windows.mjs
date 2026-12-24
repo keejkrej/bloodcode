@@ -97,7 +97,7 @@ async function nativeOpenSSL() {
     make(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe"), ["-xf", archive], temp);
     make("perl.exe", ["Configure", "VC-WIN64A", "no-shared", "no-module", "no-dso", "no-engine",
       "no-autoload-config", "no-legacy", "no-async", "no-sock", "no-apps", "no-docs", "no-tests"], source);
-    make("nmake.exe", ["build_libs"], source);
+    make("nmake.exe", ["/NOLOGO", "/S", "build_libs"], source);
     fs.mkdirSync(path.join(staged, "lib"), { recursive: true });
     fs.cpSync(path.join(source, "include/openssl"), path.join(staged, "include/openssl"), { recursive: true });
     for (const lib of ["ssl", "crypto"]) {
