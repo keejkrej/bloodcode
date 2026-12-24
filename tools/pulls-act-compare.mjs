@@ -118,6 +118,7 @@ await act("not when two have the same head", "approve-workflows", 33, []);
 await act("not a run of ours without a number", "approve-workflows", 35, []);
 await act("nothing waits", "approve-workflows", 36, []);
 await act("commits pushed in between are not approved", "approve-workflows", 37, [approved(371)], { edit: (w) => { w.meanwhile = { number: 37, headRefOid: oid("d") }; } });
+await act("nor the rest once another one has the same head", "approve-workflows", 32, [approved(321)], { edit: (w) => { w.runs.push(run(322, 32, { pull_requests: [] })); w.meanwhile = { number: 38, headRefName: "work-32", headRefOid: oid("2") }; } });
 await act("one that waits without a conclusion", "approve-workflows", 38, [approved(381)]);
 await act("not a run of another repository", "approve-workflows", 39, []);
 await act("an approval that GitHub fails on is sent once", "approve-workflows", 31, [approved(311)], { edit: (w) => { w.fail = "POST repos/acme/app/actions/runs/311/approve"; } });

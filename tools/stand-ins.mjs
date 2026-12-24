@@ -41,7 +41,7 @@ export function standIns(root) {
 }
 
 /** Checks of a pull request, each as [name, job, conclusion], or without a conclusion while it runs. */
-export const rollup = (checks) => ({ nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: checks.map(([name, job, conclusion]) => ({ __typename: "CheckRun", id: `C_${job}`, name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion: conclusion ?? null, detailsUrl: `https://github.com/acme/app/actions/runs/900/job/${job}`, isRequired: false, startedAt: null, completedAt: null, checkSuite: null, pendingDeploymentRequest: null })) } } } }] });
+export const rollup = (checks) => ({ nodes: [{ commit: { statusCheckRollup: { state: "FAILURE", contexts: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: checks.map(([name, job, conclusion]) => ({ __typename: "CheckRun", id: `C_${job}`, name, status: conclusion ? "COMPLETED" : "IN_PROGRESS", conclusion: conclusion ?? null, detailsUrl: `https://github.com/acme/app/actions/runs/900/job/${job}`, isRequired: false, startedAt: null, completedAt: null, checkSuite: { workflowRun: null }, pendingDeploymentRequest: null })) } } } }] });
 
 /** A pull request of acme/app under the names GitHub's queries use. */
 export const aPull = (number, more) => ({

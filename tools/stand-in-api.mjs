@@ -75,7 +75,7 @@ function answerOne(folder, method, where, body) {
     const node = v.subjectId ? { id: v.subjectId, ...state.subjects[v.subjectId] } : v.repositoryId && state.branches[v.repositoryId] ? { __typename: "Repository", ref: state.branches[v.repositoryId].heads[v.ref] ? { target: { __typename: "Commit", oid: state.branches[v.repositoryId].heads[v.ref] } } : null, defaultBranchRef: state.branches[v.repositoryId].usual && { name: state.branches[v.repositoryId].usual } } : null;
     answer(200, { data: {
       viewer: { login: "stand-in", databaseId: 1 }, node,
-      repository: repository && { ...repository, pullRequest: pull ? shown(pull) : null, pullRequests: { nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
+      repository: repository && { ...repository, pullRequest: pull ? shown(pull) : null, pullRequests: { pageInfo: { hasNextPage: false, endCursor: null }, nodes: all.filter((p) => p.headRefName === v.head && (!v.states || v.states.includes(p.state))).map(shown) } },
     } });
   }
 
