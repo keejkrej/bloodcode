@@ -80,7 +80,12 @@ fn Lot.commit(l: Lot, path: str, name: str) needs { std.sys.Process, std.sys.Fs 
 }
 
 /// Sweeps once with everything a server has, and says what became of each thread's worktree.
-fn Lot.look(l: Lot, busy: str = "", shells: Vec<str> = []) -> Map<str, str> needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } {
+fn Lot.look(l: Lot, busy: str = "", shells: Vec<str> = []) -> Map<str, str> needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } { l.run(true, busy, shells)? }
+
+/// Lets the project's own checkout follow its remote.
+fn Lot.follow(l: Lot, busy: str = "") -> str needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } { l.run(false, busy, [])?.lookup("pull") ?? "nothing" }
+
+fn Lot.run(l: Lot, cleaning: bool, busy: str, shells: Vec<str>) -> Map<str, str> needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } {
     let mail = std.sync.Channel.unbounded<t3.orch.Mail>()
     defer std.sync.Channel.release(move mail)
     let frames = std.sync.Channel.unbounded<t3.core.Frame>()
@@ -108,8 +113,9 @@ fn Lot.look(l: Lot, busy: str = "", shells: Vec<str> = []) -> Map<str, str> need
         let engine = fork { (try t3.orch.run_orchestration(door, t3.orch.Setup {}, mail, ways)) is .Ok(_) }
         y.terminals.pretend(shells)
         let lent = busy.is_empty() || y.door.borrow_folder(busy) is .Some(_)
-        let r = sweep(y, true, false, quit)
-        for e in r.entries { out.insert(e.thread.clone(), "${e.outcome}: ${e.reason}") }
+        if cleaning {
+            for e in sweep(y, true, false, quit).entries { out.insert(e.thread.clone(), "${e.outcome}: ${e.reason}") }
+        } else { out.insert("pull", match pull_forward(y, l.repo) { .Forward => "forward", .Nothing(why) | .Failed(why) => why.clone() }) }
         door.stop()
         let ok = engine.join_ok()
         if !ok || !lent { out = Map.new() }
@@ -344,5 +350,61 @@ test "a run in a thread whose worktree went finds it again" {
         jobs.close()
         t3.orch.run_chores(door, l.git, l.paths.base_dir, l.around, jobs)
         assert std.sys.Fs.read_text("$at/x.txt")? == "mine\n" && sh(l.git, at, ["branch", "--show-current"]) == "wt/back" && sh(l.git, at, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "a clean default branch follows its remote, and nothing else moves" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let other = "${l.paths.base_dir}/other"
+        let _ = sh(l.git, l.paths.base_dir, ["clone", "-q", "https://github.com/acme/app.git", other.clone()])
+        l.commit(other, "news.txt")
+        let _ = sh(l.git, other, ["push", "-q", "origin", "main"])
+        put("${l.repo}/mine.txt", "x")
+        assert l.follow()? == "working-tree-changes"
+        std.sys.Fs.remove("${l.repo}/mine.txt")?
+        assert l.follow(l.repo)? == "in use"
+        let _ = sh(l.git, l.repo, ["checkout", "-q", "-b", "topic"])
+        assert l.follow()? == "not-on-default-branch"
+        let _ = sh(l.git, l.repo, ["checkout", "-q", "main"])
+        assert !((try std.sys.Fs.exists("${l.repo}/news.txt")).ok() ?? true)
+        assert l.follow()? == "forward" && std.sys.Fs.read_text("${l.repo}/news.txt")? == "mine\n" && l.follow()? == "up-to-date"
+        l.commit(l.repo, "own.txt")
+        assert l.follow()? == "local-commits"
+    }
+}
+
+test "submodules come as deep as asked for" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, sqlite.Raw } {
+        let l = Lot.open(false)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let home = l.paths.base_dir.clone()
+        put("$home/.gitconfig", "[user]\n\tname = T\n\temail = t@example.com\n[protocol \"file\"]\n\tallow = always\n")
+        for (n, inner) in [("deep", ""), ("sub", "deep")] {
+            std.sys.Fs.make_dir_all("$home/$n")?
+            let _ = sh(l.git, "$home/$n", ["init", "-q", "-b", "main"])
+            put("$home/$n/$n.txt", "x")
+            if !inner.is_empty() { let _ = sh(l.git, "$home/$n", ["submodule", "add", "-q", "$home/$inner", inner.clone()]) }
+            let _ = sh(l.git, "$home/$n", ["add", "."])
+            let _ = sh(l.git, "$home/$n", ["commit", "-qm", "x"])
+        }
+        let _ = sh(l.git, l.repo, ["submodule", "add", "-q", "$home/sub", "sub"])
+        let _ = sh(l.git, l.repo, ["commit", "-qam", "sub"])
+        let count: i64 = 0
+        for (settings, chosen, file, want) in [("{}", "", "", "both"), ("{\"worktreeSubmodules\":\"top-level\"}", "", "", "one"), ("{\"worktreeSubmodules\":\"top-level\"}", "none", "", "none"), ("{}", "", "{\"worktreeSubmodules\":\"none\"}", "none"), ("{\"worktreeSubmodules\":\"recursive\"}", "", "{\"worktreeSubmodules\":\"none\"}", "both")] {
+            put(l.paths.settings, settings)
+            put("${l.repo}/t3.json", file)
+            let _ = sh(l.git, l.repo, ["add", "."])
+            let _ = sh(l.git, l.repo, ["commit", "-qm", "t3", "--allow-empty"])
+            count += 1
+            let at = l.path("s$count")
+            let _ = l.git.create_worktree(l.repo, "main", .Some("s$count"), .None, .Some(at.clone()), .Person, if chosen.is_empty() { .None } else { .Some(chosen.clone()) }) catch { _ => { assert false; return } }
+            let outer = (try std.sys.Fs.exists("$at/sub/sub.txt")).ok() ?? false
+            let deep = (try std.sys.Fs.exists("$at/sub/deep/deep.txt")).ok() ?? false
+            assert (if deep { "both" } else if outer { "one" } else { "none" }) == want
+        }
     }
 }
