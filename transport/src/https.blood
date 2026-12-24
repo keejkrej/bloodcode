@@ -1,0 +1,171 @@
+/// One HTTPS request per connection. Keep the HTTP library's request writer,
+/// response framing, chunk decoder and validated headers. Never follow redirects.
+namespace transport
+
+fn phase(ceiling: u64, ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { ceiling } else { std.num.min(ceiling, http.read_deadline(std.sys.Clock.now(), ms)) }
+}
+
+fn connected(fd: std.os.Fd, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error } {
+    let p = poll_for(fd.borrow().raw_fd(), std.sys.Interest.of(.Writable))?
+    defer { let _ = try std.sys.Poll.close(mut p) }
+    let events: Vec<std.sys.PollEvent> = []
+    wait_until(mut p, mut events, until)?
+    std.sys.Net.connect_finish(fd) ?? fail .Network
+}
+
+fn connect_one(to: std.sys.SocketAddr, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let start = std.sys.Net.connect_start(to) ?? fail .Network
+    match move start {
+        .Connected { fd } => move fd
+        .InProgress { fd } => {
+            connected(fd, until) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+            move fd
+        }
+    }
+}
+
+fn dial(host: str, port: u16, allow_private_ips: bool, until: u64) -> std.os.Fd
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { Error }
+{
+    check_time(until)?
+    let found = http.HostLookup.resolve(host) ?? fail .Network
+    check_time(until)?
+    // Check the whole answer before using any address. Connect to those
+    // literal addresses, with the original host retained for verification.
+    for ip in found {
+        if http.parse_ip(ip) is .None || (!allow_private_ips && http.is_private(ip)) { fail .Network }
+    }
+    for ip in found {
+        check_time(until)?
+        let to = std.sys.SocketAddr.parse(if ip.contains(":") { "[$ip]:$port" } else { "$ip:$port" }) ?? fail .Network
+        let attempt: Result<std.os.Fd, Error> = try connect_one(to, phase(until, 5000))
+        match move attempt {
+            .Ok(fd) => return move fd
+            .Err(.Cancelled) => fail .Cancelled
+            .Err(_) => ()
+        }
+    }
+    check_time(until)?
+    fail .Network
+}
+
+fn request_head(req: http.ClientRequest, url: http.Url) -> str fails { Error } {
+    let headers = ""
+    defer std.text.zeroize(mut headers)
+    for h in req.headers.entries() {
+        headers.push(h.name)
+        headers.push(": ")
+        std.text.push_utf8(mut headers, h.value.view_of()) ?? fail .Response
+        headers.push("\r\n")
+    }
+    if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(kind) {
+        headers.push("Content-Type: $kind\r\n")
+    }
+    http.format_request_head(req.method, url, "*/*", headers, req.body.len(), false) ?? fail .Response
+}
+
+fn response_head(mut s: Socket, mut bytes: std.bytes.Bytes, head_only: bool, until: u64) -> http.ReplyHead
+    needs { IO } fails { Error }
+{
+    let scan: u64 = 0
+    let interim: u64 = 0
+    loop {
+        let end: Option<u64> = try http.scan_head(bytes.view_of(), mut scan)
+        if end is .Some(n) {
+            if n > http.MAX_REPLY_HEAD + 2 { fail .TooLarge }
+            let h = http.parse_reply_head(bytes.view_range(0, n), head_only) ?? fail .Response
+            bytes.consume(n)
+            if h.status >= 200 || h.status == 101 { return h }
+            interim += 1
+            if interim > 8 { fail .Response }
+            scan = 0
+            continue
+        }
+        if bytes.len() >= http.MAX_REPLY_HEAD + 2 { fail .TooLarge }
+        if s.read(mut bytes, RECORD, until)? == 0 { fail .Closed }
+    }
+}
+
+fn response_body(mut s: Socket, framing: http.BodyFraming, move bytes: std.bytes.Bytes, most: u64, total: u64, idle_ms: u64)
+    -> Vec<u8> needs { IO } fails { Error }
+{
+    match framing {
+        .Empty => return []
+        .Sized { len } => {
+            if len > most { fail .TooLarge }
+            while bytes.len() < len {
+                if s.read(mut bytes, len - bytes.len(), phase(total, idle_ms))? == 0 { fail .Closed }
+            }
+            bytes.truncate(len)
+        }
+        .UntilClose => {
+            loop {
+                if bytes.len() > most { fail .TooLarge }
+                if s.read(mut bytes, RECORD, phase(total, idle_ms))? == 0 { break }
+            }
+        }
+        .Chunked => {
+            let body = std.bytes.Bytes.new()
+            let decoder = http.ChunkedDecoder.new()
+            let wire: u64 = 0
+            loop {
+                let took = try { decoder.feed_bounded(bytes.view_of(), mut body, most)? } catch {
+                    http.BodyTooLarge { .. } => fail .TooLarge
+                    http.BadReply { .. } => fail .Response
+                }
+                wire += took
+                if wire > most && wire - most > http.MAX_REPLY_HEAD { fail .TooLarge }
+                if decoder.is_done() { return std.bytes.Bytes.into_vec(move body) }
+                bytes.consume(took)
+                if s.read(mut bytes, RECORD, phase(total, idle_ms))? == 0 { fail .Closed }
+            }
+        }
+    }
+    std.bytes.Bytes.into_vec(move bytes)
+}
+
+fn exchange(mut s: Socket, req: http.ClientRequest, head: str, total: u64) -> http.ClientResponse needs { IO } fails { Error } {
+    let until = phase(total, req.timeout.headers_ms)
+    s.write_all(head, until)?
+    match req.body {
+        .Empty => ()
+        .Text { data } | .Json { data } => s.write_all(data, until)?
+        .Bytes { data } => s.write_all(data.view_of(), until)?
+    }
+    let bytes = std.bytes.Bytes.new()
+    let h = response_head(mut s, mut bytes, req.method is .Head, until)?
+    let headers = http.from_fetch_headers(h.headers) ?? fail .Response
+    let body = response_body(mut s, h.framing, move bytes, req.max_response_bytes, total, req.timeout.idle_ms)?
+    if h.status == 205 && !body.is_empty() { fail .Response }
+    http.ClientResponse { status: h.status, headers, body, method: req.method, url: req.url.clone() }
+}
+
+/// HTTPS only, including for servers reached through a literal IPv6 address.
+/// The caller opts in explicitly when the endpoint may live on a private LAN.
+pub fn https(req: http.ClientRequest, allow_private_ips: bool) -> http.ClientResponse
+    needs { IO, std.sys.TlsRoots, http.HostLookup } fails { Error }
+{
+    let total = phase(std.u64.MAX, req.timeout.total_ms)
+    let until = phase(total, req.timeout.connect_ms)
+    let url = http.parse_url(req.url) ?? fail .Response
+    if !(url.scheme is .Https) { fail .Response }
+    let host = if url.host.starts_with("[") && url.host.ends_with("]") { url.host[1..url.host.len() - 1].clone() } else { url.host.clone() }
+    let head = request_head(req, url)?
+    defer std.text.zeroize(mut head)
+    let fd = dial(host, url.port, allow_private_ips, until)?
+    let s = Socket.secure(move fd, host, until)?
+    defer s.close()
+    exchange(mut s, req, head, total)?
+}
+
+test "HTTPS refuses cleartext and non-public destinations before exchanging data" {
+    provide { Native, std.sys.Host, http.LiteralLookup } {
+        let plain: Result<http.ClientResponse, Error> = try https(http.ClientRequest.get("http://127.0.0.1:1/"), true)
+        assert plain is .Err(.Response)
+        let local: Result<http.ClientResponse, Error> = try https(http.ClientRequest.get("https://127.0.0.1:1/"), false)
+        assert local is .Err(.Network)
+    }
+}
