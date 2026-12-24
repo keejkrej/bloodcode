@@ -18,7 +18,7 @@ try {
     $p = Start-Process -FilePath $app -ArgumentList '--base-dir', "`"$Out\home\$seen`"", '--preview-test', "`"$($shots -replace '\\', '/')`"", '--project', "http://127.0.0.1:$port/" -PassThru -RedirectStandardError "$shots\app.log" -RedirectStandardOutput "$shots\app.out"
     $null = $p.Handle
     for ($i = 1; $i -le 150 -and -not $p.HasExited; $i++) { Start-Sleep -Seconds 1; if ($seen -and $i -le 40) { try { Save-Screen ("$shots\screen-{0:d2}.png" -f $i) } catch { Write-Output "no picture: $_" } } }
-    if (-not $p.HasExited) { $p.Kill(); throw 'It does not end.' }
+    if (-not $p.HasExited) { Show-Stacks $p; $p.Kill(); throw 'It does not end.' }
     $told = Get-Content -LiteralPath "$shots\app.log" -Raw
     Write-Output $told
     if ($told -match '(?m)^FAIL') { throw 'A step failed.' }
