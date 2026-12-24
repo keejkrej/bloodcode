@@ -1,0 +1,301 @@
+/// How one server looks after itself: its clean-up, its processes, what they use, and its traces.
+/// It is asked only while a page shows it. A call that a server does not know is not made again. No I/O.
+namespace t3desktop.client
+
+@derive(Copy, Eq, Show)
+pub enum CareAsk { LastRun, Run, Live, Timeline, Procs, History, Traces, End }
+
+fn CareAsk.tag(q: CareAsk) -> str {
+    match q {
+        .LastRun => "server.getStorageCleanupReport", .Run => "server.runStorageCleanup", .Live => "subscribeResourceTelemetry", .Timeline => "server.getResourceTelemetryHistory"
+        .Procs => "server.getProcessDiagnostics", .History => "server.getProcessResourceHistory", .Traces => "server.getTraceDiagnostics", .End => "server.signalProcess"
+    }
+}
+
+/// How often what is no stream is read again while the page shows.
+const CARE_EVERY_NS: u64 = 5_000_000_000
+
+pub struct CareDesk {
+    care: t3desktop.model.Care = t3desktop.model.Care {}
+    /// The page shows, with these spans of time.
+    looks: bool = false
+    timeline_ms: u64 = 0
+    history_ms: u64 = 0
+    live: bool = false
+    due: Vec<CareAsk> = []
+    next_ns: u64 = 0
+    ending: Vec<(u64, bool)> = []
+}
+
+fn CareDesk.read_caps(mut d: CareDesk, caps: std.json.Cursor) fails { std.json.Bad } {
+    d.care.can_clean = caps.bool_or("storageCleanup", false)?
+    d.care.can_run = caps.bool_or("storageCleanupRun", false)?
+}
+
+/// Where the server keeps its logs, and what it runs on.
+fn CareDesk.read_config(mut d: CareDesk, config: std.json.Cursor) fails { std.json.Bad } {
+    if sub(config, "observability")? is .Some(o) { d.care.logs_dir = text(o, "logsDirectoryPath")? }
+    if sub(config, "environment")? is .Some(e) { if sub(e, "platform")? is .Some(p) { d.care.os = text(p, "os")? } }
+}
+
+/// The original's distances between the bars of its two charts.
+fn timeline_bucket(window_ms: u64) -> u64 { if window_ms <= 300_000 { 15_000 } else if window_ms <= 900_000 { 30_000 } else if window_ms <= 1_800_000 { 60_000 } else { 120_000 } }
+fn history_bucket(window_ms: u64) -> u64 { if window_ms <= 300_000 { 30_000 } else if window_ms <= 900_000 { 60_000 } else if window_ms <= 1_800_000 { 120_000 } else { 300_000 } }
+
+fn CareDesk.payload(d: CareDesk, q: CareAsk) -> str {
+    match q {
+        .Timeline => "{\"windowMs\":${d.timeline_ms},\"bucketMs\":${timeline_bucket(d.timeline_ms)}}"
+        .History => "{\"windowMs\":${d.history_ms},\"bucketMs\":${history_bucket(d.history_ms)}}"
+        _ => "{}"
+    }
+}
+
+fn CareDesk.ask(mut d: CareDesk, q: CareAsk) -> Vec<Out> {
+    if d.care.looking.missing.contains(q.tag()) || d.care.looking.busy.contains(q.tag()) { return [] }
+    if q is .Traces || q is .Procs || q is .History || q is .Timeline { d.care.looking.busy.push(q.tag()) }
+    [.Rpc { topic: .Care(q), tag: q.tag(), payload: d.payload(q) }]
+}
+
+fn Store.care_act(mut s: Store, act: t3desktop.model.CareAct, online: bool) -> Vec<Out> {
+    match act {
+        .LookBack => if online && s.care.care.can_run { [.Rpc { topic: .Care(.LastRun), tag: CareAsk.LastRun.tag(), payload: "{}" }] } else { [] }
+        .Clean => {
+            if s.care.care.cleaning { return [] }
+            if !online { s.error = .Some("The server is offline, so nothing was cleaned up."); return [] }
+            s.care.care.cleaning = true
+            s.care.care.clean_trouble = ""
+            [.Rpc { topic: .Care(.Run), tag: CareAsk.Run.tag(), payload: "{}" }]
+        }
+        .Watch { timeline_ms, history_ms } => {
+            let (first, more) = (!s.care.looks, s.care.timeline_ms != timeline_ms)
+            let other = s.care.history_ms != history_ms
+            s.care.looks = true
+            s.care.timeline_ms = timeline_ms
+            s.care.history_ms = history_ms
+            if first { s.care.due = [.Traces, .Procs, .History, .Timeline] } else {
+                // An answer for the old span would come as if it were for the new one.
+                if more { s.care.care.looking.busy.retain(|t| t != CareAsk.Timeline.tag()); s.care.due.push(.Timeline) }
+                if other { s.care.care.looking.busy.retain(|t| t != CareAsk.History.tag()); s.care.due.push(.History) }
+            }
+            []
+        }
+        .Unwatch => { s.care.looks = false; s.care.due = []; [] }
+        .ReadTraces => if online { s.care.ask(.Traces) } else { [] }
+        .End { pid, start_ms, kill } => {
+            if !online || s.care.care.looking.ending.contains(pid) { return [] }
+            s.care.care.looking.ending.push(pid)
+            s.care.ending.push((pid, kill))
+            [.Rpc { topic: .CareEnd(pid), tag: CareAsk.End.tag(), payload: "{\"pid\":$pid,\"startTimeMs\":$start_ms,\"signal\":\"${if kill { "SIGKILL" } else { "SIGINT" }}\"}" }]
+        }
+    }
+}
+
+/// Keeps the page fresh while it shows.
+fn Store.watch_care(mut s: Store, now: u64) -> Vec<Out> {
+    let out: Vec<Out> = []
+    let d = CareAsk.Live
+    if s.care.looks != s.care.live && !(s.care.looks && s.care.care.looking.missing.contains(d.tag())) {
+        s.care.live = s.care.looks
+        if s.care.looks { for o in s.care.ask(d) { out.push(o.clone()) } } else { out.push(.End(.Care(d))) }
+    }
+    if !s.care.looks { return out }
+    if now >= s.care.next_ns { s.care.next_ns = now + CARE_EVERY_NS; for q in [CareAsk.Procs, .History, .Timeline] { if !s.care.due.contains(q) { s.care.due.push(q) } } }
+    for q in std.mem.replace(mut s.care.due, []) { for o in s.care.ask(q) { out.push(o.clone()) } }
+    out
+}
+
+fn CareDesk.disconnected(mut d: CareDesk) {
+    d.live = false
+    d.care.looking.busy = []
+    d.care.looking.ending = []
+    d.ending = []
+    // Another version may be there next time.
+    d.care.looking.missing = []
+    if d.looks { d.due = [.Traces, .Procs, .History, .Timeline] }
+    if d.care.cleaning { d.care.cleaning = false; d.care.clean_trouble = "The connection dropped before the clean-up was done. Look at its last run."; d.care.failed_n += 1 }
+}
+
+fn CareDesk.came(mut d: CareDesk, q: CareAsk, value: str) {
+    d.care.looking.busy.retain(|t| t != q.tag())
+    let _ = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(value))
+        match q {
+            .LastRun => { d.care.report_known = true; d.care.report = if c.kind()? is .Object { .Some(read_report(c)?) } else { .None } }
+            .Run => { d.care.cleaning = false; d.care.report_known = true; d.care.report = .Some(read_report(c)?) }
+            .Live => ()
+            .Timeline => d.care.looking.timeline = .Some(read_history(c)?)
+            .History => d.care.looking.history = .Some(read_history(c)?)
+            .Procs => {
+                let list: Vec<t3desktop.model.Proc> = []
+                let all = c.field("processes")?
+                while all.next_elem()? is .Some(e) { list.push(read_child(e)?) }
+                d.care.looking.procs = .Some(list)
+                d.care.looking.procs_at_ms = millis(text(c, "readAt")?)
+                d.care.looking.procs_error = some_word(c, "error")?
+            }
+            .Traces => d.care.looking.traces = .Some(read_traces(c)?)
+            .End => ()
+        }
+        true
+    } catch { std.json.Bad { .. } => { d.care.cleaning = false; d.care.looking.trouble = "The server gave an answer that this app cannot read."; false } }
+}
+
+fn CareDesk.live_values(mut d: CareDesk, values: str) {
+    let _ = try {
+        let items = std.json.Cursor.new(std.bytes.of_str(values))
+        while items.next_elem()? is .Some(e) { d.care.looking.live = .Some(read_telemetry(e)?) }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn CareDesk.failed(mut d: CareDesk, q: CareAsk, message: str) {
+    d.care.looking.busy.retain(|t| t != q.tag())
+    match q {
+        .Run => { d.care.cleaning = false; d.care.clean_trouble = message.clone(); d.care.failed_n += 1 }
+        .LastRun => { d.care.report_known = true; d.care.clean_trouble = message.clone() }
+        _ => if std.text.lower(message).contains("unknown") { if q is .Live { d.live = false }; d.care.looking.missing.push(q.tag()) } else { d.care.looking.trouble = message.clone() }
+    }
+}
+
+/// How ending a process went, "" when the signal was sent.
+fn CareDesk.end_came(mut d: CareDesk, pid: u64, value: str, why: str) {
+    let kill = false
+    if d.ending.find_index(|e| e.0 == pid) is .Some(i) { kill = d.ending[i].1; let _ = d.ending.remove(i) ?? (0, false) }
+    d.care.looking.ending.retain(|p| p != pid)
+    let told = why.clone()
+    if told == "" { let _ = try { let c = std.json.Cursor.new(std.bytes.of_str(value)); if !c.bool_or("signaled", false)? { told = some_word(c, "message")?; if told == "" { told = "The process was not signaled." } }; true } catch { std.json.Bad { .. } => false } }
+    d.care.looking.said = if told == "" { "${if kill { "SIGKILL" } else { "SIGINT" }} sent to process $pid" } else { told }
+    d.care.looking.said_n += 1
+    if d.looks && !d.due.contains(.Procs) { d.due.push(.Procs) }
+}
+
+fn Store.show_care(s: Store, mut data: t3desktop.model.Data) {
+    data.care = s.care.care.clone()
+    if !s.care.looks { data.care.looking = t3desktop.model.Diagnostics {} }
+}
+
+// ---- reading
+
+fn amount(c: std.json.Cursor, key: str) -> f64 fails { std.json.Bad } {
+    let v = c.opt_field(key)? ?? return 0.0
+    if v.kind()? is .Number { v.as_f64()? } else { 0.0 }
+}
+
+/// What is in an `Option` as the original writes it: `{"_tag":"Some","value":…}`.
+fn some_raw(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let v = sub(c, key)? ?? return .None
+    if text(v, "_tag")? != "Some" { return .None }
+    .Some(raw_text(v.field("value")?)?)
+}
+/// The words in one: a text, or the `message` of an object.
+fn some_word(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let raw = some_raw(c, key)? ?? return ""
+    let v = std.json.Cursor.new(std.bytes.of_str(raw))
+    match v.kind()? { .Str => v.as_str()?, .Object => text(v, "message")?, .Null => "", _ => raw }
+}
+
+fn maybe_count(c: std.json.Cursor, key: str) -> Option<u64> fails { std.json.Bad } {
+    let v = c.opt_field(key)? ?? return .None
+    if v.kind()? is .Number { .Some(count(c, key)?) } else { .None }
+}
+
+fn read_report(c: std.json.Cursor) -> t3desktop.model.CleanReport fails { std.json.Bad } {
+    let counts = c.field("counts")?
+    let r = t3desktop.model.CleanReport { at_ms: millis(text(c, "finishedAt")?), removed: count(counts, "removed")?, kept: count(counts, "kept")?, failed: count(counts, "failed")?, more: count(c, "omittedCount")?, freed: count(c, "bytesFreed")? }
+    let all = c.field("entries")?
+    while all.next_elem()? is .Some(e) {
+        r.entries.push(t3desktop.model.Cleaned {
+            kind: text(e, "kind")?, outcome: text(e, "outcome")?, reason: text(e, "reason")?, path: text(e, "path")?, project: text(e, "projectPath")?, title: text(e, "threadTitle")?
+            bytes: maybe_count(e, "bytes")?, files: maybe_count(e, "files")?
+        })
+    }
+    r
+}
+
+fn read_child(e: std.json.Cursor) -> t3desktop.model.Proc fails { std.json.Bad } {
+    let command = text(e, "command")?
+    let name = text(e, "name")?
+    t3desktop.model.Proc {
+        pid: count(e, "pid")?, start_ms: count(e, "startTimeMs")?, ppid: count(e, "ppid")?, depth: count(e, "depth")?, name: if name == "" { command.clone() } else { name }, command
+        status: text(e, "status")?, cpu: amount(e, "cpuPercent")?, rss: count(e, "rssBytes")?, elapsed: text(e, "elapsed")?
+    }
+}
+
+fn read_sum(c: std.json.Cursor) -> t3desktop.model.ProcSum fails { std.json.Bad } {
+    t3desktop.model.ProcSum {
+        count: count(c, "processCount")?, cpu: amount(c, "currentCpuPercent")?, cpu_ms: count(c, "cpuTimeMs")?, rss: count(c, "currentRssBytes")?, peak: count(c, "peakRssBytes")?
+        reads: amount(c, "ioReadBytesPerSecond")?, writes: amount(c, "ioWriteBytesPerSecond")?, read_all: count(c, "ioReadBytes")?, write_all: count(c, "ioWriteBytes")?, starts: count(c, "processStarts")?, exits: count(c, "processExits")?
+    }
+}
+
+fn read_telemetry(c: std.json.Cursor) -> t3desktop.model.Telemetry fails { std.json.Bad } {
+    let (g, h, w) = (c.field("groups")?, c.field("health")?, c.field("power")?)
+    let (native, desk) = (h.field("native")?, h.field("desktop")?)
+    let t = t3desktop.model.Telemetry {
+        at_ms: millis(text(c, "readAt")?), every_ms: count(c, "sampleIntervalMs")?
+        backend: read_sum(g.field("backend")?)?, desktop: read_sum(g.field("electron")?)?, monitor: read_sum(g.field("monitor")?)?, all: read_sum(g.field("allT3")?)?
+        idle: text(w, "idle")?, idle_seconds: maybe_count(w, "idleSeconds")?, locked: text(w, "locked")?, battery: text(w, "onBattery")?, low_power: text(w, "lowPowerMode")?, thermal: text(w, "thermalState")?, suspended: w.bool_or("suspended", false)?, power_source: text(w, "source")?
+        native: text(native, "status")?, native_error: some_word(native, "lastError")?, native_at_ms: millis(some_word(native, "lastSampleAt")?), desktop_state: text(desk, "status")?, desktop_at_ms: millis(some_word(desk, "lastSampleAt")?)
+        sidecar: some_word(h, "sidecarVersion")?, sidecar_pid: std.num.parse_u64(some_word(h, "sidecarPid")?) ?? 0, restarts: count(h, "restartCount")?, took_micros: count(h, "collectionDurationMicros")?
+        scanned: count(h, "scannedProcessCount")?, retained: count(h, "retainedProcessCount")?, hidden: count(h, "inaccessibleProcessCount")?
+    }
+    if some_raw(c, "speedLimitPercent")? is .Some(raw) { t.speed_limit = .Some(std.json.Cursor.new(std.bytes.of_str(raw)).as_f64()?) }
+    let all = c.field("processes")?
+    while all.next_elem()? is .Some(e) {
+        let who = e.field("identity")?
+        t.procs.push(t3desktop.model.Proc {
+            pid: count(who, "pid")?, start_ms: count(who, "startTimeMs")?, ppid: count(e, "ppid")?, depth: count(e, "depth")?, name: text(e, "name")?, command: text(e, "command")?, status: text(e, "status")?, category: text(e, "category")?
+            cpu: amount(e, "cpuPercent")?, cpu_ms: count(e, "cpuTimeMs")?, rss: count(e, "residentBytes")?, peak: count(e, "peakResidentBytes")?, reads: amount(e, "ioReadBytesPerSecond")?, writes: amount(e, "ioWriteBytesPerSecond")?
+            storage: text(e, "ioSemantics")? != "all-io", ran_ms: count(e, "runTimeMs")?, read_all: count(e, "ioReadBytes")?, write_all: count(e, "ioWriteBytes")?
+        })
+    }
+    let io = c.field("attribution")?.field("entries")?
+    while io.next_elem()? is .Some(e) { t.io.push(t3desktop.model.AppIo { component: text(e, "component")?, operation: text(e, "operation")?, read: count(e, "logicalReadBytes")?, written: count(e, "logicalWriteBytes")?, count: count(e, "count")?, ms: count(e, "durationMs")? }) }
+    t
+}
+
+/// Both histories: that of the timeline names things a little differently and knows more.
+fn read_history(c: std.json.Cursor) -> t3desktop.model.UseHistory fails { std.json.Bad } {
+    let out = t3desktop.model.UseHistory { window_ms: count(c, "windowMs")?, at_ms: millis(text(c, "readAt")?), every_ms: count(c, "sampleIntervalMs")?, samples: count(c, "retainedSampleCount")?, cpu_seconds: amount(c, "totalCpuSecondsApprox")?, error: some_word(c, "error")? }
+    let all = c.field("buckets")?
+    while all.next_elem()? is .Some(b) {
+        out.buckets.push(t3desktop.model.UseBucket { from_ms: millis(text(b, "startedAt")?), to_ms: millis(text(b, "endedAt")?), avg_cpu: amount(b, "avgCpuPercent")?, max_cpu: amount(b, "maxCpuPercent")?, rss: count(b, "maxRssBytes")?, read: count(b, "ioReadBytes")?, written: count(b, "ioWriteBytes")?, count: count(b, "maxProcessCount")? })
+    }
+    let top = c.field("topProcesses")?
+    while top.next_elem()? is .Some(e) {
+        let who = sub(e, "identity")?
+        let (name, command) = (text(e, "name")?, text(e, "command")?)
+        out.top.push(t3desktop.model.UseOf {
+            pid: if who is .Some(w) { count(w, "pid")? } else { count(e, "pid")? }, depth: count(e, "depth")?, name: if name == "" { command.clone() } else { name }, command, category: text(e, "category")?, root: e.bool_or("isServerRoot", false)?
+            cpu: amount(e, "currentCpuPercent")?, avg_cpu: amount(e, "avgCpuPercent")?, max_cpu: amount(e, "maxCpuPercent")?, cpu_seconds: if who is .Some(_) { amount(e, "cpuTimeMs")? / 1000.0 } else { amount(e, "cpuSecondsApprox")? }
+            rss: count(e, "currentRssBytes")?, peak: if who is .Some(_) { count(e, "peakRssBytes")? } else { count(e, "maxRssBytes")? }, read: count(e, "ioReadBytes")?, written: count(e, "ioWriteBytes")?, storage: text(e, "ioSemantics")? != "all-io"
+            samples: count(e, "sampleCount")?, first_ms: millis(text(e, "firstSeenAt")?), last_ms: millis(text(e, "lastSeenAt")?)
+        })
+    }
+    out
+}
+
+fn read_spans(c: std.json.Cursor, key: str) -> Vec<t3desktop.model.SpanAt> fails { std.json.Bad } {
+    let out: Vec<t3desktop.model.SpanAt> = []
+    let all = c.field(key)?
+    while all.next_elem()? is .Some(e) {
+        let (name, about, at) = (text(e, "name")?, text(e, "cause")?, text(e, "endedAt")?)
+        if name == "" { name = text(e, "spanName")? }
+        if about == "" { about = text(e, "message")? }
+        if at == "" { at = text(e, "lastSeenAt")? }
+        if at == "" { at = text(e, "seenAt")? }
+        out.push(t3desktop.model.SpanAt { name, about, level: text(e, "level")?, ms: amount(e, "durationMs")?, count: count(e, "count")?, at_ms: millis(at), trace: text(e, "traceId")? })
+    }
+    out
+}
+
+fn read_traces(c: std.json.Cursor) -> t3desktop.model.Traces fails { std.json.Bad } {
+    let t = t3desktop.model.Traces {
+        at_ms: millis(text(c, "readAt")?), path: text(c, "traceFilePath")?, spans: count(c, "recordCount")?, failures: count(c, "failureCount")?, slow: count(c, "slowSpanCount")?, slow_ms: count(c, "slowSpanThresholdMs")?, bad: count(c, "parseErrorCount")?
+        first_ms: millis(some_word(c, "firstSpanAt")?), last_ms: millis(some_word(c, "lastSpanAt")?), partial: some_word(c, "partialFailure")? == "true", error: some_word(c, "error")?
+        slowest: read_spans(c, "slowestSpans")?, common: read_spans(c, "commonFailures")?, latest: read_spans(c, "latestFailures")?, logs: read_spans(c, "latestWarningAndErrorLogs")?
+    }
+    let top = c.field("topSpansByCount")?
+    while top.next_elem()? is .Some(e) { t.top.push(t3desktop.model.SpanSum { name: text(e, "name")?, count: count(e, "count")?, failed: count(e, "failureCount")?, avg_ms: amount(e, "averageDurationMs")?, max_ms: amount(e, "maxDurationMs")? }) }
+    t
+}
