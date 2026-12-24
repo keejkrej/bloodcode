@@ -1,0 +1,338 @@
+/// Makes, keeps and ends the link between this home and an account at the relay.
+namespace t3.connect
+
+/// What the relay hands out for a link.
+pub struct NewLink {
+    relay: str
+    issuer: str
+    user: str
+    credential: str
+    mint_key: str
+    runtime: Option<TunnelConfig>
+}
+
+/// Reads a link as a client or the relay sends it. `None` when a member is missing.
+pub fn link_in(v: std.json.Value, relay: Option<str>) -> Option<NewLink> {
+    let url = match relay { .Some(known) => known.clone(), .None => t3.config.get_str(v, "relayUrl")? }
+    let runtime: Option<TunnelConfig> = match t3.config.get(v, "endpointRuntime")? { .Null => .None, given => .Some(tunnel_config(given)?) }
+    .Some(NewLink {
+        issuer: t3.config.get_str(v, "relayIssuer") ?? url.clone(), relay: url, runtime
+        user: t3.config.get_str(v, "cloudUserId")?, credential: t3.config.get_str(v, "environmentCredential")?, mint_key: t3.config.get_str(v, "cloudMintPublicKey")?
+    })
+}
+
+fn NewLink.check(l: NewLink) fails { Problem } {
+    if secure_origin(l.relay) is .None { fail Problem.BadConfig("Relay URL must be a secure absolute HTTPS URL.") }
+    if secure_origin(l.issuer) is .None { fail Problem.BadConfig("Relay issuer must be a secure absolute HTTPS URL.") }
+    if l.credential.trim().is_empty() { fail Problem.BadConfig("Relay environment credential is required.") }
+    if l.user.trim().is_empty() { fail Problem.BadConfig("Cloud user id is required.") }
+    let key: Option<Vec<u8>> = match mint_key_of_pem(l.mint_key) { .Some(k) => k.public.clone(), .None => .None }
+    if key is .None { fail Problem.BadConfig("Cloud mint public key must be a valid Ed25519 or ML-DSA-65 public key.") }
+    if l.runtime is .Some(config) && config.kind != TUNNEL_KIND {
+        let kind = config.kind.clone()
+        fail Problem.TunnelDown { status: "{\"status\":\"unsupported\",\"providerKind\":${quoted(kind)}}" }
+    }
+}
+
+/// How somebody asked for this home's link to look.
+@derive(Copy, Eq, Show)
+pub enum Mode { Managed, PublishOnly }
+
+/// What the CLI last asked for, or `None` when it asked for no link.
+pub fn desired_mode(s: Secrets) -> Option<Mode> needs { std.sys.Fs } fails { Problem } {
+    match s.get(DESIRED_LINK)? { .Some(text) => .Some(if text == "publish_only" { .PublishOnly } else { .Managed }), .None => .None }
+}
+
+pub fn want_link(s: Secrets, mode: Option<Mode>) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    match mode { .Some(m) => s.set(DESIRED_LINK, if m is .PublishOnly { "publish_only" } else { "managed" })?, .None => s.remove(DESIRED_LINK)? }
+}
+
+/// This server's own address, the only one a tunnel may lead to.
+fn Connect.origin(c: Connect) -> str fails { Problem } {
+    if !c.local { fail Problem.BadOrigin }
+    "{\"localHttpHost\":\"$LOOPBACK\",\"localHttpPort\":${c.port}}"
+}
+
+fn confirmation(config: TunnelConfig, origin: str) -> str { "{\"config\":${config.json()},\"origin\":$origin}" }
+
+/// Whether the relay confirmed that `config` leads here.
+fn Connect.is_confirmed(c: Connect, config: TunnelConfig) -> bool needs { std.sys.Fs } fails { Problem } {
+    let v = t3.config.parse(c.secrets.get(CONFIRMED_ORIGIN)? ?? return false) ?? return false
+    let origin = t3.config.get(v, "origin") ?? .Null
+    tunnel_config(t3.config.get(v, "config") ?? .Null) == .Some(config.clone())
+        && t3.config.get_str(origin, "localHttpHost") == .Some(LOOPBACK) && t3.config.get_i64(origin, "localHttpPort") == .Some(c.port.to_i64())
+}
+
+/// Signs what the relay needs to link this machine. `request` is the relay's, through a client.
+pub fn Connect.link_proof(c: Connect, request: std.json.Value, descriptor: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let endpoint = t3.config.get(request, "endpoint") ?? .Null
+    let kind = t3.config.get_str(endpoint, "providerKind") ?? ""
+    if kind != TUNNEL_KIND && kind != "manual" { fail Problem.BadEndpoint }
+    let challenge = t3.config.get_str(request, "challenge") ?? ""
+    let now = t3.config.now_ms() / 1000
+    // Only the relay's clock is borrowed. The relay still checks the challenge itself.
+    let said = t3.config.get_i64(claims_unchecked(challenge) ?? .Null, "iat") ?? now
+    let issued = if said > 0 { said } else { now }
+    let scopes = if kind == TUNNEL_KIND { "[\"agent_activity_notifications\",\"managed_tunnels\"]" } else { "[\"agent_activity_notifications\"]" }
+    let me = c.me()?
+    let address = "{\"httpBaseUrl\":${quoted(t3.config.get_str(endpoint, "httpBaseUrl") ?? "")},\"wsBaseUrl\":${quoted(t3.config.get_str(endpoint, "wsBaseUrl") ?? "")},\"providerKind\":\"$kind\"}"
+    me.sign(LINK_PROOF, "{${c.head(t3.config.get_str(request, "relayIssuer") ?? "", issued, issued + 300)},\"challenge\":${quoted(challenge)},\"descriptor\":$descriptor,\"environmentId\":${quoted(c.environment)},\"environmentPublicKey\":${quoted(me.public_pem.trim())},\"endpoint\":$address,\"origin\":${c.origin()?},\"scopes\":$scopes,\"mintKeyAlgorithms\":[\"EdDSA\"]}")
+}
+
+/// Removes a link the relay no longer accepts. The mark goes last, so a failure can be made up for.
+pub fn drop_revoked(s: Secrets) -> bool needs { std.sys.Fs } fails { Problem } {
+    if !s.has(REVOKED)? { return false }
+    for name in [LINKED_USER, CREDENTIAL, MINT_KEY, MINT_MANIFEST, TUNNEL_CONFIG, CONFIRMED_ORIGIN, PENDING_REMOVALS, REVOKED] { s.remove(name)? }
+    true
+}
+
+/// Writes a link's files. The caller holds the link's lock. With `confirmed` the relay knows that
+/// the tunnel leads here, so it starts at once. With `anew` a person asked for this link, and it
+/// may take the place of one the relay turned down.
+fn Connect.install(c: Connect, l: NewLink, confirmed: bool, anew: bool) -> TunnelStatus needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let s = c.secrets
+    l.check()?
+    if anew {
+        let before = s.get(LINKED_USER)?
+        // The CLI's sign-in may belong to the old account, so it must not link again by itself.
+        if s.has(REVOKED)? && before != .Some(l.user.clone()) { want_link(s, .None)? }
+        if drop_revoked(s)? { c.forget_activity() }
+    }
+    if s.get(LINKED_USER)? is .Some(user) && user != l.user { fail Problem.OtherAccount }
+    let _ = c.apply(.None, t3.config.now_ms())
+    s.remove(CONFIRMED_ORIGIN)?
+    s.remove(TUNNEL_CONFIG)?
+    let written: Result<(), Problem> = std.sync.Shared.with_mutex(c.keys, |mut t| -> Result<(), Problem> {
+        t.relinked()
+        try {
+            // The old link goes first: a failure leaves this home unlinked, never half of each.
+            s.remove(LINKED_USER)?
+            s.remove(CREDENTIAL)?
+            s.set(RELAY_URL, l.relay)?
+            s.set(RELAY_ISSUER, l.issuer)?
+            s.set(CREDENTIAL, l.credential)?
+            s.remove(REVOKED)?
+            s.set(MINT_KEY, l.mint_key)?
+            s.remove(MINT_MANIFEST)?
+        }
+    })
+    written?
+    if l.runtime is .Some(config) { s.set(TUNNEL_CONFIG, config.json())? }
+    // The user goes last, and so marks a link that is whole.
+    s.set(LINKED_USER, l.user)?
+    c.catch_up()
+    let config = match l.runtime { .Some(given) if confirmed => given.clone(), _ => return .Disabled }
+    let status = c.apply(.Some(config.clone()), t3.config.now_ms())
+    if !(status is .Running { .. }) { fail Problem.TunnelDown { status: status.json() } }
+    s.set(CONFIRMED_ORIGIN, confirmation(config, c.origin()?))?
+    status
+}
+
+/// Links this home with the CLI's sign-in, if the CLI still wants a link.
+fn Connect.reconcile(c: Connect, descriptor: str) -> Option<Mode> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    std.sync.Shared.with_mutex<bool, Result<Option<Mode>, Problem>>(c.linking, |_| -> Result<Option<Mode>, Problem> { try {
+        let mode = desired_mode(c.secrets)? ?? return .Ok(.None)
+        c.link_here(mode, descriptor)?
+        .Some(mode)
+    } })?
+}
+
+/// Asks the relay for a link with the CLI's sign-in and installs it. The caller holds the lock.
+fn Connect.link_here(c: Connect, mode: Mode, descriptor: str) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let _ = c.origin()?
+    let token = c.token()? ?? fail Problem.NoAuthorization
+    let relay = relay_url()?
+    let managed = mode is .Managed
+    let wishes = "\"notificationsEnabled\":true,\"liveActivitiesEnabled\":true,\"managedTunnelsEnabled\":$managed"
+    let asked = ask_relay(.Post, "$relay/v1/client/environment-link-challenges", .Some(token.access.clone()), .Some("{$wishes}"), RELAY_TIMEOUT_MS, t3.config.now_ms())?
+    let challenge = t3.config.get_str(asked, "challenge") ?? fail unanswered("The relay returned an unexpected response.")
+    let proof = c.proof_for(relay, challenge, managed, descriptor)?
+    let answer = ask_relay(.Post, "$relay/v1/client/environment-links", .Some(token.access.clone()), .Some("{\"proof\":\"$proof\",$wishes}"), PROVISION_TIMEOUT_MS, t3.config.now_ms())?
+    let link = link_in(answer, .Some(relay)) ?? fail unanswered("The relay returned an unexpected response.")
+    want_link(c.secrets, .Some(mode))?
+    let _ = c.install(link, true, false)?
+}
+
+fn Connect.proof_for(c: Connect, relay: str, challenge: str, managed: bool, descriptor: str) -> str needs { std.sys.Clock, std.sys.Random } fails { Problem } {
+    let kind = if managed { TUNNEL_KIND } else { "manual" }
+    let request = t3.config.parse("{\"challenge\":${quoted(challenge)},\"relayIssuer\":${quoted(relay)},\"endpoint\":{\"httpBaseUrl\":\"http://$LOOPBACK:${c.port}\",\"wsBaseUrl\":\"ws://$LOOPBACK:${c.port}\",\"providerKind\":\"$kind\"}}") ?? .Null
+    c.link_proof(request, descriptor)?
+}
+
+/// The files that a managed tunnel's upkeep needs, or `None` when there is no such link.
+struct Bound { config: TunnelConfig, text: str, relay: str, user: str, credential: str }
+
+fn Connect.bound(c: Connect) -> Option<Bound> needs { std.sys.Fs } fails { Problem } {
+    let s = c.secrets
+    let text = s.get(TUNNEL_CONFIG)? ?? return .None
+    let relay = s.get(RELAY_URL)? ?? return .None
+    let user = s.get(LINKED_USER)? ?? return .None
+    let credential = s.get(CREDENTIAL)? ?? return .None
+    let config = tunnel_config(t3.config.parse(text) ?? .Null) ?? return .None
+    if config.kind != TUNNEL_KIND { return .None }
+    .Some(Bound { config, text, relay, user, credential })
+}
+
+fn Connect.still(c: Connect, b: Bound) -> bool needs { std.sys.Fs } fails { Problem } {
+    c.secrets.get(CREDENTIAL)? == .Some(b.credential.clone()) && c.secrets.get(TUNNEL_CONFIG)? == .Some(b.text.clone())
+}
+
+fn Connect.upkeep_proof(c: Connect, b: Bound, action: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let now = t3.config.now_ms() / 1000
+    c.me()?.sign(RECOVERY_PROOF, "{${c.head(c.secrets.get(RELAY_ISSUER)? ?? b.relay.clone(), now, now + 60)},\"environmentId\":${quoted(c.environment)},\"cloudUserId\":${quoted(b.user)},$action,\"origin\":${c.origin()?}}")
+}
+
+/// Notes that the relay turned the link down. `false` when another link took its place meanwhile.
+/// The files stay, because a clock that is off looks the same and rights itself.
+fn Connect.mark_revoked(c: Connect, credential: str) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    std.sync.Shared.with_mutex<bool, Result<bool, Problem>>(c.linking, |_| -> Result<bool, Problem> { try {
+        if c.secrets.get(CREDENTIAL)? != .Some(credential.clone()) { return .Ok(false) }
+        c.log("WARN", "T3 Connect no longer accepts this environment's link. Link it again to restore remote access.", "")
+        c.secrets.set(REVOKED, "true")?
+        true
+    } })?
+}
+
+@derive(Eq)
+enum Registration { NotLinked, Superseded, Revoked, NeedsRecovery(TunnelConfig), Ready(TunnelStatus) }
+
+fn is_unauthorized(p: Problem) -> bool { match p { .Relay { how, .. } => how is .Unauthorized, _ => false } }
+
+/// Starts the tunnel the relay just confirmed. `None` when the link changed meanwhile. With
+/// `patient` it waits for a cloudflared that is not there yet.
+fn Connect.activate(c: Connect, config: TunnelConfig, text: str, patient: bool) -> Option<TunnelStatus> needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Problem } {
+    let pause: i64 = 1000
+    loop {
+        let (status, late): (Option<TunnelStatus>, bool) = std.sync.Shared.with_mutex<bool, Result<(Option<TunnelStatus>, bool), Problem>>(c.linking, |_| -> Result<(Option<TunnelStatus>, bool), Problem> { try {
+            if c.secrets.get(TUNNEL_CONFIG)? != .Some(text.clone()) { return .Ok((.None, false)) }
+            let status = c.apply(.Some(config.clone()), t3.config.now_ms())
+            if status is .Running { .. } { c.secrets.set(CONFIRMED_ORIGIN, confirmation(config, c.origin()?))? }
+            let late = status.may_start()
+            (.Some(status), late)
+        } })?
+        let now = status ?? return .None
+        if now is .Running { .. } { return .Some(now) }
+        if !patient || !late || !c.wait(pause) { fail Problem.TunnelDown { status: now.json() } }
+        pause = std.num.min(pause * 2, 30_000)
+    }
+}
+
+/// Tells the relay where this server listens, so that the tunnel leads here.
+fn Connect.register(c: Connect, patient: bool) -> Registration needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let b = c.bound()? ?? return .NotLinked
+    let tunnel = match b.config.id { .Some(id) => id.clone(), .None => return .NeedsRecovery(b.config) }
+    let origin = c.origin()?
+    let proof = c.upkeep_proof(b, "\"action\":\"register\",\"tunnelId\":${quoted(tunnel)}")?
+    let body = "{\"cloudUserId\":${quoted(b.user)},\"tunnelId\":${quoted(tunnel)},\"origin\":$origin,\"proof\":\"$proof\"}"
+    let asked: Result<std.json.Value, Problem> = try ask_relay(.Post, "${issuer_name(b.relay)}/v1/environments/${escaped(c.environment)}/tunnel/recovery", .Some(b.credential.clone()), .Some(body), RELAY_TIMEOUT_MS, t3.config.now_ms())
+    let answer = match asked {
+        .Ok(v) => v
+        .Err(e) => if is_unauthorized(e) { return if c.mark_revoked(b.credential)? { .Revoked } else { .Superseded } } else { fail e }
+    }
+    let kept = std.sync.Shared.with_mutex<bool, Result<bool, Problem>>(c.linking, |_| -> Result<bool, Problem> { try { if c.still(b)? { c.secrets.remove(REVOKED)?; true } else { false } } })?
+    if !kept { return .Superseded }
+    match t3.config.get_str(answer, "status") ?? "" {
+        "recovery_required" => .NeedsRecovery(b.config)
+        "ready" => match c.activate(b.config, b.text, patient)? { .Some(status) => .Ready(status), .None => .Superseded }
+        _ => fail unanswered("The relay returned an unexpected response.")
+    }
+}
+
+/// Has the relay make a new tunnel in place of `broken`. `asked` learns that the relay was asked.
+fn Connect.recover(c: Connect, broken: TunnelConfig, mut asked: bool) -> bool needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let b = c.bound()? ?? return false
+    if b.config != broken { return false }
+    let origin = c.origin()?
+    let proof = c.upkeep_proof(b, "\"action\":\"recover\"")?
+    asked = true
+    let done: Result<std.json.Value, Problem> = try ask_relay(.Post, "${issuer_name(b.relay)}/v1/environments/${escaped(c.environment)}/tunnel", .Some(b.credential.clone()), .Some("{\"cloudUserId\":${quoted(b.user)},\"origin\":$origin,\"proof\":\"$proof\"}"), PROVISION_TIMEOUT_MS, t3.config.now_ms())
+    let answer = match done { .Ok(v) => v, .Err(e) => { if is_unauthorized(e) { let _ = c.mark_revoked(b.credential)? }; fail e } }
+    let config = tunnel_config(t3.config.get(answer, "endpointRuntime") ?? .Null) ?? fail unanswered("The relay returned an unexpected response.")
+    if config.kind != TUNNEL_KIND { fail disk("T3 Connect returned an unsupported managed tunnel configuration.") }
+    let text = config.json()
+    let stored = std.sync.Shared.with_mutex<bool, Result<bool, Problem>>(c.linking, |_| -> Result<bool, Problem> { try {
+        if !c.still(b)? { return .Ok(false) }
+        c.secrets.set(TUNNEL_CONFIG, text)?
+        c.secrets.remove(CONFIRMED_ORIGIN)?
+        c.secrets.remove(REVOKED)?
+        true
+    } })?
+    stored && c.activate(config, text, true)? is .Some(_)
+}
+
+/// Starts the tunnel without asking the relay, if the relay already confirmed that it leads here.
+/// Anything else might show the world another program's port.
+fn Connect.start_confirmed(c: Connect) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    std.sync.Shared.with_mutex<bool, Result<bool, Problem>>(c.linking, |_| -> Result<bool, Problem> { try {
+        let text = c.secrets.get(TUNNEL_CONFIG)? ?? return .Ok(false)
+        let config = tunnel_config(t3.config.parse(text) ?? .Null) ?? return .Ok(false)
+        if config.kind != TUNNEL_KIND || !c.local || !c.is_confirmed(config)? { return .Ok(false) }
+        let status = c.apply(.Some(config), t3.config.now_ms())
+        if !(status is .Running { .. }) { fail Problem.TunnelDown { status: status.json() } }
+        true
+    } })?
+}
+
+/// Installs a link that a client made for this machine, and has the relay confirm the tunnel.
+pub fn Connect.accept_link(c: Connect, l: NewLink) -> TunnelStatus needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let status = std.sync.Shared.with_mutex<bool, Result<TunnelStatus, Problem>>(c.linking, |_| -> Result<TunnelStatus, Problem> { try c.install(l, false, true) })?
+    if l.runtime is .None { return status }
+    let tries: i64 = 0
+    let done: Registration = .NotLinked
+    loop {
+        let answer: Result<Registration, Problem> = try c.register(false)
+        match answer {
+            .Ok(r) => { done = r; break }
+            .Err(e) => if e is .TunnelDown { .. } || !e.may_pass() || tries == 2 { fail e }
+        }
+        tries += 1
+    }
+    match done {
+        .Ready(running) => running
+        .Superseded => fail Problem.Superseded
+        .NeedsRecovery(config) => { c.want_recovery(config, false); fail Problem.TunnelUnconfirmed }
+        _ => fail Problem.TunnelUnconfirmed
+    }
+}
+
+/// Every file of a link. Those that only mean something with others come first.
+const LINK_FILES: [str; 12] = [LINKED_USER, RELAY_URL, RELAY_ISSUER, CREDENTIAL, MINT_KEY, MINT_MANIFEST, TUNNEL_CONFIG, CONFIRMED_ORIGIN, PUBLISH_ACTIVITY, PENDING_REMOVALS, HOLD_WEBHOOKS, REVOKED]
+
+/// Forgets the link in a home no server runs in. The relay is not told.
+pub fn forget_link(s: Secrets) needs { std.sys.Fs } fails { Problem } {
+    s.remove(DESIRED_LINK)?
+    for name in LINK_FILES { s.remove(name)? }
+}
+
+/// Ends the link on this machine and stops the tunnel.
+pub fn Connect.unlink(c: Connect) -> TunnelStatus needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let open: Option<HostRequest> = .None
+    let status = std.sync.Shared.with_mutex<bool, Result<TunnelStatus, Problem>>(c.linking, |_| -> Result<TunnelStatus, Problem> { try {
+        // An approval on its way must not put a link back.
+        open = take_host_request(c.secrets)?
+        let status = c.apply(.None, t3.config.now_ms())
+        let gone: Result<(), Problem> = std.sync.Shared.with_mutex(c.keys, |mut t| -> Result<(), Problem> { t.relinked(); try { for name in LINK_FILES { c.secrets.remove(name)? } } })
+        c.forget_activity()
+        gone?
+        want_link(c.secrets, .None)?
+        status
+    } })?
+    if open is .Some(request) && request.is_active() { let _ = try c.cancel_request(request) }
+    status
+}
+
+/// Gives the tunnel back when the server ends, for Cloudflare counts those that exist. Only a
+/// link the CLI made may do so, since only its sign-in can get a new one.
+fn Connect.give_back(c: Connect) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let s = c.secrets
+    let text = s.get(TUNNEL_CONFIG)? ?? return false
+    if desired_mode(s)? != .Some(.Managed) { return false }
+    let relay = match (try relay_url()) { .Ok(url) => url, .Err(_) => return false }
+    if secure_origin(s.get(RELAY_URL)? ?? return false) != .Some(relay.clone()) { return false }
+    let token = c.token()? ?? return false
+    let _ = c.apply(.None, t3.config.now_ms())
+    let answer = ask_relay(.Delete, "$relay/v1/client/environment-links/${escaped(c.environment)}/tunnel", .Some(token.access), .None, RELAY_TIMEOUT_MS, t3.config.now_ms())?
+    if t3.config.get_bool(answer, "ok") != .Some(true) { return false }
+    if s.get(TUNNEL_CONFIG)? == .Some(text) { s.remove(TUNNEL_CONFIG)?; s.remove(CONFIRMED_ORIGIN)? }
+    true
+}

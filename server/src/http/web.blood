@@ -22,7 +22,8 @@ const GRANT: str = "urn:ietf:params:oauth:grant-type:token-exchange"
 const ACCESS_TOKEN: str = "urn:ietf:params:oauth:token-type:access_token"
 const BOOTSTRAP_TOKEN: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
 
-pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>): http.Exchange needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+/// `door` is the private address of a listener that T3 Connect opened, or 0.
+pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32): http.Exchange needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/.well-known/t3/environment", ENVIRONMENT)?
         b.add(.Get, "/.well-known/t3/desktop-readiness", READINESS)?
@@ -46,13 +47,16 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         if req.method() is .Options && !is_agent_route(meta.route_id) { return .Reply(preflight()) }
         let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
+        // T3 Connect keeps what it cannot deliver for a day, but only when the answer is a 503. So a
+        // home that goes back to the official server still gets the requests its tasks wait for.
+        if path.starts_with("/api/hooks/") { return .Reply(json(503, "{\"error\":\"webhooks_unsupported\"}")) }
         // Files need nothing shared, so they do not wait for the lock.
         if meta.route_id == http.NO_ROUTE {
             if !(req.method() is .Get || req.method() is .Head) { return .Reply(http.Response.empty(404)) }
             return .Reply(client_file(files, path, req))
         }
         let now = t3.config.now_ms()
-        std.sync.Shared.with_mutex(live, |mut l| -> http.Outcome { answer(mut l, meta.route_id, path, req, now) })
+        std.sync.Shared.with_mutex(live, |mut l| -> http.Outcome { l.door = door; answer(mut l, meta.route_id, path, req, now) })
     }
 
     fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
@@ -113,6 +117,15 @@ fn invalid(more: str) -> http.Response needs { std.sys.Random } {
     error(401, "EnvironmentAuthInvalidError", "auth_invalid", "\"reason\":\"invalid_credential\",$more")
 }
 
+/// Tells a client that signs its requests to do so.
+fn challenge(move r: http.Response) -> http.Response { r.with_header("www-authenticate", "DPoP") }
+
+/// A refusal of a request's own credential, with a challenge when it came as a signed one.
+fn not_signed_in(e: t3.auth.Refusal, req: http.Request) -> http.Response needs { std.sys.Random } {
+    let r = refused(e, "internal_error")
+    if r.status == 401 && after_scheme(req.header("authorization") ?? "", "dpop ") is .Some(_) { challenge(move r) } else { move r }
+}
+
 /// `reason` names the operation that failed when it is the server's fault.
 fn refused(e: t3.auth.Refusal, reason: str) -> http.Response needs { std.sys.Random } {
     match e {
@@ -120,9 +133,9 @@ fn refused(e: t3.auth.Refusal, reason: str) -> http.Response needs { std.sys.Ran
         .Invalid => invalid("")
         .Expired => invalid("\"credentialFailureReason\":\"session_expired\",")
         .Revoked => invalid("\"credentialFailureReason\":\"session_revoked\",")
-        .ProofRequired => invalid("\"dpopFailureReason\":\"invalid_proof\",").with_header("www-authenticate", "DPoP")
+        .BadProof(flaw) => invalid("\"dpopFailureReason\":\"${flaw.reason()}\",")
         .ScopeNotGranted => invalid_request("scope_not_granted")
-        .ApprovalPending => error(403, "EnvironmentConnectApprovalPendingError", "connect_approval_pending", "")
+        .ApprovalPending(_) => error(403, "EnvironmentConnectApprovalPendingError", "connect_approval_pending", "")
         .OwnSession => error(403, "EnvironmentOperationForbiddenError", "operation_forbidden", "\"reason\":\"current_session_revoke_not_allowed\",")
         .Internal(detail) => {
             let _ = detail
@@ -145,7 +158,7 @@ fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: http.Request, now: i64
         _ => {
             let who: Result<t3.auth.Session, t3.auth.Refusal> = try session_of(l, req, now)
             match who {
-                .Err(e) => .Reply(refused(e, "internal_error"))
+                .Err(e) => .Reply(not_signed_in(e, req))
                 .Ok(session) => .Reply(signed_in(mut l, route, path, session, req, now))
             }
         }
@@ -161,7 +174,7 @@ fn readiness(l: t3.rpc.Live, query: str) -> http.Response {
     http.Response.text(200, std.enc.hex_str(mac[0..32])).with_header("cache-control", "no-store")
 }
 
-fn session_state(l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Random } {
+fn session_state(l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let who: Result<t3.auth.Session, t3.auth.Refusal> = try session_of(l, req, now)
     match who {
         .Ok(s) => json(200, "{\"authenticated\":true,\"auth\":${l.auth()},${t3.auth.scope_fields(s.scopes)},\"sessionMethod\":\"${s.method}\",\"sessionId\":${std.json.encode<str>(s.id)},\"expiresAt\":\"${t3.config.iso(s.expires_ms)}\"}")
@@ -192,7 +205,7 @@ fn browser_session(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Resp
     }
     let made: Result<t3.auth.Issued, t3.auth.Refusal> = try {
         let grant = t3.auth.consume(l.db, l.desktop, given, .None, now)?
-        issue(mut l, grant, "browser-session-cookie", grant.scopes.clone(), describe_client(l.setup, req), replace, now)?
+        issue(mut l, grant, "browser-session-cookie", grant.scopes.clone(), describe_client(l, req), replace, now)?
     }
     match made {
         .Err(e) => secret(refused(e, "browser_session_issuance_failed"))
@@ -207,11 +220,13 @@ fn browser_session(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Resp
 }
 
 /// Turns a spent pairing credential into a session and tells whoever watches sign-ins.
-fn issue(mut l: t3.rpc.Live, grant: t3.auth.Grant, method: str, scopes: Vec<str>, move client: t3.auth.Client, replace: t3.auth.Replace, now: i64) -> t3.auth.Issued
+fn issue(mut l: t3.rpc.Live, grant: t3.auth.Grant, method: str, scopes: Vec<str>, move client: t3.auth.Client, replace: t3.auth.Replace, now: i64, binding: Option<t3.auth.Binding> = .None) -> t3.auth.Issued
     needs { sqlite.Raw, std.sys.Random } fails { t3.auth.Refusal }
 {
     if grant.label is .Some(label) { client.label = .Some(label.clone()) }
-    let made = t3.auth.issue_session(l.db, l.key, grant.subject, method, scopes, client, replace, now)?
+    let ttl = if binding is .Some(_) { t3.auth.KEY_SESSION_TTL_MS } else { t3.auth.SESSION_TTL_MS }
+    let made = t3.auth.issue_session(l.db, l.key, grant.subject, method, scopes, client, replace, now, ttl, binding)?
+    l.key_session(made.session)
     if grant.link_id is .Some(id) { l.link_removed(id) }
     l.sessions_ended(made.replaced)
     l.session_changed(made.session.id, now)?
@@ -224,7 +239,7 @@ fn form(body: str, name: str) -> Option<str> {
     if v.is_empty() { .None } else { .Some(v) }
 }
 
-fn token(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Random } {
+fn token(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let body = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
     let given = form(body, "subject_token") ?? return http.Response.empty(400)
     let kind = form(body, "subject_token_type") ?? ""
@@ -240,26 +255,68 @@ fn token(mut l: t3.rpc.Live, req: http.Request, now: i64) -> http.Response needs
         if list.is_empty() { return invalid_request("invalid_scope") }
         wanted = .Some(list)
     }
-    // Renewing a token, like using a key-bound one, needs a proof this build cannot check.
-    if req.header("dpop") is .Some(_) || kind == ACCESS_TOKEN { return secret(refused(.ProofRequired, "")) }
+    let proof: Option<t3.auth.Proof> = .None
+    if req.header("dpop") is .Some(text) {
+        let checked: Result<t3.auth.Proof, t3.auth.Refusal> = try check_request(req, .Some(text.clone()), .None, .None, now)
+        match checked { .Ok(p) => proof = .Some(p.clone()), .Err(e) => return secret(challenge(refused(e, "access_token_issuance_failed"))) }
+    }
+    let spent = l.setup.paths.secrets_dir.clone()
+    if kind == ACCESS_TOKEN {
+        if wanted is .Some(_) { return secret(invalid_request("invalid_scope")) }
+        let held = proof ?? return secret(challenge(refused(.Invalid, "")))
+        let again: Result<t3.auth.Issued, t3.auth.Refusal> = try {
+            let made = t3.auth.renew_session(l.db, l.key, given, held.thumbprint, || -> Result<(), t3.auth.Refusal> { try t3.auth.spend_proof(spent, held, now) }, now)?
+            l.session_changed(made.session.id, now)?
+            made
+        }
+        return match again { .Ok(m) => secret(token_answer(m, now)), .Err(e) => secret(refused(e, "access_token_issuance_failed")) }
+    }
+    let client = describe_client(l, req)
+    if form(body, "client_label") is .Some(label) { client.label = .Some(label) }
+    if device is .Some(d) { client.device = d.clone() }
+    if form(body, "client_os") is .Some(os) { client.os = .Some(os) }
+    let key: Option<str> = match proof { .Some(p) => .Some(p.thumbprint.clone()), .None => .None }
     let made: Result<t3.auth.Issued, t3.auth.Refusal> = try {
-        let grant = t3.auth.consume(l.db, l.desktop, given, wanted, now)?
+        let grant = t3.auth.consume(l.db, l.desktop, given, wanted, now, key)?
+        if grant.subject == t3.auth.CONNECT_SUBJECT && key is .Some(k) {
+            t3.auth.trust_device(l.db, k, client, now)?
+            l.access_resync(now)?
+        }
         let scopes = match wanted {
             .Some(list) => { let held: Vec<str> = []; for s in list { if grant.scopes.contains(s) { held.push(s.clone()) } }; held }
             .None => grant.scopes.clone()
         }
         if scopes.is_empty() { fail t3.auth.Refusal.ScopeNotGranted }
-        let client = describe_client(l.setup, req)
-        if form(body, "client_label") is .Some(label) { client.label = .Some(label) }
-        if device is .Some(d) { client.device = d.clone() }
-        if form(body, "client_os") is .Some(os) { client.os = .Some(os) }
         let replace: t3.auth.Replace = if grant.method == t3.auth.DESKTOP_SUBJECT { .SameSubject } else { .Nothing }
-        issue(mut l, grant, "bearer-access-token", scopes, move client, replace, now)?
+        let method = if key is .Some(_) { "dpop-access-token" } else { "bearer-access-token" }
+        let binding: Option<t3.auth.Binding> = .None
+        if proof is .Some(p) {
+            // Only plain pairing links renew. What came over T3 Connect asks the relay again, so
+            // that unlinking cuts it off.
+            let renews = grant.subject == t3.auth.PAIRING_SUBJECT
+            if renews { t3.auth.spend_proof(spent, p, now)? }
+            binding = .Some(t3.auth.Binding { thumbprint: p.thumbprint.clone(), window_ms: if renews { .Some(t3.auth.RENEWAL_WINDOW_MS) } else { .None } })
+        }
+        issue(mut l, grant, method, scopes, client.clone(), replace, now, binding)?
     }
     match made {
-        .Err(e) => secret(refused(e, "access_token_issuance_failed"))
-        .Ok(m) => secret(json(200, "{\"access_token\":\"${m.token}\",\"issued_token_type\":\"$ACCESS_TOKEN\",\"token_type\":\"Bearer\",\"expires_in\":${t3.auth.SESSION_TTL_MS / 1000},\"scope\":\"${std.text.join(m.session.scopes, " ")}\"}"))
+        .Err(e) => {
+            if e is .ApprovalPending(id) {
+                let asked: Result<Option<t3.auth.PairingLink>, t3.auth.Refusal> = try t3.auth.record_request(l.db, id, client, now)
+                match asked {
+                    .Ok(found) => if found is .Some(link) { l.link_added(link) }
+                    .Err(why) => return secret(refused(why, "access_token_issuance_failed"))
+                }
+            }
+            secret(refused(e, "access_token_issuance_failed"))
+        }
+        .Ok(m) => secret(token_answer(m, now))
     }
+}
+
+fn token_answer(m: t3.auth.Issued, now: i64) -> http.Response {
+    let kind = if m.session.thumbprint is .Some(_) { "DPoP" } else { "Bearer" }
+    json(200, "{\"access_token\":\"${m.token}\",\"issued_token_type\":\"$ACCESS_TOKEN\",\"token_type\":\"$kind\",\"expires_in\":${(m.session.expires_ms - now) / 1000},\"scope\":\"${std.text.join(m.session.scopes, " ")}\"}")
 }
 
 /// Requests that need a session. Each checks its own scope.
@@ -278,7 +335,7 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
             .Some(name) => if name == "rpc" || name == "media" { .Some(name.clone()) } else { return http.Response.empty(400) }
             .None => .None
         }
-        let ticket = t3.auth.issue_ticket(l.key, session.id, use_for, now)
+        let ticket = t3.auth.issue_ticket(l.key, session, use_for, now)
         return secret(json(200, "{\"ticket\":\"$ticket\",\"expiresAt\":\"${t3.config.iso(now + t3.auth.TICKET_TTL_MS)}\"}"))
     }
     if !session.scopes.contains(t3.auth.ACCESS_WRITE) { return scope_missing(t3.auth.ACCESS_WRITE) }
@@ -308,13 +365,18 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
                 let key = filled(body, "proofKeyThumbprint") ?? return http.Response.empty(400)
                 let (revoked, ended) = t3.auth.revoke_device(l.db, key, now)?
                 l.sessions_ended(ended)
-                if revoked { l.access_resync(now)? }
+                l.access_resync(now)?
                 json(200, "{\"revoked\":$revoked}")
             }
-            _ => unsupported("T3 Connect")
+            _ => {
+                let id = filled(body, "pairingLinkId") ?? return http.Response.empty(400)
+                let approved = t3.auth.approve_device(l.db, id, now)?
+                if approved { l.link_removed(id); l.access_resync(now)? }
+                json(200, "{\"approved\":$approved}")
+            }
         }
     }
-    match done { .Ok(r) => move r, .Err(e) => refused(e, "client_session_revoke_failed") }
+    match done { .Ok(r) => move r, .Err(e) => refused(e, if route == APPROVE_DEVICE { "connect_device_approve_failed" } else if route == REVOKE_DEVICE { "connect_device_revoke_failed" } else { "client_session_revoke_failed" }) }
 }
 
 fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: http.Request, now: i64) -> http.Response needs { sqlite.Raw, std.sys.Random } {
@@ -333,8 +395,12 @@ fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: http.Request
     }
     // Nobody hands out more than they hold.
     if t3.auth.missing_scope(session.scopes, scopes) is .Some(scope) { return scope_missing(scope) }
-    if t3.config.get_bool(body, "bindToSessionKey") == .Some(true) { return invalid_request("session_key_required") }
-    let made: Result<t3.auth.PairingLink, t3.auth.Refusal> = try t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, filled(body, "label"), t3.auth.PAIRING_TTL_MS, now)
+    let key: Option<str> = .None
+    if t3.config.get_bool(body, "bindToSessionKey") == .Some(true) {
+        if session.thumbprint is .None { return invalid_request("session_key_required") }
+        key = session.thumbprint.clone()
+    }
+    let made: Result<t3.auth.PairingLink, t3.auth.Refusal> = try t3.auth.create_pairing_link(l.db, scopes, t3.auth.PAIRING_SUBJECT, filled(body, "label"), t3.auth.PAIRING_TTL_MS, now, key)
     match made {
         .Err(e) => refused(e, "pairing_credential_issuance_failed")
         .Ok(link) => {
@@ -345,18 +411,18 @@ fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: http.Request
     }
 }
 
-fn upgrade(mut l: t3.rpc.Live, req: http.Request, query: str, now: i64) -> http.Outcome needs { sqlite.Raw, std.sys.Random } {
+fn upgrade(mut l: t3.rpc.Live, req: http.Request, query: str, now: i64) -> http.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
     if param(query, "orchestrationProtocol") != .Some("${t3.rpc.PROTOCOL}") {
         return .Reply(json(426, "{\"code\":\"orchestration_protocol_incompatible\",\"message\":\"Update this client to one that supports orchestration protocol ${t3.rpc.PROTOCOL}.\",\"orchestrationProtocolVersion\":${t3.rpc.PROTOCOL}}"))
     }
     let who: Result<t3.auth.Session, t3.auth.Refusal> = try socket_session(l, req, query, "rpc", now)
-    let session = match who { .Ok(s) => s, .Err(e) => return .Reply(refused(e, "internal_error")) }
+    let session = match who { .Ok(s) => s, .Err(e) => return .Reply(not_signed_in(e, req)) }
     let key = req.header("sec-websocket-key") ?? return .Reply(http.Response.empty(400))
     if std.text.ascii_lower_str((req.header("upgrade") ?? "").clone()) != "websocket" || req.header("sec-websocket-version") != .Some("13") {
         return .Reply(http.Response.empty(400))
     }
     let window = match (try std.text.parse_u64(param(query, "ackWindow") ?? "1")).ok() { .Some(n) => std.num.max(1, std.num.min(n, 4)), .None => 1 }
-    let up = t3.rpc.Upgrade { session, ack_window: window, parts: param(query, "frameParts") is .Some(_) }
+    let up = t3.rpc.Upgrade { session, ack_window: window, parts: param(query, "frameParts") is .Some(_), door: l.door }
     let head = try {
         http.ResponseHead.new(101).with_header("upgrade", "websocket")?.with_header("connection", "Upgrade")?
             .with_header("sec-websocket-accept", http.websocket_accept_key(key))?

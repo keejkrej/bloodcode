@@ -1,0 +1,286 @@
+/// Looks at this machine the way its other devices do, through the relay's address, and says what
+/// is wrong when they cannot get in.
+namespace t3.connect
+
+const EDGE_HOSTS: [str; 2] = ["region1.v2.argotunnel.com", "region2.v2.argotunnel.com"]
+const EDGE_PORT: u16 = 7844
+/// An address, so that the answer does not come from this network's own DNS.
+const PUBLIC_DNS: str = "https://1.1.1.1/dns-query"
+/// The relay publishes a new tunnel's name some seconds after it connects. Looking it up earlier
+/// would leave "not found" in this network's DNS for half an hour.
+const PUBLISH_MS: i64 = 10_000
+const SETTLE_MS: i64 = 3_000
+const LOOK_EVERY_MS: i64 = 300_000
+const LOOK_AGAIN_MS: i64 = 15_000
+const DEAD_MS: i64 = 120_000
+const DEAD_MOST_MS: i64 = 3_600_000
+const STALLED_MS: i64 = 180_000
+
+/// How the public address answered.
+@derive(Eq, Show)
+enum Probe { Status { status: u16, error: Option<str> }, NoName { public: Option<bool> }, NoNetwork, Silent }
+
+/// All that one look learnt. `None` means that nobody asked.
+struct View { configured: bool, facts: Option<Facts>, probe: Option<Probe> = .None, edge: Option<bool> = .None, stalled: bool = false }
+
+@derive(Eq)
+struct Unreachable { cause: str, reason: str, fix: str, hint: Option<str> }
+
+/// The latest look. `pid` tells which cloudflared it was about.
+struct Look { order: u64, configured: bool, pid: Option<i64>, hostname: Option<str>, at: i64, why: Option<Unreachable>, ready: Option<i64>, protocol: Option<str>, unconnected: Option<i64> }
+
+/// What the looks add up to.
+pub struct Reach {
+    orders: u64 = 0
+    latest: Option<Look> = .None
+    /// Until when a new tunnel's name may still be on its way, by its cloudflared.
+    publish: Option<(i64, i64)> = .None
+    /// Since when this cloudflared says it is connected while Cloudflare says it is not.
+    dead: Option<(i64, i64)> = .None
+    dead_wait: i64 = DEAD_MS
+    again_at: Option<i64> = .None
+}
+
+fn no(cause: str, reason: str, fix: str, hint: Option<str> = .None) -> Option<Unreachable> { .Some(Unreachable { cause: cause.clone(), reason: reason.clone(), fix: fix.clone(), hint: hint.clone() }) }
+
+/// Why other devices cannot get in, or `None` when they can.
+fn judge(s: View) -> Option<Unreachable> {
+    let again = "Restart T3 Code. If it stays, run `t3 connect` again."
+    if !s.configured { return no("not_linked", "The server has not set up a T3 Connect tunnel.", "Run `t3 connect`, then restart T3 Code so it applies the link.") }
+    let facts = s.facts ?? return no("connector_not_running", "The tunnel client (cloudflared) is not running.", "Restart T3 Code. If it stays down, check the server log for relay client errors.")
+    let (status, error): (u16, Option<str>) = match s.probe { .Some(.Status { status, error }) => (status, error.clone()), _ => (0, .None) }
+    if status == 200 { return .None }
+    if s.probe == .Some(.NoNetwork) { return no("timeout", "The network is unreachable from this machine.", "Wait for this machine to reconnect to the network.") }
+    let nameless = match s.probe { .Some(.NoName { .. }) => true, _ => false }
+    let connected = (facts.ready ?? 0) > 0
+    if s.edge == .Some(false) && status != 502 && !connected && !nameless {
+        return no("edge_unreachable", "Cloudflare's tunnel port ($EDGE_PORT) times out from this machine.", "Allow outbound TCP and UDP port $EDGE_PORT, or turn off the VPN or firewall that blocks it.", .Some("A VPN, proxy, or firewall may block it."))
+    }
+    if status == 502 { return no("origin_unreachable", "The tunnel is up, but it cannot reach the T3 server on this machine.", "Restart T3 Code so the tunnel uses the port the server listens on.") }
+    if s.stalled {
+        return no("connector_not_ready", "cloudflared can reach Cloudflare's tunnel port ($EDGE_PORT), but has not connected for over 3 minutes.", "Check relay-client.ndjson in T3 Code's logs folder. If it shows no error, check any antivirus or proxy that inspects TLS.", .Some("Cloudflare may be rejecting the tunnel, or this machine may be stuck verifying Cloudflare's certificate."))
+    }
+    if s.probe is .None || facts.ready == .Some(0) { return no("connector_not_ready", "cloudflared has not connected to Cloudflare yet.", "Wait a minute. If it stays, check the network and the server log.") }
+    if status == 530 && (error is .None || error == .Some("1033")) { return no("no_connector", "Cloudflare has no live connection from this machine for the tunnel.", again) }
+    if status == 530 && error == .Some("1016") {
+        return no("dns_failed", "The T3 Connect address no longer points to this machine's tunnel (Cloudflare error 1016). T3 Connect may have removed this environment.", "Link this environment again. Turn T3 Connect off and on in Settings > Sharing & access, or run `t3 connect link` and then restart T3 Code.")
+    }
+    if status != 0 {
+        let code = match error { .Some(e) => " (Cloudflare error $e)", .None => "" }
+        return no("unexpected_response", "The T3 Connect address answered with HTTP $status$code.", again)
+    }
+    if s.probe is .Some(.NoName { public }) {
+        return match public {
+            .Some(true) => no("dns_failed", "The T3 Connect address resolves in public DNS, but this network's DNS still has an old cached answer that it does not exist.", "Wait. The cached answer usually clears within about 30 minutes.")
+            .Some(false) => no("dns_failed", "The T3 Connect address is missing from public DNS. The relay did not publish it.", again)
+            .None => no("dns_failed", "The T3 Connect address does not resolve from this machine.", "Check the DNS settings on this machine or its VPN.")
+        }
+    }
+    no("timeout", "The T3 Connect address did not answer from this machine.", "Check the network, VPN, or proxy on this machine.")
+}
+
+/// Whether public DNS knows the name, or `None` when it did not say.
+fn known_publicly(name: str) -> Option<bool> needs { http.Client } {
+    let request = http.ClientRequest.get("$PUBLIC_DNS?name=${escaped(name)}&type=A").with_header("accept", "application/dns-json") catch { _ => return .None }
+    let answer = match exchange(move request, 5_000) { .Ok(a) => a, .Err(_) => return .None }
+    match t3.config.get_i64(t3.config.parse(answer.body) ?? .Null, "Status")? { 0 => .Some(true), 3 => .Some(false), _ => .None }
+}
+
+/// The four digits after "error code" in Cloudflare's page.
+fn cloudflare_error(body: str) -> Option<str> {
+    let text = std.text.ascii_lower_str(body.clone())
+    for word in ["error_code\":", "error code: ", "error code:"] {
+        let at = std.text.find(text, word) ?? continue
+        let rest = text[at + word.len()..text.len()].trim().clone()
+        if leading_number(rest) is .Some(n) && n >= 1000 && n <= 9999 { return .Some("$n") }
+    }
+    .None
+}
+
+fn probe_address(name: str) -> Probe needs { http.Client } {
+    let request = http.ClientRequest.get("https://$name/.well-known/t3/environment").with_timeout(waits(10_000)).with_max_response_bytes(RELAY_ANSWER_BYTES).with_header("accept", "application/json") catch { _ => return .Silent }
+    match (try http.Client.execute(request)) {
+        .Ok(r) => .Status { status: r.status, error: if r.status == 530 { cloudflare_error(lossy(r.bytes())) } else { .None } }
+        .Err(.Response { status, .. }) => .Status { status, error: .None }
+        .Err(.Request { kind, .. }) => match kind {
+            .Dns { .. } => .NoName { public: known_publicly(name) }
+            .Connect { detail } => if detail.contains("NETUNREACH") || detail.contains("NetworkUnreachable") { .NoNetwork } else { .Silent }
+            _ => .Silent
+        }
+    }
+}
+
+/// Whether Cloudflare's own port lets anybody in from here.
+fn edge_answers() -> bool needs { std.sys.Net, http.HostLookup } {
+    for host in EDGE_HOSTS {
+        let found: Option<Vec<str>> = try http.HostLookup.resolve(host)
+        for address in found ?? [] {
+            let ip = (try std.sys.Ipv4Addr.parse(address)).ok() ?? continue
+            let tried: Option<std.os.Fd> = try std.sys.Net.connect(.V4 { ip, port: EDGE_PORT }, .Some(std.os.Timespec { sec: 5, nsec: 0 }))
+            match tried { .Some(fd) => { std.sys.Net.close_quiet(move fd); return true }, .None => {} }
+            break
+        }
+    }
+    false
+}
+
+/// When the present run of looks began that reached Cloudflare but found no connection.
+fn unconnected_since(s: View, connected_at: i64, before: Option<i64>, now: i64) -> Option<i64> {
+    let facts = s.facts ?? return if s.configured { before } else { .None }
+    let answered = match s.probe { .Some(.Status { status, .. }) => status != 530, _ => false }
+    if (facts.ready ?? 0) > 0 || s.edge != .Some(true) || answered { return .None }
+    if before is .Some(at) && at >= connected_at { return .Some(at) }
+    if facts.ready == .Some(0) { .Some(now) } else { .None }
+}
+
+/// Looks now, keeps the answer and returns it as clients read it.
+pub fn Connect.look(c: Connect) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.HostLookup, http.Client } {
+    let order = std.sync.Shared.with_mutex(c.reach, |mut r| -> u64 { r.orders += 1; r.orders })
+    let configured = (try c.secrets.has(TUNNEL_CONFIG)).ok() ?? false
+    let s = View { configured, facts: if configured { c.inspect() } else { .None } }
+    if s.facts is .Some(facts) {
+        if facts.hostname is .Some(name) && facts.ready != .Some(0) {
+            let until = std.sync.Shared.with_mutex(c.reach, |mut r| -> i64 {
+                let known: Option<i64> = match r.publish { .Some((pid, until)) if pid == facts.pid => .Some(until), _ => .None }
+                let until = known ?? t3.config.now_ms() + PUBLISH_MS
+                r.publish = .Some((facts.pid, until))
+                until
+            })
+            while t3.config.now_ms() < until && known_publicly(name) == .Some(false) { if !c.wait(1000) { break } }
+            s.probe = .Some(probe_address(name))
+        }
+        let status: u16 = match s.probe { .Some(.Status { status, .. }) => status, _ => 0 }
+        let nameless = match s.probe { .Some(.NoName { .. }) => true, _ => false }
+        if status != 200 && status != 502 && s.probe != .Some(.NoNetwork) && (facts.ready ?? 0) == 0 && !nameless { s.edge = .Some(edge_answers()) }
+    }
+    let now = t3.config.now_ms()
+    let since = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> i64 { t.since })
+    let (look, before) = std.sync.Shared.with_mutex(c.reach, |mut r| -> (Look, Option<Look>) {
+        let last: Option<i64> = match r.latest { .Some(l) => l.unconnected, .None => .None }
+        let unconnected = unconnected_since(s, since, last, now)
+        s.stalled = match unconnected { .Some(at) => now - at >= STALLED_MS, .None => false }
+        let facts = s.facts.clone()
+        let look = Look {
+            order, configured, at: now, why: judge(s), unconnected, pid: match facts { .Some(f) => .Some(f.pid), .None => .None }
+            hostname: match facts { .Some(f) => f.hostname.clone(), .None => .None }, ready: match facts { .Some(f) => f.ready, .None => .None }, protocol: match facts { .Some(f) => f.protocol.clone(), .None => .None }
+        }
+        let before = r.latest.clone()
+        if before is .Some(newer) && newer.order > order { return (look, before) }
+        r.latest = .Some(look.clone())
+        r.judge_connector(look, now)
+        (look, before)
+    })
+    c.tell(look, before)
+    look.json()
+}
+
+/// cloudflared may believe in connections that Cloudflare has dropped. It is restarted once that
+/// lasts, and later each time that this did not help.
+fn Reach.judge_connector(mut r: Reach, look: Look, now: i64) {
+    r.again_at = .None
+    let dead = match look.why { .Some(why) => why.cause == "no_connector" && (look.ready ?? 0) > 0, .None => false }
+    if look.why is .None { r.dead_wait = DEAD_MS }
+    if !dead {
+        r.dead = .None
+        if look.why is .Some(why) && why.reason.starts_with("The network is unreachable") { r.again_at = .Some(now + LOOK_AGAIN_MS) }
+        return
+    }
+    let pid = look.pid ?? return
+    match r.dead {
+        .Some((same, _)) if same == pid => {}
+        _ => { r.dead = .Some((pid, now)) }
+    }
+    r.again_at = .Some(now + LOOK_AGAIN_MS)
+}
+
+fn Look.json(l: Look) -> str {
+    match l.why {
+        .None => "{\"status\":\"reachable\",\"checkedAt\":\"${t3.config.iso(l.at)}\",\"readyConnections\":${if l.ready is .Some(n) { "$n" } else { "null" }},\"protocol\":${or_null(l.protocol)}}"
+        .Some(w) => "{\"status\":\"unreachable\",\"checkedAt\":\"${t3.config.iso(l.at)}\",\"cause\":\"${w.cause}\",\"reason\":${quoted(w.reason)},\"hint\":${or_null(w.hint)},\"fix\":${quoted(w.fix)}}"
+    }
+}
+
+/// Where to read more about a cause.
+pub fn help_page(cause: str) -> str {
+    let section = match cause {
+        "not_linked" => "sign-in-account-or-link-problems"
+        "connector_not_running" | "connector_not_ready" | "no_connector" => "the-hosts-tunnel-is-offline"
+        "edge_unreachable" => "port-7844-is-blocked-on-the-host"
+        "origin_unreachable" | "unexpected_response" => "the-tunnel-works-but-t3-code-does-not-answer"
+        _ => "the-t3-connect-address-does-not-resolve-or-answer"
+    }
+    "https://github.com/pingdotgg/t3code/blob/main/docs/user/t3-connect-troubleshooting.md#$section"
+}
+
+/// Logs a change that people should know about.
+fn Connect.tell(c: Connect, look: Look, before: Option<Look>) needs { std.sys.Fs, std.sys.Clock } {
+    let last: Option<str> = match before { .Some(l) => .Some(match l.why { .Some(w) => w.cause.clone(), .None => "" }), .None => .None }
+    match look.why {
+        .None => if last != .Some("") { c.log("INFO", "T3 Connect is reachable from other devices.", "\"readyConnections\":${look.ready ?? 0}") }
+        .Some(w) => if last != .Some(w.cause.clone()) && w.cause != "not_linked" { c.log("WARN", "T3 Connect is NOT reachable from other devices", "\"cause\":\"${w.cause}\",\"reason\":${quoted(w.reason)},\"fix\":${quoted(w.fix)},\"help\":\"${help_page(w.cause)}\"") }
+    }
+}
+
+/// The member of a link's state with the latest look, when that was about the tunnel of now.
+fn Connect.last_look(c: Connect, configured: bool) -> str {
+    let pid: Option<i64> = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> Option<i64> { match t.facts { .Some(f) => .Some(f.pid), .None => .None } })
+    std.sync.Shared.with_mutex(c.reach, |mut r| -> str {
+        match r.latest { .Some(l) if l.configured == configured && l.pid == pid => ",\"reachability\":${l.json()}", _ => "" }
+    })
+}
+
+/// The tunnel as the running server's record names it, for the CLI.
+pub fn Connect.tunnel_record(c: Connect) -> Option<(i64, str, bool)> {
+    std.sync.Shared.with_mutex(c.reach, |mut r| -> Option<(i64, str, bool)> {
+        let l = r.latest.clone()?
+        .Some((l.pid?, l.hostname?, l.why is .Some(_)))
+    })
+}
+
+/// Looks whenever the tunnel connects or drops, and every few minutes.
+fn Connect.run_looks(c: Connect) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, http.HostLookup, http.Client } {
+    let seen: Option<(i64, bool)> = .None
+    let next = t3.config.now_ms() + LOOK_EVERY_MS
+    while !c.stopping() {
+        let state: Option<(i64, bool)> = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> Option<(i64, bool)> { match t.facts { .Some(f) => .Some((f.pid, (f.ready ?? 0) > 0)), .None => .None } })
+        let now = t3.config.now_ms()
+        if state != seen { seen = state; next = std.num.min(next, now + SETTLE_MS) }
+        let again: Option<i64> = std.sync.Shared.with_mutex(c.reach, |mut r| -> Option<i64> { r.again_at })
+        if now >= next || (again is .Some(at) && now >= at) {
+            let _ = c.look()
+            next = t3.config.now_ms() + LOOK_EVERY_MS
+            let stale: Option<i64> = std.sync.Shared.with_mutex(c.reach, |mut r| -> Option<i64> {
+                let (pid, since) = r.dead?
+                if t3.config.now_ms() - since < r.dead_wait { return .None }
+                r.dead = .None
+                r.dead_wait = std.num.min(r.dead_wait * 2, DEAD_MOST_MS)
+                .Some(pid)
+            })
+            if stale is .Some(pid) { std.sync.Shared.with_mutex(c.tunnel, |mut t| { t.restart = .Some(pid) }) }
+        }
+        std.time.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+}
+
+fn cause(s: View) -> str { match judge(s) { .Some(w) => w.cause, .None => "" } }
+
+test "each way a tunnel fails has its own cause" {
+    let up: Option<Facts> = .Some(Facts { pid: 7, ready: .Some(4) })
+    assert cause(View { configured: false, facts: .None }) == "not_linked"
+    assert cause(View { configured: true, facts: .None }) == "connector_not_running"
+    assert cause(View { configured: true, facts: up.clone(), probe: .Some(.Status { status: 200, error: .None }) }) == ""
+    assert cause(View { configured: true, facts: up.clone(), probe: .Some(.Status { status: 502, error: .None }) }) == "origin_unreachable"
+    assert cause(View { configured: true, facts: up.clone(), probe: .Some(.Status { status: 530, error: .Some("1033") }) }) == "no_connector"
+    assert cause(View { configured: true, facts: up.clone(), probe: .Some(.Status { status: 530, error: .Some("1016") }) }) == "dns_failed"
+    assert cause(View { configured: true, facts: up.clone(), probe: .Some(.NoName { public: .Some(true) }) }) == "dns_failed"
+    assert cause(View { configured: true, facts: up, probe: .Some(.Silent) }) == "timeout"
+    let down: Option<Facts> = .Some(Facts { pid: 7, ready: .Some(0) })
+    assert cause(View { configured: true, facts: down.clone(), edge: .Some(false) }) == "edge_unreachable"
+    assert cause(View { configured: true, facts: down, edge: .Some(true) }) == "connector_not_ready"
+}
+
+test "Cloudflare's error number is found in a page and in JSON" {
+    assert cloudflare_error("error code: 1033") == .Some("1033")
+    assert cloudflare_error("{\"error_code\":1016,\"x\":1}") == .Some("1016")
+    assert cloudflare_error("<html>530</html>") is .None
+}
