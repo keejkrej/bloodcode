@@ -221,7 +221,10 @@ try {
   }
   Pass 'the app joins a background service instead of starting a server'
   Run $Setup @('/S')
-  $is = Wait-For 'new server of the service' { $s = Get-ServiceState $base; if ($s.Path -and $s.Pid -ne $was.Pid -and (Test-Page)) { $s } } 120
+  $is = Wait-For 'new server of the service' {
+    # The server writes its file anew as it starts.
+    try { $s = Get-ServiceState $base; if ($s.Path -and $s.Pid -ne $was.Pid -and (Test-Page)) { $s } } catch { $null }
+  } 120
   Write-Output "    $($was.Version), process $($was.Pid)`n    $($is.Version), process $($is.Pid)"
   if ($is.Version -eq $was.Version -or $is.Path -notlike "$base\runtime\versions\$($is.Version)\*") { throw 'The service did not change to the new build.' }
   if (Get-Process -Id $was.Pid -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $was.Path }) { throw 'The server of the old build still runs.' }
