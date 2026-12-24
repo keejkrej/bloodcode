@@ -17,7 +17,8 @@ overrides everything else in this repository that speaks of replacing it in plac
 - **Import selected preferences once.** A first server start in the default home reads the regular files
   `settings.json`, `client-settings.json` and `keybindings.json` in T3 Code's usual `~/.t3/userdata` folder, if present.
   It keeps selected display preferences, built-in theme choice and validated navigation shortcuts. Permissions,
-  confirmation rules, network access and browser controls always use Bloodcode’s own settings.
+  confirmation rules, network access and browser controls always use Bloodcode’s own settings. New threads use
+  supervised mode by default. Allowing agents to control a browser or expose a preview requires an explicit choice.
   Custom executable paths, scripts, provider definitions, MCP servers, credentials, data, projects and links stay with
   the original. Existing Bloodcode settings and custom homes are left alone. See `server/src/config/copy.blood`.
 - **Our server runs on every machine,** with the relay's connector inside it: one program and one service for each machine.
