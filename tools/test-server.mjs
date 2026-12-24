@@ -68,7 +68,7 @@ export function finish(root) {
  * What a server gets from this shell. The rest stays out: an agent that inherits the address of a
  * terminal multiplexer or of another agent's session can reach it.
  */
-const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"];
+const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_CLIENT_DIR"];
 const environment = (home) => ({
   ...Object.fromEntries(passed.filter((name) => process.env[name]).map((name) => [name, process.env[name]])),
   DO_NOT_TRACK: "1",
@@ -76,18 +76,38 @@ const environment = (home) => ({
   T3CODE_HOME: home,
 });
 
-const table = () =>
-  execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
-    .split("\n")
-    .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
-    .filter(Boolean)
-    .map(([, pid, parent, command]) => ({ pid, parent, command }));
+const table = () => {
+  if (process.platform !== "linux") {
+    return execFileSync("ps", ["-axo", "pid=,ppid=,command="], { encoding: "utf8" })
+      .split("\n")
+      .map((line) => line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/))
+      .filter(Boolean)
+      .map(([, pid, parent, command]) => ({ pid, parent, command }));
+  }
+  // A small Linux system may have no `ps`.
+  const rows = [];
+  for (const pid of fs.readdirSync("/proc").filter((name) => /^\d+$/.test(name))) {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const [state, parent] = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+      const command = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0+$/, "").replaceAll("\0", " ");
+      if (state !== "Z") rows.push({ pid, parent, command });
+    } catch {
+      // It ended meanwhile.
+    }
+  }
+  return rows;
+};
 
 export const running = (pattern) => table().filter((p) => pattern.test(p.command));
 
-/** `settings` is written before the first start. `marks` are commands only this check would run. */
+/**
+ * `settings` is written before the first start; T3_CHECK_SETTINGS names a file to use when a check
+ * has none of its own. `marks` are commands only this check would run.
+ */
 export async function startServer(binary, port, { root, home, settings, marks = [] }) {
   const file = path.join(home, "userdata", "settings.json");
+  if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
   if (settings && !fs.existsSync(file)) {
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, JSON.stringify(settings));
