@@ -208,6 +208,14 @@ ones you made with other addresses stay as they are.
   terminals use WebSockets, which have no such limit, and clients reconnect by themselves.
 - One address may hold 256 connections, and one machine serves 480 visitors at once. When it is full, the
   address with the most gives one up. An upload that sends nothing for a minute ends. Sign-ins and codes are limited to a few dozen a minute.
+- When the relay itself is full, it cuts requests without an answer first, never an open WebSocket. Your linked
+  machines have places that strangers cannot take, up to 4 for each key.
+- **Two addresses can hold all 8 places for linking a machine**, for ten minutes at a time. Then `t3-relay link` says that
+  too many codes wait; try again later. Machines that are linked already do not notice.
+- With `approve on`, one browser or address can have 5 devices waiting at a time. More are refused until one of them was let in or
+  ten minutes have passed.
+- Files leave a little of the line unused so that messages stay quick: a file alone gets about nine tenths of it, and a
+  message beside files takes 0.1 to 0.2 seconds longer. On a line that loses packets files are much slower.
 - **There must be exactly one relay.** `railway scale REGION=1` adds a copy beside the one in another region.
   To move it, name both in one command: `railway scale OLD=0 NEW=1`. A second relay on the same volume waits
   ten seconds, says so in its log and does not start.
