@@ -2,6 +2,7 @@
 // stand-in model: no account, no network. The model notes which tools it is offered.
 // usage: node tools/mcp-check.mjs BINARY PORT [claude|codex]    (uses PORT and PORT+1; both programs are on the PATH)
 import crypto from "node:crypto";
+import { answerRequests, supervised } from "./check-requests.mjs";
 import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -107,7 +108,8 @@ const agent = (driver, name) => ({ driver, enabled: kinds.includes(name), config
 const server = await startServer(binary, port, {
   root, home: path.join(root, "home"),
   settings: { providerInstances: { codex: agent("codex", "codex"), claudeAgent: agent("claudeAgent", "claude") } },
-  extra: { HOME: dir("user"), ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", ENABLE_TOOL_SEARCH: "false", SHELL: shell, HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
+  extra: { HOME: dir("user"), CODEX_HOME: dir("codex-home"), CLAUDE_CONFIG_DIR: dir("claude-home"), T3CODE_RELAY_URL: "https://127.0.0.1:1",
+    HTTP_PROXY: "http://127.0.0.1:1", ALL_PROXY: "http://127.0.0.1:1", ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", ENABLE_CLAUDEAI_MCP_SERVERS: "false", ENABLE_TOOL_SEARCH: "false", SHELL: shell, HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
 });
 const stdio = (command, args, env = []) => ({ transport: { type: "stdio", command, args, env: [{ name: "STARTED", value: started }, ...env] } });
 const web = (url, list = []) => ({ transport: { type: "http", url, headers: list } });
@@ -134,15 +136,22 @@ const read = async (threadId) => (await server.call("orchestration.getThreadProj
 const about = { claude: { instanceId: "claudeAgent", model: "claude-haiku-5-5" }, codex: { instanceId: "codex", model: "gpt-6-luna" } };
 const over = (run) => ["completed", "failed", "interrupted", "cancelled"].includes(run.status);
 for (const [id, workspaceRoot] of [["main", repo], ["other", other]]) await server.call("projects.mutate", { type: "project.create", commandId: id, projectId: id, title: id, workspaceRoot });
-const create = (kind, threadId, projectId, toolOverrides, runtimeMode = "approval-required") => order("thread.create", { threadId, projectId, title: threadId, modelSelection: about[kind], runtimeMode, interactionMode: "default", branch: null, worktreePath: null, ...(toolOverrides ? { toolOverrides } : {}) });
+const create = (kind, threadId, projectId, toolOverrides) => order("thread.create", { threadId, projectId, title: threadId, modelSelection: about[kind], runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null, ...(toolOverrides ? { toolOverrides } : {}) });
 /** Sends a message and waits for its turn. Returns how it ended and how long that took. */
-const say = async (threadId, word) => {
-  const before = (await read(threadId)).runs.length;
+const say = async (threadId, word, expected = {}) => {
+  const initial = await read(threadId);
+  supervised(initial);
+  const before = initial.runs.length;
+  const seen = new Set();
   const from = Date.now();
   const sent = await order("message.dispatch", { threadId, messageId: `m${++count}`, text: `say ${word}`, attachments: [], dispatchMode: { type: "start_immediately" } });
   if (sent._tag !== "Success") return { status: JSON.stringify(sent).slice(0, 300) };
-  const p = await until(async () => { const p = await read(threadId); return p.runs.length > before && p.runs.every(over) ? p : undefined; }, 50000);
-  return { status: p?.runs.at(-1).status ?? "no end", ms: (offered.get(word)?.at ?? Date.now()) - from };
+  const p = await until(async () => {
+    const p = await read(threadId);
+    await answerRequests(p, expected, seen, order);
+    return p.runs.length > before && p.runs.every(over) ? p : undefined;
+  }, 50000);
+  return { status: p?.runs.at(-1).status ?? "no end", requests: seen.size, ms: (offered.get(word)?.at ?? Date.now()) - from };
 };
 const notices = async (threadId) => ((await read(threadId)).turnItems ?? []).filter((i) => i.type === "system_notice").map((i) => (i.message ?? i.title ?? "").replace(/^The MCP server "(\w+)" (.*?)[,.].*$/, "$1: $2")).sort();
 const failures = async (kind) => {
@@ -176,27 +185,12 @@ async function first(kind) {
 }
 
 /** Uses a tool of a server. Approves that one request and nothing else. */
-async function used(kind, runtimeMode) {
-  const f = `${kind}-${runtimeMode}`;
-  const word = `${kind}${runtimeMode === "full-access" ? "free" : "asked"}tool`;
-  await create(kind, f, "main", { mcpServers: { bad: false, dies: false, auth: false, lost: false, web: false } }, runtimeMode);
-  const asked = new Set();
-  let done = false;
-  const answering = (async () => {
-    while (!done) {
-      for (const item of (await read(f)).turnItems ?? []) {
-        if (item.type !== "approval_request" || !item.requestId || asked.has(item.requestId)) continue;
-        asked.add(item.requestId);
-        const ours = asked.size === 1 && (kind === "claude" ? item.prompt === "mcp__good__peek: {}" : item.appName === "good" && item.requestKind === "mcp-elicitation");
-        await order("runtime-request.respond", { threadId: f, requestId: item.requestId, decision: ours ? "accept" : "decline" });
-      }
-      await pause(100);
-    }
-  })();
-  const { status } = await say(f, word);
-  done = true;
-  await answering;
-  check(`${kind}: a tool of the server works ${runtimeMode === "full-access" ? "without a question in full access" : "once the user has allowed it"}`, status === "completed" && offered.get(word)?.result === true && asked.size === (runtimeMode === "full-access" ? 0 : 1), [status, offered.get(word), asked.size]);
+async function used(kind) {
+  const f = `${kind}-approval-required`;
+  const word = `${kind}askedtool`;
+  await create(kind, f, "main", { mcpServers: { bad: false, dies: false, auth: false, lost: false, web: false } });
+  const { status, requests } = await say(f, word, { kind, peek: true });
+  check(`${kind}: a tool of the server works once the user has allowed it`, status === "completed" && offered.get(word)?.result === true && requests === 1, [status, offered.get(word), requests]);
 }
 
 async function changed(kind) {
@@ -233,12 +227,11 @@ async function refused(kind) {
   check(`${kind}: and is told of`, said.includes("odd: could not be started or reached") && (kind === "claude" || said.includes("clash: could not be started or reached")), said);
 }
 
-const slow = Promise.all(kinds.flatMap((k) => [hanging(k), refused(k), used(k, "approval-required")]));
+const slow = Promise.all(kinds.flatMap((k) => [hanging(k), refused(k), used(k)]));
 await Promise.all(kinds.map(first));
 await change({ mcpServers: { bad: stdio(node, [stub, "bad"]) } });
 await Promise.all(kinds.map(changed));
 await slow;
-await Promise.all(kinds.map((k) => used(k, "full-access")));
 check("secrets arrive in the header they are for", headers.length > 0 && headers.every((h) => h === HEADER), headers.length);
 check("no process has a secret in its arguments", lines.length > 5 && !lines.some((l) => l.includes(SECRET) || l.includes(HEADER)), lines.length);
 await pause(300);

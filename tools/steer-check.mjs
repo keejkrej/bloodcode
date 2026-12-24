@@ -5,6 +5,7 @@
 // No account and no network: homes, keys and the models' address are made up.
 // usage: node tools/steer-check.mjs BINARY PORT [claude|codex|old-claude|old-codex …]    (uses PORT and PORT+1)
 import crypto from "node:crypto";
+import { answerRequests, supervised } from "./check-requests.mjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -73,7 +74,8 @@ const server = await startServer(binary, port, {
     codex: agent("codex", found("codex"), dir("codex-home")), claudeAgent: agent("claudeAgent", found("claude"), dir("claude-home")),
     oldcodex: agent("codex", scripted("codex"), dir("old-codex-home")), oldclaude: agent("claudeAgent", scripted("claude"), dir("old-claude-home")),
   } },
-  extra: { HOME: dir("user"), ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", SHELL: "/bin/sh", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
+  extra: { HOME: dir("user"), CODEX_HOME: dir("codex-home"), CLAUDE_CONFIG_DIR: dir("claude-home"), T3CODE_RELAY_URL: "https://127.0.0.1:1",
+    HTTP_PROXY: "http://127.0.0.1:1", ALL_PROXY: "http://127.0.0.1:1", ANTHROPIC_BASE_URL: address, ANTHROPIC_API_KEY: "stand-in", STAND_IN: "stand-in", CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1", SHELL: "/bin/sh", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1" },
 });
 const about = {
   claude: { instanceId: "claudeAgent", model: "claude-haiku-5-5" }, codex: { instanceId: "codex", model: "gpt-6-luna" },
@@ -99,19 +101,10 @@ const late = [
   () => ["APPROVE echo hi", /^decided: .*(allow|accept)/],
   (word) => [`CALL create_threads ${JSON.stringify({ threads: [{ title: `made by ${word}`, prompt: "SAY made" }] })}\nSAY late`, /^late$/],
 ];
-const settle = async (id, runs) => {
-  const answered = new Set();
+const settle = async (id, runs, expected, answered) => {
   return until(async () => {
     const p = await read(id);
-    for (const r of p.runtimeRequests.filter((r) => r.status === "pending" && !answered.has(r.id))) {
-      answered.add(r.id);
-      const item = p.turnItems.find((i) => i.requestId === r.id);
-      const run = p.runs.find((x) => x.id === item?.runId);
-      if (!run || over(run)) check(`${id}: a request belongs to a run that is active`, false, { run: run?.status });
-      const reply = { threadId: id, requestId: r.id };
-      if (item?.type === "user_input_request") await order("runtime-request.respond", { ...reply, answers: Object.fromEntries(item.questions.map((q) => [q.id, "Yes"])) });
-      else await order("runtime-request.respond", { ...reply, decision: "accept" });
-    }
+    await answerRequests(p, expected, answered, order);
     return p.runs.length >= runs && p.runs.every(over) && !p.runtimeRequests.some((r) => r.status === "pending") ? p : pause(150);
   }, 40000);
 };
@@ -129,6 +122,7 @@ async function race(kind, i, ms, then = "") {
   const id = `thread-${word}`;
   const made = await order("thread.create", { threadId: id, projectId: `p${i % FOLDERS}`, title: id, modelSelection: about[kind], runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null });
   if (made._tag !== "Success") return { id, wrong: "no thread" };
+  supervised(await read(id));
   const thinks = new Promise((done) => asked.set(word, done));
   const begun = say(id, `first-${word}`, real ? `say ${word}` : short ? "SAY first" : `HOLD ${word}\nSAY first`, { type: "start_immediately" });
   if (then !== "early") await begun;
@@ -142,10 +136,12 @@ async function race(kind, i, ms, then = "") {
   const sent = await say(id, `late-${word}`, text, { type: "steer_active", targetRunId: run.id });
   if (stop) await order("run.interrupt", { threadId: id, runId: run.id });
   if (sent._tag !== "Success") return { id, wrong: sent };
-  await settle(id, 1);
+  const expected = { kind, script: text, cwd: path.join(root, `repo${i % FOLDERS}`) };
+  const answered = new Set();
+  await settle(id, 1, expected, answered);
   // Long enough for an answer that nobody wants any more.
   await pause(stop ? THINKS_MS + 900 : 500);
-  const p = await settle(id, 1);
+  const p = await settle(id, 1, expected, answered);
   if (!p) return { id, wrong: "no end", now: (await read(id)).runs.map((r) => r.status) };
   const home = p.runs.find((r) => r.id === p.messages.find((m) => m.id === `late-${word}`)?.runId);
   const answers = p.turnItems.filter((t) => t.type === "assistant_message" && answer.test((t.text ?? "").trim()));
