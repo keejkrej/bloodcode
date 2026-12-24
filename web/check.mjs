@@ -91,7 +91,7 @@ try {
   await plan.default({ ...tools, ...own.more })
 
   // A server that is gone, or only just back, and a wrong code: Chrome notes each on its own.
-  const errors = page.errors.filter((e) => !((away || more.away?.()) && /ERR_(CONNECTION_REFUSED|FAILED)|CORS policy/.test(e)) && !(more.hosts && / 401 .*\/oauth\/token/.test(e)))
+  const errors = page.errors.filter((e) => !((away || more.away?.()) && /ERR_(CONNECTION_REFUSED|FAILED)|CORS policy/.test(e)) && !(more.hosts && / 401 .*\/oauth\/token/.test(e)) && !(more.ended && / 401 /.test(e) && e.includes(` ${more.ended}/api/auth/websocket-ticket/`)))
   say(errors.length === 0, `the page had no errors${errors.length ? `: ${[...new Set(errors)].slice(0, 5).join(" | ").slice(0, 600)}` : ""}`)
   const other = page.requests.filter((u) => !/^(data|blob|about):/.test(u) && ![`127.0.0.1:${port}`, ...(more.hosts ?? [])].includes(new URL(u).host))
   say(other.length === 0, `nothing was asked of another address${other.length ? `: ${other.slice(0, 3)}` : ""}`)
