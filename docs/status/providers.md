@@ -103,8 +103,11 @@ Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_serv
 - **Changes** reach a thread with its next turn, which gets a new process and goes on with the conversation. While the
   agent still has work in the background, the old process stays.
 - **Permission:** the agent asks before it uses a tool of these servers, except in full access.
-- **Threads started over a link with less than full access** get the same servers as any other thread. The original does
-  that too: its link limits only T3 Code's own tools and the project's commands. See the gap [below](#missing).
+- **Folders sent over a link with less than full access** keep HTTP servers from this app's settings. They skip all
+  MCP commands, including absolute executables that might load code from the working directory. Claude starts with
+  strict MCP configuration. Codex must confirm that its own commands are off before opening the thread. If the
+  provider cannot enforce these restrictions the turn fails with an explanation. The original allows command
+  servers here. This restriction follows the checkout and its subfolders until the owner explicitly trusts it.
 
 `tools/mcp-check.mjs` runs all of this with the real programs (Claude Code 2.1.358, Codex 0.180) behind the whole server.
 The model and the MCP servers are stand-ins.
@@ -214,9 +217,6 @@ Providers:
   gateway that holds the sign-in is missing. A header with a token works, and a registered `oauth` client is passed on.
 - Command servers start with every session, each in a process of its own. The original starts one on first use unless it is
   marked `eager`, and shares it. That mark is saved and has no effect here.
-- A thread whose folder came over a link with less than full access starts command servers from the settings in that
-  folder. One such as `npx NAME` or `./NAME` could then run a program that was sent. This has to change together with the
-  rules for such folders, which are on another branch: start them in the user's home there.
 - With a `--settings` file among Claude's launch arguments, skills and own servers that are off stay on. Settings given as
   JSON are merged.
 - On macOS a program of Apple's own that runs as a Codex MCP server and listens on a port keeps an idle session open, because
