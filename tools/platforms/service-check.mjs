@@ -33,6 +33,15 @@ const answers = () => new Promise((done) => {
 if (await answers()) refuse(`something answers on port ${port}`);
 
 const binary = fs.realpathSync(given);
+const beside = path.join(path.dirname(binary), "client");
+// Only the packaged Mac helper points to a sibling resource. The synthetic
+// release must contain a real client directory, never a link back into the app.
+if (fs.lstatSync(beside, { throwIfNoEntry: false })?.isSymbolicLink()) {
+  const resources = path.join(path.dirname(binary), "../Resources/client");
+  if (path.basename(path.dirname(binary)) !== "Helpers" || fs.readlinkSync(beside) !== "../Resources/client" ||
+      fs.realpathSync.native(beside) !== resources) refuse("unexpected client link");
+}
+const hasClient = fs.existsSync(path.join(beside, "index.html"));
 const { root } = makeRoot();
 const user = path.join(root, "user");
 const local = path.join(user, "AppData", "Local");
@@ -43,9 +52,13 @@ const env = {
   ...Object.fromEntries(kept), DO_NOT_TRACK: "1", T3CODE_TELEMETRY_ENABLED: "false",
   ...(windows ? { USERPROFILE: user, APPDATA: path.join(user, "AppData", "Roaming"), LOCALAPPDATA: local, TEMP: root, TMP: root } : { PATH: "/usr/bin:/bin", HOME: user, TMPDIR: root }),
 };
-const beside = path.join(path.dirname(binary), "client");
-const client = fs.existsSync(path.join(beside, "index.html")) ? beside : path.join(root, "client");
-if (client !== beside) {
+if (!windows) {
+  // Answer the server's login-shell PATH probe without loading any shell profiles.
+  env.SHELL = path.join(root, "test-shell");
+  fs.writeFileSync(env.SHELL, "#!/bin/sh\nprintf '%s' '__T3_PATH_START__/usr/bin:/bin__T3_PATH_END____T3_JAVA_HOME_END__'\n", { mode: 0o700, flag: "wx" });
+}
+const client = hasClient ? fs.realpathSync.native(beside) : path.join(root, "client");
+if (!hasClient) {
   fs.mkdirSync(client);
   fs.writeFileSync(path.join(client, "index.html"), "<!doctype html><title>stand-in client</title>");
 }
@@ -71,8 +84,43 @@ const served = (at, other, ms = 30000) => until(async () => {
 }, ms);
 const silent = (ms = 25000) => until(async () => !(await answers()), ms);
 
-await byHand();
-if (flag) await asTask();
+// On Unix every launcher owns a separate process group containing its server.
+// Keep the group until its last member is gone, including after a launcher crash.
+const running = new Set();
+function signal(child, how) {
+  if (!child.pid) return false;
+  if (windows) return child.exitCode === null && child.signalCode === null && child.kill(how);
+  try { return process.kill(-child.pid, how); }
+  catch (error) {
+    if (error.code !== "ESRCH") throw error;
+    running.delete(child);
+    return false;
+  }
+}
+const stopAll = (how) => { for (const child of running) signal(child, how); };
+const onExit = () => stopAll("SIGKILL");
+process.once("exit", onExit);
+let stopping = false, rejectRun;
+const interrupted = new Promise((_, reject) => { rejectRun = reject; });
+const abort = () => rejectRun(new Error("Service check interrupted"));
+const signals = ["SIGINT", "SIGTERM", "SIGHUP"];
+for (const name of signals) process.on(name, abort);
+const stopped = () => until(async () => ![...running].some((child) => signal(child, 0)) && !(await answers()), 4000);
+try {
+  await Promise.race([byHand(), interrupted]);
+} catch (error) {
+  check("manual service check finished", false, error.message);
+  stopping = true;
+} finally {
+  stopAll("SIGTERM");
+  if (!(await stopped())) {
+    stopAll("SIGKILL");
+    if (!(await stopped())) throw new Error(`The test has not stopped. Retained ${root}`);
+  }
+  for (const name of signals) process.off(name, abort);
+  process.off("exit", onExit);
+}
+if (!stopping && flag) await asTask();
 finish(root);
 
 /** The launcher as the task starts it, without a task. */
@@ -85,10 +133,16 @@ async function byHand() {
   const ask = (wish) => fs.writeFileSync(path.join(at.runtime, ".service-request"), wish);
   const words = ["__service-launcher", "--base-dir", at.home, "--log-file", at.log, "--service-unit", unit];
   const start = (program, args, more = {}) => {
-    const child = spawn(program, args, { env, cwd: user, stdio: "ignore", windowsHide: true, ...more });
-    const end = () => child.exitCode === null && child.signalCode === null && child.kill("SIGKILL");
-    process.once("exit", end);
-    return { child, end, gone: new Promise((ended) => child.on("exit", (code, signal) => ended(signal ?? code))) };
+    if (stopping) throw new Error("Service check is stopping");
+    const child = spawn(program, args, { env, cwd: user, stdio: "ignore", windowsHide: true, detached: !windows, ...more });
+    running.add(child);
+    child.once("error", rejectRun);
+    const end = () => running.has(child) && signal(child, "SIGKILL");
+    const gone = new Promise((ended) => child.once("exit", (code, how) => {
+      if (windows || !signal(child, 0)) running.delete(child);
+      ended(how ?? code);
+    }));
+    return { child, end, gone };
   };
   const within = (gone, ms) => Promise.race([gone, pause(ms).then(() => "still running")]);
 
