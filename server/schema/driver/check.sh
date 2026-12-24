@@ -1,5 +1,6 @@
 #!/bin/sh
-# Compares orchestration with what the official server answered and stored. usage: check.sh WORK_DIR
+# Compares orchestration with what the official server answered and stored. usage: check.sh WORK_DIR [DRIVER]
+# DRIVER is one that is already built, as `tools/platforms/build.sh linux-x64 FILE driver` does for a machine without Blood.
 #   reads   its recorded answers. Two known differences: how equal search matches rank, and that a
 #           missing thread's stream fails at once.
 #   writes  the same commands on an empty database, up to the first message handed to a provider
@@ -13,8 +14,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 oracle=$here/../oracle
 mkdir -p "$1"
 work=$(cd "$1" && pwd)
-driver=$work/orch-driver
-"$here/build.sh" "$work" "$driver"
+driver=${2:-$work/orch-driver}
+[ -n "${2:-}" ] || "$here/build.sh" "$work" "$driver"
 for file in reads.sqlite reads.jsonl writes.jsonl queue.json; do gunzip -c "$here/../fixtures/$file.gz" > "$work/$file"; done
 for part in writes turns carries rewinds queue; do
     rm -rf "$work/$part"

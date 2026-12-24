@@ -13,6 +13,12 @@ blood build t3probe.main -o probe
 ./probe T3_BINARY TEST_HOME 48861 online add:/some/dir new 'send:Reply with OK' idle archive
 ```
 
+## How it fits together
+
+`link.blood` is the connection without I/O: frames, answers and the time go in; frames, requests and news for
+the screens come out. `worker.blood` runs it on the desktop with sockets and files, and the browser's page
+([web.md](web.md)) with its own. Each `Link` has its own `Data`, so several can live side by side.
+
 ## Works, seen live through the client
 
 | What | Seen |

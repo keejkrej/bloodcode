@@ -1,7 +1,7 @@
 # Server, auth, config and CLI (B1)
 
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261222.6627. Everything below marked as
-working was run on macOS (arm64), on fresh test homes. Linux was not tried, and no real `launchctl` or `systemctl` was called.
+working was run on macOS (arm64), on fresh test homes. Linux builds exist but were never run (`docs/PLATFORMS.md`), and no real `launchctl` or `systemctl` was called.
 
 ## Works
 
