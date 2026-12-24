@@ -74,6 +74,7 @@ the smallest additive change and list it in your report.
 | F3 chat | `desktop/src/chat`, `web` |
 | M1 mobile | `mobile`: the iPhone and Android apps |
 | R1 relay | `relay`: the self-hosted way to reach a machine, its Railway setup |
+| P1 platforms | `tools/platforms`, and small platform branches in any server area: Linux x64 and arm64, then Windows x64 |
 
 Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
 
