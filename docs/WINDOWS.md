@@ -6,7 +6,8 @@ about the server.
 
 State on 2026-12-24. All of this was written on a Mac, and then run for the first time on one Windows 11
 Pro machine (10.0.26300, x64) with PowerShell 7.7 and Windows PowerShell 5.1. What came of it is under
-"What was tried". The background service was written after that and has never run on Windows.
+"What was tried". The app and its installer run on a Windows Server 2025 runner, see `tools/platforms/setup/check.ps1`
+and `tools/platforms/windows-try/`. The background service has only run there, see its section.
 
 ## Leave the T3 Code in use alone
 
@@ -233,8 +234,9 @@ Ctrl+letter goes to the shell, except the window's own shortcuts there, Ctrl+C w
 ## The background service
 
 `bloodcode service install`, `status`, `restart`, `uninstall` and `bloodcode up` work through a task of the Task Scheduler,
-as the original does it (`cloud/bootService.ts`, `serviceLauncher.ts`). **None of this has run on Windows.** Unit
-tests play the Task Scheduler, and the launcher ran for real on a Mac with the task's arguments.
+as the original does it (`cloud/bootService.ts`, `serviceLauncher.ts`). On the Windows Server 2025 runner the installer's check registers
+it, joins it with the app, updates it and removes it. **Nobody has seen it start at a sign-in, restart after a
+crash, or run on Windows 10 or 11.** Unit tests play the Task Scheduler.
 
 Bloodcode registers `bloodcode-USERDOMAIN-USERNAME` and leaves T3 Code's `t3code-USERDOMAIN-USERNAME`
 alone. The task description contains `Bloodcode server (bloodcode ID)`, where `ID` identifies this Bloodcode home.

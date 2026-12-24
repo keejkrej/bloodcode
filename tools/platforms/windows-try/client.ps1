@@ -42,7 +42,10 @@ function Show-Logs {
   foreach ($log in @(Get-ChildItem -LiteralPath "$Out\home" -Recurse -Filter '*.log' -ErrorAction SilentlyContinue)) { Write-Output "--- $($log.Name)"; Get-Content -LiteralPath $log.FullName -Tail 60 -Encoding utf8 }
 }
 
+# Seen, as pictures of the screen are taken when it fails.
+$env:BLOODCODE_TEST_SEEN = '1'
 $app = Start-App (Join-Path $Package 'app\Bloodcode.exe') $Out $port @('--client-test', "`"$Out`"", '--project', "`"$project`"")
+$env:BLOODCODE_TEST_SEEN = $null
 $consoles = @{}
 $end = [DateTime]::UtcNow.AddMinutes(6)
 while (-not $app.HasExited -and [DateTime]::UtcNow -lt $end) {

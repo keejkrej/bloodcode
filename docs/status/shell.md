@@ -69,7 +69,8 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 - `notify.blood` decides what is worth a notification. The Mac has none yet.
 - `secrets_win.c` keeps sessions in `native-client-sessions.sealed`, sealed with the user's Data Protection key.
   `secrets_win_check.c` checks it.
-- Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen.
+- Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen: the
+  toolkit's own `screenshot` writes nothing for a real window on Windows, only for a render without one.
 
 `tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
 
