@@ -42,7 +42,24 @@ function pass(socket, number, first) {
   socket.pipe(other);
   other.pipe(socket);
 }
-const edge = tls.createServer({ key: fs.readFileSync(file("edge.key")), cert: fs.readFileSync(file("edge.pem")) }, (s) => pass(s, port));
+// Expire the first sign-out at the loopback TLS boundary. The original signed
+// token still has to renew at the real relay and the renewed grant must be revoked.
+let expiredSignOut = false, renewedAfterExpiry = false, retriedSignOut = false;
+const edge = tls.createServer({ key: fs.readFileSync(file("edge.key")), cert: fs.readFileSync(file("edge.pem")) }, (s) => {
+  s.on("error", () => {}).once("data", (chunk) => {
+    const start = chunk.subarray(0, 40).toString("ascii");
+    if (start.startsWith("POST /-relay/app/sign-out ")) {
+      if (!expiredSignOut) {
+        expiredSignOut = true;
+        const body = '{"error":"expired"}';
+        s.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Length: ' + body.length + '\r\n\r\n' + body);
+        return;
+      }
+      retriedSignOut = renewedAfterExpiry;
+    } else if (expiredSignOut && start.startsWith("POST /-relay/app/token ")) renewedAfterExpiry = true;
+    pass(s, port, chunk);
+  });
+});
 await new Promise((ok) => edge.listen(0, local, ok));
 // Only stand.mjs's local browser prepares the owner account over a plaintext socket.
 const door = net.createServer((s) => s.on("error", () => {}).once("data", (d) => pass(s, d[0] === 0x16 ? edge.address().port : port, d)));
@@ -156,6 +173,7 @@ async function app(mode) {
 }
 await app("untrusted");
 await app("feed");
+check("sign-out renewed an expired token and retried before closing", retriedSignOut);
 check("the stand-in signed both app sign-ins", service.tokens >= 2);
 check("the separate T3 homes stayed empty", fleet.every(({ env }) => !fs.readdirSync(env.T3CODE_HOME).length));
 await finish();

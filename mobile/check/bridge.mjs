@@ -75,7 +75,7 @@ const commands = {
   save: (o) => { saved = o.text; },
   calm() {}, copy() {}, url() {}, watch() {}, drop() {},
   signin() { signIn = true; },
-  signout() { signIn = false; vault.clear(); kept.clear(); },
+  signout() { signIn = false; vault.clear(); kept.clear(); return tell(ACCOUNT, 0); },
   threads: (o) => { kept.set(o.id, o.text); },
   recall: (o) => tell(ANSWERED, o.n, kept.get(o.id) ?? ""),
   notify: (o) => { notices.set(o.thread, o); said.push(o); },

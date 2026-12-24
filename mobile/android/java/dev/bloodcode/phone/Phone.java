@@ -63,12 +63,22 @@ public final class Phone extends Application {
 
     private String state() { return "state " + origin; }
     private String visit() { return "browser " + origin; }
-    private boolean remembered() { return !origin.isEmpty() && origin.equals(prefs.getString("origin", "")); }
+    private boolean remembered() {
+        return Logout.remembered(origin, prefs.getString("origin", ""), prefs.getString(Logout.MARKER, null));
+    }
 
     private void restore() {
         Photos.clear(this);
         try {
             Relay relay = new Relay(origin, vault, Json::read);
+            String ending = prefs.getString(Logout.MARKER, null);
+            if (ending != null) {
+                main.post(() -> {
+                    openApp(null);
+                    finishSignOut(relay, origin.equals(ending));
+                });
+                return;
+            }
             if (remembered() && relay.restored()) {
                 vault.publicKey();
                 String saved = vault.get(state());
@@ -86,12 +96,16 @@ public final class Phone extends Application {
         main.post(() -> loaded(null, null, null));
     }
 
-    private void loaded(Relay relay, String saved, Login login) {
+    private void openApp(String saved) {
         long now = System.currentTimeMillis();
         app = Native.open(utf8(saved == null ? "{}" : saved), TimeZone.getDefault().getOffset(now) / 60000, now);
-        pending = login;
         if (window == null) signal(Native.HIDDEN, 1);
         else window.bind(app);
+    }
+
+    private void loaded(Relay relay, String saved, Login login) {
+        openApp(saved);
+        pending = login;
         if (relay != null) signedIn(relay);
         else {
             boolean ended = remembered();
@@ -227,6 +241,8 @@ public final class Phone extends Application {
         account(1, "");
         storage.execute(() -> {
             try {
+                if (prefs.contains(Logout.MARKER) && (!vault.forgetAll() || !prefs.edit().clear().commit()))
+                    throw new IOException("Sign-out is incomplete.");
                 vault.prepare();
                 Login login = Login.begin(System.currentTimeMillis());
                 String page = login.page(origin, vault);
@@ -309,31 +325,42 @@ public final class Phone extends Application {
     private void signOut(boolean explicit) {
         Connections old = connections;
         if (old == null) return;
-        long ending = ++generation;
         connections = null;
         old.retire();
-        prefs.edit().clear().apply();
+        finishSignOut(old.relay, explicit);
+    }
+
+    private void finishSignOut(Relay relay, boolean explicit) {
+        long ending = ++generation;
+        preparing = true;
         pending = null;
         incoming = null;
+        account(3, "");
         updatesOff("");
         discardPicker();
-        account(0, explicit ? "" : "The relay ended this session. Please sign in again.");
         storage.execute(() -> {
-            // Revoke with the in-memory token and its original key only. Even on a timeout,
-            // erase both Keystore entries before preparing another browser sign-in.
-            vault.clearTexts();
-            Photos.clear(this);
             Net net = new Net();
             Runnable timeout = () -> workers.execute(net.cancel());
             main.postDelayed(timeout, 8000);
             try {
-                if (explicit && !old.relay.revoke(net)) main.post(() -> {
-                    if (generation == ending) account(0, "Signed out here. The relay could not be reached to end the remote session.");
+                String outcome = Logout.run(new Logout.Local() {
+                    public boolean mark(String value) {
+                        return prefs.edit().clear().putString(Logout.MARKER, value).commit();
+                    }
+                    public boolean erase() {
+                        Photos.clear(Phone.this);
+                        return vault.forgetAll();
+                    }
+                    public boolean finish() { return prefs.edit().clear().commit(); }
+                }, relay, explicit, net);
+                main.post(() -> {
+                    if (generation != ending) return;
+                    preparing = false;
+                    account(0, outcome);
                 });
             } finally {
                 main.removeCallbacks(timeout);
                 net.close();
-                vault.forgetAll();
             }
         });
     }

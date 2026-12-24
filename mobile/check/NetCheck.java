@@ -137,6 +137,16 @@ final class NetCheck {
         throw new AssertionError("missing " + what);
     }
 
+    private static final class Local implements Logout.Local {
+        final Keys keys;
+        String marker;
+        boolean write = true, canDelete = true;
+        Local(Keys keys) { this.keys = keys; }
+        public boolean mark(String origin) { if (write) marker = origin; return write; }
+        public boolean erase() { if (canDelete) keys.saved.clear(); return canDelete; }
+        public boolean finish() { marker = null; return true; }
+    }
+
     private static void noticeQueue() {
         NoticeQueue queue = new NoticeQueue();
         NoticeQueue.Action tap = new NoticeQueue.Action("a", "m/tap", null, 0);
@@ -258,9 +268,26 @@ final class NetCheck {
         check("a late browser exchange cannot sign back in after logout", other.saved.isEmpty() && !expired.restored());
         resumed.retire();
         refused("a retired account cannot use the saved session", () -> resumed.list(n, ""));
-        check("explicit sign-out revokes the relay session", resumed.revoke(n));
+        // The app died immediately after persisting the marker. Only revocation,
+        // never the normal session or machine routes, may resume on the next launch.
+        Local device = new Local(keys);
+        device.mark(origin);
+        check("interrupted sign-out blocks restoration even with an old origin",
+            Logout.remembered(origin, origin, null) && !Logout.remembered(origin, origin, device.marker));
+        Relay restarted = new Relay(origin, keys, NetCheck::read);
+        String result = Logout.run(device, restarted, origin.equals(device.marker), n);
+        check("restarted sign-out revokes the original grant and erases saved credentials",
+            result.isEmpty() && device.marker == null && keys.saved.isEmpty() && !restarted.restored());
         try { relay.list(n, ""); throw new AssertionError("old token accepted"); }
         catch (Relay.SignedOut expected) { check("a second instance sees revocation", true); }
+        device.write = false;
+        keys.keep(account, old);
+        check("a failed marker write erases the token immediately without claiming remote success",
+            Logout.REMOTE_ERROR.equals(Logout.run(device, new Relay(origin, keys, NetCheck::read), true, n)) && keys.saved.isEmpty());
+        device.write = true;
+        device.canDelete = false;
+        check("incomplete local erasure keeps the sign-out marker and reports a failure",
+            Logout.LOCAL_ERROR.equals(Logout.run(device, new Relay(origin, keys, NetCheck::read), false, n)) && device.marker != null);
         n.close();
     }
 }
