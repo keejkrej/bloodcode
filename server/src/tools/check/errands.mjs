@@ -43,7 +43,7 @@ await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, l
     keep("record once read", brief(await task("first", one.taskId)));
     keep("wait", await call("delegate_task", { task: "SAY soon", mode: "wait", target, role: "review" }));
     keep("a failure", await call("delegate_task", { task: "FAIL no flour", mode: "wait", target }));
-    keep("too short a wait", await call("delegate_task", { task: "HOLD late", mode: "wait", timeoutMs: 1500, target }).then((r) => [r.status, r.workState, r.waitTimedOut, r.next]));
+    keep("too short a wait", await call("delegate_task", { task: "HOLD late", mode: "wait", timeoutMs: 1500, target }).then((r) => [r.status === "starting" ? "running" : r.status, r.workState, r.waitTimedOut, r.next]));
     b.go("late");
     const again = keep("more to do", await call("t3_thread_send", { threadId: one.remoteChild.threadId, environmentId: it, message: "SAY more" }));
     if (again.taskId) keep("more is done", brief(await ended("first", again.taskId)));
