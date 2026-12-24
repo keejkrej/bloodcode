@@ -209,6 +209,9 @@ await launch("unmade", tree({ branch: "unmade" }), { text: null });
 found["unmade-again"] = found["unmade"];
 await launch("failed", tree({ branch: "failed" }));
 found["failed-again"] = found["failed"];
+// Compare the raw statuses and events below, including queueHeld. The official
+// retry also releases waiting work. Bloodcode retries only the selected setup
+// and keeps each paused message for an explicit, reviewed queue command.
 const retried = await client.call("orchestration.dispatchCommand", { type: "prepared-run.retry", commandId: "again", threadId: "failed", runId: "run:thread:failed:ordinal:1" });
 await wait(4000);
 const after = await project("failed");
@@ -245,6 +248,7 @@ for (const id of ["cut-worktree", "cut-script", "cut-empty"]) {
   const p = await project(id);
   found[id] = { runs: p.runs, items: p.turnItems, thread: p.thread, trees: trees(), branches: branches(), receipts: rows("SELECT command_id, status, error FROM orchestration_command_receipts WHERE aggregate_id = ? ORDER BY rowid", id) };
 }
+// Keep the same visible comparison for a worktree interrupted by restart.
 const retried = await client.call("orchestration.dispatchCommand", { type: "prepared-run.retry", commandId: "again", threadId: "cut-worktree", runId: "run:thread:cut-worktree:ordinal:1" });
 await wait(4000);
 const p = await project("cut-worktree");
