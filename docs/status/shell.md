@@ -48,6 +48,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - Which threads have an open terminal drawer, and its height, is in our `userdata/bloodcode-shell.json`.
 - `snooze.blood` has the snooze times, taken from the `snoozePresets` setting, and the labels.
   `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
+- `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
+  the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `t3code://` links, which screens exist, dropped files and small pictures.

@@ -33,8 +33,10 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 ## Works
 
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
-are in `web/steps_family.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull requests in
-`web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md). Steps may export `prepare({ root, home, agent })`,
+are in `web/steps_family.mjs` and `web/steps_agents.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull
+requests in `web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks in
+`web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). Each run has a home of its own, so all of
+them can run at once on different ports. Steps may export `prepare({ root, home, agent })`,
 which gives the server its folder, environment and settings.
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
