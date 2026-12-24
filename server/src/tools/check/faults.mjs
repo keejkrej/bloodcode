@@ -14,7 +14,8 @@ if (!binary) throw new Error("usage: node faults.mjs T3 [PORT] [liar|failure]");
 const settings = { defaultModelSelection: { instanceId: "codex", model: "gpt-6-luna" } };
 const near = await openLab(binary, port, { settings });
 const there = `http://127.0.0.1:${+port + 1}`;
-const task = (id) => near.read("near").then((p) => p.subagents.find((s) => s.id === id));
+let caller = "near";
+const task = (id) => near.read(caller).then((p) => p.subagents.find((s) => s.id === id));
 const ended = (id, ms = 20_000) => until(async () => { const t = await task(id); return t?.result !== undefined && t?.result !== null && t; }, ms);
 
 /** Speaks enough of a T3 Code server to be linked. `tools` answers the calls. */
@@ -106,16 +107,19 @@ async function lies() {
 async function failure() {
   const far = await openLab(binary, String(+port + 1), { settings });
   const environmentId = (await far.describe()).environmentId;
+  const secrets = join(near.home, "userdata", "secrets");
+  const keys = () => readdirSync(secrets).filter((f) => f.startsWith("peer-link-"));
+  const others = keys();
   await near.must("peerLinks.link", { url: there, access: "full-access", pairingCode: await linkCode(there, far.server.token, "full-access") });
-  const agent = await near.agent("near");
+  caller = "near again";
+  const agent = await near.agent(caller);
   const db = new DatabaseSync(["statev2.sqlite", "state.sqlite"].map((n) => join(far.home, "userdata", n)).find((f) => existsSync(f)));
   db.exec("PRAGMA busy_timeout = 8000");
-  const secrets = join(near.home, "userdata", "secrets");
-  const key = readFileSync(join(secrets, readdirSync(secrets).find((f) => f.startsWith("peer-link-"))), "utf8").trim();
+  const key = readFileSync(join(secrets, keys().find((f) => !others.includes(f))), "utf8").trim();
   const status = async (path, init = {}) => { const r = await fetch(`${there}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" } }); await r.body?.cancel(); return r.status; };
   try {
     const { taskId } = await agent.call("delegate_task", { task: "HOLD go", title: "Far", mode: "async", target: { environmentId, projectId: "p", providerInstanceId: "codex", model: "gpt-6-luna" } });
-    await near.settled("near", (p) => p.subagents.find((s) => s.id === taskId)?.status === "running");
+    await near.settled(caller, (p) => p.subagents.find((s) => s.id === taskId)?.status === "running");
     const thread = (await task(taskId)).remoteChild.threadId;
     // The link is due for its daily renewal, which cannot be written.
     db.prepare("UPDATE auth_sessions SET expires_at = ? WHERE subject = 'mcp-client' AND revoked_at IS NULL").run(new Date(Date.now() + 27 * 86400e3).toISOString());

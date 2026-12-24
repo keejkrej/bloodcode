@@ -1,7 +1,9 @@
 // Tries a built `t3` on the machine it is meant for. Start it with check.sh, or check.ps1 on Windows,
 // which find Node.
 //
-//   check.sh T3_BINARY [PORT]
+//   check.sh T3_BINARY [PORT] [--without-service]
+//
+// `--without-service` runs no `t3 service` command and no launcher, for a machine whose user has not agreed to these.
 //
 // It can run beside a T3 Code that is in use. It:
 //   - keeps everything in one new temporary folder, the home folder and the T3 home included, and
@@ -28,8 +30,12 @@ const linux = process.platform === "linux";
 const USUAL = 3773;
 const refuse = (why) => { console.error(`check: ${why}`); process.exit(2); };
 
-const [given, wanted] = process.argv.slice(2);
-if (!given) refuse(`usage: ${windows ? "check.ps1" : "check.sh"} T3_BINARY [PORT]`);
+const WITHOUT = "--without-service";
+const words = process.argv.slice(2);
+const [given, wanted] = words.filter((word) => word !== WITHOUT);
+const strange = words.find((word) => word.startsWith("-") && word !== WITHOUT);
+if (!given || strange) refuse(`usage: ${windows ? "check.ps1" : "check.sh"} T3_BINARY [PORT] [${WITHOUT}]`);
+const services = !words.includes(WITHOUT);
 if (process.getuid?.() === 0) refuse("run this as an ordinary user, not as root");
 if (!fs.existsSync(given)) refuse(`there is no ${given}`);
 const binary = fs.realpathSync(given);
@@ -259,13 +265,14 @@ for (const { how, code, out } of await Promise.all([workspace("TERM", port + 1),
   console.log((code === 0 ? out.split("\n").filter((l) => /^all passed/.test(l)).join("\n") : out).replace(/^/gm, "       "));
 }
 
-if (linux) await service();
-if (windows) {
+if (!services) console.log("     the service was left out");
+if (linux && services) await service();
+if (windows && services) {
   // The name of a check's task for a home that is not a check's: it stops before it asks the Task Scheduler.
   const asked = spawnSync(binary, ["service", "install", "--base-dir", path.join(root, "service home")], { ...hidden, timeout: 60000, env: { ...process.env, T3CODE_CHECK_TASK: "0123456789ab" } });
   check("a service under a check's name is refused outside a check", asked.status === 1 && asked.stderr.includes("is not a check's"), asked.stderr || asked.stdout);
 }
-if (!linux) {
+if (!linux && services) {
   const tried = spawnSync(process.execPath, [path.join(here, "service-check.mjs"), binary, String(port + 1)], { ...hidden, timeout: 180000 });
   check("service-check", tried.status === 0);
   console.log((tried.status === 0 ? tried.stdout.split("\n").at(-2) : tried.stdout + tried.stderr).replace(/^/gm, "       "));

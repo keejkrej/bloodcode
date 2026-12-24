@@ -126,7 +126,7 @@ fn passed_on(data: str, input: t3.orch.J) -> Option<str> {
 /// Follows a thread there until the client leaves (`stop`) or the stream ends, which is always a
 /// failure: the client then asks again.
 fn Peers.relay_stream(p: Peers, out: std.sync.Sink<t3.core.Frame>, to: t3.core.Target, input: t3.orch.J, stop: std.tasks.CancelSource) -> Unread
-    needs { sqlite.Raw, httpd.Client, httpd.Tls, httpd.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.tasks.Tasks }
+    needs { sqlite.Raw, httpd.Client, httpd.HostLookup, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let r = p.readable(input.str_or("environmentId", "")) catch { Unread { reason, label, message } => return Unread { reason, label, message } }
     let label = r.link.label.clone()
@@ -134,19 +134,31 @@ fn Peers.relay_stream(p: Peers, out: std.sync.Sink<t3.core.Frame>, to: t3.core.T
     if input.str_at("ifSnapshotMatches") is .Some(hash) { more.push(("ifSnapshotMatches", hash)) }
     for (key, name) in [("acceptCompactTurnItems", "compactTurnItems"), ("acceptDedupedBodies", "dedupeBodies"), ("acceptTextDeltas", "textDeltas"), ("acceptCompactItemBodies", "compactItemBodies")] { if input.is_true(key) { more.push((name.clone(), "1")) } }
     let ms = patience(r.url).to_u64()
-    let opened: Option<httpd.HttpStream> = try {
-        let ask = httpd.ClientRequest.get(thread_url(r, "stream", input, more)).with_timeout(httpd.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: 0, idle_ms: SILENT_MS }).with_bearer(r.token)?.with_header("accept", "text/event-stream")?
-        .Some(httpd.HttpStream.open_with_cancel(ask, STREAM_NET, stop.token())?)
+    let asked: Option<httpd.ClientRequest> = try {
+        .Some( httpd.ClientRequest.get(thread_url(r, "stream", input, more)).with_timeout(httpd.ClientTimeout { connect_ms: ms, headers_ms: ms, total_ms: 0, idle_ms: SILENT_MS }).with_bearer(r.token)?.with_header("accept", "text/event-stream")?)
     } catch { _ => .None }
-    let stream = match move opened { .Some(s) => move s, .None => return no_answer(label) }
-    defer httpd.HttpStream.close(move stream)
-    let status = stream.status()
+    let wish = asked ?? return no_answer(label)
+    if wish.url.starts_with("https://") {
+        let stream = match move t3.connect.open_stream(p.road, wish, stop.token()) { .Some(s) => move s, .None => return no_answer(label) }
+        defer t3.connect.CurlStream.close(move stream)
+        return p.pass_on(out, to, input, r, stream.status, stream.header("t3-link-expires-at"), || -> Option<Vec<u8>> { stream.next(stop.token()) })
+    }
+    provide { httpd.TlsNone } {
+        let opened: Result<httpd.HttpStream, httpd.ClientError> = try httpd.HttpStream.open_with_cancel(wish, STREAM_NET, stop.token())
+        let stream = match move opened { .Ok(s) => move s, .Err(_) => return no_answer(label) }
+        defer httpd.HttpStream.close(move stream)
+        p.pass_on(out, to, input, r, stream.status(), stream.header("t3-link-expires-at"), || -> Option<Vec<u8>> { try { stream.next_chunk_with_cancel(stop.token())? } catch { _ => .None } })
+    }
+}
+
+/// Passes on what `next` gives until it gives no more, and says how that ended.
+fn Peers.pass_on(p: Peers, out: std.sync.Sink<t3.core.Frame>, to: t3.core.Target, input: t3.orch.J, r: Ready, status: u16, until: Option<str>, next: || -> Option<Vec<u8>>) -> Unread needs { sqlite.Raw, std.sys.Clock } {
+    let label = r.link.label.clone()
     let refused: str = ""
-    if status == 200 { p.read_went(r, .None, stream.header("t3-link-expires-at")) }
+    if status == 200 { p.read_went(r, .None, until) }
     let lines = Lines {}
     loop {
-        let chunk: Option<Vec<u8>> = try { stream.next_chunk_with_cancel(stop.token())? } catch { _ => .None }
-        let bytes = chunk ?? break
+        let bytes = next() ?? break
         if status != 200 { refused.push(lossy(bytes)); if refused.len() > 65_536 { break }; continue }
         let items: Vec<str> = []
         let arrived = lines.take(bytes) ?? break
@@ -161,12 +173,12 @@ fn Peers.relay_stream(p: Peers, out: std.sync.Sink<t3.core.Frame>, to: t3.core.T
 
 /// Runs the next stream that was given.
 fn relay_task(p: Peers, out: std.sync.Sink<t3.core.Frame>, over: std.sync.Sink<Relayed>, given: std.sync.Channel<Given>)
-    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, httpd.HostLookup, std.tasks.Tasks }
+    needs { sqlite.Raw, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, httpd.HostLookup, std.tasks.Tasks }
 {
     let next: Option<Given> = try given.recv()
     let mine = match move next { .Some(g) => g, .None => return }
     let Given { to, input, stop } = move mine
-    let why = provide { t3.connect.Roots(p.roots) } { provide { httpd.ClientFetch(PEER_NET), httpd.tls.Live } { p.relay_stream(out, to, input, stop) } }
+    let why = provide { std.sys.TlsRoots.Live, httpd.ClientFetch(PEER_NET), t3.connect.CurlForHttps(p.road) } { p.relay_stream(out, to, input, stop) }
     if !stop.is_cancelled() { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request, why.text()) }) }
     std.tasks.CancelSource.close(move stop)
     let _ = over.send(.Over(to))
@@ -176,7 +188,7 @@ fn drop_given(move g: Given) { let Given { stop, .. } = move g; std.tasks.Cancel
 
 /// Runs every stream until it is told to stop.
 pub fn run_relays(p: Peers, mail: std.sync.Channel<Relayed>, out: std.sync.Sink<t3.core.Frame>)
-    needs { sqlite.Raw, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, httpd.HostLookup, std.tasks.Tasks }
+    needs { sqlite.Raw, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, httpd.HostLookup, std.tasks.Tasks }
 {
     let over = mail.sink()
     defer std.sync.Sink.release(move over)

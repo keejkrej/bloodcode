@@ -55,8 +55,9 @@ the key allows and can take it back. Two machines that use each other have two l
   contact, last error) and the key itself in the secret `peer-link-<32 hex digits>`. The row only
   names the secret. Linking the same machine again replaces both and revokes the old key.
 - **On the called machine**: an ordinary client session (`mcp-client`, a bearer token) for the client
-  `t3code-peer-link`. It lasts 30 days and is renewed while it is used. It opens `/mcp` and
-  `/api/links/*` and nothing else: no WebSocket, no files, no settings page.
+  `t3code-peer-link`. It lasts 30 days and is renewed while it is used. It opens `/mcp`,
+  the thread readings under `/api/links/thread` and `POST /api/peer-link/client-pairing`, and nothing else:
+  no WebSocket, no files, no settings page.
 - **How the key is made**: the user creates a pairing code on the called machine that is meant for a
   link and carries the access. The calling machine registers at `/oauth/mcp/register`, trades the code
   at `/oauth/mcp/decision` and fetches the key at `/oauth/mcp/token` (PKCE, once, within 60 seconds).
@@ -78,7 +79,8 @@ schedules, and may not use this machine's own links to travel on.
 Addresses come from the user with the pairing code, or from T3 Connect's list of the user's machines.
 Allowed are `https`, and `http` only to loopback and Tailscale addresses. Before the key is sent, the
 address must answer `/.well-known/t3/environment` with the id the link was made for; redirects are not
-followed. Several addresses are tried side by side. T3 Connect is only one more `https` address: the
+followed. Several addresses are tried side by side. `https` goes through the system's `curl`, as all of this
+server's encryption does (see `connect.md`); without `curl` such an address does not answer. T3 Connect is only one more `https` address: the
 relay forwards the same `/mcp`, and the key is still the link's own.
 
 Both sides must say `peerLinks`, `mcpModeLimitHeader` and `linkFence` in their description, otherwise
@@ -89,6 +91,9 @@ the official server refuses to link. A server may only say so once it really enf
 - A call fails with a sentence that names the machine. Nothing is queued for later.
 - A key that was revoked or has run out is refused with 401. The link then counts as expired until the
   user links again.
+- When the machine that is called cannot check the key, because its disk is full or its database busy, ours
+  answers 503. A caller takes that for a machine that is away and asks again. The official server answers
+  401 there too, and work given to it then ends as failed.
 - MCP sessions are lost when the other side restarts. A 404 opens a new one and the call is sent again,
   once.
 - Work given to a linked machine is an ordinary thread there, so it goes on while this side is away.
@@ -108,6 +113,40 @@ conversation goes along (at most 2,000 messages and 4 MB of text). The thread's 
 link's access. What is asked and how far it got is stored before each step, so a restart goes on from
 there and the same thread is never made twice.
 
+### Files that a linked machine sent
+
+A folder can name programs: Git hooks and filters, Claude Code's `.claude/settings.json` and `.mcp.json`,
+Codex's `.codex/config.toml`. A link below full access may bring files here, by moving a thread or by
+starting one on a branch, but must not start programs with them. So in such a folder:
+
+- Claude gets `--setting-sources user`, and Codex is told that the project is untrusted. The person's own
+  settings still count; the folder's settings, its project skills and Claude's `CLAUDE.md` there do not. The
+  thread says so in one line.
+- This server's own Git calls run no hook and no configured filter there, so files of Git LFS stay pointers.
+- The rule belongs to the folder: it holds after a restart, for another link's message, and for a thread of
+  yours that you start in it. It ends when you give the thread that came over the link full access.
+- An agent whose launch arguments name a file by a relative path is not started there, and says why.
+
+The server's own Git calls (checkpoints, status, diffs, making and removing worktrees for agents) run no
+hooks anywhere. Hooks run for what you ask for yourself: commit, push, pull, switching a branch, a
+worktree for your own thread.
+
+**Still open:**
+
+- A link with full access is not limited by this: it may start programs here anyway. If the agent that asks
+  over such a link is itself below full access, hooks are off while its worktree is made, but filters run.
+- Hooks named in your own Git settings (`hook.<name>.command`) still run in your own checkouts.
+- When you push or pull in a sent folder yourself, a relative path in your `core.sshCommand` or credential
+  helper would be looked up there.
+- What the agent itself runs is governed by its mode, as always. A link may also move a branch forward by
+  fetching, as in the official server.
+
+### A linked machine that lies
+
+An answer from there is at most 16 MB. For one result at most 500 pages of a thread and 100 pieces of its
+text (2 million characters) are read, in at most two minutes, and only while each answer gets further.
+Cancelling the task or removing the link stops that at once. A list of projects ends after 100 pages.
+
 ## Links between machines: what is built
 
 Each check runs the same scenario on four pairs of fresh servers on loopback (ours to ours, ours to the
@@ -122,6 +161,9 @@ pair. The agents are stand-ins.
 | `environmentId` on the thread, project and schedule tools | `peers.mjs` |
 | Delegating to a linked machine: result, failure, questions, cancel, follow-up, restarts, a lost link | `errands.mjs` |
 | Moving a thread there and back (`t3_thread_handoff`, and the app's own calls) | `moves.mjs`, also with answers lost on the way and restarts in the middle |
+| Sent files start no program: both agents, hooks, filters, a restart, another thread there | `sent.mjs`, and `blood test server/src/vcs` |
+| A machine that lies without end, and one that fails for a moment | `faults.mjs` |
+| Addresses by `https`: certificates, IPv6, long and binary requests, a thread as it goes on | `https.mjs`, with a TLS proxy and a certificate made for it |
 | Reading a thread over a link as it goes on, and pairing an app with a linked machine | `reads.mjs` |
 
 **Where the secrets are.** The calling side keeps its key only in T3's secret store
@@ -189,6 +231,7 @@ node pulls.mjs T3 [4481]            # pull requests and issues, on a stand-in Gi
 node browser.mjs T3 [4501]          # the browser tools, with a stand-in app
 node links.mjs T3 [4491]            # what a linked machine may do here
 node peers.mjs T3; node cards.mjs T3; node errands.mjs T3; node reads.mjs T3    # pairs of servers
+node sent.mjs T3; node faults.mjs T3; node https.mjs T3    # ours only: sent files, a machine that lies or fails, https
 node moves.mjs T3 PORT whole        # moving threads; then the same with `broken`
 node window.mjs T3 APP [4521]       # the same with the real app, in a hidden window (Mac)
 node tools/agent-check.mjs T3 PORT claude tools    # from the top folder: one real turn

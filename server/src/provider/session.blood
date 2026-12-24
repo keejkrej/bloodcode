@@ -195,7 +195,7 @@ fn work(host: Host, thread: str) needs { std.sys.Process, std.sys.Clock, std.sys
         let (commands, closing) = take(host, thread)
         for c in commands {
             match c {
-                .StartTurn(t) => queue.push(t.clone())
+                .StartTurn(t) => if t.steer.is_empty() || awaits(queue, t.run_id) { queue.push(t.clone()) } else { decline(host, t) }
                 .Respond { .. } => {}
                 .Rename { title, .. } => retitle(mut queue, title)
                 // Nothing runs, so what was asked before this just never starts.
@@ -207,6 +207,8 @@ fn work(host: Host, thread: str) needs { std.sys.Process, std.sys.Clock, std.sys
             if retire(host, thread) { return }
             continue
         }
+        // Its run ended before it could join.
+        if !turn.steer.is_empty() { decline(host, turn); continue }
         match plan_launch(host, turn) {
             .Err(why) => refuse(host, turn, why)
             .Ok((driver, launch)) => {
@@ -241,7 +243,18 @@ fn cancel_all(host: Host, mut queue: Vec<t3.core.StartTurn>) {
     queue.clear()
 }
 
+/// Whether the run still waits here to be started.
+fn awaits(queue: Vec<t3.core.StartTurn>, run: str) -> bool { queue.any({ t => t.run_id == run && t.steer.is_empty() }) }
+
+/// Gives back a message whose run is over. Worked on now, its answer would belong to no run.
+fn decline(host: Host, t: t3.core.StartTurn) {
+    let out = Out.new()
+    out.decline(t.steer)
+    deliver(host, t.thread_id, t.run_id, mut out)
+}
+
 fn cancel(host: Host, t: t3.core.StartTurn) {
+    if !t.steer.is_empty() { return decline(host, t) }
     let out = Out.new()
     out.emit(.TurnInterrupted)
     deliver(host, t.thread_id, t.run_id, mut out)
@@ -352,8 +365,9 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
             guard_add(host.guard, pid)
             let run = drive(host, thread, mut m, launch, first, mut queue, mut child)
             // End of file lets the provider stop its own commands; the group kill covers what it leaves.
-            child.close_stdin()
-            let ended = (try child.wait_within(3_000_000_000)).ok() ?? .None
+            // A Claude with an unread message would use the time to work on that.
+            if !m.claude.abandoned { child.close_stdin() }
+            let ended = (try child.wait_within(if m.claude.abandoned { 0 } else { 3_000_000_000 })).ok() ?? .None
             child.abort()
             guard_drop(host.guard, pid)
             m_unequip(host, thread, mut m)
@@ -398,7 +412,8 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         if commands.len() > 0 { idle.stir(out.ms) }
         for c in commands {
             match c {
-                .StartTurn(t) => if !stopped && m_busy(m) && m_run(m) == t.run_id { m_start(host, mut m, t, mut out) } else { queue.push(t.clone()) }
+                .StartTurn(t) => if !stopped && m_busy(m) && m_run(m) == t.run_id { m_start(host, mut m, t, mut out) }
+                    else if t.steer.is_empty() || awaits(queue, t.run_id) { queue.push(t.clone()) } else { decline(host, t) }
                 .Interrupt { .. } => {
                     cancel_all(host, mut queue)
                     m_interrupt(mut m, mut out)
@@ -426,6 +441,11 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             return run
         }
         if m.is_codex { if m.codex.unusable() { return run } } else if m.claude.unusable() { return run }
+        if m.claude.abandoned {
+            m_left(mut m, mut out)
+            deliver(host, thread, run, mut out)
+            return run
+        }
         if !m_busy(m) && queue.len() > 0 {
             // A running process holds the whole conversation, so going back takes a new one.
             if queue[0].resume_at.is_some() || queue[0].fork || !m.holds(queue[0]) || !fits(host, launch, queue[0]) || is_replaced(program) {
@@ -438,6 +458,12 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
                 if host.tools is .Some(box) { box.touch(thread, std.sys.Clock.wall().ns / 1_000_000) }
                 m_start(host, mut m, t, mut out)
             }
+        }
+        // Messages that came for a run while it waited join it now.
+        let i: u64 = 0
+        while i < queue.len() {
+            if queue[i].steer.is_empty() || awaits(queue, queue[i].run_id) { i += 1; continue }
+            if (try queue.remove(i)).ok() is .Some(t) { if m_busy(m) && m_run(m) == t.run_id { m_start(host, mut m, t, mut out) } else { decline(host, t) } }
         }
         // 2. What the provider needs to hear.
         for s in out.send {
@@ -467,7 +493,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         let at: u64 = 0
         loop {
             let end = std.bytes.find_byte(inbox.view_of(), std.num.max(at, scanned), inbox.len(), '\n')
-            if end >= inbox.len() { break }
+            if end >= inbox.len() || m.claude.abandoned { break }
             if (try inbox.to_str_range(at, end)).ok() is .Some(line) {
                 if m.claude.tails.len() > 0 && ends_command(line) { read_tails(mut m.claude.tails, root, true, mut out) }
                 if m.is_codex && !m.codex.outdated && line.contains("\"turn/completed\"") { m.codex.outdated = is_replaced(program) }
@@ -477,7 +503,10 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         }
         drop_front(mut inbox, at)
         scanned = inbox.len()
-        if m.is_codex { m.codex.tick(mut out) } else if m.claude.tails.len() > 0 { read_tails(mut m.claude.tails, root, false, mut out) }
+        if m.is_codex { m.codex.tick(mut out) } else {
+            m.claude.tick(mut out)
+            if m.claude.tails.len() > 0 { read_tails(mut m.claude.tails, root, false, mut out) }
+        }
         if m.is_codex && !looked && m.codex.is_ready() {
             looked = true
             program = watch_program(child.pid())
