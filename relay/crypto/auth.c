@@ -5,6 +5,7 @@
 #else
 #define OPENSSL_API_COMPAT 30000
 #define OPENSSL_NO_DEPRECATED
+#define OPENSSL_NO_FILENAMES
 #include <openssl/bn.h>
 #include <openssl/core_names.h>
 #include <openssl/crypto.h>
