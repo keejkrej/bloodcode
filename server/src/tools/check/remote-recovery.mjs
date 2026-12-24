@@ -23,6 +23,8 @@ const loseReply = new Set();
 const holdReply = new Set();
 const malformedReply = new Set();
 let refuseGreeting = false;
+let stallGreeting = false;
+let replyError;
 let unfiltered;
 const count = (name) => calls.filter((c) => c.name === name).length;
 const last = (name) => calls.findLast((c) => c.name === name);
@@ -34,6 +36,10 @@ const proxy = createServer((incoming, outgoing) => {
     const body = Buffer.concat(chunks);
     const rpc = incoming.url === "/mcp" && JSON.parse(body);
     if (refuseGreeting && rpc?.method === "initialize") return outgoing.writeHead(503).end();
+    if (stallGreeting && rpc?.method === "initialize") {
+      stallGreeting = false;
+      return;
+    }
     const call = rpc?.params;
     const name = call?.name;
     if (name) calls.push(call);
@@ -48,6 +54,15 @@ const proxy = createServer((incoming, outgoing) => {
       }));
     }
     const forward = request(there + incoming.url, { method: incoming.method, headers: incoming.headers }, (reply) => {
+      if (name === launch && replyError) {
+        const text = JSON.stringify({ _tag: "OrchestratorMcpFailure", code: replyError, message: "Failed to read the committed launch." });
+        replyError = undefined;
+        reply.resume();
+        reply.on("end", () => outgoing.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+          jsonrpc: "2.0", id: rpc.id, result: { isError: true, content: [{ type: "text", text }] },
+        })));
+        return;
+      }
       if (malformedReply.delete(name)) {
         reply.resume();
         reply.on("end", () => outgoing.writeHead(200, { "content-type": "application/json" }).end('{"jsonrpc":"2.0","id":1,"result":'));
@@ -92,6 +107,11 @@ async function notSent(target) {
   const tasks = (await near.read("greeting")).subagents;
   required("a failed handshake releases the reservation without launching or owing a stop",
     result.failed && !count(launch) && tasks.length === 1 && tasks[0].status === "failed" && tasks[0].remoteLaunch?.stoppedThere === true);
+  stallGreeting = true;
+  const timed = await within(agent.call("delegate_task", { task: "SAY never dispatched", target, mode: "wait", timeoutMs: 400 }));
+  const after = (await near.read("greeting")).subagents;
+  required("a deadline inside initialization closes the unsent intent and cannot launch later",
+    !stallGreeting && timed?.failed && !count(launch) && after.length === 2 && after.every((t) => t.status === "failed" && t.remoteLaunch?.stoppedThere === true));
 }
 
 async function recovered(target) {
@@ -146,6 +166,63 @@ async function delayedReply(target) {
   far.go("delayed");
   const done = await finished("delay", both[0].taskId);
   required("a wait that expired during launch still delivers one result", done?.result === "delayed answer" && done.completionWake === "always" && count(launch) === before + 1);
+}
+
+async function postCommitError(target) {
+  const agent = await near.agent("post-commit");
+  for (const code of ["orchestration_error", "thread_not_found"]) {
+    const before = count(launch);
+    replyError = code;
+    const result = await agent.call("delegate_task", { task: "SAY committed-" + code, target });
+    const done = result.taskId && await finished("post-commit", result.taskId);
+    required("a post-commit " + code + " recovers the original run by key", done?.remoteChild?.runId && done.result === "committed-" + code && count(launch) === before + 1);
+  }
+}
+
+async function blockedWait(target) {
+  const agent = await near.agent("blocked");
+  const wait = (task) => within(agent.call("delegate_task", { task, target, runtimeMode: "approval-required", mode: "wait", timeoutMs: 15000 }), 9000);
+  const asks = await wait("ASK Proceed?\nHOLD answered\nSAY answered");
+  required("a linked question ends the active wait without a timeout", asks?.hasPendingQuestion && !asks.waitTimedOut && !asks.pendingApproval);
+  const place = { environmentId: target.environmentId, threadId: asks.remoteChild.threadId };
+  const request = (input) => agent.call("t3_pending_request", { ...place, ...input });
+  const [requestId] = (await request({ action: "list" })).requestIds;
+  await request({ action: "respond", requestId, answers: { q: "Yes" } });
+  const cleared = await settled("blocked", asks.taskId, (t) => t.remoteChild.pendingQuestionRequestIds?.length === 0);
+  required("answering a linked question clears the live status", cleared && !(await agent.call("task_status", { taskId: asks.taskId })).hasPendingQuestion);
+  far.go("answered");
+  await finished("blocked", asks.taskId);
+
+  const needs = await wait("APPROVE echo stand-in");
+  required("a linked approval ends the wait without an answerable question", needs?.pendingApproval?.kind === "command" && !needs.waitTimedOut && !needs.hasPendingQuestion);
+  const threadId = needs.remoteChild.threadId;
+  const child = await far.read(threadId);
+  const pending = child.runtimeRequests.find((r) => r.status === "pending");
+  const status = await agent.call("task_status", { taskId: needs.taskId });
+  required("task_status reports only the approval identity, kind and run",
+    status.pendingApproval?.requestId === pending.id && status.pendingApproval.runId === child.runs[0].id &&
+    Object.keys(status.pendingApproval).sort().join() === "kind,requestId,runId");
+  const refused = await request({ threadId, requestId: pending.id, action: "respond", answers: { decision: "accept" } });
+  required("an agent cannot grant the approval", refused.failed && (await far.read(threadId)).runtimeRequests.some((r) => r.id === pending.id && r.status === "pending"));
+  await agent.call("task_cancel", { taskId: needs.taskId });
+  await stopped("blocked", needs.taskId);
+}
+
+async function restartedChild(target) {
+  const agent = await near.agent("continued");
+  const first = await agent.call("delegate_task", { task: "HOLD restart", target });
+  const thread = first.remoteChild.threadId;
+  const old = await far.settled(thread, (p) => p.providerTurns.some((t) => t.status === "running"));
+  far.go("hold-continuation");
+  await far.restart();
+  const live = await far.settled(thread, (p) => p.runs.some((r) => r.restartContinuationOfRunId === old.runs[0].id && r.status === "running"));
+  const continuation = live.runs.find((r) => r.restartContinuationOfRunId === old.runs[0].id);
+  await agent.call("task_cancel", { taskId: first.taskId });
+  const saved = await stopped("continued", first.taskId);
+  const after = await far.settled(thread, (p) => p.runs.some((r) => r.id === continuation.id && ["cancelled", "interrupted"].includes(r.status)));
+  required("interrupting the original run stops its restart continuation only",
+    saved && after.runs.length === 2 && last(stop).arguments.runId === old.runs[0].id && !last(stop).arguments.stop);
+  rmSync(join(far.work, "go", "hold-continuation"));
 }
 
 async function cancelledBeforeReply(target) {
@@ -258,9 +335,12 @@ try {
   await notSent(target);
   await recovered(target);
   await delayedReply(target);
+  await postCommitError(target);
   await cancelledBeforeReply(target);
   await followUps(target);
   await lateCancel(target);
+  await blockedWait(target);
+  await restartedChild(target);
   await deadlines(target);
 } catch (error) {
   check("remote recovery checks completed", false, error.stack);

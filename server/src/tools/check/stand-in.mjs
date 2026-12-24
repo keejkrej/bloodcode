@@ -55,6 +55,10 @@ let turns = 0;
 async function perform(prompt, voice, stopped) {
   mkdirSync(join(work, "prompts"), { recursive: true });
   writeFileSync(join(work, "prompts", `${Date.now()}-${process.pid}-${++turns}.json`), JSON.stringify({ thread: voice.thread, prompt, context: voice.context, args, cwd: process.cwd() }));
+  // Keep a restarted turn alive long enough to interrupt it in the linked-task checks.
+  if (prompt.includes("Continue where you left off.")) {
+    while (!stopped() && existsSync(join(work, "go", "hold-continuation"))) await pause(30);
+  }
   let last = "done";
   for (const line of prompt.split("\n").map((l) => l.replace(/^(?:Task|Prompt): /, "").trim())) {
     if (stopped()) return;

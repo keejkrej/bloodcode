@@ -27,6 +27,8 @@ pub struct Errand {
     pub questions: Option<str> = .None
     /// How long the tool may take there.
     pub limit_ms: i64 = CALL_MS
+    /// An end to the entire call, including discovery and session setup. Zero means no extra limit.
+    pub deadline_ms: i64 = 0
 }
 
 /// A mode limit can lower a link's grant, never raise it. A planning agent does not get the
@@ -146,7 +148,7 @@ fn Peers.greet(p: Peers, r: Ready, g: Greeting) -> str needs { sqlite.Raw, httpd
 }
 
 /// What the answer to a tool call means. A refusal keeps the other machine's own code.
-fn outcome_of(text: str) -> t3.orch.J fails { Refused } {
+fn outcome_of(text: str, tool: str) -> t3.orch.J fails { Refused } {
     let odd = unreadable_answer("The linked environment answered in an unexpected shape.")
     let v = t3.orch.J.parse(text) ?? fail odd
     if v.get("error") is .Some(e) { fail Refused { code: "invalid_request", message: e.str_at("message") ?? fail odd } }
@@ -155,8 +157,12 @@ fn outcome_of(text: str) -> t3.orch.J fails { Refused } {
     if result.get("content") is .Some(.Arr(parts)) { for part in parts { words.push(part.str_or("text", "")) } } else { fail odd }
     if result.is_true("isError") {
         let why = t3.orch.J.stored(words)
-        if why.str_at("code") is .Some(code) && why.str_at("message") is .Some(message) { fail turned_away(code, message) }
-        fail turned_away("orchestration_error", if words.is_empty() { "The linked environment refused the call." } else { words })
+        // A launch commits before the receiver reads the new thread and its run. Both reads
+        // can fail. The same errors from older peers must leave the launch open to discovery.
+        let code = why.str_or("code", "orchestration_error")
+        let message = why.str_at("message") ?? (if words.is_empty() { "The linked environment refused the call." } else { words.clone() })
+        let uncertain = tool == "t3_thread_launch" && (code is "orchestration_error" | "thread_not_found")
+        fail Refused { code, message, uncertain }
     }
     t3.orch.J.parse(words) ?? fail unreadable_answer("The linked environment's answer did not match this version. Update both environments.")
 }
@@ -177,28 +183,91 @@ fn Peers.wait_for_unlink(p: Peers, r: Ready, e: Errand) -> Result<t3.orch.J, Ref
     }
 }
 
-fn Peers.ask(p: Peers, r: Ready, e: Errand) -> t3.orch.J needs { sqlite.Raw, httpd.Client, std.sys.Clock } fails { Refused } {
+/// The timer and the tool POST claim the same gate. A timeout during discovery or either
+/// greeting closes the gate, so no mutation can start after it was reported as unsent.
+@derive(Copy)
+struct Dispatch { started: bool = false, closed: bool = false }
+
+fn Dispatch.begin(mut s: Dispatch) -> bool {
+    if s.closed { return false }
+    s.started = true
+    true
+}
+
+fn Dispatch.end(mut s: Dispatch) -> Refused {
+    s.closed = true
+    lost(if s.started { "The linked environment did not answer before the deadline." } else { "The wait ended before the call could be sent." }, s.started)
+}
+
+test "a launch deadline closes an unsent call and preserves an in-flight result" {
+    let greeting = Dispatch {}
+    assert !greeting.end().uncertain && !greeting.begin()
+    let sent = Dispatch {}
+    assert sent.begin() && sent.end().uncertain
+    let renewal = Dispatch {}
+    assert renewal.begin()
+    renewal.started = false
+    assert !renewal.end().uncertain && !renewal.begin()
+}
+
+test "a structured post-commit read error leaves a launch unconfirmed" {
+    for code in ["orchestration_error", "thread_not_found", "invalid_request", "capability_denied"] {
+        let error = t3.orch.obj([("code", .Str(code.clone())), ("message", .Str("failure"))])
+        let reply = t3.orch.obj([("result", t3.orch.obj([("isError", .Bool(true)), ("content", .Arr([t3.orch.obj([("text", .Str(error.text()))])]))]))])
+        let failed = try outcome_of(reply.text(), "t3_thread_launch")
+        if failed is .Err(reason) { assert reason.uncertain == (code is "orchestration_error" | "thread_not_found") } else { assert false }
+    }
+}
+
+fn begin_post(gate: std.sync.Shared<std.sync.Mutex<Dispatch>>, deadline: i64) needs { std.sys.Clock } fails { Refused } {
+    let late = deadline > 0 && t3.config.now_ms() >= deadline
+    if late || !gate.with_mutex({ mut s => s.begin() }) { fail lost("The wait ended before the call could be sent.") }
+}
+
+fn end_call(gate: std.sync.Shared<std.sync.Mutex<Dispatch>>, ms: i64) -> Result<(t3.orch.J, Vec<str>), Refused> needs { std.tasks.Tasks } {
+    let slept = try std.tasks.sleep(std.time.Duration { ns: ms * 1_000_000 })
+    let refused = gate.with_mutex({ mut s => s.end() })
+    if slept is .Err(_) { refused.message = "The wait ended here." }
+    .Err(refused)
+}
+
+fn Peers.ask(p: Peers, r: Ready, e: Errand, gate: std.sync.Shared<std.sync.Mutex<Dispatch>>) -> t3.orch.J needs { sqlite.Raw, httpd.Client, std.sys.Clock } fails { Refused } {
     let g = greeting(p, e)
     let key = "${r.link.secret} ${r.url}"
     let body = t3.orch.obj([("jsonrpc", .Str("2.0")), ("id", t3.orch.J.int(1)), ("method", .Str("tools/call")), ("params", t3.orch.obj([("name", .Str(e.tool.clone())), ("arguments", e.input.clone())]))]).text()
     let gone = lost("The connection to the linked environment dropped before its reply arrived. $OUTCOME_UNKNOWN", true)
     let session = match p.held_session(key) { .Some(id) => id, .None => { let id = p.greet(r, g)?; p.keep_session(key, id); id } }
     p.check_call(r, e)?
+    begin_post(gate, e.deadline_ms)?
     let said = post(r, body, g, .Some(session), e.limit_ms) ?? fail gone
     if said.status == 404 {
         // It started again since, and knows none of its sessions.
+        gate.with_mutex({ mut s => s.started = false })
         let id = p.greet(r, g)?
         p.keep_session(key, id)
         p.check_call(r, e)?
+        begin_post(gate, e.deadline_ms)?
         said = post(r, body, g, .Some(id), e.limit_ms) ?? fail gone
     }
     if said.status != 200 { fail failed_status(said.status, true, "The linked environment answered HTTP ${said.status}.") }
     if said.header("t3-link-expires-at") is .Some(until) { p.renewed(r.link, until) }
-    outcome_of(body_of(said.header("content-type") ?? "", lossy(said.bytes())))?
+    outcome_of(body_of(said.header("content-type") ?? "", lossy(said.bytes())), e.tool)?
 }
 
 /// Calls a tool there and gives what it answered. `can` is what that machine is able to do.
 fn Peers.call_with(p: Peers, e: Errand) -> (t3.orch.J, Vec<str>) needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
+    let gate = std.sync.Shared.new_mutex(Dispatch {})
+    defer std.sync.Shared.release_mutex(move gate)
+    if e.deadline_ms == 0 { return p.call_now(e, gate)? }
+    let ms = e.deadline_ms - t3.config.now_ms()
+    if ms <= 0 { fail lost("The wait ended before the call could be sent.") }
+    let bounded = e.clone()
+    bounded.limit_ms = std.num.min(ms, e.limit_ms)
+    let answer = race { try p.call_now(bounded, gate), end_call(gate, ms) }
+    answer?
+}
+
+fn Peers.call_now(p: Peers, e: Errand, gate: std.sync.Shared<std.sync.Mutex<Dispatch>>) -> (t3.orch.J, Vec<str>) needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { Refused } {
     if !p.allows(e.project) { fail turned_away("orchestration_error", "Linked environments are turned off for the calling project.") }
     let r = p.ready(e.environment) catch { LinkError { reason, message, answered_as } => {
         if reason != "unreachable" { p.outcome(e.environment, .Some(message.clone()), t3.config.now_ms()) }
@@ -210,8 +279,8 @@ fn Peers.call_with(p: Peers, e: Errand) -> (t3.orch.J, Vec<str>) needs { sqlite.
     }
     let said: Result<t3.orch.J, Refused> = if e.tool == "t3_thread_wait" && e.questions.is_none() {
         // Background task followers already watch the local link and the parent task.
-        race { try p.ask(r, e), p.wait_for_unlink(r, e) }
-    } else { try p.ask(r, e) }
+        race { try p.ask(r, e, gate), p.wait_for_unlink(r, e) }
+    } else { try p.ask(r, e, gate) }
     p.check_call(r, e) catch { reason => {
         // The grant may have changed during the POST. Keep the refusal and remember whether
         // the call could already have taken effect.

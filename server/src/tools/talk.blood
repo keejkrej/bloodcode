@@ -98,7 +98,7 @@ fn sent_text(event: t3.orch.J) -> t3.orch.J { event.copy_at("payload") ?? event.
 /// What a wait found: the run that answers, whether that settles it, and the last run of the work
 /// it gave out.
 /// `questions` ends the wait too: a linked machine learns that a question came or went.
-struct Found { run: t3.orch.J, done: bool, result: t3.orch.J, questions: Option<Vec<str>> = .None }
+struct Found { run: t3.orch.J, done: bool, result: t3.orch.J, questions: Option<(Vec<str>, t3.orch.J)> = .None }
 
 /// The run to wait for. A run cut short by a restart goes on in another, and a message taken out
 /// of the queue in the run that got it.
@@ -109,8 +109,22 @@ fn awaited(d: Desk, id: str, name: str) -> t3.orch.J needs { sqlite.Raw } fails 
         let moved = message.str_or("runId", name)
         if moved != name { run = d.record("runs", id, "run_id = ?2", [.Text(moved)])? }
     }
-    for _ in 0..20 {
-        let next = d.record("runs", id, "json_extract(payload_json, '$.restartContinuationOfRunId') = ?2", [.Text(run.str_or("id", ""))])?
+    continued_run(d, id, run, false)?
+}
+
+/// A restart continues the same assignment. A promoted queue message may have
+/// joined somebody else's run, so only a wait follows that message above.
+fn continued_run(d: Desk, id: str, first: t3.orch.J, stopping: bool) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let run = first.clone()
+    while !run.is_null() {
+        let name = run.str_or("id", "")
+        // Check the owed restart first. A committed continuation settles that debt and is then
+        // visible to the next read. Until then the durable sender must retry its interrupt.
+        if stopping && is_over(run.str_or("status", "")) && d.goes_on_soon(name)? {
+            fail wrong("thread_not_interruptible", "Run $name in thread $id is restarting. Try the interrupt again.")
+        }
+        let next = d.record("runs", id, "json_extract(payload_json, '$.restartContinuationOfRunId') = ?2 AND ordinal > ?3",
+            [.Text(name), .Int(run.int_at("ordinal") ?? 0)])?
         if next.is_null() { break }
         run = next
     }
@@ -148,7 +162,7 @@ fn work_settled(d: Desk, id: str, run: t3.orch.J) -> Option<t3.orch.J> needs { s
 fn look(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
     let found = look_at(d, id, name, whole)?
     if found.run.is_null() { return found }
-    if news_of(d, id)? is .Some(ids) { Found { run: found.run, done: true, result: .Null, questions: .Some(ids.clone()) } } else { found }
+    if news_of(d, id, found.run.str_or("id", ""))? is .Some(blocked) { Found { run: found.run, done: true, result: .Null, questions: .Some(blocked.clone()) } } else { found }
 }
 
 fn look_at(d: Desk, id: str, name: str, whole: bool) -> Found needs { sqlite.Raw } fails { Failure } {
@@ -220,7 +234,10 @@ fn thread_wait(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.s
     let status = state_of_wait(found.run)
     let out = t3.orch.obj([("threadId", .Str(id.clone())), ("runId", found.run.copy_at("id") ?? .Null), ("status", .Str(status.clone())), ("timedOut", .Bool(!found.done))])
     if !found.done && status != "waiting" && wakes_me(d, id)? { out.set("next", .Str(NEXT)) }
-    if found.questions is .Some(ids) { out.set("pendingQuestionRequestIds", .Arr(ids.map({ q => t3.orch.J.Str(q.clone()) }))) }
+    if found.questions is .Some((ids, approval)) {
+        out.set("pendingQuestionRequestIds", .Arr(ids.map({ q => t3.orch.J.Str(q.clone()) })))
+        if !approval.is_null() { out.set("pendingApproval", approval.clone()) }
+    }
     if !found.result.is_null() { out.set("resultRun", t3.orch.obj([("runId", found.result.copy_at("id") ?? .Null), ("status", .Str(state_of_wait(found.result)))])) }
     // The run can finish between two periodic checks, including just after revocation.
     if !d.wait_allowed(project, origin, t3.config.now_ms()) { fail lost }
@@ -264,15 +281,18 @@ fn thread_interrupt(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, 
     let command = d.command_id("thread-interrupt", key)
     let active = d.record("runs", id, "status IN ('preparing', 'starting', 'running', 'waiting')", [])?
     if input.str_at("runId") is .Some(name) {
-        let run = d.record("runs", id, "run_id = ?2", [.Text(name.clone())])?
-        if run.is_null() { fail wrong("run_not_found", "Run $name does not belong to thread $id.") }
+        let first = d.record("runs", id, "run_id = ?2", [.Text(name.clone())])?
+        if first.is_null() { fail wrong("run_not_found", "Run $name does not belong to thread $id.") }
+        let run = continued_run(d, id, first, true)?
+        let actual = run.str_or("id", "")
+        if actual != name { command = "$command:continuation:${t3.orch.encode_part(actual)}" }
         let status = run.str_or("status", "")
-        if is_over(status) { return interrupted(id, .Str(name), status) }
+        if is_over(status) { return interrupted(id, .Str(actual), status) }
         if status == "queued" {
-            interrupt_with(d, "queued-run.cancel", command, id, name, reason)?
-            return interrupted(id, .Str(name), "interrupt_requested")
+            interrupt_with(d, "queued-run.cancel", command, id, actual, reason)?
+            return interrupted(id, .Str(actual), "interrupt_requested")
         }
-        if !active.is_str("id", name) { fail wrong("thread_not_interruptible", "Run $name in thread $id cannot be interrupted.") }
+        if !active.is_str("id", actual) { fail wrong("thread_not_interruptible", "Run $actual in thread $id cannot be interrupted.") }
     }
     if active.is_null() { return interrupted(id, .Null, "no_active_run") }
     let name = active.str_or("id", "")
