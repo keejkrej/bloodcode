@@ -70,6 +70,8 @@ check("and its own is found again", await until(async () => (await request(r.por
 
 const counters = await Promise.all([me.open(`${r.origin}/speed`), new Browser("203.0.113.9").open(`${r.origin}/speed`)]);
 check("the relay's counters are not there unless asked for", counters.every((a) => a.status === 404), counters.map((a) => a.status));
+const heap = await me.open(`${r.origin}/speed/plain`, { form: { x: "y".repeat(100_000) } });
+check("and it takes no long uploads of its own", heap.status === 413, heap.status);
 
 // ---- strangers who arrive as machines ----
 const masked = (p) => { const f = frame(p), n = f.length - p.length; f[1] |= 0x80; return Buffer.concat([f.subarray(0, n), Buffer.alloc(4), f.subarray(n)]); };
