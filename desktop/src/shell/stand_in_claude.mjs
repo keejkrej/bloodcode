@@ -2,8 +2,8 @@
 // Stands in for the `claude` program in past_check.sh and web/check.sh, so that turns can run
 // without a model. It speaks as much of Claude Code's stream-json as the server listens to, and
 // takes four orders: "WRITE name word" puts the word into that file of its folder, "ASK name word"
-// does so once it is allowed, "QUESTION" asks which color, and "COUNT n" says n numbers, ten a second.
-// No network, no other files.
+// does so once it is allowed, "QUESTION" asks which color, "COUNT n" says n numbers, ten a second,
+// and "AGENT word" has an agent look for the word for two seconds. No network, no other files.
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
@@ -71,6 +71,19 @@ if (args.includes("-p")) {
     for (let n = 1; count && n <= Number(count[1]); n++) {
       say(message("assistant", [{ type: "text", text: `Number ${n}.` }]));
       await new Promise((done) => setTimeout(done, 100));
+    }
+    const agent = text.match(/AGENT (\S+)/);
+    if (agent) {
+      const tool_use_id = `toolu_${randomUUID()}`;
+      const task = { type: "system", task_id: randomUUID(), tool_use_id, session_id };
+      const prompt = `Look for the word ${agent[1]}.`;
+      say(message("assistant", [{ type: "tool_use", id: tool_use_id, name: "Agent", input: { description: `Look for ${agent[1]}`, prompt } }]));
+      say({ ...task, subtype: "task_started", uuid: randomUUID(), description: `Look for ${agent[1]}`, task_type: "local_agent", prompt });
+      say({ ...task, subtype: "task_progress", uuid: randomUUID(), description: "Reading note.txt", usage: { total_tokens: 1, tool_uses: 1, duration_ms: 1 }, last_tool_name: "Read" });
+      await new Promise((done) => setTimeout(done, 2000));
+      say({ ...task, subtype: "task_notification", uuid: randomUUID(), status: "completed", output_file: "", summary: `Look for ${agent[1]}`, usage: { total_tokens: 1, tool_uses: 1, duration_ms: 2000 } });
+      say(message("user", [{ type: "tool_result", tool_use_id, content: [{ type: "text", text: `Found ${agent[1]} once.` }] }]));
+      answer = "The agent is back.";
     }
     const words = answer ? answer : order ? `Wrote ${basename(order[1])}.` : `Saw ${pictures} picture${pictures === 1 ? "" : "s"}.`;
     say(message("assistant", [{ type: "text", text: words }]));

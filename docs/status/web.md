@@ -31,7 +31,8 @@ desktop/bundle                                           # puts it beside the bu
 
 ## Works
 
-All of this is in `web/check.sh`, on a real server with a stand-in for `claude`:
+All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
+are in `web/steps_family.mjs`, see [forks-and-agents.md](forks-and-agents.md).
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
@@ -47,7 +48,7 @@ keybindings, palette, model menu, light look.
 
 | Size | Bytes | Compressed |
 | --- | --- | --- |
-| `app.wasm` | 5,587,786 | 2,012,210 |
+| `app.wasm` | 5,712,206 | 2,065,623 |
 | Scripts | 60,621 | 22,087 |
 
 ## Not checked
