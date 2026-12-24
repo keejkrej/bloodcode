@@ -67,7 +67,7 @@ perl "$headers" "$work/root/include"
 # Edge's WebView2 as it is declared; its loader is not used. It asks for a header by another case of its name.
 unzip -q -j "$cache/downloads/$webview" build/native/include/WebView2.h -d "$work/root/include"
 [ -e "$work/root/include/EventToken.h" ] || cp "$work/root/include/eventtoken.h" "$work/root/include/EventToken.h"
-for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32 d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid gdi32 shell32 shlwapi uuid comdlg32 uiautomationcore windowscodecs; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
+for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32 d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid gdi32 shell32 shlwapi uuid comdlg32 uiautomationcore windowscodecs winmm; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
 gnu="$clang --target=x86_64-w64-windows-gnu"

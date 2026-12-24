@@ -179,6 +179,9 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+- Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
+  (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
+  `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
   (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
@@ -198,6 +201,12 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   microphone's button stays away.
 - `pages_win_check.sh OUT_EXE` builds both without Blood into a program that tries them on Windows with a real
   mouse and keys; `windows-try/40-preview.ps1` and `50-voice.ps1` run the app's own checks there.
+- Voice settings: `voice_set.blood`, `voice_mics.blood`, `mic_trial.blood` (the ten second test), `voice_words.blood` (the
+  dictionary) and `voice_tidy.blood`, which has the server clean a transcript up; without an answer in 60 s the words stay as heard.
+- Keybindings: `keymap.blood` (names, conflicts, conditions as a tree), `keys_act.blood`, `settings_keybindings.blood` and
+  `settings_when.blood`. The rules are the server's (`Data.keys`), so a change there or in the file holds at once.
+- Fonts and sizes: `type.blood` and `settings_type.blood`. Glass menus and sliding panels: `glass.blood`.
+- SnapShots, Mac only: `snap.blood`, `snap_setup.blood`, `snap_io.blood`, `native_snap.m`.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
 
 ## Works
@@ -237,6 +246,10 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 | Chat width, visible steps, 24 hours, the send shortcut, opening at the last message, diffs, contrast, blue and orange, project order, toasts | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
+| Settings > Keybindings: search, recording, conflicts, conditions, add, unassign, remove, reset; an edit of `keybindings.json` holds as well | Tests; PNGs beside the original's; `web/steps_keys.mjs` with a real server and browser |
+| Settings > Appearance: font families and sizes with samples, glass opacity, panel animations | Tests; PNGs beside the original's |
+| Settings > Voice: microphone order and test, dictionary, clean-up by a model, voice, speed | Tests with stand-ins; PNGs; clean-up over HTTP with a stand-in `claude` |
+| Settings > SnapShots: setup, shortcut, sound, flash, the picture in the draft | Tests with the system's answers typed in; PNGs beside the original's |
 | Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
 | Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
@@ -265,7 +278,8 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 - System notifications, their sound and what a click on one opens, on a screen. Linux shows none yet.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
-- Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
+- SnapShots with the real system: both permissions, capturing another app's window, its text, and the shortcut from another app.
+- Voice by hand: the microphone test, the first press of the microphone (macOS asks for speech recognition, then for the
   microphone), real speech, a denied permission, a missing dictation language, and how reading sounds.
 - The browser panel on a screen: how the page sits in its place, the menu and palette over it, dialogs
   of a page as the user sees them, trackpad gestures, and cookies after a restart. The inspector: a check only
@@ -277,7 +291,7 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 - "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
 - The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
-  Device in the right panel; no tooltips; threads without a project; the blur behind dialogs.
+  Device in the right panel; the blur behind dialogs.
 - Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
 - Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
   open the linked items. The running task is the first open one of the plan, because the plan does not say.
@@ -291,17 +305,19 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
 - The browser panel lacks the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
   profiles, downloads, and tabs after a restart.
-- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
-  voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
+- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, a dictionary shared through the server,
+  pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: SnapShots, Tools, Devices. Left out of the others: language, usage data,
-  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
-  entries, project grouping, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, clean-up rules for worktrees and default actions.
+  dropped. Without a page: Tools, Devices. Left out of the others: language, usage data,
+  the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview width, shared panel width, math, rich text composer, resizing images, navigation
+  entries, project grouping, side chat target, proactive panels, editing snooze times,
+  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
+  and importing projects and scripts.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
+- The right panel does not slide, and the composer is not glass: the toolkit blurs only under menus and dialogs.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.

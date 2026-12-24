@@ -3,14 +3,13 @@
 // installed for any language there is no dictation, and the app leaves its button away.
 // Nothing here starts by itself; `listen` and `speak` follow a press in the app. A window check gets a
 // made-up microphone and recogniser instead, and speech goes into memory, never to a loudspeaker.
-#include "native_text_win.h"
+#include "native_voice_win.h"
 #include <mmsystem.h>
 #include <sapi.h>
 #include <elscore.h>
 #include <elssrvc.h>
 #include <math.h>
 
-bool t3_shell_is_quiet(void);
 void t3_shell_wake(int32_t why);
 
 enum { EV_WAKE_VOICE = 7014, LONGEST_MS = 600000, LAST_WORDS_MS = 6000 };
@@ -36,6 +35,17 @@ static void put_words(uint64_t ask, const char *words, bool closed) {
     Text t = {0};
     putf(&t, "{\"ask\":%llu,\"what\":\"words\",\"closed\":%s,\"text\":", (unsigned long long)ask, closed ? "true" : "false");
     put_json(&t, words);
+    put(&t, "}", 1);
+    if (tell(&g_news, t)) t3_shell_wake(EV_WAKE_VOICE);
+}
+
+void t3_voice_test_news(const char *what, int level, int ms, int playing, const char *why) {
+    Text t = {0};
+    putf(&t, "{\"what\":\"test-%s\"", what);
+    if (level >= 0) putf(&t, ",\"level\":%d", level);
+    if (ms >= 0) putf(&t, ",\"ms\":%d", ms);
+    if (playing >= 0) putf(&t, ",\"playing\":%s", playing ? "true" : "false");
+    if (why) { put(&t, ",\"why\":", 7); put_json(&t, why); }
     put(&t, "}", 1);
     if (tell(&g_news, t)) t3_shell_wake(EV_WAKE_VOICE);
 }
@@ -89,6 +99,72 @@ static ISpObjectToken *ears_for(const wchar_t *name) {
     LANGID asked = language_id(name), language = wcschr(name, '-') ? asked : as_user(asked);
     ISpObjectToken *t = installed(SPCAT_RECOGNIZERS, language, false);
     return t ? t : installed(SPCAT_RECOGNIZERS, language, true);
+}
+
+// The thing with this id, or NULL when it is gone.
+static ISpObjectToken *named(const wchar_t *id) {
+    ISpObjectToken *t = NULL;
+    if (!id || !*id || FAILED(CoCreateInstance(&CLSID_SpObjectToken, NULL, CLSCTX_ALL, &IID_ISpObjectToken, (void **)&t))) return NULL;
+    if (SUCCEEDED(ISpObjectToken_SetId(t, NULL, id, FALSE))) return t;
+    ISpObjectToken_Release(t);
+    return NULL;
+}
+UINT t3_voice_mic_number(const wchar_t *id) {
+    UINT out = WAVE_MAPPER;
+    ISpObjectToken *t = named(id);
+    ISpMMSysAudio *audio = NULL;
+    if (t && SUCCEEDED(ISpObjectToken_CreateInstance(t, NULL, CLSCTX_ALL, &IID_ISpMMSysAudio, (void **)&audio))) {
+        if (FAILED(ISpMMSysAudio_GetDeviceId(audio, &out))) out = WAVE_MAPPER;
+        ISpMMSysAudio_Release(audio);
+    }
+    if (t) ISpObjectToken_Release(t);
+    return out;
+}
+
+// A line for each thing in a category, its id, a tab and its name. Voices only of the user's languages.
+static void list_of(const wchar_t *category, bool voices, Text *out) {
+    ISpObjectTokenCategory *c = NULL;
+    IEnumSpObjectTokens *all = NULL;
+    ISpObjectToken *each = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_SpObjectTokenCategory, NULL, CLSCTX_ALL, &IID_ISpObjectTokenCategory, (void **)&c)) && SUCCEEDED(ISpObjectTokenCategory_SetId(c, category, FALSE)) && SUCCEEDED(ISpObjectTokenCategory_EnumTokens(c, NULL, NULL, &all)) && all)
+        while (IEnumSpObjectTokens_Next(all, 1, &each, NULL) == S_OK) {
+            LPWSTR id = NULL, name = NULL, list = NULL;
+            ISpDataKey *key = NULL;
+            bool mine = !voices;
+            if (voices && SUCCEEDED(ISpObjectToken_OpenKey(each, L"Attributes", &key)) && SUCCEEDED(ISpDataKey_GetStringValue(key, L"Language", &list))) {
+                LANGID its = PRIMARYLANGID((LANGID)wcstoul(list, NULL, 16));
+                mine = as_user(its) != its; // It stays as it is for a language the user does not have.
+            }
+            if (mine && SUCCEEDED(ISpObjectToken_GetId(each, &id)) && SUCCEEDED(ISpObjectToken_GetStringValue(each, NULL, &name)) && !wcspbrk(name, L"\t\n")) {
+                char *a = narrow(id), *b = narrow(name);
+                if (a && b) { put(out, a, strlen(a)); put(out, "\t", 1); put(out, b, strlen(b)); put(out, "\n", 1); }
+                free(a);
+                free(b);
+            }
+            CoTaskMemFree(id);
+            CoTaskMemFree(name);
+            CoTaskMemFree(list);
+            if (key) ISpDataKey_Release(key);
+            ISpObjectToken_Release(each);
+        }
+    if (all) IEnumSpObjectTokens_Release(all);
+    if (c) ISpObjectTokenCategory_Release(c);
+}
+// The microphones (0) or the voices (1).
+uint64_t t3_shell_voice_list(uint32_t what, uint8_t *out, uint64_t cap) {
+    Text all = {0};
+    if (what == 0 && t3_shell_is_quiet()) putf(&all, "check-1\tDesk microphone\ncheck-2\tHeadset\n");
+    else if (what == 0) list_of(SPCAT_AUDIOIN, false, &all);
+    else for (int i = 0; i < 2; i++) list_of(VOICES[i], true, &all);
+    uint64_t n = all.n <= cap ? all.n : 0;
+    if (n) memcpy(out, all.s, n);
+    free(all.s);
+    return n;
+}
+
+int32_t t3_shell_keys_down(void) {
+    for (int i = 0; i < 5; i++) if (GetAsyncKeyState((const int[]){VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN}[i]) < 0) return 1;
+    return 0;
 }
 
 // 0 for nothing, 1 for both, 2 for reading aloud only, 3 for dictation only.
@@ -153,16 +229,17 @@ static void heard(void) {
 }
 
 // Opens the ears on the microphone, or for a check on a sound file. Returns why not, or NULL.
-static const char *open_ears(const wchar_t *language, IUnknown *sound) {
+static const char *open_ears(const wchar_t *language, const wchar_t *chosen, IUnknown *sound) {
     ISpObjectToken *kind = ears_for(language);
     if (!kind) return "no-language";
     const char *why = "broken";
     if (SUCCEEDED(CoCreateInstance(&CLSID_SpInprocRecognizer, NULL, CLSCTX_INPROC_SERVER, &IID_ISpRecognizer, (void **)&g_rec.ears)) && SUCCEEDED(ISpRecognizer_SetRecognizer(g_rec.ears, kind))) {
         ISpObjectTokenCategory *c = NULL;
-        ISpObjectToken *mic = NULL;
+        // One that is gone meanwhile leaves the system's usual one.
+        ISpObjectToken *mic = sound ? NULL : named(chosen);
         LPWSTR id = NULL;
         why = "no-mic";
-        if (!sound && SUCCEEDED(CoCreateInstance(&CLSID_SpObjectTokenCategory, NULL, CLSCTX_ALL, &IID_ISpObjectTokenCategory, (void **)&c)) && SUCCEEDED(ISpObjectTokenCategory_SetId(c, SPCAT_AUDIOIN, FALSE)) && SUCCEEDED(ISpObjectTokenCategory_GetDefaultTokenId(c, &id))
+        if (!sound && !mic && SUCCEEDED(CoCreateInstance(&CLSID_SpObjectTokenCategory, NULL, CLSCTX_ALL, &IID_ISpObjectTokenCategory, (void **)&c)) && SUCCEEDED(ISpObjectTokenCategory_SetId(c, SPCAT_AUDIOIN, FALSE)) && SUCCEEDED(ISpObjectTokenCategory_GetDefaultTokenId(c, &id))
             && SUCCEEDED(CoCreateInstance(&CLSID_SpObjectToken, NULL, CLSCTX_ALL, &IID_ISpObjectToken, (void **)&mic)) && FAILED(ISpObjectToken_SetId(mic, SPCAT_AUDIOIN, id, FALSE))) { ISpObjectToken_Release(mic); mic = NULL; }
         if ((sound || mic) && SUCCEEDED(ISpRecognizer_SetInput(g_rec.ears, sound ? sound : (IUnknown *)mic, TRUE))) {
             ULONGLONG want = SPFEI(SPEI_HYPOTHESIS) | SPFEI(SPEI_RECOGNITION) | SPFEI(SPEI_SR_AUDIO_LEVEL) | SPFEI(SPEI_END_SR_STREAM);
@@ -214,16 +291,19 @@ void t3_shell_voice_finish(uint32_t keep) {
     SetTimer(g_hub, T_LAST_WORDS, LAST_WORDS_MS, NULL);
 }
 
-void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) {
+// The user's own words help the recogniser only on the Mac.
+void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len, const uint8_t *mic, uint64_t mic_len, const uint8_t *terms, uint64_t terms_len) {
+    (void)terms; (void)terms_len;
     if (!hub()) return;
     t3_shell_voice_finish(0);
     g_rec.ask = ask;
     g_rec.on = true;
     if (t3_shell_is_quiet()) SetTimer(g_hub, T_SCRIPT, 50, NULL);
     else {
-        wchar_t *name = wide((const char *)language, len);
-        const char *why = open_ears(name ? name : L"", NULL);
+        wchar_t *name = wide((const char *)language, len), *chosen = wide((const char *)mic, mic_len);
+        const char *why = open_ears(name ? name : L"", chosen, NULL);
         free(name);
+        free(chosen);
         if (why) { fail(why); return; }
     }
     put_out(ask, "on", NULL, NULL);
@@ -326,14 +406,18 @@ static void choose_voice(ISpVoice *voice, const wchar_t *text, const wchar_t *na
     ISpObjectToken_Release(other);
 }
 
-void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, uint32_t speed) {
+void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, const uint8_t *voice, uint64_t voice_len, uint32_t speed) {
     if (!hub()) return;
     t3_shell_voice_hush();
     g_read.ask = ask;
     wchar_t *words = wide((const char *)text, len), *name = wide((const char *)language, language_len);
     HRESULT ok = CoCreateInstance(&CLSID_SpVoice, NULL, CLSCTX_ALL, &IID_ISpVoice, (void **)&g_read.voice);
     if (SUCCEEDED(ok)) {
-        choose_voice(g_read.voice, words ? words : L"", name);
+        wchar_t *id = wide((const char *)voice, voice_len);
+        ISpObjectToken *chosen = named(id);
+        free(id);
+        if (!chosen || FAILED(ISpVoice_SetVoice(g_read.voice, chosen))) choose_voice(g_read.voice, words ? words : L"", name);
+        if (chosen) ISpObjectToken_Release(chosen);
         // Ten steps make it three times as fast.
         ISpVoice_SetRate(g_read.voice, lround(10.0 * log(max(speed, 10u) / 100.0) / log(3.0)));
         ISpVoice_SetNotifyWindowMessage(g_read.voice, g_hub, WM_SPOKEN, 0, 0);
@@ -375,7 +459,7 @@ const char *t3_voice_hears_itself(const char *file, const char *words) {
     t3_shell_voice_finish(0);
     g_rec.ask = 99;
     g_rec.on = true;
-    const char *why = open_ears(L"en-US", (IUnknown *)s);
+    const char *why = open_ears(L"en-US", NULL, (IUnknown *)s);
     if (why) let_go();
     ISpStream_Release(s);
     return why;

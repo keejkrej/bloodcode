@@ -67,6 +67,8 @@ bool t3_shell_is_unseen(void) { return t3_shell_is_quiet() && !g_seen; }
 // ---- The frame ----
 static UINT dpi_of(HWND win) { UINT d = GetDpiForWindow(win); return d < 48 ? 96 : d; }
 static float scale_of(HWND win) { return (float)dpi_of(win) / 96.0f; }
+// The same with the user's zoom, which the views do not know of.
+static float view_scale(void) { return scale_of(g_win) * (g_host ? blood_ui_ui_scale(g_host) : 1.0f); }
 // The toolkit's full screen takes the frame's style away.
 static bool framed(HWND win) { return (GetWindowLongPtrW(win, GWL_STYLE) & WS_CAPTION) == WS_CAPTION; }
 static int edge_of(HWND win) { UINT d = dpi_of(win); return GetSystemMetricsForDpi(SM_CYSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d); }
@@ -138,7 +140,7 @@ static void set_over(WPARAM part) { if (g_over != part) { g_over = part; t3_shel
 
 // Tells the views where the pointer is, in sixteenths of a point.
 static void post_mouse(int kind, uint32_t mods, POINT pt) {
-    float k = scale_of(g_win);
+    float k = view_scale();
     if (g_host) blood_ui_post_event(g_host, (uint64_t)kind, mods, llroundf((float)pt.x * 16.0f / k), llroundf((float)pt.y * 16.0f / k));
 }
 
@@ -618,7 +620,7 @@ int32_t t3_shell_test_link(const uint8_t *url, uint64_t len) { return g_door && 
 int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) {
     if (!g_win || g_host != host) return 0;
     if (!right && t3_preview_test_press(x, y)) return 1;
-    float k = scale_of(g_win);
+    float k = view_scale();
     POINT pt = { lroundf(x * k), lroundf(y * k) }, there = pt;
     ClientToScreen(g_win, &there);
     LPARAM in = MAKELPARAM(pt.x, pt.y), out = MAKELPARAM(there.x, there.y);

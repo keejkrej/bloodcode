@@ -33,8 +33,8 @@ int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, u
 HRESULT STDAPICALLTYPE DCompositionCreateDevice(IUnknown *gpu, REFIID iid, void **out);
 
 int32_t t3_shell_voice_can(void);
-void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, uint32_t speed);
-void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len);
+void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, const uint8_t *voice, uint64_t voice_len, uint32_t speed);
+void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len, const uint8_t *mic, uint64_t mic_len, const uint8_t *terms, uint64_t terms_len);
 void t3_shell_voice_finish(uint32_t keep);
 uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap);
 const char *t3_voice_hears_itself(const char *file, const char *words);
@@ -219,19 +219,19 @@ static void voices(const char *out) {
     if (why) said("dictation", false, why);
     else { const char *got = voice_says("\"end\"", "\"fail\"", 30000); said("dictation of what the voice said", strstr(got, "window") && strstr(got, "\"end\""), got); }
     g_quiet = false;
-    t3_shell_voice_listen(7, LEN("en-US"));
+    t3_shell_voice_listen(7, LEN("en-US"), LEN(""), LEN(""));
     pump(500);
     t3_shell_voice_finish(1);
     printf("     the microphone here: %s\n", voice_says("\"end\"", "\"fail\"", 8000));
-    t3_shell_voice_listen(8, LEN("xx-YY"));
+    t3_shell_voice_listen(8, LEN("xx-YY"), LEN(""), LEN(""));
     said("a language it does not know", strstr(voice_says("\"end\"", "\"fail\"", 2000), "no-language") != NULL, "");
     g_quiet = true;
     uint64_t began = GetTickCount64();
-    t3_shell_voice_speak(9, LEN("This is read into memory."), LEN(""), 150);
+    t3_shell_voice_speak(9, LEN("This is read into memory."), LEN(""), LEN("gone"), 150);
     const char *got = voice_says("\"spoken\"", "\"mute\"", 10000);
     said("reading into memory", strstr(got, "spoken") != NULL, got);
     printf("     after %llu ms\n", (unsigned long long)(GetTickCount64() - began));
-    t3_shell_voice_listen(10, LEN(""));
+    t3_shell_voice_listen(10, LEN(""), LEN("gone"), LEN(""));
     pump(2200);
     t3_shell_voice_finish(1);
     got = voice_says("\"end\"", "\"fail\"", 3000);

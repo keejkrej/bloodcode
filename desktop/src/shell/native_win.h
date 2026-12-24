@@ -9,6 +9,7 @@
 enum { EV_MOVE = 3, EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, BUTTON_RIGHT = 1 << 16, EV_WAKE_LINK = 7011, EV_WAKE_DROP = 7012, EV_WAKE_LOOK = 7016 };
 
 uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+float blood_ui_ui_scale(uint64_t host);
 bool t3_shell_is_quiet(void);   // a window check runs
 bool t3_shell_is_unseen(void);  // and nobody may see it
 void t3_shell_wake(int32_t why);
