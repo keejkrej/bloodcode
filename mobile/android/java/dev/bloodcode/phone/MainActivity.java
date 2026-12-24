@@ -269,6 +269,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
             if (seen.contains(f.getKey()) || f.getValue().getVisibility() == View.GONE) continue;
             if (f.getValue().hasFocus()) calm();
             f.getValue().setVisibility(View.GONE);
+            f.getValue().setText("");
         }
         placing = false;
         main.post(this::measureDraft);

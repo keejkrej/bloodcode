@@ -25,7 +25,7 @@ if [ "$PART" = net ]; then
     GSON=$(find "$SDK/cmdline-tools" -type f -name 'gson-[0-9]*.jar' | sort | tail -1)
     [ -n "$GSON" ] || { echo "missing the Android SDK's Gson (JVM check only)" >&2; exit 1; }
     SRC=mobile/android/java/dev/bloodcode/phone
-    "$JAVA/javac" --release 17 -Xlint:all -cp "$GSON" -d "$ROOT/classes" "$SRC"/{Net,Login,Proof,Directory,Feed,Relay}.java mobile/check/NetCheck.java
+    "$JAVA/javac" --release 17 -Xlint:all -cp "$GSON" -d "$ROOT/classes" "$SRC"/{Net,Login,Proof,Directory,Feed,Relay,NoticeQueue,Logout}.java mobile/check/NetCheck.java
     T3="$T3" HOME_DIR="$HOME_DIR" REPO="$REPO" JAVA="$JAVA" CLASSES="$ROOT/classes:$GSON" node mobile/check/android.mjs </dev/null
     exit
 fi
