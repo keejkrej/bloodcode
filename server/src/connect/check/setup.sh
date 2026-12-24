@@ -15,6 +15,8 @@ if [ ! -f "$dir/cert.pem" ]; then
 fi
 mkdir -p "$src/infra/relay/stand"
 cp "$here/relay.ts" "$here/phone.ts" "$src/infra/relay/stand/"
+# Started by the real node, so that its command line does not change after it was written down.
+{ echo "#!$(node -p process.execPath)"; tail -n +2 "$here/cloudflared"; } >"$dir/cloudflared"; chmod 700 "$dir/cloudflared"
 clerk="pk_test_$(printf 'localhost:%s$' $((base + 1)) | base64)"
 cat >"$dir/env.sh" <<END
 export T3CODE_RELAY_URL=https://localhost:$base
@@ -22,7 +24,7 @@ export T3CODE_CLERK_PUBLISHABLE_KEY=$clerk
 export T3CODE_CLERK_JWT_TEMPLATE=t3-relay T3CODE_CLERK_CLI_OAUTH_CLIENT_ID=stand-in
 export T3CODE_HOSTED_APP_URL=http://127.0.0.1:$((base + 2))
 export NODE_EXTRA_CA_CERTS=$dir/ca.pem
-export T3CODE_CLOUDFLARED_PATH=$here/cloudflared STAND_IN_CONTROL=$((base + 2)) STAND_IN_ARGS=$dir/cloudflared.jsonl
+export T3CODE_CLOUDFLARED_PATH=$dir/cloudflared STAND_IN_CONTROL=$((base + 2)) STAND_IN_ARGS=$dir/cloudflared.jsonl
 END
 : >"$dir/relay.jsonl"; rm -f "$dir/cloudflared.jsonl"
 cd "$src/infra/relay"

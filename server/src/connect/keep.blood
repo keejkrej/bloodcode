@@ -1,0 +1,274 @@
+/// Keeps the link working while the server runs: starts the tunnel, has the relay confirm it,
+/// replaces a broken one, and gives it back at the end.
+namespace t3.connect
+
+const TRY_FOR_MS: i64 = 600_000
+const LONGEST_WAIT_MS: i64 = 300_000
+/// Machines updated together must not all ask the relay at once.
+const FIRST_JITTER_MS: i64 = 30_000
+const COOLDOWN_MS: i64 = 120_000
+const LONGEST_COOLDOWN_MS: i64 = 1_800_000
+/// A tunnel that held this long after the cooldown was mended.
+const SETTLED_MS: i64 = 600_000
+const WATCH_MS: i64 = 60_000
+const HOUR_MS: i64 = 3_600_000
+
+/// Tries that grow apart, up to five minutes, and never come sooner than the relay asked.
+struct Tries { since: i64, count: i64 = 0, past: bool = false }
+
+/// A number from 0 to `below`, or 0 without random bytes.
+fn pick(below: i64) -> i64 needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(4)).ok() ?? return 0
+    let n: i64 = 0
+    for b in bytes { n = n * 256 + b.to_i64() }
+    n % below
+}
+
+fn Tries.next(mut t: Tries, e: Problem) -> i64 needs { std.sys.Random } {
+    let plain = 1000 << std.num.min(t.count, 9)
+    t.count += 1
+    std.num.max(std.num.min(plain * (80 + pick(41)) / 100, LONGEST_WAIT_MS), e.wait_ms())
+}
+
+@derive(Copy, Eq)
+enum Job { Nothing, Register, Reconcile }
+
+/// What the upkeep is doing. All of it belongs to one thread.
+struct Upkeep {
+    job: Job = .Nothing
+    due: i64 = 0
+    tries: Tries
+    /// The CLI wants a link, and whoever looks first may make it.
+    wants_link: bool = false
+    started: bool = false
+    /// Recovery: when the last one ended, how far apart they are now, and whether a refusal by
+    /// the edge has already been answered with a new tunnel.
+    recovered_at: i64 = 0
+    cooldown: i64 = COOLDOWN_MS
+    refusal_tried: bool = false
+    retry: Option<Retry> = .None
+    watch_at: i64
+    watch_wait: i64 = WATCH_MS
+}
+
+/// A recovery that the relay could not do yet.
+struct Retry { request: Recovery, cooldown: i64, due: i64, tries: Tries }
+
+fn Connect.warn(c: Connect, what: str, e: Problem) needs { std.sys.Fs, std.sys.Clock } { c.log("WARN", what, "\"cause\":${quoted(e.message())}") }
+
+fn can_retry(e: Problem) -> bool { e.may_pass() && !(e is .TunnelDown { .. }) }
+
+fn Connect.try_confirmed(c: Connect) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    match (try c.start_confirmed()) { .Ok(started) => started, .Err(e) => { c.warn("Failed to start the confirmed T3 Connect tunnel", e); false } }
+}
+
+/// Starts the link as it was left and looks after it until the server ends.
+fn Connect.upkeep(c: Connect) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } {
+    let now = t3.config.now_ms()
+    let u = Upkeep { tries: Tries { since: now }, watch_at: now + WATCH_MS }
+    let mode: Option<Mode> = match (try desired_mode(c.secrets)) { .Ok(m) => m, .Err(e) => { c.warn("Failed to read the desired T3 Connect link", e); .None } }
+    u.wants_link = mode is .Some(_)
+    if mode == .Some(.PublishOnly) {
+        // Such a link never shows this machine to the world, even with an older tunnel's files here.
+        u.job = .Reconcile
+        if (try c.secrets.has(LINKED_USER)).ok() == .Some(true) { u.job = .Nothing }
+    } else {
+        u.started = c.try_confirmed()
+        u.job = .Register
+        u.due = if u.started { now } else { now + pick(FIRST_JITTER_MS) }
+    }
+    while !c.stopping() {
+        let now = t3.config.now_ms()
+        let asked = std.sync.Shared.with_mutex(c.notes, |mut n| -> bool { let r = n.register; n.register = false; r })
+        if asked { u.job = .Register; u.due = now; u.wants_link = false; u.tries = Tries { since: now } }
+        if now >= u.due {
+            match u.job { .Register => c.do_register(mut u, now), .Reconcile => c.do_reconcile(mut u, now), .Nothing => {} }
+        }
+        c.do_recover(mut u)
+        if now >= u.watch_at { c.watch_origin(mut u) }
+        std.time.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+}
+
+fn Connect.do_register(c: Connect, mut u: Upkeep, now: i64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    match (try c.register(true)) {
+        .Ok(r) => {
+            u.job = .Nothing
+            match r {
+                .Ready(_) => c.log("INFO", "T3 Connect managed tunnel recovery registered", "")
+                .NeedsRecovery(config) => c.want_recovery(config, false)
+                .NotLinked => if u.wants_link { u.job = .Reconcile; u.due = now; u.tries = Tries { since: now } }
+                _ => {}
+            }
+            u.wants_link = false
+        }
+        .Err(e) => {
+            if !can_retry(e) {
+                c.warn("Failed to register T3 Connect managed tunnel recovery", e)
+                u.job = .Nothing
+                if !u.started { u.started = c.try_confirmed() }
+                return
+            }
+            let wait = u.tries.next(e)
+            // Past the first minutes the tunnel starts without the relay, if it once confirmed it.
+            if !u.tries.past && now - u.tries.since + wait >= TRY_FOR_MS { u.tries.past = true; if !u.started { u.started = c.try_confirmed() } }
+            u.due = t3.config.now_ms() + wait
+        }
+    }
+}
+
+fn Connect.do_reconcile(c: Connect, mut u: Upkeep, now: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } {
+    match (try c.reconcile(c.descriptor())) {
+        .Ok(mode) => {
+            u.job = .Nothing
+            if mode is .Some(_) { c.log("INFO", "T3 Connect desired link reconciled on startup", "") }
+            if mode == .Some(.Managed) { u.job = .Register; u.due = now; u.tries = Tries { since: now } }
+        }
+        .Err(e) => {
+            let wait = u.tries.next(e)
+            let first = !u.tries.past && now - u.tries.since + wait >= TRY_FOR_MS
+            // A relay that is away comes back. A cloudflared that cannot run would make a new tunnel each time.
+            let lasting = match e { .Relay { how, .. } => how is .Unavailable, _ => false }
+            if !e.may_pass() || ((first || u.tries.past) && !lasting) { c.warn("Failed to reconcile T3 Connect desired link on startup", e); u.job = .Nothing; return }
+            if first { u.tries.past = true; c.warn("T3 Connect relay is still unavailable; retrying the desired link in the background", e) }
+            u.due = t3.config.now_ms() + wait
+        }
+    }
+}
+
+/// How far apart the next recovery must be from the last. A new tunnel cannot help a machine
+/// without a network, so requests that follow each other closely wait ever longer.
+fn next_cooldown(current: i64, elapsed: i64, rejected: bool, refusal_tried: bool) -> i64 {
+    if rejected && !refusal_tried || elapsed >= current + SETTLED_MS { COOLDOWN_MS } else { std.num.min(current * 2, LONGEST_COOLDOWN_MS) }
+}
+
+fn Connect.do_recover(c: Connect, mut u: Upkeep) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    let now = t3.config.now_ms()
+    let run: Retry = match u.retry {
+        .Some(r) => { if now < r.due { return }; r.clone() }
+        .None => {
+            let elapsed = now - u.recovered_at
+            let (cooldown, tried) = (u.cooldown, u.refusal_tried)
+            let ready: Option<(Recovery, i64)> = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> Option<(Recovery, i64)> {
+                let request = t.recovery.clone()?
+                let next = next_cooldown(cooldown, elapsed, request.rejected, tried)
+                if elapsed < next { return .None }
+                t.recovery = .None
+                .Some((request, next))
+            })
+            let (request, next) = ready ?? return
+            Retry { request, cooldown: next, due: now, tries: Tries { since: now } }
+        }
+    }
+    u.retry = .None
+    let asked = false
+    let done: Result<bool, Problem> = try c.recover(run.request.config, mut asked)
+    match done {
+        .Ok(mended) => { if mended { c.log("INFO", "T3 Connect managed tunnel recovered", "") }; if !mended && !asked { return } }
+        .Err(e) => {
+            if can_retry(e) && !c.stopping() {
+                let wait = std.num.max(run.tries.next(e), COOLDOWN_MS)
+                run.due = t3.config.now_ms() + wait
+                u.retry = .Some(run)
+                return
+            }
+            c.warn("Failed to recover the T3 Connect managed tunnel", e)
+        }
+    }
+    if run.cooldown == COOLDOWN_MS { u.refusal_tried = run.request.rejected }
+    u.cooldown = run.cooldown
+    // From the end, or a recovery through a long outage would look settled at once.
+    u.recovered_at = t3.config.now_ms()
+}
+
+/// Only this server runs the tunnel, so a tunnel that leads elsewhere leads nowhere.
+fn Connect.watch_origin(c: Connect, mut u: Upkeep) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    let leads: Option<str> = match c.inspect() { .Some(facts) => facts.origin, .None => .None }
+    let here = "http://$LOOPBACK:${c.port}"
+    match leads {
+        .None => {}
+        .Some(to) => if to == here || to == "$here/" { u.watch_wait = WATCH_MS } else {
+            c.log("WARN", "T3 Connect routes this server's tunnel to another origin; registering this server again", "\"ingressOrigin\":${quoted(to)},\"localOrigin\":\"$here\"")
+            if (try desired_mode(c.secrets)).ok() != .Some(.Some(.PublishOnly)) {
+                match (try c.register(false)) {
+                    .Ok(r) => if r is .NeedsRecovery(config) { c.want_recovery(config, false) }
+                    .Err(e) => c.warn("Failed to register this server's T3 Connect origin again", e)
+                }
+            }
+            u.watch_wait = std.num.min(u.watch_wait * 2, LONGEST_COOLDOWN_MS)
+        }
+    }
+    u.watch_at = t3.config.now_ms() + u.watch_wait
+}
+
+/// The link's smaller duties: open requests to join an account, the relay's keys, webhooks held
+/// back while this machine was away, and old marks.
+fn Connect.duties(c: Connect) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, http.Client } {
+    let (request_at, prune_at, wake_at): (i64, i64, Option<i64>) = (0, 0, .None)
+    let (open, open_since): (Option<str>, i64) = (.None, 0)
+    let (seen, wakes): (u64, i64) = (0, 0)
+    while !c.stopping() {
+        let now = t3.config.now_ms()
+        if now >= request_at {
+            let linked = false
+            let found: Result<Option<str>, Problem> = try c.step_request(c.descriptor(), mut linked)
+            // A link that was only half made may still work, so it is confirmed either way.
+            if linked { std.sync.Shared.with_mutex(c.notes, |mut n| { n.register = true }) }
+            match found {
+                .Ok(id) => if id != open { open = id; open_since = now }
+                .Err(e) => { c.warn("T3 Connect host enrollment poll failed", e); if open is .None { open_since = now } }
+            }
+            request_at = now + if open is .Some(_) && now - open_since < 1_800_000 { 10_000 } else { WATCH_MS }
+        }
+        let (refresh, ready) = std.sync.Shared.with_mutex(c.keys, |mut t| -> (bool, bool) { (t.refresh_due, t.ready_due) })
+        if refresh || ready {
+            if c.secrets.find(RELAY_ISSUER) is .Some(issuer) {
+                if refresh { c.refresh_keys(issuer) }
+                if ready { c.report_ready(issuer) }
+            } else { std.sync.Shared.with_mutex(c.keys, |mut t| { t.refresh_due = false; t.ready_due = false }) }
+        }
+        let connections = std.sync.Shared.with_mutex(c.tunnel, |mut t| -> u64 { t.connections })
+        // cloudflared makes several connections, which ask only once.
+        if connections != seen { seen = connections; wake_at = .Some(now + 3_000); wakes = 0 }
+        if wake_at is .Some(at) && now >= at {
+            wake_at = .None
+            if (try c.wake_hooks()) is .Err(e) {
+                if wakes < 3 { wake_at = .Some(now + (2_000 << wakes)); wakes += 1 } else { c.warn("Could not ask T3 Connect to deliver held webhook requests", e) }
+            }
+        }
+        if now >= prune_at { prune_markers(c.secrets, now); prune_at = now + HOUR_MS }
+        std.time.sleep(std.time.Duration { ns: 200_000_000 })
+    }
+}
+
+/// Runs everything the link needs besides the tunnel itself, until [[Connect.stop]]. Then it gives
+/// the tunnel back and ends it.
+pub fn Connect.keep(c: Connect, roots: str) needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    scope {
+        let upkeep = fork { provide { std.sys.Env.Snapshot, Roots(roots) } { provide { http.ClientFetch(NET) } { c.upkeep() } } }
+        let duties = fork { provide { Roots(roots) } { provide { http.ClientFetch(NET) } { c.duties() } } }
+        let fetches = fork { provide { std.sys.Env.Snapshot, Roots(roots) } { provide { http.ClientFetch(NET) } { run_fetches(c) } } }
+        let looks = fork { provide { Roots(roots) } { provide { http.ClientFetch(NET) } { c.run_looks() } } }
+        while !c.stopping() { std.time.sleep(std.time.Duration { ns: 100_000_000 }) }
+        // Ends what still waits for an answer. The files are consistent at every such point.
+        upkeep.cancel()
+        duties.cancel()
+        fetches.cancel()
+        looks.cancel()
+    }
+    provide { Roots(roots) } { provide { http.ClientFetch(NET) } {
+        match (try c.give_back()) {
+            .Ok(released) => if released { c.log("INFO", "Released the managed tunnel on shutdown", "") }
+            .Err(e) => c.warn("Failed to release the managed tunnel on shutdown; the next link reuses it", e)
+        }
+    } }
+    c.close_tunnel()
+}
+
+test "recoveries that do not help come further and further apart" {
+    assert next_cooldown(COOLDOWN_MS, 0, false, false) == 240_000
+    assert next_cooldown(960_000, 0, false, false) == LONGEST_COOLDOWN_MS
+    assert next_cooldown(960_000, 960_000 + SETTLED_MS, false, true) == COOLDOWN_MS
+    assert next_cooldown(960_000, 0, true, false) == COOLDOWN_MS
+    assert next_cooldown(960_000, 0, true, true) == LONGEST_COOLDOWN_MS
+}

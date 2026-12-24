@@ -66,7 +66,10 @@ const main = Effect.gen(function* () {
   const sign = yield* ManagedRelay.ManagedRelayDpopSigner;
   const { token: clerkToken } = yield* Effect.promise(() => control("/session", { userId: user }));
   const machines = yield* relay.listEnvironments({ clerkToken });
-  const environmentId = machines[0]?.environmentId as never;
+  // PHONE_MACHINE is the machine's id. Without it there must be only one.
+  const wanted = process.env.PHONE_MACHINE;
+  if (!wanted && machines.length > 1) throw new Error("several machines: set PHONE_MACHINE");
+  const environmentId = (wanted ?? machines[0]?.environmentId) as never;
   let connected: any, access: any, socket: any, id = 0;
   const waiting = new Map<string, (exit: any) => void>();
   const chunks: any[] = [];

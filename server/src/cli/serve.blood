@@ -5,7 +5,7 @@ const RPC_THREADS: u64 = 6
 /// Folders whose checkpoints are taken at the same time.
 const CHORE_THREADS: u64 = 3
 /// Threads that answer HTTP requests which read much or wait.
-const HTTP_WORKERS: u64 = 3
+const HTTP_WORKERS: u64 = 6
 const HTTP_WAITING: u64 = 64
 const SECOND_NS: u64 = 1_000_000_000
 
@@ -126,7 +126,7 @@ pub fn serve(o: Options) -> u8
         let lock = t3.config.own_home(o.paths)?
         defer sqlite.Db.close(move lock)
         t3.config.prepare_database(o.paths)?
-        run(o)?
+        provide { http.DnsLookup } { run(o)? }
     } catch {
         Failed { message, code } => fail Failed { message, code }
         t3.config.Refused { message, code } => fail Failed { message, code }
@@ -134,11 +134,15 @@ pub fn serve(o: Options) -> u8
     }
 }
 
+/// Whether this machine's own loopback address leads to the server, as a tunnel needs.
+fn answers_locally(host: Option<str>) -> bool { is_loopback(host) || host == .Some("0.0.0.0") }
+
 /// Watches what can change behind the server's back: its settings files, and the desktop app that
 /// started it. Without that app nobody would stop this server and it would keep the home locked.
-fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, launcher_pid: Option<u64>, stop: http.ServerHandle, quit: std.sync.Channel<()>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Stdio }
+fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, paths: wire.Paths, written: t3.config.Runtime, launcher_pid: Option<u64>, stop: http.ServerHandle, quit: std.sync.Channel<()>)
+    needs { std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Stdio }
 {
+    let record = written.clone()
     let settings = stamp(paths.settings)
     let keys = stamp(paths.keybindings)
     let providers: u64 = 0
@@ -148,7 +152,10 @@ fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas
             settings = now
             let read = t3.config.load_settings(paths)
             if read.problem is .Some(why) { log("warning: ignoring settings.json: $why") }
-            else { std.sync.Shared.with_mutex(live, |mut l| l.settings_changed(read.value)) }
+            else {
+                std.sync.Shared.with_mutex(live, |mut l| l.settings_changed(read.value))
+                areas.connect.describe(std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() }))
+            }
         }
         let bound = stamp(paths.keybindings)
         if bound != keys {
@@ -159,6 +166,11 @@ fn watch(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas
         if checked != providers {
             providers = checked
             std.sync.Shared.with_mutex(live, |mut l| l.providers_changed())
+        }
+        let tunnel = areas.connect.tunnel_record()
+        if tunnel != record.tunnel {
+            record.tunnel = tunnel
+            let _ = try t3.config.write_runtime(paths, record)
         }
         if launcher_pid is .Some(pid) && (try std.sys.Process.kill(pid, 0)) is .Err(_) {
             log("desktop launcher is gone; shutting down the backend")
@@ -246,7 +258,7 @@ fn desktop_of(o: Options, now: i64) -> t3.auth.Desktop {
     }
 }
 
-fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { Failed, std.sys.IoError } {
+fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, http.HostLookup, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { Failed, std.sys.IoError } {
     let paths = o.paths
     let now = t3.config.now_ms()
     if (try t3.config.sync_keybindings(paths)) is .Err(e) { log("warning: cannot update keybindings.json: ${e.detail}") }
@@ -287,7 +299,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     around.vars.retain(|v| v.0 != CONTEXT_ENV)
     let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
     defer t3.provider.Wiring.release(move wiring)
-    let areas = t3.rpc.Areas.new(move orchestration, t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around))
+    let areas = t3.rpc.Areas.new(move orchestration, t3.provider.Workspace.new(wiring, paths.base_dir, o.cwd, around), t3.connect.Connect.open(paths, environment, answers_locally(o.host), machine.os, machine.arch))
     defer t3.rpc.Areas.release(move areas)
     let news_sink = news.sink()
     defer std.sync.Sink.release(move news_sink)
@@ -296,6 +308,7 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let (server, handle) = bind(o) catch { Failed { message, code } => { sqlite.Db.close(move db); fail Failed { message, code } } }
     defer http.ServerHandle.release(move handle)
     let port = server.port()
+    areas.connect.listens(port)
     let origin = local_origin(o.host, port)
     let (cookie, old_cookie) = cookie_of(paths, environment, o.host, o.desktop, port)
     let orchestration_setup = t3.rpc.orchestration_setup(paths, machine.home, settings.value)
@@ -322,6 +335,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
     let files = std.sync.Shared.new_mutex(t3.web.Files.open(o.client_dir))
     defer std.sync.Shared.release_mutex(move files)
+    areas.connect.describe(std.sync.Shared.with_mutex(live, |mut l| -> str { l.environment() }))
+    let roots = t3.connect.extra_roots()
     let out = frames.sink()
     defer std.sync.Sink.release(move out)
     let post = mail.sink()
@@ -349,8 +364,10 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         let hands_task = fork { run_hands(areas, paths, around, chores, errands) }
         let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
-        let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live, files) } { http.WorkerPool.run(pool) } }
-        let watch_task = fork { watch(live, areas, paths, parent, handle, quit) }
+        let http_task = fork { provide { http.SseHub.None, t3.connect.Roots(roots) } { provide { http.ClientFetch(t3.connect.NET) } { provide { t3.web.Areas(live, files) } { http.WorkerPool.run(pool) } } } }
+        let watch_task = fork { watch(live, areas, paths, record, parent, handle, quit) }
+        let link_task = fork { provide { std.sys.Env.Snapshot } { areas.connect.keep(roots) } }
+        let tunnel_task = fork { provide { std.sys.Env.Snapshot, t3.connect.Roots(roots) } { provide { http.ClientFetch(t3.connect.LOCAL_NET) } { t3.connect.run_tunnel(areas.connect) } } }
         let fault: Option<str> = provide { PrivateNet(turned, o.lan), t3.web.Site(live, files), http.Ticker.None, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
             try { server.run_on_signals(signals)?; .None } catch {
                 std.sys.IoError { kind, .. } => .Some("$kind")
@@ -359,6 +376,9 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         }
         http.WorkerPool.close(pool)
         http_task.join_ok()
+        areas.connect.stop()
+        link_task.join_ok()
+        tunnel_task.join_ok()
         // A launch at work takes back what nobody can use yet, which the engine must record.
         areas.orchestration.board.close()
         // What the agents still say is stored before the engine ends.
