@@ -1,0 +1,208 @@
+/// Issues on GitHub, for agents: reading them, and linking them to threads. Nothing here changes an
+/// issue itself.
+namespace t3.tools
+
+fn is_issue_tool(tool: str) -> bool { tool is "list_issues" | "read_issue" | "link_issue" | "unlink_issue" | "list_thread_issues" }
+
+/// What an issue is known by. `own`: the project's own repository has it.
+@derive(Eq, Show)
+struct Issue { project: str, scope: str, key: str, url: str = "", own: bool = true }
+
+fn Issue.fields(i: Issue) -> Vec<(str, t3.orch.J)> { [("projectId", .Str(i.project.clone())), ("tracker", .Str("github")), ("host", .Str("github.com")), ("scope", .Str(i.scope.clone())), ("key", .Str(i.key.clone()))] }
+fn Issue.json(i: Issue) -> t3.orch.J {
+    let out = t3.orch.obj(i.fields())
+    if !i.url.is_empty() { out.set("url", .Str(i.url.clone())) }
+    out
+}
+fn Issue.is(i: Issue, link: t3.orch.J) -> bool {
+    let low = std.text.ascii_lower_str(link.str_or("scope", ""))
+    link.is_str("tracker", "github") && link.is_str("host", "github.com") && low == std.text.ascii_lower_str(i.scope) && std.text.ascii_lower_str(link.str_or("key", "")) == std.text.ascii_lower_str(i.key)
+}
+
+fn issue_failure(operation: str, detail: str) -> Failure { named("IssueOperationError", "Issue operation $operation failed: $detail") }
+
+/// Asks the part that reads issues.
+fn Desk.issues(d: Desk, tag: str, payload: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    match d.areas.workspace.pulls.issue_call("issues.$tag", value_of(payload)) {
+        .Ok(text) => t3.orch.J.stored(text)
+        .Err(why) => {
+            let e = t3.orch.J.stored(why)
+            if e.is_str("_tag", "IssueOperationError") { fail issue_failure(e.str_or("operation", tag), e.str_or("detail", "The request failed.")) }
+            fail named("IssueUnavailableError", match e.str_or("reason", "") {
+                "tool-missing" => "The tool this tracker is read through is not installed or set up."
+                "unauthenticated" => "This tracker has no working credentials."
+                _ => "Issues cannot be browsed for this project yet."
+            })
+        }
+    }
+}
+
+/// The repository whose issues a project has.
+fn Desk.tracker_of(d: Desk, project: str) -> str needs { std.sys.Clock } fails { Failure } {
+    if d.areas.workspace.pulls.forge_of(project) is .Some(h) { if h.host == "github.com" { return h.repository.clone() } }
+    fail named("IssueProjectNotFoundError", "Project $project was not found or has no issue tracker.")
+}
+
+/// `ENG-7`: a key of a tracker that is no Git host.
+priv fn has_prefix(key: str) -> bool {
+    let at: Option<u64> = try key.find("-")
+    let i = at ?? return false
+    let letters = 0u64
+    for c in key[0..i].chars() { if !((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') { return false }; letters += 1 }
+    let digits = 0u64
+    for c in key[i + 1..].chars() { if c < '0' || c > '9' { return false }; digits += 1 }
+    letters > 0 && digits > 0
+}
+
+/// The issue an address on GitHub names, as repository and number.
+priv fn parse_issue_address(url: str) -> Option<(str, str)> {
+    let (host, parts) = web_parts(url)?
+    if host != "github.com" || parts.len() < 4 || parts[2] != "issues" { return .None }
+    let number: Option<i64> = try std.text.parse_i64(parts[3])
+    if (number ?? 0) <= 0 { return .None }
+    .Some((std.text.ascii_lower_str("${parts[0]}/${parts[1]}"), "${number ?? 0}"))
+}
+
+/// Which issue a call means. An address wins over a key. It is read through the project that has the
+/// repository, or else through `project`, which then only lends its sign-in.
+fn Desk.issue_named(d: Desk, input: t3.orch.J, project: str) -> Issue needs { std.sys.Clock } fails { Failure } {
+    if input.str_at("url") is .Some(url) {
+        let (scope, key) = parse_issue_address(url) ?? fail issue_failure("resolveUrl", "This is not a recognised issue URL.")
+        if d.areas.workspace.pulls.project_on(scope, project) is .Some(found) {
+            let (through, own) = found.clone()
+            let is_own = own is .Some(_)
+            return Issue { project: through, scope: own ?? scope.clone(), key: key.clone(), url, own: is_own }
+        }
+        fail issue_failure("resolveUrl", "No project in T3 Code is on github.com. Add any github.com project to read its issues.")
+    }
+    let given = input.str_at("key") ?? fail named("IssueTargetIncompleteError", "Pass either url, or key (with projectId when not running inside a T3 thread).")
+    let scope = d.tracker_of(project)?
+    let key = std.text.ascii_upper_str(given.trim())
+    if has_prefix(key) { fail issue_failure("scope", "This project does not track ${given.trim()}. Name the project bound to its team, or pass the issue's URL.") }
+    Issue { project: project.clone(), scope, key }
+}
+
+fn thread_issues(thread: t3.orch.J) -> Vec<t3.orch.J> { members(thread, "issues") }
+
+fn each_of(list: Vec<t3.orch.J>, key: str) -> t3.orch.J {
+    let out: Vec<t3.orch.J> = []
+    for x in list { out.push(field(x, key)) }
+    .Arr(out)
+}
+
+fn list_issues(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let project = input.str_at("projectId") ?? d.me()?.str_or("projectId", "")
+    let _ = d.tracker_of(project)?
+    let ask = picked(input, ["query", "limit", "cursors"])
+    ask.set("projectId", .Str(project))
+    ask.set("state", .Str(input.str_or("state", "open")))
+    let page = d.issues("list", ask)?
+    let rows: Vec<t3.orch.J> = []
+    for e in members(page, "entries") {
+        let row = picked(e, ["projectId", "tracker", "host", "scope", "key", "url", "displayKey", "title", "state"])
+        row.set("author", field(field(e, "author"), "login"))
+        row.set("assignees", each_of(members(e, "assignees"), "login"))
+        row.set("labels", each_of(members(e, "labels"), "name"))
+        for k in ["updatedAt", "commentCount"] { row.set(k, field(e, k)) }
+        rows.push(row)
+    }
+    let errors: Vec<t3.orch.J> = []
+    for e in members(page, "errors") { errors.push(picked(e, ["projectId", "message"])) }
+    t3.orch.obj([("issues", .Arr(rows)), ("nextCursors", page.copy_at("nextCursors") ?? t3.orch.J.Obj([])), ("errors", .Arr(errors))])
+}
+
+fn read_issue(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let i = d.issue_named(input, input.str_at("projectId") ?? d.me()?.str_or("projectId", ""))?
+    let detail = d.issues("detail", t3.orch.obj(i.fields()))?
+    let out = i.json()
+    if i.url.is_empty() { out.set("url", field(detail, "url")) }
+    for k in ["displayKey", "title", "state", "writable", "capabilities", "states"] { out.set(k, field(detail, k)) }
+    out.set("author", field(field(detail, "author"), "login"))
+    out.set("assignees", each_of(members(detail, "assignees"), "login"))
+    out.set("labels", each_of(members(detail, "labels"), "name"))
+    for k in ["createdAt", "updatedAt", "closedAt", "body"] { out.set(k, field(detail, k)) }
+    let comments: Vec<t3.orch.J> = []
+    for c in members(detail, "comments") {
+        let row = picked(c, ["id"])
+        row.set("author", field(field(c, "author"), "login"))
+        for k in ["body", "createdAt"] { row.set(k, field(c, k)) }
+        if c.is_true("internal") { row.set("internal", .Bool(true)) }
+        comments.push(row)
+    }
+    out.set("comments", .Arr(comments))
+    out.set("commentsTruncated", .Bool(!detail.lacks("commentsCursor") || detail.is_true("commentsUnavailable")))
+    let pulls: Vec<t3.orch.J> = []
+    for p in members(detail, "linkedPullRequests") { pulls.push(picked(p, ["url", "title", "state", "closesIssue"])) }
+    out.set("linkedPullRequests", .Arr(pulls))
+    out
+}
+
+/// The thread whose links change, by the same rules as its pull requests.
+fn Desk.issue_thread(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    if input.str_at("threadId") is .Some(id) { if d.thread(id)?.is_null() { fail named("IssueThreadNotFoundError", "Thread $id was not found.") } }
+    d.linking(input)?
+}
+
+fn link_issue(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let thread = d.issue_thread(input)?
+    let project = input.str_at("projectId") ?? thread.str_or("projectId", "")
+    let i = d.issue_named(input, project)?
+    // A project that only lent its sign-in does not own the link: its issues would never show it.
+    if !i.own && i.project != project { fail issue_failure("link", "Project $project has no github.com issue tracker for ${i.scope}.") }
+    // Reading it proves that it is there, and names it for the thread's row.
+    let detail = d.issues("detail", t3.orch.obj(i.fields()))?
+    let url = if i.url.is_empty() { detail.str_or("url", "") } else { i.url.clone() }
+    let already = thread_issues(thread).any({ l => i.is(l) })
+    if !already {
+        let fields = i.fields()
+        fields.push(("url", .Str(url.clone())))
+        for k in ["displayKey", "title"] { fields.push((k.clone(), field(detail, k))) }
+        fields.push(("source", .Str("agent")))
+        let _ = d.command("thread.issue.link", d.command_id("issue-link", .None), thread.str_or("id", ""), fields)?
+    }
+    let out = t3.orch.obj(i.fields())
+    out.set("url", .Str(url))
+    out.set("alreadyLinked", .Bool(already))
+    out
+}
+
+fn unlink_issue(d: Desk, input: t3.orch.J) -> t3.orch.J needs { std.sys.Random, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    let thread = d.issue_thread(input)?
+    let i = d.issue_named(input, input.str_at("projectId") ?? thread.str_or("projectId", ""))?
+    let out = i.json()
+    let links = thread_issues(thread).filter({ l => i.is(l) })
+    if !links.is_empty() {
+        let _ = d.command("thread.issue.unlink", d.command_id("issue-unlink", .None), thread.str_or("id", ""), i.fields())?
+        out.set("url", field(links[0], "url"))
+    }
+    out.set("wasLinked", .Bool(!links.is_empty()))
+    out
+}
+
+fn list_thread_issues(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let me = d.me()?
+    let id = input.str_at("threadId") ?? me.str_or("id", "")
+    let thread = d.thread(id)?
+    if thread.is_null() { fail named("IssueThreadNotFoundError", "Thread $id was not found.") }
+    let out: Vec<t3.orch.J> = []
+    for l in thread_issues(thread) { out.push(picked(l, ["projectId", "tracker", "host", "scope", "key", "url", "source", "displayKey", "title"])) }
+    t3.orch.obj([("issues", .Arr(out))])
+}
+
+fn with_issues(d: Desk, name: str, input: t3.orch.J) -> t3.orch.J needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, sqlite.Raw } fails { Failure } {
+    if name == "list_thread_issues" { return list_thread_issues(d, input)? }
+    if !d.areas.workspace.tools.start_waiting() { fail issue_failure("read", "T3 Code is busy with other calls. Nothing was done. Try again in a moment.") }
+    let said: Result<t3.orch.J, Failure> = try {
+        match name { "list_issues" => list_issues(d, input)?, "read_issue" => read_issue(d, input)?, "link_issue" => link_issue(d, input)?, _ => unlink_issue(d, input)? }
+    }
+    d.areas.workspace.tools.stop_waiting()
+    match said { .Ok(j) => j.clone(), .Err(f) => fail f.clone() }
+}
+
+test "an issue is known by its address or its key" {
+    assert parse_issue_address("https://github.com/Acme/App/issues/12?x#y") == .Some(("acme/app", "12"))
+    assert parse_issue_address("https://github.com/acme/app/pull/12") is .None && parse_issue_address("https://github.com/acme/app/issues/0") is .None && parse_issue_address("https://gitlab.com/a/b/issues/1") is .None && parse_issue_address("12") is .None
+    assert has_prefix("ENG-7") && !has_prefix("7") && !has_prefix("ENG-") && !has_prefix("-7") && !has_prefix("A-B")
+    let i = Issue { project: "p", scope: "acme/app", key: "5" }
+    assert i.is(t3.orch.J.stored(r#"{"tracker":"github","host":"github.com","scope":"Acme/App","key":"5"}"#)) && !i.is(t3.orch.J.stored(r#"{"tracker":"github","host":"github.com","scope":"acme/app","key":"6"}"#))
+}
