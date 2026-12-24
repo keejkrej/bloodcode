@@ -8,13 +8,12 @@
 //   COMPACT         the context is compacted
 //   LATER name      a command in the background that ends when the file WORK/go/name is there
 //   HOLD name       goes on when that file is there
-//   CALL tool {…}   calls one of T3's tools; threads it names are linked from then on
-//   RUN command     asks to run it, and does run it when allowed
+//   CALL tool {…}   only during generation, delegates or sends a message back to the lead
 //   ASK question    asks which of two
-//   COUNT n ms      says n numbers, one every ms
+//   COUNT n ms WHAT says n numbers, one every ms, as "WHAT 1." or "Number 1."
+//   RUN touch approved   asks for permission, then writes a marker in this test's repository
 //   SAY text        a last word
 // A message that comes while a turn is at work is read between two steps, and said to be.
-import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -65,7 +64,7 @@ if (args.includes("-p")) {
     const got = await new Promise((done) => { waiting.set(request_id, done); write({ type: "control_request", request_id, request: { subtype: "can_use_tool", tool_name, input, tool_use_id } }); });
     return { ...got, tool_use_id };
   };
-  const gone = (name) => fs.existsSync(path.join(work, "go", name));
+  const gone = (name) => /^[a-zA-Z0-9_-]+$/.test(name) && fs.existsSync(path.join(work, "go", name));
 
   const piece = async () => {
     const what = roll(100), dir = process.cwd(), file = path.join(dir, "src", `${WORDS[roll(150)]}.blood`);
@@ -120,19 +119,21 @@ if (args.includes("-p")) {
         await pause(50);
         await emit({ type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 190000, post_tokens: 31000 } });
       } else if (step === "COUNT") {
-        const [n, ms = 100] = rest.split(" ").map(Number);
-        for (let i = 1; i <= n && !mine.stopped; i++) { await speak([{ type: "text", text: `Number ${i}.` }]); await read(); await pause(ms); }
-      } else if (step === "RUN") {
+        const [n, ms = 100, what = "Number"] = rest.split(" ");
+        for (let i = 1; i <= Number(n) && !mine.stopped; i++) { await speak([{ type: "text", text: `${what} ${i}.` }]); await read(); await pause(Number(ms)); }
+      } else if (step === "RUN" && rest === "touch approved" && process.env.LONG_THREAD_GENERATING === "0") {
         const got = await permission("Bash", { command: rest, description: "Asked for by the check" });
-        const said = got.behavior === "allow" ? execFileSync("/bin/sh", ["-c", rest], { encoding: "utf8" }) : "no";
-        await answered(got.tool_use_id, said || "(no output)");
-        last = got.behavior === "allow" ? "It ran." : "It was not allowed.";
+        const allowed = got.behavior === "allow";
+        if (allowed) fs.writeFileSync(path.join(work, "..", "repo", "approved"), "", { flag: "wx" });
+        await answered(got.tool_use_id, allowed ? "(no output)" : "no");
+        last = allowed ? "It ran." : "It was not allowed.";
       } else if (step === "ASK") {
         const got = await permission("AskUserQuestion", { questions: [{ question: rest, header: "Which", multiSelect: false, options: [{ label: "The first", description: "One" }, { label: "The second", description: "Two" }] }] });
         await answered(got.tool_use_id, JSON.stringify(got.updatedInput?.answers ?? {}));
         last = `You chose ${Object.values(got.updatedInput?.answers ?? {}).join(", ") || "nothing"}.`;
-      } else if (step === "CALL") {
+      } else if (step === "CALL" && process.env.LONG_THREAD_GENERATING === "1") {
         const cut = rest.indexOf(" "), name = rest.slice(0, cut), input = JSON.parse(rest.slice(cut + 1));
+        if (name !== "delegate_task" && !(name === "t3_thread_send" && input.threadId === "lead-of-many")) throw new Error("unexpected stand-in call");
         const got = servers["t3-code"] ? await mcp(servers["t3-code"]).ask("tools/call", { name, arguments: input }) : { error: { message: "no T3 tools were given" } };
         await tool(`mcp__t3-code__${name}`, input, got.result?.content ?? [{ type: "text", text: got.error?.message ?? "failed" }]);
         fs.appendFileSync(path.join(work, "calls"), `${JSON.stringify({ name, got })}\n`);

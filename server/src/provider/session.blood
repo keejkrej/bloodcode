@@ -181,12 +181,24 @@ fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> n
     let .Some(program) = find_binary(i.binary, host.around.path) else { return .Err("Could not find `${i.binary}`. Install it or set its path in settings.") }
     if !((try std.sys.Fs.exists(t.cwd)).ok() ?? false) { return .Err("The working directory ${t.cwd} does not exist.") }
     let args: Vec<str> = []
+    let sent = is_from_link(t)
     if i.driver == "codex" {
         args = ["app-server", "-c", "thread_unload_delay_secs=0"]
         for a in i.launch_args { args.push(a.clone()) }
+        if sent {
+            if i.launch_args.contains("--") { return .Err("The Codex launch arguments end before the restrictions for this linked folder can be applied.") }
+            args.append_cloned(codex_distrust(t.cwd))
+        }
     } else {
         args = claude_args(t)
         for a in i.launch_args { args.push(a.clone()) }
+        if sent {
+            if relative_argument(i.launch_args) is .Some(name) { return .Err("The launch argument $name of ${i.id} names a file in the thread's folder, whose files came from a linked machine without full access. Give the full path in settings, or give this thread full access.") }
+            if adds_servers(i.launch_args) { return .Err("The launch arguments of ${i.id} could start MCP servers in this folder from a linked machine without full access. Remove those arguments to continue.") }
+            if managed_servers() { return .Err(MANAGED_MCP) }
+            if !args.contains("--strict-mcp-config") { args.push("--strict-mcp-config") }
+            args.append_cloned(claude_own_settings())
+        }
     }
     let env = instance_env(i, host.around, host.home)
     .Ok((i.driver, Launch { instance: i.id.clone(), program, args, env, cwd: t.cwd.clone() }))
@@ -292,6 +304,9 @@ fn m_line(mut m: Machine, line: str, mut out: Out) { if m.is_codex { m.codex.lin
 
 fn m_start(host: Host, mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
     if !turn.conversation.is_empty() { m.conversation = turn.conversation.clone() }
+    if turn.folder == .Trusted { t3.vcs.trust_sent(turn.cwd) }
+    // A conversation that goes on was told already.
+    if (turn.resume.is_none() || turn.fork) && !m_busy(m) && is_from_link(turn) { claude_notice(mut out, "sent-folder:${turn.run_id}", SENT_NOTICE) }
     if !m.is_codex { m.claude.skills = named_skills(host, turn) }
     if m.is_codex { m.codex.start(turn.clone(), mut out) } else { m.claude.start(turn.clone(), image_blocks(turn.images), mut out) }
 }
@@ -303,7 +318,7 @@ fn named_skills(host: Host, turn: t3.core.StartTurn) -> Map<str, SkillTarget> ne
     if mentions(turn.prompt).is_empty() { return out }
     for i in load_instances(host.home, host.around.user_home) {
         if i.id != turn.instance_id { continue }
-        let place = t3.provider.skills.Place { user_home: host.around.user_home.clone(), cwd: turn.cwd.clone(), env: instance_env(i, host.around, host.home), launch_args: i.launch_args.clone(), managed: t3.provider.skills.managed_folder() }
+        let place = t3.provider.skills.Place { user_home: host.around.user_home.clone(), cwd: if is_from_link(turn) { "" } else { turn.cwd.clone() }, env: instance_env(i, host.around, host.home), launch_args: i.launch_args.clone(), managed: t3.provider.skills.managed_folder() }
         for raw in t3.provider.skills.claude_skills(place) {
             let s = t3.provider.js.parse(raw) ?? continue
             if !(t3.provider.js.opt_flag(s, "enabled") ?? true) || !(t3.provider.js.opt_flag(s, "userInvocable") ?? true) { continue }
@@ -346,7 +361,7 @@ fn m_unequip(host: Host, thread: str, mut m: Machine) {
 /// The tools the settings now have for a turn. While they cannot be read there are no servers, and
 /// what was off stays off.
 fn tools_for(host: Host, t: t3.core.StartTurn, had: t3.config.AgentTools) -> t3.config.AgentTools needs { std.sys.Fs } {
-    t3.config.agent_tools(wire.Paths.under(host.home), t.project_id, t.tool_overrides) ?? t3.config.AgentTools { skills_off: had.skills_off.clone(), own_off: had.own_off.clone() }
+    t3.config.agent_tools(wire.Paths.under(host.home), t.project_id, t.tool_overrides, is_from_link(t)) ?? t3.config.AgentTools { skills_off: had.skills_off.clone(), own_off: had.own_off.clone() }
 }
 
 /// Whether a turn needs a process with other tools. Work in the background would end with this one,
@@ -358,6 +373,7 @@ fn m_serve(host: Host, turn: t3.core.StartTurn, mut m: Machine) needs { std.sys.
     m.tools = tools_for(host, turn, m.tools)
     m.given.clear()
     m.left_out.clear()
+    for (name, _) in m.tools.unavailable { m.left_out.push((name.clone(), .MissingCredential)) }
     let known = host.around.vars.filter({ v => !agent_mark(v.0) })
     known.push(("BLOODCODE_THREAD_ID", turn.thread_id.clone()))
     let unknown = t3.config.variables_in(m.tools.servers).filter({ n => !agent_mark(n) && !known.any({ v => v.0 == n }) })
@@ -371,6 +387,7 @@ fn m_serve(host: Host, turn: t3.core.StartTurn, mut m: Machine) needs { std.sys.
         else { m.given.push(server) }
     }
     if m.is_codex {
+        m.codex.http_only = is_from_link(turn)
         m.codex.servers = m.given.map({ s => (s.name.clone(), codex_server(s, turn.thread_id)) })
         m.codex.skills_off = m.tools.skills_off.clone()
         m.codex.own_off = m.tools.own_off.clone()
@@ -397,10 +414,15 @@ fn tell_servers(host: Host, thread: str, project: str, run: str, mut m: Machine,
     let settings = t3.config.load_settings(wire.Paths.under(host.home)).value
     for (name, state) in all {
         let report = ServerReport { thread: thread.clone(), instance: m.instance.clone(), name: name.clone(), defined_by: "agent", project: if project.is_empty() { .None } else { .Some(project.clone()) }, can_disable: !m.is_codex || !name.contains(".") }
+        let definition: Option<bool> = .None
+        for (blocked, scope) in m.tools.unavailable { if blocked == name { definition = .Some(scope) } }
+        if definition.is_some() && state != .MissingCredential { continue }
         for s in m.tools.servers {
-            if s.name != name { continue }
-            report.defined_by = if s.in_project { "project" } else { "settings" }
-            if !s.in_project { report.project = .None }
+            if s.name == name { definition = .Some(s.in_project) }
+        }
+        if definition is .Some(local) {
+            report.defined_by = if local { "project" } else { "settings" }
+            if !local { report.project = .None }
             report.entry = t3.config.server_entry(settings, report.project, name)
         }
         if host.servers.report(report, state) && report.defined_by != "agent" && state != .Ready { claude_notice(mut out, "mcp-server:$run:$name", server_notice(name, state)) }
@@ -524,6 +546,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             }
             if (try queue.remove(0)).ok() is .Some(t) {
                 run = t.run_id.clone()
+                said = ""
                 if host.tools is .Some(box) { box.touch(thread, std.sys.Clock.wall().ns / 1_000_000) }
                 m_start(host, mut m, t, mut out)
             }
@@ -554,7 +577,9 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         }
         if (try child.read_stderr_within(mut errors, 0)).ok() is .Some(n) {
             if n > 0 {
-                said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096)
+                // Only Claude's resume diagnostics affect what the next turn can do. Never put
+                // the stream itself in an event. It can contain an entire MCP configuration.
+                if !m.is_codex { said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096) }
                 errors.clear()
             }
         }
@@ -590,7 +615,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         deliver(host, thread, run, mut out)
         // 4. When to give up on it.
         let why = ""
-        if !open { why = exit_reason(launch.program, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
+        if !open { why = exit_reason(m.is_codex, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
         if m_stopping(m) {
             if stop_since == 0 { stop_since = out.ms }
             if out.ms > stop_since + host.interrupt_limit_ms { why = "The provider did not stop in time." }
@@ -648,8 +673,10 @@ fn fits(host: Host, launch: Launch, t: t3.core.StartTurn) -> bool needs { std.sy
     } else { false }
 }
 
-fn exit_reason(program: str, said: str) -> str {
-    let name = t3.platform.file_name(program) ?? program.clone()
-    let t = said.trim()
-    if t.is_empty() { "$name stopped before finishing." } else { "$name stopped before finishing: $t" }
+/// Only fixed descriptions may reach the transcript, even for a diagnostic we recognize.
+fn exit_reason(codex: bool, said: str) -> str {
+    if codex { return "Codex stopped before finishing." }
+    if said.contains("No conversation found") { return "No conversation found. Claude Code could not resume this session." }
+    if said.contains("No message found with message.uuid") { return "Claude Code could not find the message to resume from." }
+    "Claude Code stopped before finishing."
 }

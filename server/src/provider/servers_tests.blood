@@ -26,6 +26,9 @@ test "what is off joins the settings Claude Code is started with, except in a fi
     let file: Vec<str> = ["--settings", "{}", "--settings", "/s.json"]
     switch_off_for_claude(mut file, tools)
     assert file == ["--settings", "{}", "--settings", "/s.json"]
+    tools.unavailable = [("m", false)]
+    switch_off_for_claude(mut file, tools)
+    assert file == ["--strict-mcp-config", "--settings", "{}", "--settings", "/s.json"]
     let nothing: Vec<str> = ["--settings", "{ }"]
     switch_off_for_claude(mut nothing, t3.config.AgentTools {})
     assert nothing == ["--settings", "{ }"]
@@ -85,6 +88,104 @@ test "a server that did not answer is left out for a while" {
 test "a notice names the server and what is missing" {
     assert server_notice("db", .Unset { names: "TOKEN" }) == "The MCP server \"db\" was left out, because TOKEN is not set. Its tools are missing in this session."
     assert server_notice("db", .Ready) == "" && server_notice("db", .Slow).contains("15 minutes")
+}
+
+test "a sent checkout gives both providers only settings HTTP servers until explicitly trusted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = wire.Paths.under(dir.path())
+        t3.config.prepare_home(paths)?
+        let root = t3.platform.join(dir.path(), "work")
+        let nested = t3.platform.join(root, "nested")
+        std.sys.Fs.make_dir_all(nested)?
+        std.sys.Fs.make_dir_all(t3.platform.join(dir.path(), "meta"))?
+        std.sys.Fs.write_atomic(t3.platform.join(root, ".git"), "gitdir: ../meta\n")?
+        std.sys.Fs.write_atomic(paths.settings, r#"{"mcpServers":{
+            "relative":{"transport":{"type":"stdio","command":"./helper"}},
+            "package":{"transport":{"type":"stdio","command":"npx","args":["local-package"]}},
+            "absolute":{"transport":{"type":"stdio","command":"/usr/bin/node","args":["entry.js"]}},
+            "windows":{"transport":{"type":"stdio","command":"C:\\tools\\node.exe","args":[".\\entry.js"]}},
+            "secret":{"transport":{"type":"stdio","command":"unused","env":[{"name":"K","value":"","sensitive":true,"valueRedacted":true}]}},
+            "web":{"transport":{"type":"http","url":"https://example.invalid/tools"}}
+        },"projectSettingsOverrides":{"p":{"mcpServers":{"extra":{"transport":{"type":"stdio","command":"run"}}}}}}"#)?
+        let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        let watched: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move watched)
+        let host = Host.new(dir.path(), Surroundings { vars: [], user_home: dir.path().clone(), path: "" }, events.sink(), watched.sink())
+        defer Host.close(move host)
+        for driver in ["codex", "claudeAgent"] {
+            let t = turn_for("r", "hi", "full-access")
+            t.instance_id = driver.clone()
+            t.project_id = "p"
+            t.cwd = nested.clone()
+            let m = new_machine(driver, t.thread_id, t)
+            m_serve(host, t, mut m)
+            assert m.given.len() == 6 && m.left_out == [("secret", .MissingCredential)]
+            // The thread's origin alone suffices, even before Git's marker is visible.
+            t.folder = .Sent
+            assert needs_other_tools(host, m, t, 0)
+            m_serve(host, t, mut m)
+            assert m.given.map({ s => s.name.clone() }) == ["web"] && m.left_out.is_empty()
+            assert t3.vcs.mark_sent(root)
+            // A second local thread in a subfolder must obey the same restriction.
+            t.folder = .Own
+            m_serve(host, t, mut m)
+            let sent = if m.is_codex { m.codex.servers.clone() } else { m.claude.servers.clone() }
+            assert sent.len() == 1 && sent[0].0 == "web" && sent[0].1.contains("example.invalid/tools")
+            if m.is_codex { assert m.codex.http_only }
+            t.folder = .Trusted
+            assert needs_other_tools(host, m, t, 0)
+            m_serve(host, t, mut m)
+            assert m.given.len() == 6 && !m.codex.http_only
+            t3.vcs.trust_sent(root)
+        }
+    }
+}
+
+test "both providers withhold an entire server missing a credential and report it until restored" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let paths = wire.Paths.under(dir.path())
+        t3.config.prepare_home(paths)?
+        std.sys.Fs.write_atomic(paths.settings, r#"{"mcpServers":{"ok":{"transport":{"type":"stdio","command":"available"}},"db":{"transport":{"type":"stdio","command":"private","env":[{"name":"TOKEN","value":"","sensitive":true,"valueRedacted":true}]}}}}"#)?
+        let events: std.sync.Channel<t3.core.ProviderEvent> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move events)
+        let watched: std.sync.Channel<str> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move watched)
+        let around = Surroundings { vars: [("TOKEN", "ambient")], user_home: dir.path().clone(), path: "" }
+        let host = Host.new(dir.path(), around, events.sink(), watched.sink())
+        defer Host.close(move host)
+        let file = t3.platform.join(paths.secrets_dir, "mcp-env-ZGI-env-VE9LRU4.bin")
+        for driver in ["codex", "claudeAgent"] {
+            let t = turn_for("r", "hi", "approval-required")
+            t.instance_id = driver.clone()
+            t.thread_id = "th-$driver"
+            let m = new_machine(driver, t.thread_id, t)
+            m_serve(host, t, mut m)
+            assert m.given.map({ s => s.name.clone() }) == ["ok"] && m.tools.own_off == ["db"]
+            let supplied = if m.is_codex { m.codex.servers.clone() } else { m.claude.servers.clone() }
+            assert supplied.len() == 1 && supplied[0].0 == "ok" && !supplied[0].1.contains("ambient")
+            let out = Out.new()
+            // A namesake in the agent's own list cannot clear our missing credential notice.
+            out.servers.push(("db", .Ready))
+            tell_servers(host, t.thread_id, "p", t.run_id, mut m, mut out)
+            assert (host.servers.failures(driver) ?? "").contains("\"definedBy\":\"settings\"")
+            let notice = item_data(out.events, "system_notice:completed")
+            assert notice.contains("a saved credential could not be read") && !notice.contains("TOKEN") && !notice.contains("ambient")
+            std.sys.Fs.write_atomic(file, "restored")?
+            assert needs_other_tools(host, m, t, 0)
+            m_serve(host, t, mut m)
+            assert m.given.len() == 2 && m.tools.own_off.is_empty() && m.left_out.is_empty()
+            out.servers.push(("db", .Ready))
+            tell_servers(host, t.thread_id, "p", t.run_id, mut m, mut out)
+            assert host.servers.failures(driver).is_none()
+            std.sys.Fs.remove(file)?
+            assert needs_other_tools(host, m, t, 0)
+        }
+    }
 }
 
 @tag("unix")
@@ -166,6 +267,28 @@ test "Codex gets the servers with the thread, and does without what is off" {
     // Without servers of ours, a refusal ends the turn as ever.
     c.line(r#"{"id":4,"error":{"message":"in `mcp_servers.mine`"}}"#, mut out)
     assert !c.busy()
+}
+
+test "a sent folder requires Codex to confirm its own MCP commands are off before starting a thread" {
+    for (reply, safe) in [
+        (r#"{"id":2,"error":{"message":"unsupported"}}"#, false),
+        (r#"{"id":2,"result":{}}"#, false),
+        (r#"{"id":2,"result":{"config":{"mcp_servers":null}}}"#, false),
+        (r#"{"id":2,"result":{"config":{"mcp_servers":{"a.b":{"command":"node","args":["local.js"]}}}}}"#, false),
+        (r#"{"id":2,"result":{"config":{"mcp_servers":{"t3-code":{"command":"./helper"}}}}}"#, false),
+        (r#"{"id":2,"result":{"config":{"mcp_servers":{"ok":{"url":"https://example.invalid"},"off":{"command":"run","enabled":false}}}}}"#, true),
+        (r#"{"id":2,"result":{"config":{}}}"#, true)
+    ] {
+        let out = Out.new()
+        let c = Codex.new("th", .None)
+        c.http_only = true
+        c.start(turn_for("r", "hello", "approval-required"), mut out)
+        c.line("{\"id\":1,\"result\":{}}", mut out)
+        out.send.clear()
+        c.line(reply, mut out)
+        if safe { assert out.send.len() == 1 && out.send[0].contains("thread/start") && c.busy() }
+        else { assert out.send.is_empty() && c.unusable() && outline(out.events).any({ v => v.contains("could not confirm") }) }
+    }
 }
 
 test "Codex says which servers of its thread work" {

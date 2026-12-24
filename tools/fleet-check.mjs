@@ -4,12 +4,12 @@
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
 // usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { fleet } from "./fleet-machines.mjs";
+import { fleet, startProbe } from "./fleet-machines.mjs";
 import { relay } from "./stand-in-relay.mjs";
 import { check, finish, pause, running, until } from "./test-server.mjs";
 
@@ -22,7 +22,7 @@ const { children, environment, homeOf, repoOf, machine, certificate, proxy, parr
 
 /** Runs the probe through its steps. `lines` is what it printed; `on` calls back at a line. */
 function drive(home, port, steps, { pem, keychain, via, on = {} } = {}) {
-  const child = spawn(probe, [ours, home, port, ...steps], { cwd: root, env: { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) }, stdio: ["ignore", "ignore", "pipe"] });
+  const child = startProbe(probe, ours, home, port, steps, root, { ...environment(home), ...(pem && { ROOT_PEM: pem }), ...(keychain && { KEYCHAIN: keychain }), ...(via && { RELAY: via }) });
   children.add(child);
   const run = { lines: [], child };
   let rest = "";
@@ -137,6 +137,12 @@ const parts = {
     set(0);
     r = await go("count:4", "on:3", "is:signin", ...both, "keychain:-128", "forget", "count:3", "error");
     check("after that it wants a code; one whose session cannot be deleted is removed, with a hint", r.code === 0 && r.lines.some((l) => /error: .*Revoke it on that machine/.test(l)), r.lines.filter((l) => /error/.test(l)).slice(-1));
+    set(0);
+    r = await go("count:3", "on:1", "is:online", "keychain:-128", `pair:http://127.0.0.1:${base + 1} ${await box.code()}`, "job", "error", "is:online");
+    check("a refused replacement works for this launch only", r.code === 0 && r.lines.some((l) => /error: .*only until this app quits/.test(l)));
+    set(0);
+    r = await go("count:3", "on:1", "is:signin", "machines");
+    check("restarting cannot reuse the previous Keychain entry with the new roster", r.code === 0 && machines(r).some((l) => /no matching session/.test(l)), machines(r));
     await Promise.all([box.stop(), hub.stop(), late.stop()]);
   },
   /** What is shown of a machine that is off when the app starts, and what is kept for that. */

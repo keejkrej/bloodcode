@@ -104,29 +104,45 @@ pub struct Place {
     position: i64
     /// Known for a row of the thread's own.
     ordinal: Option<i64>
+    /// Fallback for an inherited row if its source position is also gone.
+    inherited: Option<i64> = .None
     /// The page holds the row itself too.
     inclusive: bool = false
 }
 
-fn place_text(sequence: i64, thread: str, item: str, position: i64, ordinal: Option<i64>) -> str {
+const CURSOR_LIMIT: u64 = 4096
+
+fn place_text(sequence: i64, thread: str, item: str, position: i64, ordinal: Option<i64>, inherited: Option<i64> = .None) -> str {
     let j = obj([("v", J.int(1)), ("seq", J.int(sequence)), ("st", .Str(thread.clone())), ("si", .Str(item.clone())), ("p", J.int(position))])
     if ordinal is .Some(o) { j.set("o", J.int(o)) }
+    // Old readers treat o as local. Keep their position fallback and add an
+    // inherited ordinal only when it fits inside the same cursor size limit.
+    if inherited is .Some(o) {
+        j.set("io", J.int(o))
+        let encoded = std.enc.base64_str(std.bytes.of_str(j.text()), .UrlNoPad)
+        if encoded.len() <= CURSOR_LIMIT { return encoded }
+        j.remove("io")
+    }
     std.enc.base64_str(std.bytes.of_str(j.text()), .UrlNoPad)
 }
 
 fn row_place(sequence: i64, row: Row, position: u64) -> str {
-    place_text(sequence, row.source_thread, row.source_item, position.to_i64(), if row.visibility == "local" { .Some(row.ordinal) } else { .None })
+    place_text(sequence, row.source_thread, row.source_item, position.to_i64(),
+        if row.visibility == "local" { .Some(row.ordinal) } else { .None },
+        if row.visibility == "inherited" && row.kind != "fork" { .Some(row.ordinal) } else { .None })
 }
 
 /// The place a client sent back; none when no server wrote it.
 pub fn read_place(cursor: str) -> Option<Place> {
-    if cursor.len() == 0 || cursor.len() > 4096 { return .None }
+    if cursor.len() == 0 || cursor.len() > CURSOR_LIMIT { return .None }
     let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(cursor), .UrlNoPad)).ok()?
     let text = (try std.text.from_utf8(bytes)).ok()?
     let j = J.stored(text)
     if j.int_at("v") != .Some(1) || (j.int_at("seq") ?? -1) < 0 || (j.int_at("p") ?? -1) < 0 { return .None }
     if j.str_or("st", "") == "" || j.str_or("si", "") == "" || (j.has("o") && (j.int_at("o") ?? -1) < 0) { return .None }
+    if j.has("io") && (j.has("o") || (j.int_at("io") ?? -1) < 0) { return .None }
     .Some(Place {
+        inherited: j.int_at("io"),
         thread: j.str_or("st", ""), item: j.str_or("si", ""), position: j.int_at("p") ?? 0, ordinal: j.int_at("o"), inclusive: j.is_true("inclusive"),
     })
 }
@@ -143,6 +159,30 @@ fn rows_before(rows: Vec<Row>, place: Place) -> u64 {
         if reached { return i }
     }
     rows.len()
+}
+
+/// A lost inherited row can have lost neighbours too. Locate its source
+/// segment by the fork marker that ends it, so an id in a different branch
+/// or an ordinal from the next generation cannot move the boundary.
+fn inherited_end(db: sqlite.Db, all: Vec<Row>, place: Place) -> Option<u64> needs { sqlite.Raw } fails { ReadError } {
+    let .Some(end) = all.find_index({ r => r.kind == "fork" && r.source_thread == place.thread && r.item_thread != place.thread }) else { return .None }
+    // The positions table normally outlives a hidden item. A projection
+    // without positions (such as an imported history) can still hold it.
+    let saved = rows(db, """
+        SELECT ordinal FROM orchestration_v2_turn_item_positions WHERE thread_id = ?1 AND turn_item_id = ?2
+        UNION ALL
+        SELECT ordinal FROM orchestration_v2_projection_turn_items WHERE thread_id = ?1 AND turn_item_id = ?2 LIMIT 1
+        """, [.Text(place.thread.clone()), .Text(place.item.clone())])?
+    let ordinal: Option<i64> = if saved.get_view(0) is .Some(r) { .Some(r[0].int()) } else { place.inherited.clone() }
+    let .Some(o) = ordinal else { return .None }
+    let at = end
+    while at > 0 {
+        let row = all[at - 1].clone()
+        if row.source_thread != place.thread || row.kind == "fork" || row.visibility != "inherited" { break }
+        if row.ordinal < o || (row.ordinal == o && std.text.cmp(row.source_item, place.item) is .Less) { break }
+        at -= 1
+    }
+    .Some(at)
 }
 
 /// What an older page is asked for besides its place.
@@ -180,14 +220,14 @@ fn missing_requests(rows: Vec<Row>, page: Vec<Row>) -> Vec<Row> {
 }
 
 /// The subagent records that `rows` of the thread's own show.
-fn page_subagents(db: sqlite.Db, thread_id: str, page: Vec<Row>) -> Vec<(str, str)> needs { sqlite.Raw } fails { ReadError } {
+fn page_subagents(db: sqlite.Db, thread_id: str, page: Vec<Row>, bodies: bool) -> Vec<(str, i64, str)> needs { sqlite.Raw } fails { ReadError } {
     let ids: Vec<J> = []
-    for r in page { if r.kind == "subagent" && r.source_thread == thread_id { ids.push(.Str(J.stored(r.body.text()).str_or("subagentId", ""))) } }
+    for r in page { if r.kind == "subagent" && r.source_thread == thread_id && !r.body.is_null() { ids.push(.Str(J.stored(r.body.text()).str_or("subagentId", ""))) } }
     if ids.len() == 0 { return [] }
     rows(db, """
-        SELECT subagent_id, payload_json FROM orchestration_v2_projection_subagents
+        SELECT subagent_id, octet_length(payload_json), CASE WHEN ?3 THEN payload_json END FROM orchestration_v2_projection_subagents
         WHERE thread_id = ?1 AND subagent_id IN (SELECT value FROM json_each(?2)) ORDER BY COALESCE(started_at, ''), subagent_id ASC
-        """, [.Text(thread_id.clone()), .Text(J.Arr(ids).text())])?.map({ r => (r[0].text(), r[1].text()) })
+        """, [.Text(thread_id.clone()), .Text(J.Arr(ids).text()), .Int(if bodies { 1 } else { 0 })])?.map({ r => (r[0].text(), r[1].int(), r[2].text()) })
 }
 
 /// The most a page may take, plus a row to tell whether there is more. Named
@@ -200,7 +240,11 @@ fn history_rows(db: sqlite.Db, id: str, wish: Wish) -> HistoryRows needs { sqlit
     let before = Before { runs: [] }
     if fork_source(thread).is_some() || wish.place.thread != id || wish.place.ordinal.is_none() || wish.through.is_some() || wish.from_start {
         let all = visible_rows(db, read_local(db, id)?, [])?
-        return HistoryRows { end: rows_before(all, wish.place), all, before }
+        let place = wish.place.clone()
+        if place.thread != id && place.ordinal.is_none() && !all.any({ r => r.source_thread == place.thread && r.source_item == place.item }) {
+            if inherited_end(db, all, place)? is .Some(end) { return HistoryRows { end, all, before } }
+        }
+        return HistoryRows { end: rows_before(all, place), all, before }
     }
     let limit = older_policy().turn_items.to_u64() + 1
     let all = last_items(db, id, limit, .Some(wish.place.clone()))?.map({ i => item_row(i, "local") })
@@ -242,12 +286,13 @@ pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqli
     let talk_only = wish.conversation && (prefix.user_turn || before_row(all, end).user_turn)
     let candidates: Vec<Row> = []
     for i in reach.first..end { if !talk_only || !is_step(all[i].kind) { candidates.push(all[i].clone()) } }
-    candidates = with_bodies(db, candidates)?
+    candidates = with_bodies(db, candidates, 0, policy.bytes)?
     let agents: Map<str, i64> = Map.new()
-    for (id, body) in page_subagents(db, thread_id, candidates)? { agents.insert(id.clone(), body.len().to_i64()) }
+    for (id, bytes, _) in page_subagents(db, thread_id, candidates, false)? { agents.insert(id.clone(), bytes) }
     let backwards: Vec<i64> = []
     for k in 0..candidates.len() {
         let r = candidates[candidates.len() - 1 - k].clone()
+        if r.body.is_null() { backwards.push(policy.bytes + 1); continue }
         let cost = row_json(r, k).text().len().to_i64()
         if r.kind == "subagent" && r.source_thread == thread_id {
             let id = J.stored(r.body.text()).str_or("subagentId", "")
@@ -284,8 +329,8 @@ pub fn read_history(db: sqlite.Db, thread_id: str, wish: Wish) -> J needs { sqli
         ("snapshotSequence", J.int(sequence)), ("items", .Arr(items)), ("nextCursor", next), ("hasMoreHistory", .Bool(fits.more || reach.more)),
     ])
     if if fits.more { fits.earlier_message } else { reach.earlier_message } { out.set("hasEarlierUserMessage", .Bool(true)) }
-    let shown_agents = page_subagents(db, thread_id, shown_page)?
-    if shown_agents.len() > 0 { out.set("subagents", .Arr(shown_agents.map({ a => J.Raw(a.1.clone()) }))) }
+    let shown_agents = page_subagents(db, thread_id, shown_page, true)?
+    if shown_agents.len() > 0 { out.set("subagents", .Arr(shown_agents.map({ a => J.Raw(a.2.clone()) }))) }
     out
 }
 

@@ -163,9 +163,10 @@ async function turns() {
     await settled("busy", (p) => p.runs[0].status === "running");
     ok(await send("busy", "two"));
     await quiet();
-    ok(await send("busy", "aside", { deliveryIntent: "auto" }));
+    ok(await send("busy", "aside", { deliveryIntent: "auto", messageId: "aside" }));
     await next("StartTurn", { run: one.run, prompt: "aside" });
     assert.deepEqual(statuses(await read("busy")), ["running", "queued"]);
+    v.say("MessageRead", { id: "aside" });
     v.message("a1", "worked");
     v.say("TurnCompleted");
     const two = await next("StartTurn", { prompt: "two" });
@@ -352,15 +353,65 @@ async function turns() {
     assert.equal((await read("cut")).runs.find((r) => r.status === "queued").queueHeld, true, "an answer frees nothing the user holds back");
     ok(await send("cut", "go on"));
     voice(await next("StartTurn", { thread: "cut", prompt: "go on" })).say("TurnCompleted");
+    // The official server implicitly releases the queue on the next ordinary message. Bloodcode
+    // deliberately requires an explicit resume, since a lost receipt can hide an action already taken.
+    await settled("cut", (x) => x.runs.filter((r) => r.status === "completed").length === 2);
+    await quiet();
+    assert.equal((await read("cut")).runs.find((r) => r.status === "queued").queueHeld, true);
+    ok(await thread("cut", { type: "queue.resume" }));
     voice(await next("StartTurn", { thread: "cut", prompt: "after" })).say("TurnCompleted");
     await calm(await settled("cut", (x) => x.runs.every((r) => ["cancelled", "completed"].includes(r.status))));
     ok(await send("unsent", "read this"));
     const c1 = await next("StartTurn", { thread: "unsent", prompt: "read this" });
     voice(c1).say("TurnCompleted");
+    await settled("unsent", (x) => x.runs.some((r) => r.status === "completed"));
+    await quiet();
+    assert.equal((await read("unsent")).runs.find((r) => r.status === "queued").queueHeld, true);
+    ok(await thread("unsent", { type: "queue.resume" }));
     const c2 = await next("StartTurn", { thread: "unsent", prompt: "never read" });
     voice(c2).say("TurnCompleted");
     await calm(await settled("unsent", (x) => x.runs.every((r) => r.status === "completed")));
     passed("answering an old question by message, and sending what was held");
+  }
+
+  {
+    await create("late");
+    ok(await send("late", "first"));
+    const first = await next("StartTurn", { thread: "late" });
+    voice(first).started();
+    await settled("late", (p) => p.runs[0].status === "running");
+    for (const id of ["seen", "unconfirmed"]) {
+      ok(await send("late", id, { messageId: id, deliveryIntent: "auto" }));
+      await next("StartTurn", { run: first.run, prompt: id });
+      if (id === "seen") voice(first).say("MessageRead", { id });
+    }
+    await settled("late", (p) => p.turnItems.some((i) => i.messageId === "seen" && i.status === "completed"));
+    await restart();
+    await quiet();
+    const held = await read("late");
+    assert.deepEqual(held.runs.map((r) => [r.status, r.userMessageId, r.queueHeld]).slice(1), [["queued", "unconfirmed", true]]);
+    assert.equal(held.messages.filter((m) => m.id === "unconfirmed").length, 1);
+    assert(held.turnItems.some((i) => i.title === "Message delivery not confirmed" && i.level === "warning"));
+    ok(await thread("late", { type: "queue.resume" }));
+    const second = await next("StartTurn", { thread: "late", prompt: "unconfirmed" });
+    voice(second).started();
+    await settled("late", (p) => p.runs.some((r) => r.id === second.run && r.status === "running"));
+    // The queued prompt is still unconfirmed even though the session opened.
+    await restart();
+    await quiet();
+    const again = await read("late");
+    const [waiting] = again.runs.filter((r) => r.status === "queued");
+    assert.deepEqual(again.runs.map((r) => r.status), ["cancelled", "cancelled", "queued"]);
+    assert.equal(waiting.queueHeld, true);
+    assert.equal(again.messages.find((m) => m.id === "unconfirmed").runId, waiting.id);
+    ok(await thread("late", { type: "queued-run.edit", runId: waiting.id, text: "checked" }));
+    ok(await thread("late", { type: "queue.resume" }));
+    const third = await next("StartTurn", { thread: "late", prompt: "checked" });
+    voice(third).say("MessageRead", { id: "unconfirmed" });
+    voice(third).say("TurnCompleted");
+    await calm(await settled("late", (p) => p.runs.some((r) => r.id === third.run && r.status === "completed")));
+    await quiet();
+    passed("lost steer and queued prompt receipts survive two process restarts without automatic replay");
   }
 
   {

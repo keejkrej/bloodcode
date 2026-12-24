@@ -1,0 +1,253 @@
+/// Making, listing and ending links. Signing in is what an agent from outside does with OAuth, only
+/// that a code from the other machine takes the place of its owner in a browser.
+namespace t3.peers
+
+/// Nothing listens there: the code comes back in the answer.
+const LINK_REDIRECT: str = "http://127.0.0.1/t3code-peer-link"
+const SIGN_IN_MS: i64 = 30_000
+const SIGN_IN_BYTES: u64 = 65_536
+
+/// What a link is asked for with. `expected` is the machine the person means, `expected_label` what
+/// they call it. `keep`: a machine that is linked already stays as it is, and the code unused.
+pub struct Wish { pub urls: Vec<str>, pub code: str, pub access: str, pub expected: Option<str> = .None, pub expected_label: Option<str> = .None, pub keep: bool = false }
+
+pub struct Linked { pub link: Link, pub already: bool }
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { LinkError } { std.sys.Random.bytes(n) catch { _ => fail broken() } }
+fn random_text(n: u64) -> str needs { std.sys.Random } fails { LinkError } { std.enc.base64_str(random(n)?, .UrlNoPad) }
+
+fn form_of(fields: [(str, str)]) -> str {
+    let out = ""
+    for (name, value) in fields {
+        if !out.is_empty() { out.push("&") }
+        out.push(name)
+        out.push("=")
+        std.url.encode_form(mut out, value)
+    }
+    out
+}
+
+/// One step of the sign-in: the status and the answer's JSON. No error names what was sent.
+fn step(origin: str, path: str, kind: str, body: str) -> (u16, t3.orch.J) needs { httpd.Client } fails { LinkError } {
+    let odd = because("incompatible", "$origin answered in a shape this version does not understand. Update both environments.")
+    let ask = httpd.ClientRequest.post("$origin$path").with_timeout(waits(SIGN_IN_MS)).with_max_response_bytes(SIGN_IN_BYTES).with_text_body(body).with_header("content-type", kind) catch { _ => fail odd }
+    let r = httpd.Client.execute(ask) catch { _ => fail because("unreachable", "$origin stopped answering while linking.") }
+    if r.status != 400 && (r.status < 200 || r.status > 299) { fail odd }
+    let v = t3.orch.J.parse(lossy(r.bytes())) ?? fail odd
+    (r.status, v)
+}
+
+/// The other machine's key for this link, and for how many seconds it holds.
+fn sign_in(p: Peers, origin: str, code: str, access: str) -> (str, i64) needs { httpd.Client, std.sys.Random } fails { LinkError } {
+    let odd = because("incompatible", "$origin answered in a shape this version does not understand. Update both environments.")
+    let me = t3.orch.obj([("client_name", .Str(p.client_name())), ("redirect_uris", .Arr([.Str(LINK_REDIRECT)])), ("software_id", .Str(t3.auth.LINK_SOFTWARE))])
+    let (status, registered) = step(origin, "/oauth/mcp/register", "application/json", me.text())?
+    if status == 400 { fail because("pairing_rejected", "The peer refused to register this environment.") }
+    let client = registered.str_at("client_id") ?? fail odd
+    if client.is_empty() || client.len() > 10_240 { fail odd }
+    let (verifier, state, resource) = (random_text(32)?, random_text(16)?, "$origin/mcp")
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let authorization = t3.orch.obj([("response_type", .Str("code")), ("client_id", .Str(client.clone())), ("redirect_uri", .Str(LINK_REDIRECT)), ("code_challenge", .Str(challenge)), ("code_challenge_method", .Str("S256")), ("state", .Str(state.clone())), ("resource", .Str(resource.clone()))])
+    let decision = t3.orch.obj([("_tag", .Str("pairing-code")), ("access", .Str(access.clone())), ("code", .Str(code.clone()))])
+    let (decided_status, decided) = step(origin, "/oauth/mcp/decision", "application/json", t3.orch.obj([("authorization", authorization), ("decision", decision)]).text())?
+    // Peer-supplied errors can repeat the pairing code. Only a fixed explanation reaches a card.
+    let refused = because("pairing_rejected", "The peer did not approve this link. Check that the code was made for linking with the selected access.")
+    if decided_status == 400 { fail refused }
+    let back = decided.str_at("redirectTo") ?? fail odd
+    let from = std.text.find(back, "?") ?? fail because("incompatible", "$origin answered the sign-in with an address this version cannot read. Update both environments.")
+    if back[0..from] != LINK_REDIRECT || back.contains("#") { fail odd }
+    let fields = back[from + 1..].clone()
+    let given: Option<str> = try std.url.query_param(fields, "code")
+    let same: Option<str> = try std.url.query_param(fields, "state")
+    let issuer: Option<str> = try std.url.query_param(fields, "iss")
+    let error: Option<str> = try std.url.query_param(fields, "error")
+    if given.is_none() || (given.clone() ?? "").is_empty() || same != .Some(state) || issuer != .Some(origin.clone()) || error.is_some() { fail refused }
+    let (traded_status, traded) = step(origin, "/oauth/mcp/token", "application/x-www-form-urlencoded", form_of([("grant_type", "authorization_code"), ("code", given ?? ""), ("redirect_uri", LINK_REDIRECT), ("client_id", client), ("code_verifier", verifier), ("resource", resource)]))?
+    if traded_status == 400 { fail refused }
+    granted(traded, access) ?? fail odd
+}
+
+/// Keep only a bounded bearer with exactly the scopes the user requested. No token, redirect or
+/// peer-supplied error text is included in a failure.
+fn granted(traded: t3.orch.J, access: str) -> Option<(str, i64)> {
+    let token = traded.str_at("access_token")?
+    let seconds = traded.int_at("expires_in")?
+    if !is_access(access) || !traded.is_str("token_type", "Bearer") || seconds <= 0 || seconds > t3.auth.SESSION_TTL_MS / 1000 { return .None }
+    if token.is_empty() || token.len() > 16_384 || !std.bytes.of_str(token).all({ b => b > 32 && b < 127 }) { return .None }
+    let scopes = std.text.split_whitespace(traded.str_at("scope")?)
+    let expected = t3.auth.mcp_client_scopes(access)
+    if scopes.len() != expected.len() || !expected.all({ s => scopes.contains(s) }) { return .None }
+    .Some((token, seconds))
+}
+
+test "a saved link needs the requested scopes and a bounded bearer" {
+    let reply = t3.orch.J.stored(r#"{"access_token":"token","token_type":"Bearer","expires_in":120,"scope":"orchestration:read"}"#)
+    assert granted(reply, "read-only") == .Some(("token", 120))
+    assert granted(reply, "auto").is_none()
+    reply.set("scope", .Str("orchestration:operate orchestration:read"))
+    assert granted(reply, "read-only").is_none() && granted(reply, "full-access").is_none() && granted(reply, "auto").is_some()
+    reply.set("expires_in", t3.orch.J.int(2_592_001))
+    assert granted(reply, "auto").is_none()
+    reply.set("expires_in", t3.orch.J.int(60))
+    reply.set("access_token", .Str(""))
+    assert granted(reply, "auto").is_none()
+}
+
+struct Checked { origin: str, peer: Peer }
+
+/// One address of a machine the person picked.
+fn check_address(url: str, expected: str, name: str) -> Checked needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    let origin = peer_origin(url)?
+    // On this machine anything may answer as the one picked.
+    if points_here(host_of(origin)) { fail because("unreachable", "$origin is this machine, not $name.") }
+    let peer = probe(origin, patience(origin))?
+    if peer.environment != expected { fail LinkError { reason: "unreachable", message: "$origin answered as another environment, ${peer.label}.", answered_as: .Some(peer.label.clone()) } }
+    Checked { origin, peer }
+}
+
+fn check_addresses(urls: [str], expected: str, name: str) -> Vec<Result<Checked, LinkError>> needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } {
+    std.tasks.par_map(urls, |url: str| -> Result<Checked, LinkError> { try check_address(url, expected, name) })
+}
+
+/// The machine to link to, and the addresses to keep for it.
+fn find_peer(w: Wish) -> (Peer, Vec<str>) needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    if w.urls.len() > 16 { fail because("unreachable", "Give at most 16 addresses for the machine.") }
+    let origins: Vec<str> = []
+    let Wish { expected, .. } = w
+    if expected is .None {
+        for url in w.urls { origins.push(peer_origin(url)?) }
+        if origins.is_empty() { fail because("unreachable", "That address is not an http or https address.") }
+        let peer = probe(origins[0], patience(origins[0]))?
+        return (peer, origins)
+    }
+    let want = expected ?? ""
+    let name = w.expected_label ?? want
+    let first: Option<Peer> = .None
+    let why: Vec<str> = []
+    let answered: Option<str> = .None
+    for r in check_addresses(w.urls, want, name) {
+        match r {
+            .Ok(c) => {
+                if !origins.contains(c.origin) { origins.push(c.origin.clone()) }
+                if first is .None { first = .Some(Peer { environment: c.peer.environment.clone(), label: c.peer.label.clone(), can: c.peer.can.clone() }) }
+            }
+            .Err(e) => { why.push(e.message.clone()); if answered is .None { answered = e.answered_as.clone() } }
+        }
+    }
+    let peer = first ?? fail LinkError { reason: "unreachable", message: "This environment could not reach $name: ${std.text.join(why, " ")}", answered_as: answered }
+    (peer, origins)
+}
+
+/// Links this server to another machine, or renews the link.
+fn Peers.link_with(p: Peers, w: Wish) -> Linked needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { LinkError } {
+    p.check_enabled()?
+    let (peer, origins) = find_peer(w)?
+    let primary = origins[0].clone()
+    let now = t3.config.now_ms()
+    if p.get(peer.environment)? is .Some(stored) && !stored.expired(now) {
+        if w.keep { return Linked { link: stored, already: true } }
+        // Anything can answer as a linked machine, so an address alone renews a link only where the
+        // link already goes, and never moves it.
+        if w.expected is .None && !stored.urls.contains(primary) { fail because("pairing_rejected", "$primary answers as ${stored.label}, which is already linked at another address. If ${stored.label} moved, forget that link first.") }
+    }
+    if peer.environment == p.me() { fail because("self", "That address is this environment.") }
+    if !peer.holds_limits() || !peer.can.contains("peerLinkPairingCodes") { fail too_old(peer.label) }
+    p.check_enabled()?
+    let (token, seconds) = sign_in(p, primary, w.code, w.access)?
+    p.check_enabled()?
+    let at = t3.config.now_ms()
+    // The key gets a name of its own before the link points at it, so both change together.
+    let secret = "peer-link-${std.enc.hex_str(random(16)?)}"
+    p.secrets.set(secret, token) catch { _ => fail broken() }
+    let urls: Vec<t3.orch.J> = []
+    for u in origins { urls.push(.Str(u.clone())) }
+    let before: Option<Link> = .None
+    let stored = try {
+        before = p.get(peer.environment)?
+        let _ = p.rows("INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1) ON CONFLICT (environment_id) DO UPDATE SET secret_name = excluded.secret_name, fenced = excluded.fenced, label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at, expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = NULL", [.Text(peer.environment.clone()), .Text(secret.clone()), .Text(peer.label.clone()), .Text(t3.orch.J.Arr(urls).text()), .Text(w.access.clone()), .Text(t3.config.iso(at)), .Text(t3.config.iso(at + seconds * 1000)), .Text(t3.config.iso(at))])?
+        p.get(peer.environment)? ?? fail broken()
+    } catch { LinkError { reason, message, answered_as } => {
+        // A key that no link names could never be removed.
+        let _ = try p.secrets.remove(secret)
+        fail LinkError { reason, message, answered_as }
+    } }
+    if before is .Some(old) && old.secret != secret { let _ = try p.drop_key(old) }
+    Linked { link: stored, already: false }
+}
+
+fn too_old(label: str) -> LinkError { because("incompatible", "$label runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.") }
+
+/// Forgets a key here, then ends its session on the other machine. Whether that worked, too.
+fn Peers.drop_key(p: Peers, l: Link) -> bool needs { httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    // Nothing here should depend on whether revocation can reach the old machine.
+    p.held.with_mutex({ mut h => {
+        h.awaited.retain({ a => a.environment != l.environment })
+        for u in l.urls { let _ = h.sessions.remove("${l.secret} $u") }
+    } })
+    let _ = p.relays.send(.Removed(l.environment.clone()))
+    if !link_secret(l.secret) { return false }
+    let token = p.secrets.find(l.secret)
+    p.secrets.remove(l.secret) catch { _ => fail broken() }
+    let key = token ?? return false
+    // Only the machine itself may see its key.
+    let (url, _) = first_answer(l.urls, l.environment, .None) catch { _ => return false }
+    let ask = httpd.ClientRequest.post("$url/oauth/mcp/revoke").with_timeout(waits(patience(url))).with_text_body(form_of([("token", key)])).with_header("content-type", "application/x-www-form-urlencoded") catch { _ => return false }
+    let r: Option<httpd.ClientResponse> = try httpd.Client.execute(ask)
+    r is .Some(said) && said.status >= 200 && said.status < 300
+}
+
+/// Forgets a link. `removed`: there was one. `ended_there`: the other machine ended its session.
+fn Peers.unlink_with(p: Peers, environment: str) -> (bool, bool) needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    let gone = p.rows("DELETE FROM peer_environment_links WHERE environment_id = ? RETURNING $COLUMNS", [.Text(environment.clone())])?
+    if gone.is_empty() { return (false, false) }
+    (true, p.drop_key(link_of(gone[0]))?)
+}
+
+/// Whether a link can be used now.
+fn status_of(l: Link, now: i64) -> (str, str) needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } {
+    if l.expired(now) { return ("expired", l.label.clone()) }
+    match (try first_answer(l.urls, l.environment, .Some(LIST_WAIT_MS))) { .Ok(found) => { let (_, peer) = found; ("reachable", peer.label) }, .Err(_) => ("unreachable", l.label.clone()) }
+}
+
+fn statuses(all: [Link], now: i64) -> Vec<(str, str)> needs { httpd.Client, std.sys.Clock, std.tasks.Tasks } { std.tasks.par_map(all, |l: Link| -> (str, str) { status_of(l, now) }) }
+
+/// Every link with whether it can be used now, which it asks the other machines.
+fn Peers.list_with(p: Peers) -> Vec<(Link, str)> needs { sqlite.Raw, httpd.Client, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    if !p.enabled() { return [] }
+    let all = p.all()?
+    let said = statuses(all, t3.config.now_ms())
+    let out: Vec<(Link, str)> = []
+    for i in 0..all.len() {
+        let (status, label) = said[i]
+        let named = all[i].clone()
+        p.rename(mut named, label)
+        out.push((named, status.clone()))
+    }
+    out
+}
+
+/// A link ready for a call: the address that answers as its machine, and the key for it.
+struct Ready { link: Link, url: str, token: str, can: Vec<str> }
+
+fn Peers.ready(p: Peers, environment: str) -> Ready needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    p.check_enabled()?
+    let unknown = because("unknown_link", "This environment is not linked to $environment. t3_environment_links lists the linked ones.")
+    let link = p.get(environment)? ?? fail unknown
+    let token: Option<str> = .None
+    for _ in 0..2 {
+        if link.expired(t3.config.now_ms()) { fail because("expired", "The link to ${link.label} expired. Link it again with a new pairing code from ${link.label}.") }
+        token = p.secrets.get(link.secret) catch { _ => fail broken() }
+        if token is .Some(_) { break }
+        // Linking again at this moment gave the key another name.
+        let latest = p.get(environment)? ?? fail unknown
+        if latest.secret == link.secret { break }
+        link = latest
+    }
+    let key = token ?? fail because("unknown_link", "The link to ${link.label} lost its credential. Link it again.")
+    let (url, peer) = first_answer(link.urls, environment, .None) catch { _ => fail because("unreachable", "${link.label} did not answer at ${std.text.join(link.urls, ", ")}.") }
+    // It may run an older version than when it was linked.
+    if !peer.holds_limits() { fail too_old(link.label) }
+    p.check_current(link)?
+    p.rename(mut link, peer.label)
+    Ready { link, url, token: key, can: peer.can.clone() }
+}

@@ -5,15 +5,15 @@ namespace t3desktop.client
 
 /// Work that waits on one machine.
 enum Chore {
-    Add { address: str, code: str }
+    Add { job: u64, address: str, code: str }
     /// `id` is who has to answer there.
-    Route { slot: u64, id: str, address: str, sealed: bool }
+    Route { job: u64, slot: u64, id: str, address: str, sealed: bool }
     /// Are these nearer addresses of a machine back?
     Probe { slot: u64, id: str, urls: Vec<str> }
     /// Gets a code from `to` and has `from` use it.
     Join { from: u64, to: u64, access: str }
     /// Goes to a machine with a code that another one got from it.
-    Enter { pass: Pass }
+    Enter { job: u64, via: u64, pass: Pass }
     /// The account at the user's relay, see `account.blood`.
     SignIn { relay: str, turn: u64 }
     Follow { turn: u64 }
@@ -56,7 +56,7 @@ fn Hub.admit(mut h: Hub, move saved: Saved, local: bool) {
     h.next_slot += 1
     let name = if saved.alias.len() > 0 { saved.alias.clone() } else if saved.name.len() > 0 { saved.name.clone() } else if local { "This computer" } else { "Unnamed machine" }
     let icon = if saved.face.len() > 0 { saved.face.clone() } else if saved.icon.len() > 0 { saved.icon.clone() } else { "server" }
-    h.members.push(Member { machine: t3desktop.model.Machine { id: saved.id.clone(), name, icon, local, os: saved.os.clone(), version: saved.version.clone() }, data: t3desktop.model.Data {} })
+    h.members.push(Member { machine: t3desktop.model.Machine { id: saved.id.clone(), name, icon, local, account: saved.account, os: saved.os.clone(), version: saved.version.clone() }, data: t3desktop.model.Data {} })
     h.slots.push(Slot { n, local, saved })
     h.posts.push(n)
 }
@@ -136,7 +136,9 @@ fn keep(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, rx: std.os.Fd)
 /// never inherit a relay route, including one written by an older build.
 fn Roster.for_account(mut r: Roster, l: Ledger) {
     let device = l.kept().jkt
-    r.machines.retain(|s| !s.account || device != "" && s.device == device)
+    // Older builds could accept an unverified peer's reported routes. Those rosters have
+    // no device binding, so a saved credential cannot safely be sent to any of them.
+    r.machines.retain(|s| s.device != "" && (!s.account || s.device == device))
     for i in 0..r.machines.len() {
         if r.machines[i].account { continue }
         let url = r.machines[i].relayed.clone()
@@ -254,8 +256,19 @@ fn tell(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, what: str) needs { std.s
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| { h[0].lost = .Some(what.clone()); h[0].news() })
 }
 
-fn Hub.begin_job(mut h: Hub) { h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy } }
-fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.job.state = state.clone(); h.news() }
+fn Hub.begin_job(mut h: Hub, admitting: bool = false) { h.job = t3desktop.model.MachineJob { n: h.job.n + 1, state: .Busy }; h.admitting = admitting }
+fn Hub.end_job(mut h: Hub, state: t3desktop.model.JobState) needs { std.sys.Net } { h.admitting = false; h.job.state = state.clone(); h.news() }
+
+/// Check queued UI orders as well as processed ones. A network reply must not race
+/// ahead of a cancellation while the keeper is waiting for the Keychain.
+fn Hub.job_current(h: Hub, job: u64) -> bool {
+    if h.closing || !h.admitting || h.job.n != job || !(h.job.state is .Busy) { return false }
+    for a in h.orders {
+        if a is .CancelMachineJob(id) && id == job { return false }
+        if a is .RemoveMachine(_) || a is .AddMachine { .. } || a is .AddRoute { .. } || a is .ConnectMachine { .. } || a is .SignOut { return false }
+    }
+    true
+}
 
 fn Hub.by_id(h: Hub, id: str) -> Option<u64> { h.members.find_index(|m| m.machine.id == id) }
 
@@ -268,15 +281,16 @@ fn Hub.pass(mut h: Hub, i: u64, a: t3desktop.model.Action) needs { std.sys.Net }
 fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { std.sys.Net } {
     match a {
         .AddMachine { address, code } => {
-            h.begin_job()
-            h.chores.push(.Add { address: address.clone(), code: code.clone() })
+            h.begin_job(true)
+            h.chores.push(.Add { job: h.job.n, address: address.clone(), code: code.clone() })
             h.news()
         }
+        .CancelMachineJob(job) => if h.admitting && h.job.n == job { h.end_job(.Idle) }
         .AddRoute { machine, address } => {
-            h.begin_job()
+            h.begin_job(true)
             let i = h.by_id(machine) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             if h.slots[i].local { h.end_job(.Failed("This computer needs no address.")); return [] }
-            h.chores.push(.Route { slot: h.slots[i].n, id: machine.clone(), address: address.clone(), sealed: h.slots[i].saved.sealed })
+            h.chores.push(.Route { job: h.job.n, slot: h.slots[i].n, id: machine.clone(), address: address.clone(), sealed: h.slots[i].saved.sealed })
             h.news()
         }
         .RemoveRoute { machine, url } => {
@@ -290,8 +304,16 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             let next: t3desktop.model.Action = if h.slots[i].saved.last == url { .Reconnect } else { .LookAt("") }
             h.pass(i, next)
         }
-        .ReconnectMachine(id) => { let i = h.by_id(id) ?? return []; h.pass(i, .Reconnect) }
+        .ReconnectMachine(id) => {
+            let i = h.by_id(id) ?? return []
+            if h.slots[i].saved.account && h.slots[i].needs_grant {
+                for k in 0..h.ledger.listed.len() {
+                    if h.ledger.listed[k].env == id { h.ledger.listed[k].at_ns = 0; h.ledger.listed[k].tries = 0 }
+                }
+            } else { h.pass(i, .Reconnect) }
+        }
         .RemoveMachine(id) => {
+            if h.admitting { h.end_job(.Idle) }
             let i = h.by_id(id) ?? return []
             if h.slots[i].local { return [] }
             let name = h.members[i].machine.name.clone()
@@ -330,10 +352,11 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             h.news()
         }
         .ConnectMachine { through, id } => {
-            h.begin_job()
+            h.begin_job(true)
             let i = h.by_id(through) ?? { h.end_job(.Failed("That machine is not in the list any more.")); return [] }
             h.news()
-            h.pass(i, .ConnectMachine { through: "", id: id.clone() })
+            h.slots[i].pair_request = .Some((h.job.n, id.clone()))
+            ring_raw(h.slots[i].wake)
         }
         .UnlinkMachines { from, to } => {
             h.begin_job()
@@ -341,7 +364,10 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
             h.news()
             h.pass(i, .UnlinkMachines { from: "", to: to.clone() })
         }
-        .SignIn { .. } | .CancelSignIn | .SignOut | .ShowMachine(_) => return h.account_order(a)
+        .SignIn { .. } | .CancelSignIn | .SignOut | .ShowMachine(_) => {
+            if h.admitting && a is .SignOut { h.end_job(.Idle) }
+            return h.account_order(a)
+        }
         _ => ()
     }
     []
@@ -351,28 +377,26 @@ fn Hub.order(mut h: Hub, a: t3desktop.model.Action) -> Vec<(str, str)> needs { s
 fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns, std.sys.Fs, std.sys.Env, std.tasks.Tasks, Secrets }
 {
-    let next = std.sync.Shared.with_mutex<Vec<Hub>, Option<(Chore, Options)>>(hub, |mut h: Vec<Hub>| {
-        let .Some(o) = h[0].options.clone() else { return .None }
+    let next = std.sync.Shared.with_mutex<Vec<Hub>, Option<Chore>>(hub, |mut h: Vec<Hub>| {
         let c = h[0].chores.remove(0) ?? return .None
         h[0].started -= 1
-        .Some((c, o))
+        .Some(c)
     })
-    if next is .Some((c, o)) {
-        let paths = wire.Paths.under(wire.base_dir(o.home))
+    if next is .Some(c) {
         provide { http.DnsLookup } {
             provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { provide { Fetch.Live } {
                 match c {
-                    .Add { address, code } => {
-                        let state: t3desktop.model.JobState = try { .Done(enlist(hub, address, code, "")?) } catch { e => .Failed(e.message()) }
-                        finish(hub, state)
+                    .Add { job, address, code } => {
+                        let state: t3desktop.model.JobState = try { .Done(enlist(hub, job, .None, address, code, "")?) } catch { e => .Failed(e.message()) }
+                        finish(hub, state, job)
                     }
-                    .Route { slot, id, address, sealed } => {
-                        let state: t3desktop.model.JobState = try { check_route(hub, slot, id, address, sealed)?; .Done(id.clone()) } catch { e => .Failed(e.message()) }
-                        finish(hub, state)
+                    .Route { job, slot, id, address, sealed } => {
+                        let state: t3desktop.model.JobState = try { check_route(hub, job, slot, id, address, sealed)?; .Done(id.clone()) } catch { e => .Failed(e.message()) }
+                        finish(hub, state, job)
                     }
-                    .Enter { pass } => {
-                        let state: t3desktop.model.JobState = try { .Done(enter(hub, pass)?) } catch { e => .Failed(e.message()) }
-                        finish(hub, state)
+                    .Enter { job, via, pass } => {
+                        let state: t3desktop.model.JobState = try { .Done(enter(hub, job, via, pass)?) } catch { e => .Failed(e.message()) }
+                        finish(hub, state, job)
                     }
                     .Probe { slot, id, urls } => probe(hub, slot, id, urls)
                     .Errand { slot, job, url, session } => {
@@ -387,7 +411,7 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
                         if why != "" { tell(hub, "You are signed out here, but your relay could not be told. Sign this computer out in its dashboard.") }
                     }
                     .Join { from, to, access } => {
-                        let trouble: str = try { join(hub, paths, o.vault, from, to, access)?; "" } catch { e => e.message() }
+                        let trouble: str = try { join(hub, from, to, access)?; "" } catch { e => e.message() }
                         // With no trouble so far the machine itself says how it went.
                         if trouble.len() > 0 { finish(hub, .Failed(trouble)) }
                     }
@@ -398,39 +422,58 @@ fn chore(move hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>)
     std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
 }
 
-fn finish(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, state: t3desktop.model.JobState) needs { std.sys.Net } {
-    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| h[0].end_job(state))
+fn finish(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, state: t3desktop.model.JobState, job: u64 = 0) needs { std.sys.Net } {
+    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        if job == 0 && !h[0].admitting || job != 0 && h[0].job_current(job) { h[0].end_job(state) }
+    })
 }
 
 /// Uses a pass at the first of its addresses where its machine answers.
-fn enter(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, pass: Pass) -> str
+fn enter(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, via: u64, pass: Pass) -> str
     needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError }
 {
     for url in pass.urls {
         // The other machine knows these addresses, and they may mean something else from here.
         let there = try { greet(settled(Origin.parse(url)?)?.url(), 4000)?.id == pass.id } catch { _ => false }
-        if there { return enlist(hub, url, pass.code, pass.id)? }
+        if there { return enlist(hub, job, .Some(via), url, pass.code, pass.id)? }
     }
     fail .Unreachable { why: "${pass.name} does not answer this computer at ${if pass.urls.len() == 1 { "the address" } else { "any address" }} the link has: ${std.text.join(pass.urls, ", ")}. Add it with an address that works from here, and a code." }
 }
 
 /// Pairs with a machine and puts it in the list, or signs in again to one that is there.
 /// With an `only`, no other machine gets the code.
-fn enlist(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, address: str, code: str, only: str) -> str
+fn enlist(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, via: Option<u64>, address: str, code: str, only: str) -> str
     needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError }
 {
     let invite = try { Invite.read(address, code)? } catch { e => fail .Refused { status: 0, why: e.message() } }
     let url = settled(invite.origin)?.url()
     let card = greet(url, 10_000)?
     if only.len() > 0 && card.id != only { fail .Untrusted { why: "Another machine answers there: ${card.name}." } }
-    let own = std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| { let i = h[0].by_id(card.id) ?? return false; h[0].slots[i].local })
-    if own { fail .Refused { status: 0, why: "That is this computer. It is in the list already." } }
+    let why = std.sync.Shared.with_mutex<Vec<Hub>, str>(hub, |mut h: Vec<Hub>| h[0].pair_refusal(job, via, card.id))
+    if why != "" { fail .Refused { status: 0, why } }
     let c = try { pair(url, invite.code, card.renews)? } catch {
         DialError.Unauthorized { .. } => fail .Unauthorized { why: "The machine did not accept this code. Codes work once and end after a few minutes: make a new one there." }
         e => fail e
     }
-    std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| h[0].enlisted(card, invite.origin.url(), c, false))
+    let changed = std.sync.Shared.with_mutex<Vec<Hub>, str>(hub, |mut h: Vec<Hub>| h[0].accept_pair(job, via, card, invite.origin.url(), c))
+    if changed != "" { fail .Refused { status: 0, why: changed } }
     card.id.clone()
+}
+
+fn Hub.pair_refusal(h: Hub, job: u64, via: Option<u64>, id: str) -> str {
+    if !h.job_current(job) || via is .Some(n) && h.slot(n) is .None { return "The connection request was cancelled." }
+    let i = h.by_id(id) ?? return ""
+    if h.slots[i].local { return "That is this computer. It is in the list already." }
+    if h.slots[i].saved.account { return "This machine is connected through your relay. Use Reconnect." }
+    ""
+}
+
+fn Hub.accept_pair(mut h: Hub, job: u64, via: Option<u64>, card: Card, url: str, c: Credential) -> str needs { std.sys.Net } {
+    let why = h.pair_refusal(job, via, card.id)
+    if why != "" { return why }
+    h.enlisted(card, url, c, false)
+    h.end_job(.Done(card.id.clone()))
+    ""
 }
 
 /// The checker and keeper agree which machine and which sign-in this is before publishing it.
@@ -441,17 +484,17 @@ fn Hub.enlisted(mut h: Hub, card: Card, known: str, c: Credential, account: bool
         h.slots.len() - 1
     }
     if h.slots[i].local { return }
-    if !account && h.slots[i].saved.relayed != "" {
-        let prior = h.slots[i].saved.relayed.clone()
-        h.slots[i].saved.lose(prior)
-        h.slots[i].saved.relayed = ""
-    }
+    // A replacement session is approved only for the address where it was obtained.
+    // Do not hand its credential to a previous holder of the same public environment id.
+    if h.slots[i].saved.device != c.fingerprint() { h.slots[i].saved.urls = [] }
+    if !account { h.slots[i].saved.relayed = "" }
     h.slots[i].saved.sealed = known.starts_with("https://")
     if !h.slots[i].saved.urls.contains(known) { h.slots[i].saved.urls.push(known.clone()) }
     h.slots[i].saved.last = known.clone()
     h.slots[i].saved.account = account
     if account { h.slots[i].saved.name = card.name.clone() }
-    h.slots[i].saved.device = if account { h.ledger.kept().jkt } else { "" }
+    h.slots[i].saved.device = c.fingerprint()
+    h.slots[i].needs_grant = false
     if account { h.slots[i].saved.relayed = known.clone() }
     h.slots[i].incoming = .Some(c.clone())
     h.slots[i].pending = .Some(VaultWrite { id: card.id.clone(), name: card.name.clone(), c: c.clone(), fresh: !account })
@@ -460,7 +503,7 @@ fn Hub.enlisted(mut h: Hub, card: Card, known: str, c: Credential, account: bool
     ring_raw(h.keeper_tx)
 }
 
-fn check_route(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, id: str, address: str, sealed: bool)
+fn check_route(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, job: u64, slot: u64, id: str, address: str, sealed: bool)
     needs { Fetch, http.HostLookup, std.sys.Net } fails { DialError }
 {
     let o = try { Origin.parse(address)? } catch { e => fail .Refused { status: 0, why: e.message() } }
@@ -468,10 +511,12 @@ fn check_route(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, id: st
     let card = greet(settled(o)?.url(), 10_000)?
     if card.id != id { fail .Untrusted { why: "Another machine answers there: ${card.name}." } }
     std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut h: Vec<Hub>| {
+        if !h[0].job_current(job) { return }
         let i = h[0].slot(slot) ?? return
         if !h[0].slots[i].saved.urls.contains(o.url()) { h[0].slots[i].saved.urls.push(o.url()) }
         h[0].learned = true
         h[0].pass(i, .LookAt(""))
+        h[0].end_job(.Done(id.clone()))
         ring_raw(h[0].keeper_tx)
     })
 }
@@ -491,21 +536,21 @@ fn probe(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, id: str, url
 }
 
 /// Has machine `to` make a code for a link, and hands it to `from` with the ways to reach `to`.
-fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, paths: wire.Paths, vault: Vault, from: u64, to: u64, access: str)
-    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, Secrets } fails { DialError }
+fn join(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, from: u64, to: u64, access: str)
+    needs { Fetch, http.HostLookup, std.sys.Net, std.sys.Clock, std.sys.Random } fails { DialError }
 {
-    let found = std.sync.Shared.with_mutex<Vec<Hub>, Option<(t3desktop.model.Machine, bool, bool)>>(hub, |mut h: Vec<Hub>| {
+    let found = std.sync.Shared.with_mutex<Vec<Hub>, Option<(t3desktop.model.Machine, Option<Credential>, bool)>>(hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(to) ?? return .None
-        .Some((h[0].members[i].machine.clone(), h[0].slots[i].local, h[0].slots[i].linkable))
+        .Some((h[0].members[i].machine.clone(), h[0].slots[i].active.clone(), h[0].slots[i].linkable))
     })
-    let .Some((machine, local, linkable)) = found else { fail .Refused { status: 0, why: "That machine is not in the list any more." } }
+    let .Some((machine, current, linkable)) = found else { fail .Refused { status: 0, why: "That machine is not in the list any more." } }
     if !linkable { fail .Refused { status: 0, why: "${machine.name} cannot be linked to: its T3 server does not support that." } }
     let active = machine.routes.find_index(|r| r.active) ?? fail .Unreachable { why: "${machine.name} is not connected." }
     let url = settled(Origin.parse(machine.routes[active].url) ?? fail .Unreachable { why: "${machine.name} is not connected." })?.url()
-    let c = if local { Credential.Bearer(load_session(paths) ?? fail .Unauthorized { why: "There is no session for this computer." }) } else { (vault.load(paths, machine.id, false) ?? .None) ?? fail .Unauthorized { why: "There is no session for ${machine.name}." } }
+    let c = current ?? fail .Unauthorized { why: "There is no session for ${machine.name}." }
     if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(hub, |mut h: Vec<Hub>| {
         let i = h[0].slot(to) ?? return false
-        h[0].slots[i].saved.has_session(.Some(c.clone())) && (local || h[0].slots[i].saved.urls.contains(machine.routes[active].url))
+        h[0].slots[i].incoming is .None && (machine.local || h[0].slots[i].saved.has_session(.Some(c.clone())) && h[0].slots[i].saved.urls.contains(machine.routes[active].url))
     }) { fail .Unauthorized { why: "The session for this machine changed." } }
     let code = link_code(url, c, access)?
     let urls: Vec<str> = []

@@ -12,6 +12,7 @@ for (const [label, change] of [
   ["missing owner", { RELAY_OWNER: "" }], ["email owner", { RELAY_OWNER: "a@example.com" }],
   ["missing session secret", { RELAY_SESSION_SECRET: "" }], ["malformed secret", { RELAY_SESSION_SECRET: "x" }],
   ["alternate issuer", { RELAY_SIGNIN_URL: service.url, RELAY_TEST_LOCAL: "yes" }],
+  ...["RELAY_TEST_LOCAL", "RELAY_TEST_TLS", "RELAY_TEST_LINK", "RELAY_SHARE_NAME"].map((name) => [name, { [name]: "yes" }]),
   ["emergency key", { RELAY_KEY: nonce() }], ["setup code", { RELAY_SETUP_CODE: nonce() }],
   ["missing client ID", { RELAY_SIGNIN_ID: "" }], ["missing client secret", { RELAY_SIGNIN_SECRET: "" }],
   ["shared machine origin", { RELAY_DOMAIN: "", RAILWAY_PUBLIC_DOMAIN: "direct.example.com", RELAY_SHARE_NAME: "yes" }],

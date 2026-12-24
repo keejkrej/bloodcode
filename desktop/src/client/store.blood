@@ -46,6 +46,8 @@ pub enum Change {
     Queued(t3desktop.model.Queued)
     /// Something is happening to the waiting message with this id.
     Handled(str)
+    /// The reader explicitly resumed a paused queue.
+    Resuming
 }
 
 /// A change shown before the server confirms it. `done_ns` is when it did; the change stays a
@@ -67,6 +69,9 @@ struct Run {
     ordinal: i64 = 0
     /// Its place in the queue.
     position: i64 = 0
+    held: bool = false
+    provider: str = ""
+    model: str = ""
     /// It asked for a turn of its own, so it cannot join the running one.
     own_turn: bool = false
     asked_ms: i64 = 0
@@ -103,6 +108,9 @@ pub struct Store {
     pub shells: Vec<Shell> = []
     pub archived: Vec<Shell> = []
     pub models: Vec<t3desktop.model.Model> = []
+    providers: Vec<t3desktop.model.Provider> = []
+    providers_known: bool = false
+    scanning: bool = false
     /// The model each ready provider starts with, best first, as raw selections.
     first_model: str = "null"
     /// What models can be told, such as their effort.
@@ -324,11 +332,11 @@ fn Store.traits_of(s: Store, instance_id: str, model: str) -> Vec<t3desktop.mode
 /// The model a new thread in `project_id` starts with: the project's own, then the one its most
 /// recent thread uses, then the first ready provider's default.
 pub fn Store.default_selection(s: Store, project_id: str) -> str {
-    for (id, selection) in s.defaults { if id == project_id { return selection.clone() } }
+    for (id, selection) in s.defaults { if id == project_id && s.usable_selection(selection) { return selection.clone() } }
     let best: Option<u64> = .None
     for i in 0..s.shells.len() {
         let t = s.shells[i]
-        if t.thread.project_id == project_id && !t.thread.is_aside() && t.selection != "null" {
+        if t.thread.project_id == project_id && !t.thread.is_aside() && t.selection != "null" && s.provider_ready(t.thread.provider) {
             if best is .Some(b) { if s.shells[b].thread.updated_ms >= t.thread.updated_ms { continue } }
             best = .Some(i)
         }
@@ -456,28 +464,31 @@ pub fn Store.config_values(mut s: Store, values: str) -> bool fails { std.json.B
 
 fn Store.read_models(mut s: Store, providers: std.json.Cursor) fails { std.json.Bad } {
     s.menus.read_providers(providers)?
+    s.providers.clear()
     s.models.clear()
     s.fixed.clear()
     s.first_model = "null"
     s.traits.clear()
     let list = providers
     while list.next_elem()? is .Some(p) {
-        if !p.bool_or("enabled", false)? || !p.bool_or("installed", true)? { continue }
-        let instance = p.field("instanceId")?.as_str()?
-        let provider = p.opt_str("displayName")? ?? text(p, "driver")?
-        let ready = text(p, "status")? == "ready"
+        let status = provider_status(p)?
+        s.providers.push(status.clone())
+        if !status.ready { continue }
+        let instance = status.instance_id
+        let provider = status.name
         if !p.bool_or("supportsConversationRollback", true)? { s.fixed.push(instance.clone()) }
         let listed = p.opt_field("models")? ?? continue
         let models = listed
         while models.next_elem()? is .Some(m) {
             let id = m.field("slug")?.as_str()?
-            if ready && s.first_model == "null" && m.bool_or("isDefault", false)? { s.first_model = selection_json(instance, id) }
+            if s.first_model == "null" && m.bool_or("isDefault", false)? { s.first_model = selection_json(instance, id) }
             let can = read_traits(m)?
             if can.len() > 0 { s.traits.push(t3desktop.model.Traits { instance_id: instance.clone(), model: id.clone(), list: move can }) }
             s.models.push(t3desktop.model.Model { instance_id: instance.clone(), provider: provider.clone(), id: id.clone(), label: m.opt_str("name")? ?? id })
         }
     }
     if s.first_model == "null" && s.models.len() > 0 { s.first_model = selection_json(s.models[0].instance_id, s.models[0].id) }
+    s.providers_known = true
     s.choose_late()
 }
 
@@ -572,9 +583,14 @@ fn Open.put_run(mut o: Open, c: std.json.Cursor) fails { std.json.Bad } {
     let run = Run {
         id: c.field("id")?.as_str()?, status: text(c, "status")?, started: text(c, "startedAt")?.len() > 0
         message_id: text(c, "userMessageId")?, ordinal, position: c.opt_i64("queuePosition")? ?? ordinal
+        held: c.bool_or("queueHeld", false)?
         own_turn: c.bool_or("freshContext", false)? || has(c, "outputSchema")?
         asked_ms: millis(text(c, "requestedAt")?), prepares: if c.opt_field("workspacePreparation")? is .Some(p) && p.kind()? is .Object { text(p, "type")? } else { "" }
         attempt: text(c, "activeAttemptId")?
+    }
+    if run.status == "queued" && c.opt_field("modelSelection")? is .Some(selection) && selection.kind()? is .Object {
+        run.provider = text(selection, "instanceId")?
+        run.model = text(selection, "model")?
     }
     if o.runs.find_index(|r| r.id == run.id) is .Some(i) { o.runs[i] = move run } else { o.runs.push(move run) }
 }
@@ -720,6 +736,10 @@ fn Store.shows(s: Store, p: Pending) -> bool {
         return true
     }
     if p.change is .Handled(_) { return true }
+    if p.change is .Resuming {
+        if s.open is .Some(o) && o.id == p.thread_id { return !o.paused() }
+        return true
+    }
     if p.change is .Answered(ref) {
         if s.open is .Some(o) { return o.settled.find_index(|r| ref.starts_with(r)) is .Some(_) }
         return true
@@ -754,7 +774,7 @@ pub fn apply_change(mut t: t3desktop.model.Thread, change: Change) {
         .Snoozed(until) => t.snoozed_until_ms = until
         .Unread => t.unread = true
         .Retitled => t.renaming = true
-        .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) => ()
+        .Deleted | .Message(_) | .Answered(_) | .Queued(_) | .Handled(_) | .Resuming => ()
     }
 }
 
@@ -784,7 +804,11 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
             continue
         }
         if p.change is .Handled(id) {
-            for i in 0..queue.len() { if queue[i].id == id { queue[i].busy = true } }
+            if p.thread_id == open_id { for i in 0..queue.len() { if queue[i].id == id { queue[i].busy = true } } }
+            continue
+        }
+        if p.change is .Resuming {
+            if p.thread_id == open_id { for i in 0..queue.len() { if queue[i].held { queue[i].busy = true } } }
             continue
         }
         if p.change is .Answered(ref) {
@@ -801,6 +825,7 @@ pub fn Store.view(s: Store, rev: u64) -> t3desktop.model.Data {
         connection: s.connection.clone(), projects: s.projects.clone(), threads, elsewhere
         open_thread: if open_id.len() > 0 { .Some(open_id) } else { .None }
         entries, queue, turn: if s.open is .Some(o) { o.turn() } else { .Off }, models: s.models.clone(), traits
+        providers: s.providers.clone(), scanning: s.scanning
         has_older: if s.open is .Some(o) { o.older is .Some(_) } else { false }
         terminals: s.terminals.view(), terminals_from: s.terminals.manager.clone()
         error: s.error.clone(), settings: s.settings.clone(), pictures: s.pictures.clone(), servers: s.servers.list.clone(), file: s.file.clone(), downloads: s.downloads.clone(), browse_asks: s.browser.asks.clone(), rev

@@ -1,16 +1,10 @@
 #!/usr/bin/env bash
-# Tries this build with your real T3 Connect account, next to the T3 you use, which stays as it is.
-#
-#   tools/try-connect.sh              set up "Blood try", sign in, run it until you stop it
-#   tools/try-connect.sh --headless   the same, signing in with a code on another device
-#   tools/try-connect.sh undo         sign out, check that T3 Connect forgot it, then delete it
-#
-# Add --live PORT if the T3 you use is not on port 3773. Everything is kept in ~/t3-blood-try.
-# A person runs this at a terminal. It refuses programs and agents. For its own test there is
-# T3_TRY_RIG, the folder of the stand-in relay (server/src/connect/check/try.exp).
+# Historical compatibility check for server/src/connect/check/try.exp only.
+# Requires a disposable home and the loopback stand-ins from setup.sh.
+# To join a Bloodcode relay use bloodcode relay prepare and bloodcode relay join.
 set -u
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
-rig="${T3_TRY_RIG:-}"; try="$HOME/t3-blood-try"; port=3790; live=3773; signin_port=34338
+rig="${T3_TRY_RIG:-}"; signin_port=34338
 mode=run; headless=""
 if [ -n "$rig" ]; then try="${T3_TRY_HOME:?}"; port="${T3_TRY_PORT:?}"; live="${T3_TRY_LIVE:?}"; fi
 while [ $# -gt 0 ]; do
@@ -18,11 +12,10 @@ while [ $# -gt 0 ]; do
     undo) mode=undo ;;
     --headless) headless=--headless ;;
     --live) shift; live="${1:-}"; case "$live" in ''|*[!0-9]*) echo "--live needs a port number." >&2; exit 2 ;; esac ;;
-    *) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+    *) sed -n '2,4p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
   esac
   shift
 done
-mark="$try/.made-by-try-connect"; bin="$try/t3"; log="$try/server.log"; child=""
 
 say() { printf '%s\n' "$*"; }
 ok() { printf '  ✓ %s\n' "$*"; }
@@ -32,7 +25,7 @@ ask() { printf '\n%s ' "$1"; IFS= read -r answer || { say ""; stop_here "No answ
 
 # ---- who runs this -------------------------------------------------------------------------------
 
-[ -t 0 ] && [ -t 1 ] || stop_here "This needs a person at a terminal." "It signs in to a real account, so no program may run it."
+[ -t 0 ] && [ -t 1 ] || stop_here "This needs a person at a terminal." "This compatibility check runs only on its loopback stand-ins."
 [ "$(id -u)" != 0 ] || stop_here "Do not run this as root."
 if [ -z "$rig" ]; then
   for name in CLAUDECODE CLAUDE_CODE_ENTRYPOINT CODEX_SANDBOX CODEX_THREAD_ID CURSOR_AGENT OPENCODE GEMINI_CLI AI_AGENT; do
@@ -49,12 +42,9 @@ fi
 
 # ---- the program, always on its own home and with nothing of this shell's settings ---------------
 
-if [ -n "$rig" ]; then t3=("$here/server/src/connect/check/run.sh" "$rig" "$try" "$bin")
-else
-  t3=(env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL="${SHELL:-/bin/sh}" PATH="$PATH" TERM="${TERM:-dumb}"
-    LANG="${LANG:-en_US.UTF-8}" TMPDIR="${TMPDIR:-/tmp}" SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}"
-    T3CODE_HOME="$try" BLOODCODE_HOME="$try" T3CODE_ENVIRONMENT_MACHINE_KIND=server BLOODCODE_ENVIRONMENT_MACHINE_KIND=server T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 "$bin")
-fi
+[ -n "$rig" ] && [ -f "$rig/env.sh" ] || stop_here "This archived check requires a local test rig." "Use bloodcode relay to manage access to your machines."
+mark="$try/.made-by-try-connect"; bin="$try/t3"; log="$try/server.log"; child=""
+t3=("$here/server/src/connect/check/run.sh" "$rig" "$try" "$bin")
 t3() { "${t3[@]}" "$@"; }
 
 # What the T3 you use answers about itself. Only asked, never changed.
@@ -147,20 +137,8 @@ if [ $mode = undo ]; then undo; exit $?; fi
 
 # ---- the trial -----------------------------------------------------------------------------------
 
-say "This tries bloodcode, an unofficial server for T3 Code, with your real T3 Connect account."
-say ""
-say "  It makes      a new folder $try and a new machine \"Blood try\" in your account."
-say "  It leaves     the T3 you use as it is: another folder, port, sign-in and tunnel."
-say "  You should    know that it reaches T3 Connect through this computer's curl, but signs and checks"
-say "                signatures with the Blood language's own code, which is new and which nobody audited."
-say "                What that means is at the top of docs/status/connect.md."
-say "  To end it     tools/try-connect.sh undo"
-say ""
-say "It needs one more place in your account than your machines use, for as long as it runs: with four machines,"
-say "a fifth. In the T3 desktop or web app, Settings > Environments says \"4 of 10 tunnels in use\" or the like. A free"
-say "account has 3. Machines that are off now need theirs again later, so count them too. If the trial took the last"
-say "place, a machine of yours that restarts could not come back until the trial ends."
-say "Look too whether your phone reaches the machine you use, so that you can compare afterwards."
+say "This runs a compatibility check with the local relay and sign-in stand-ins."
+say "It creates a temporary machine in $try."
 ask "Type \"yes\" to begin:"; [ "$answer" = yes ] || stop_here "Nothing was changed."
 
 say ""; say "1. Checks"
@@ -186,15 +164,7 @@ rm -f "$try/userdata/logs/relay-client.ndjson" # What it said last time must not
 [ -e "$try" ] || { mkdir "$try" && set_stage new && mkdir "$try/userdata"; } || stop_here "Cannot make $try."
 [ -f "$try/userdata/settings.json" ] || echo '{"environmentName":"Blood try"}' >"$try/userdata/settings.json"
 if [ -x "$bin" ]; then ok "Already built"
-elif [ -n "$rig" ]; then cp "${T3_TRY_T3:?}" "$bin"; ok "Copied"
-else
-  blood="$HOME/.blood/bin/blood"; [ -x "$blood" ] || stop_here "The Blood compiler is not in ~/.blood." "Version 0.0.20 is needed: https://github.com/anomalyco/blood/releases"
-  # Without the command line tools macOS answers `clang` with a window that offers them.
-  if [ "$(uname)" = Darwin ]; then xcode-select -p >/dev/null 2>&1 || stop_here "Apple's command line tools are missing." "Install them with: xcode-select --install"
-  else command -v clang >/dev/null || stop_here "clang is missing. Blood needs version 16 or newer."; fi
-  say "  Building it from $here ($(git -C "$here" log -1 --format=%h)). This takes one to three minutes."
-  (cd "$here" && "$blood" pkg fetch && "$blood" build server -o "$bin.new") >"$try/build.log" 2>&1 || { tail -5 "$try/build.log"; stop_here "It could not be built."; }
-  mv "$bin.new" "$bin"; ok "Built"
+else cp "${T3_TRY_T3:?}" "$bin"; ok "Copied"
 fi
 t3 --version </dev/null >/dev/null 2>&1 || stop_here "The program does not start."
 check_live
@@ -241,7 +211,7 @@ for _ in $(seq 1 60); do
   look="$(t3 connect status --json </dev/null 2>/dev/null)"
   case "$look" in *'"status": "reachable"'*) reached=yes; break ;; esac
   # The stand-in relay's names are in no DNS, so there this is as far as it gets.
-  [ -z "$rig" ] || case "$look" in *'"cause": "dns_failed"'*) reached=yes; break ;; esac
+  case "$look" in *'"cause": "dns_failed"'*) reached=yes; break ;; esac
   sleep 3
 done
 if [ $reached = yes ]; then ok "T3 Connect reaches it"

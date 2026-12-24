@@ -18,6 +18,8 @@ pub struct AgentServer {
 pub struct AgentTools {
     /// By name.
     pub servers: Vec<AgentServer> = []
+    /// Only the name and scope survive a missing credential. No partial transport can be started.
+    pub unavailable: Vec<(str, bool)> = []
     pub skills_off: Vec<str> = []
     /// Servers of the agent's own configuration that it must not start.
     pub own_off: Vec<str> = []
@@ -27,16 +29,27 @@ pub fn AgentTools.is_empty(t: AgentTools) -> bool { t.servers.is_empty() && t.sk
 
 /// The tools for a thread of `project`. `overrides` is the thread's `toolOverrides` as raw JSON.
 /// `None` while the settings cannot be read: nobody knows then which servers the user wants.
-pub fn agent_tools(paths: wire.Paths, project: str, overrides: str) -> Option<AgentTools> needs { std.sys.Fs } {
+pub fn agent_tools(paths: wire.Paths, project: str, overrides: str, http_only: bool = false) -> Option<AgentTools> needs { std.sys.Fs } {
     let read = load_settings(paths)
     if read.problem.is_some() { return .None }
     let settings = read.value
     let own = get(get(settings, "projectSettingsOverrides") ?? .Null, project) ?? .Null
     let thread = parse(overrides) ?? .Null
     let servers: Vec<AgentServer> = []
+    let unavailable: Vec<(str, bool)> = []
+    let off: Vec<str> = []
     for s in servers_for(settings, own, get(thread, "mcpServers") ?? .Null) {
+        // Even an absolute executable can find a script or dependency in its working folder.
+        // In a sent folder, skip commands before reading secrets or looking up shell variables.
+        if http_only && get_str(s.transport, "type") != .Some("http") { continue }
         let owner = if s.in_project { "project-${std.enc.base64_str(project, .UrlNoPad)}" } else { "env" }
-        servers.push(AgentServer { name: s.name.clone(), in_project: s.in_project, transport: revealed(paths, owner, s.name, s.transport) })
+        let .Some(transport) = revealed(paths, owner, s.name, s.transport) else {
+            unavailable.push((s.name.clone(), s.in_project))
+            // A server of the agent's own with the same name must not take its place.
+            off.push(s.name.clone())
+            continue
+        }
+        servers.push(AgentServer { name: s.name.clone(), in_project: s.in_project, transport })
     }
     let skills: Vec<str> = []
     for name in items_of(get(settings, "disabledSkills") ?? .Null) { if name is .Str { value } { switch_skill(mut skills, value, true) } }
@@ -45,12 +58,11 @@ pub fn agent_tools(paths: wire.Paths, project: str, overrides: str) -> Option<Ag
     let thread_skills = get(thread, "skills") ?? .Null
     for name in keys_of(thread_skills) { if get_bool(thread_skills, name) is .Some(on) { switch_skill(mut skills, name, !on) } }
     skills.sort()
-    let off: Vec<str> = []
     for name in items_of(get(settings, "disabledAgentMcpServers") ?? .Null) {
         if name is .Str { value } { if !is_known_server(settings, value) && !off.contains(value) { off.push(value.clone()) } }
     }
     off.sort()
-    .Some(AgentTools { servers, skills_off: skills, own_off: off })
+    .Some(AgentTools { servers, unavailable, skills_off: skills, own_off: off })
 }
 
 /// The servers that are on, by name, without their secrets.
@@ -93,34 +105,33 @@ fn is_known_server(settings: std.json.Value, name: str) -> bool {
     false
 }
 
-/// `transport` with the values that the secret store keeps. One that is missing there is left out.
-fn revealed(paths: wire.Paths, owner: str, server: str, transport: std.json.Value) -> std.json.Value needs { std.sys.Fs } {
+/// A server missing even one credential could fall back to another account. Give the agent the
+/// whole transport or none of it.
+fn revealed(paths: wire.Paths, owner: str, server: str, transport: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs } {
     let out = transport.clone()
     for (key, kind) in [("env", "env"), ("headers", "header")] {
         let list = get(out, key) ?? continue
         let kept: Vec<std.json.Value> = []
         for v in items_of(list) {
-            let name = get_str(v, "name") ?? continue
-            if secret_value(paths, McpValue { owner: owner.clone(), server: server.clone(), kind: kind.clone(), value: v.clone() }) is .Some(value) {
-                kept.push(with(with(std.json.object().finish(), "name", string(name)), "value", string(value)))
-            }
+            let name = get_str(v, "name")?
+            let value = secret_value(paths, McpValue { owner: owner.clone(), server: server.clone(), kind: kind.clone(), value: v.clone() })?
+            kept.push(with(with(std.json.object().finish(), "name", string(name)), "value", string(value)))
         }
         out = with(out, key, list_of(kept))
     }
     if get(out, "oauth") is .Some(auth) && get(auth, "clientSecret") is .Some(secret) {
-        let value = secret_value(paths, McpValue { owner: owner.clone(), server: server.clone(), kind: "oauth", value: secret })
-        let shown = without(auth, "clientSecret")
-        if value is .Some(v) { shown = with(shown, "clientSecret", with(std.json.object().finish(), "value", string(v))) }
-        out = with(out, "oauth", shown)
+        let value = secret_value(paths, McpValue { owner: owner.clone(), server: server.clone(), kind: "oauth", value: secret })?
+        out = with(out, "oauth", with(auth, "clientSecret", with(std.json.object().finish(), "value", string(value))))
     }
-    out
+    .Some(out)
 }
 
 fn secret_value(paths: wire.Paths, v: McpValue) -> Option<str> needs { std.sys.Fs } {
     let said = get_str(v.value, "value") ?? ""
-    if !said.is_empty() || !(get_bool(v.value, "sensitive") ?? false) { return .Some(said) }
-    if !(get_bool(v.value, "valueRedacted") ?? false) { return .Some("") }
-    (try std.sys.Fs.read_text(secret_path(paths, v.secret(v.server, v.variable())))).ok()
+    if !said.is_empty() { return .Some(said) }
+    if !(get_bool(v.value, "valueRedacted") ?? false) { return if get_bool(v.value, "sensitive") ?? false { .None } else { .Some("") } }
+    let saved = (try std.sys.Fs.read_text(secret_path(paths, v.secret(v.server, v.variable())))).ok()?
+    if saved.is_empty() { .None } else { .Some(saved) }
 }
 
 /// A reference to an environment variable in a text: `${NAME}`, `${NAME:-default}`, or `${env:NAME}`
