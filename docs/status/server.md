@@ -20,6 +20,7 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 | `--lan` | `serve --lan`, `up --lan` and `T3CODE_LAN` listen on all IPv4 addresses, close connections from outside private networks, and print the address and pairing link the official CLI picks. The runtime record, the sign-in policy and a 401 without a login are the same. The default stays loopback. |
 | Service | `t3 service install`, `uninstall`, `restart`, `status` and `t3 up`. Run end to end on macOS as a made-up user in a temporary folder, with a fake `launchctl`: install, start, pair, stop, a server that dies, a home another server holds, reinstall, uninstall. The commands recorded were in the original's order, and `plutil` accepts the plist. |
 | `t3 update` | Says which build runs and how to build a newer one, exits with 1, and downloads nothing. |
+| Web client's files | Sent with `nosniff`, a page also with `frame-ancestors 'none'`. A folder marked `.t3-web-client` is ours: the policy in its page's `<meta>` tag is sent as a header too, so change it there only. The official client's page keeps the short policy. `web/check.sh` passes. |
 | CLI | `t3 [path]`, `start`, `serve`, `pair`, `auth …`, `status`, `doctor` (inspect), `project add/remove/rename` (needs a running server), `--help`, `--version`. Output was compared line by line with the official CLI on one home. |
 
 `--base-dir` wins over `T3CODE_HOME`, then the desktop app's home, then `~/.t3`. `pair` without
@@ -57,6 +58,9 @@ Each of these is refused with a message or an error, except where noted.
   `X-T3-Relay`; nothing sets it, so a request to the API, `/ws` or `/mcp` with that header gets 400.
   The web client's files do not look at it. Tested in unit tests only.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
+- New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
+  the note in `doctor` on skipped provider instances, and the check before an update that the running
+  launcher can roll back safely.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
 - `service protect` on Linux, and a service on Windows (`docs/WINDOWS.md` lists what else is missing there). Updating a service from a client.

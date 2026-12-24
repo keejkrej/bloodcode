@@ -47,6 +47,13 @@ export function fleet(root) {
       const made = JSON.parse(out);
       return made.credential ?? made.token ?? made.code;
     };
+    /** Ends every client's session on this machine, as its owner can. Returns how many there were. */
+    m.endSessions = () => {
+      const auth = (...args) => execFileSync(binary, ["auth", "session", ...args, "--base-dir", home], { env: environment(home), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      const all = JSON.parse(auth("list", "--json")), list = Array.isArray(all) ? all : all.sessions;
+      for (const s of list) auth("revoke", s.sessionId);
+      return list.length;
+    };
     return m;
   }
 

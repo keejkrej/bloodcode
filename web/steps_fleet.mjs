@@ -65,12 +65,12 @@ export default async (t) => {
   await press("Cancel", "button")
   await add(more.tls, boxCode)
   say(await online("Box"), "a machine behind TLS is added with its address and a code")
-  say(await reads(/Signed in only until this tab is closed/), "the page says that this one stays only for the tab")
+  say(!/Signed in only until this tab is closed/.test(await t.words()), "and not only for as long as the tab is open")
   await add(`${more.hub.url}/pair#token=${hubCode}`)
   say(await online("Hub"), "an official server is added with its pairing link")
   await sleep(700); await shot("environments")
   const k = await kept()
-  say(k.bound.length === 1 && k.bound[0].join() === "false,private,kty,crv,x,y" && k.tab === 1, `the official one's session is tied to a key that cannot be read, the other one is the tab's (${JSON.stringify(k.bound)}, ${k.tab})`)
+  say(k.bound.length === 2 && k.bound.every((b) => b.join() === "false,private,kty,crv,x,y") && k.tab === 0, `both sessions are tied to keys that cannot be read, and none is the tab's (${JSON.stringify(k.bound)}, ${k.tab})`)
   say(!/token|Bearer|eyJ/i.test(k.lists.replace(/t3code:[a-z]+/g, "")) && !more.codes.some((c) => k.lists.includes(c)), "nothing else that is kept holds a code or token")
   await press(/^Back/)
 
@@ -98,12 +98,15 @@ export default async (t) => {
   // What another tab, or this one after the browser was closed, finds.
   await t.js("Object.keys(sessionStorage).filter((k) => k.startsWith('t3code:session:')).forEach((k) => sessionStorage.removeItem(k))")
   await page.go(t.origin); await wait(/^(Message|New thread)/); await t.words(); await environments()
-  say(await online("Hub") && await wait(/^Box, Sign in again/), "in a new tab the one with a key is there, and the other asks for a new code"); await shot("sign-in")
+  say(await online("Hub") && await online("Box"), "in a new tab both are there without a code")
+  const ended = more.box.endSessions(); more.ended = more.tls
+  await page.go(t.origin); await wait(/^(Message|New thread)/); await t.words(); await environments()
+  say(ended === 1 && await wait(/^Box, Sign in again/, { ms: 9000 }) && await online("Hub"), `a machine that ended the session asks for a new code, the other one stays (${ended} ended)`); await shot("sign-in")
   await press("Sign in again", "button"); await press("Code (not needed with a link)"); await type(boxAgain); await key("Enter")
   say(await online("Box"), "which signs it in again")
 
   await page.wheel(800, 600, 600); await sleep(400); await press("Actions for Hub", "button"); await press(/^Remove from this app/); await press("Remove", "button"); await sleep(600)
-  say((await seen(/^Hub, /)).length === 0 && (await kept()).bound.length === 0, "a removed machine is gone, and its session with it")
+  say((await seen(/^Hub, /)).length === 0 && (await kept()).bound.length === 1, "a removed machine is gone, and its session with it")
   await page.size(390, 844, 3, true); await sleep(600); await shot("phone")
   await t.dump()
 }
