@@ -185,13 +185,12 @@ fn user_item(message: J, run: J, provider_thread: J, turn: J, intent: str, now: 
         ("nativeItemRef", .Null), ("parentItemId", .Null), ("ordinal", J.int(0)), ("status", .Str("completed")), ("title", .Null),
         ("startedAt", at.clone()), ("completedAt", at.clone()), ("updatedAt", at),
     ])
-    for key in ["createdBy", "creationSource", "scheduledTaskId", "senderThreadId", "linkedSender", "notification"] { if message.copy_at(key) is .Some(v) { item.set(key, v) } }
-    if message.path("notification", "source") is .Some(source) && (source.is_str("kind", "delegated_task") || !source.lacks("launchedThreadId")) {
-        // The user reads a line about the task, not the words meant for the agent.
-        for key in ["createdBy", "creationSource", "notification"] { item.remove(key) }
+    for key in ["createdBy", "creationSource", "scheduledTaskId", "senderThreadId", "linkedSender"] { if message.copy_at(key) is .Some(v) { item.set(key, v) } }
+    if message.get("notification") is .Some(note) {
+        // The user reads a line about what happened, not the words meant for the agent.
+        for key in ["createdBy", "creationSource", "scheduledTaskId"] { item.remove(key) }
         item.set("type", .Str("notification"))
-        for key in ["source", "outcome", "summary"] { item.set(key, (message.copy_at("notification") ?? J.Null).copy_at(key) ?? .Null) }
-        if message.path("notification", "threads") is .Some(threads) { item.set("threads", threads.to_owned()) }
+        if note is .Obj(fields) { for f in fields { item.set(f.key, f.value.clone()) } }
         return item
     }
     item.set("type", .Str("user_message"))
@@ -250,7 +249,8 @@ fn send_to_provider(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, 
             fork = true
         }
         let (context, _) = told_first(db, thread, run, provider_thread, message, prompt, images.len())?
-        prompt = with_context(context, prompt)
+        let notes = turn_notes(db, thread, run, provider_thread, message)?
+        prompt = with_context("$context${if context.len() > 0 && notes.len() > 0 { "\n\n" } else { "" }}$notes", prompt)
     }
     tx.provider.push(.StartTurn(t3.core.StartTurn {
         thread_id: thread.str_or("id", ""), run_id: run.str_or("id", ""), instance_id: model.str_or("instanceId", ""), model: model.str_or("model", ""),
@@ -399,6 +399,7 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     if c.copy_at("sourcePlanRef") is .Some(r) { run.set("sourcePlanRef", r) }
     if deferred { run.set("workspacePreparation", mode.copy_at("workspaceStrategy") ?? .Null) }
     if fresh { run.set("freshContext", .Bool(true)) }
+    if !queue { keep_clock(db, id, c, mut run, false)? }
     // Where the run will work is not known before its folder is ready.
     let placed = !deferred && !missing && !(queue && running is .Some(r) && r.is_str("status", "preparing"))
     let about = about_run(run, node)
@@ -436,6 +437,21 @@ pub fn dispatch_message(db: sqlite.Db, setup: Setup, mut tx: Tx, c: J, id: str)
     announce_start(db, setup, mut tx, thread, run, provider_thread, message)?
 }
 
+/// When the work began that a run goes on with. A run that a wake starts belongs to what its thread
+/// did before, so the clock that the user sees does not begin again.
+fn keep_clock(db: sqlite.Db, id: str, message: J, mut run: J, queued: bool) needs { sqlite.Raw } fails { ReadError } {
+    let child = message.str_or("senderThreadId", "")
+    let wakes = !message.lacks("notification") || !message.lacks("delegatedCompletion") || !message.lacks("restartContinuationOfRunId")
+        || (message.is_str("createdBy", "agent") && message.is_str("creationSource", "mcp") && child.len() > 0 && (if queued { !run.is_true("explicitQueue") } else {
+            has_rows(db, "SELECT 1 FROM orchestration_v2_projection_subagents WHERE thread_id = ? AND origin = 'app_owned' AND child_thread_id = ?", [.Text(id.clone()), .Text(child)])?
+        }))
+    if !wakes { return }
+    for r in parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND json_extract(payload_json, '$$.startedAt') IS NOT NULL
+        ORDER BY json_extract(payload_json, '$$.startedAt') DESC, ordinal DESC LIMIT 1
+        """, [.Text(id.clone())])? { run.set("workStartedAt", r.copy_at(if r.lacks("workStartedAt") { "startedAt" } else { "workStartedAt" }) ?? .Null) }
+}
+
 /// Where a run works, as its checkpoints record it.
 fn root_scope(db: sqlite.Db, thread: J, run: J, now: str) -> J needs { sqlite.Raw } fails { ReadError } {
     let id = thread.str_or("id", "")
@@ -459,7 +475,7 @@ fn provider_owned(db: sqlite.Db, id: str) -> bool needs { sqlite.Raw } fails { R
 /// Starts the thread's next waiting run, if nothing runs and none is held back.
 pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
     let thread = read_thread(db, id)? ?? J.Null
-    if thread.is_null() || !thread.lacks("deletedAt") || !thread.lacks("archivedAt") || active_run(db, id)?.is_some() || owes_capture(db, id)? || worktree_unmade(db, thread, id)? { return }
+    if thread.is_null() || !thread.lacks("deletedAt") || !thread.lacks("archivedAt") || active_run(db, id)?.is_some() || owes_capture(db, id)? || worktree_unmade(db, thread, id)? || setup.closing { return }
     let next: Option<J> = .None
     let all = waiting_runs(db, id)?
     let messages = all.map({ w => w.message.clone() })
@@ -475,6 +491,13 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
         next = .Some(w.run.clone())
     }
     let .Some(run) = next else { return }
+    // Runs that started while it waited come first in the history and among the checkpoints.
+    if has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_runs AS newer JOIN orchestration_v2_projection_turn_items AS said ON said.run_id = newer.run_id AND said.thread_id = newer.thread_id
+        WHERE newer.thread_id = ?1 AND newer.status <> 'queued' AND newer.ordinal > ?2 AND said.type IN ('user_message', 'notification') LIMIT 1
+        """, [.Text(id.clone()), .Int(run.int_at("ordinal") ?? 0)])? {
+        run.set("ordinal", J.int(rows(db, "SELECT MAX(ordinal) + 1 FROM orchestration_v2_projection_runs WHERE thread_id = ?", [.Text(id.clone())])?[0][0].int()))
+    }
     let name = run.str_or("id", "")
     let node = run.str_or("rootNodeId", "")
     if tx.command.len() == 0 { tx.command = "command:system:start-queued:$name" }
@@ -508,10 +531,11 @@ pub fn start_queued(db: sqlite.Db, setup: Setup, mut tx: Tx, id: str) needs { sq
     run.set("providerThreadId", used.clone())
     run.set("status", .Str("starting"))
     run.set("queuePosition", .Null)
+    keep_clock(db, id, message, mut run, true)?
     let about = about_run(run, node)
     emit(db, mut tx, id, "run.updated", about, run.clone())?
     for a in records(db, "run_attempts", id, "attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? {
-        if a.is_str("providerThreadId", used.text()) { continue }
+        if (a.copy_at("providerThreadId") ?? J.Null).same(used) { continue }
         let moved = a.clone()
         moved.set("providerThreadId", used.clone())
         moved.set("providerInstanceId", .Str(instance.clone()))
@@ -582,11 +606,13 @@ pub fn interrupt_run(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Ra
     let name = c.str_or("runId", "")
     let run = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? J.Null
     let status = run.str_or("status", "")
-    if run.is_null() || run.lacks("rootNodeId") || run.lacks("providerThreadId") || !is_active_run(status) {
+    let resting = !run.is_null() && !is_active_run(status) && status != "queued"
+        && stop_background(db, mut tx, id, run, c.str_at("reason") ?? "Stopped by user", c.copy_at("stoppedBy") ?? .Null)?
+    if !resting && (run.is_null() || run.lacks("rootNodeId") || run.lacks("providerThreadId") || !is_active_run(status)) {
         if c.is_true("allowAlreadySettled") && !run.is_null() && status != "queued" { return }
         refuse("Run $name is not interruptible.")?
     }
-    stop_run(db, mut tx, id, run, c.str_at("reason"), c.copy_at("stoppedBy") ?? .Null)?
+    if !resting { stop_run(db, mut tx, id, run, c.str_at("reason"), c.copy_at("stoppedBy") ?? .Null)? }
     stop_tasks(db, mut tx, id, run, c.copy_at("stoppedBy") ?? .Null)?
     record_effect(db, tx, id, "effect:${tx.command}:delegated-tasks.stop", obj([("type", .Str("delegated-tasks.stop"))]))?
     if !c.is_true("holdQueue") { return }

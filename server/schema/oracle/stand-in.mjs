@@ -8,7 +8,8 @@ const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Starts the model and writes the home's settings, with the Codex instances `codex` and `second`. */
 export async function startModel(root, home) {
-  // Answers every message with its last words, and titles with TITLE=….
+  // Answers every message with its last words, and titles with TITLE=…. With ASK in it, and in plan
+  // mode, it asks the user a question first.
   const asked = [];
   let answered = 0;
   const said = (content) => (typeof content === "string" ? content : (content ?? []).map((c) => c.text ?? `[${c.type}]`).join(""));
@@ -28,14 +29,16 @@ export async function startModel(root, home) {
     const text = input.text?.format
       ? JSON.stringify({ title: /TITLE=(\w+)/.exec(last)?.[1]?.replaceAll("_", " ") ?? "Stub title", needsRefinement: false })
       : `Answer to: ${last.split("User message:\n").at(-1).replace(/^user: /, "").slice(0, 40)}`;
-    const item = { type: "message", id: `msg_${number}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
+    const asks = last.includes("ASK") && !input.input.slice(input.input.findLastIndex((i) => i.role === "user")).some((i) => i.type === "function_call_output");
+    const question = { questions: [{ id: "color", header: "Color", question: "Which color?", options: [{ label: "Red", description: "Warm" }, { label: "Blue", description: "Cold" }] }] };
+    const item = !aside && asks ? { type: "function_call", id: `fc_${number}`, call_id: `call_${number}`, name: "request_user_input", arguments: JSON.stringify(question), status: "completed" } : { type: "message", id: `msg_${number}`, role: "assistant", status: "completed", content: [{ type: "output_text", text, annotations: [] }] };
     const usage = { input_tokens: 1000, input_tokens_details: { cached_tokens: 0 }, output_tokens: 10, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 1010 };
     const answer = { id: `resp_${number}`, object: "response", status: "completed", output: [item], usage };
     response.writeHead(200, { "content-type": "text/event-stream" });
     for (const event of [
       { type: "response.created", response: { ...answer, status: "in_progress", output: [] } },
-      { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", content: [] } },
-      { type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text },
+      { type: "response.output_item.added", output_index: 0, item: { ...item, status: "in_progress", ...(item.content ? { content: [] } : { arguments: "" }) } },
+      ...(item.content ? [{ type: "response.output_text.delta", item_id: item.id, output_index: 0, content_index: 0, delta: text }] : []),
       { type: "response.output_item.done", output_index: 0, item },
       { type: "response.completed", response: answer },
     ]) response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
