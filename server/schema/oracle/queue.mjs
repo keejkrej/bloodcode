@@ -10,9 +10,9 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { bearer, connect } from "./client.mjs";
 import { reviewedQueue } from "./reviewed-queue.mjs";
+import { COMMAND, countRequest } from "./queue-request.mjs";
 
 const [origin, tokenFile, file, work, out] = process.argv.slice(2);
-const COMMAND = "sh count.sh";
 mkdirSync(work, { recursive: true });
 const root = realpathSync(work);
 writeFileSync(join(root, "count.sh"), 'i=1; while [ $i -le 8 ]; do printf "line $i"; sleep 0.5; printf "\\r\\033[32mLINE $i\\033[0m\\n"; i=$((i+1)); done\n');
@@ -110,14 +110,8 @@ await promote("promote-b", b, first);
 await promote("promote-b-again", b, first);
 
 // The command's output, from before it runs until after it ends.
-const item = asked.turnItems.find((i) => i.type === "command_execution");
-const request = asked.runtimeRequests.find((r) => r.status === "pending");
-const prompt = asked.turnItems.find((i) => i.requestId === request.id)?.prompt ?? item?.input;
+const { item, request } = await countRequest(asked, first, command);
 const outputs = {};
-if (item?.input !== COMMAND || (prompt !== COMMAND && item.input !== COMMAND)) {
-  await command("stop-stray", { type: "run.interrupt", runId: first, holdQueue: true });
-  throw new Error(`asked for something else: ${JSON.stringify(prompt ?? item)}`);
-}
 const watch = (itemId, threadId = id) => client.stream("orchestration.subscribeCommandOutput", { threadId, itemId });
 const live = watch(item.id);
 const unknown = watch("nope");
@@ -128,6 +122,7 @@ outputs.notCommand = [notCommand.items, await notCommand.exit];
 outputs.missing = [missing.items, await missing.exit];
 await wait(300);
 outputs.before = [...live.items];
+await countRequest(await read(), first, command, request.id);
 answers.push(["accept", await client.call("orchestration.dispatchCommand", { commandId: "accept", threadId: id, type: "runtime-request.respond", requestId: request.id, decision: "accept" })]);
 outputs.liveExit = await Promise.race([live.exit, wait(60000).then(() => "the stream did not end")]);
 outputs.live = live.items;
