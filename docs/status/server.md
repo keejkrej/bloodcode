@@ -49,6 +49,12 @@ Each of these is refused with a message or an error, except where noted.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `T3CODE_TAILSCALE_SERVE` only prints a warning.
 - IPv6 listeners.
+- Large request heads. pkg/http allows 32 header fields and 8 KiB, both fixed, and answers 431 above
+  that; the official server still read a head of 15 kB. A made-up worst case, a Chrome `fetch` with
+  DPoP, tracing and the fields Cloudflare's tunnel adds, has 31 fields. A few more would be refused.
+- The self-hosted relay's hook-up. `Setup.relay_key` is what its connector must send as
+  `X-T3-Relay`; nothing sets it yet, so any request to the API, `/ws` or `/mcp` with that header gets 400. The
+  web client's files do not look at it. Tested in unit tests only.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
