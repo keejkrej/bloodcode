@@ -103,8 +103,10 @@ must match the chosen environment ID and must not point back to this machine.
 
 - A call fails with a sentence that names the machine. Nothing is queued for later.
 - A key that was revoked or has run out is refused with 401. The link then counts as expired until the
-  user links again. A late refusal for an older key cannot expire its replacement. A stream checks its
-  grant again before writing queued data, including its final message.
+  user links again. A late refusal for an older key cannot expire its replacement. If the calling
+  server cannot save the expiry, it remembers it in memory and retries the write when it next reads
+  that key. A restart before the write succeeds leaves the peer to refuse that key again.
+- A stream checks its grant again before writing queued data, including its final message.
 - When the machine that is called cannot check the key, because its disk is full or its database busy, ours
   answers 503. A caller takes that for a machine that is away and asks again. The official server answers
   401 there too, and work given to it then ends as failed.
@@ -185,8 +187,9 @@ use only Bloodcode, fresh homes and local stand-ins.
 | `environmentId` on the thread, project and schedule tools | `peers.mjs` |
 | Delegating to a linked machine: result, failure, questions, cancel, follow-up, restarts, a lost link | `errands.mjs` |
 | Moving a thread there and back (`t3_thread_handoff`, and the app's own calls) | `moves.mjs`, also with answers lost on the way and restarts in the middle |
+| Re-pairing after a lost import acknowledgement, revocation while queued and rollback during checkout | `handoff.mjs` |
 | Sent files start no program: both agents, hooks, filters, a restart, another thread there | `sent.mjs`, and `blood test server/src/vcs` |
-| A machine that lies without end, and one that fails for a moment | `faults.mjs` |
+| Bounded results, concurrent streams, failed writes, temporary outages and stale refusals | `faults.mjs` |
 | Addresses by `https`: certificates, IPv6, long and binary requests, a thread as it goes on | `https.mjs`, with a TLS proxy and a certificate made for it |
 | Reading a thread over a link as it goes on, and pairing an app with a linked machine | `reads.mjs` |
 
