@@ -40,8 +40,8 @@ async function run(binary, at) {
     await lab.settled("resting", done);
     await lab.command("halted", "thread.stop");
     await lab.command("cut", "run.interrupt", { runId: (await lab.read("cut")).runs[0].id });
-    // Whether the agents get to stop before the server does makes no difference.
-    await lab.settled(given[4].childThreadId, (p) => p.turnItems.some((i) => i.type === "run_interrupt_request"));
+    // A stop the agent has not confirmed when the server is killed ends as a cut run, on both servers.
+    for (const id of ["halted", "cut", given[4].childThreadId]) await lab.settled(id, done);
     await lab.restart(signal);
     void waited;
     const every = ["boss", "resting", "halted", "cut", ...given.map((t) => t.childThreadId)];

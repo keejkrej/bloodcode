@@ -132,7 +132,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | The filter by machine, settings of each, rename, icon, addresses, links, equal ids on two machines | Tests and PNGs |
 | The map: lines by state, links between machines, search, zoom, arrows and Tab, the same as a list | Tests and PNGs; seen in the real window |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
-| Every check above on the bundle, with its own `t3`, after merging `blood-rewrite` at 8d1e181 | Real window, 2026-12-24 |
+| Every check above on the bundle, with its own `t3`, after merging `main` at 8d1e181 | Real window, 2026-12-24 |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |
 
 ## Not checked
