@@ -1,5 +1,5 @@
 // Work delegated to a linked machine: its result, failure, questions, cancel and follow-up, and what
-// happens when either side restarts or the link ends. usage: node errands.mjs T3 [PORT]
+// happens when either side restarts or the link ends. usage: node errands.mjs BLOODCODE [PORT] [--local]
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { comparePairs } from "./pairs.mjs";
@@ -18,9 +18,10 @@ const prepare = (place) => {
 };
 const names = (o) => Object.keys(o ?? {}).sort();
 
-await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, linked }) => {
-  const parents = ["first", "asks", "stops", "off", "away", "tells"];
-  const agents = Object.fromEntries(await Promise.all(parents.map(async (p) => [p, await a.agent(p)])));
+await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, linked, local }) => {
+  const parents = ["first", "asks", "stops", "away", "tells"];
+  const agents = {};
+  for (const p of parents) agents[p] = await a.agent(p);
   const target = { environmentId: it };
   const task = async (parent, id) => (await a.read(parent)).subagents.find((t) => t.id === id);
   const ended = (parent, id, ms = 25_000) => until(async () => { const t = await task(parent, id); return t?.result != null && t; }, ms);
@@ -103,7 +104,8 @@ await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, l
     a.go("end-tells");
     keep("told of it", (await a.settled("tells", (p) => p.runs.length === 2 && p.runs[1].status === "completed")).runs.map((r) => r.status));
   };
-  await Promise.all([first(), asks(), stops(), tells()]);
+  if (local) { await first(); await asks(); await stops(); await tells(); }
+  else await Promise.all([first(), asks(), stops(), tells()]);
 
   // This side restarts while work runs there.
   const held = await agents.away.call("delegate_task", { task: "HOLD back\nSAY after the restart", title: "Long", target });
@@ -130,4 +132,20 @@ await comparePairs("errands", "4531", async ({ name, near, keep, a, b, it, me, l
   const gone = await ended("later", last.taskId, near === "ours" ? 8000 : 1);
   if (near === "ours") check(`${name}: a task ends with its link`, gone && gone.status === "failed" && /is not linked/.test(gone.result), JSON.stringify(brief(gone)));
   keep("task of a lost link", names(await parent.call("task_status", { taskId: last.taskId })));
-}, { prepare });
+}, { prepare, localCheck(got) {
+  const completed = (key) => got[key]?.status === "completed";
+  check("a remote result is delivered", completed("its record") && got["its record"].result?.includes("far result"));
+  check("the wait and failure have distinct outcomes", completed("wait") && got["a failure"]?.status === "failed");
+  check("a short wait times out", got["too short a wait"]?.[2] === true);
+  check("a follow-up to completed work is recorded", completed("more is done"));
+  check("a worktree belongs to the remote task", completed("own checkout") && got["checkout there"]?.every(Boolean));
+  check("a different stand-in driver can take a task", completed("driver"));
+  check("a retry creates just one task", got["same key"] === true);
+  check("the calling agent's limits apply there", got["narrow there"] === "approval-required" && !!got["too wide"]?.failed);
+  check("the child question can be answered", got["read the question"]?.questions?.length === 1 && !got.answer?.failed && completed("answered") && got["what still waits"] === 0);
+  check("a cancelled child stops there", got.cancelled?.status === "cancelled" && got["cancelled there"]?.every((s) => s !== "running"));
+  check("stopping the parent stops remote work", got["nothing left to stop"] === true);
+  check("a remote launch wakes its caller", got["told of it"]?.join() === "completed,completed");
+  check("a result survives the caller's restart", completed("after a restart here") && got["the parent wakes"] === true);
+  check("a task reaches a result after the peer restarts", !!got["after a restart there"]?.result);
+} });

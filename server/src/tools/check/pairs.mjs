@@ -22,8 +22,8 @@ export const plain = (x) => JSON.stringify(sorted(x) ?? null).replace(/[0-9a-f]{
   .replace(/ did not answer \([A-Z]+\)/g, " did not answer");
 
 /** `scenario` gets both labs, `keep(name, answer)`, and `linked(access)`, which links `a` to `b`. */
-export async function comparePairs(script, port, scenario, { prepare } = {}) {
-  const [binary, given = port] = process.argv.slice(2);
+export async function comparePairs(script, port, scenario, { prepare, localCheck } = {}) {
+  const [binary, given = port, mode] = process.argv.slice(2);
   if (!binary) throw new Error(`usage: node ${script}.mjs T3 [PORT]`);
   const run = async (name, near, far, from) => {
     const got = {};
@@ -33,13 +33,19 @@ export async function comparePairs(script, port, scenario, { prepare } = {}) {
     const linked = async (access, url = there) => a.rpc("peerLinks.link", { url, access, pairingCode: await linkCode(there, b.server.token, access) });
     try {
       const [me, it] = await Promise.all([idOf(here), idOf(there)]);
-      await scenario({ name, near: near === binary ? "ours" : "official", got, keep, a, b, here, there, me, it, linked });
+      await scenario({ name, near: near === binary ? "ours" : "official", got, keep, a, b, here, there, me, it, linked, local: mode === "--local" });
     } catch (error) { check(`${name} ran to its end`, false, error.stack.slice(0, 1500)); }
     await Promise.all([a.stop(), b.stop()]);
     for (const lab of [a, b]) rmSync(lab.root, { recursive: true, force: true });
     return got;
   };
   const from = Number(given);
+  if (mode === "--local") {
+    if (!localCheck) throw new Error(`${script} does not have local assertions`);
+    localCheck(await run("local pair", binary, binary, from));
+    finish(mkdtempSync(join(tmpdir(), "t3-check-")));
+  }
+  if (!official) throw new Error("Set T3_OFFICIAL to an isolated reference binary for a comparison.");
   const pairs = [["official on official", official, official], ["ours on the official", binary, official], ["the official on ours", official, binary], ["ours on ours", binary, binary]];
   const [model, ...others] = await Promise.all(pairs.map(([name, near, far], i) => run(name, near, far, from + 2 * i)));
   for (const [i, [name]] of pairs.slice(1).entries())
