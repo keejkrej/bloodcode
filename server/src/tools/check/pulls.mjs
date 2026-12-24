@@ -90,6 +90,29 @@ async function ask(t3, port) {
     await call(me, "ci_logs", { number: 5, check: "nope" }, "logs of no check");
     await call(me, "ci_logs", { number: 5, check: "docs", tailLines: 1 }, "logs of one check");
 
+    const about = (name, input, as) => call(me, `${name}${/s$/.test(name) ? "" : "_issue"}`, input, `issue: ${name} ${as}`);
+    await about("list_issues", {}, "open");
+    await about("list_issues", { state: "closed", limit: 1 }, "closed");
+    await about("list_issues", { query: "nothing like it" }, "by words");
+    await about("list_issues", { projectId: "nope" }, "of no project");
+    await about("read", { key: "12" }, "by key");
+    await about("read", { url: "https://github.com/Acme/App/issues/13" }, "by address");
+    await about("read", { url: "https://github.com/acme/app/pull/5" }, "that is none");
+    await about("read", { key: "ENG-7" }, "of another tracker");
+    await about("read", {}, "nothing");
+    await about("read", { key: "99" }, "missing");
+    await about("link", { key: "12" }, "by key");
+    await about("link", { url: "https://github.com/acme/app/issues/12" }, "again");
+    await about("link", { url: "https://github.com/Acme/app/issues/13" }, "by address");
+    await about("link", { key: "99" }, "missing");
+    await about("link", { key: "12", threadId: "nope" }, "to no thread");
+    await about("list_thread_issues", {}, "linked");
+    await about("list_thread_issues", { threadId: "nope" }, "of no thread");
+    await about("unlink", { key: "12" }, "by key");
+    await about("unlink", { key: "12" }, "again");
+    await about("unlink", { url: "https://github.com/acme/app/issues/13" }, "by address");
+    await call(careful, "link_issue", { threadId: "me", key: "12" }, "issue: link to a wider thread");
+
     // Each of these changes something, and sends it once.
     const act = (name, input, as) => call(me, `pull_request_${name}`, { number: 5, ...input }, `${name} ${as}`);
     await act("update", {}, "nothing");
@@ -173,10 +196,14 @@ const known = [
   [/^watch for no reason\.answer\.refused$/, "whether an optional choice may be null"],
   [/^(read a missing one|respond and fail to reopen|respond and fail|merge and fail)\.answer\.failed$/, "the words for a failure of GitHub"],
   [/^create from the base branch\.answer\.failed$/, "refused here before GitHub refuses it"],
+  [/^create from the base branch\.sent\.0$/, "so nothing is sent"],
+  [/^issue: read by (key|address)\.answer\.capabilities\./, "issues are only read here"],
   [/^links\.answer\.rows/, "address of a link that is made again"],
 ];
 const [ours, theirs] = await Promise.all([ask(binary, Number(given)), ask(official, Number(given) + 1), without()]);
-theirs.tools = theirs.tools.filter((t) => offered.includes(t.name)).map(changed);
+// Theirs lists the browser tools without an app; browser.mjs compares those.
+theirs.tools = theirs.tools.filter((t) => offered.includes(t.name) && !/preview/.test(t.name)).map(changed);
+theirs["tools of a child"] = theirs["tools of a child"].filter((n) => !/preview/.test(n));
 if (process.env.KEEP) for (const [name, got] of [["ours", ours], ["theirs", theirs]]) writeFileSync(`${process.env.KEEP}-${name}.json`, JSON.stringify(got, null, 1));
 const plain = (v) => (typeof v === "string" ? v.replace(/ Thread ids belong to one environment.*?takes one\./g, "").replace(/ through an authorized client/g, "").replace(/ For linked calls, this limit[^.]*\./g, "") : v);
 function compare(path, x, y, out) {

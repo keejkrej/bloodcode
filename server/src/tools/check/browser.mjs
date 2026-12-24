@@ -3,8 +3,10 @@
 // usage: node browser.mjs T3 [PORT]     ours on PORT (4501), the official server on the next
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { official, openLab } from "./lab.mjs";
 import { mcp } from "./mcp.mjs";
+import { changed } from "../catalog.gen.mjs";
 import { check, finish, pause, twoColours, until } from "../../../../tools/test-server.mjs";
 
 const [binary, port = "4501"] = process.argv.slice(2);
@@ -73,6 +75,9 @@ try {
   };
   const host = await app(lab, "desktop", answers);
   check("an app that connects brings the tools", sorted(await names(me)) === sorted(tools), await names(me));
+  await Promise.all([lab.agent("shown"), lab.agent("told", "claude")]);
+  const taught = (id) => JSON.stringify(lab.prompts().find((p) => p.thread === id)?.context).includes("## T3 Code browser");
+  check("only agents that started with an app are told how to use it", taught("shown") && taught("told") && !taught("me") && !taught("low"), ["shown", "told", "me", "low"].map(taught));
 
   const opened = await me.call("preview_open", { url: "http://localhost:3000/x" });
   check("open answers with the tab", opened.tabId === "tab-1", opened);
@@ -164,9 +169,12 @@ try {
   const host = await app(ours, "desktop", {});
   for (const [name, input] of bad) {
     const [x, y] = await Promise.all([a.call(name, input), b.call(name, input)]);
-    const same = JSON.stringify(x).replaceAll(" | null", "") === JSON.stringify(y).replaceAll(" | null", "").replace(/ (hover|select|drag|upload)\b/g, "");
+    const same = JSON.stringify(x).replaceAll(" | null", "") === JSON.stringify(y).replaceAll(" | null", "").replace(/\\*"(hover|select|drag|upload)\\*" \| /g, "");
     check(`alike: ${name} ${JSON.stringify(input)}`, same, `ours ${JSON.stringify(x)} theirs ${JSON.stringify(y)}`);
   }
+  const listed = async (who) => Object.fromEntries((await who.ask("tools/list")).result.tools.filter((t) => tools.includes(t.name)).map((t) => [t.name, t]));
+  const [mine, whole] = await Promise.all([listed(a), listed(b)]);
+  for (const name of tools) check(`listed alike: ${name}`, isDeepStrictEqual(mine[name], whole[name] && changed(whole[name])), `ours ${JSON.stringify(mine[name])} theirs ${JSON.stringify(whole[name] && changed(whole[name]))}`);
   check("a bad call never reaches the app", host.seen.length === 0, host.seen);
   await ours.stop();
 } catch (error) { check("the comparison ran to its end", false, error.stack); }

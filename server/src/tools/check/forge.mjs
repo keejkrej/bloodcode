@@ -10,7 +10,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { openLab } from "./lab.mjs";
-import { pull, startGitHub } from "./github.mjs";
+import { issue, pull, startGitHub } from "./github.mjs";
 
 const WHEN = "2026-01-02T00:00:00Z";
 
@@ -45,6 +45,7 @@ export async function openForge(binary, port) {
     }
     hub = startGitHub(at("gh.sock"), {
       pulls: [pull(5, { head: heads.five, base }), pull(7, { head: heads.five, base, headRefName: "gone", state: "MERGED", mergedAt: WHEN, closedAt: WHEN, headRef: null, title: "Merged long ago" })],
+      issues: [issue(12), issue(13, { state: "CLOSED", stateReason: "COMPLETED", closedAt: WHEN, title: "Done long ago" })],
       patch: "diff --git a/a.txt b/a.txt\nindex 7898192..1111111 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1,2 @@\n a\n+five\n",
       branches: (name) => { try { return git(at("acme.git"), "rev-parse", name); } catch { return undefined; } },
     });

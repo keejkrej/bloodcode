@@ -75,12 +75,22 @@ export function pull(number, { head, base, ...more }) {
   return p;
 }
 
+export function issue(number, more = {}) {
+  const url = `https://github.com/acme/app/issues/${number}`;
+  return {
+    __typename: "Issue", id: `I_${number}`, databaseId: number, number, title: `Issue ${number}`, body: `About ${number}`, url, state: "OPEN", stateReason: null, createdAt: "2026-01-01T00:00:00Z", updatedAt: WHEN, closedAt: null, author: person("ann"), viewerCanUpdate: true, viewerCanClose: true, viewerCanReopen: true, viewerDidAuthor: false, viewerCanSetStatus: false, status: null, reactionGroups: [], locked: false, isPinned: false,
+    assignees: page([person("bob")]), labels: page([{ name: "bug", color: "ff0000", description: null }]), comments: page([{ __typename: "IssueComment", id: "IC_9", author: person("bob"), body: "Me too", createdAt: WHEN, updatedAt: WHEN, url: `${url}#c`, reactionGroups: [], viewerCanUpdate: false, isMinimized: false }]),
+    closedByPullRequestsReferences: page([{ __typename: "PullRequest", number: 5, title: "Pull 5", url: "https://github.com/acme/app/pull/5", state: "OPEN", isDraft: false, repository: { nameWithOwner: "acme/app" } }]), timelineItems: page([]), ...more,
+  };
+}
+
 /** Listens on `socket`. `state` can be changed while it runs; `fail` names one request to refuse. */
 export function startGitHub(socket, state) {
   const requests = [], unknown = new Set();
   const repository = (p) => ({
     __typename: "Repository", id: "R_1", databaseId: 10, name: "app", nameWithOwner: "acme/app", owner: { __typename: "Organization", login: "acme" }, url: "https://github.com/acme/app", isPrivate: false, isArchived: false, isFork: false, parent: null, viewerPermission: "WRITE", viewerDefaultMergeMethod: "MERGE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false, deleteBranchOnMerge: false,
     defaultBranchRef: { name: "main" }, ref: () => ({ ...state.pulls[0].baseRef, requiresLinearHistory: false }), assignableUsers: () => page([person("ann"), person("bob")]), mentionableUsers: () => page([person("ann")]), labels: () => page([{ name: "bug", color: "ff0000", description: null }]),
+    issue: ({ number }) => state.issues?.find((x) => x.number === number) ?? null, planningStatuses: () => page([]),
     pullRequest: ({ number }) => state.pulls.find((x) => x.number === number) ?? null,
     pullRequests: ({ states, headRefName }) => page(state.pulls.filter((x) => (!states || states.includes(x.state)) && (!headRefName || x.headRefName === headRefName)).map(linked)),
     ...p,
@@ -97,6 +107,7 @@ export function startGitHub(socket, state) {
   const search = ({ query }) => {
     const wanted = /is:(open|merged|closed)/.exec(query)?.[1]?.toUpperCase();
     const words = query.replace(/\S+:\S+/g, "").trim().toLowerCase();
+    if (/is:issue/.test(query)) return page((state.issues ?? []).filter((p) => (!wanted || p.state === wanted) && p.title.toLowerCase().includes(words.replaceAll('"', ""))));
     return page(state.pulls.filter((p) => (!wanted || p.state === wanted || (wanted === "CLOSED" && p.state === "MERGED")) && p.title.toLowerCase().includes(words.replaceAll('"', ""))).map(linked));
   };
   const changes = {

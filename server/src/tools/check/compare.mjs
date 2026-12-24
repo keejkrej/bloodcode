@@ -57,7 +57,9 @@ const all = async (t3, port) => {
   return Object.assign({}, ...sides);
 };
 const [ours, theirs] = await Promise.all([all(binary, Number(given)), all(official, Number(given) + 2)]);
-theirs["list: tools"] = theirs["list: tools"].filter((t) => offered.includes(t.name)).map(changed);
+// Without an app there are no browser tools here, and without a host none for its issues; browser.mjs
+// and pulls.mjs compare those.
+theirs["list: tools"] = theirs["list: tools"].filter((t) => offered.includes(t.name) && !/preview|^(list_issues|(read|link|unlink)_issue)$/.test(t.name)).map(changed);
 if (process.env.KEEP) for (const [name, got] of [["ours", ours], ["theirs", theirs]]) writeFileSync(`${process.env.KEEP}-${name}.json`, JSON.stringify(got, null, 1));
 
 /** Ids without what is random in them, and the words our endpoint leaves out on purpose. */
