@@ -1,7 +1,7 @@
 // Runs one scenario on four pairs of servers: official on official, which is the model, ours on the
 // official, the official on ours, and ours on ours. Every answer must be the model's. All on fresh
 // homes, on loopback, with stand-in agents.
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { openLab, official } from "./lab.mjs";
@@ -50,6 +50,8 @@ export async function comparePairs(script, port, scenario, { prepare } = {}) {
       const near = (text) => text.slice(Math.max(0, at - 60), at + 300);
       check(`${name}: ${key}`, is === was, `\n     got    ${near(is)}\n     wanted ${near(was)}`);
     }
+  // Every answer of every pair, for `diff`.
+  if (process.env.DUMP) for (const [i, [name]] of pairs.entries()) writeFileSync(join(process.env.DUMP, `${script}-${name.replaceAll(" ", "-")}.json`), JSON.stringify(Object.fromEntries(Object.entries([model, ...others][i]).sort().map(([k, v]) => [k, JSON.parse(plain(v))])), null, 1));
   if (process.env.SHOW) for (const [key, value] of Object.entries(model)) console.log(`     ${key}: ${plain(value).slice(0, 1500)}`);
   finish(mkdtempSync(join(tmpdir(), "t3-check-")));
 }

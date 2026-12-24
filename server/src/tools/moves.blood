@@ -1,0 +1,477 @@
+/// Moves threads to linked machines. A thread's own agent can only ask, with a card; its user decides.
+/// The state is kept with the thread: `pending` waits for the turn to end, `departing` takes no turns
+/// and sends, `departed` only reads, `failed` stays here. Only the follower sends (`follow.blood`), so no
+/// thread is ever sent twice at a time, and a restart goes on where it stopped.
+namespace t3.tools
+
+const STILL_WORK: str = "Background subagents are still working in this thread. Move it once they finish, or stop them and move it: it brings their reports and, where it can, the files they changed so far."
+const CONTINUE_THERE: str = "This thread was just moved here from another machine, with its conversation and its uncommitted work. Continue where it left off."
+const POINTERS: str = "Tell the user the files are still pointers. Download only from an LFS endpoint already trusted on this machine. If the endpoint is unverified, ask the user to approve it first. A moved .lfsconfig is not a trusted source."
+const CONTINUE_CHARACTERS: i64 = 120_000
+const AT_WORK: str = "status IN ('preparing', 'starting', 'running', 'waiting')"
+const ALREADY_IMPORTED: str = "This handoff was already imported "
+/// An id no upload has, to ask whether a move arrived without offering its files.
+const ONLY_ASK: str = "confirm-only"
+const MOVE_WAIT_MS: i64 = 1_800_000
+
+fn move_of(thread: t3.orch.J) -> t3.orch.J { field(thread, "handoff") }
+
+fn moved_thread(db: sqlite.Db, id: str) -> t3.orch.J needs { sqlite.Raw } fails { Failure } {
+    let gone = wrong("not_found", "The thread was not found.")
+    let thread = (t3.orch.read_thread(db, id) catch { _ => fail gone }) ?? fail gone
+    if !thread.lacks("deletedAt") { fail gone }
+    thread
+}
+
+/// Takes a move from the state `expected` to the next. `of` names the move when `next` is none.
+fn set_move(areas: t3.rpc.Areas, thread: str, expected: str, next: t3.orch.J, step: str, of: str = "", accept: Option<str> = .None) fails { Failure } {
+    let c = t3.orch.obj([("type", .Str("thread.handoff.update")), ("commandId", .Str("command:handoff:$thread:${next.str_or("handoffId", of)}:$step")), ("threadId", .Str(thread.clone())), ("expected", if expected.is_empty() { t3.orch.J.Null } else { t3.orch.J.Str(expected.clone()) }), ("handoff", next.clone())])
+    if accept is .Some(card) { c.set("acceptRequestId", .Str(card.clone())) }
+    if areas.orchestration.order(c) is .Some(why) { fail wrong("refused", why) }
+}
+
+fn cards_of(db: sqlite.Db, thread: str) -> Vec<t3.orch.J> needs { sqlite.Raw } fails { Failure } {
+    let all = t3.orch.records(db, "turn_items", thread, "type = 'handoff_request'", []) catch { _ => fail wrong("not_found", "The thread was not found.") }
+    all.filter({ c => !c.lacks("runId") && !c.lacks("nodeId") })
+}
+
+fn record_card(areas: t3.rpc.Areas, card: t3.orch.J, status: str) fails { Failure } {
+    let c = picked(card, ["threadId", "runId", "nodeId", "environmentId", "label", "projectId", "continuationPrompt"])
+    let id = card.str_or("id", "")
+    c.set("type", .Str("handoff_request.record"))
+    c.set("commandId", .Str("handoff-request:$id:$status"))
+    c.set("turnItemId", .Str(id))
+    c.set("handoffStatus", .Str(status.clone()))
+    if areas.orchestration.order(c) is .Some(why) { fail wrong("refused", why) }
+}
+
+/// Ends requests that still wait, because a newer one or a move takes their place.
+fn close_cards(areas: t3.rpc.Areas, db: sqlite.Db, thread: str) needs { sqlite.Raw } fails { Failure } {
+    for c in cards_of(db, thread)? { if c.is_str("handoffStatus", "pending") { record_card(areas, c, "cancelled")? } }
+}
+
+/// Refuses a thread that cannot begin a move.
+fn check_can_move(thread: t3.orch.J) fails { Failure } {
+    if !thread.lacks("archivedAt") { fail wrong("refused", "Unarchive the thread to move it.") }
+    if t3.orch.fence_of(thread) is .Some(_) {
+        fail wrong("refused", if thread.str_or("id", "").starts_with(t3.orch.IMPORTED) { "This thread arrived over a limited link. Its user here makes it a normal thread before it can move on." } else { "This thread was started over a limited link, so it cannot move to another machine." })
+    }
+    let state = move_of(thread).str_or("state", "")
+    if state is "pending" | "departing" | "departed" { fail wrong("refused", "This thread's move is already $state.") }
+}
+
+/// `t3_thread_handoff`: shows the card. Nothing moves until the user accepts it.
+fn thread_handoff(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let _ = d.at_work()?
+    let tried: Result<t3.orch.J, Failure> = try propose(d, input)
+    match move tried {
+        .Ok(j) => j
+        .Err(e) => fail wrong(match e.code { "not_found" => "thread_not_found", "refused" => "invalid_request", _ => "orchestration_error" }, e.message)
+    }
+}
+
+fn propose(d: Desk, input: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Random } fails { Failure } {
+    let id = d.caller.thread.clone()
+    check_can_move(moved_thread(d.db, id)?)?
+    let run = d.record("runs", id, AT_WORK, [])?
+    if run.is_null() || run.lacks("rootNodeId") || !run.is_str("providerInstanceId", d.caller.instance) { fail wrong("refused", "Asking to move a thread requires an active run of that thread's own agent.") }
+    let card = picked(input, ["continuationPrompt"])
+    if input.str_at("environmentId") is .Some(environment) {
+        card.set("environmentId", .Str(environment.clone()))
+        if (try d.areas.peers.get(environment)) is .Ok(.Some(link)) { card.set("label", .Str(link.label.clone())) }
+        if input.str_at("projectId") is .Some(project) { card.set("projectId", .Str(project)) }
+    }
+    close_cards(d.areas, d.db, id)?
+    card.set("id", .Str("turn-item:handoff-request:${t3.config.uuid().replace("-", "")}"))
+    card.set("threadId", .Str(id))
+    card.set("runId", field(run, "id"))
+    card.set("nodeId", field(run, "rootNodeId"))
+    record_card(d.areas, card, "pending")?
+    let to = if card.str_at("label") is .Some(label) { " to $label" } else { "" }
+    t3.orch.obj([("state", .Str("proposed")), ("environmentId", field(card, "environmentId")), ("label", field(card, "label")),
+        ("message", .Str("The user was asked to confirm the move$to in a card. End your turn: the thread moves if they accept and stays here if they decline. Do not ask again."))])
+}
+
+fn mover_voice(here: str, thread: t3.orch.J) -> Voice { Voice { here: here.clone(), who: "handoff:${thread.str_or("id", "")}", me: thread.clone() } }
+
+/// Where a thread belongs on another machine: a project, or why none is certain and which may be meant.
+struct Place { project: str = "", why: str = "", choices: Vec<t3.orch.J> = [] }
+
+fn place_there(areas: t3.rpc.Areas, db: sqlite.Db, v: Voice, environment: str) -> Place
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let project = (t3.orch.read_project(db, v.me.str_or("projectId", "")) catch { e => fail unreadable(e) }) ?? t3.orch.J.Null
+    let key = field(identified(areas, project), "repositoryIdentity").str_at("canonicalKey") ?? return Place { why: "Choose the destination project for this thread." }
+    let found = projects_with(areas.peers, v, environment, key)?
+    if found.len() == 1 { return Place { project: found[0].str_or("id", "") } }
+    if found.is_empty() { return Place { why: "No project there has this repository ($key). Add it there first." } }
+    let titles: Vec<str> = found.map({ p => p.str_or("title", "") })
+    Place { why: "Several projects there have this repository; pick one: ${std.text.join(titles, ", ")}.", choices: found.map({ p => picked(p, ["id", "title", "workspaceRoot"]) }) }
+}
+
+fn folder_of(db: sqlite.Db, thread: t3.orch.J) -> str needs { sqlite.Raw } {
+    if thread.str_at("worktreePath") is .Some(path) { return path }
+    let project = (try t3.orch.read_project(db, thread.str_or("projectId", ""))).ok() ?? .None
+    (project ?? t3.orch.J.Null).str_or("workspaceRoot", "")
+}
+
+/// `threadHandoff.options`: every linked machine, with the project there or why the thread cannot go.
+fn move_options(areas: t3.rpc.Areas, db: sqlite.Db, here: str, input: t3.orch.J) -> t3.orch.J
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let thread = moved_thread(db, input.str_or("threadId", ""))?
+    let v = mover_voice(here, thread)
+    let links = areas.peers.list() catch { e => fail wrong("failed", e.message) }
+    let in_git = has_commit(areas.workspace.repos.git, folder_of(db, thread), "HEAD")
+    let out: Vec<t3.orch.J> = []
+    for (link, status) in links {
+        let row = t3.orch.obj([("environmentId", .Str(link.environment.clone())), ("label", .Str(link.label.clone())), ("projectId", .Null), ("reason", .Null)])
+        let why = if status == "expired" { "The link expired." } else if status != "reachable" { "Not answering right now." } else if link.access == "read-only" { "This link is read-only, so nothing can be moved over it." }
+            else if !in_git { "This thread's folder is not a Git repository with a commit, so it cannot move." } else { "" }
+        if why.is_empty() {
+            match (try place_there(areas, db, v, link.environment)) {
+                .Err(e) => why = e.message.clone()
+                .Ok(p) => {
+                    why = p.why.clone()
+                    if why.is_empty() { row.set("projectId", .Str(p.project.clone())) } else { row.set("projectSelectionRequired", .Bool(true)) }
+                    if !p.choices.is_empty() { row.set("projectChoices", .Arr(p.choices.clone())) }
+                }
+            }
+        }
+        if !why.is_empty() { row.set("reason", .Str(why)) }
+        out.push(row)
+    }
+    t3.orch.obj([("options", .Arr(out)), ("scratch", .Bool(false))])
+}
+
+fn subagents_at_work(db: sqlite.Db, thread: str) -> bool needs { sqlite.Raw } {
+    for s in (try t3.orch.read_shells_of(db, [thread.clone()])).ok() ?? [] { if members(s, "pendingBackgroundTasks").any({ t => t.is_str("kind", "subagent") }) { return true } }
+    false
+}
+
+fn has_runs(db: sqlite.Db, thread: str, filter: str) -> bool needs { sqlite.Raw } fails { Failure } {
+    !(t3.orch.records(db, "runs", thread, filter, []) catch { e => fail unreadable(e) }).is_empty()
+}
+
+/// `threadHandoff.start`: the user moves a thread, or accepts its agent's request. Answers once the
+/// move ended or could not be finished yet.
+fn start_move(areas: t3.rpc.Areas, db: sqlite.Db, here: str, input: t3.orch.J) -> t3.orch.J
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure }
+{
+    let id = input.str_or("threadId", "")
+    let environment = input.str_or("environmentId", "")
+    let thread = moved_thread(db, id)?
+    check_can_move(thread)?
+    let current = move_of(thread).str_or("state", "")
+    let card = t3.orch.J.Null
+    if input.str_at("turnItemId") is .Some(name) {
+        for c in cards_of(db, id)? { if c.is_str("id", name) && c.is_str("handoffStatus", "pending") { card = c.clone() } }
+        if card.is_null() { fail wrong("refused", "This request to move the thread was already answered.") }
+    }
+    let link = ((try areas.peers.get(environment)).ok() ?? .None) ?? fail wrong("refused", "That environment is not linked.")
+    // The project the agent named holds only for the machine it suggested. It is settled now, so that a
+    // restart lands in the same one.
+    let project = input.str_at("projectId") ?? (if card.is_str("environmentId", environment) { card.str_or("projectId", "") } else { "" })
+    if project.is_empty() {
+        let place = place_there(areas, db, mover_voice(here, thread), environment) catch { e => fail wrong("failed", e.message) }
+        if !place.why.is_empty() { fail wrong("project_required", place.why) }
+        project = place.project.clone()
+    }
+    let name = t3.config.uuid().replace("-", "")
+    let next = t3.orch.obj([("state", .Str("departing")), ("handoffId", .Str(name.clone())), ("environmentId", .Str(environment.clone())), ("label", .Str(link.label.clone())), ("projectId", .Str(project))])
+    if card.str_at("continuationPrompt") is .Some(words) { next.set("continuationPrompt", .Str(words)) }
+    let tools = areas.workspace.tools
+    if has_runs(db, id, "$AT_WORK OR status = 'queued'")? {
+        // The agent that asked is still in its turn. Anything else the user stops first.
+        if card.is_null() { fail wrong("refused", "The thread is running a turn. Stop it, then move it.") }
+        next.set("state", .Str("pending"))
+        next.set("acceptedAt", .Str(t3.config.iso(t3.config.now_ms())))
+        set_move(areas, id, current, next, "pending", "", card.str_at("id"))?
+        let after = move_of(moved_thread(db, id)?)
+        if after.is_null() { fail wrong("refused", "A message sent in the meantime keeps this thread here.") }
+        return after
+    }
+    if subagents_at_work(db, id) { fail wrong("refused", STILL_WORK) }
+    tools.await_move(name)
+    let done: Result<t3.orch.J, Failure> = try {
+        set_move(areas, id, current, next, "departing", "", card.str_at("id"))?
+        if card.is_null() { let _ = try close_cards(areas, db, id) }
+        moved_or_not(areas, db, id, name, next)?
+    }
+    tools.forget_move(name)
+    done?
+}
+
+/// Waits until the follower tried the move once.
+fn moved_or_not(areas: t3.rpc.Areas, db: sqlite.Db, id: str, name: str, begun: t3.orch.J) -> t3.orch.J needs { sqlite.Raw, std.sys.Clock } fails { Failure } {
+    let end = t3.config.now_ms() + MOVE_WAIT_MS
+    while !areas.peers.closing() && t3.config.now_ms() < end {
+        if areas.workspace.tools.move_news(name) is .Some(why) {
+            if !why.message.is_empty() { fail why.clone() }
+            break
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: LOOK_NS })
+    }
+    let now = move_of(moved_thread(db, id)?)
+    if now.is_null() { begun.clone() } else { client_move(now) }
+}
+
+/// A move as the clients know it, without what only a second try needs.
+fn client_move(m: t3.orch.J) -> t3.orch.J {
+    let out = m.clone()
+    out.remove("sentExtras")
+    out.remove("sentPointers")
+    out
+}
+
+/// `threadHandoff.cancel`: declines a card, calls off a move that waits, or puts a failed one away.
+fn cancel_move(areas: t3.rpc.Areas, db: sqlite.Db, input: t3.orch.J) needs { sqlite.Raw } fails { Failure } {
+    let id = input.str_or("threadId", "")
+    if input.str_at("turnItemId") is .Some(name) {
+        for c in cards_of(db, id)? { if c.is_str("id", name) && c.is_str("handoffStatus", "pending") { return record_card(areas, c, "declined")? } }
+        fail wrong("refused", "This request to move the thread was already answered.")
+    }
+    let m = move_of(moved_thread(db, id)?)
+    let state = m.str_or("state", "")
+    if !(state is "pending" | "failed") || (!input.lacks("handoffId") && !m.is_str("handoffId", input.str_or("handoffId", ""))) { fail wrong("refused", "This thread has no move to cancel.") }
+    set_move(areas, id, state, .Null, if state == "failed" { "dismiss" } else { "cancel" }, m.str_or("handoffId", ""))?
+}
+
+/// `threadHandoff.adopt`: the user makes a thread that arrived over a link one of this machine's own.
+fn adopt_thread(areas: t3.rpc.Areas, db: sqlite.Db, input: t3.orch.J) needs { sqlite.Raw } fails { Failure } {
+    let id = input.str_or("threadId", "")
+    let thread = moved_thread(db, id)?
+    if !id.starts_with(t3.orch.IMPORTED) || thread.lacks("linkOrigin") { fail wrong("refused", "This thread was not moved here from a linked environment.") }
+    if areas.orchestration.order(t3.orch.obj([("type", .Str("thread.link-origin.adopt")), ("commandId", .Str("command:handoff:$id:adopt")), ("threadId", .Str(id.clone()))])) is .Some(why) { fail wrong("refused", why) }
+}
+
+/// Answers `threadHandoff.*`.
+pub fn handle_moves(areas: t3.rpc.Areas, tag: str, payload: str) -> t3.core.Reply
+    needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks }
+{
+    let input = t3.orch.J.stored(payload)
+    if input.str_at("threadId") is .None || (tag == "threadHandoff.start" && input.str_at("environmentId") is .None) { return .Defect("The move is not described well enough.") }
+    let db = open_quietly(areas.peers.store()) ?? return move_error(wrong("failed", "The database could not be read."))
+    let here = areas.peers.me()
+    let done: Result<t3.orch.J, Failure> = try {
+        match tag {
+            "threadHandoff.options" => move_options(areas, db, here, input)?
+            "threadHandoff.start" => start_move(areas, db, here, input)?
+            "threadHandoff.cancel" => { cancel_move(areas, db, input)?; t3.orch.obj([]) }
+            "threadHandoff.adopt" => { adopt_thread(areas, db, input)?; t3.orch.obj([]) }
+            _ => t3.orch.J.Null
+        }
+    }
+    sqlite.Db.close(move db)
+    match move done { .Ok(j) => if j.is_null() { .Unknown } else { .Value(j.text()) }, .Err(e) => move_error(e) }
+}
+
+fn move_error(e: Failure) -> t3.core.Reply {
+    let reason = if e.code is "not_found" | "refused" | "project_required" { e.code.clone() } else { "failed" }
+    .Fail(t3.orch.obj([("_tag", .Str("ThreadHandoffError")), ("reason", .Str(reason)), ("message", .Str(e.message.clone()))]).text())
+}
+
+/// One look at a thread whose move is under way. Fails when it has to be tried again.
+fn settle_move(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, id: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let thread = moved_thread(db, id)?
+    let m = move_of(thread)
+    if m.is_str("state", "pending") {
+        if has_runs(db, id, AT_WORK)? { return }
+        // Whoever wrote after the user accepted wants something else here first.
+        let since = m.str_at("acceptedAt")
+        if since is .None { for r in t3.orch.records(db, "runs", id, "1 = 1", []) catch { e => fail unreadable(e) } { since = r.str_at("requestedAt") } }
+        let written = if since is .Some(at) { !(t3.orch.rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ? AND role = 'user' AND created_at > ? LIMIT 1", [.Text(id.clone()), .Text(at.clone())]) catch { e => fail unreadable(e) }).is_empty() } else { false }
+        if written || has_runs(db, id, "status = 'queued'")? { return set_move(areas, id, "pending", .Null, "cancel-by-user", m.str_or("handoffId", ""))? }
+        if subagents_at_work(db, id) { return end_move(areas, db, id, m, STILL_WORK)? }
+        let next = m.clone()
+        next.remove("acceptedAt")
+        next.set("state", .Str("departing"))
+        set_move(areas, id, "pending", next, "departing")?
+        thread = moved_thread(db, id)?
+        m = move_of(thread)
+    }
+    if !m.is_str("state", "departing") { return }
+    let name = m.str_or("handoffId", "")
+    let sent: Result<(), Failure> = try depart(areas, db, p, thread, m)
+    let why = match sent { .Ok(_) => wrong("", ""), .Err(e) => e.clone() }
+    areas.workspace.tools.report_move(name, why)
+    // A move that failed for good has another state now and is not looked at again.
+    if !why.message.is_empty() && move_of(moved_thread(db, id)?).is_str("state", "departing") { fail why }
+}
+
+/// Ends a move as failed. The agent whose request was accepted waits for the move, so it is told.
+fn end_move(areas: t3.rpc.Areas, db: sqlite.Db, id: str, m: t3.orch.J, why: str) needs { sqlite.Raw } fails { Failure } {
+    let name = m.str_or("handoffId", "")
+    let label = m.str_or("label", "")
+    set_move(areas, id, m.str_or("state", ""), t3.orch.obj([("state", .Str("failed")), ("handoffId", .Str(name.clone())), ("environmentId", field(m, "environmentId")), ("label", .Str(label.clone())), ("lastError", .Str(why.clone()))]), "failed")?
+    let thread = moved_thread(db, id)?
+    if !thread.lacks("archivedAt") || !cards_of(db, id)?.any({ c => c.is_str("acceptedHandoffId", name) && !c.lacks("failure") }) { return }
+    let notice = t3.orch.obj([("source", t3.orch.obj([("kind", .Str("background_task"))])), ("outcome", .Str("failed")), ("summary", .Str("Could not move to $label"))])
+    let _ = tell(areas, id, "command:handoff:$id:$name:tell-agent", "message:handoff-failed:$name", "The user accepted moving this thread to $label, but the move failed: $why The thread stays here.", notice)
+}
+
+/// How a try to send a thread ended. `Lost`: it did not arrive, for sure. `Again`: the other machine no
+/// longer has the files, and says in the second value whether it is sure not to have the thread either.
+enum Passage { Landed(t3.orch.J), Lost(Failure), Again(Failure, bool), Unsure(Failure) }
+
+/// Sends the thread and marks it as moved. Fails while it is not known whether it arrived, too.
+fn depart(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, thread: t3.orch.J, m: t3.orch.J) needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let id = thread.str_or("id", "")
+    let out = send_thread(areas, db, p, thread, m, .None)
+    // Files are packed anew once for each look, and only when an earlier try was recorded.
+    if out is .Again(_, gone) && m.is_true("confirmingImport") { let sure = gone; out = send_thread(areas, db, p, thread, m, .Some(sure)) }
+    match out {
+        .Landed(said) => {
+            let v = mover_voice(p.here, thread)
+            let (before, now) = (field(m, "sentBundle").str_or("attachmentId", ""), field(move_of(moved_thread(db, id)?), "sentBundle").str_or("attachmentId", ""))
+            set_move(areas, id, "departing", t3.orch.obj([("state", .Str("departed")), ("handoffId", field(m, "handoffId")), ("environmentId", field(m, "environmentId")), ("label", field(m, "label")), ("threadId", field(said, "threadId"))]), "departed")?
+            // Of two uploads the one that was not used is still there.
+            if !before.is_empty() && !now.is_empty() && before != now {
+                let unused: Vec<str> = if said.is_true("created") { [before.clone()] } else { [before.clone(), now.clone()] }
+                for u in unused { let _ = try send_there(areas.peers, v, "t3_attachment_discard", t3.orch.obj([("attachmentId", .Str(u.clone()))]), m.str_or("environmentId", "")) }
+            }
+        }
+        .Lost(e) => {
+            // A stop of this server also cuts off Git and the connection.
+            if areas.peers.closing() { fail e.clone() }
+            end_move(areas, db, id, move_of(moved_thread(db, id)?), e.message)?
+            fail e.clone()
+        }
+        .Again(e, _) => fail e.clone()
+        .Unsure(e) => fail e.clone()
+    }
+}
+
+/// The files of a move as the other machine knows them. `ask`: it is only asked whether it has them.
+struct Load { bundle: t3.orch.J, extras: Vec<Extra>, pointers: bool, ask: bool = false }
+
+fn extra_json(e: Extra) -> t3.orch.J {
+    t3.orch.obj([("branch", .Str(e.branch.clone())), ("cwd", .Str(e.cwd.clone())), ("commit", .Str(e.commit.clone())), ("pushed", .Str(e.pushed.clone())), ("left", .Str(e.left.clone())), ("uncommitted", .Bool(e.uncommitted)), ("staged", .Bool(e.staged)), ("lfs", .Bool(e.lfs))])
+}
+fn extra_of(j: t3.orch.J) -> Extra {
+    Extra { branch: j.str_or("branch", ""), cwd: j.str_or("cwd", ""), commit: j.str_or("commit", ""), pushed: j.str_or("pushed", ""), left: j.str_or("left", ""), uncommitted: j.is_true("uncommitted"), staged: j.is_true("staged"), lfs: j.is_true("lfs") }
+}
+
+/// One try. `anew`: the files have to be packed again, and whether the thread surely is not there.
+fn send_thread(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, thread: t3.orch.J, m: t3.orch.J, anew: Option<bool>) -> Passage needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    let id = thread.str_or("id", "")
+    let name = m.str_or("handoffId", "")
+    let environment = m.str_or("environmentId", "")
+    let v = mover_voice(p.here, thread)
+    // Once an import may have been sent, a problem on this side does not end the move.
+    let before = m.is_true("confirmingImport")
+    let surely = !before || (anew ?? false)
+    let (helpers, earlier) = match (try helpers_of(db, id)) { .Ok((h, n)) => (h.clone(), n), .Err(e) => return ends(surely, e) }
+    let cwd = folder_of(db, thread)
+    let project = m.str_or("projectId", "")
+    if project.is_empty() {
+        match (try place_there(areas, db, v, environment)) { .Err(e) => return ends(surely, e), .Ok(place) => { if !place.why.is_empty() { return ends(surely, wrong("project_required", place.why)) }; project = place.project.clone() } }
+    }
+    let asked = beside_work(thread, name, cwd, helpers)
+    let kept = field(m, "sentBundle")
+    let load = Load { bundle: kept.clone(), extras: members(m, "sentExtras").map({ e => extra_of(e) }), pointers: m.is_true("sentPointers") }
+    if before && anew is .None && !kept.is_null() {
+        if m.lacks("sentExtras") && !asked.is_empty() {
+            // The original keeps no list of the other branches, and without it the import is not the same.
+            load.ask = true
+            load.bundle.set("attachmentId", .Str(ONLY_ASK))
+        }
+    } else {
+        let file = "${(try std.path.parent(p.path)).ok() ?? "."}/handoff-$name.bundle"
+        defer drop_file(file)
+        match (try pack_checkout(areas.workspace.repos.git, cwd, name, file, if thread.lacks("worktreePath") { tracked_folders(areas, thread) } else { [] }, asked)) {
+            .Err(e) => return ends(surely, e)
+            .Ok(packed) => match (try upload_there(areas.peers, v, environment, packed)) {
+                .Err(e) => return if before { Passage.Unsure(e.clone()) } else { Passage.Lost(e.clone()) }
+                .Ok(upload) => {
+                    let bundle = t3.orch.obj([("attachmentId", .Str(upload.clone())), ("branch", t3.orch.J.opt(packed.branch)), ("tip", .Str(packed.tip.clone())), ("snapshot", .Str(packed.snapshot.clone()))])
+                    load = Load { bundle: bundle.clone(), extras: packed.extras.clone(), pointers: packed.lfs }
+                    // Kept before the import goes out, whose answer may be lost.
+                    let next = m.clone()
+                    next.set("confirmingImport", .Bool(true))
+                    next.set("sentBundle", bundle)
+                    next.set("sentExtras", .Arr(packed.extras.map({ e => extra_json(e) })))
+                    next.set("sentPointers", .Bool(packed.lfs))
+                    if (try set_move(areas, id, "departing", next, if before { "replace-bundle:$upload" } else { "confirming-import" })) is .Err(e) { return if before { Passage.Unsure(e.clone()) } else { Passage.Lost(e.clone()) } }
+                }
+            }
+        }
+    }
+    let ask = match (try import_call(areas.peers, db, p.here, thread, m, project, load, reports_of(helpers, earlier, load.extras))) { .Ok(j) => j.clone(), .Err(e) => return ends(surely, e) }
+    let said = send_import(areas.peers, v, environment, ask)
+    // Another try finds what the first one made, if its answer was lost.
+    if said is .Err(e) && e.code == "orchestration_error" { said = send_import(areas.peers, v, environment, ask) }
+    match said {
+        .Ok(j) => .Landed(j.clone())
+        .Err(e) => judge(areas.peers, v, environment, ask, e, before, load.ask)
+    }
+}
+
+fn ends(surely: bool, e: Failure) -> Passage { if surely { Passage.Lost(e.clone()) } else { Passage.Unsure(e.clone()) } }
+
+fn drop_file(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+/// Repositories the thread works in besides its own folder. Their work would stay behind unseen.
+fn tracked_folders(areas: t3.rpc.Areas, thread: t3.orch.J) -> Vec<(str, str)> needs { sqlite.Raw, std.sys.Fs, std.sys.Process } {
+    let ask: std.json.Value = t3.provider.js.parse(t3.orch.obj([("projectId", field(thread, "projectId"))]).text()) ?? .Null
+    match t3.files.list_folders(areas.workspace.repos.git, ask) { .Ok(found) => members(t3.orch.J.stored(found), "folders").map({ f => (f.str_or("path", ""), f.str_or("name", "")) }), .Err(_) => [] }
+}
+
+fn upload_there(peers: t3.peers.Peers, v: Voice, environment: str, packed: Parcel) -> str needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    let kind = "application/x-git-bundle"
+    let about = t3.orch.obj([("type", .Str("file")), ("name", .Str("${packed.snapshot[0..12]}.bundle")), ("mimeType", .Str(kind.clone())), ("sizeBytes", t3.orch.J.int(packed.size.to_i64()))])
+    let (ready, _) = send_there(peers, v, "t3_attachment_prepare_upload", t3.orch.obj([("upload", about)]), environment)?
+    let bytes = std.sys.Fs.read(packed.path) catch { _ => fail wrong("failed", "The bundle could not be read.") }
+    let (status, detail) = peers.send_file(environment, ready.str_or("relativeUrl", ""), kind, bytes.view_of()) catch { e => fail far_failure(e) }
+    if status != 204 { fail wrong("failed", "The linked environment refused the upload (HTTP $status)${if detail.is_empty() { "." } else { ": ${first_characters(detail, 300).0}" }}") }
+    ready.str_or("attachmentId", "")
+}
+
+/// The thread as `t3_thread_import` takes it.
+fn import_call(peers: t3.peers.Peers, db: sqlite.Db, here: str, thread: t3.orch.J, m: t3.orch.J, project: str, load: Load, reports: Vec<str>) -> t3.orch.J needs { sqlite.Raw, std.sys.Clock } fails { Failure } {
+    let mode = thread.str_or("runtimeMode", "approval-required")
+    // The other machine refuses a wider mode than the link's, so the thread goes there with that one.
+    if (try peers.get(m.str_or("environmentId", ""))) is .Ok(.Some(link)) { if link.access != "read-only" && t3.orch.runtime_rank(mode) > t3.orch.runtime_rank(link.access) { mode = link.access.clone() } }
+    let notice = if load.ask { " If the moved checkout or its subagent branches contain Git LFS pointers, follow this guidance. $POINTERS" } else if load.pointers { " Git LFS files in this checkout arrived as pointers. $POINTERS" }
+        else if load.extras.any({ e => !e.commit.is_empty() && e.lfs }) { " Some moved subagent branches contain Git LFS pointers. $POINTERS" } else { "" }
+    let words = first_characters(m.str_at("continuationPrompt") ?? CONTINUE_THERE, (CONTINUE_CHARACTERS - units(notice)).to_u64()).0
+    let out = t3.orch.obj([("source", t3.orch.obj([("environmentId", .Str(here.clone())), ("threadId", field(thread, "id")), ("handoffId", field(m, "handoffId"))])), ("projectId", .Str(project.clone())), ("title", field(thread, "title")),
+        ("modelSelection", field(thread, "modelSelection")), ("runtimeMode", .Str(mode)), ("interactionMode", field(thread, "interactionMode")), ("messages", .Arr(conversation(db, thread.str_or("id", ""), reports, t3.config.iso(t3.config.now_ms()))?)),
+        ("continuationPrompt", .Str("$words$notice")), ("bundle", load.bundle.clone())])
+    let branches: Vec<t3.orch.J> = load.extras.filter({ e => !e.commit.is_empty() }).map({ e => t3.orch.obj([("branch", .Str(e.branch.clone())), ("commit", .Str(e.commit.clone()))]) })
+    if !branches.is_empty() { out.set("subagentBranches", .Arr(branches)) }
+    if !thread.lacks("group") { out.set("group", field(thread, "group")) }
+    out
+}
+
+/// Whether an older machine does not know this part of an import.
+fn does_not_know(e: Failure, part: str) -> bool {
+    let first = "Invalid parameters for tool 't3_thread_import': Unknown argument"
+    if e.code != "invalid_request" || !e.message.starts_with(first) { return false }
+    let end = std.text.find(e.message, ". Accepted arguments: ") ?? return false
+    e.message[0u64..end].contains("\"$part\"")
+}
+
+fn send_import(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J) -> Result<t3.orch.J, Failure> needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    try {
+        let input = ask.clone()
+        let first: Result<(t3.orch.J, Vec<str>), Failure> = try send_there(peers, v, "t3_thread_import", input, environment)
+        // A group is nothing a thread needs, but its branches must not get lost.
+        if first is .Err(e) && does_not_know(e, "group") && !does_not_know(e, "subagentBranches") { input.remove("group"); first = try send_there(peers, v, "t3_thread_import", input, environment) }
+        match move first { .Ok((j, _)) => j, .Err(e) => fail e }
+    }
+}
+
+/// What a refusal means. `before`: an earlier try may have arrived. An older machine refuses with one
+/// code whatever the reason, and is then asked whether it has the thread.
+fn judge(peers: t3.peers.Peers, v: Voice, environment: str, ask: t3.orch.J, e: Failure, before: bool, only_asked: bool) -> Passage needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+    let gone = e.code == "thread_not_found"
+    if (gone || e.code == "invalid_request") && (if only_asked { e.message == NOT_PENDING } else { e.message == OWNER_ONLY || e.message == UPLOAD_GONE }) { return .Again(e.clone(), gone) }
+    if e.code == "orchestration_error" || e.message.starts_with(ALREADY_IMPORTED) { return .Unsure(e.clone()) }
+    let why = wrong("failed", if does_not_know(e, "subagentBranches") { "Update T3 Code on the other machine before moving a thread with subagent branches." } else { e.message })
+    if !before || gone { return .Lost(why) }
+    let from = field(ask, "source")
+    let there = t3.orch.imported_id(from.str_or("environmentId", ""), from.str_or("threadId", ""), from.str_or("handoffId", ""))
+    let looked: Result<(t3.orch.J, Vec<str>), Failure> = try send_there(peers, v, "t3_thread_read", t3.orch.obj([("threadId", .Str(there)), ("limit", t3.orch.J.int(1)), ("runLimit", t3.orch.J.int(1))]), environment)
+    if looked is .Err(no) && no.code == "thread_not_found" { .Lost(why) } else { .Unsure(why) }
+}

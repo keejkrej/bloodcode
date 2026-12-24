@@ -12,10 +12,16 @@ const TURN_MS: i64 = 20_000
 const SCAN_NS: i64 = 500_000_000
 const FIRST_PAUSE_MS: i64 = 2_000
 const LONGEST_PAUSE_MS: i64 = 300_000
+/// Moves have hands of their own, because their threads cannot be used meanwhile.
+const MOVERS: u64 = 4
+const MOVE_PAUSE_MS: i64 = 30_000
+/// With nobody waiting for one, moves are looked for at every fourth scan.
+const MOVE_SCANS: u64 = 4
 const NO_REPLY: str = "(The thread in the linked environment ended without a reply.)"
 
 /// A task on another machine, or a thread there that somebody wants to hear the end of.
-struct Duty { key: str, parent: str, task: str, notice: Option<t3.peers.Awaited> = .None }
+/// `moves`: `parent` is itself on its way to another machine.
+struct Duty { key: str, parent: str, task: str, notice: Option<t3.peers.Awaited> = .None, moves: bool = false }
 
 /// What is known of a duty between two looks. `questions`: those the parent was told of.
 struct Track { key: str, busy: bool = false, due: i64 = 0, tries: i64 = 0, questions: Vec<str> = [], known: bool = false }
@@ -31,17 +37,21 @@ enum Outcome { Said(t3.orch.J, Vec<str>), Lost(Failure), Look }
 
 
 /// Follows everything until [[t3.peers.Peers.close]]. `path` is the database, `here` this environment.
-pub fn follow_remote(areas: t3.rpc.Areas, path: str, here: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+pub fn follow_remote(areas: t3.rpc.Areas, path: str, here: str) needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
     let rounds = std.sync.Shared.new_mutex(Rounds {})
     defer std.sync.Shared.release_mutex(move rounds)
     let due = std.sync.Channel.unbounded<Duty>()
     defer std.sync.Channel.release(move due)
+    let leaving = std.sync.Channel.unbounded<Duty>()
+    defer std.sync.Channel.release(move leaving)
     let post = Post { path: path.clone(), here: here.clone() }
     scope {
         let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..FOLLOWERS { hands.push_linear(fork { run_follower(areas, post, rounds, due) }) }
-        give_rounds(areas, path, rounds, due)
+        for _ in 0..MOVERS { hands.push_linear(fork { run_follower(areas, post, rounds, leaving) }) }
+        give_rounds(areas, path, rounds, due, leaving)
         std.sync.Channel.close(due)
+        std.sync.Channel.close(leaving)
         // Whoever still waits for another machine sees that the server stops, or is cut off.
         for t in move hands { t.cancel() }
     }
@@ -54,16 +64,21 @@ fn open_quietly(path: str) -> Option<sqlite.Db> needs { sqlite.Raw } {
 }
 
 /// Finds what is to be followed and hands out what is due.
-fn give_rounds(areas: t3.rpc.Areas, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Clock } {
+fn give_rounds(areas: t3.rpc.Areas, path: str, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>, leaving: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Clock } {
     let db = open_quietly(path) ?? return
     defer sqlite.Db.close(move db)
+    let scans: u64 = 0
+    let moves: Vec<str> = []
     while !areas.peers.closing() {
         let duties: Vec<Duty> = []
         // Without an answer from the database everything stays as it is until the next look.
         if (try t3.orch.open_remote_tasks(db)) is .Ok(tasks) {
             for (thread, task) in tasks { duties.push(Duty { key: task.clone(), parent: thread.clone(), task: task.clone() }) }
             for a in areas.peers.expected() { duties.push(Duty { key: "notice ${a.environment} ${a.run}", parent: a.caller.clone(), task: "", notice: .Some(a.clone()) }) }
-            for d in rounds.with_mutex({ mut r => r.next(duties, t3.config.now_ms()) }) { let _ = due.send(d.clone()) }
+            if scans % MOVE_SCANS == 0 || areas.workspace.tools.moves_awaited() { if (try t3.orch.moving_threads(db)) is .Ok(found) { moves = found.clone() } }
+            scans += 1
+            for id in moves { duties.push(Duty { key: "move $id", parent: id.clone(), task: "", moves: true }) }
+            for d in rounds.with_mutex({ mut r => r.next(duties, t3.config.now_ms()) }) { let _ = if d.moves { leaving.send(d.clone()) } else { due.send(d.clone()) } }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: SCAN_NS })
     }
@@ -72,7 +87,7 @@ fn give_rounds(areas: t3.rpc.Areas, path: str, rounds: std.sync.Shared<std.sync.
 /// Which of these are due now. They count as busy until [[Rounds.done]].
 fn Rounds.next(mut r: Rounds, duties: Vec<Duty>, now: i64) -> Vec<Duty> {
     r.tracks.retain({ t => t.busy || duties.any({ d => d.key == t.key }) })
-    r.count = duties.len()
+    r.count = duties.filter({ d => !d.moves }).len()
     let out: Vec<Duty> = []
     for d in duties {
         let i = match r.tracks.find_index({ t => t.key == d.key }) { .Some(i) => i, .None => { r.tracks.push(Track { key: d.key.clone() }); r.tracks.len() - 1 } }
@@ -90,12 +105,12 @@ fn Rounds.done(mut r: Rounds, key: str, questions: Vec<str>, failed: bool, now: 
     r.tracks[i].known = true
     r.tracks[i].questions = questions.clone()
     r.tracks[i].tries = if failed { r.tracks[i].tries + 1 } else { 0 }
-    r.tracks[i].due = if failed { now + pause_after(r.tracks[i].tries) } else { now }
+    r.tracks[i].due = if failed { now + std.num.min(pause_after(r.tracks[i].tries), if key.starts_with("move ") { MOVE_PAUSE_MS } else { LONGEST_PAUSE_MS }) } else { now }
 }
 
 fn pause_after(tries: i64) -> i64 { std.num.min(FIRST_PAUSE_MS << std.num.min(tries - 1, 10i64), LONGEST_PAUSE_MS) }
 
-fn run_follower(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
+fn run_follower(areas: t3.rpc.Areas, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, due: std.sync.Channel<Duty>) needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } {
     while (try due.recv()) is .Ok(duty) {
         if areas.peers.closing() { continue }
         let track = rounds.with_mutex({ mut r => match r.tracks.find_index({ t => t.key == duty.key }) { .Some(i) => r.tracks[i].clone(), .None => Track { key: duty.key.clone() } } })
@@ -125,7 +140,8 @@ fn waiting_questions(db: sqlite.Db, d: Duty) -> Vec<str> needs { sqlite.Raw } {
 fn stored(e: t3.orch.ReadError) -> Failure { unreadable(e) }
 
 /// One look at a duty. A failure that asking again cannot mend ends a task.
-fn look_after(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, mut questions: Vec<str>) needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+fn look_after(areas: t3.rpc.Areas, db: sqlite.Db, p: Post, rounds: std.sync.Shared<std.sync.Mutex<Rounds>>, d: Duty, mut questions: Vec<str>) needs { sqlite.Raw, std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, http.HostLookup, std.tasks.Tasks } fails { Failure } {
+    if d.moves { return settle_move(areas, db, p, d.parent)? }
     if d.notice is .Some(a) { return look_at_launch(areas, db, p, rounds, a)? }
     look_at_task(areas, db, p, rounds, d, mut questions) catch { e => {
         let why = final_reason(areas, db, d, e) ?? fail e.clone()
