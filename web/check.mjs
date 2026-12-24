@@ -15,6 +15,9 @@ writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
 const env = { ...process.env, T3CODE_CLIENT_DIR: client }
 
 let server = null, away = false
+// Also when this process ends in the middle, as when nobody reads its output any more.
+process.on("exit", () => server?.kill("SIGKILL"))
+for (const s of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(s, () => process.exit(1))
 const listening = async () => { try { return (await fetch(`${origin}/.well-known/t3/environment`)).ok } catch { return false } }
 async function start() {
   const log = openSync(join(home, "server.log"), "a")
@@ -58,9 +61,11 @@ try {
     return false
   }
   const words = () => js("(t3page.host.painter.read ??= [], t3page.host.painter.read.join(' '))")
-  const reads = async (want, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) if (want.test(await words())) return true; console.log(`     it reads: ${(await words()).slice(0, 700)}`); return false }
+  const reads = async (want, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) if (want.test(await words())) return true; const all = await words(); console.log(`     it reads: ${all.slice(0, 300)} … ${all.slice(-500)}`); await page.shot(join(out, `failed-${shots}.png`)); return false }
   const press = async (want, role) => {
-    const n = await wait(want, { role })
+    let n = await wait(want, { role })
+    // Lines still arriving move it, so wait until it stands still.
+    for (let i = 0, was; n && i < 40 && (!was || was.x !== n.x || was.y !== n.y); i++) { was = n; await sleep(120); n = await wait(want, { role }) }
     if (!n) return say(false, `there is something to press called ${want}`)
     await mouse(n.x + n.w / 2, n.y + n.h / 2)
     await sleep(150)

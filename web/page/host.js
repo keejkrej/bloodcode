@@ -39,6 +39,7 @@ export class Host {
     this.preedit = new Uint8Array()
     this.commits = []
     this.caret = null
+    this.lastPicture = 0
     this.nodes = new Map()
     this.focusId = 0n
     this.turn = () => false
@@ -403,8 +404,10 @@ export class Host {
         const side = document.createElement("canvas")
         side.width = Number(w); side.height = Number(h)
         side.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(this.bytes(at, len)), Number(w), Number(h)), 0, 0)
-        this.painter.pictures.set(Number(id), side)
-        return 1n
+        // Id 0 asks for a new picture.
+        const own = Number(id) || ++this.lastPicture
+        this.painter.pictures.set(own, side)
+        return BigInt(own)
       },
       blood_ui_image_release: (_h, id) => { this.painter.pictures.delete(Number(id)); return 1n },
       blood_ui_measure_text: (_h, at, len, size, face) => widthOf(this.string(at, len), Number(face), Math.round(size * 16)),

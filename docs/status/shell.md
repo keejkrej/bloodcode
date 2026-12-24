@@ -31,6 +31,8 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends
   `App.out` to the client, and carries out `App.fx` (clipboard, Finder, files).
+- `loop.blood` has the parts of that loop that the browser's page shares ([web.md](web.md)). `App.in_browser`
+  and `App.is_slim()` are the only questions the screens ask about it.
 - `update.blood` turns messages into state, `frame.blood` draws it. Views do no I/O.
 - `pane.blood` joins the chat pane (`desktop/src/chat`, see [chat.md](chat.md)) to the window: where it
   sits, which keys are its own, and its actions and effects. `turn` there is the window's update.
@@ -67,6 +69,7 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
 | 1,000 threads | Release build: about 0.1 ms a frame, 16 µs to rebuild the list |
+| Every check above on the bundle, with its own `t3` | Real window, 2026-12-24 |
 | Bundle: plist valid, signature verifies, not registered with Launch Services | `plutil`, `codesign`, `lsregister -dump` |
 
 ## Not checked
@@ -76,7 +79,6 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 
 ## Missing compared with the original
 
-- The bundle has not been checked with our own `t3` inside; the plain program has.
 - Terminals: dividers cannot be dragged, none in the right panel, no mark in the sidebar while one runs,
   no "add selection to composer", and the size of a grid shared with another client is not drawn. A
   hidden terminal is detached and loads its history again when shown.

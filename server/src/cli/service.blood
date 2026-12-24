@@ -1,0 +1,559 @@
+/// `t3 service`: the server as a launchd agent or a systemd user unit, with the original's names,
+/// files and steps. A service that the original installed is described and never touched.
+namespace t3.cli
+
+const STATE_PROTOCOL: str = "4"
+const STOP_SECONDS: u64 = 120
+const STEP_SECONDS: u64 = 60
+
+/// One command for the service manager, and what it is for.
+struct Step { what: str, program: str, args: Vec<str>, optional: bool = false, seconds: u64 = STEP_SECONDS }
+
+/// The machine as the service commands see it. Everything that decides which files they write and
+/// which jobs they change is here, so a test builds one with a home and a manager of its own.
+struct Host {
+    mac: bool
+    /// Root through `sudo`, who must not get or start a service of its own.
+    by_sudo: bool = false
+    home: str
+    uid: str
+    /// Where the unit belongs, whether or not it is there.
+    unit_path: str
+    /// PATH of what launchd starts.
+    path: str
+    /// This command runs inside the service it is to change.
+    inside: bool
+    /// The environment for the manager's commands, when it is not simply this one's.
+    env: Option<Vec<str>> = .None
+    bin_dir: Option<str> = .None
+    base: str
+    logs_dir: str
+}
+
+struct ServiceStatus {
+    supported: bool = true
+    installed: bool = false
+    /// Installed by a program other than this one.
+    foreign: bool = false
+    current: bool = false
+    version: Option<str> = .None
+    /// The T3 home it serves, when it is not this one.
+    other_base: Option<str> = .None
+    problems: Vec<str> = []
+}
+
+enum Change { Same, Installed, Updated, Queued }
+
+fn Host.log_path(h: Host) -> str { std.path.join(h.logs_dir, "boot-service.log") }
+
+fn Host.runtime(h: Host, name: str) -> str { std.path.join(std.path.join(h.base, "runtime"), name) }
+
+fn Host.domain(h: Host) -> str { "gui/${h.uid}" }
+
+fn Host.job(h: Host) -> str { "gui/${h.uid}/$LAUNCHD_LABEL" }
+
+/// The host this process runs on.
+fn this_host(args: Args) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let mac = std.os.target() is .MacOs
+    let home = nonblank(std.sys.Env.var("HOME")) ?? ""
+    let paths = wire.Paths.under(base_dir_of(args, .None))
+    let uid = t3.platform.user_id()
+    let by_sudo = t3.platform.is_root_by_sudo()
+    let env: Option<Vec<str>> = .None
+    // Without a login session nothing names the user bus.
+    if !mac && !by_sudo && nonblank(std.sys.Env.var("XDG_RUNTIME_DIR")) is .None {
+        let vars: Vec<str> = ["XDG_RUNTIME_DIR=/run/user/$uid"]
+        for (k, v) in std.sys.Env.vars() { if k != "XDG_RUNTIME_DIR" { vars.push("$k=$v") } }
+        env = .Some(vars)
+    }
+    let unit = std.sys.Env.var(UNIT_ENV) ?? ""
+    let h = Host {
+        mac, by_sudo, home: home.clone(), uid, unit_path: "", path: agent_path(paths.base_dir, home), env, inside: unit == PLIST_FILE || unit == SYSTEMD_UNIT
+        bin_dir: nonblank(std.sys.Env.var("T3CODE_INSTALL_BIN_DIR")), base: paths.base_dir.clone(), logs_dir: paths.logs_dir.clone()
+    }
+    h.unit_path = if mac { std.path.join(home, "Library/LaunchAgents/$PLIST_FILE") } else {
+        let config = nonblank(std.sys.Env.var("XDG_CONFIG_HOME")) ?? ""
+        let usual = std.path.join(if config.starts_with("/") { config } else { std.path.join(home, ".config") }, "systemd/user")
+        std.path.join(h.systemd_dir() ?? usual, SYSTEMD_UNIT)
+    }
+    h
+}
+
+/// Where the running user manager itself reads units a user writes.
+fn Host.systemd_dir(h: Host) -> Option<str> needs { std.sys.Process } {
+    let said = h.probe("busctl", ["--user", "--json=short", "get-property", "org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "UnitPath"]) ?? return .None
+    unit_dir_of(said.stdout)
+}
+
+fn unit_dir_of(json: str) -> Option<str> {
+    let dirs: Vec<str> = []
+    for d in t3.config.items_of(t3.config.get(t3.config.parse(json) ?? return .None, "data") ?? return .None) {
+        if d is .Str { value } { dirs.push(value.clone()) }
+    }
+    for d in dirs {
+        if !d.ends_with("/systemd/user.control") { continue }
+        let own = d[0u64..d.len() - 8].clone()
+        if dirs.contains(own) { return .Some(own) }
+    }
+    .None
+}
+
+/// PATH for the agent: the installing terminal's, without a project's own tools, then the usual places.
+fn agent_path(base: str, home: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let project = project_root(working_dir(), home)
+    let dirs: Vec<str> = []
+    for d in std.text.split(std.sys.Env.var("PATH") ?? "", ":") {
+        if !d.starts_with("/") || "$d/".contains("/node_modules/.bin/") || project is .Some(p) && (d == p || d.starts_with("$p/")) { continue }
+        if std.bytes.of_str(d).any({ b => b < 32 }) { continue }
+        dirs.push(d.clone())
+    }
+    dirs.push(std.path.parent(std.sys.Fs.resolve(std.sys.Process.self_path() ?? "/") ?? "/") ?? "/")
+    for d in ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"] { dirs.push(d.clone()) }
+    let out: Vec<str> = []
+    for d in dirs {
+        // A build's own folder goes away with the next one, and a build folder can hold anything.
+        if d.starts_with("${versions_dir(base)}/") || out.contains(d) { continue }
+        out.push(d.clone())
+    }
+    std.text.join(out, ":")
+}
+
+/// The repository around `dir`, or `dir` itself; nothing at or above the user's home.
+fn project_root(dir: str, home: str) -> Option<str> needs { std.sys.Fs } {
+    if home == "" || home == dir || home.starts_with("$dir/") || dir == "/" { return .None }
+    let at = dir.clone()
+    while true {
+        if std.sys.Fs.exists(std.path.join(at, ".git")) ?? false { return .Some(at) }
+        let up = std.path.parent(at) ?? return .Some(dir.clone())
+        if up == at || home == up || home.starts_with("$up/") { return .Some(dir.clone()) }
+        at = up
+    }
+    .None
+}
+
+fn Host.command(h: Host, program: str, args: Vec<str>, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * SECOND_NS
+    if h.env is .Some(vars) { cmd.env = .Some(vars.clone()) }
+    cmd
+}
+
+/// Asks something that changes nothing. `None` when the program is missing or too slow.
+fn Host.probe(h: Host, program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    try std.sys.Process.run_status(h.command(program, args, 5))
+}
+
+fn exit_code(o: std.sys.Output) -> i64 { match o.status { .Code { code } => code.to_i64(), _ => -1 } }
+
+fn succeeded(o: Option<std.sys.Output>) -> bool { match o { .Some(out) => exit_code(out) == 0, .None => false } }
+
+fn Host.run_step(h: Host, s: Step) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let done: Option<std.sys.Output> = try std.sys.Process.run_status(h.command(s.program, s.args, s.seconds))
+    if succeeded(done) { return }
+    let code = match done { .Some(o) if o.status is .Code { .. } => " (exit code ${exit_code(o)})", _ => "" }
+    let message = "Background setup failed while ${s.what}$code."
+    h.note(message)
+    if !s.optional { fail Failed { message } }
+}
+
+fn Host.run_steps(h: Host, steps: Vec<Step>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    for s in steps { h.run_step(s)? }
+}
+
+/// Adds a line to the service's log, where a step that ran detached is looked up.
+fn Host.note(h: Host, message: str) needs { std.sys.Fs, std.sys.Clock } {
+    let fd: Option<std.os.Fd> = try std.sys.Fs.open(h.log_path(), .Append)
+    if move fd is .Some(open) {
+        let _ = try std.sys.Fs.write_all(open, std.bytes.of_str("${t3.config.iso(t3.config.now_ms())} $message\n"))
+        let _ = try std.sys.Fs.close(move open)
+    }
+}
+
+fn Host.systemctl(h: Host, what: str, args: Vec<str>, optional: bool, seconds: u64) -> Step {
+    let all: Vec<str> = ["--user"]
+    for a in args { all.push(a.clone()) }
+    Step { what: what.clone(), program: "systemctl", args: all, optional, seconds }
+}
+
+fn Host.reload_steps(h: Host) -> Vec<Step> {
+    [
+        h.systemctl("reloading systemd user units", ["daemon-reload"], false, STEP_SECONDS)
+        Step { what: "restoring systemd-oomd's watch on the user manager", program: "/bin/sh", args: ["-c", OOMD_SCRIPT.clone()], optional: true }
+    ]
+}
+
+fn Host.stop_steps(h: Host) -> Vec<Step> {
+    if h.mac { [Step { what: "stopping the installed launch agent", program: "launchctl", args: ["bootout", "--wait", h.job()], optional: true, seconds: STOP_SECONDS }] }
+    else { [h.systemctl("stopping the installed service", ["stop", SYSTEMD_UNIT.clone()], false, STOP_SECONDS)] }
+}
+
+fn Host.prepare_steps(h: Host) -> Vec<Step> {
+    let out = h.reload_steps()
+    out.push(h.systemctl("enabling the service", ["enable", SYSTEMD_UNIT.clone()], false, STEP_SECONDS))
+    // Once the start limit trips, systemd refuses every start until this is cleared.
+    out.push(h.systemctl("clearing the service's failed state", ["reset-failed", SYSTEMD_UNIT.clone()], true, STEP_SECONDS))
+    out
+}
+
+fn Host.activate_steps(h: Host) -> Vec<Step> {
+    if h.mac {
+        return [
+            // An earlier `launchctl disable` outlives the job and refuses to load it.
+            Step { what: "enabling the launch agent", program: "launchctl", args: ["enable", h.job()], optional: true }
+            Step { what: "starting the service", program: "launchctl", args: ["bootstrap", h.domain(), h.unit_path.clone()] }
+        ]
+    }
+    let out = h.prepare_steps()
+    out.push(h.systemctl("starting the service", ["restart", SYSTEMD_UNIT.clone()], false, STEP_SECONDS))
+    out
+}
+
+fn Host.recover_steps(h: Host) -> Vec<Step> {
+    let what = "restarting the service after a failed update"
+    if h.mac { return [Step { what, program: "launchctl", args: ["bootstrap", h.domain(), h.unit_path.clone()] }] }
+    [
+        h.systemctl("clearing the service's failed state", ["reset-failed", SYSTEMD_UNIT.clone()], true, STEP_SECONDS)
+        h.systemctl(what, ["restart", SYSTEMD_UNIT.clone()], false, STEP_SECONDS)
+    ]
+}
+
+fn Host.remove_steps(h: Host) -> Vec<Step> {
+    if h.mac { [Step { what: "stopping the service", program: "launchctl", args: ["bootout", "--wait", h.job()], optional: true, seconds: STOP_SECONDS }] }
+    else { [h.systemctl("stopping the service", ["disable", "--now", SYSTEMD_UNIT.clone()], false, STOP_SECONDS)] }
+}
+
+/// The unit as it is installed, or `None`. One that cannot be read counts as installed.
+fn Host.unit_text(h: Host) -> Option<str> needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(h.unit_path) ?? true) { return .None }
+    .Some(std.sys.Fs.read_text(h.unit_path) ?? "")
+}
+
+fn Host.plan(h: Host, version: str, unit: str) -> Unit {
+    let entry = if h.mac { std.path.join(launcher_dir(h.base), "t3") } else { build_entry(h.base, version) }
+    Unit { entry, base: h.base.clone(), log: h.log_path(), bin_dir: if h.bin_dir is .Some(_) { h.bin_dir.clone() } else { unit_env(unit, "T3CODE_INSTALL_BIN_DIR") } }
+}
+
+fn Host.render(h: Host, u: Unit) -> str { if h.mac { render_plist(u, h.home, h.path) } else { render_unit(u) } }
+
+/// The T3 home of a unit when it is another than this one, however the two are spelled.
+fn Host.other_base(h: Host, unit: str) -> Option<str> needs { std.sys.Fs } {
+    let base = unit_env(unit, "T3CODE_HOME") ?? return .None
+    let same = std.path.normalize(base) == h.base || (std.sys.Fs.resolve(base) ?? base) == (std.sys.Fs.resolve(h.base) ?? h.base)
+    if same { .None } else { .Some(base) }
+}
+
+fn active_version(state: str) -> Option<str> { t3.config.get_str(t3.config.parse(state) ?? return .None, "activeVersion") }
+
+fn Host.launchd_loaded(h: Host) -> Option<bool> needs { std.sys.Process } {
+    let said = h.probe("launchctl", ["print", h.job()]) ?? return .None
+    // It exits with 113 when it does not know the job.
+    match exit_code(said) { 0 => .Some(true), 113 => .Some(false), _ => .None }
+}
+
+fn Host.systemd_problems(h: Host, service: bool) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    let up = succeeded(h.probe("systemctl", ["--user", "show-environment"]))
+    if !up { out.push("user-manager-unavailable") }
+    let linger = h.probe("loginctl", ["show-user", h.uid.clone(), "--property=Linger", "--value"])
+    let lingering = if linger is .Some(o) && exit_code(o) == 0 { o.stdout.trim().clone() } else { "" }
+    if lingering != "yes" { out.push(if lingering == "no" { "linger-disabled" } else { "linger-unavailable" }) }
+    if service && up {
+        let enabled = h.probe("systemctl", ["--user", "is-enabled", SYSTEMD_UNIT.clone()])
+        if !(enabled is .Some(o) && exit_code(o) == 0 && o.stdout.trim() == "enabled") { out.push("service-disabled") }
+        if !succeeded(h.probe("systemctl", ["--user", "is-active", SYSTEMD_UNIT.clone()])) { out.push("service-stopped") }
+    }
+    out
+}
+
+fn Host.problems(h: Host) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    if h.mac {
+        let said = h.probe("launchctl", ["print-disabled", h.domain()])
+        if said is .Some(o) && exit_code(o) == 0 && (o.stdout.contains("\"$LAUNCHD_LABEL\" => disabled") || o.stdout.contains("\"$LAUNCHD_LABEL\" => true")) { out.push("service-disabled") }
+        if h.launchd_loaded() != .Some(true) { out.push("service-stopped") }
+    } else { out = h.systemd_problems(true) }
+    if std.sys.Fs.exists(h.runtime(".restart-pending")) ?? false { out.push("restart-pending") }
+    out
+}
+
+/// What is installed, compared with `version` when that is known.
+fn Host.status(h: Host, version: Option<str>) -> ServiceStatus needs { std.sys.Fs, std.sys.Process } {
+    if h.home == "" || h.uid == "" { return ServiceStatus { supported: false } }
+    let unit = h.unit_text() ?? return ServiceStatus {}
+    let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
+    let other = h.other_base(unit)
+    let foreign = unit_env(unit, MADE_BY_ENV) != .Some(MADE_BY)
+    // The state file lies in the home it is about.
+    let active: Option<str> = if other is .None { active_version(state) } else { .None }
+    let problems = h.problems()
+    let current = false
+    if !foreign && other is .None && problems.len() == 0 && version is .Some(v) {
+        let usual = match unit_env(unit, "T3CODE_HOME") { .Some(base) => std.text.replace(unit, base, h.base), .None => unit.clone() }
+        let want = h.render(h.plan(v, unit))
+        let same = if h.mac { without_path(usual) == without_path(want) } else { usual == want }
+        current = same && active == .Some(v.clone()) && is_complete(h.base, v) && (!h.mac || launcher_is(h.base, v))
+    }
+    ServiceStatus { installed: true, foreign, current, version: active, other_base: other, problems }
+}
+
+fn base_option(base: str) -> str { "--base-dir '${std.text.replace(base, "'", "'\"'\"'")}'" }
+
+/// Stops when the installed unit is another home's or another program's.
+fn Host.refuse_others(h: Host, status: ServiceStatus) fails { Failed } {
+    if status.other_base is .Some(other) && !status.foreign {
+        fail Failed { message: "The T3 Code service on this machine serves $other, not ${h.base}. Pass ${base_option(other)} to manage it, or run `t3 service uninstall ${base_option(other)}` first to move it; both data directories are kept." }
+    }
+    if status.foreign {
+        let home = match status.other_base { .Some(other) => " for $other", .None => "" }
+        fail Failed { message: "A T3 Code service that this build did not install is already set up on this machine$home:\n  ${h.unit_path}\nThis build leaves it alone. To replace it, first run `service uninstall` with the T3 Code that installed it. Its data directory is kept. Nothing was changed." }
+    }
+}
+
+fn problem_text(problem: str, install: str, restart: str) -> str {
+    match problem {
+        "user-manager-unavailable" => "Cannot reach the systemd user manager. Run `systemctl --user status` in a login session for the service user. Install your distribution's systemd user-session support if it is missing; do not run T3 with sudo."
+        "linger-unavailable" => "Cannot check whether this user can run services after logout. Run `loginctl show-user \"$$(id -un)\" --property=Linger` and check that systemd-logind is available."
+        "linger-disabled" => "Lingering is disabled. T3 Code will stop when your last login session ends and will not start at boot. Run `sudo loginctl enable-linger \"$$(id -un)\"` on this machine, then retry the service command as your normal user."
+        "service-disabled" => "The service is not enabled to start automatically. Run `$install` to repair it."
+        "service-stopped" => "The service is not running. Check the service log (on Linux, also `systemctl --user status t3code.service`), then run `$install`."
+        _ => "A newer version is installed but the service is still running the previous one. Run `$restart` to switch."
+    }
+}
+
+fn Host.require_systemd(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    let problems = h.systemd_problems(false)
+    if problems.len() == 0 { return }
+    let refused = problems[0].clone()
+    let off = problems.contains("linger-disabled")
+    if !h.by_sudo && (off || (problems.contains("linger-unavailable") && problems.contains("user-manager-unavailable"))) {
+        let step = Step { what: "enabling lingering for this user", program: "loginctl", args: ["enable-linger", "--no-ask-password", h.uid.clone()] }
+        if (try h.run_step(step)) is .Ok(_) {
+            // Lingering starts the user manager, which takes a moment.
+            for _ in 0..10 {
+                problems = h.systemd_problems(false)
+                if !problems.contains("user-manager-unavailable") { break }
+                std.sys.Clock.sleep(std.time.millis(500))
+            }
+            if problems.len() == 0 { return }
+            refused = problems[0].clone()
+        } else if off { refused = "linger-disabled" }
+    }
+    fail Failed { message: "[$refused] ${problem_text(refused, "t3 service install", "t3 service restart")}" }
+}
+
+/// The new copy must start and be able to open this home's database before anything stops.
+fn Host.preflight(h: Host, b: Build) needs { sqlite.Raw, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let said: Option<std.sys.Output> = try std.sys.Process.run_status(h.command(build_entry(h.base, b.version), ["--version"], 30))
+    if !succeeded(said) || !(said is .Some(o) && o.stdout.starts_with("t3 v")) { fail Failed { message: "The copy of this build in ${versions_dir(h.base)} does not start. The service was not changed." } }
+    let paths = wire.Paths.under(h.base)
+    if !(std.sys.Fs.exists(paths.db) ?? true) { return }
+    t3.config.prepare_database(paths) catch {
+        t3.config.Refused { message, code } => fail Failed { message, code }
+        _ => fail Failed { message: "Cannot read ${paths.db}. The service was not changed." }
+    }
+}
+
+fn state_text(version: str) -> str { "{\n  \"protocol\": $STATE_PROTOCOL,\n  \"activeVersion\": ${json_text(version)}\n}\n" }
+
+/// A remote update of the original that stopped halfway. Only its launcher can finish it.
+fn Host.half_updated(h: Host, state: str) -> bool needs { std.sys.Fs } {
+    let update = t3.config.get(t3.config.parse(state) ?? return false, "update") ?? return false
+    if t3.config.get_str(update, "status") != .Some("pending") { return false }
+    let id = t3.config.get_str(update, "id") ?? return true
+    std.sys.Fs.exists(std.path.join(h.runtime("db-backup/$id"), ".restore-pending")) ?? true
+}
+
+fn Host.write_files(h: Host, version: str, unit: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(h.unit_path) ?? h.home.clone())?
+    // The files can be the new version's when starting it fails; this keeps such an install open to repair.
+    t3.config.write_atomic(h.runtime(".restart-pending"), "$version\n")?
+    t3.config.write_atomic(h.runtime("service-state.json"), state_text(version))?
+    if h.mac { publish_launcher(h.base, version)? }
+    t3.config.write_atomic(h.unit_path, h.render(h.plan(version, unit)))?
+}
+
+/// Runs a command as a job of its own, because it stops the service this process belongs to.
+fn Host.hand_over(h: Host, program: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failed } {
+    let id = t3.config.uuid()[0u64..8].clone()
+    let label = "$LAUNCHD_LABEL.handoff.$id"
+    let plist = h.runtime(".handoff-$id.plist")
+    let words: Vec<str> = ["/bin/sh", "-c", HANDOFF_SCRIPT.clone(), "_", plist.clone(), "${h.domain()}/$label"]
+    for w in program { words.push(w.clone()) }
+    let env: Vec<(str, str)> = [("HOME", h.home.clone()), ("PATH", h.path.clone())]
+    if h.bin_dir is .Some(dir) { env.push(("T3CODE_INSTALL_BIN_DIR", dir.clone())) }
+    env.push((UNIT_ENV.clone(), ""))
+    t3.config.write_atomic(plist, render_agent(label, words, env, h.home, h.log_path(), false)) catch { _ => fail Failed { message: "Cannot write $plist." } }
+    h.run_step(Step { what: "handing off to a one-shot launch agent", program: "launchctl", args: ["bootstrap", h.domain(), plist.clone()] }) catch { Failed { message, .. } => {
+        let _ = try std.sys.Fs.remove(plist)
+        fail Failed { message }
+    } }
+}
+
+/// Installs or repairs the service so that it runs build `b`.
+fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { sqlite.Raw, std.sys.Host } fails { Failed } {
+    let before = h.status(.Some(b.version.clone()))
+    if !before.supported { fail Failed { message: "Background setup supports Linux with systemd and macOS with launchd, and this user has no home directory or user id." } }
+    h.refuse_others(before)?
+    if before.current { return .Same }
+    let entry = h.plan(b.version, "").entry
+    if !h.mac && systemd_refuses(entry) {
+        fail Failed { message: "systemd cannot run T3 Code from ${json_text(h.base)}: the path contains a quote, backslash or control character. Choose another T3 home with --base-dir." }
+    }
+    if before.installed && before.version is .Some(old) && !downgrade && is_older(b.version, old) {
+        fail Failed { message: "Refusing to replace t3@$old with older t3@${b.version}. Run the command again with --allow-downgrade to continue." }
+    }
+    let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
+    if h.half_updated(state) { fail Failed { message: "A remote server update is still pending. Let the T3 Code that started it finish it, then retry." } }
+    let made: Option<()> = try { std.sys.Fs.make_dir_all(h.logs_dir)?; std.sys.Fs.make_dir_all(h.runtime("versions"))? }
+    if made is .None { fail Failed { message: "Cannot create ${h.logs_dir}." } }
+    // A new service listens on this machine only, until `t3 up` opens the local network.
+    if !before.installed {
+        let env = read_service_env(h.base)?
+        if service_env(env, "T3CODE_LAN") is .None && service_env(env, "T3CODE_HOST") is .None { set_service_env(h.base, "T3CODE_LAN", .Some("false"))? }
+    }
+    if !h.mac {
+        h.require_systemd()?
+        // Lingering may only now have started the manager, which can read units from another folder than this shell names.
+        if h.systemd_dir() is .Some(dir) && std.path.join(dir, SYSTEMD_UNIT) != h.unit_path {
+            let found = h.clone()
+            found.unit_path = std.path.join(dir, SYSTEMD_UNIT)
+            return found.install(b, downgrade)?
+        }
+    }
+    install_build(h.base, b)?
+    h.preflight(b)?
+    if before.installed && h.inside {
+        let again: Vec<str> = [build_entry(h.base, b.version), "service", "install", "--base-dir", h.base.clone()]
+        if downgrade { again.push("--allow-downgrade") }
+        if !h.mac {
+            // systemd expands `$` in arguments.
+            again[4] = std.text.replace(h.base, "$$", "$$$$")
+            let log = h.log_path()
+            let run: Vec<str> = ["--user", "--collect", "--quiet", "--property=StandardOutput=append:$log", "--property=StandardError=append:$log", "--setenv=$UNIT_ENV="]
+            for w in again { run.push(w.clone()) }
+            h.run_step(Step { what: "handing the install to a transient unit", program: "systemd-run", args: run })?
+            return .Queued
+        }
+        if h.launchd_loaded() != .Some(false) { h.hand_over(again)?; return .Queued }
+    }
+    if before.installed { h.run_steps(h.stop_steps())? }
+    let unit = h.unit_text() ?? ""
+    let done: Result<(), Failed> = try {
+        h.write_files(b.version, unit) catch { e => fail Failed { message: "Could not set up the T3 Code background service: ${describe(e)}" } }
+        h.run_steps(h.activate_steps())?
+    }
+    if done is .Err(e) {
+        if before.installed { let _ = try h.run_steps(h.recover_steps()) }
+        fail e
+    }
+    let _ = try std.sys.Fs.remove(h.runtime(".restart-pending"))
+    prune_builds(h.base, b.version, b.binary)
+    if before.installed { .Updated } else { .Installed }
+}
+
+/// `Installed` stands for restarted here.
+fn Host.restart(h: Host) -> Change needs { std.sys.Host } fails { Failed } {
+    if h.inside && h.mac && h.launchd_loaded() != .Some(false) {
+        h.hand_over(["/bin/sh", "-c", RELOAD_SCRIPT.clone(), "_", h.job(), h.domain(), h.unit_path.clone()])?
+        return .Queued
+    }
+    if h.inside && !h.mac {
+        h.run_steps(h.prepare_steps())?
+        h.run_step(h.systemctl("restarting the service", ["restart", "--no-block", SYSTEMD_UNIT.clone()], false, STEP_SECONDS))?
+        return .Queued
+    }
+    h.run_steps(h.stop_steps())?
+    h.run_steps(h.activate_steps()) catch { Failed { message, code } => {
+        let _ = try h.run_steps(h.recover_steps())
+        fail Failed { message, code }
+    } }
+    let _ = try std.sys.Fs.remove(h.runtime(".restart-pending"))
+    .Installed
+}
+
+/// Stops the service and removes its files. The T3 home, its state and `service.env` stay.
+fn Host.uninstall(h: Host) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Failed } {
+    h.run_steps(h.remove_steps())?
+    let gone: Option<()> = try {
+        std.sys.Fs.remove(h.unit_path)?
+        if h.mac && std.sys.Fs.exists(launcher_dir(h.base))? { std.sys.Fs.remove_tree(launcher_dir(h.base))? }
+    }
+    if gone is .None { fail Failed { message: "The service was stopped, but ${h.unit_path} could not be removed." } }
+    if !h.mac { h.run_steps(h.reload_steps())? }
+}
+
+fn service_text(h: Host, s: ServiceStatus, version: str, args: Args) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let head = "T3 Code service\n  Status: "
+    let install = host_command("service install", args)
+    if !s.supported { return "${head}unavailable on this machine\n  Supported on: Linux with systemd, macOS with launchd" }
+    if !s.installed { return "${head}not installed\n  Next: Run `$install`." }
+    let at = "\n  Unit: ${h.unit_path}\n  Logs: ${h.log_path()}"
+    if s.foreign {
+        let home = match s.other_base { .Some(other) => "\n  Base dir: $other", .None => "" }
+        let which = match s.version { .Some(v) => " · t3@$v", .None => "" }
+        let states = ""
+        for p in s.problems { if p != "restart-pending" { states.push("\n  [$p]") } }
+        return "${head}installed by another T3 Code$which$home\n  Unit: ${h.unit_path}$states\n  Next: Use the T3 Code that installed it to change it. This build leaves it alone."
+    }
+    if s.other_base is .Some(other) { return "${head}installed for another T3 home\n  Base dir: $other\n  Next: Pass `${base_option(other)}` to manage it." }
+    let problems = ""
+    for p in s.problems { problems.push("\n  [$p] ${problem_text(p, install, host_command("service restart", args))}") }
+    if !s.current && s.version is .Some(v) && is_older(version, v) {
+        return "${head}installed · t3@$v (newer than this t3@$version CLI)$at$problems\n  Next: Update this build, or pass `--allow-downgrade` to `$install` explicitly."
+    }
+    if s.current { "${head}installed · t3@$version$at$problems" } else { "${head}needs an update or repair$at$problems\n  Next: Run `$install` to repair it." }
+}
+
+fn change_text(change: Change, version: str, log: str) -> str {
+    match change {
+        .Queued => "Service update to t3@$version queued. This session will disconnect.\nLog: $log"
+        .Updated => "Service updated · t3@$version\nLog: $log"
+        _ => "Service installed · t3@$version\nLog: $log"
+    }
+}
+
+pub fn run_service(args: Args) -> u8 needs { sqlite.Raw, std.sys.Host } fails { Failed } {
+    if args.get("dev-url") is .Some(_) { fail Failed { message: "--dev-url is not implemented in this t3." } }
+    if args.command == "service protect" {
+        if std.os.target() is .MacOs { say("Service protection needs Linux with systemd."); return 0 }
+        fail Failed { message: "t3 service protect is not implemented in this t3 yet. Nothing was changed." }
+    }
+    service_command(this_host(args), args)?
+}
+
+fn service_command(h: Host, args: Args) -> u8 needs { sqlite.Raw, std.sys.Host } fails { Failed } {
+    match args.command {
+        "service status" => {
+            let b = this_build(client_dir())?
+            say(service_text(h, h.status(.Some(b.version.clone())), b.version, args))
+        }
+        "service install" | "service update" => {
+            let b = this_build(client_dir())?
+            let old = args.command == "service update"
+            if old { say("`t3 service update` is deprecated: run `t3 update` to see how to update this build, or `t3 service install` to repair the service. Repairing now.") }
+            let change = h.install(b, args.has("allow-downgrade"))?
+            if change is .Same { say("T3 Code service is already ${if old { "using" } else { "installed with" }} t3@${b.version} (${b.binary})."); return 0 }
+            say(change_text(change, b.version, h.log_path()))
+            if change is .Installed && !old { say("Run `${host_command("up", args)}` to choose how your other devices reach it.") }
+        }
+        "service restart" => {
+            let s = h.status(.None)
+            if !s.installed { say("T3 Code service is not installed."); return 0 }
+            if s.other_base is .Some(other) && !s.foreign { say("The T3 Code service serves $other, so it was not restarted. Pass `${base_option(other)}` to restart it."); return 0 }
+            h.refuse_others(s)?
+            let on = match s.version { .Some(v) => " on t3@$v", .None => "" }
+            if h.restart()? is .Queued { say("Queued a restart of the T3 Code service$on. This session runs inside the service and disconnects when it goes down.\nLogs: ${h.log_path()}") }
+            else { say("Restarted the T3 Code service$on.") }
+        }
+        _ => {
+            let s = h.status(.None)
+            if !s.installed { say("T3 Code service is not installed."); return 0 }
+            if s.other_base is .Some(other) && !s.foreign { say("The T3 Code service serves $other, so it was not removed. Pass `${base_option(other)}` to remove it."); return 0 }
+            h.refuse_others(s)?
+            h.uninstall()?
+            say("Removed the T3 Code service.")
+        }
+    }
+    0
+}
