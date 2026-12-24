@@ -74,9 +74,13 @@ const desktop = envFor("desktop");
 const store = fs.mkdtempSync(path.join(root, "keychain-"));
 const data = path.join(desktop.BLOODCODE_HOME, "userdata");
 const vault = () => fs.readdirSync(store).filter((k) => k.startsWith("item-") && fs.statSync(path.join(store, k)).size);
-const launch = async (steps) => start(probe,
-  [server, desktop.BLOODCODE_HOME, String(await freePort()), "is:online", ...steps],
-  { ...desktop, RELAY: origin, RELAY_TEST_LOCAL: "yes", ROOT_PEM: ca.pem, KEYCHAIN: store });
+const launch = async (steps, env = desktop, keychain = store) => start(probe,
+  [server, env.BLOODCODE_HOME, String(await freePort()), "is:online", ...steps],
+  { ...env, RELAY: origin, RELAY_TEST_LOCAL: "yes", ROOT_PEM: ca.pem, KEYCHAIN: keychain });
+async function localSessions(env) {
+  const rows = JSON.parse(await completed(start(server, ["auth", "session", "list", "--json"], env), "count local sessions"));
+  return (rows.sessions ?? rows).map((s) => s.sessionId);
+}
 const online = ["signed-in", "count:3", "on:1", "is:online", "on:2", "is:online", "machines", "account"];
 const first = await launch(["count:1", "sign-in:", "page", ...online]);
 const url = await until(() => first.said.match(/  page (https:\/\/[^\s]+)/)?.[1], 30000);
@@ -97,6 +101,23 @@ check("restart uses the same login and sign-out clears it", railway.tokens === 1
 const last = await launch(["count:1", "signed-out", "error-free"]);
 await completed(last, "signed-out restart");
 check("the next start stays signed out", railway.tokens === 1 && vault().length === 0);
+check("repeated desktop bootstrap leaves one active session and no token file",
+  (await localSessions(desktop)).length === 1 && !fs.existsSync(path.join(data, "native-client-session")));
+
+// An independently running server must be able to outlive and reuse a desktop attach.
+const cli = envFor("cli");
+const attachedStore = fs.mkdtempSync(path.join(root, "attached-keychain-"));
+const detached = start(server, ["serve", "--port", "0", "--host", "127.0.0.1", "--no-browser"], cli);
+const ready = path.join(cli.BLOODCODE_HOME, "userdata/server-runtime.json");
+if (!await until(() => fs.existsSync(ready) && JSON.parse(fs.readFileSync(ready)).pid === detached.pid, 30000)) throw new Error("CLI server failed to start");
+await completed(await launch(["count:1", "error-free"], cli, attachedStore), "attach");
+const before = await localSessions(cli);
+await completed(await launch(["count:1", "error-free"], cli, attachedStore), "reattach");
+const after = await localSessions(cli);
+check("reattaching reuses one local session without writing a token file",
+  detached.exitCode === null && before.length === 1 && after.length === 1 && before[0] === after[0] &&
+  !fs.existsSync(path.join(cli.BLOODCODE_HOME, "userdata/native-client-session")));
+await stop(detached);
 await stop(r.child);
 door.close();
 edge.close();
