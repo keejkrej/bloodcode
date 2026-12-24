@@ -37,6 +37,73 @@ config files. It stands for one thread and ends with the process.
 - Limits: children three deep, 16 open tasks for a thread, 32 for a whole family.
 - The browser is offered only while the user's switch for it is on, and turning it off counts at once.
 
+## Links between machines: what they need
+
+This is how the official server does it, read from its source. What is built here so far stands in
+the next section.
+
+### Credentials
+
+A link goes one way. The machine that calls holds the key; the machine that is called decides what
+the key allows and can take it back. Two machines that use each other have two links.
+
+- **On the calling machine**: a row in `peer_environment_links` (address list, access, end, last
+  contact, last error) and the key itself in the secret `peer-link-<32 hex digits>`. The row only
+  names the secret. Linking the same machine again replaces both and revokes the old key.
+- **On the called machine**: an ordinary client session (`mcp-client`, a bearer token) for the client
+  `t3code-peer-link`. It lasts 30 days and is renewed while it is used. It opens `/mcp` and
+  `/api/links/*` and nothing else: no WebSocket, no files, no settings page.
+- **How the key is made**: the user creates a pairing code on the called machine that is meant for a
+  link and carries the access. The calling machine registers at `/oauth/mcp/register`, trades the code
+  at `/oauth/mcp/decision` and fetches the key at `/oauth/mcp/token` (PKCE, once, within 60 seconds).
+  A code that signs in an app does not link, and a link's code does not sign in an app.
+
+| Access | Scopes of the session | What agents over there may do here |
+| --- | --- | --- |
+| `read-only` | read | read threads and projects |
+| `approval-required`, `auto-accept-edits`, `auto` | read, operate | start threads up to that mode, and change only what the same link started |
+| `full-access` | read, operate, settings, source control | what an agent with full access may do here |
+
+The mode of the calling thread narrows this once more with every call (`T3-Mode-Limit`), and it can
+only narrow. Below full access every thread a link starts is marked with the link (`linkOrigin`), and
+so is all that comes from it. Marked work may not change the user's own threads, projects, settings or
+schedules, and may not use this machine's own links to travel on.
+
+### How a machine is reached
+
+Addresses come from the user with the pairing code, or from T3 Connect's list of the user's machines.
+Allowed are `https`, and `http` only to loopback and Tailscale addresses. Before the key is sent, the
+address must answer `/.well-known/t3/environment` with the id the link was made for; redirects are not
+followed. Several addresses are tried side by side. T3 Connect is only one more `https` address: the
+relay forwards the same `/mcp`, and the key is still the link's own.
+
+Both sides must say `peerLinks`, `mcpModeLimitHeader` and `linkFence` in their description, otherwise
+the official server refuses to link. A server may only say so once it really enforces both.
+
+### When the other side is away or restarts
+
+- A call fails with a sentence that names the machine. Nothing is queued for later.
+- A key that was revoked or has run out is refused with 401. The link then counts as expired until the
+  user links again.
+- MCP sessions are lost when the other side restarts. A 404 opens a new one and the call is sent again,
+  once.
+- Work given to a linked machine is an ordinary thread there, so it goes on while this side is away.
+  Here the task stands in the parent with `remoteChild`. A follower waits for it with `t3_thread_wait`,
+  tries again after 2 seconds and then ever more slowly up to 5 minutes, and after a restart starts
+  again from what is stored. The result wakes the parent exactly like that of a child here.
+- A stop that did not arrive stays owed and is sent until it does.
+- Only a final answer ends the task as failed: the link was forgotten, revoked or has run out, or the
+  thread there is gone.
+
+### Moving a thread
+
+`t3_thread_handoff` only asks: it shows a card, and the user decides. The calling server packs the
+commits that no remote has and the uncommitted files into one Git bundle (at most 50 MB), uploads it
+with `t3_attachment_prepare_upload` and calls `t3_thread_import` there, which only links may call. The
+conversation goes along (at most 2,000 messages and 4 MB of text). The thread's mode is lowered to the
+link's access. What is asked and how far it got is stored before each step, so a restart goes on from
+there and the same thread is never made twice.
+
 ## Different on purpose
 
 - The limits above; the original has none on number.
