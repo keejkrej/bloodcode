@@ -37,7 +37,7 @@ if (kind === "codex" && !args.includes("app-server")) process.exit(1);
 log({ started: args.filter((a) => a.length < 200) });
 
 let servers = {};
-let thread = process.env.T3CODE_THREAD_ID ?? "";
+let thread = process.env.BLOODCODE_THREAD_ID ?? process.env.T3CODE_THREAD_ID ?? "";
 const remember = (found, whose = thread) => {
   servers = found;
   mkdirSync(join(work, "sessions"), { recursive: true });
@@ -89,7 +89,7 @@ if (kind === "codex") {
   const note = (method, params) => write({ method, params, emittedAtMs: Date.now() });
   const load = (p, id) => {
     const config = p.config ?? {};
-    const whose = config["shell_environment_policy.set.T3CODE_THREAD_ID"] ?? thread;
+    const whose = config["shell_environment_policy.set.BLOODCODE_THREAD_ID"] ?? config["shell_environment_policy.set.T3CODE_THREAD_ID"] ?? thread;
     remember(Object.fromEntries(Object.entries(config).filter(([k]) => k.startsWith("mcp_servers.")).map(([k, v]) => [k.slice(12), v])), whose);
     log({ load: Object.keys(p), config: Object.keys(config) });
     native.set(id, { cwd: p.cwd, thread: whose, servers });

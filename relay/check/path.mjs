@@ -11,7 +11,7 @@ const r = await relay(program, app);
 const port = await freePort();
 const base = path.join(root, "home");
 fs.mkdirSync(base);
-start(t3, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", base, "--no-browser"], { T3CODE_HOME: base, ...(client && { T3CODE_CLIENT_DIR: client }) });
+start(t3, ["serve", "--host", "127.0.0.1", "--port", String(port), "--base-dir", base, "--no-browser"], { T3CODE_HOME: base, BLOODCODE_HOME: base, ...(client && { T3CODE_CLIENT_DIR: client, BLOODCODE_CLIENT_DIR: client }) });
 if (!(await until(() => fetch(`http://127.0.0.1:${port}/api/auth/session`).then(() => true, () => false), 30000))) throw new Error("the t3 server did not start");
 
 const me = new Browser("198.51.100.7");

@@ -19,7 +19,7 @@ const claude = program("claude", `#!/bin/sh
 case "$*" in *--version*) echo '2.1.170 (Claude Code)'; exit ;; auth*) echo '{"loggedIn":true}'; exit ;; esac
 session="s-$$"
 while [ $# -gt 0 ]; do [ "$1" = --resume ] && session=$2; shift; done
-[ -z "$T3CODE_THREAD_ID" ] || echo "$T3CODE_THREAD_ID $session" >> "$NOTES/launches"
+[ -z "$BLOODCODE_THREAD_ID" ] || echo "$BLOODCODE_THREAD_ID $session" >> "$NOTES/launches"
 while read -r line; do
   case "$line" in
     *'"type":"control_request"'*)
@@ -32,7 +32,7 @@ while read -r line; do
       echo '{"type":"result","subtype":"success","is_error":false,"session_id":"'"$session"'"}' ;;
   esac
 done
-[ -z "$T3CODE_THREAD_ID" ] || echo "$T3CODE_THREAD_ID" >> "$NOTES/ends"
+[ -z "$BLOODCODE_THREAD_ID" ] || echo "$BLOODCODE_THREAD_ID" >> "$NOTES/ends"
 sleep 0.5
 `);
 const codex = program("codex", `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dirname, "stand-in-codex.mjs")}' "$@"\n`);

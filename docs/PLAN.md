@@ -57,10 +57,10 @@ Strike a line when it is done. Do not claim a capability before the server does 
 ## Safety
 
 1. `~/.t3` is live: the T3 server running these agents uses it. Start every shell command with
-   `. tools/dev-env.sh AREA` (`b1` to `f3`). It sets `T3CODE_HOME` to an isolated home, which both
-   the official T3 and ours use when `--base-dir` is missing. Never unset it, never point it or
+   `. tools/dev-env.sh AREA` (`b1` to `f3`). It sets `BLOODCODE_HOME` to an isolated home for ours and `T3CODE_HOME`
+   to another for the official T3, used when `--base-dir` is missing. Never unset them, never point them or
    `--base-dir` at `~/.t3`, and never touch `~/.t3/userdata`. Your own checkout may sit under
-   `~/.t3/worktrees`; working inside it is fine. For more homes, use `$T3CODE_HOME-NAME`.
+   `~/.t3/worktrees`; working inside it is fine. For more homes, use `$BLOODCODE_HOME-NAME`.
 2. Never run a server that executes work (ours or the official one) on a copy of the fixture. It
    could resume real threads in real checkouts. Use a fresh home; the fixture is for reads.
 3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name. A PID is yours only when you kept it from
