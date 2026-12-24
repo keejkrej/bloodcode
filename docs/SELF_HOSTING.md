@@ -164,6 +164,21 @@ Verify the deployment and `https://connect.example.com/-relay/health`.
 Remove the temporary staging directory when finished. Keep the volume for
 future deployments. During an upgrade the service can be briefly offline.
 
+### If a deployment fails
+
+Check the health result and deployment log before joining machines. A process
+that cannot bind its listener leaves registrations and sessions untouched.
+Once the listener is available, startup can already have committed changes to
+the volume before a health check passes. A rollback of the image alone cannot
+undo a machine import, restore revoked sessions or undo a change of owner.
+
+Reconcile the deployed image, OAuth client, pinned owner, session secret,
+machine list and volume together. Restore the intended variables and verify
+the actual roster. Explicitly remove any newly imported key that should no
+longer have access. Sign in again after an owner or signing key change.
+Restoring an older volume may revive a previously removed machine or device.
+Reapply all intervening removals and revoke old sessions before resuming use.
+
 ## Connect and verify
 
 Start each Bloodcode server if it is not already running. A foreground start
@@ -203,7 +218,9 @@ Never work around a rejected login by broadening the account policy.
   forget grants. A disconnected machine must acknowledge that work before
   it receives new traffic. Independent local sessions have their own controls.
 - `bloodcode relay leave` disconnects the local server and ends its relayed
-  sessions. Use **More → Remove** as well to retire its registration.
+  sessions. Use **More → Remove** as well to retire its registration. A
+  disconnected machine learns about removal on its next authenticated
+  connection. Use **leave** locally to end its access immediately.
 - Rotating `RELAY_SESSION_SECRET`, changing the owner or client ID, or
   changing the relay origin invalidates previous app and browser sessions on
   restart. When replacing a leaked OAuth secret, rotate the session secret too.
