@@ -311,32 +311,28 @@ fn visible_rows(db: sqlite.Db, local: Local, seen: Vec<str>) -> Vec<Row> needs {
     out
 }
 
-struct Placed { ordinal: i64, sent: Spoken }
-
 /// A message, and whether an opening holds it whatever it shows: a finished helper's report and a
 /// workflow's script are read from elsewhere in a client.
 struct Spoken { id: str, run_id: str, always: bool, body: J }
 
 /// Messages in the order of the turn items that show them; the rest follow by age.
-fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>, items: Vec<Item>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
-    let first: Map<str, i64> = Map.new()
-    for item in items {
-        if item.message_id.len() == 0 { continue }
-        let known = first.lookup(item.message_id) ?? 9007199254740991
-        if item.ordinal < known { first.insert(item.message_id.clone(), item.ordinal) }
-    }
-    let placed: Vec<Placed> = []
+fn read_messages(db: sqlite.Db, thread_id: str, window: Option<Cohort>) -> Vec<Spoken> needs { sqlite.Raw } fails { ReadError } {
+    // The expression index gives the first ordinal even if that item lies outside
+    // the window. Unary + removes the column's TEXT affinity, so SQLite can
+    // use both keys of the expression index instead of scanning the thread per message.
     let sql = """
         SELECT message_id, payload_json, COALESCE(run_id, ''),
           json_extract(payload_json, '$$.delegatedCompletion') IS NOT NULL OR json_extract(payload_json, '$$.workflowScript') IS 1
-        FROM orchestration_v2_projection_messages WHERE thread_id = ?1 AND KEPT ORDER BY created_at ASC, message_id ASC
+        FROM orchestration_v2_projection_messages AS m WHERE thread_id = ?1 AND KEPT
+        ORDER BY COALESCE((
+          SELECT min(i.ordinal) FROM orchestration_v2_projection_turn_items AS i INDEXED BY orchestration_v2_projection_turn_items_message_ordinal_idx
+          WHERE i.thread_id = ?1 AND i.type IN ('user_message', 'assistant_message') AND json_valid(i.payload_json)
+            AND json_extract(i.payload_json, '$$.messageId') = +m.message_id
+        ), 9007199254740991), created_at ASC, message_id ASC
         """
-    for r in kept_rows(db, thread_id, window, "messages", sql)? {
-        let sent = Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
-        placed.push(Placed { ordinal: first.lookup(sent.id) ?? 9007199254740991, sent })
-    }
-    placed.sort_by_key({ p => p.ordinal })
-    placed.map({ p => p.sent.clone() })
+    kept_rows(db, thread_id, window, "messages", sql)?.map({ r =>
+        Spoken { id: r[0].text(), run_id: r[2].text(), always: r[3].int() == 1, body: .Raw(r[1].text()) }
+    })
 }
 
 /// The latest event of one thread.
@@ -368,9 +364,12 @@ fn parsed(records: Vec<J>) -> Vec<J> { records.map({ r => J.stored(r.text()) }) 
 
 /// The projection of `thread_id` in wire form, and where what it leaves out can be read.
 pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Rest) needs { sqlite.Raw } fails { ReadError } {
-    let local = read_local(db, thread_id)?
     let windowed = extent != .Whole
-    let near = near_items(local, extent is .Opening { .. })
+    let local = if windowed {
+        let .Some(thread) = read_thread(db, thread_id)? else { fail .NotFound { thread_id: thread_id.clone() } }
+        Local { thread, items: [], runs: [], attempts: [] }
+    } else { read_local(db, thread_id)? }
+    let near = if windowed { near_items(db, thread_id, extent is .Opening { .. })? } else { Near { items: [], rows: [] } }
     let item_ids = (if windowed { near.items } else { local.items }).map({ i => i.id.clone() })
     let window: Option<Cohort> = if windowed { .Some(cohort_of(db, thread_id, item_ids)?) } else { .None }
     let out = J.Obj([])
@@ -404,7 +403,7 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
     out.set("providerThreads", .Arr(provider_threads))
     out.set("providerTurns", .Arr(table(db, thread_id, window, "provider_turns", "provider_thread_id ASC, ordinal ASC")?))
     out.set("runtimeRequests", .Arr(table(db, thread_id, window, "runtime_requests", "created_at ASC, runtime_request_id ASC")?))
-    let messages = read_messages(db, thread_id, window, local.items)?
+    let messages = read_messages(db, thread_id, window)?
     out.set("messages", .Arr(messages.map({ m => m.body.clone() })))
     out.set("plans", .Arr(table(db, thread_id, window, "plans", "plan_id ASC")?))
     // An opening chooses its items at the end.
@@ -432,13 +431,11 @@ pub fn read_projection(db: sqlite.Db, thread_id: str, extent: Extent) -> (J, Res
     if windowed {
         let by_turns = extent is .Opening { .. }
         let asked = open_cards(db, thread_id)?
-        let cards: Vec<Item> = []
-        for i in local.items { if asked.contains(i.id) { cards.push(i.clone()) } }
-        let prompt: Option<(Row, bool)> = .None
-        if extent == (Extent.Opening { prompt: true }) && leading_prompt(local, near) is .Some((row, earlier)) {
-            let lead = with_bodies(db, [row])?[0].clone()
-            if lead.body.text().len() <= PROMPT_BYTES { prompt = .Some((lead, earlier)) }
+        let cards: Vec<Item> = if asked.is_empty() { [] } else {
+            item_headers(db, thread_id, "i.turn_item_id IN (SELECT value FROM json_each(?2))",
+                [.Text(J.Arr(asked.map({ id => J.Str(id.clone()) })).text())])?
         }
+        let prompt: Option<(Row, bool)> = if extent == (Extent.Opening { prompt: true }) { leading_prompt(db, local.thread, near)? } else { .None }
         let choice = near_rows(db, local, near, by_turns)?
         let choice_bodies = with_bodies(db, choice, opening_reach(choice))?
         let requests = items_with_bodies(db, near.items.filter({ i => i.kind == "run_interrupt_request" }))?
