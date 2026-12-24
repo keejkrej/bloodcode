@@ -492,8 +492,23 @@ test "a direct or queued provider switch cannot end background commands or provi
             if id != "same" { queued.set("modelSelection", other.clone()) }
             let _ = t.tell(db, queued)?
             let data = r#"{"input":"test","prompt":"test"}"#
-            t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "in_progress", title: "Work", data: data.clone() })?
-            t.hear(db, id, .TurnCompleted)?
+            let codex = t3.provider.Codex.new(id, .Some("s"))
+            let out = t3.provider.Out.new()
+            if id == "command_execution" {
+                codex.start(t3.core.StartTurn { thread_id: id.clone(), run_id: "run:thread:$id:ordinal:1", instance_id: "codex", model: "m", prompt: "start", cwd: "/" }, mut out)
+                for line in [
+                    r#"{"id":1,"result":{}}"#, r#"{"id":2,"result":{"config":{}}}"#, r#"{"id":3,"result":{"thread":{"id":"s"}}}"#,
+                    r#"{"method":"turn/started","params":{"threadId":"s","turn":{"id":"T"}}}"#,
+                    r#"{"method":"item/started","params":{"threadId":"s","item":{"id":"cmd","type":"commandExecution","command":"test","status":"inProgress","processId":"7"}}}"#,
+                    r#"{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"T","status":"completed"}}}"#
+                ] { codex.line(line, mut out) }
+                assert codex.has_work() && !codex.busy()
+                for event in out.events { t.hear(db, id, event.clone())? }
+                out.events.clear()
+            } else {
+                t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "in_progress", title: "Work", data: data.clone() })?
+                t.hear(db, id, .TurnCompleted)?
+            }
             let next = t.next(db, id)?
             if id == "same" {
                 assert next.len() == 1 && (if next[0] is .StartTurn(s) { s.instance_id == "codex" } else { false })
@@ -509,7 +524,11 @@ test "a direct or queued provider switch cannot end background commands or provi
             let release = J.stored("{\"type\":\"queue.resume\",\"commandId\":\"held-$id\",\"threadId\":\"$id\"}")
             assert t.refused(db, reviewed(db, id, release)?, BACKGROUND_CHANGE)
             assert (read_thread(db, id)? ?? J.Null).is_str("providerInstanceId", "codex")
-            t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "completed", title: "Work", data: data.clone() })?
+            if id == "command_execution" {
+                codex.line(r#"{"method":"item/completed","params":{"threadId":"s","item":{"id":"cmd","type":"commandExecution","command":"test","status":"completed","exitCode":0}}}"#, mut out)
+                assert !codex.has_work()
+                for event in out.events { t.hear(db, id, event.clone())? }
+            } else { t.hear(db, id, .Item { item_id: id.clone(), kind: kind.clone(), status: "completed", title: "Work", data: data.clone() })? }
             release.set("commandId", .Str("resume-$id"))
             let _ = t.tell(db, reviewed(db, id, release)?)?
             let ready = t.next(db, id)?
@@ -568,6 +587,83 @@ test "a session alone does not confirm the queued prompt, an explicit stop never
     }
 }
 
+test "retrying a stopped or failed worktree setup leaves older and newer paused messages for review" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("retry-paused")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["stop-setup", "fail-setup"] {
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let _ = t.tell(db, sent(id, "unconfirmed", "{\"type\":\"steer_active\",\"targetRunId\":\"run:thread:$id:ordinal:1\"}"))?
+            let _ = t.restart(db, true, "{}")?
+            let older = waiting_runs(db, id)?
+            assert older.len() == 1 && older[0].run.is_true("queueHeld")
+            let _ = t.tell(db, sent(id, "setup", r#"{"type":"defer_start","workspaceStrategy":{"type":"worktree","baseRef":"main"}}"#))?
+            let preparing = active_run(db, id)? ?? J.Null
+            assert preparing.is_str("status", "preparing")
+            let name = preparing.str_or("id", "")
+            let _ = t.tell(db, sent(id, "during", r#"{"type":"queue_after_active"}"#))?
+            if id == "stop-setup" {
+                let _ = t.tell(db, J.stored("{\"type\":\"thread.stop\",\"commandId\":\"stop-$id\",\"threadId\":\"$id\"}"))?
+                assert is_stopping(db, name)?
+            } else {
+                let _ = t.tell(db, J.stored("{\"type\":\"prepared-run.fail\",\"commandId\":\"fail-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            }
+            let _ = t.tell(db, sent(id, "after", r#"{"type":"start_immediately"}"#))?
+            let paused = waiting_runs(db, id)?
+            assert paused.len() == 3 && paused.all({ w => w.run.is_true("queueHeld") })
+            let retry = t.tell(db, J.stored("{\"type\":\"prepared-run.retry\",\"commandId\":\"retry-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            assert retry.preparations.len() == 1 && retry.preparations[0].run == name && retry.provider.is_empty()
+            assert !is_stopping(db, name)? && waiting_runs(db, id)?.all({ w => w.run.is_true("queueHeld") })
+            let released = t.tell(db, J.stored("{\"type\":\"prepared-run.release\",\"commandId\":\"release-$id\",\"threadId\":\"$id\",\"runId\":\"$name\"}"))?
+            assert released.provider.len() == 1 && (if released.provider[0] is .StartTurn(s) { s.run_id == name && s.prompt.ends_with("setup") } else { false })
+            t.hear(db, id, TAKEN)?
+            t.hear(db, id, .TurnCompleted)?
+            assert t.next(db, id)?.is_empty()
+            let still = waiting_runs(db, id)?
+            assert still.len() == 3 && still.all({ w => w.run.is_true("queueHeld") })
+        }
+    }
+}
+
+test "a declined first steer stays held after failure or a late Stop for the latest run" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("stop-returned")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        for id in ["failed", "late", "settled", "stale"] {
+            t.begin(db, id, "start", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let first = "run:thread:$id:ordinal:1"
+            let _ = t.tell(db, sent(id, "unread", "{\"type\":\"steer_active\",\"targetRunId\":\"$first\"}"))?
+            if id == "failed" { t.hear(db, id, .TurnFailed { message: "Failed" })? }
+            else { t.hear(db, id, .TurnCompleted)? }
+            assert waiting_runs(db, id)?.is_empty()
+            t.hear(db, id, .SteerDeclined { message_id: "unread-$id" })?
+            let returned = waiting_runs(db, id)?
+            assert returned.len() == 1 && returned[0].run.is_true("queueHeld") == (id == "failed")
+            if id != "failed" {
+                if id == "stale" { let _ = t.tell(db, sent(id, "new", "{}"))? }
+                let stop = J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"stop-$id\",\"threadId\":\"$id\",\"runId\":\"$first\",\"holdQueue\":true}")
+                stop.set("allowAlreadySettled", .Bool(id != "late"))
+                let _ = t.tell(db, stop)?
+            }
+            let waiting = waiting_runs(db, id)?
+            assert waiting.len() == 1 && waiting[0].run.is_true("queueHeld") == (id != "stale")
+            if id != "stale" { assert t.next(db, id)?.is_empty() }
+        }
+    }
+}
+
 test "a message that its turn did not read gets a run of its own, once and in its place" {
     provide { std.sys.Host, sqlite.Raw } {
         let paths = wire.Paths.under(t3.config.test_home("unread")?)
@@ -577,7 +673,7 @@ test "a message that its turn did not read gets a run of its own, once and in it
         let db = sqlite.Db.open(paths.db, .ReadWrite)?
         defer sqlite.Db.close(move db)
         let t = Trial.new(db, paths.base_dir)
-        for (id, stopped) in [("ends", false), ("stops", true)] {
+        for (id, stopped) in [("ends", false), ("stops", true), ("stop-late", true), ("interrupt-late", true)] {
             t.begin(db, id, "hello", "{}", "{}")?
             t.hear(db, id, TAKEN)?
             let first = "run:thread:$id:ordinal:1"
@@ -588,11 +684,16 @@ test "a message that its turn did not read gets a run of its own, once and in it
                 let tx = t.tell(db, sent(id, text, mode))?
                 if text == "one" { assert tx.provider.len() == 1 && (if tx.provider[0] is .StartTurn(s) { s.steer == "one-$id" && s.run_id == first } else { false }) }
             }
-            if stopped {
+            let ended = id == "stop-late" || id == "interrupt-late"
+            if ended { t.hear(db, id, .TurnCompleted)? }
+            if id == "stop-late" {
+                let _ = t.tell(db, J.stored("{\"type\":\"thread.stop\",\"commandId\":\"stop-$id\",\"threadId\":\"$id\"}"))?
+            } else if stopped {
                 t.ms += 10
                 let _ = t.tell(db, J.stored("{\"type\":\"run.interrupt\",\"commandId\":\"stop-$id\",\"threadId\":\"$id\",\"runId\":\"$first\"}"))?
             }
             let kinds: Vec<t3.core.ProviderEventKind> = [if stopped { .TurnInterrupted } else { .TurnCompleted }, .SteerDeclined { message_id: "one-$id" }, .SteerDeclined { message_id: "two-$id" }, .SteerDeclined { message_id: "one-$id" }, .SteerDeclined { message_id: "nobody" }]
+            if ended { let _ = try kinds.remove(0) }
             let (tx, lost) = record_events(db, t.setup, mut t.streams, kinds.map({ k => t3.core.ProviderEvent { thread_id: id.clone(), run_id: first.clone(), kind: k.clone() } }), t.ms)
             assert lost.len() == 0
             let order = std.text.join(rows(db, "SELECT json_extract(payload_json, '$$.userMessageId') FROM orchestration_v2_projection_runs WHERE thread_id = ? ORDER BY status = 'queued', json_extract(payload_json, '$$.queuePosition'), ordinal", [.Text(id.clone())])?.map({ r => r[0].text() }), " ")
