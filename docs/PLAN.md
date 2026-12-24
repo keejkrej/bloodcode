@@ -45,7 +45,9 @@ Strike a line when it is done. Do not claim a capability before the server does 
    `~/.t3/worktrees`; working inside it is fine. For more homes, use `$T3CODE_HOME-NAME`.
 2. Never run a server that executes work (ours or the official one) on a copy of the fixture. It
    could resume real threads in real checkouts. Use a fresh home; the fixture is for reads.
-3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name.
+3. Kill only PIDs you started. Never `pkill`, `killall` or kill by name. A PID is yours only when you kept it from
+   the start and the process that has it now began then: systems use numbers again, parents' numbers too, so never
+   follow parent PIDs to find what to end. (On 2026-12-24 a check on Windows ended seven strangers that way.)
 4. Never print or commit tokens or secrets. Real provider calls: only a trivial prompt, in a temp
    directory, on the cheapest model, a few times at most.
 5. Don't push, publish, or change files outside your checkout and temp directories.
