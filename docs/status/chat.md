@@ -110,6 +110,9 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
 - Model options: speed and Ultracode are rows in the same column, not a footer, and other lists are shown whole, not as
   menus beside it. The descriptions of choices are not shown. What was picked for a model comes back when that model
   is picked again, until the app closes; the original remembers it for good.
+- Another provider picked during a turn: the server changes none then, so the choice waits and the next message takes
+  it along, as in the original. If the app closes before that message, the thread keeps its old provider; the original
+  keeps the choice. Between turns the change goes to the server at once, which the original leaves to the message.
 - Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
   project's own `t3.json` is not read.
 - Changes cover one repository. A thread cannot go back to the start of a change of provider, because

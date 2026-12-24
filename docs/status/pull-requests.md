@@ -15,7 +15,7 @@ ever tried against the real GitHub.
 . tools/dev-env.sh f3
 web/build out/client
 STEPS=$PWD/web/steps_pulls.mjs web/check.sh /ABSOLUTE/t3 48902 out/pulls out/client    # "Live", 36 s
-STEPS=$PWD/web/steps_pull_writes.mjs web/check.sh /ABSOLUTE/t3 48919 out/pull-writes out/client    # "Live", 28 s
+STEPS=$PWD/web/steps_pull_writes.mjs web/check.sh /ABSOLUTE/t3 48919 out/pull-writes out/client    # "Live", 55 s
 out/t3desktop --headless-render "$PWD/x.png" --state pulls    # also pulls-none pulls-branch pulls-narrow pull pull-files
                                                               # pull-line pull-lines pull-reply
 ```
@@ -55,7 +55,8 @@ dialog that names repository and number, with the focus on Cancel. Reviews and m
 out. When the connection drops before the answer, the panel says that it may have gone through, and reads the pull
 request again. The text of a comment stays until the host has taken it.
 
-After an order the panel offers no other one until the host was read again, because what it knows is older than the
+"Refresh" asks the server to forget first and reads only after its answer; asked together, a busy server answered from
+what it knew before. After an order the panel offers no other one until the host was read again, because what it knows is older than the
 order. It says "Reading it again…" meanwhile, and a menu that is open gets the new entries by itself. The live steps
 make the host slow at that point.
 

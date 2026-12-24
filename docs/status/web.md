@@ -49,7 +49,7 @@ which gives the server its folder, environment and settings, and
   to this page's server already. When `host` is this page's own server, the link works like its own.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
 - An approval with the exact command (nothing runs before it), and a question with choices.
-- The model's options, down to what each turn got in the server's database (`web/steps_options.mjs`, 12 s).
+- The model's options, down to what each turn got in the server's database (`web/steps_options.mjs`, 20 s).
 - The changes of a turn, a terminal, a dropped picture that reaches the agent.
 - The server going away and coming back; a message written meanwhile is still there and can be sent.
 - 760 by 620, and a phone's 390 by 844, where the threads slide in over the chat.

@@ -12,7 +12,7 @@ client share. Checked on 2026-12-24 against our own server with a stand-in for `
 ```sh
 . tools/dev-env.sh f3
 web/build out/client
-STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 28 s; also uses the next port
+STEPS=$PWD/web/steps_tasks.mjs web/check.sh /ABSOLUTE/t3 48911 out/tasks out/client    # "Live" below, 36 s; also uses the next port
 STEPS=$PWD/web/steps_task_due.mjs web/check.sh /ABSOLUTE/t3 48904 out/task-due out/client    # a run by the clock, 30 to 90 s
 out/t3desktop --headless-render "$PWD/x.png" --state tasks    # also tasks-none task task-new task-narrow fleet-tasks
 ```

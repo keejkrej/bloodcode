@@ -36,6 +36,7 @@ export default async (t) => {
     return good
   }
   const until = async (test, ms = 15000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(100)) if (test()) return true; return false }
+  const idle = () => until(() => rows("SELECT payload_json FROM orchestration_v2_projection_runs").every((r) => JSON.parse(r.payload_json).status === "completed"))
   const send = async (...lines) => {
     await press("Message")
     for (let i = 0; i < lines.length; i++) { if (i) await key("Enter", 1); await type(lines[i]); await sleep(60) }
@@ -77,6 +78,7 @@ export default async (t) => {
   say(await reads(/The +third +one/, 20000) && got(await turn(3), "codex", "gpt-6-luna", [["reasoningEffort", "low"]]), "a message that waited has the effort that was chosen for it")
 
   // Another provider, whose model knows no such option, and a message at once.
+  await idle()
   await model("haiku", /^Model: Claude Haiku/); await key("Escape"); await type("SAY The fourth one"); await key("Enter")
   say(got(await turn(4), "claudeAgent", /haiku/, (await turn(4)).options?.map((o) => [o.id, o.value]) ?? []) && !(await turn(4)).options?.some((o) => o.id === "reasoningEffort"), `right after a change to Claude the turn has none of the old options: ${JSON.stringify((await turn(4)).options ?? [])}`)
   say(await reads(/The +fourth +one/, 20000), "and is answered"); await shot("changed")
@@ -98,6 +100,19 @@ export default async (t) => {
   const sixth = await turn(6)
   say(sixth.thread !== fifth.thread && sixth.model === "claude-opus-5-6" && sixth.options?.some((o) => o.id === "effort" && o.value === "max"), "and so does its turn")
   await reads(/The +sixth +one/, 20000)
+
+  // The server changes no provider while a turn runs: the choice waits for the next message.
+  await send("HOLD two", "SAY The seventh one")
+  await turn(7)
+  await model("luna", /^Model: gpt-6-luna, Low$/); await key("Escape"); await sleep(1500)
+  say(await wait(/^Model: gpt-6-luna, Low$/), "another provider chosen during a turn stays chosen"); await shot("held")
+  await press("Message"); await type("SAY The eighth one"); await key("Enter", 4)
+  await sleep(500); go("two")
+  say(got(await turn(8), "codex", "gpt-6-luna", [["reasoningEffort", "low"]]), "and the next message goes to it")
+  say(await reads(/SAY +The +eighth +one.*The +eighth +one/, 20000), "which answers")
+  await send("SAY The ninth one"); await turn(9); await idle()
+  await model("opus 5.6", /^Model: Claude Opus 5\.6, Max/); await key("Escape")
+  say(await until(() => JSON.parse(rows(`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = '${sixth.thread}'`)[0].payload_json).modelSelection.model === "claude-opus-5-6"), "a change after a turn reaches the server at once")
 
   await page.go(t.origin)
   say(await wait(/^Model: Claude Opus 5\.6, Max/, { ms: 20000 }), "after a reload the thread still has them"); await shot("again")
