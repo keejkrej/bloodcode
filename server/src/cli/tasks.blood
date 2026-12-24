@@ -1,0 +1,369 @@
+/// The background service on Windows: a task of the Task Scheduler with the original's name, file and
+/// arguments, so that each program sees the other's. Its description says that this build made it and
+/// for which T3 home, and nothing here changes a task without having just read that.
+namespace t3.cli
+
+const TASK_FILE: str = "t3code-task.xml"
+const TASK_TITLE: str = "T3 Code server"
+const LAUNCHER_LOCK: str = "service-launcher.lock"
+/// What a command wants of the running launcher: `stop` or `restart`.
+const REQUEST_FILE: str = ".service-request"
+/// A check's own task. Both the variable and the file in its T3 home must name it.
+const CHECK_PREFIX: str = "bloodcode-check-"
+const CHECK_ENV: str = "T3CODE_CHECK_TASK"
+const CHECK_FILE: str = "check-task"
+
+/// What `schtasks` answered. Only the last byte of its exit code gets here.
+struct Answer { code: i64, text: str }
+
+/// A console host that runs a launcher. `began` is Windows' count of 100 ns.
+@derive(Eq, Show)
+struct ConsoleHost { pid: u64, began: u64, command: str }
+
+/// Everything about the service that reaches Windows itself, so that tests can stand in for it.
+service TaskHost {
+    fn schtasks(args: Vec<str>, seconds: u64) -> Option<Answer>;
+    fn console_hosts() -> Vec<ConsoleHost>;
+    /// Ends that very process, not a later one with its number.
+    fn end(host: ConsoleHost) -> bool;
+    fn is_locked(path: str) -> bool;
+    fn pause(ms: u64);
+}
+
+/// Says each host as `PID BEGAN COMMAND`, the command in base64 because PowerShell writes in an old code page.
+const HOSTS_SCRIPT: str = "Get-CimInstance Win32_Process -Filter 'Name = ''conhost.exe'' AND CommandLine LIKE ''%service-launcher%''' | ForEach-Object { '{0} {1} {2}' -f $$_.ProcessId, $$_.CreationDate.ToFileTimeUtc(), [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$$_.CommandLine)) }"
+
+layer TaskHost.Live: TaskHost needs { sqlite.Raw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, t3.platform.WinSys } {
+    fn schtasks(args: Vec<str>, seconds: u64) -> Option<Answer> {
+        if !t3.platform.is_windows() { return .None }
+        let said = ask_windows("schtasks.exe", args, seconds) ?? return .None
+        // It can write two bytes for a letter.
+        .Some(Answer { code: exit_code(said), text: std.text.replace(said.stdout, "\0", "") })
+    }
+    fn console_hosts() -> Vec<ConsoleHost> {
+        if !t3.platform.is_windows() { return [] }
+        let said = ask_windows("WindowsPowerShell\\v1.0\\powershell.exe", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", HOSTS_SCRIPT.clone()], 30) ?? return []
+        read_hosts(said.stdout)
+    }
+    fn end(host: ConsoleHost) -> bool { t3.platform.end_exactly(host.pid, host.began) }
+    fn is_locked(path: str) -> bool { t3.config.is_locked(path) }
+    fn pause(ms: u64) { std.sys.Clock.sleep(std.time.millis(ms.to_i64())) }
+}
+
+/// Runs a program of Windows' own by its whole path, so that no folder of `PATH` can stand in for it.
+fn ask_windows(name: str, args: Vec<str>, seconds: u64) -> Option<std.sys.Output> needs { std.sys.Env, std.sys.Process } {
+    let cmd = std.sys.command("${t3.platform.windows_dir()}\\System32\\$name")
+    cmd.args = args.clone()
+    cmd.timeout_ns = seconds * SECOND_NS
+    try std.sys.Process.run_status(cmd)
+}
+
+fn read_hosts(text: str) -> Vec<ConsoleHost> {
+    let out: Vec<ConsoleHost> = []
+    for line in std.text.split(text, "\n") {
+        let w = words(line.trim())
+        if w.len() != 3 { continue }
+        let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(w[2]), .Standard)).ok() ?? continue
+        out.push(ConsoleHost {
+            pid: (try std.num.parse_u64(w[0])).ok() ?? continue
+            began: (try std.num.parse_u64(w[1])).ok() ?? continue
+            command: std.text.from_utf8_lossy(bytes.view_of())
+        })
+    }
+    out
+}
+
+/// The task as this machine and account have it.
+struct Task {
+    name: str
+    /// The file's name, which tells the launcher which task runs it.
+    file: str
+    /// `DOMAIN\user`, at whose logon it starts.
+    user: str
+    /// Where Windows is.
+    root: str
+}
+
+/// The name of a check's task, or `None` for the real one. A check has a T3 home of its own that says
+/// so, and switches the name on besides. With only one of the two nothing is touched.
+fn check_task(base: str, given: Option<str>, unit: str, mark: Option<str>, usual_home: bool) -> Option<str> fails { Failed } {
+    if given is .None && mark is .None && !unit.starts_with(CHECK_PREFIX) { return .None }
+    let id = (mark ?? fail Failed { message: "$CHECK_ENV is set, but the T3 home $base is not a check's. Unset it. Nothing was changed." }).trim().clone()
+    let plain = id.len() == 12 && !std.bytes.of_str(id).any({ b => !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) })
+    if !plain || usual_home { fail Failed { message: "$base cannot be a check's T3 home. Remove ${t3.platform.join(base, CHECK_FILE)}. Nothing was changed." } }
+    if given != .Some(id.clone()) && unit != "$CHECK_PREFIX$id.xml" { fail Failed { message: "The T3 home $base belongs to a check. Its service commands work only with $CHECK_ENV set to the same value. Nothing was changed." } }
+    .Some("$CHECK_PREFIX$id")
+}
+
+/// The task for this account and T3 home, with where its file belongs.
+fn task_here(base: str, unit: str) -> Option<(Task, str)> needs { std.sys.Env, std.sys.Fs } fails { Failed } {
+    let mark = nonblank((try std.sys.Fs.read_text(t3.platform.join(base, CHECK_FILE))).ok())
+    let usual = t3.platform.is_same_path(base, t3.platform.join(user_home(), ".t3"))
+    let check = check_task(base, nonblank(std.sys.Env.var(CHECK_ENV)), unit, mark, usual)?
+    let domain = nonblank(std.sys.Env.var("USERDOMAIN")) ?? return .None
+    let user = nonblank(std.sys.Env.var("USERNAME")) ?? return .None
+    let local = nonblank(std.sys.Env.var("LOCALAPPDATA")) ?? return .None
+    let name = "t3code-$domain-$user"
+    let file = TASK_FILE.clone()
+    let place = t3.platform.join(local, "t3code")
+    if check is .Some(own) { name = own.clone(); file = "$own.xml"; place = t3.platform.join(base, "runtime") }
+    .Some((Task { name, file: file.clone(), user: "$domain\\$user", root: t3.platform.windows_dir() }, t3.platform.join(place, file)))
+}
+
+/// Tells a T3 home in the few letters every code page has. Windows takes a folder's name in any case.
+fn home_id(base: str) -> str {
+    let at = t3.platform.normalize(base)
+    let hash = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(if t3.platform.is_windows() { std.text.lower(at) } else { at })))
+    hash[0u64..16].clone()
+}
+
+fn task_title(base: str) -> str { "$TASK_TITLE ($MADE_BY ${home_id(base)})" }
+
+/// The home that our mark in a task names, or `None` when this build did not make it.
+fn marked_home(xml: str) -> Option<str> {
+    let id = between(xml, "<Description>$TASK_TITLE ($MADE_BY ", ")</Description>") ?? return .None
+    if id.len() == 16 { .Some(id) } else { .None }
+}
+
+fn between(text: str, from: str, to: str) -> Option<str> {
+    let start = (std.text.find(text, from) ?? return .None) + from.len()
+    let rest = text[start..].clone()
+    .Some(rest[0u64..(std.text.find(rest, to) ?? return .None)].clone())
+}
+
+/// One argument on a Windows command line. A path there holds no quote, and only backslashes before
+/// the closing one need doubling.
+fn task_word(value: str) -> str {
+    let slashes: u64 = 0
+    while slashes < value.len() && value.byte(value.len() - 1 - slashes) == '\\' { slashes += 1 }
+    "\"$value${std.text.repeat("\\", slashes)}\""
+}
+
+fn from_task_word(raw: str) -> str {
+    let v = from_xml(raw)
+    let slashes: u64 = 0
+    while slashes < v.len() && v.byte(v.len() - 1 - slashes) == '\\' { slashes += 1 }
+    v[0u64..v.len() - slashes / 2].clone()
+}
+
+/// The Task Scheduler puts values in place of `%NAME%` and `$(NAME)`.
+fn task_refuses(path: str) -> bool {
+    std.text.split(path, "%").len() > 2 || path.contains("$$(") || path.contains("\"") || std.bytes.of_str(path).any({ b => b < 32 })
+}
+
+fn launcher_words(base: str) -> str { "${task_word(LAUNCHER_COMMAND)} ${task_word("--base-dir")} ${task_word(base)}" }
+
+/// The task as the original writes it, but for the title. `conhost --headless` keeps a window away, and
+/// always reports success, so a trigger that comes every minute starts the service again when it ended.
+fn render_task(u: Unit, t: Task, home: str) -> str {
+    let line = "--headless ${task_word(u.entry)} ${launcher_words(u.base)} ${task_word("--log-file")} ${task_word(u.log)} ${task_word("--service-unit")} ${task_word(t.file)}"
+    let user = xml_text(t.user)
+    std.text.join([
+        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+        "  <RegistrationInfo>\n    <Description>${task_title(u.base)}</Description>\n  </RegistrationInfo>"
+        "  <Triggers>\n    <LogonTrigger>\n      <UserId>$user</UserId>\n    </LogonTrigger>"
+        "    <TimeTrigger>\n      <StartBoundary>2000-01-01T00:00:00</StartBoundary>\n      <Repetition>\n        <Interval>PT1M</Interval>\n      </Repetition>\n    </TimeTrigger>\n  </Triggers>"
+        "  <Principals>\n    <Principal id=\"Author\">\n      <UserId>$user</UserId>\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n    </Principal>\n  </Principals>"
+        "  <Settings>\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"
+        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <Priority>5</Priority>\n  </Settings>"
+        "  <Actions Context=\"Author\">\n    <Exec>\n      <Command>${xml_text("${t.root}\\System32\\conhost.exe")}</Command>\n      <Arguments>${xml_text(line)}</Arguments>\n      <WorkingDirectory>${xml_text(home)}</WorkingDirectory>\n    </Exec>\n  </Actions>"
+        "</Task>\n"
+    ], "\n")
+}
+
+/// The T3 home in a task's arguments, whoever wrote it.
+fn task_base(xml: str) -> Option<str> {
+    let args = between(xml, "<Arguments>", "</Arguments>") ?? return .None
+    // The Task Scheduler may give quotes back in either spelling.
+    .Some(from_task_word(between(std.text.replace(args, "&quot;", "\""), " \"--base-dir\" \"", "\"") ?? return .None))
+}
+
+/// Whether the whole task is switched off, not one of its triggers.
+fn task_is_off(xml: str) -> bool { (between(xml, "<Settings>", "</Settings>") ?? "").contains("<Enabled>false</Enabled>") }
+
+/// `schtasks` takes a file without a declaration only as UTF-16 with its mark for being right.
+fn task_bytes(xml: str) -> Vec<u8> {
+    let out: Vec<u8> = [0xFF, 0xFE]
+    for unit in std.utf16.utf8_to_utf16(xml) { out.push((unit & 0xFF).to_u8()); out.push((unit >> 8).to_u8()) }
+    out
+}
+
+/// The text of a task file, which older versions wrote as UTF-8.
+fn task_text(bytes: [u8]) -> str {
+    if bytes.len() < 2 || bytes[0] != 0xFF || bytes[1] != 0xFE { return std.text.from_utf8_lossy(bytes) }
+    let units: Vec<u16> = []
+    for i in 1..bytes.len() / 2 { units.push(bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8)) }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// What the Task Scheduler has under the task's name.
+enum Registered {
+    Nothing
+    Found { xml: str }
+    /// It did not say, so something may be there.
+    Unclear
+}
+
+fn Host.registered(_h: Host, t: Task) -> Registered needs { TaskHost } {
+    let task: Vec<str> = ["/Query", "/TN", t.name.clone(), "/XML"]
+    if TaskHost.schtasks(task, 10) is .Some(a) && a.code == 0 { return Registered.Found { xml: a.text.clone() } }
+    // 0x80070002: no such task. Without `/HRESULT` every failure looks the same.
+    if TaskHost.schtasks(["/Query", "/TN", t.name.clone(), "/HRESULT"], 10) is .Some(a) && a.code == 2 { return .Nothing }
+    .Unclear
+}
+
+/// Whether a T3 home is this one, however the two are spelled.
+fn Host.is_own_home(h: Host, base: str) -> bool needs { std.sys.Fs } {
+    t3.platform.is_same_path(t3.platform.normalize(base), h.base) || t3.platform.is_same_path(std.sys.Fs.resolve(base) ?? base.clone(), std.sys.Fs.resolve(h.base) ?? h.base.clone())
+}
+
+/// Whether this build made the task, for this home.
+fn Host.owns(h: Host, xml: str) -> bool needs { std.sys.Fs } {
+    let id = marked_home(xml) ?? return false
+    id == home_id(h.base) || (task_base(xml) is .Some(base) && h.is_own_home(base))
+}
+
+fn Host.task_status(h: Host, t: Task, version: Option<str>) -> ServiceStatus needs { TaskHost, std.sys.Fs } {
+    let file = h.unit_text()
+    let there = h.registered(t)
+    if there is .Unclear { return ServiceStatus { installed: file is .Some(_), unclear: true } }
+    let xml: Option<str> = match there { .Found { xml } => .Some(xml.clone()), _ => .None }
+    if file is .None && xml is .None { return ServiceStatus {} }
+    let text = (file ?? "").clone()
+    // The registered task is what runs, so that one must be ours. A file beside it that can be read and
+    // is not ours means that another program is at work here; a broken one is only repaired.
+    let strange_task = xml is .Some(x) && marked_home(x) is .None
+    let strange_file = file is .Some(_) && marked_home(text) is .None && (task_base(text) is .Some(_) || xml is .None)
+    let foreign = strange_task || strange_file
+    let misses = xml is .Some(x) && !h.owns(x)
+    let source = text.clone()
+    if (misses || (marked_home(text) is .None && !strange_file)) && xml is .Some(x) { source = x.clone() }
+    let base = task_base(source)
+    let mine = if foreign { base is .Some(b) && h.is_own_home(b) } else { h.owns(source) }
+    let other: Option<str> = if mine { .None } else if foreign { base.clone() } else { .Some((base ?? "another T3 home").clone()) }
+    let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
+    let active: Option<str> = if other is .None { active_version(state) } else { .None }
+    let problems: Vec<str> = []
+    if !(xml is .Some(x) && !task_is_off(x)) { problems.push("service-disabled") }
+    if !TaskHost.is_locked(t3.platform.join(t3.platform.join(base ?? h.base.clone(), "runtime"), LAUNCHER_LOCK)) { problems.push("service-stopped") }
+    if std.sys.Fs.exists(h.runtime(".restart-pending")) ?? false { problems.push("restart-pending") }
+    let current = false
+    if !foreign && mine && problems.is_empty() && version is .Some(v) {
+        let usual = match task_base(text) { .Some(b) => std.text.replace(std.text.replace(text, xml_text(b), xml_text(h.base)), task_title(b), task_title(h.base)), .None => text.clone() }
+        current = usual == h.render(h.plan(v, text)) && active == .Some(v.clone()) && is_complete(h.base, v)
+    }
+    ServiceStatus { installed: true, foreign, current, version: active, other_base: other, problems }
+}
+
+enum TaskStep { SwitchOff, SwitchOn, Stop, Register, Run, Delete }
+
+fn Task.step(_t: Task, what: str, move step: TaskStep) -> Step { Step { what: what.clone(), program: "", args: [], task: .Some(step) } }
+
+fn Task.stop_steps(t: Task) -> Vec<Step> {
+    // First, or the trigger of every minute starts it again.
+    [t.step("disabling the scheduled task", .SwitchOff), t.step("stopping the installed service", .Stop)]
+}
+
+fn Host.run_task(h: Host, t: Task, step: TaskStep, what: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { Failed } {
+    match step {
+        .SwitchOff => { let _ = h.change_task(t, what, "/Change", ["/DISABLE"])? }
+        .SwitchOn => if !h.change_task(t, what, "/Change", ["/ENABLE"])? { h.register(t, what)? }
+        .Stop => h.stop_launcher(t, what)?
+        .Register => h.register(t, what)?
+        .Run => {
+            if !h.change_task(t, what, "/Run", [])? { fail Failed { message: "Background setup failed while $what: the scheduled task ${t.name} is gone." } }
+            // It answers before the launcher is up. How that went is for `t3 service status` to say.
+            for _ in 0..100 { if TaskHost.is_locked(h.runtime(LAUNCHER_LOCK)) { break }; TaskHost.pause(100) }
+        }
+        .Delete => { let _ = h.change_task(t, what, "/Delete", ["/F"])? }
+    }
+}
+
+/// Fails unless a task under this name is ours or missing. The answer is whether it is there.
+fn Host.check_owner(h: Host, t: Task, what: str) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
+    match h.registered(t) {
+        .Nothing => false
+        .Found { xml } => if h.owns(xml) { true } else { fail Failed { message: "Stopped while $what: the scheduled task ${t.name} now belongs to another T3 Code. It was not changed." } }
+        .Unclear => fail Failed { message: "Stopped while $what: ${unclear_text(t)}" }
+    }
+}
+
+fn unclear_text(t: Task) -> str { "The Task Scheduler does not say whether a T3 Code service is set up here. See `schtasks /Query /TN \"${t.name}\"`, then retry." }
+
+/// One command that changes the task, or false when it is not registered.
+fn Host.change_task(h: Host, t: Task, what: str, verb: str, flags: Vec<str>) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
+    if !h.check_owner(t, what)? { return false }
+    let args: Vec<str> = [verb.clone(), "/TN", t.name.clone()]
+    for f in flags { args.push(f.clone()) }
+    let said = TaskHost.schtasks(args, STEP_SECONDS)
+    if said is .Some(a) && a.code == 0 { return true }
+    fail Failed { message: task_failure(what, said) }
+}
+
+/// Puts the file in the Task Scheduler's hands, which also switches the task on.
+fn Host.register(h: Host, t: Task, what: str) needs { TaskHost, std.sys.Fs } fails { Failed } {
+    let _ = h.check_owner(t, what)?
+    let said = TaskHost.schtasks(["/Create", "/XML", h.unit_path.clone(), "/TN", t.name.clone(), "/F"], STEP_SECONDS)
+    if !(said is .Some(a) && a.code == 0) { fail Failed { message: task_failure(what, said) } }
+}
+
+fn task_failure(what: str, said: Option<Answer>) -> str {
+    let code = match said { .Some(a) => " (exit code ${a.code})", .None => "" }
+    "Background setup failed while $what$code."
+}
+
+/// Tells the launcher what to do. It looks four times a second.
+fn Host.request(h: Host, wish: str) needs { std.sys.Fs, std.sys.Random } fails { Failed } {
+    t3.config.write_atomic(h.runtime(REQUEST_FILE), wish) catch { _ => fail Failed { message: "Cannot write ${h.runtime(REQUEST_FILE)}." } }
+}
+
+/// Whether the launcher lets go of its lock in so many tenths of a second. It is asked again each
+/// second, as one that is only starting throws an old request away.
+fn Host.wait_gone(h: Host, lock: str, tenths: u64, asks: bool) -> bool needs { TaskHost, std.sys.Fs, std.sys.Random } {
+    for i in 0..tenths {
+        if !TaskHost.is_locked(lock) { return true }
+        if asks && i % 10 == 0 { let _ = try h.request("stop") }
+        TaskHost.pause(100)
+    }
+    !TaskHost.is_locked(lock)
+}
+
+/// Stops the launcher and waits until it is gone. It is asked first, so that the server can finish.
+/// Ending the task, as the original does, kills only its console host, which ours notices as well.
+fn Host.stop_launcher(h: Host, t: Task, what: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { Failed } {
+    let lock = h.runtime(LAUNCHER_LOCK)
+    let gone = h.wait_gone(lock, 250, true)
+    // Also when it left by itself: Windows starts no task anew that it still counts as running.
+    if h.check_owner(t, what)? {
+        let ended = TaskHost.schtasks(["/End", "/TN", t.name.clone()], STEP_SECONDS)
+        if !gone && ended is .Some(a) && a.code == 0 { gone = h.wait_gone(lock, 250, false) }
+    }
+    if !gone {
+        // Out of reach for `/End`: its task was deleted or registered anew while it ran.
+        for host in TaskHost.console_hosts() { if h.runs_ours(host.command) { let _ = TaskHost.end(host) } }
+        gone = h.wait_gone(lock, STOP_SECONDS * 10 - 500, true)
+    }
+    let _ = try std.sys.Fs.remove(h.runtime(REQUEST_FILE))
+    if !gone { fail Failed { message: "Background setup failed while $what: it still runs after $STOP_SECONDS seconds." } }
+}
+
+/// Whether a console host's command line is the one of our task: a build of ours in this very home.
+fn Host.runs_ours(h: Host, command: str) -> bool {
+    let program = between(command, "--headless \"", "\" ") ?? return false
+    t3.platform.lies_in(program, versions_dir(h.base)) && program.contains(BUILD_MARK) && std.text.lower("$command ").contains("\" ${std.text.lower(launcher_words(h.base))} ")
+}
+
+/// The task a launcher runs in, from the file that its arguments name.
+fn task_of_unit(unit: str) -> Option<str> needs { std.sys.Env } {
+    if unit.starts_with(CHECK_PREFIX) && unit.ends_with(".xml") { return .Some(unit[0u64..unit.len() - 4].clone()) }
+    if unit != TASK_FILE { return .None }
+    .Some("t3code-${nonblank(std.sys.Env.var("USERDOMAIN")) ?? return .None}-${nonblank(std.sys.Env.var("USERNAME")) ?? return .None}")
+}
+
+/// Ends the task this launcher runs in, when that is still the one registered. Something it left behind
+/// could otherwise keep the console host, and Windows would not start the service again.
+fn end_own_task(name: str, base: str) needs { TaskHost } {
+    if TaskHost.schtasks(["/Query", "/TN", name.clone(), "/XML"], 10) is .Some(a) && a.code == 0 && marked_home(a.text) == .Some(home_id(base)) {
+        let _ = TaskHost.schtasks(["/End", "/TN", name.clone()], STEP_SECONDS)
+    }
+}

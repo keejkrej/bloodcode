@@ -19,7 +19,7 @@ const [one, two] = ["1".repeat(40), "2".repeat(40)];
 const said = (id, login, body) => ({ __typename: "IssueComment", id, author: { __typename: "User", login }, body, createdAt: new Date().toISOString(), lastEditedAt: null, url: `https://github.com/acme/app/pull/5#${id}`, isMinimized: false });
 fs.writeFileSync(stateFile, JSON.stringify({
   fail: null, repositories: { "acme/app": { viewerPermission: "WRITE", mergeCommitAllowed: true } }, subjects: {},
-  pulls: [5, 6, 7, 8].map((n) => aPull(n, { headRefOid: one, headRefName: `branch-${n}`, commits: rollup([["unit", 11], ["lint", 12, "SUCCESS"]]), comments: n === 5 ? [said("old", "ann", "Said before")] : [] })),
+  pulls: [5, 6, 7, 8, 9].map((n) => aPull(n, { headRefOid: one, headRefName: `branch-${n}`, commits: rollup([["unit", 11], ["lint", 12, "SUCCESS"]]), comments: n === 5 ? [said("old", "ann", "Said before")] : [] })),
 }));
 const edit = (number, more) => change((s) => Object.assign(s.pulls.find((p) => p.number === number), typeof more === "function" ? more(s.pulls.find((p) => p.number === number)) : more));
 
@@ -45,18 +45,26 @@ const say = (threadId, text) => ok({ type: "message.dispatch", commandId: id(), 
 const reload = (number) => server.call("pullRequests.invalidate", { reference: { projectId: "p", ...about(number) } });
 const noted = (threadId, number) => until(() => link(threadId, number)?.watch?.headSha, 8000);
 
-await Promise.all(["news", "merger", "stopped", "pusher"].map(thread));
-await Promise.all([watch("news", 5), watch("news", 6), watch("merger", 6), watch("stopped", 7), watch("pusher", 8)]);
-await Promise.all([noted("news", 5), noted("news", 6), noted("merger", 6), noted("stopped", 7), noted("pusher", 8)]);
+await Promise.all(["news", "merger", "stopped", "pusher", "loser"].map(thread));
+await Promise.all([watch("news", 5), watch("news", 6), watch("merger", 6), watch("stopped", 7), watch("pusher", 8), watch("loser", 9)]);
+await Promise.all([noted("news", 5), noted("news", 6), noted("merger", 6), noted("stopped", 7), noted("pusher", 8), noted("loser", 9)]);
 await pause(1500);
-check("what was there before the watch is noted, not told", ["news", "merger", "stopped", "pusher"].every((t) => wakes(t).length === 0) && link("news", 5).watch.checksPending === true, link("news", 5));
+check("what was there before the watch is noted, not told", ["news", "merger", "stopped", "pusher", "loser"].every((t) => wakes(t).length === 0) && link("news", 5).watch.checksPending === true, link("news", 5));
 
 // Failed checks and a remark, seen by the regular look at running checks.
 const started = Date.now();
 edit(5, { commits: rollup([["unit", 11, "FAILURE"], ["lint", 12, "SUCCESS"]]) });
 edit(8, { commits: rollup([["unit", 11, "SUCCESS"], ["lint", 12, "SUCCESS"]]) });
 
-// Meanwhile: a thread whose agent merges, one that is stopped, and one that pushes.
+// Meanwhile: a thread whose agent merges, one whose agent is too late to merge, one that is stopped,
+// and one that pushes.
+await say("loser", "fail: gh pr merge 9 --squash");
+await until(() => last("loser")?.status === "running", 8000);
+await pause(700);
+edit(9, { state: "MERGED", mergedAt: "2026-01-04T00:00:00Z", closedAt: "2026-01-04T00:00:00Z", mergeCommit: { oid: "abcdef0123" }, mergedBy: { __typename: "User", login: "bob" } });
+await reload(9);
+await pause(1300);
+check("while an agent's own merge runs, its thread is not told of a merge", last("loser").status === "running" && link("loser", 9).watch && wakes("loser").length === 0, wakes("loser"));
 await say("stopped", "wait");
 await until(() => last("stopped")?.status === "running", 8000);
 await ok({ type: "run.interrupt", commandId: id(), threadId: "stopped", runId: last("stopped").id, holdQueue: true });
@@ -66,6 +74,8 @@ edit(6, { state: "MERGED", mergedAt: "2026-01-04T00:00:00Z", closedAt: "2026-01-
 await say("merger", "run: gh pr merge 6 --squash");
 const goodbye = await until(() => wakes("news")[0], 8000);
 check("a merge is told, and ends the watch", goodbye?.text === "Pull request #6 (https://github.com/acme/app/pull/6) was merged into main by ann as abcdef0, so T3 Code stopped watching it." && goodbye.notification.outcome === "completed" && !link("news", 6).watch, goodbye);
+const late = await until(() => wakes("loser")[0], 8000);
+check("once its merge has failed, it is told who was first", late?.text.includes("#9 (https://github.com/acme/app/pull/9) was merged into main by bob") && !link("loser", 9).watch, late);
 check("but not to the agent that merged it", await until(() => !link("merger", 6).watch, 5000) && wakes("merger").length === 0, wakes("merger"));
 
 const failed = await until(() => wakes("news")[1], 40000);

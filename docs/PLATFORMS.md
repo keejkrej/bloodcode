@@ -6,7 +6,7 @@ State on 2026-12-24. The server is developed on macOS (arm64).
 | --- | --- |
 | Linux arm64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 24.04 (kernel 7.0, 4 KB pages): all tests and `check.sh` pass. Not tried: real systemd, real providers, 64 KB pages. |
 | Linux x64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 26.04.1 (kernel 7.0.0-48, glibc 2.43), a desktop in use: see below. Not tried: real systemd, other distributions. |
-| Windows x64 | Builds from a Mac and on Windows. Run on one Windows 11 machine. No background service yet. |
+| Windows x64 | Builds from a Mac and on Windows. Run on one Windows 11 machine, but not its background service. |
 
 ## What was run on Linux x64
 

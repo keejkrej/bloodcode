@@ -105,6 +105,8 @@ pub struct NameAsk {
     /// The title that a new one shall replace. `message` is then what was said in the whole thread.
     pub previous: Option<str> = .None
     pub fork: Option<ForkSource> = .None
+    /// Set when the agent may read `cwd`, which then holds content under review: the project's own folder.
+    pub reads: Option<str> = .None
 }
 
 /// The thread a fork came from, and what was said there before the fork.
@@ -167,7 +169,7 @@ fn project_settings(home: str, project: str) -> std.json.Value needs { std.sys.F
     let all = t3.provider.js.parse((try std.sys.Fs.read_text(wire.Paths.under(home).settings)).ok() ?? "") ?? .Null
     let own = t3.provider.js.sub(t3.provider.js.sub(all, "projectSettingsOverrides"), project)
     let o = t3.provider.js.Obj.new()
-    for key in ["textGenerationModelSelection", "sourceControlWriterModelSelection", "sourceControlWritingStyle", "threadTitleInstructions", "branchNamingMode", "branchNamePrefix", "branchNameInstructions"] {
+    for key in ["textGenerationModelSelection", "sourceControlWriterModelSelection", "sourceControlWritingStyle", "threadTitleInstructions", "branchNamingMode", "branchNamePrefix", "branchNameInstructions", "reviewGuideModelSelection", "reviewGuideInstructions"] {
         o.raw(key, if own.get_view(key) is .Some(x) { x.encode() } else { t3.provider.js.raw(all, key, "null") })
     }
     t3.provider.js.parse(o.done()) ?? .Null
@@ -218,12 +220,16 @@ fn listed_model(i: Instance, w: Writer, statuses: str) -> str {
 fn Namer.ask(n: Namer, operation: str, a: NameAsk, wanted: Writer, prompt: str, schema: str, seconds: u64, stop: || -> bool) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
     let until = std.sys.Clock.now() + seconds * 1_000_000_000
     let no = NoName { operation: operation.clone(), detail: "" }
-    let (i, w) = usable_writer(wanted, load_instances(n.home, n.around.user_home), n.statuses)
+    let instances = load_instances(n.home, n.around.user_home)
+    if a.reads is .Some(_) && instances.any({ i => i.id == wanted.instance && i.enabled }) && usable_writer(wanted, instances, n.statuses) is .None {
+        fail no.because("Review guides need a coding agent that can read the checkout. None is ready. Pick Codex or Claude as the review guide model in Settings → Source control & issues.")
+    }
+    let (i, w) = usable_writer(wanted, instances, n.statuses)
         ?? fail no.because("No text generation provider is available. Enable a provider that can generate text in Settings → Providers.")
     let program = find_binary(i.binary, n.around.path) ?? fail no.because("`${i.binary}` is required but not available on PATH.")
     let env = instance_env(i, n.around, n.home)
     if i.driver == "codex" { ask_codex(n.home, program, env, i, a, w, prompt, schema, images_of(n.home, a.attachments), || stop() || std.sys.Clock.now() >= until, no)? }
-    else { ask_claude(n.home, program, env, a, w, prompt, schema, images_of(n.home, a.attachments), || stop() || std.sys.Clock.now() >= until, no)? }
+    else { ask_claude(n.home, n.around.user_home, program, env, i, a, w, prompt, schema, images_of(n.home, a.attachments), || stop() || std.sys.Clock.now() >= until, no)? }
 }
 
 fn NoName.because(e: NoName, detail: str) -> NoName { NoName { operation: e.operation.clone(), detail: detail.clone() } }
@@ -312,7 +318,7 @@ fn codex_exec_args(launch: Vec<str>, servers: Vec<str>, w: Writer, operation: st
     // A table among the user's own arguments replaces ours and could turn servers back on.
     if !servers.is_empty() && own.any({ a => a.contains("mcp_servers") }) { out.push("--config"); out.push(table.clone()) }
     for a in flags { out.push(a.clone()) }
-    for a in ["--ephemeral", "--thread-source", match operation { "generateThreadTitle" => "thread_title", "generateCommitMessage" => "commit_message", "generatePrContent" => "pr_content", _ => "branch_name" }, "--skip-git-repo-check", "-s", "read-only", "--model"] { out.push(a.clone()) }
+    for a in ["--ephemeral", "--thread-source", match operation { "generateThreadTitle" => "thread_title", "generateCommitMessage" => "commit_message", "generatePrContent" => "pr_content", "generateReviewGuide" => "review_guide", _ => "branch_name" }, "--skip-git-repo-check", "-s", "read-only", "--model"] { out.push(a.clone()) }
     out.push(w.model.clone())
     let effort = option(w.options, "reasoningEffort") ?? "low"
     for c in ["model_reasoning_effort=${t3.provider.js.q(effort)}", "features.codex_hooks=false", "features.hooks=false"] { out.push("--config"); out.push(c.clone()) }
@@ -357,36 +363,85 @@ fn reason_in(first: str, second: str, code: i64) -> str {
     if text.is_empty() { "exit code $code" } else if text.len() > 2000 { cut_to(text, 2000) } else { text }
 }
 
-fn claude_print_args(w: Writer, schema: str, stream: bool, managed: bool) -> Vec<str> {
-    let out: Vec<str> = ["-p"]
-    for a in if stream { ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].to_vec() } else { ["--output-format", "json"].to_vec() } { out.push(a.clone()) }
-    for a in ["--json-schema", schema.clone(), "--model", w.model.clone()] { out.push(a.clone()) }
-    let effort = option(w.options, "effort") ?? ""
-    let ultra = effort == "ultracode" || option(w.options, "ultracode") == .Some("true")
-    if ultra { effort = "xhigh" }
-    if !effort.is_empty() && effort != "ultrathink" { out.push("--effort"); out.push(effort) }
+/// What an agent that reads a checkout may call. Every other call is refused, also those of a shell.
+const READ_TOOLS: [str; 6] = ["--tools", "Read,Grep,Glob,Bash", "--allowedTools", "Read,Grep,Glob,Bash(git diff:*),Bash(git log:*),Bash(git show:*)", "--disallowedTools", "Bash(git * --output*),Bash(git * -o *)"]
+
+/// `b` over `a`, member by member.
+fn merged_settings(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    if !b.is_object() { return a.clone() }
+    if !a.is_object() { return b.clone() }
+    let o = t3.provider.js.Obj.new()
+    for k in t3.provider.js.keys(a) { if b.get_view(k) is .None { o.raw(k, t3.provider.js.raw(a, k, "null")) } }
+    for k in t3.provider.js.keys(b) {
+        let (old, new) = (t3.provider.js.sub(a, k), t3.provider.js.sub(b, k))
+        o.raw(k, if old.is_object() && new.is_object() { merged_settings(old, new).encode() } else { t3.provider.js.raw(b, k, "null") })
+    }
+    t3.provider.js.parse(o.done()) ?? .Null
+}
+
+/// The user's settings for an agent that reads a checkout. Of what they permit, only what they
+/// forbid stays: the rest could allow more than such an agent may do.
+fn reading_settings(user: std.json.Value, launch: std.json.Value) -> std.json.Value {
+    let all = merged_settings(user, launch)
+    let deny: Vec<str> = []
+    for source in [user.clone(), launch.clone()] { for rule in t3.provider.js.list(t3.provider.js.sub(source, "permissions"), "deny") { let text = rule.encode(); if !deny.contains(text) { deny.push(text) } } }
+    let o = t3.provider.js.Obj.new()
+    for k in t3.provider.js.keys(all) { if k != "permissions" { o.raw(k, t3.provider.js.raw(all, k, "null")) } }
+    if !deny.is_empty() { o.raw("permissions", "{\"deny\":${t3.provider.js.array(deny)}}") }
+    t3.provider.js.parse(o.done()) ?? .Null
+}
+
+/// The settings for one question: `base`, without hooks, and with what the model's options say.
+fn print_settings(w: Writer, base: std.json.Value) -> str {
     let s = t3.provider.js.Obj.new()
     s.flag("disableAllHooks", true)
-    if option(w.options, "thinking") is .Some(t) { s.flag("alwaysThinkingEnabled", t == "true") }
-    if option(w.options, "fastMode") == .Some("true") { s.flag("fastMode", true) }
-    if ultra { s.flag("ultracode", true) }
-    for a in ["--settings", s.done(), "--tools", "", "--disable-slash-commands", "--no-session-persistence"] { out.push(a.clone()) }
+    let choice = claude_choice(w.model, w.options)
+    if choice.thinking is .Some(t) { s.flag("alwaysThinkingEnabled", t) }
+    if choice.fast == .Some(true) { s.flag("fastMode", true) }
+    if choice.ultracode is .Some(u) { s.flag("ultracode", u) }
+    merged_settings(base, t3.provider.js.parse(s.done()) ?? .Null).encode()
+}
+
+/// `settings` is JSON or the path of a file with it.
+fn claude_print_args(w: Writer, schema: str, settings: str, stream: bool, reads: bool, managed: bool) -> Vec<str> {
+    let choice = claude_choice(w.model, w.options)
+    let out: Vec<str> = ["-p"]
+    for a in if stream { ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"].to_vec() } else { ["--output-format", "json"].to_vec() } { out.push(a.clone()) }
+    for a in ["--json-schema", schema.clone(), "--model", choice.model ?? w.model] { out.push(a.clone()) }
+    if !choice.effort.is_empty() { out.push("--effort"); out.push(choice.effort) }
+    out.push("--settings")
+    out.push(settings.clone())
+    if reads { for a in READ_TOOLS { out.push(a.clone()) } } else { out.push("--tools"); out.push("") }
+    if reads { out.push("--setting-sources"); out.push("") }
+    for a in ["--disable-slash-commands", "--no-session-persistence"] { out.push(a.clone()) }
     // Claude Code refuses this flag where an administrator manages its servers.
     if !managed { out.push("--strict-mcp-config") }
     for a in ["--permission-mode", "dontAsk"] { out.push(a.clone()) }
     out
 }
 
-fn ask_claude(home: str, program: str, env: Vec<str>, a: NameAsk, w: Writer, prompt: str, schema: str, images: Vec<str>, over: || -> bool, no: NoName) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs } fails { NoName } {
+fn ask_claude(home: str, user_home: str, program: str, env: Vec<str>, i: Instance, a: NameAsk, w: Writer, prompt: str, schema: str, images: Vec<str>, over: || -> bool, no: NoName) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } fails { NoName } {
     // Claude Code keeps an entry for every folder it ever ran in, so titles share one.
     let cwd = if no.operation == "generateThreadTitle" { t3.platform.join(wire.Paths.under(home).base_dir, "caches/claude-title") } else { a.cwd.clone() }
     if no.operation == "generateThreadTitle" && (try std.sys.Fs.make_dir_all(cwd)).is_err() { fail no.because("Failed to create title directory") }
     let managed = (try std.sys.Fs.exists(t3.platform.join(t3.provider.skills.managed_folder(), "managed-mcp.json"))).ok() ?? false
+    let own = t3.provider.skills.Place { user_home: user_home.clone(), cwd: t3.vcs.own(a.reads ?? a.cwd), env: env.clone(), launch_args: i.launch_args.clone() }
+    let launch = t3.provider.skills.launch_settings(own)
+    if t3.provider.skills.has_launch_settings(own) && !launch.is_object() { fail no.because("Claude could not read the --settings launch argument as a JSON object. Fix it in the Claude launch arguments, then send the message again.") }
+    let settings = print_settings(w, if a.reads is .Some(_) { reading_settings(t3.provider.skills.user_settings(own), launch) } else { launch.clone() })
+    let place = "${t3.platform.join(home, "caches")}/ask-${t3.config.uuid()}"
+    defer { let _ = try std.sys.Fs.remove_tree(place) }
+    if a.reads is .Some(_) {
+        // The user's settings can hold sign-ins, which must not show in the list of processes.
+        let made: Option<()> = try { std.sys.Fs.make_dir_all(t3.platform.join(home, "caches"))?; std.sys.Fs.create_dir_mode(place, 0o700)?; std.sys.Fs.write_atomic("$place/settings.json", std.bytes.of_str(settings))? }
+        if made is .None { fail no.because("Failed to write Claude CLI settings") }
+        settings = "$place/settings.json"
+    }
     let blocks = image_blocks(images)
     loop {
         let stream = !blocks.is_empty()
         let input = if stream { "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":${t3.provider.js.q(prompt)}},${std.text.join(blocks, ",")}]}}\n" } else { prompt.clone() }
-        let said = converse_once(program, claude_print_args(w, schema, stream, managed), env, cwd, input, || over()) ?? fail no.because("Failed to spawn Claude CLI process")
+        let said = converse_once(program, claude_print_args(w, schema, settings, stream, a.reads is .Some(_), managed), env, cwd, input, || over()) ?? fail no.because("Failed to spawn Claude CLI process")
         let code = said.code ?? fail no.because("Claude CLI request timed out.")
         let last = claude_print_result(said.out)
         if code == 0 {

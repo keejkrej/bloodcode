@@ -72,7 +72,7 @@ Each of these is refused with a message or an error, except where noted.
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
-- `service protect` on Linux, and a service on Windows (`docs/WINDOWS.md` lists what else is missing there). Updating a service from a client.
+- `service protect` on Linux (`docs/WINDOWS.md` lists what is missing on Windows, where the service has not run yet). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
 - New credentials other than those of provider instances and MCP servers are refused.
 - Migrations of settings from old versions, and client addresses in the session list when listening beyond loopback.

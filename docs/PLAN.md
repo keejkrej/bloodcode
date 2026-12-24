@@ -30,8 +30,7 @@ against the other side's assumptions.
 | Area | Change |
 | --- | --- |
 | B1 | Managed policies, with the new keys `mcpGateway` and `remote`: a server with a policy refuses to start, on Windows also for one in the registry. Stays so until somebody needs policies |
-| B2 | ~~Cleanup for `deleteOldToolCalls`, `continuation` with `resumeRunId`, `thread.background-work.settle`, `approvalBatch`, restart notes that name their run~~ |
-| B3 | The Claude and Codex adapter changes; a session is opened again when its program was replaced; a rewind puts the Git index back; worktrees pruned by path and branch; `reportedPreMergeFailures` |
+| B2 | Calling `Git.restore_worktree` and `Git.forget_worktree` when a thread's worktree is gone |
 | B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
 
 Strike a line when it is done. Do not claim a capability before the server does what it promises.
