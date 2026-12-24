@@ -25,6 +25,9 @@ for (const [name, args, home] of [
   check("service refuses a linked " + name + " before writing", !!await until(() => child.exitCode === 1)
     && child.said.includes("Choose a separate Bloodcode home") && fs.readdirSync(other).length === 0);
 }
+const outside = start(binary, ["__service-launcher", "--log-file", path.join(other, "service.log")], env);
+check("service rejects logs outside its home", !!await until(() => outside.exitCode === 1)
+  && outside.said.includes("service log must stay") && fs.readdirSync(other).length === 0);
 const sentinel = randomBytes(32).toString("hex");
 fs.writeFileSync(path.join(base, "service.env"), [
   "BLOODCODE_HOST=127.0.0.1", "BLOODCODE_PORT=0", "BLOODCODE_HOME=" + other, "CHECK_PRIVATE=" + sentinel, "",

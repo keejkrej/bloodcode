@@ -4,26 +4,22 @@ import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Insets;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.Typeface;
-import android.net.ConnectivityManager;
-import android.net.Network;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
-import android.view.Choreographer;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.VelocityTracker;
@@ -43,13 +39,8 @@ import android.widget.OverScroller;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
-import java.util.TimeZone;
-import java.util.TreeMap;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -60,31 +51,23 @@ public final class MainActivity extends Activity implements Painter.Listener {
     private static final byte[] NONE = {};
 
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final ExecutorService net = Executors.newCachedThreadPool();
+    private static final int ALERTS = 1, PICTURE = 2;
+    private Phone phone;
     private final Map<String, EditText> fields = new HashMap<>();
     private long app;
     private Board board;
     private FrameLayout root;
-    private Vault vault;
-    private SharedPreferences prefs;
-    private ConnectivityManager networks;
-    private boolean shown, waiting, dark = true;
+    private boolean dark = true;
     private float px = 1;
     private int draftHeight = -1;
-    private Link link;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
-        Painter.load(getAssets());
-        Painter.listener = this;
-        vault = new Vault(this);
-        prefs = getSharedPreferences("app", MODE_PRIVATE);
-        long now = System.currentTimeMillis();
-        app = Native.open(utf8(prefs.getString("saved", "{}")), TimeZone.getDefault().getOffset(now) / 60000, now);
+        phone = (Phone) getApplication();
         board = new Board(this);
         root = new FrameLayout(this);
         root.addView(board, new FrameLayout.LayoutParams(-1, -1));
-        for (String name : new String[] {"search", "draft", "link", "code"}) addField(name);
+        for (String name : new String[] {"search", "draft"}) addField(name);
         setContentView(root);
         if (Build.VERSION.SDK_INT >= 30) getWindow().setDecorFitsSystemWindows(false);
         else root.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
@@ -94,81 +77,98 @@ public final class MainActivity extends Activity implements Painter.Listener {
         getWindow().getAttributes().layoutInDisplayCutoutMode = Build.VERSION.SDK_INT >= 30 ? WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS : WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         root.setOnApplyWindowInsetsListener((v, insets) -> { measureScreen(); return insets; });
         root.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> { if (r - l != or - ol || b - t != ob - ot) measureScreen(); });
-        networks = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+        if (Build.VERSION.SDK_INT >= 33)
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+        receive(getIntent());
     }
 
-    private final ConnectivityManager.NetworkCallback onNetwork = new ConnectivityManager.NetworkCallback() {
-        @Override public void onAvailable(Network n) { main.post(() -> tell(Native.TRY_NOW, 0, NONE, NONE)); }
-    };
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        receive(intent);
+    }
+
+    private void receive(Intent intent) {
+        // Never keep a redirect in the activity's reusable intent.
+        setIntent(new Intent(this, MainActivity.class));
+        if (intent == null) return;
+        if (Intent.ACTION_VIEW.equals(intent.getAction())) phone.redirect(intent.getDataString());
+        else if (Alerts.OPEN.equals(intent.getAction())) phone.openAlert(intent.getDataString());
+    }
 
     @Override protected void onStart() {
         super.onStart();
-        shown = true;
-        networks.registerDefaultNetworkCallback(onNetwork);
-        tell(Native.TRY_NOW, 0, NONE, NONE);
+        Painter.listener = this;
+        phone.show(this);
+    }
+
+    void bind(long handle) {
+        app = handle;
+        measureScreen();
     }
 
     @Override protected void onStop() {
-        shown = false;
-        networks.unregisterNetworkCallback(onNetwork);
+        phone.hide(this);
+        if (Painter.listener == this) Painter.listener = null;
+        app = 0;
         super.onStop();
     }
 
     @Override protected void onDestroy() {
-        if (link != null) link.close();
         main.removeCallbacksAndMessages(null);
-        Painter.listener = null;
-        Native.close(app);
-        app = 0;
-        net.shutdown();
         super.onDestroy();
+    }
+
+    boolean browse(String page) {
+        // Resolve the system's browser role, away from the app and its credentials.
+        Intent open = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER);
+        open.setAction(Intent.ACTION_VIEW);
+        open.setData(Uri.parse(page));
+        open.addCategory(Intent.CATEGORY_BROWSABLE);
+        open.addFlags(Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS);
+        try { startActivity(open); return true; }
+        catch (android.content.ActivityNotFoundException | SecurityException e) { return false; }
+    }
+
+    void askAlerts() {
+        if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, ALERTS);
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] names, int[] grants) {
+        super.onRequestPermissionsResult(request, names, grants);
+        if (request == ALERTS) phone.permission(grants.length == 1 && grants[0] == PackageManager.PERMISSION_GRANTED);
+    }
+
+    boolean pick(Intent intent) {
+        try { startActivityForResult(intent, PICTURE); return true; }
+        catch (android.content.ActivityNotFoundException | SecurityException e) { return false; }
+    }
+
+    @Override protected void onActivityResult(int request, int result, Intent data) {
+        super.onActivityResult(request, result, data);
+        if (request == PICTURE) phone.picked(result == RESULT_OK, data == null ? null : data.getData());
     }
 
     @Override public void onConfigurationChanged(Configuration c) { super.onConfigurationChanged(c); measureScreen(); }
 
+    // Legacy dispatch for API 28–32. On newer systems onCreate registers the native
+    // OnBackInvokedDispatcher, including for gesture navigation.
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @SuppressWarnings("deprecation")
-    @Override public void onBackPressed() { if (tell(Native.BACK, 0, NONE, NONE) == 0) moveTaskToBack(true); }
+    @Override public void onBackPressed() { back(); }
+    private void back() { if (tell(Native.BACK, 0, NONE, NONE) == 0) moveTaskToBack(true); }
 
     static byte[] utf8(String s) { return s.getBytes(StandardCharsets.UTF_8); }
 
-    // ---- time and frames
+    private int tell(int what, long n, byte[] a, byte[] b) { return app == 0 ? 0 : phone.tell(what, n, a, b); }
+    private void kick() { if (app != 0) phone.kick(); }
 
-    private int tell(int what, long n, byte[] a, byte[] b) {
-        if (app == 0) return 0;
-        int r = Native.tell(app, what, n, a, b, System.nanoTime());
-        kick();
-        return r;
+    boolean beforeFrame() {
+        if (app == 0 || px <= 0 || root.getWidth() == 0) return false;
+        board.fling();
+        return true;
     }
 
-    /** Lets the app work in the next frame, or at once while nothing is shown. */
-    private void kick() {
-        if (waiting || app == 0) return;
-        waiting = true;
-        main.removeCallbacks(due);
-        if (shown) Choreographer.getInstance().postFrameCallback(t -> work()); else main.post(this::work);
-    }
-    private final Runnable due = this::kick;
-
-    private void work() {
-        waiting = false;
-        if (app == 0) return;
-        boolean draw = shown && px > 0 && root.getWidth() > 0;
-        if (draw) board.fling();
-        int r = Native.frame(app, draw, System.nanoTime(), System.currentTimeMillis());
-        if ((r & Native.HAS_COMMANDS) != 0) {
-            for (String l : new String(Native.take(app), StandardCharsets.UTF_8).split("\n")) {
-                if (l.isEmpty()) continue;
-                try { carryOut(new JSONObject(l)); } catch (org.json.JSONException e) { throw new IllegalStateException("the app gave a malformed command"); }
-            }
-        }
-        if (draw && ((r & Native.WANTS_FRAME) != 0 || board.moving())) { kick(); return; }
-        long at = Native.next(app);
-        if (at < 0 || at == Long.MAX_VALUE) at = System.nanoTime() + 60_000_000_000L; // Unsigned: never.
-        // Once a second the clocks on screen move on.
-        long ms = Math.max(1, (at - System.nanoTime()) / 1_000_000 + 1);
-        main.removeCallbacks(due);
-        main.postDelayed(due, shown ? Math.min(ms, 1000) : ms);
-    }
+    boolean moving() { return board.moving(); }
 
     @Override public void frame() { board.invalidate(); }
     @Override public void spoken(List<Painter.Node> nodes) { board.nodes = nodes; }
@@ -205,10 +205,8 @@ public final class MainActivity extends Activity implements Painter.Listener {
         e.setSaveEnabled(false);
         e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);
         int text = InputType.TYPE_CLASS_TEXT;
-        e.setInputType(draft ? text | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
-            : name.equals("code") ? text | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
-            : name.equals("link") ? text | InputType.TYPE_TEXT_VARIATION_URI | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS : text);
-        e.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN | (name.equals("search") || draft ? 0 : EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING) | (draft ? 0 : EditorInfo.IME_ACTION_DONE));
+        e.setInputType(draft ? text | InputType.TYPE_TEXT_FLAG_MULTI_LINE | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT : text);
+        e.setImeOptions(EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING | (draft ? 0 : EditorInfo.IME_ACTION_DONE));
         e.setGravity(draft ? Gravity.TOP : Gravity.CENTER_VERTICAL);
         e.setVisibility(View.GONE);
         e.addTextChangedListener(new TextWatcher() {
@@ -283,7 +281,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
 
     // ---- what the app asks for
 
-    private void carryOut(JSONObject o) throws org.json.JSONException {
+    void carryOut(JSONObject o) throws org.json.JSONException {
         switch (o.getString("do")) {
             case "fields" -> placeFields(o);
             case "copy" -> ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText("message", o.getString("text")));
@@ -295,97 +293,6 @@ public final class MainActivity extends Activity implements Painter.Listener {
                 }
             }
             case "calm" -> calm();
-            case "save" -> prefs.edit().putString("saved", o.getString("text")).apply();
-            case "pair" -> pair(o.getString("origin"), o.getString("form"));
-            case "forget" -> { if (link != null) link.close(); link = null; vault.forget(); }
-            case "connect" -> { if (link != null) link.close(); link = new Link(o.getString("origin")); net.execute(link); }
-            case "close" -> { if (link != null) link.close(); link = null; }
-            case "send" -> { if (link != null) link.send(utf8(o.getString("text"))); }
-            case "http" -> fetch(o);
-            default -> throw new IllegalStateException("unknown command");
-        }
-    }
-
-    private void later(int what, long n, byte[] a, byte[] b) { main.post(() -> tell(what, n, a, b)); }
-
-    private static String why(java.io.IOException e) {
-        return e instanceof Net.Refused || e.getMessage() != null && e.getMessage().startsWith("That is") ? e.getMessage() : "It does not answer. Is it on, and on the same network?";
-    }
-
-    /** Trades the code for a credential. That goes into the vault and nowhere else. */
-    private void pair(String origin, String form) {
-        net.execute(() -> {
-            String trouble = "";
-            try {
-                Net.Answer a = Net.http(origin, "POST", "/oauth/token", Map.of("Content-Type", "application/x-www-form-urlencoded"), utf8(form));
-                if (a.status >= 400 && a.status < 500) trouble = "The code is wrong, has been used, or is too old.";
-                else if (a.status != 200) trouble = "The server answered " + a.status + ".";
-                else if (!vault.keep(origin, new JSONObject(new String(a.body, StandardCharsets.UTF_8)).getString("access_token"))) trouble = "The phone could not store the credential safely.";
-            } catch (java.io.IOException e) { trouble = why(e); } catch (org.json.JSONException e) { trouble = "That is not a T3 server."; }
-            later(Native.PAIRED, 0, utf8(origin), utf8(trouble));
-        });
-    }
-
-    private Map<String, String> signed(String origin) throws Net.Refused {
-        String token = vault.get(origin);
-        if (token == null) throw new Net.Refused("This phone is not paired any more. Disconnect it in the settings and pair it again.");
-        Map<String, String> h = new TreeMap<>();
-        h.put("Authorization", "Bearer " + token);
-        return h;
-    }
-
-    private void fetch(JSONObject o) throws org.json.JSONException {
-        long id = o.getLong("id");
-        String path = o.getString("path"), origin = link == null ? "" : link.origin;
-        Map<String, String> more = new TreeMap<>();
-        JSONObject h = o.getJSONObject("headers");
-        for (Iterator<String> i = h.keys(); i.hasNext(); ) { String k = i.next(); more.put(k, h.getString(k)); }
-        net.execute(() -> {
-            try {
-                more.putAll(signed(origin));
-                Net.Answer a = Net.http(origin, "GET", path, more, null);
-                later(Native.ANSWERED, id << 16 | a.status, a.body, NONE);
-            } catch (java.io.IOException e) { later(Native.ANSWERED, id << 16, utf8(why(e)), NONE); }
-        });
-    }
-
-    /** One try to connect, and the connection that comes of it. */
-    private final class Link implements Runnable {
-        final String origin;
-        private final ExecutorService writer = Executors.newSingleThreadExecutor();
-        private volatile boolean over;
-        private volatile Net.Wire wire;
-        Link(String origin) { this.origin = origin; }
-
-        @Override public void run() {
-            int how = 1;
-            String trouble = "";
-            try {
-                Net.Answer a = Net.http(origin, "POST", "/api/auth/websocket-ticket/rpc", signed(origin), NONE);
-                if (a.status == 401 || a.status == 403) throw new Net.Refused("This phone is not paired any more. Disconnect it in the settings and pair it again.");
-                if (a.status != 200) throw new java.io.IOException("ticket");
-                String ticket = new JSONObject(new String(a.body, StandardCharsets.UTF_8)).getString("ticket");
-                Net.Wire w = new Net.Wire(origin, "/ws?orchestrationProtocol=2&frameParts=1&wsTicket=" + Uri.encode(ticket));
-                wire = w;
-                if (over) { w.close(); return; }
-                news(Native.OPENED, 0, NONE);
-                how = 0;
-                for (byte[] m; (m = w.next()) != null; ) news(Native.FRAME, 0, m);
-            } catch (Net.Refused e) { how = 2; trouble = e.getMessage(); } catch (java.io.IOException e) { trouble = why(e); } catch (org.json.JSONException e) { trouble = "That is not a T3 server."; }
-            news(Native.CLOSED, how, utf8(trouble));
-            close();
-        }
-        /** Nothing a connection says counts once it was given up. */
-        private void news(int what, long n, byte[] a) { main.post(() -> { if (!over || what == Native.CLOSED && link == this) tell(what, n, a, NONE); }); }
-        void send(byte[] frame) {
-            if (over) return;
-            writer.execute(() -> { try { if (wire != null) wire.write(1, frame); } catch (java.io.IOException e) { wire.close(); } });
-        }
-        void close() {
-            over = true;
-            Net.Wire w = wire;
-            if (w != null) net.execute(w::close);
-            writer.shutdown();
         }
     }
 
@@ -410,7 +317,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
 
         @Override protected void onDraw(Canvas c) { Painter.draw(c, px, dark ? 0xff000000 : 0xfffcfcfc); }
 
-        private void send(int kind, float x, float y) { Native.input(app, kind, Math.round(x / px * 16), Math.round(y / px * 16), System.nanoTime()); }
+        private void send(int kind, float x, float y) { if (app != 0) Native.input(app, kind, Math.round(x / px * 16), Math.round(y / px * 16), System.nanoTime()); }
         private void scroll(float dy) { if (dy != 0) { send(Native.MOVE, downX, downY); send(Native.SCROLL, 0, dy); kick(); } }
 
         boolean moving() { return !scroller.isFinished(); }
@@ -442,7 +349,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
                         flungTo = 0;
                         scroller.fling(0, 0, 0, Math.round(speed.getYVelocity()), 0, 0, Integer.MIN_VALUE, Integer.MAX_VALUE);
                         kick();
-                    } else if (!stopped && Math.hypot(e.getX() - downX, e.getY() - downY) <= slop * 2) tap(downX, downY);
+                    } else if (!stopped && Math.hypot(e.getX() - downX, e.getY() - downY) <= slop * 2) { performClick(); tap(downX, downY); }
                     speed.recycle(); speed = null;
                 }
                 case MotionEvent.ACTION_CANCEL -> { speed.recycle(); speed = null; }
@@ -452,7 +359,6 @@ public final class MainActivity extends Activity implements Painter.Listener {
         }
 
         void tap(float x, float y) {
-            performClick();
             send(Native.MOVE, x, y); send(Native.DOWN, x, y); send(Native.UP, x, y);
             send(Native.MOVE, -1000, -1000); // A finger does not hover.
             kick();
@@ -491,7 +397,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
             }
             @Override public boolean performAction(int id, int action, Bundle args) {
                 if (id < 0 || id >= nodes.size()) return false;
-                if (action == AccessibilityNodeInfo.ACTION_CLICK) { RectF r = nodes.get(id).at; tap(r.centerX() * px, r.centerY() * px); return true; }
+                if (action == AccessibilityNodeInfo.ACTION_CLICK) { RectF r = nodes.get(id).at; performClick(); tap(r.centerX() * px, r.centerY() * px); return true; }
                 if (action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS || action == AccessibilityNodeInfo.ACTION_CLEAR_ACCESSIBILITY_FOCUS) {
                     boolean on = action == AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS;
                     focused = on ? id : -1;

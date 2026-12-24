@@ -1,11 +1,11 @@
 // Real relay, two authenticated machine peers and a native device. No account or provider access.
 import path from "node:path";
-import { Browser, check, Device, finish, identity, nonce, pause, relay, request, signInService, transcript, until, word, wordOf } from "./stand.mjs";
+import { Browser, check, Device, finish, identity, nonce, pause, relay, request, signIn, signInService, transcript, until, word, wordOf } from "./stand.mjs";
 import { clientFrame, feed, signInDevice } from "./notifications.mjs";
 
 const identities = [identity(), identity()];
 const allowed = identities.map(({ key }, i) => ({ key, name: "Private Box " + i }));
-const hub = await relay(path.resolve(process.argv[2]), await signInService(), { env: { RELAY_MACHINES: JSON.stringify(allowed) } });
+const hub = await relay(path.resolve(process.argv[2]), await signInService(), { env: { RELAY_TEST_LINK: "", RELAY_MACHINES: JSON.stringify(allowed) } });
 const browser = new Browser("198.51.100.70");
 const phone = await signInDevice(new Device(hub, "Phone"), browser);
 const other = await signInDevice(new Device(hub, "Desktop"), browser, "http://127.0.0.1:4141/back");
@@ -98,6 +98,32 @@ back.send({ Answer: { number: back.pending, value: "" } });
 const page = await held;
 check("only a confirmed revocation releases the request, without a machine name on the public page",
   back.visits === 1 && page.status === 503 && !page.body.includes("Private Box"));
+// A replay that skips a removed machine must not advance in non-consecutive steps.
+// Check both a missing final record and a gap in the middle, then a valid later suffix.
+const retired = await machine(0);
+const before = recent(observer).seq;
+back.send({ Events: { open: [], news: [notice("done", "thread:kept")] } });
+if (!await until(() => recent(observer).seq === before + 1)) throw new Error("no event from the retained machine");
+retired.send({ Events: { open: [], news: [notice("failed", "thread:removed")] } });
+if (!await until(() => recent(observer).seq === before + 2)) throw new Error("no event from the removed machine");
+await signIn(browser, hub);
+await browser.open(hub.origin + "/machines/" + retired.id + "/remove", { form: { sure: "yes" } });
+if (!await until(() => retired.closed && recent(observer).machines.length === 1)) throw new Error("retired machine still listed");
+const reset = await feed(other, { after: before });
+check("a missing final record resets a reconnect directly to the current snapshot", await until(() => reset.frames[0]) &&
+  reset.frames[0].t === "hello" && reset.frames[0].seq === before + 2 && reset.frames.length === 1 && recent(reset).machines[0].id === back.id);
+back.send({ Events: { open: ["thread:new"], news: [notice("asks", "thread:new")] } });
+check("live updates after a reset start at the very next sequence", await until(() => recent(reset).seq === before + 3) &&
+  reset.frames[1].t === "thread" && reset.frames[1].seq === before + 3 && reset.frames[1].thread === "thread:new");
+reset.socket.destroy();
+const middle = await feed(other, { after: before });
+check("a gap inside the replay also discards its partial history", await until(() => middle.frames[0]) &&
+  middle.frames[0].t === "hello" && middle.frames[0].seq === before + 3 && middle.frames.length === 1 && recent(middle).open[0].thread === "thread:new");
+middle.socket.destroy();
+const suffix = await feed(other, { after: before + 2 });
+check("a cursor after removal can still replay a complete suffix", await until(() => suffix.frames.length === 3) &&
+  suffix.frames[0].seq === before + 2 && suffix.frames[1].t === "thread" && suffix.frames[1].seq === before + 3 && suffix.frames[2].seq === before + 3);
+suffix.socket.destroy();
 observer.socket.write(clientFrame(8));
 check("the device can close cleanly", await until(() => observer.closed, 1500));
 await finish();

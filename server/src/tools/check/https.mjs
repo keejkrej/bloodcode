@@ -48,7 +48,7 @@ const proxy = (tls, at, host) => new Promise((done, failed) => {
   server.on("error", failed);
   server.listen(at, host, () => done(server));
 });
-const curls = () => (windows ? [] : execFileSync("ps", ["-axo", "command="], { encoding: "utf8" }).split("\n").filter((l) => /curl -q --config -/.test(l)));
+const curls = () => windows ? [] : near.server.family().filter((p) => /curl -q --config -/.test(p.command)).map((p) => p.pid);
 const open = [];
 try {
   open.push(await proxy(known, +port + 2, "127.0.0.1"), await proxy(certificate("stranger"), +port + 3, "127.0.0.1"), await proxy(known, +port + 4, "::1"));

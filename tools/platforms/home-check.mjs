@@ -1,7 +1,7 @@
 // Probe the CLI in an artificial user folder. No service is installed and no link points outside it.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -38,6 +38,23 @@ try {
   blocked(["relay", "prepare"]);
   blocked(["serve"]);
   unlinkSync(state);
+  mkdirSync(join(state, "secrets"), { recursive: true });
+  mkdirSync(join(state, "logs"));
+  const outside = join(root, "another-file");
+  writeFileSync(outside, Buffer.alloc(32, 1), { mode: 0o600 });
+  for (const file of [
+    "server-owner.sqlite", "secrets/server-signing-key.bin",
+    "secrets/bloodcode-machine-key.bin", "secrets/bloodcode-relay-link.bin",
+    "logs/boot-service.log", "logs/boot-service.log.1",
+  ]) {
+    const path = join(state, file);
+    if (process.platform === "win32") link(data, path);
+    else symlinkSync(outside, path, "file");
+    blocked(["relay", "prepare"]);
+    blocked(["__service-launcher"], ours);
+    assert.deepEqual(readFileSync(outside), Buffer.alloc(32, 1));
+    unlinkSync(path);
+  }
   rmSync(ours, { recursive: true });
   const result = run(["relay", "prepare", "--json"]);
   assert.equal(result.status, 0, "preparation in a linked user folder failed");
