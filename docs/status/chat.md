@@ -98,7 +98,7 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | Work beside the turns: what runs or waits, since when, details and Stop; an agent or side chat that needs an answer | Tests and PNGs |
 | Find in the thread; the rail with one's own messages; what the context holds, and compacting a long rest first | Tests and PNGs |
 | A new thread without a project; its branch, worktree and machine below the composer, also a new branch | Tests and PNGs |
-| Every button that is only an icon has a tooltip with its keys after half a second, none on touch | Tests and PNGs |
+| Every button that is only an icon has a tooltip with its keys after 600 ms, none on touch | Tests and PNGs |
 | Diff panel: unified, split, wrapped, folded; opens from a file or with its key | Tests and PNGs |
 | Terminal pane: colors, wide characters, keys, paste, scrolling | Real shells (see [shell.md](shell.md)); tests and PNGs |
 | Light and dark equal the shell's palette; narrow window; sidebar collapsed | Tests and PNGs |
