@@ -160,7 +160,7 @@ copy at `out\windows-src` that it makes anew each time. Change code in the check
 `blood` in a shell for `check`, `test` and `show`, run a build once, then:
 
 ```powershell
-$c = "$env:LOCALAPPDATA\bloodcode"; $b = "$c\blood-0.0.21-win32-x64"
+$c = "$env:LOCALAPPDATA\bloodcode"; $b = "$c\blood-0.0.21-win32-x64-v1-14a9f40f751a"
 $env:PATH = "$b\bin;$env:PATH"; $env:BLOOD_STD_STORE = "$b\share\blood\std-store"
 $env:BLOOD_PKG_CACHE = "$c\packages-0.0.21"; $env:BLOOD_TOOLCHAIN = 'local'; $env:BLOOD_CPU = 'generic'
 cd out\windows-src; blood check server

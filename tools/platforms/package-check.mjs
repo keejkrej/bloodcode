@@ -66,9 +66,11 @@ try {
   if (!windows) for (const dir of [base, bin, join(bin, program)]) assert.equal(lstatSync(dir).mode & 0o777, 0o700);
   for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir), { mode: 0o700 });
   if (!windows) for (const dir of [base, bin, join(base, "userdata"), join(base, "runtime")]) {
-    chmodSync(dir, 0o720);
-    install(false);
-    assert.equal(lstatSync(dir).mode & 0o777, 0o720);
+    for (const mode of [0o720, 0o775]) {
+      chmodSync(dir, mode);
+      install(false);
+      assert.equal(lstatSync(dir).mode & 0o777, mode);
+    }
     chmodSync(dir, 0o700);
   }
   for (const name of ["userdata/settings.json", "runtime/unchanged", "service.env"]) writeFileSync(join(base, name), "keep");
