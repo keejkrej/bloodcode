@@ -59,3 +59,23 @@ void t3db_copy(uint64_t st, int32_t c, uint8_t *out, size_t cap) {
 }
 int64_t t3db_changes(uint64_t db) { return sqlite3_changes64(DB(db)); }
 int64_t t3db_last_rowid(uint64_t db) { return sqlite3_last_insert_rowid(DB(db)); }
+
+// Copies every page of db, as its connection sees it, into a new file at path. Returns SQLite's code.
+int32_t t3db_backup(uint64_t db, const uint8_t *path, size_t n) {
+    char buf[4096];
+    if (n >= sizeof buf) return SQLITE_CANTOPEN;
+    memcpy(buf, path, n);
+    buf[n] = 0;
+    sqlite3 *copy = NULL;
+    int rc = sqlite3_open_v2(buf, &copy, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_backup *b = sqlite3_backup_init(copy, "main", DB(db), "main");
+        if (b) {
+            sqlite3_backup_step(b, -1);
+            sqlite3_backup_finish(b);
+        }
+        rc = sqlite3_errcode(copy);
+    }
+    sqlite3_close_v2(copy);
+    return rc;
+}
