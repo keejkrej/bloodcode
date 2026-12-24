@@ -244,45 +244,29 @@ fn perform(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, target: Endpoint, job
     (res.status, res.text() ?? return (0, "Its answer was not text."))
 }
 
-/// Waits at most five seconds, and less when the app closes.
+/// The four TCP attempts share five seconds, including time spent resolving.
 fn open_tcp(o: Origin) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.HostLookup } fails { DialError } {
+    let until = http.read_deadline(std.sys.Clock.now(), 5000)
     let found = http.HostLookup.resolve(o.host) ?? fail .Unreachable { why: "${o.host} could not be found on the network." }
+    let order = transport.address_order(found)
     let tried: u64 = 0
-    for a in found {
+    for i in 0..order.len() {
+        let now = std.sys.Clock.now()
+        if now >= until || std.tasks.scope_cancelled() { break }
+        let a = found[order[i]]
         if !o.secure && !private_ip(a) { fail .Untrusted { why: "$a is not on a private network, so it needs an encrypted (https) address." } }
         let addr = std.sys.SocketAddr.parse(if a.contains(":") { "[$a]:${o.port}" } else { "$a:${o.port}" }) ?? continue
-        let fd: Option<std.os.Fd> = try { .Some(dial_one(addr)?) } catch { std.sys.IoError { .. } => .None }
-        if move fd is .Some(open) { return move open }
         tried += 1
-        if tried == 4 || std.tasks.scope_cancelled() { break }
+        let more = tried < 4 && i + 1 < order.len()
+        let stop = now + transport.attempt_budget(until - now, 5 * SECOND, more)
+        let result: Result<std.os.Fd, transport.Error> = try transport.connect_one(addr, stop)
+        match move result {
+            .Ok(fd) => return move fd
+            .Err(.Cancelled) => break
+            .Err(_) => if !more { break }
+        }
     }
     fail .Unreachable { why: "The T3 server is not answering." }
-}
-
-fn dial_one(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
-    let fd = match move std.sys.Net.connect_start(addr)? {
-        .Connected { fd } => return move fd
-        .InProgress { fd } => move fd
-    }
-    let done = try {
-        let p = std.sys.Poll.open()?
-        let ready = try {
-            std.sys.Poll.register(mut p, fd.borrow().raw_fd(), std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Writable))?
-            let until = std.sys.Clock.now() + 5 * SECOND
-            let got = false
-            while !got && std.sys.Clock.now() < until && !std.tasks.scope_cancelled() {
-                let events: Vec<std.sys.PollEvent> = []
-                got = std.sys.Poll.wait(mut p, mut events, .Some(100_000_000))? > 0
-            }
-            got
-        } catch { std.sys.IoError { .. } => false }
-        std.sys.Poll.close(mut p)?
-        if ready { std.sys.Net.connect_finish(fd)? }
-        ready
-    } catch { std.sys.IoError { .. } => false }
-    if done { return move fd }
-    std.sys.Net.close_quiet(move fd)
-    fail std.sys.io(.TimedOut, "connect")
 }
 
 fn native_trouble(e: transport.Error) -> DialError {
@@ -363,6 +347,37 @@ pub fn Wire.next(mut w: Wire) -> Heard needs { transport.IO, std.sys.Random } {
 pub fn Wire.close(move w: Wire) needs { transport.IO, std.sys.Random } {
     let Wire { conn, .. } = move w
     conn.close(200)
+}
+
+priv layer SocketAddresses: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        ["::1", "::2", "::3", "::4", "127.0.0.1"]
+    }
+}
+
+test "desktop TCP tries the second family before its attempt limit and shares one deadline" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, SocketAddresses } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let o = Origin { secure: true, host: "relay.test", port: std.sys.Net.local_port(listener)? }
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: SECOND })
+        let begin = std.sys.Clock.now()
+        let fd = open_tcp(o)?
+        let peer = std.sys.Net.accept(listener) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+        std.sys.Net.close_quiet(move fd)
+        std.sys.Net.close_quiet(move peer)
+        assert std.sys.Clock.now() - begin == 2 * SECOND
+
+        std.sim.NetCtrl.set_faults(std.sim.NetFaults { base_delay_ns: 6 * SECOND })
+        let start = std.sys.Clock.now()
+        let late: Result<std.os.Fd, DialError> = try open_tcp(o)
+        match move late {
+            .Ok(extra) => { std.sys.Net.close_quiet(move extra); assert false }
+            .Err(e) => assert e is .Unreachable { .. }
+        }
+        assert std.sys.Clock.now() - start == 5 * SECOND
+        assert std.sim.NetCtrl.open_socket_count() == 1
+    }
 }
 
 test "the pairing form matches what the original desktop posts" {
