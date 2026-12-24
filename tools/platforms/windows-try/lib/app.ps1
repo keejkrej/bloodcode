@@ -4,12 +4,13 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 if (-not ('BloodcodeTry.Win' -as [type])) {
   Add-Type -Namespace BloodcodeTry -Name Win -MemberDefinition @'
+public struct Edges { public int Left, Top, Right, Bottom; }
 public delegate bool Each(IntPtr window, IntPtr data);
 [DllImport("user32.dll")] public static extern bool EnumWindows(Each each, IntPtr data);
 [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
 [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
 [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr window);
-[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, [Out] int[] edges);
+[DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Edges edges);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassNameW(IntPtr window, System.Text.StringBuilder text, int size);
 [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
@@ -72,9 +73,9 @@ function Get-Windows($Process) {
     $title = [Text.StringBuilder]::new(256); $class = [Text.StringBuilder]::new(256)
     [BloodcodeTry.Win]::GetWindowTextW($w, $title, 256) | Out-Null
     [BloodcodeTry.Win]::GetClassNameW($w, $class, 256) | Out-Null
-    $r = [int[]]::new(4) # left, top, right, bottom
-    [BloodcodeTry.Win]::GetWindowRect($w, $r) | Out-Null
-    [pscustomobject]@{ Handle = $w; Title = "$title"; Class = "$class"; X = $r[0]; Y = $r[1]; W = $r[2] - $r[0]; H = $r[3] - $r[1] }
+    $r = [BloodcodeTry.Win+Edges]::new()
+    [BloodcodeTry.Win]::GetWindowRect($w, [ref]$r) | Out-Null
+    [pscustomobject]@{ Handle = $w; Title = "$title"; Class = "$class"; X = $r.Left; Y = $r.Top; W = $r.Right - $r.Left; H = $r.Bottom - $r.Top }
   }
 }
 
