@@ -88,6 +88,7 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   `secrets_win_check.c` checks it.
 - Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen: the
   toolkit's own `screenshot` writes nothing for a real window on Windows, only for a render without one.
+- The toolkit blurs nothing there, so the light settings window covers what lies behind it more than on the Mac.
 
 `tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
 
@@ -243,7 +244,7 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 
 - Opening the installed bundle from Finder and launching it by a link, which would register the scheme.
 - A production Railway login and access to a user's Keychain. Tests use synthetic sessions.
-- System notifications, their sound and what a click on one opens, on a screen. Linux and Windows show none yet.
+- System notifications, their sound and what a click on one opens, on a screen. Linux shows none yet.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
 - Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the

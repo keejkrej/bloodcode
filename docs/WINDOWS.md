@@ -213,6 +213,9 @@ Each of the first two is refused with a message.
 
 - `windows-headers.pl` takes the inline assembly out of those headers, which Blood does not allow in a package's
   C code, and gives Direct3D's macros the form the toolkit expects.
+- Blood's Direct3D code draws 4096 triangles and 4096 strokes a frame and drops the rest without a word. A sidebar with
+  many environments takes 10,331, so the clang of `sysroot-windows.sh` builds that one file with 32,768 of each.
+  `desktop/src/shell/frame_tests.blood` holds every demo screen under it.
 - `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
   controls 6). It takes the place of the resource that Blood makes, so there is only one manifest.
 - `native_console_win.c` lets the windowed program write to the console it was started from, for `--headless-render`,
