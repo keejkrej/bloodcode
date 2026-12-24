@@ -1,0 +1,303 @@
+/// Takes away the worktrees that the rules of [[rules_of]] let go. Everything is looked at twice:
+/// first with the folder in use as it may be, then again after the engine lent the folder, so that
+/// no run can start in it meanwhile. The branch and the thread stay, and the thread's next run
+/// makes its worktree again.
+namespace t3.cleanup
+
+/// What a sweep works with.
+pub struct Yard { pub door: t3.orch.Orchestration, pub git: t3.vcs.Git, pub pulls: t3.pulls.Pulls, pub terminals: t3.terminal.Terminals, pub db: str, pub settings: str }
+
+pub fn Yard.release(move y: Yard) {
+    let Yard { door, pulls, terminals, .. } = move y
+    t3.orch.Orchestration.release(move door)
+    t3.pulls.Pulls.release(move pulls)
+    t3.terminal.Terminals.release(move terminals)
+}
+
+fn Yard.read_settings(y: Yard) -> t3.orch.J needs { std.sys.Fs } { t3.orch.J.stored((try std.sys.Fs.read_text(y.settings)).ok() ?? "") }
+
+/// Why a worktree stays. `waits` when that may be over soon.
+struct Kept { why: str, failed: bool = false, waits: bool = false }
+
+/// What the database knows at one moment.
+struct Facts { live: Vec<t3.orch.J>, gone: Vec<t3.orch.J>, projects: Vec<(str, str)>, sessions: Vec<str>, now: i64 }
+
+/// One worktree with the threads that use it.
+@derive(Eq, Show)
+struct Case { path: str, key: str, owner: str, title: str, project: str, root: Option<str>, branch: str, gone: bool, archived: bool, part: bool, idle: bool, one_branch: bool, members: Vec<str>, strangers: u64, active: i64, settled: Option<(str, i64)>, stirred: i64 }
+
+struct Entry { outcome: str, reason: str, path: str, root: Option<str>, thread: str, title: str, bytes: Option<i64> }
+
+pub struct Report { pub automatic: bool, pub started: i64, pub finished: i64 = 0, entries: Vec<Entry> = [], pub waits: bool = false }
+
+pub fn Report.count(r: Report, outcome: str) -> u64 { r.entries.filter({ e => e.outcome == outcome }).len() }
+
+fn Report.tally(r: Report, outcome: str) -> t3.orch.J { t3.orch.J.int(r.count(outcome).to_i64()) }
+
+const MOST_REPORTED: u64 = 200
+
+pub fn Report.json(r: Report) -> str {
+    let shown: Vec<t3.orch.J> = []
+    let freed: i64 = 0
+    // What went wrong and what went away matters more than what stayed.
+    for outcome in ["failed", "removed", "kept"] {
+        for e in r.entries {
+            if e.outcome != outcome { continue }
+            if outcome == "removed" { freed += e.bytes ?? 0 }
+            if shown.len() == MOST_REPORTED { continue }
+            shown.push(t3.orch.obj([("kind", .Str("worktree")), ("outcome", .Str(e.outcome.clone())), ("reason", .Str(e.reason.clone())), ("path", .Str(e.path.clone())), ("projectPath", t3.orch.J.opt(e.root)),
+                ("threadId", .Str(e.thread.clone())), ("threadTitle", .Str(e.title.clone())), ("bytes", if e.bytes is .Some(n) { t3.orch.J.int(n) } else { .Null }), ("files", .Null)]))
+        }
+    }
+    t3.orch.obj([("trigger", .Str(if r.automatic { "automatic" } else { "manual" })), ("startedAt", .Str(t3.orch.iso(r.started))), ("finishedAt", .Str(t3.orch.iso(r.finished))),
+        ("counts", t3.orch.obj([("removed", r.tally("removed")), ("kept", r.tally("kept")), ("failed", r.tally("failed"))])), ("omittedCount", t3.orch.J.int((r.entries.len() - shown.len()).to_i64())),
+        ("bytesFreed", t3.orch.J.int(freed)), ("entries", .Arr(shown))]).text()
+}
+
+fn read_facts(y: Yard) -> Facts needs { sqlite.Raw, std.sys.Clock } fails { Kept } {
+    let db = sqlite.Db.open(y.db, .ReadWrite) catch { e => fail Kept { why: "the database cannot be opened: ${e.message}", failed: true } }
+    let _ = try db.query("PRAGMA busy_timeout = 10000", [])
+    let read = try {
+        let live = t3.orch.read_shells(db) catch { e => fail sqlite.Error { message: "$e" } }
+        let gone: Vec<t3.orch.J> = []
+        for r in db.query("""
+            SELECT payload_json, project_id FROM orchestration_v2_projection_threads AS t WHERE deleted_at IS NOT NULL AND json_valid(payload_json)
+              AND json_extract(payload_json, '$$.worktreePath') IS NOT NULL AND json_extract(payload_json, '$$.branch') IS NOT NULL
+            """, [])? { gone.push(t3.orch.J.stored(r[0].text())) }
+        let projects: Vec<(str, str)> = []
+        for r in db.query("SELECT project_id, workspace_root FROM projection_projects", [])? { projects.push((r[0].text(), r[1].text())) }
+        let sessions: Vec<str> = []
+        for r in db.query("SELECT json_extract(payload_json, '$$.cwd') FROM orchestration_v2_projection_provider_sessions WHERE status NOT IN ('stopped', 'error') AND json_valid(payload_json)", [])? {
+            if r[0] is .Text(cwd) { sessions.push(cwd.clone()) }
+        }
+        Facts { live, gone, projects, sessions, now: t3.config.now_ms() }
+    }
+    sqlite.Db.close(move db)
+    match read { .Ok(f) => f.clone(), .Err(e) => { fail Kept { why: "the database cannot be read: ${e.message}", failed: true } } }
+}
+
+/// The one name of a folder, whatever links lead to it.
+fn key_of(path: str) -> str needs { std.sys.Fs } {
+    let at = t3.platform.normalize(path)
+    let real = (try std.sys.Fs.resolve(at)).ok() ?? at
+    if t3.platform.is_windows() { std.text.lower(real) } else { real }
+}
+
+fn occupies(folder: str, path: str) -> bool { path == folder || t3.platform.lies_in(path, folder) }
+
+fn is_gone(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.lstat(path)) is .Err(e) { e.kind == .NotFound } else { false } }
+
+/// Every worktree a thread has or had. A deleted thread speaks for its folder only when nobody but
+/// its own helpers uses it.
+fn cases(f: Facts, settings: t3.orch.J) -> Vec<Case> needs { std.sys.Fs } {
+    let live: Vec<(str, t3.orch.J)> = []
+    for t in f.live { if t.str_at("worktreePath") is .Some(p) { live.push((key_of(p), t.clone())) } }
+    let left: Vec<(str, t3.orch.J)> = f.gone.map({ g => (key_of(g.str_or("worktreePath", "")), g.clone()) })
+    let out: Vec<Case> = []
+    let seen: Vec<str> = []
+    for (key, _) in live {
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        let members: Vec<t3.orch.J> = live.filter({ l => l.0 == key }).map({ l => l.1.clone() })
+        let owner = owner_of(members)
+        let gone: Option<t3.orch.J> = .None
+        for (at, g) in left {
+            if gone is .Some(_) || at != key || !rules_of(settings, g.str_or("projectId", "")).on_delete { continue }
+            let all: Vec<t3.orch.J> = [g.clone()]
+            all.append_cloned(members)
+            if owner_of(all) is .Some(o) { if o.is_str("id", g.str_or("id", "")) { gone = .Some(g.clone()) } }
+        }
+        out.push(case_of(f, key, members, if gone is .Some(_) { gone } else { owner }, gone is .Some(_), live))
+    }
+    for (key, g) in left {
+        if seen.contains(key) { continue }
+        seen.push(key.clone())
+        out.push(case_of(f, key, [], .Some(g.clone()), true, live))
+    }
+    out
+}
+
+fn case_of(f: Facts, key: str, members: Vec<t3.orch.J>, owner: Option<t3.orch.J>, gone: bool, live: Vec<(str, t3.orch.J)>) -> Case {
+    let top = owner ?? members[0].clone()
+    let project = top.str_or("projectId", "")
+    let root: Option<str> = .None
+    for (id, at) in f.projects { if id == project { root = .Some(at.clone()) } }
+    let branch = top.str_or("branch", "")
+    let settled: Option<(str, i64)> = .None
+    if !gone { if settled_by(top, f.live, f.now) is .Some(s) { if when(s, "settledAt") is .Some(at) { settled = .Some((s.str_or("id", ""), at)) } } }
+    let active: i64 = 0
+    let stirred: i64 = 0
+    for t in members {
+        active = std.num.max(active, active_at(t))
+        if !t.lacks("settledAt") { stirred = std.num.max(stirred, when(t, "updatedAt") ?? 0) }
+    }
+    Case {
+        path: t3.platform.normalize(top.str_or("worktreePath", "")), key: key.clone(), owner: top.str_or("id", ""), title: top.str_or("title", ""), project, root, branch: branch.clone(), gone
+        archived: !top.lacks("archivedAt"), part: is_part(top), idle: members.all({ t => is_idle(t, f.now) }), one_branch: members.all({ t => t.is_str("branch", branch) })
+        members: members.map({ t => t.str_or("id", "") })
+        strangers: (if owner is .None { members.len() - 1 } else { 0u64 }) + live.filter({ l => l.0 != key && t3.platform.lies_in(l.0, key) }).len()
+        active, settled, stirred
+    }
+}
+
+/// What speaks against removing the folder, whatever the rules say.
+fn check_people(y: Yard, f: Facts, c: Case) needs { sqlite.Raw, std.sys.Fs } fails { Kept } {
+    if c.strangers > 0 { fail Kept { why: "shared by ${c.members.len() + c.strangers} threads" } }
+    if !c.idle { fail Kept { why: "thread is running or has pending work", waits: true } }
+    if c.branch.is_empty() { fail Kept { why: "thread has no branch" } }
+    if !c.one_branch { fail Kept { why: "a subagent thread's branch differs from this worktree's branch" } }
+    for at in y.terminals.folders() { if occupies(c.key, key_of(at)) { fail Kept { why: "open terminal", waits: true } } }
+    if c.stirred > 0 && f.now - std.num.max(c.stirred, c.active) < GRACE_MS { fail Kept { why: "settled moments ago", waits: true } }
+    for at in f.sessions { if occupies(c.key, key_of(at)) { fail Kept { why: "provider session is still open", waits: true } } }
+    if c.gone { check_deletion(y, f, c)? }
+}
+
+/// What the deletion of a thread still has to do comes before its folder.
+fn check_deletion(y: Yard, f: Facts, c: Case) needs { sqlite.Raw } fails { Kept } {
+    let mine = f.gone.filter({ t => t.is_str("id", c.owner) })
+    if mine.is_empty() || f.now - (when(mine[0], "deletedAt") ?? f.now) < GRACE_MS / 6 { fail Kept { why: "thread deletion is still pending", waits: true } }
+    let db = sqlite.Db.open(y.db, .ReadWrite) catch { e => fail Kept { why: "the database cannot be opened: ${e.message}", failed: true } }
+    let _ = try db.query("PRAGMA busy_timeout = 10000", [])
+    let owed = try db.query("SELECT 1 FROM orchestration_v2_effect_outbox WHERE thread_id = ? AND status NOT IN ('succeeded', 'cancelled') AND effect_type <> 'thread-content.purge' LIMIT 1", [.Text(c.owner.clone())])
+    sqlite.Db.close(move db)
+    if owed is .Ok(found) && found.is_empty() { return }
+    fail Kept { why: "thread deletion is still pending", waits: true }
+}
+
+/// Which rule lets the worktree go by itself, or why none does yet.
+fn due_of(c: Case, r: Rules, now: i64) -> std.Result<str, str> {
+    if c.gone { return .Ok("thread was deleted") }
+    let still = (now - c.active) / DAY_MS
+    let rested: Option<i64> = if c.settled is .Some((_, at)) { .Some(now - std.num.max(at, c.active)) } else { .None }
+    if r.after is .Some(n) && c.active < now - n * DAY_MS { return .Ok("inactive for ${days(still)}") }
+    if r.settled_after is .Some(n) && rested is .Some(ms) && ms >= n * DAY_MS { return .Ok("settled for ${days(ms / DAY_MS)}") }
+    if r.after is .Some(n) { return .Err("inactive for $still of ${days(n)}") }
+    if r.settled_after is .Some(n) { return .Err(if rested is .Some(ms) { "settled for ${ms / DAY_MS} of ${days(n)}" } else { "not settled" }) }
+    if r.on_merge { return .Err("not merged") }
+    if !r.unchanged { return .Err("no rules apply") }
+    .Err(if c.settled is .Some(_) || c.archived { "has commits beyond the default branch" } else { "not settled" })
+}
+
+/// Default branches that this sweep has already asked for, by project folder.
+struct Fresh { known: Vec<(str, std.Result<(str, str), str>)> = [] }
+
+/// The branch that merged work ends on, and its ref, fetched just now.
+fn Fresh.main_of(mut m: Fresh, git: t3.vcs.Git, root: str, remote: str) -> std.Result<(str, str), str> needs { std.sys.Process, std.sys.Fs } {
+    for (at, answer) in m.known { if at == root { return answer.clone() } }
+    let answer: std.Result<(str, str), str> = .Err("")
+    if t3.vcs.default_branch(git, root, [remote.clone()]) is .Some(branch) {
+        answer = match git.refresh_branch(root, remote, branch) { .Ok(full) => .Ok((branch.clone(), full.clone())), .Err(why) => .Err(why.clone()) }
+    }
+    m.known.push((root.clone(), answer.clone()))
+    answer
+}
+
+/// Whether the work in the worktree has arrived where the project keeps it, and how.
+fn check_shipped(y: Yard, c: Case, r: Rules, head: str, root: str, not_due: str, mut m: Fresh) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Kept } {
+    let unchanged = r.unchanged && (c.settled is .Some(_) || c.archived)
+    let remote = t3.vcs.primary_remote(t3.vcs.remote_names(y.git, root)) ?? {
+        if !unchanged { fail Kept { why: if r.unchanged { not_due.clone() } else { "no remote is configured for merged-worktree cleanup" } } }
+        let own = y.git.word(root, ["symbolic-ref", "--quiet", "HEAD"]) ?? fail Kept { why: "project branch is unavailable" }
+        if y.git.integrates(c.key, own, head) { return "no commits beyond the project branch" }
+        fail Kept { why: "has commits beyond the project branch" }
+    }
+    let (main, full) = match m.main_of(y.git, root, remote) {
+        .Ok(found) => found.clone()
+        .Err(why) => { if why.is_empty() { fail Kept { why: "default branch is unavailable" } }; fail Kept { why: why.clone(), failed: true } }
+    }
+    let there = y.git.integrates(c.key, full, head)
+    if there && unchanged { return "no commits beyond the default branch" }
+    if !r.on_merge { fail Kept { why: not_due.clone() } }
+    // A helper's own branch ships with its parent, never with a pull request of its own.
+    if there && c.part && c.settled is .Some(_) { return "work is on the default branch" }
+    match y.pulls.pull_now(c.key, c.branch) {
+        .Err(why) => { fail Kept { why: why.clone(), failed: true } }
+        .Ok(.None) => {}
+        .Ok(.Some(p)) => if p.state == "merged" && (there || (p.head == c.branch && p.base == main && p.sha == head)) { return "pull request was merged" }
+    }
+    fail Kept { why: not_due.clone() }
+}
+
+/// The rules again, right before something is lost.
+fn check_settings(y: Yard, c: Case, r: Rules) needs { std.sys.Fs } fails { Kept } {
+    if rules_of(y.read_settings(), c.project) != r { fail Kept { why: "settings changed since check" } }
+}
+
+fn try_remove(y: Yard, f: Facts, c: Case, r: Rules, mut m: Fresh) -> (str, i64, str) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Kept } {
+    if c.gone && !r.on_delete { fail Kept { why: "no rules apply" } }
+    if c.root is .None { fail Kept { why: "project is unavailable" } }
+    let root = c.root ?? ""
+    check_people(y, f, c)?
+    let due = due_of(c, r, f.now)
+    if due is .Err(why) { if !r.on_merge && !(r.unchanged && (c.settled is .Some(_) || c.archived)) { fail Kept { why: why.clone() } } }
+    let folders = f.projects.map({ p => p.1.clone() })
+    if y.git.not_ours(c.path, folders) is .Some(why) { fail Kept { why } }
+    let head = match y.git.resting_on(c.key, c.branch) { .Ok(commit) => commit.clone(), .Err(why) => { fail Kept { why: why.clone() } } }
+    let reason = match due { .Ok(why) => why.clone(), .Err(why) => check_shipped(y, c, r, head, root, why, mut m)? }
+    if y.git.local_changes(c.key, r.keep) is .Some(why) { fail Kept { why } }
+    let size = t3.vcs.measure_worktree(c.key)
+    if size.reason is .Some(why) { fail Kept { why } }
+
+    let loan = y.door.borrow_folder(c.key) ?? fail Kept { why: "thread is running or has pending work", waits: true }
+    defer y.door.return_folder(loan)
+    // Nobody can start anything here now, but much may have happened until just before.
+    let latest = read_facts(y)?
+    let again: Option<Case> = .None
+    for n in cases(latest, y.read_settings()) { if n.key == c.key { again = .Some(n.clone()) } }
+    let same = again ?? fail Kept { why: "thread activity or shared worktree changed since check", waits: true }
+    if same != c { fail Kept { why: "thread activity or shared worktree changed since check", waits: true } }
+    check_people(y, latest, same)?
+    if y.git.not_ours(c.path, latest.projects.map({ p => p.1.clone() })) is .Some(why) { fail Kept { why } }
+    match y.git.resting_on(c.key, c.branch) {
+        .Ok(commit) => if commit != head { fail Kept { why: "commit changed since check" } }
+        .Err(_) => { fail Kept { why: "repository or branch changed since check" } }
+    }
+    if y.git.local_changes(c.key, r.keep) is .Some(why) { fail Kept { why } }
+    check_settings(y, c, r)?
+    match y.git.detach_spent(c.key, head, r.keep) {
+        .Ok(aside) => (reason, size.bytes, aside.clone())
+        .Err(why) => { fail Kept { why: why.clone(), failed: true } }
+    }
+}
+
+fn sentence(s: str) -> str { if s.is_empty() { "" } else { let n = std.text.decode_char(s, 0).len; "${std.text.upper(t3.vcs.own(s[0..n]))}${s[n..s.len()]}" } }
+
+/// Goes over all worktrees once, or only over those of deleted threads. `quit` ends it between two.
+pub fn sweep(y: Yard, automatic: bool, deleted: bool, quit: std.sync.Channel<()>) -> Report needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let out = Report { automatic, started: t3.config.now_ms() }
+    let settings = y.read_settings()
+    if any_rule(settings) {
+        match (try read_facts(y)) {
+            .Err(e) => std.sys.Stdio.eprintln("cleanup: ${e.why}")
+            .Ok(f) => {
+                let m = Fresh {}
+                y.git.finish_spent()
+                for c in cases(f, settings) {
+                    if quit.recv_timeout(0) is .Err(.Closed) || y.door.board.is_closing() { break }
+                    let r = rules_of(settings, c.project)
+                    if (deleted && !c.gone) || !r.any() || is_gone(c.path) { continue }
+                    let e = Entry { outcome: "kept", reason: "", path: c.path.clone(), root: c.root.clone(), thread: c.owner.clone(), title: c.title.clone(), bytes: .None }
+                    match (try try_remove(y, f, c, r, mut m)) {
+                        .Ok((why, bytes, aside)) => {
+                            // After the folder was given back: a run need not wait for this.
+                            t3.vcs.drop_spent(aside)
+                            e.outcome = "removed"
+                            e.reason = sentence(why)
+                            e.bytes = .Some(bytes)
+                            y.pulls.branch_changed(c.root ?? "")
+                            std.sys.Stdio.eprintln("cleanup: removed the worktree of thread ${c.owner}: $why")
+                        }
+                        .Err(k) => {
+                            if k.failed { e.outcome = "failed" }
+                            e.reason = sentence(k.why)
+                            if c.gone && r.on_delete && k.waits { out.waits = true }
+                        }
+                    }
+                    out.entries.push(e)
+                }
+            }
+        }
+    }
+    out.finished = t3.config.now_ms()
+    out
+}
