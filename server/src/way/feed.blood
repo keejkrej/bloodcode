@@ -1,0 +1,106 @@
+/// Notifications for the owner's relay. Reading a busy database must never hold up the tunnel.
+namespace t3.way
+
+/// The relay can reconnect without restarting this server. Each connection gets the list of
+/// outstanding requests again. Changes while disconnected use a bounded queue.
+struct Feed {
+    ready: bool = false
+    changed: bool = false
+    open: Vec<str> = []
+    news: Vec<relay.Notice> = []
+}
+
+fn Feed.update(mut f: Feed, open: Vec<str>, news: Vec<relay.Notice>) {
+    if !f.ready || f.open != open { f.changed = true }
+    f.ready = true
+    f.open = open.clone()
+    for n in news {
+        if f.news.len() == 4 * relay.MAX_NEWS { let _ = try f.news.remove(0) }
+        f.news.push(n.clone())
+    }
+}
+
+fn Feed.take(mut f: Feed, first: bool) -> Option<(Vec<str>, Vec<relay.Notice>)> {
+    if !f.ready || (!first && !f.changed && f.news.is_empty()) { return .None }
+    f.changed = false
+    let count = std.num.min(f.news.len(), relay.MAX_NEWS)
+    let news = f.news[0..count].to_vec()
+    f.news = f.news[count..].to_vec()
+    .Some((f.open.clone(), news))
+}
+
+/// The last notification for each thread lets an answer, visit, archive or deletion dismiss it.
+struct Watch {
+    since: i64
+    cursor: i64 = -1
+    sent: Map<str, relay.Notice> = Map.new()
+    waiting: Vec<str> = []
+}
+
+fn Watch.change(mut w: Watch, id: str, next: Option<relay.Notice>, now: i64, mut news: Vec<relay.Notice>) {
+    let old = w.sent.lookup(id)
+    if old == next { return }
+    if old is .Some(n) && n.what == "asks" { w.waiting = w.waiting.filter({ key => key != id }) }
+    if next is .Some(n) {
+        w.sent.insert(id.clone(), n.clone())
+        if n.what == "asks" { w.waiting.push(id.clone()) }
+        if w.cursor >= 0 { news.push(n.clone()) }
+    } else {
+        w.sent.remove(id)
+        news.push(relay.Notice { thread: id.clone(), what: "clear", at: now })
+    }
+}
+
+/// Read the startup snapshot once. Later, look only at threads touched since the last read.
+/// Do not replay old completions, or forward any identifier that the wire cannot represent.
+fn Watch.observe(mut w: Watch, ids: Vec<str>, shells: Vec<t3.orch.J>, now: i64) -> (Vec<str>, Vec<relay.Notice>) {
+    let news: Vec<relay.Notice> = []
+    let found: Map<str, bool> = Map.new()
+    for t in shells {
+        let id = t.str_or("id", "")
+        if !relay.thread_id(id) { continue }
+        found.insert(id.clone(), true)
+        let next: Option<relay.Notice> = .None
+        if t3.connect.alert(t, now) is .Some((what, at)) && (what == "asks" || at > w.since) {
+            let n = relay.Notice { thread: id.clone(), what, at }
+            if n.valid() { next = .Some(n) }
+        }
+        w.change(id, next, now, mut news)
+    }
+    for id in ids { if !found.contains(id) { w.change(id, .None, now, mut news) } }
+    let count = std.num.min(w.waiting.len(), relay.MAX_OPEN)
+    (w.waiting[w.waiting.len() - count..].to_vec(), news)
+}
+
+const CHANGED: str = r#"
+    SELECT DISTINCT stream_id FROM orchestration_events
+    WHERE sequence > ?1 AND sequence <= ?2 AND application_event_version = 2 AND aggregate_kind = 'thread'
+"#
+
+fn Watch.read(mut w: Watch, db: sqlite.Db, feed: std.sync.Shared<std.sync.Mutex<Feed>>) needs { sqlite.Raw, std.sys.Clock } fails { t3.orch.ReadError } {
+    let newest = t3.orch.latest_sequence(db)?
+    if newest == w.cursor { return }
+    let first = w.cursor < 0
+    let ids: Vec<str> = []
+    if !first {
+        for r in t3.orch.rows(db, CHANGED, [.Int(w.cursor), .Int(newest)])? {
+            let id = r[0].text()
+            if relay.thread_id(id) { ids.push(id) }
+        }
+    }
+    let shells = if first { t3.orch.read_shells(db)? } else { t3.orch.read_shells_of(db, ids)? }
+    let (open, news) = w.observe(ids, shells, t3.config.now_ms())
+    w.cursor = newest
+    if first || !news.is_empty() { std.sync.Shared.with_mutex(feed, |mut f| { f.update(open, news) }) }
+}
+
+/// Runs only while a relay was requested. A failed read leaves the sequence in place for a retry.
+fn watch_feed(path: str, feed: std.sync.Shared<std.sync.Mutex<Feed>>, quit: std.sync.Channel<()>) needs { sqlite.Raw, std.sys.Clock } {
+    let w = Watch { since: t3.config.now_ms() }
+    let db = sqlite.Db.open(path, .ReadOnly) catch { _ => return }
+    defer sqlite.Db.close(move db)
+    while true {
+        let _ = try w.read(db, feed)
+        if !(quit.recv_timeout(1_000_000_000) is .Err(.Timeout)) { return }
+    }
+}
