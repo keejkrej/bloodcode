@@ -257,6 +257,17 @@ int main(int argc, char **argv) {
     t3_shell_preview_start(1);
     COLORREF c = 0;
 
+    // After the workflow took away what says where the runtime is.
+    if (argc > 3 && !strcmp(argv[3], "missing")) {
+        t3_shell_preview_open(1, LEN(site));
+        pump(500);
+        said("without the runtime the page says so", number(g_state[1], "code", 0) == -9004 && !loads(1), g_state[1]);
+        said("and trying again does no harm", t3_shell_preview_open(1, LEN(site)) == 1 && t3_shell_preview_do(1, 5, 0) == 1, "");
+        t3_shell_preview_clear();
+        pump(300);
+        return g_failed != 0;
+    }
+
     uint64_t began = GetTickCount64();
     said("it takes an address", t3_shell_preview_open(1, LEN(site)) == 1, "");
     t3_shell_preview_place(1, 240.0f, 60.0f, 640.0f, 520.0f);
