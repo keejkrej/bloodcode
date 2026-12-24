@@ -22,6 +22,8 @@ const UNSETTLED: str = r#"
     UNION SELECT thread_id FROM orchestration_v2_projection_provider_threads WHERE status = 'active'
     UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
       WHERE type IN ('command_execution', 'dynamic_tool', 'subagent') AND status IN ('pending', 'running', 'waiting')
+    UNION SELECT thread_id FROM orchestration_v2_projection_turn_items
+      WHERE type = 'user_message' AND status = 'pending' AND json_extract(payload_json, '$.inputIntent') IN ('steer', 'promoted_queued_to_steer')
     UNION SELECT thread_id FROM orchestration_v2_projection_subagents WHERE origin = 'provider_native' AND status IN ('pending', 'running', 'waiting')
     UNION SELECT thread_id FROM orchestration_v2_projection_nodes
       WHERE run_id IS NULL AND kind = 'root_turn' AND status IN ('pending', 'running', 'waiting'))
@@ -100,21 +102,31 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End, settings: J, ali
     let next: Option<J> = if may_go_on { run_to_continue(db, thread, alive, tx.ms)? } else { .None }
     let again: Vec<J> = []
     for run in records(db, "runs", id, ACTIVE_RUN, [])? {
-        // A run is marked running before its provider accepts the prompt, so only a provider turn
-        // proves that the prompt arrived.
+        // A session can open before the provider reads a queued prompt. In that case the
+        // outstanding user item below takes precedence over the existence of a provider turn.
         let taken = has_rows(db, """
             SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn JOIN orchestration_v2_projection_run_attempts AS attempt
               ON attempt.attempt_id = turn.run_attempt_id WHERE attempt.run_id = ? LIMIT 1
             """, [.Text(run.str_or("id", ""))])?
         let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
-        if may_go_on && !taken && may_resend(db, thread, run, message, crashed, tx.ms)? {
+        let owns = message.is_str("runId", run.str_or("id", ""))
+        if may_go_on && !taken && owns && may_resend(db, thread, run, message, crashed, tx.ms)? {
             again.push(run.clone())
             continue
         }
         if is_wake(message) { wakes.push(run.str_or("id", "")) }
-        if !taken && (from_user(message) || is_wake(message)) && (run.is_str("status", "starting") || run.is_str("status", "running")) && run.lacks(ORIGIN) {
+        if !taken && owns && (from_user(message) || is_wake(message) || pending_input(db, run, message.str_or("id", ""))?.is_some())
+            && (run.is_str("status", "starting") || run.is_str("status", "running")) && run.lacks(ORIGIN) && !stop_reached(db, thread, run)? {
             unsent.push(run.clone())
         } else { cut.push(run.clone()) }
+    }
+    // The provider may have ended the turn just before reporting which steers it declined. A
+    // restart in between must find them even if the run and its session have already ended.
+    for item in records(db, "turn_items", id, "type = 'user_message' AND status = 'pending' AND json_extract(payload_json, '$$.inputIntent') IN ('queued_turn', 'steer', 'promoted_queued_to_steer')", [])? {
+        let name = item.str_or("runId", "")
+        if unsent.any({ r => r.is_str("id", name) }) { continue }
+        let .Some(run) = record(db, "runs", id, "run_id = ?2 AND status NOT IN ('queued','rolled_back')", [.Text(name.clone())])? else { continue }
+        return_input(db, Setup {}, mut tx, run, item.str_or("messageId", ""), "The server ${end.did}")?
     }
     for run in unsent {
         let about = about_run(run, run.str_or("rootNodeId", ""))
@@ -138,7 +150,7 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End, settings: J, ali
             emit(db, mut tx, id, "turn-item.updated", About { run: run.str_or("id", "") }, move back)?
         }
     }
-    let waiting = records(db, "runs", id, "status = 'queued'", [])?
+    let waiting = waiting_runs(db, id)?
     let place: i64 = 0
     for run in unsent {
         place += 1
@@ -147,15 +159,26 @@ fn recover_thread(db: sqlite.Db, mut tx: Tx, id: str, end: End, settings: J, ali
         back.set("startedAt", .Null)
         back.set("queueHeld", .Bool(!wakes.contains(run.str_or("id", ""))))
         back.set("queuePosition", J.int(place))
+        let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+        keep_selection(db, mut tx, id, run, message)?
         emit(db, mut tx, id, "run.updated", about_run(run, ""), move back)?
+        if !is_wake(message) {
+            emit(db, mut tx, id, "turn-item.updated", about_run(run, run.str_or("rootNodeId", "")), signal_item(run,
+                "server-recovery", "system_notice", "completed", end.title,
+                "The server ${end.did} before the agent confirmed receiving the message. Check its work before resuming the paused queue.", .Null, .Null, tx.now))?
+        }
     }
-    for run in waiting {
+    for w in waiting {
+        let run = w.run.clone()
         if run.is_true("queueHeld") && unsent.len() == 0 { continue }
         place += 1
-        let message = record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+        let message = w.message.clone()
         if is_wake(message) && !run.is_true("queueHeld") && unsent.len() == 0 { continue }
         let held = run.clone()
-        if !is_wake(message) { held.set("queueHeld", .Bool(true)) }
+        if !is_wake(message) {
+            held.set("queueHeld", .Bool(true))
+            keep_selection(db, mut tx, id, run, message)?
+        }
         if unsent.len() > 0 { held.set("queuePosition", J.int(place)) }
         emit(db, mut tx, id, "run.updated", about_run(run, ""), move held)?
     }

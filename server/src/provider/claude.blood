@@ -50,6 +50,8 @@ pub struct Claude {
     priv streamed: Set<str>
     /// Messages sent into the running turn that Claude has not picked up, by the id it was given.
     priv steers: std.OrderedMap<str, str>
+    /// UUID on the opening prompt, when that message was taken from the queue.
+    priv queued: str = ""
     /// How the run ends, unless Claude goes on with one of those. It ended a turn of its own, and
     /// begins the next by itself.
     priv held: Option<t3.core.ProviderEventKind> = .None
@@ -299,7 +301,8 @@ pub fn Claude.start(mut c: Claude, move turn: t3.core.StartTurn, blocks: Vec<str
     if !turn.title.is_empty() { c.title = turn.title.clone() }
     claude_unnamed(mut c)
     claude_name(mut c, mut out)
-    claude_prompt(mut c, turn, blocks, "", mut out)
+    let id = claude_prompt(mut c, turn, blocks, "", mut out)
+    c.queued = if turn.queued_message.is_empty() { "" } else { id.clone() }
     c.run = .Some(turn)
 }
 
@@ -446,6 +449,13 @@ fn claude_session_rules(ask: ClaudeAsk) -> str {
     t3.provider.js.array(out)
 }
 
+/// Starting a session or submitting the prompt is not a receipt for its contents.
+fn claude_read(mut c: Claude, mut out: Out) {
+    if c.queued.is_empty() { return }
+    if c.run is .Some(t) { out.read(t.queued_message) }
+    c.queued = ""
+}
+
 /// Feeds one line of Claude Code's output.
 pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
     let .Some(v) = t3.provider.js.parse(line) else { return }
@@ -471,10 +481,12 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
             c.tells = true
             let state = t3.provider.js.text(v, "state")
             if state == "queued" { return }
-            let .Some(message) = c.steers.remove(t3.provider.js.text(v, "command_uuid")) else { return }
-            if state == "started" { c.held = .None; return }
+            let id = t3.provider.js.text(v, "command_uuid")
+            if !id.is_empty() && c.queued == id && state is "started" | "completed" { return claude_read(mut c, mut out) }
+            let .Some(message) = c.steers.remove(id) else { return }
+            if state == "started" { c.held = .None; out.read(message); return }
             // Claude will not read it any more.
-            if state != "completed" { out.decline(message) }
+            if state == "completed" { out.read(message) } else { out.decline(message) }
             if c.steers.len() == 0 { claude_release(mut c, mut out) }
         }
         "system" => claude_system(mut c, v, mut out)
@@ -494,11 +506,13 @@ pub fn Claude.line(mut c: Claude, line: str, mut out: Out) {
 fn claude_release(mut c: Claude, mut out: Out) { if std.mem.replace(mut c.held, .None) is .Some(how) { claude_finish(mut c, how.clone(), mut out) } }
 
 /// An old Claude says neither that it read a message nor that it goes on with it, so the run ends
-/// once nothing came for this long. Then the message was read during the turn.
+/// once nothing came for this long. Silence alone cannot confirm delivery.
 const CLAUDE_SILENT_MS: u64 = 5000
 pub fn Claude.tick(mut c: Claude, mut out: Out) {
     if c.held.is_none() || c.tells || out.ms < c.held_ms + CLAUDE_SILENT_MS { return }
+    c.steers.for_each { _, message => out.uncertain(message) }
     c.steers.clear()
+    c.abandoned = true
     claude_release(mut c, mut out)
 }
 
@@ -516,7 +530,7 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         "init" => {
             if c.held.is_some() && !c.tells {
                 // It takes them one by one, in the order they came.
-                for id in c.steers.keys() { let _ = c.steers.remove(id); break }
+                for id in c.steers.keys() { if c.steers.remove(id) is .Some(message) { out.read(message) }; break }
                 c.held = .None
             }
             out.opened = true
@@ -751,6 +765,7 @@ fn claude_assistant(mut c: Claude, v: std.json.Value, mut out: Out) {
         c.said = c.session.clone()
         out.emit(.SessionStarted { native_id: c.session.clone() })
     }
+    claude_read(mut c, mut out)
     c.mark = t3.provider.js.word(v, "uuid") ?? c.mark.clone()
     let speed = t3.provider.js.text(t3.provider.js.sub(m, "usage"), "speed")
     if speed == "fast" {
@@ -1212,7 +1227,10 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
     }
     c.ledger = told
     if c.run.is_none() { return }
-    for id in t3.provider.js.texts(v, "user_message_uuids") { let _ = c.steers.remove(id) }
+    for id in t3.provider.js.texts(v, "user_message_uuids") {
+        if id == c.queued { claude_read(mut c, mut out) }
+        if c.steers.remove(id) is .Some(message) { out.read(message) }
+    }
     let origin = t3.provider.js.text(t3.provider.js.sub(v, "origin"), "kind")
     // A finished background task wakes Claude for a turn of its own.
     if !origin.is_empty() && origin != "human" { return }
@@ -1243,6 +1261,7 @@ fn claude_result(mut c: Claude, v: std.json.Value, mut out: Out) {
         return
     }
     if !failed {
+        claude_read(mut c, mut out)
         claude_fast(mut c, v, mut out)
         if claude_holds(mut c, .TurnCompleted, out.ms) { return }
         claude_finish(mut c, .TurnCompleted, mut out)
@@ -1273,6 +1292,8 @@ fn claude_fail(mut c: Claude, class: str, message: str, code: Option<str>, mut o
 
 fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Out) {
     if c.run.is_none() { return }
+    if how is .TurnFailed { .. } && !c.queued.is_empty() && c.run is .Some(t) { out.uncertain(t.queued_message) }
+    c.queued = ""
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
     let open = std.mem.replace(mut c.open, std.OrderedMap.new())
     open.for_each { id, item =>
@@ -1313,7 +1334,9 @@ pub fn Claude.exited(mut c: Claude, detail: str, mut out: Out) {
     if c.stopping { claude_finish(mut c, .TurnInterrupted, mut out) } else {
         if detail.contains("No conversation found") { c.session = "" }
         if claude_unforked(mut c, detail, mut out) { return }
-        // The turn itself had ended. What it left unread gets a run of its own.
+        // The process could have taken up a message just before the connection broke.
+        c.steers.for_each { _, message => out.uncertain(message) }
+        c.steers.clear()
         if c.held.is_some() { return claude_release(mut c, mut out) }
         claude_fail(mut c, "transport_error", detail, .None, mut out)
     }
