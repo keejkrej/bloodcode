@@ -6,6 +6,7 @@
 set -eu
 tools=$(cd "$(dirname "$0")" && pwd)
 openssl=$tools/openssl.sh
+headers=$tools/windows-headers.pl
 common=mingw-w64-common_12.0.0-5_all.deb
 common_sum=97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990
 libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
@@ -16,7 +17,7 @@ debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/m
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
-root=$cache/windows-x64-$(cat "$0" "$openssl" | shasum -a 256 | cut -c1-12)
+root=$cache/windows-x64-$(cat "$0" "$openssl" "$headers" | shasum -a 256 | cut -c1-12)
 perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip"
 ready=$(perl "$tools/cache.pl" ready "$root")
 if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
@@ -59,6 +60,7 @@ lib=$work/root/lib
 # One package's headers are mostly links to the other's.
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
+perl "$headers" "$work/root/include"
 for n in kernel32 synchronization bcrypt ws2_32 ucrt iphlpapi advapi32 crypt32 user32 d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid gdi32 shell32 shlwapi uuid comdlg32 uiautomationcore windowscodecs; do cp "$ucrt/lib/lib$n.a" "$lib/$n.lib"; done
 for f in crt2.o libmingw32.a libmingwex.a; do cp "$ucrt/lib/$f" "$lib/"; done
 
@@ -89,10 +91,40 @@ __chkstk:
     ret
 S
 echo 'int _fltused = 1;' > "$work/float.c"
+# What a processor without F16C needs to turn a float into a half and back, rounding to the nearest even.
+cat > "$work/half.c" <<'C'
+typedef union { float f; unsigned u; } whole;
+typedef union { _Float16 h; unsigned short u; } half;
+_Float16 __truncsfhf2(float f) {
+    whole in = {.f = f};
+    half out;
+    unsigned sign = in.u >> 16 & 0x8000, a = in.u & 0x7fffffff;
+    if (a > 0x7f800000) out.u = sign | 0x7e00 | (a >> 13 & 0x1ff);
+    else if (a >= 0x477ff000) out.u = sign | 0x7c00;
+    else if (a < 0x33000001) out.u = sign;
+    else {
+        unsigned drop = 13, m = a;
+        if (a < 0x38800000) { drop = 126 - (a >> 23); m = (a & 0x7fffff) | 0x800000; }
+        else m -= 112u << 23;
+        unsigned r = m >> drop, rest = m & ((1u << drop) - 1), mid = 1u << (drop - 1);
+        out.u = sign | (r + (rest > mid || (rest == mid && (r & 1))));
+    }
+    return out.h;
+}
+float __extendhfsf2(_Float16 h) {
+    half in = {.h = h};
+    unsigned sign = (in.u & 0x8000u) << 16, a = in.u & 0x7fff;
+    if (a >= 0x7c00) return ((whole){.u = sign | 0x7f800000 | (a & 0x3ff) << 13}).f;
+    if (a >= 0x400) return ((whole){.u = sign | ((a << 13) + (112u << 23))}).f;
+    whole small = {.f = (float)a * 0x1p-24f};
+    small.u |= sign;
+    return small.f;
+}
+C
 echo 'typedef int nothing;' > "$work/empty.c"
 $gnu -c "$work/probe.S" -o "$work/probe.o"
-for f in float empty; do $gnu -c "$work/$f.c" -o "$work/$f.o"; done
-"$ar" rcsD "$lib/vcruntime.lib" "$work/probe.o" "$work/float.o"
+for f in float half empty; do $gnu -O2 -c "$work/$f.c" -o "$work/$f.o"; done
+"$ar" rcsD "$lib/vcruntime.lib" "$work/probe.o" "$work/float.o" "$work/half.o"
 # Blood and clang name these of Microsoft's; the C library above has what they would hold.
 for n in msvcrt.lib legacy_stdio_definitions.lib liblibcmt.a liboldnames.a; do "$ar" rcsD "$lib/$n" "$work/empty.o"; done
 say "compiling SQLite for windows-x64"
@@ -103,20 +135,31 @@ $gnu -nostdlibinc -isystem "$work/root/include" -O2 -DSQLITE_ENABLE_FTS5 -DSQLIT
 BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 
 # Blood builds for Microsoft's names and calling rules, which mingw-w64 shares on this processor. C files
-# are compiled the GNU way, as these headers want it, and a link gets the libraries and start-up code.
+# are compiled the GNU way, as these headers want it, and a link gets the libraries and start-up code. Clang's own
+# headers have three instructions of no use here in assembly too; their include guards leave those out.
+# For a windowed program BLOODCODE_WINDOWS_SUBSYSTEM is windows, and the compiled resource BLOODCODE_WINDOWS_RES
+# takes the place of the one that Blood makes, which has neither an icon nor our version.
 cat > "$work/root/bin/clang" <<W
 #!/bin/sh
 case " \$* " in
-    *" -c "*.c" "|*" -E "*.c" ")
+    *" -c "*.[ci]" "|*" -E "*.c" ")
         n=\$#
         while [ \$n -gt 0 ]; do
             a=\$1; shift; n=\$((n - 1))
             case "\$a" in --target=*) a=--target=x86_64-w64-windows-gnu ;; esac
             set -- "\$@" "\$a"
         done
-        exec '$clang' -nostdlibinc -isystem '$root/include' "\$@" ;;
-    *" -fuse-ld=lld "*) exec '$clang' "\$@" -Wl,-lldmingw -Wl,/entry:mainCRTStartup -Wl,/subsystem:console '-Wl,-libpath:$root/lib' \\
-        '$root/lib/crt2.o' '$root/lib/libmingw32.a' '$root/lib/libmingwex.a' ;;
+        exec '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
+            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H "\$@" ;;
+    *" -fuse-ld=lld "*)
+        if [ -n "\${BLOODCODE_WINDOWS_RES:-}" ]; then
+            res=
+            for a in "\$@"; do case "\$a" in @*) res=\$(sed -n '/blood-embed\.res"*\$/{s/^"//;s/"\$//;p;}' "\${a#@}") ;; esac; done
+            [ -f "\$res" ] || { echo "clang: found no resource of Blood's to replace" >&2; exit 1; }
+            cp "\$BLOODCODE_WINDOWS_RES" "\$res"
+        fi
+        exec '$clang' "\$@" -Wl,-lldmingw -Wl,/entry:mainCRTStartup \\
+        -Wl,/subsystem:\${BLOODCODE_WINDOWS_SUBSYSTEM:-console} '-Wl,-libpath:$root/lib' '$root/lib/crt2.o' '$root/lib/libmingw32.a' '$root/lib/libmingwex.a' ;;
 esac
 exec '$clang' "\$@"
 W
