@@ -27,8 +27,9 @@ const plan = path.join(root, "plan")
 // The official server links to no plain loopback address, but takes one that is written like this.
 fs.writeFileSync(plan, (connects ? ["connect", `${one.url}/pair#token=${await one.code()}`, `https://[::ffff:7f00:1]:${base + 3}/pair#token=${await two.code()}`, "", "", ""] : [`https://localhost:${base + 3}`, await one.code(), `${two.url}/pair#token=${await two.code()}`, ...["here", "first", "second"].map(f.repoOf)]).join("\n"), { mode: 0o600 })
 
-const home = f.homeOf("local")
-const window = spawn(app, ["--base-dir", home, "--t3", ours, "--port", base, "--fleet-test", out, "--project", plan, "--root", ca.pem], { cwd: root, env: f.environment(home), stdio: ["ignore", "ignore", "pipe"] })
+const home = f.homeOf("local"), shots = path.join(root, "shots")
+fs.mkdirSync(shots, { mode: 0o700 })
+const window = spawn(app, ["--base-dir", home, "--t3", ours, "--port", base, "--fleet-test", shots, "--project", plan, "--root", ca.pem], { cwd: root, env: f.environment(home), stdio: ["ignore", "ignore", "pipe"] })
 f.children.add(window)
 let failed = 0, rest = ""
 window.stderr.setEncoding("utf8").on("data", (d) => {
@@ -44,6 +45,9 @@ const slow = setTimeout(() => window.kill(), 110000)
 const code = await new Promise((done) => window.on("exit", done))
 clearTimeout(slow)
 f.children.delete(window)
+for (const item of fs.readdirSync(shots, { withFileTypes: true })) {
+  if (item.isFile() && (item.name === "fleet-done" || item.name.endsWith(".png"))) fs.copyFileSync(path.join(shots, item.name), path.join(out, item.name))
+}
 check("the window came to its end", code === 0 && failed === 0 && fs.existsSync(path.join(out, "fleet-done")), code)
 const sessions = path.join(home, "userdata/native-client-sessions"), kept = fs.existsSync(sessions) ? fs.readdirSync(sessions) : []
 if (connects) check("each machine's session is a file, not in the Keychain", kept.length === 2, kept)
