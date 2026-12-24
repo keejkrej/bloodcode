@@ -22,6 +22,9 @@ function tell(title, text, { ask, again } = {}) {
 }
 notice.querySelector("#again").addEventListener("click", () => location.reload())
 
+/** The link to another machine that this page was opened with, until the program takes it. */
+let offer = ""
+
 /** Asks for a pairing code until one works. */
 function askForCode(why) {
   const form = notice.querySelector("form"), field = form.querySelector("input")
@@ -40,7 +43,8 @@ function askForCode(why) {
 }
 
 async function enter() {
-  const code = takeCode()
+  const link = takeCode(), code = link.code
+  offer = link.offer
   if (code) {
     const trouble = await pair(code)
     if (!trouble) return
@@ -49,7 +53,7 @@ async function enter() {
     return
   }
   // Without an answer the app starts anyway: it shows that, and tries again.
-  if (await signedIn() === "no") return askForCode("")
+  if (await signedIn() === "no") return askForCode(offer ? "This browser needs a code from the T3 server of this page first. Then it asks about the machine in the link." : "")
 }
 
 function store(key) { return key === "open" ? sessionStorage : localStorage }
@@ -115,7 +119,7 @@ async function start() {
       if (got instanceof Blob) got = files.keep(got, name)[0]
       put(CAME.answer, [Number(n), Number(id), status], utf8.encode(got))
     },
-    t3_web_host_load: (at, len) => { const key = text(at, len); let had = ""; try { had = store(key).getItem("t3code:" + key) ?? "" } catch {} body = utf8.encode(had) },
+    t3_web_host_load: (at, len) => { const key = text(at, len); let had = ""; if (key === "offer") { had = offer; offer = "" } else try { had = store(key).getItem("t3code:" + key) ?? "" } catch {} body = utf8.encode(had) },
     t3_web_host_save: (at, len, t, tLen) => { const key = text(at, len); try { store(key).setItem("t3code:" + key, text(t, tLen)) } catch {} },
     t3_web_host_pick_files: () => files.pick(attach),
     t3_web_host_keep_text: (at, len) => attach([new File([text(at, len)], `pasted-text-${Date.now()}.txt`, { type: "text/plain" })]),

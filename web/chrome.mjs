@@ -26,7 +26,7 @@ export async function open({ width = 1280, height = 860, scale = 2, args = [] } 
     const ws = new WebSocket(url)
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no })
     let n = 0
-    const waiting = new Map(), errors = [], requests = []
+    const waiting = new Map(), errors = [], requests = [], heard = []
     const raw = (method, params = {}, sessionId) => new Promise((ok, no) => {
       const id = ++n
       // An answer can get lost, and a check must end all the same.
@@ -38,6 +38,7 @@ export async function open({ width = 1280, height = 860, scale = 2, args = [] } 
       const j = JSON.parse(m.data)
       if (j.id) { const w = waiting.get(j.id); waiting.delete(j.id); if (!w) return; if (j.error) w[1](new Error(j.error.message)); else w[0](j.result); return }
       const p = j.params
+      for (const [what, f] of heard) if (what === j.method) f(p)
       if (j.method === "Network.requestWillBeSent") requests.push(p.request.url)
       if (j.method === "Network.webSocketCreated") requests.push(p.url)
       if (j.method === "Runtime.exceptionThrown") errors.push(p.exceptionDetails.exception?.description ?? p.exceptionDetails.text)
@@ -70,6 +71,7 @@ export async function open({ width = 1280, height = 860, scale = 2, args = [] } 
     }
     return {
       cdp, js, mouse, key, size, errors, requests, close,
+      on: (what, f) => heard.push([what, f]),
       go: (url) => cdp("Page.navigate", { url }),
       type: (text) => cdp("Input.insertText", { text }),
       wheel: (x, y, deltaY) => cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x, y, deltaX: 0, deltaY }),
