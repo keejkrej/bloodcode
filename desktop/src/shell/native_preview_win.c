@@ -10,7 +10,7 @@
 #include <mfidl.h>
 #include <mfreadwrite.h>
 #include <wincodec.h>
-#include <WebView2.h>
+#include "WebView2.h"
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
 bool t3_shell_is_quiet(void);
