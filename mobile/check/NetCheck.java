@@ -211,10 +211,22 @@ final class NetCheck {
         check("a resumed feed starts with a snapshot at the cursor", before.roster != null && before.seq == question.seq);
         Feed.Update cleared = nextThread(second, replay, "clear", first);
         check("a duplicate event cannot cause a second update", second.accept(Map.of("t", "thread", "seq", cleared.seq)) == null);
-        refused("a missed event forces a fresh connection", () -> second.accept(Map.of("t", "thread", "seq", cleared.seq + 2)));
-        control("done");
-        nextThread(second, replay, "done", first);
+        check("ordinary disconnects resume at the last processed event", Feed.resume(cleared.seq, new IOException()) == cleared.seq);
+        long after;
+        try {
+            second.accept(Map.of("t", "thread", "seq", cleared.seq + 2));
+            throw new AssertionError("an event gap went unnoticed");
+        } catch (IOException gap) { after = Feed.resume(cleared.seq, gap); }
+        check("a gap discards the cursor instead of repeating the same replay", after == -1);
         again.close();
+        Net fresh = new Net();
+        Net.Wire snapshot = resumed.feed(fresh, after);
+        Feed reset = new Feed(origin);
+        Feed.Update current = reset.accept(read(snapshot.next()));
+        check("a fresh snapshot follows the gap", current.roster != null && current.seq >= cleared.seq);
+        control("done");
+        nextThread(reset, snapshot, "done", first);
+        fresh.close();
         Delay late = new Delay();
         Keys other = new Keys();
         String another = login(origin, other);

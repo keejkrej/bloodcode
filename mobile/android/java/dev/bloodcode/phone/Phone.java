@@ -343,6 +343,7 @@ public final class Phone extends Application {
 
     boolean wantsUpdates() { return remembered() && prefs.getBoolean("updates", false); }
     long cursor() { return prefs.getLong("cursor", -1); }
+    void resetCursor() { prefs.edit().remove("cursor").apply(); }
     void consumed(Feed.Update update) {
         if (wantsUpdates()) {
             alerts.reconcile(update);
