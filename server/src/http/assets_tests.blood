@@ -7,6 +7,85 @@ fn file(path: str, st: std.sys.Stat, mime: str, download: bool, page: bool) -> t
     t3.files.Asset { path: path.clone(), device: st.dev, inode: st.inode, len: st.len, modified_ns: st.modified.ns, mime: .Some(mime.clone()), download, page }
 }
 
+/// Parse real header and body bytes before invoking the file worker, without opening a socket.
+fn file_reply(home: str, r: httpd.TestReq, now: i64) -> httpd.Response needs { std.sys.Fs, std.sys.Random, sqlite.Raw } {
+    let bytes = r.to_http1_bytes() ?? return httpd.Response.empty(0)
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(bytes.view_of())
+    let at: u64 = 0
+    let .Whole { req } = httpd.next_request(rx.view_of(), mut at, t3.files.FILE_LIMIT) else { return httpd.Response.empty(0) }
+    let route = if req.head.method is .Post { UPLOAD } else { ASSET }
+    file_request(home, route, httpd.Request.from_wire(req, move rx), now)
+}
+
+fn dashboard_file(move r: httpd.TestReq, token: str) -> httpd.TestReq {
+    r.header("Origin", "https://dashboard.example.test").header("X-T3-Relay", "fixture").header("X-Bloodcode-Asset", token)
+}
+
+test "a relay file header carries one grant for the signed upload or download" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = std.sys.Fs.resolve(dir.path())?
+        t3.config.prepare_home(wire.Paths.under(home))?
+        let files = t3.files.Files.new(t3.vcs.new_git(home, t3.vcs.git_around(home, [])))
+        defer t3.files.Files.release(move files)
+        let now = t3.config.now_ms()
+        let ask = r#"{"type":"file","name":"a.txt","mimeType":"text/plain","sizeBytes":5}"#
+        let made = t3.files.handle(files, "attachments.createUploadUrl", ask)
+        let issued: std.json.Value = match made { .Value(v) => t3.provider.js.parse(v) ?? .Null, _ => .Null }
+        let id = t3.provider.js.text(issued, "attachmentId")
+        let original = t3.provider.js.text(issued, "relativeUrl")
+        let token = after(original, "/api/attachments/upload/") ?? ""
+        let up = "/api/attachments/upload/file"
+        let get = "/api/assets/file"
+        let post = dashboard_file(httpd.TestReq.post(up), token).body_text("hello")
+        let other = t3.platform.join(home, "other")
+        t3.config.prepare_home(wire.Paths.under(other))?
+        assert file_reply(other, post, now).status == 404
+        assert file_reply(home, post, t3.provider.js.int(issued, "expiresAt") ?? 0).status == 404
+        assert file_reply(home, post.clone().body_text("four"), now).status == 400
+        assert file_reply(home, dashboard_file(httpd.TestReq.get(get), token), now).status == 404
+        assert file_reply(home, dashboard_file(httpd.TestReq.post(original), token).body_text("hello"), now).status == 404
+        assert file_reply(home, dashboard_file(httpd.TestReq.post("$up?token=other"), token).body_text("hello"), now).status == 404
+        for (name, value) in [("x-bloodcode-asset", token), ("Authorization", "Bearer other"), ("DPoP", "other"), ("Cookie", "session=other")] {
+            let refused = file_reply(home, post.clone().header(name, value), now)
+            assert refused.status == 404 && refused.body == .Text("Not Found")
+        }
+        assert t3.files.attachment_file(home, id) is .None
+        let sent = file_reply(home, post, now)
+        assert sent.status == 204 && head(sent, "cache-control") == "no-store" && sent.body.is_empty()
+        assert file_reply(home, httpd.TestReq.post(original).body_text("hello"), now).status == 204
+        assert file_reply(home, post.clone().body_text("other"), now).status == 409
+
+        let show = t3.files.handle(files, "assets.createUrl", "{\"resource\":{\"_tag\":\"attachment\",\"attachmentId\":\"$id\",\"fileName\":\"a.txt\"}}")
+        let signed: std.json.Value = match show { .Value(v) => t3.provider.js.parse(v) ?? .Null, _ => .Null }
+        let path = t3.provider.js.text(signed, "relativeUrl")
+        let grant = (after(path, "/api/assets/") ?? "").split("/")[0].clone()
+        let read = dashboard_file(httpd.TestReq.get(get), grant)
+        let whole = file_reply(home, read, now)
+        assert whole.status == 200 && std.bytes.eq(whole.body.as_bytes(), b"hello")
+        assert head(whole, "cache-control") == "no-store" && !whole.headers.contains(grant)
+        assert head(whole, "content-disposition") == "attachment; filename=\"a.txt\""
+        let part = file_reply(home, read.clone().header("Range", "bytes=1-3"), now)
+        assert part.status == 206 && head(part, "content-range") == "bytes 1-3/5" && std.bytes.eq(part.body.as_bytes(), b"ell")
+        assert head(part, "cache-control") == "no-store" && file_reply(home, read.clone().header("Range", "bytes=5-"), now).status == 416
+        let tag = head(whole, "etag")
+        assert file_reply(home, read.clone().header("If-None-Match", tag), now).status == 200
+        assert file_reply(home, httpd.TestReq.get(path).header("If-None-Match", tag), now).status == 304
+        assert file_reply(home, read, t3.provider.js.int(signed, "expiresAt") ?? 0).status == 404
+        assert file_reply(home, dashboard_file(httpd.TestReq.post(up), grant).body_text("hello"), now).status == 404
+        assert file_reply(home, dashboard_file(httpd.TestReq.get(path), grant), now).status == 404
+        assert file_reply(home, dashboard_file(httpd.TestReq.get("$get?name=other"), grant), now).status == 404
+        assert file_reply(home, httpd.TestReq.get(get).header(ASSET_HEADER, grant), now).status == 404
+        for bad in ["", "$grant, $grant", "$grant/a.txt", "Bearer $grant", "${grant}x"] {
+            assert file_reply(home, dashboard_file(httpd.TestReq.get(get), bad), now).status == 404
+        }
+        t3.files.delete_upload(home, id)
+        assert file_reply(home, read, now).status == 404
+    }
+}
+
 test "files go out whole, in parts, or not at all, with headers that keep them harmless" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?

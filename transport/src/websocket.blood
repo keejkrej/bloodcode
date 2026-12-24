@@ -1,0 +1,106 @@
+/// Drive the HTTP package's WebSocket state machine over a native or explicitly
+/// plain socket. It owns all handshake validation, framing and message limits.
+namespace transport
+
+@derive(Show)
+pub enum WsError { Transport(Error), Protocol(http.WsError) }
+
+pub linear struct WebSocket {
+    priv socket: Socket
+    priv client: http.WsClient
+    priv pending: Vec<http.WsEvent> = []
+    priv deferred: Option<WsError> = .None
+    priv broken: bool = false
+}
+
+fn mask() -> [u8; 4] needs { std.sys.Random } fails { WsError } {
+    let b = std.sys.Random.bytes(4) ?? fail .Transport(.Protocol)
+    [b[0], b[1], b[2], b[3]]
+}
+
+/// Once a partial write fails, never resend its prefix or append a Close frame.
+fn WebSocket.flush(mut w: WebSocket, until: u64) needs { IO, std.sys.Random } fails { WsError } {
+    if w.broken { fail .Transport(.Closed) }
+    w.broken = true
+    while w.client.has_pending_reply() { let _ = w.client.encode_next_reply(mask()?) }
+    let n = w.client.tx_view().len()
+    if n > 0 {
+        w.socket.write_all(w.client.tx_view(), until) catch { e => fail .Transport(e) }
+        w.client.consume_tx(n)
+    }
+    w.broken = false
+}
+
+fn WebSocket.receive(mut w: WebSocket, until: u64) needs { IO, std.sys.Random } fails { WsError } {
+    let bytes = std.bytes.Bytes.new()
+    let n = w.socket.read(mut bytes, RECORD, until) catch { e => fail .Transport(e) }
+    if n == 0 { w.client.on_eof(mut w.pending) }
+    else {
+        // During ordinary reads the desktop uses a 1 ms polling deadline.
+        // Match http.WsConn's separate budget for a masked Pong or Close.
+        let reply = if w.client.phase() is .Open { std.num.max(until, http.read_deadline(std.sys.Clock.now(), 5000)) } else { until }
+        w.client.receive(bytes.view_of(), mut w.pending) catch { e => w.deferred = .Some(.Protocol(e)) }
+        w.flush(reply) catch { e => if w.deferred is .None { w.deferred = .Some(e) } }
+    }
+    // Preserve events delivered before a protocol or reply error in this batch.
+    w.pending.reverse()
+}
+
+/// After a short poll expires the last TCP bytes may already be in OpenSSL.
+/// Give those bytes and any queued events another turn before sleeping.
+pub fn WebSocket.resume_read(w: WebSocket) -> bool {
+    !w.pending.is_empty() || w.deferred is .Some(_) || w.broken || w.socket.resume_read()
+}
+
+pub fn WebSocket.next_event(mut w: WebSocket, until: u64) -> Option<http.WsEvent>
+    needs { IO, std.sys.Random } fails { WsError }
+{
+    loop {
+        if !w.pending.is_empty() { return .Some(w.pending.pop() ?? fail .Transport(.Closed)) }
+        if move std.mem.replace(mut w.deferred, .None) is .Some(e) { fail e }
+        if w.broken { fail .Transport(.Closed) }
+        if w.client.phase() is .Closed { return .None }
+        w.receive(until)?
+    }
+}
+
+fn WebSocket.upgrade(mut w: WebSocket, until: u64) needs { IO, std.sys.Random } fails { WsError } {
+    w.flush(until)?
+    if !(w.next_event(until)? is .Some(.Opened { .. })) { fail .Transport(.Closed) }
+    if w.pending.is_empty() && move std.mem.replace(mut w.deferred, .None) is .Some(e) { fail e }
+}
+
+pub fn WebSocket.open(move socket: Socket, move client: http.WsClient, until: u64) -> WebSocket
+    needs { IO, std.sys.Random } fails { WsError }
+{
+    let w = WebSocket { socket: move socket, client: move client }
+    w.upgrade(until) catch { e => {
+        let WebSocket { socket: failed, .. } = move w
+        failed.close()
+        fail e
+    } }
+    move w
+}
+
+pub fn WebSocket.send_text(mut w: WebSocket, text: str, until: u64) needs { IO, std.sys.Random } fails { WsError } {
+    if w.broken { fail .Transport(.Closed) }
+    let key = mask()?
+    w.client.send_text(text, key) catch { e => fail .Protocol(e) }
+    w.flush(until)?
+}
+
+fn WebSocket.finish(mut w: WebSocket, until: u64) needs { IO, std.sys.Random } fails { WsError } {
+    if w.broken || w.deferred is .Some(_) || !(w.client.phase() is .Open) { return }
+    let key = mask()?
+    w.client.close(http.WsClose.normal(), key) catch { e => fail .Protocol(e) }
+    w.flush(until)?
+    while !(w.client.phase() is .Closed) {
+        if w.next_event(until)? is .None { break }
+    }
+}
+
+pub fn WebSocket.close(move w: WebSocket, timeout_ms: u64) needs { IO, std.sys.Random } {
+    let _ = try w.finish(http.read_deadline(std.sys.Clock.now(), timeout_ms))
+    let WebSocket { socket, .. } = move w
+    socket.close()
+}

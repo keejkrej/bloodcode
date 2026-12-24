@@ -21,8 +21,8 @@ import { approve, Browser, check, finish, frame, freePort, link, messages, onlin
 const program = path.resolve(process.argv[2]);
 const size = Number(process.env.SIZE ?? 25_000_000);
 const DELAY = 35, UP = 37_000_000 / 8000, DOWN = 54_000_000 / 8000, MSS = 1448, BUFFER = 1 << 20;
-// To the connector this name is this machine, and to the relay it is one that needs https.
-const NAME = "far.notlocalhost";
+// Only .localhost is routed to loopback by the connector. The front performs real TLS.
+const NAME = "far.localhost";
 setTimeout(() => { check("it ends in time", false); finish(); }, 170_000).unref();
 
 // ---- the home's line, which machine and visitor share ----
@@ -132,7 +132,7 @@ const door = net.createServer({ allowHalfOpen: true }, (a) => a.once("data", (d)
 }).on("error", () => {})).listen(front, "127.0.0.1");
 
 const traced = process.env.TRACE ? { RELAY_TRACE: "1" } : {};
-const r = await relay(program, await signInService(), { port, env: { RELAY_TEST_LOCAL: "yes", RELAY_DOMAIN: `${NAME}:${front}`, ...traced } });
+const r = await relay(program, await signInService(), { port, env: { RELAY_TEST_TLS: "yes", RELAY_DOMAIN: `${NAME}:${front}`, ...traced } });
 r.origin = `https://${NAME}:${front}`;
 const me = new Browser("198.51.100.7");
 await signIn(me, r);
@@ -144,7 +144,7 @@ await approve(me, r, box.code);
 const origin = await online(box), host = new URL(origin).host;
 
 // ---- the visitor ----
-const to = { host: "127.0.0.1", port: front, servername: NAME, rejectUnauthorized: false };
+const to = { host: "127.0.0.1", port: front, servername: NAME, ca: fs.readFileSync(file("ca.pem")) };
 const chat = tls.connect(to);
 let over = false, came = 0, heard = () => {};
 chat.on("error", () => {}); chat.on("close", () => { over = true; heard(); });

@@ -1,0 +1,243 @@
+/// Nonblocking TLS over a Blood-owned socket. OpenSSL sees ciphertext only in
+/// bounded memory BIOs, never a descriptor or a deadline.
+namespace transport
+
+shareable extern service Raw {
+    fn new() -> u64 = "bc_tls_new"
+    fn trust(h: u64, kind: i32, cert: [u8]) -> i32 = "bc_tls_trust"
+    fn start(h: u64, host: [u8], ip: i32) -> i32 = "bc_tls_start"
+    fn handshake(h: u64) -> i32 = "bc_tls_handshake"
+    fn read(h: u64, mut dst: [u8]) -> i32 = "bc_tls_read"
+    fn write(h: u64, src: [u8]) -> i32 = "bc_tls_write"
+    fn feed(h: u64, bytes: [u8]) -> i32 = "bc_tls_feed"
+    fn drain(h: u64, mut dst: [u8]) -> i32 = "bc_tls_drain"
+    fn shutdown(h: u64) = "bc_tls_shutdown"
+    fn free(h: u64) = "bc_tls_free"
+}
+
+pub bundle Native = { Raw }
+
+@derive(Copy, Eq, Show)
+pub enum Error { Roots, Name, Certificate, Issuer, Date, Version, Protocol, Closed, Network, Timeout, Cancelled, Response, TooLarge }
+
+/// Progress is separate from readiness. A caller can cancel or check its
+/// deadline even if new encrypted records keep arriving without a pause.
+@derive(Copy, Eq, Show)
+pub enum Step { Moved(u64), Again, Read, Write, End }
+
+const RECORD: u64 = 16_384
+
+pub linear struct Stream {
+    priv fd: std.os.Fd
+    priv handle: u64
+    priv open: bool
+    priv rx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv from: u64 = 0
+    priv to: u64 = 0
+    priv retry: u64 = 0
+    priv resume: bool = false
+}
+
+fn trust(h: u64, roots: std.sys.RootSource) -> bool needs { Native } {
+    match roots {
+        .Pem { bytes } => Raw.trust(h, 0, bytes.view_of()) == 1
+        .Der { certs, ca_only, denied } => {
+            if certs.is_empty() { return false }
+            for cert in certs { if Raw.trust(h, if ca_only { 2 } else { 1 }, cert) != 1 { return false } }
+            for cert in denied { if Raw.trust(h, 3, cert) != 1 { return false } }
+            true
+        }
+    }
+}
+
+/// Check an explicit CA file before the connector starts its retry loop.
+/// Use the same loader as a live connection with a fresh, empty trust store.
+pub fn valid_ca_bundle(bytes: [u8]) -> bool needs { Native } {
+    let h = Raw.new()
+    if h == 0 { return false }
+    defer Raw.free(h)
+    Raw.trust(h, 0, bytes) == 1
+}
+
+/// A host is always the name in the URL, never an address obtained from DNS.
+/// Reject empty labels and wildcard patterns as reference identities.
+fn valid_dns(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 { return false }
+    let numeric = true
+    for part in host.split(".") {
+        if part.is_empty() || part.len() > 63 || part.starts_with("-") || part.ends_with("-") { return false }
+        numeric = true
+        for b in std.bytes.of_str(part) {
+            if b >= '0' && b <= '9' { continue }
+            if !(std.text.is_ascii_alpha(b) || b == '-' || b == '_') { return false }
+            numeric = false
+        }
+    }
+    !numeric
+}
+
+fn prepare(fd: std.os.Fd, host: str, roots: std.sys.RootSource) -> u64 needs { Native, std.sys.Net } fails { Error } {
+    let ip = http.parse_ip(host) is .Some(_)
+    if !ip && !valid_dns(host) { fail .Name }
+    std.sys.Net.set_nonblocking(fd, true) ?? fail .Network
+    let h = Raw.new()
+    if h == 0 { fail .Protocol }
+    if !trust(h, roots) { Raw.free(h); fail .Roots }
+    if Raw.start(h, host, if ip { 1 } else { 0 }) != 1 { Raw.free(h); fail .Protocol }
+    h
+}
+
+/// Owns the descriptor on every path. Call advance until the handshake completes.
+pub fn Stream.client(move fd: std.os.Fd, host: str, roots: std.sys.RootSource) -> Stream
+    needs { Native, std.sys.Net } fails { Error }
+{
+    let h = prepare(fd, host, roots) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    Stream { fd: move fd, handle: h, open: false, tx: std.bytes.Bytes.zeroed(RECORD) }
+}
+
+/// Used only for a separately authorized cleartext connection.
+fn Stream.plain(move fd: std.os.Fd) -> Stream needs { std.sys.Net } fails { Error } {
+    std.sys.Net.set_nonblocking(fd, true) ?? { std.sys.Net.close_quiet(move fd); fail .Network }
+    Stream { fd: move fd, handle: 0, open: true }
+}
+
+pub fn Stream.fd(s: Stream) -> i32 { s.fd.borrow().raw_fd() }
+pub fn Stream.wants_write(s: Stream) -> bool { s.from < s.to }
+
+/// A bounded read turn may leave plaintext or a complete record in OpenSSL.
+/// In that case run another turn without waiting for a second socket wakeup.
+pub fn Stream.resume_read(s: Stream) -> bool { s.resume && !s.wants_write() }
+
+/// The ciphertext cursor advances only by the actual write count. The BIO
+/// cannot grow during this loop and holds at most 64 KiB.
+pub fn Stream.flush(mut s: Stream) -> bool needs { Native, std.sys.Net } fails { Error } {
+    if s.handle == 0 { return true }
+    loop {
+        if s.from == s.to {
+            let n = Raw.drain(s.handle, mut s.tx.slice_mut(0, RECORD))
+            if n < 0 { fail .Protocol }
+            if n == 0 { return true }
+            s.from = 0
+            s.to = n.to_u64()
+        }
+        let wrote: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(s.fd, s.tx.view_range(s.from, s.to), b"")
+        match wrote {
+            .Ok(n) => { if n == 0 { fail .Closed }; s.from += n }
+            .Err(e) => { if e.kind is .WouldBlock || e.is_interrupted() { return false }; fail .Network }
+        }
+    }
+}
+
+fn rejected(rc: i32) -> Error {
+    match rc { -4 => .Certificate, -5 => .Name, -6 => .Date, -7 => .Issuer, -8 => .Version, _ => .Protocol }
+}
+
+/// Always drain generated records before sleeping for input. A TCP EOF without
+/// close_notify is truncation, including for a close-delimited HTTP body.
+fn Stream.progress(mut s: Stream, rc: i32) -> Step needs { Native, std.sys.Net } fails { Error } {
+    if rc < -2 { fail rejected(rc) }
+    if rc == 0 { return .End }
+    let flushed = s.flush()?
+    if rc > 0 { return .Moved(rc.to_u64()) }
+    if rc == -2 { return if flushed { .Again } else { .Write } }
+    s.rx.clear()
+    let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.fd, mut s.rx, RECORD)
+    match got {
+        .Ok(n) => {
+            if n == 0 { fail .Closed }
+            if Raw.feed(s.handle, s.rx.view_of()) != 1 { fail .Protocol }
+            s.resume = true
+            .Again
+        }
+        .Err(e) => {
+            if e.is_interrupted() { return .Again }
+            if !(e.kind is .WouldBlock) { fail .Network }
+            if flushed { .Read } else { .Write }
+        }
+    }
+}
+
+pub fn Stream.advance(mut s: Stream) -> Step needs { Native, std.sys.Net } fails { Error } {
+    if !s.flush()? { return .Write }
+    if s.open { return .Moved(0) }
+    let rc = Raw.handshake(s.handle)
+    let step = s.progress(rc)?
+    if step is .Moved(_) {
+        s.open = true
+        if s.wants_write() { return .Write }
+    }
+    step
+}
+
+/// Appends at most one plaintext record, retaining the rest in OpenSSL.
+pub fn Stream.read(mut s: Stream, mut into: std.bytes.Bytes, most: u64) -> Step needs { Native, std.sys.Net } fails { Error } {
+    if !s.open { fail .Protocol }
+    if most == 0 { return .Moved(0) }
+    if s.handle == 0 {
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(s.fd, mut into, most)
+        match got {
+            .Ok(n) => return if n == 0 { .End } else { .Moved(n) }
+            .Err(e) => { if e.kind is .WouldBlock || e.is_interrupted() { return .Read }; fail .Network }
+        }
+    }
+    let at = into.len()
+    let end = at + std.num.min(most, RECORD)
+    into.resize(end, 0)
+    let rc = Raw.read(s.handle, mut into.slice_mut(at, end))
+    into.truncate(if rc > 0 { at + rc.to_u64() } else { at })
+    let step = s.progress(rc)?
+    s.resume = step is .Again | .Moved(_) | .Write
+    step
+}
+
+/// Consume the indicated prefix exactly once. A blocked SSL_write must be
+/// retried with the same bytes and length, even if the caller appended data.
+pub fn Stream.write(mut s: Stream, bytes: [u8]) -> Step needs { Native, std.sys.Net } fails { Error } {
+    if !s.open || bytes.len() < s.retry { fail .Protocol }
+    if !s.flush()? { return .Write }
+    if bytes.len() == 0 { return .Moved(0) }
+    if s.handle == 0 {
+        let sent: Result<u64, std.sys.IoError> = try std.sys.Net.send_vectored2(s.fd, bytes, b"")
+        match sent {
+            .Ok(n) => return if n == 0 { .End } else { .Moved(n) }
+            .Err(e) => { if e.kind is .WouldBlock || e.is_interrupted() { return .Write }; fail .Network }
+        }
+    }
+    if s.retry == 0 { s.retry = std.num.min(RECORD, bytes.len()) }
+    let rc = Raw.write(s.handle, bytes[0..s.retry])
+    if rc > 0 { s.retry = 0 }
+    s.progress(rc)?
+}
+
+pub fn Stream.close(move s: Stream) needs { Native, std.sys.Net } {
+    if s.handle != 0 {
+        if s.open && s.retry == 0 {
+            Raw.shutdown(s.handle)
+            let _ = try s.flush()
+        }
+        Raw.free(s.handle)
+    }
+    let Stream { fd, .. } = move s
+    std.sys.Net.close_quiet(move fd)
+}
+
+test "a TLS peer name must be an unambiguous DNS host or a literal IP address" {
+    assert valid_dns("relay.example") && valid_dns("localhost")
+    for host in ["", ".example", "*", "*.example", "a..b", "-a.b", "a.b-", "host:80", "10.0.0.300", "localhost\0evil"] {
+        assert !valid_dns(host)
+    }
+}
+
+test "native TLS refuses an empty or malformed trust source" {
+    provide { Native } {
+        let handle = Raw.new()
+        assert handle != 0
+        defer Raw.free(handle)
+        assert !trust(handle, .Der { certs: [] })
+        let pem = std.bytes.Bytes.new()
+        pem.push_str("no certificates")
+        assert !trust(handle, .Pem { bytes: pem })
+        assert Raw.start(handle, "relay.example", 0) == 0
+    }
+}

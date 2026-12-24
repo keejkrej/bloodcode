@@ -15,7 +15,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { check, finish, makeRoot, pause, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
+import { check, finish, makeRoot, pause, stageServiceBuild, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
 
 const refuse = (why) => { console.error(`service-check: ${why}`); process.exit(2); };
 const [given, wanted, flag] = process.argv.slice(2);
@@ -79,16 +79,8 @@ finish(root);
 async function byHand() {
   const at = makeHome("bloodcode home");
   const unit = `bloodcode-check-${randomBytes(6).toString("hex")}.xml`;
-  const version = (n) => `0.0.0+blood.check${n}`;
-  const entry = (n) => path.join(at.runtime, "versions", version(n), windows ? "bloodcode.exe" : "bloodcode");
-  for (const n of [1, 2]) {
-    const dir = path.dirname(entry(n));
-    fs.mkdirSync(dir, { recursive: true });
-    fs.copyFileSync(binary, entry(n));
-    fs.cpSync(client, path.join(dir, "client"), { recursive: true });
-    fs.writeFileSync(path.join(dir, ".install-complete"), `${version(n)}\n`);
-  }
-  const select = (n) => fs.writeFileSync(path.join(at.runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: version(n) }));
+  const builds = [1, 2].map((n) => stageServiceBuild(at.runtime, `0.0.${n}`, binary, client));
+  const select = (build) => fs.writeFileSync(path.join(at.runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: build.version }));
   const ask = (wish) => fs.writeFileSync(path.join(at.runtime, ".service-request"), wish);
   const words = ["__service-launcher", "--base-dir", at.home, "--log-file", at.log, "--service-unit", unit];
   const start = (program, args, more = {}) => {
@@ -99,20 +91,20 @@ async function byHand() {
   };
   const within = (gone, ms) => Promise.race([gone, pause(ms).then(() => "still running")]);
 
-  select(1);
-  const first = start(entry(1), words);
+  select(builds[0]);
+  const first = start(builds[0].program, words);
   const one = await served(at);
   check("the launcher starts the selected build, with service.env", one, read(at.log));
   check("and its log has what the server says", read(at.log).includes("Bloodcode server is ready."), read(at.log));
-  const second = start(entry(1), words);
+  const second = start(builds[0].program, words);
   check("a second launcher waits for the first", (await within(second.gone, 2500)) === "still running" && (await served(at)) === one, read(at.log));
   second.end();
   await second.gone;
 
-  select(2);
+  select(builds[1]);
   ask("restart");
   const two = await served(at, one);
-  check("asked to restart, it starts the build that is selected now", two && read(at.log).includes(`Restarting with bloodcode@${version(2)}`), read(at.log));
+  check("asked to restart, it starts the build that is selected now", two && read(at.log).includes(`Restarting with bloodcode@${builds[1].version}`), read(at.log));
   ask("stop");
   const how = await within(first.gone, 25000);
   check(`asked to stop, it ends the server and itself (${how})`, how === 0 && (await silent(2000)), read(at.log));
@@ -121,7 +113,7 @@ async function byHand() {
   if (windows) {
     // The task's own command. Ending the task ends only this console host.
     const before = read(at.log).length;
-    const line = ["--headless", ...[entry(2), ...words].map((word) => `"${word}"`)].join(" ");
+    const line = ["--headless", ...[builds[1].program, ...words].map((word) => `"${word}"`)].join(" ");
     const host = start(path.join(process.env.SystemRoot, "System32", "conhost.exe"), [line], { windowsVerbatimArguments: true });
     check("the task's own command starts it as well", await served(at, two), read(at.log).slice(before));
     host.end();

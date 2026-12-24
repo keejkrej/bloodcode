@@ -64,8 +64,32 @@ fn changed(db: sqlite.Db, sql: str, params: Vec<sqlite.Val>) -> Vec<str> needs {
     ids(rows_of(db, sql, params)?)
 }
 
+/// No link, device or session change can survive on its own. Only roll back a
+/// transaction that this call started.
+fn session_transaction<R>(db: sqlite.Db, write: || -> Result<R, Refusal>) -> R needs { sqlite.Raw } fails { Refusal } {
+    db.script("BEGIN IMMEDIATE") catch { e => fail sql_failed(e) }
+    let done: Result<R, Refusal> = try {
+        let issued = write()?
+        db.script("COMMIT") catch { e => fail sql_failed(e) }
+        issued
+    }
+    match move done {
+        .Ok(v) => v
+        .Err(e) => { let _ = try db.script("ROLLBACK"); fail e }
+    }
+}
+
 pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, scopes: Vec<str>, client: Client, replace: Replace, now: i64, ttl_ms: i64 = SESSION_TTL_MS, binding: Option<Binding> = .None, ceiling: Option<Ceiling> = .None) -> Issued
-    needs { sqlite.Raw, std.sys.Random } fails { Refusal }
+    needs { authcrypto.Native, sqlite.Raw, std.sys.Random } fails { Refusal }
+{
+    session_transaction(db, || -> Result<Issued, Refusal> {
+        try store_session(db, key, subject, method, scopes, client, replace, now, ttl_ms, binding, ceiling)
+    })?
+}
+
+/// The caller holds the session transaction.
+fn store_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, scopes: Vec<str>, client: Client, replace: Replace, now: i64, ttl_ms: i64, binding: Option<Binding>, ceiling: Option<Ceiling>) -> Issued
+    needs { authcrypto.Native, sqlite.Raw, std.sys.Random } fails { Refusal }
 {
     let s = Session {
         id: t3.config.uuid(), subject: subject.clone(), method: method.clone(), scopes: scopes.clone()
@@ -76,9 +100,9 @@ pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, sco
         s.thumbprint = .Some(b.thumbprint.clone())
         if b.window_ms is .Some(window) { s.renewable = true; row_ends = now + window }
     }
+    let token = sign(key, session_claims(s, ceiling)) ?? fail Refusal.Internal("Cannot sign the session.")
     let replaced: Vec<str> = []
     try {
-        db.script("BEGIN IMMEDIATE")?
         replaced = match replace {
             .Nothing => []
             .SameSubject => ids(db.query("UPDATE auth_sessions SET revoked_at = ?1 WHERE subject = ?2 AND method = ?3 AND revoked_at IS NULL AND expires_at > ?1 RETURNING session_id", [at(now), text(subject), text(method)])?)
@@ -92,11 +116,8 @@ pub fn issue_session(db: sqlite.Db, key: Vec<u8>, subject: str, method: str, sco
                 at(now), at(row_ends), opt(s.thumbprint)
             ]
         )?
-        db.script("COMMIT")?
-    } catch {
-        e => { let _ = try db.script("ROLLBACK"); fail sql_failed(e) }
-    }
-    Issued { token: sign(key, session_claims(s, ceiling)), session: s, replaced }
+    } catch { e => fail sql_failed(e) }
+    Issued { token, session: s, replaced }
 }
 
 const COLUMNS: str = "session_id, subject, method, scopes, issued_at, expires_at, revoked_at, proof_key_thumbprint, client_label, client_ip_address, client_user_agent, client_device_type, client_os, client_browser, last_connected_at"
@@ -126,8 +147,8 @@ pub fn live_session(db: sqlite.Db, id: str, now: i64) -> Session needs { sqlite.
 }
 
 /// The session of a token. When it has a thumbprint the request must also prove that key.
-pub fn verify_session(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> Session needs { sqlite.Raw } fails { Refusal } {
-    let claims = signed_claims(key, token) ?? fail Refusal.Invalid
+pub fn verify_session(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> Session needs { authcrypto.Native, sqlite.Raw } fails { Refusal } {
+    let claims = signed_claims(key, token)?
     if !claims_are(claims, "session") || t3.config.get(claims, "plk") is .Some(_) { fail Refusal.Invalid }
     let s = live_session(db, t3.config.get_str(claims, "sid") ?? "", now)?
     let ends = t3.config.get_i64(claims, "exp") ?? 0
@@ -140,18 +161,19 @@ pub fn verify_session(db: sqlite.Db, key: Vec<u8>, token: str, now: i64) -> Sess
 
 /// Trades a renewable token, expired or not, for a fresh one on the same session. The caller has
 /// checked a proof of `thumbprint` and passes `spend` to use it up.
-pub fn renew_session(db: sqlite.Db, key: Vec<u8>, token: str, thumbprint: str, spend: || -> Result<(), Refusal>, now: i64) -> Issued needs { sqlite.Raw } fails { Refusal } {
-    let claims = signed_claims(key, token) ?? fail Refusal.Invalid
+pub fn renew_session(db: sqlite.Db, key: Vec<u8>, token: str, thumbprint: str, spend: || -> Result<(), Refusal>, now: i64) -> Issued needs { authcrypto.Native, sqlite.Raw } fails { Refusal } {
+    let claims = signed_claims(key, token)?
     if !claims_are(claims, "session") || t3.config.get_i64(claims, "rnw") != .Some(1) || t3.config.get_str(claims, "jkt") != .Some(thumbprint.clone()) { fail Refusal.Invalid }
     let s = live_session(db, t3.config.get_str(claims, "sid") ?? "", now)?
-    spend()?
-    let kept = changed(db, "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ? RETURNING session_id", [at(now + RENEWAL_WINDOW_MS), text(s.id), at(now)])?
-    if kept.is_empty() { fail Refusal.Invalid }
     s.issued_ms = now
     s.expires_ms = now + KEY_SESSION_TTL_MS
     s.thumbprint = .Some(thumbprint.clone())
     s.renewable = true
-    Issued { token: sign(key, session_claims(s)), session: s, replaced: [] }
+    let issued = sign(key, session_claims(s)) ?? fail Refusal.Internal("Cannot sign the renewed session.")
+    spend()?
+    let kept = changed(db, "UPDATE auth_sessions SET expires_at = ? WHERE session_id = ? AND revoked_at IS NULL AND expires_at > ? RETURNING session_id", [at(now + RENEWAL_WINDOW_MS), text(s.id), at(now)])?
+    if kept.is_empty() { fail Refusal.Invalid }
+    Issued { token: issued, session: s, replaced: [] }
 }
 
 /// Whether an open socket may outlive the session it runs on: that session was renewed in place, or

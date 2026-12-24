@@ -31,7 +31,10 @@ no incoming port to open on any machine.
    history in memory.
 2. Mount a new persistent volume at `/data`. The start script uses
    `RAILWAY_VOLUME_MOUNT_PATH` by default and gives the relay user ownership of
-   that directory. Use a dedicated folder only. The volume holds the relay's
+   that directory alone. The root entrypoint requires an existing `/data`
+   directory and refuses links. A restored volume must already have files
+   accessible to the relay user, UID 10001. A process started as a non-root
+   user can use a separate writable `RELAY_DATA`. The volume holds the relay's
    machine identity, registrations, session records and pending revocations.
 3. Set `PORT=8080` and the [health check](https://docs.railway.com/deployments/healthchecks)
    path to `/-relay/health`. Connect **both** `connect.example.com` and
@@ -123,7 +126,8 @@ Use a clean checkout of the intended revision, Node 24 or newer and the
 repository root as the working directory. Pick one of the following paths.
 
 **Build in Docker.** The source image installs the pinned Blood toolchain and
-builds the Linux x64 relay from the locked workspace.
+builds the Linux x64 relay and the dashboard's WebAssembly client from the
+locked workspace.
 
 ```sh
 context=$(node relay/context.mjs source)
@@ -131,8 +135,8 @@ dockerfile=relay/Dockerfile
 ```
 
 **Build locally.** With the repository's Blood toolchain, LLVM, LLD and native
-build prerequisites available, build a fresh Linux x64 binary and its checksum.
-The prebuilt image checks the checksum again.
+build prerequisites available, build the Linux x64 server and the trusted
+Open all client. The prebuilt image checks both checksums again.
 
 ```sh
 relay/build.sh image
@@ -142,8 +146,9 @@ dockerfile=relay/Dockerfile.prebuilt
 
 The staging command prints a new temporary directory. It applies the selected
 Dockerfile's allowlist, rejects linked files and omits local configuration, compiled
-caches and unrelated distribution files. In prebuilt mode, only the server and
-its matching checksum come from `relay/dist`. A checksum checks the copy,
+caches and unrelated distribution files. Prebuilt deployments take only
+`t3-relay`, `fleet.bundle` and their two matching `.sha256` files from
+`relay/dist`. A checksum checks the copy,
 so build from a trusted checkout. Inspect the staged files before uploading.
 
 ```sh
@@ -198,7 +203,10 @@ bloodcode relay status --json
 
 Open the dashboard and choose **Login with Railway**. Confirm that the
 registered machines appear. **Open** starts a tracked browser session on an
-online machine. In the native app, use the same dashboard origin and Railway
+online machine. **Open all** opens the bundled Bloodcode web client on the
+dashboard origin. It uses a browser key for machine access and keeps the
+dashboard cookie private. Machine servers cannot supply the dashboard's
+client code. In the native app, use the same dashboard origin and Railway
 account. A successful sign-in lists all machines. No separate connector or
 pairing service runs on them.
 
@@ -218,9 +226,12 @@ Never work around a rejected login by broadening the account policy.
   forget grants. A disconnected machine must acknowledge that work before
   it receives new traffic. Independent local sessions have their own controls.
 - `bloodcode relay leave` disconnects the local server and ends its relayed
-  sessions. Use **More → Remove** as well to retire its registration. A
-  disconnected machine learns about removal on its next authenticated
-  connection. Use **leave** locally to end its access immediately.
+  sessions. Use **More → Remove** as well to retire its registration. The
+  relay closes existing routes and rejects new traffic immediately. The
+  machine clears its pin, active relayed sessions, unused grants and their
+  saved approvals when it receives the removal. A disconnected machine learns
+  this on its next authenticated connection. Use **leave** locally to end
+  access on that machine immediately.
 - Rotating `RELAY_SESSION_SECRET`, changing the owner or client ID, or
   changing the relay origin invalidates previous app and browser sessions on
   restart. When replacing a leaked OAuth secret, rotate the session secret too.

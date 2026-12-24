@@ -1,0 +1,115 @@
+/// Driven by transport/check.mjs. The resolver can only return loopback.
+namespace tlscheck
+
+layer Loopback: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] }
+}
+
+layer Anchors(ca: std.bytes.Bytes, leaf: std.bytes.Bytes, mode: str): std.sys.TlsRoots {
+    fn system_roots() -> std.sys.RootSource fails { std.sys.IoError } {
+        if mode == "der" || mode == "denied" {
+            let denied: Vec<Vec<u8>> = []
+            if mode == "denied" { denied.push(leaf.view_of().to_vec()) }
+            return .Der { certs: [ca.view_of().to_vec()], ca_only: true, denied }
+        }
+        .Pem { bytes: ca.clone() }
+    }
+}
+
+fn message(mut ws: transport.WebSocket, until: u64) -> str needs { transport.IO, std.sys.Random } fails { transport.WsError } {
+    loop {
+        match move ws.next_event(until)? {
+            .Some(.Message(.Text(text))) => return text
+            .None | .Some(.Closed(_)) => fail .Transport(.Closed)
+            _ => ()
+        }
+    }
+}
+
+fn websocket(port: u16, rejected: bool) -> bool
+    needs { transport.IO, std.sys.Random, std.sys.TlsRoots } fails { transport.WsError }
+{
+    let nonce: [u8; 16] = [0; 16]
+    let bytes = std.sys.Random.bytes(16) ?? return false
+    for i in 0..16 { nonce[i] = bytes[i] }
+    let client = http.WsClient.connect("relay.test:$port", "/ws", nonce, [], .None, http.WsClientConfig {}) ?? return false
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:$port") ?? return false
+    let fd = std.sys.Net.connect(addr, .None) ?? return false
+    let until = http.read_deadline(std.sys.Clock.now(), 4000)
+    let socket = transport.Socket.secure(move fd, "relay.test", until) ?? return false
+    let ws = transport.WebSocket.open(move socket, move client, until) catch {
+        transport.WsError.Protocol(http.WsError.BadUpgrade { status, .. }) => return rejected && status == 403
+        e => fail e
+    }
+    defer ws.close(250)
+    if rejected || message(mut ws, until)? != "welcome" { return false }
+    if !ws.resume_read() || message(mut ws, std.sys.Clock.now())? != "ready" { return false }
+    ws.send_text("hello", until)?
+    let large = message(mut ws, until)?
+    if large.len() != 70_000 || !large.starts_with("abc") || !large.ends_with("xyz") { return false }
+    if message(mut ws, until)? != "next" { return false }
+    ws.send_text("done", until)?
+    loop {
+        match move ws.next_event(until)? {
+            .Some(.Closed(.Clean(_))) => return true
+            .Some(_) => ()
+            .None => return false
+        }
+    }
+}
+
+fn request(mode: str, port: u16) -> bool needs { transport.IO, std.sys.TlsRoots, http.HostLookup, std.sys.Stdio } {
+    let host = match mode { "mismatch" => "other.test", "ip" => "127.0.0.1", "ipv6" => "[::1]", _ => "relay.test" }
+    let url = "https://$host:$port/$mode"
+    let req = if mode == "post" {
+        http.ClientRequest.post(url).with_header("X-Check", "yes") ?? return false
+    } else if mode == "upload" {
+        http.ClientRequest.post(url).with_bytes_body(std.bytes.Bytes.into_vec(std.bytes.Bytes.zeroed(4_194_304)))
+    } else { http.ClientRequest.get(url) }
+    if mode == "post" { req = req.with_json_body("{\"hello\":\"world\"}") }
+    let ms: u64 = if mode == "stalled" { 100 } else { 3500 }
+    let answer: Result<http.ClientResponse, transport.Error> = try transport.https(req.with_timeout(http.ClientTimeout { total_ms: ms }).with_max_response_bytes(16), true)
+    match move answer {
+        .Ok(reply) => {
+            if mode == "redirect" { return reply.status == 302 }
+            if !(mode is "sized" | "post" | "upload" | "chunked" | "until" | "der" | "ip" | "ipv6") { return false }
+            reply.status == 200 && (reply.text() ?? "") == "ok"
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("TLS result for $mode was ${std.text.show(e)}")
+            match mode {
+                "denied" => e is .Certificate
+                "mismatch" => e is .Name
+                "untrusted" => e is .Issuer
+                "stalled" => e is .Timeout
+                "oversize" | "chunksize" => e is .TooLarge
+                "short" | "truncated" | "abrupt" => e is .Closed
+                "tls12" => e is .Version | .Protocol
+                _ => false
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, transport.Native, Loopback } {
+        std.sys.Process.ignore_sigpipe()
+        let args: Vec<str> = []
+        for raw in std.os.args_bytes() { args.push(std.bytes.to_str(raw.view_of()) ?? "") }
+        if args.len() != 4 { return 2 }
+        let port = std.text.parse_u64(args[1]) ?? return 2
+        if port == 0 || port > 65_535 { return 2 }
+        let ca = std.sys.Fs.read_regular_bounded(args[2], 16_384) ?? return 2
+        let leaf = std.sys.Fs.read_regular_bounded(args[3], 16_384) ?? return 2
+        if args[0] == "sized" && !transport.valid_ca_bundle(ca.view_of()) { return 1 }
+        provide { Anchors(ca, leaf, args[0].clone()) } {
+            let ok = if args[0] is "ws" | "refused" {
+                websocket(port.to_u16(), args[0] == "refused") catch { e => {
+                    std.sys.Stdio.eprintln(std.text.show(e))
+                    return 1
+                } }
+            } else { request(args[0], port.to_u16()) }
+            if ok { 0 } else { 1 }
+        }
+    }
+}

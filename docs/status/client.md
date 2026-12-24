@@ -6,16 +6,20 @@ T3 server (0.1.18-nightly.20261222.6627).
 
 ## Try it
 
-`desktop/probe` is the client without a window. The home is a required argument.
+`desktop/probe` is the client without a window. Use an isolated test home and
+stand-in providers. On Apple silicon, stage OpenSSL using `tools/platforms/openssl.sh mac`
+before the first build.
 
 ```sh
+. tools/dev-env.sh f1
 blood build t3probe.main -o probe
-./probe T3_BINARY TEST_HOME 48861 online add:/some/dir new 'send:Reply with OK' idle archive
+./probe BLOODCODE TEST_HOME 48861 online
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume, moved, account
-node tools/desktop-relay.mjs PROBE BLOODCODE RELAY
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, home, keychain, providers, away, connect, streams, links, renew, resume, moved, account
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 links ours-ours       # also connect and moved between two Bloodcode servers
+node tools/desktop-relay.mjs PROBE BLOODCODE RELAY                              # optionally append a synthetic long-thread fixture
 clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
 node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window; with `connect` at the end, the way through a link
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
@@ -48,10 +52,19 @@ the relay address must match as well. A restart can reconnect existing machines 
 the relay's list is unavailable. Local sign-out and remote revocation remove the account
 and its machines. This computer and separately paired machines remain.
 
+An expired manual pairing with a machine in the account can be recovered automatically.
+The relay must grant a fresh session before its address replaces the manual routes.
+An active or temporarily unreachable manual session keeps its original routes. On sign-out
+the app renews the device's access token before asking the relay to revoke the device.
+Quitting gives the sign-out request up to six seconds to finish. If the relay is unreachable,
+the app still removes local access and advises signing the device out in the dashboard.
+
 `tools/desktop-relay.mjs` runs the desktop probe, four real Bloodcode servers and a
 relay with a local signed Railway identity fixture and a loopback TLS proxy. It checks
 one browser login, encrypted routes, restart, dashboard revocation, sign-out during a
-delayed credential write and a signed-out restart. It also checks that attaching to a
+delayed credential write and a signed-out restart. An expired test token followed by
+sign-out and immediate quit must remove the device and revoke all four server sessions.
+The relay's legacy test-link mode is disabled. The check also verifies that attaching to a
 local CLI server twice only creates one device session.
 Only the probe has a special loopback DNS provider, enabled alongside the test CA.
 The Keychain in this check is a temporary stand-in.
@@ -59,7 +72,8 @@ The Keychain in this check is a temporary stand-in.
 ## Several machines
 
 - Each machine has a `Link`, a store and, on the desktop, a thread of its own (`keeper.blood`), so a slow or dead
-  one holds up nobody. `machines.blood` does the same without I/O for the browser. This computer's server comes first.
+  one holds up nobody. `machines.blood` does the same without I/O for the browser. The desktop puts this computer
+  first. An ordinary server page keeps its own server first. **Open all** on the relay dashboard has no local server.
 - A machine's key is the environment id its server gives. Every id the screens get is `KEY/ID` (`scope.blood`).
   On the way back the key is taken off, only for the machine it names. An action whose ids name two machines or
   one that is gone is refused. One test goes through every action there is, for equal ids on several machines.
@@ -85,11 +99,22 @@ The Keychain in this check is a temporary stand-in.
 | One machine killed while a thread counts on another: the count never waits, only that machine is offline, its threads stay in the list, it returns by itself | Client alone, real window, browser |
 | A cut connection, idle or in the middle of a turn, and a server that restarts: the list and the open thread go on without a snapshot, on ours, on 6627 (which names no log) and on 6701 | Client alone, read off the wire |
 | The same message to three machines runs in the right folder on each | Client alone, real window, browser |
-| A link between two official machines made, seen and removed; our own server says it cannot | Client alone |
+| Create a peer link with an explicit loopback address and a dedicated link code, see it in the client and remove it. A discovered loopback address is refused. | Bloodcode servers and the desktop probe, `links ours-ours` |
 | 20,000 threads on four machines, release build: merging 0.9 ms, a frame 3.4 ms, news 2.4 ms, a filter 0.5 ms, a palette search 8.5 ms | `speed_tests.blood`, `fleet.blood` |
 
 `model.blood` gained `Machine`, `Route`, `Peer`, `MachineJob` and the actions about machines; `machine` on
 `AddProject` and `PatchSettings`; `Data.machines`, `at`, `settings_of`, `settings_models` and `job`.
+
+### Open all in the browser
+
+The dashboard opens the account's machines together. A registered machine appears in
+`Data.expected` before its first connection. Once connected it has a slot in
+`Data.machines` and keeps its thread list when it goes offline. The map and project
+picker use the machine's ID to avoid duplicate rows as it joins.
+
+The dashboard link takes the user back to machine management. Settings → Environments
+offers sign-out for the browser session. Pairing codes, alternate addresses and links
+between machines stay out of this view. An ordinary server page keeps its pairing controls.
 
 ## Long threads over a slow connection
 
@@ -105,11 +130,14 @@ node tools/long-thread.mjs BLOODCODE 48871 FOLDER 500 17000 60
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER open
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER work
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER files
+node tools/desktop-relay.mjs PROBE BLOODCODE RELAY FOLDER
 ```
 
 `open` measures the first window and follows the older-page cursors to the start.
 `work` steers and interrupts the stand-in, answers an approval and question and sends
 another message after loading history. `files` exercises downloads during a conversation.
+The last command checks a download through the signed-in desktop and local TLS relay.
+Both download checks compare a 60 MiB synthetic file by SHA-256 before and after transfer.
 The separate `burst` check expects a generated run of 60 large synthetic replies named
 `burst-01` through `burst-60`. It compares the final reply and each history entry against
 the original text by length and digest. The client opts into pruning off-screen message
@@ -226,7 +254,10 @@ vault keep their local session in `userdata/native-client-session`.
 Each saved route belongs to a specific proof key or bearer fingerprint. The desktop
 drops earlier unbound routes on restart and requires a fresh pairing for those
 manually added machines. A failed replacement cannot combine a previous Keychain
-item with newly saved routes.
+item with newly saved routes. Before replacing a manual session the keeper atomically
+clears the old credential binding on disk. A blocked Keychain write leaves the job pending.
+Cancellation during the write restores the previous approved pairing when possible.
+If the keeper cannot read the previous session safely, it stops before changing the binding.
 
 Ad-hoc signatures can cause macOS to prompt for access again after an update. A denial
 or a locked Keychain stops automatic retries. The user can retry with Reconnect or sign
@@ -242,9 +273,10 @@ and updates across ad-hoc builds remain untested.
 
 ## Encryption older than TLS 1.3
 
-Only TLS 1.3 is spoken. A server with less is now named as such in "Add environment" and at the address, instead of
-"No encrypted connection": when it says so, when it goes on with TLS 1.2 unasked, when it finds nothing it knows in the
-offer ("may be too old"), and when the port has no encryption at all. No code is sent to any of them. Who that concerns:
+The native client requires TLS 1.3. When the peer explicitly rejects that version, the client tells the user to check
+the server's TLS settings. Ambiguous handshake failures and plain HTTP ports get a general encryption error asking the
+user to check the address and port. The `tls` fleet check verifies that no application data reaches these endpoints and
+that the same one-use code still works at a correctly configured server.
 
 - Cloudflare, and so T3 Connect's tunnels: TLS 1.3 exists on all plans, and a zone's owner can turn it off. Whether the
   one of T3 Connect has it on was not tried, because no check contacts production.

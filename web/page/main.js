@@ -7,20 +7,22 @@ import * as machines from "./machines.js"
 import { Sockets, pair, request, signedIn, takeCode } from "./server.js"
 
 const MAX_FILE = 52428800
-const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8, answered: 9 }
+const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8, answered: 9, roster: 10 }
 const utf8 = new TextEncoder()
 const notice = document.querySelector("#notice")
+const dashboard = document.documentElement.hasAttribute("data-fleet")
+const LAST = "bloodcode:fleet:open"
 
 /** Puts a message over the app; with `ask`, a field for a pairing code. */
 function tell(title, text, { ask, again } = {}) {
   notice.querySelector("h1").textContent = title
   notice.querySelector("p").textContent = text
-  notice.querySelector("form").hidden = !ask
+  if (!dashboard) notice.querySelector("form").hidden = !ask
   notice.querySelector("#again").hidden = !again
   notice.hidden = false
   if (ask) notice.querySelector("input").focus()
 }
-notice.querySelector("#again").addEventListener("click", () => location.reload())
+notice.querySelector("#again").onclick = () => location.reload()
 
 /** The link to another machine that this page was opened with, until the program takes it. */
 let offer = ""
@@ -58,17 +60,56 @@ async function enter() {
 
 function store(key) { return key === "open" ? sessionStorage : localStorage }
 
-async function start() {
+async function start(Fleet) {
   const host = new Host(document.querySelector("#screen"), document.querySelector("#keys"), document.querySelector("#mirror"))
-  const inbox = []
+  const inbox = [], memory = new Map()
   let now = null, body = new Uint8Array()
-  const put = (kind, numbers = [], bytes = new Uint8Array()) => { inbox.push([kind, numbers, bytes]); host.wake() }
+  const put = (kind, numbers = [], bytes = new Uint8Array()) => {
+    if (!host.stopped) { inbox.push([kind, numbers, bytes]); host.wake() }
+  }
+  const fleet = Fleet && new Fleet((text, back) => {
+    if (text) notice.hidden = true
+    else if (!fleet.last) tell("The dashboard is not answering", "Trying again…", { again: true })
+    put(CAME.roster, [], utf8.encode(text ?? ""))
+    if (back) put(CAME.back)
+  }, () => leave(false))
   const sockets = new Sockets((n, what, how, why) => {
     if (what === "frame") { put(CAME.frame, [n], utf8.encode(how)); return }
     if (what === "open") { put(CAME.open, [n, how ? 1 : 0]); return }
     put(CAME.closed, [n, how], utf8.encode(why))
-    if (how === 2 && own === n) askForCode(why).then(() => location.reload())
-  })
+    if (!fleet && how === 2 && own === n) askForCode(why).then(() => location.reload())
+  }, fleet)
+  function stop() {
+    host.stopped = true
+    inbox.length = 0
+    sockets.closeAll()
+    memory.clear()
+    files.clear()
+    // Navigation may fail offline. Clear the protected canvas and accessibility
+    // mirror here, before attempting to return to the dashboard.
+    const app = document.querySelector("#app")
+    app.hidden = true
+    app.replaceChildren()
+    host.nodes.clear()
+    host.painter.pictures.clear()
+    host.canvas.width = 0
+    host.input.value = ""
+  }
+  async function leave(signOut) {
+    stop()
+    try { sessionStorage.removeItem(LAST) } catch {}
+    if (signOut) {
+      tell("Signing out…", "")
+      try { await fleet.signOut() } catch {
+        tell("Could not confirm sign-out", "Return to the dashboard and sign out there.", { again: true })
+        const button = notice.querySelector("#again")
+        button.textContent = "Dashboard"
+        button.onclick = () => location.replace("/")
+        return
+      }
+    }
+    location.replace("/")
+  }
   let own = 0
   const answer = async (ask, work) => {
     let good = 1, said = ""
@@ -83,8 +124,34 @@ async function start() {
   const text = (at, len) => host.string(at, len), clock = performance.timeOrigin
   const dark = matchMedia("(prefers-color-scheme: dark)")
   dark.addEventListener("change", () => host.wake())
-  addEventListener("online", () => put(CAME.back))
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) put(CAME.back) })
+  const resume = () => { fleet?.refresh(); put(CAME.back) }
+  addEventListener("online", resume)
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) resume() })
+  if (fleet) {
+    addEventListener("focus", () => fleet.active())
+    document.addEventListener("securitypolicyviolation", (event) => {
+      if (event.effectiveDirective === "connect-src" && event.disposition === "enforce") fleet.blocked(event.blockedURI)
+    })
+    addEventListener("pagehide", () => { stop(); fleet.dispose() })
+    // Never restore an old account's canvas or live connections from the back-forward cache.
+    addEventListener("pageshow", (e) => { if (e.persisted) location.reload() })
+  }
+
+  // Keep the dashboard separate from every manually paired client on this origin.
+  // The only navigation state that survives a reload is a scoped, public thread id.
+  function load(key) {
+    if (fleet) return key === "open" ? sessionStorage.getItem(LAST) : memory.get(key)
+    if (key === "offer") { const link = offer; offer = ""; return link }
+    return store(key).getItem("t3code:" + key)
+  }
+  function save(key, value) {
+    if (!fleet) return store(key).setItem("t3code:" + key, value)
+    if (host.stopped) return
+    if (key === "open") {
+      if (/^[A-Za-z0-9._-]{1,128}\/[A-Za-z0-9.:%_-]{1,256}$/.test(value)) sessionStorage.setItem(LAST, value)
+      else sessionStorage.removeItem(LAST)
+    } else if (key !== "machines") memory.set(key, value)
+  }
 
   const page = {
     t3_web_host_now: () => BigInt(Math.round(performance.now() * 1e6)),
@@ -99,15 +166,18 @@ async function start() {
     t3_web_host_wake: (ms) => { host.due = Math.min(host.due, Number(ms > 60000n ? 60000n : ms)) },
     t3_web_host_encrypted: () => (location.protocol === "https:" ? 1 : 0),
     t3_web_host_origin: () => { body = utf8.encode(location.origin) },
+    t3_web_host_fleet: () => fleet ? 1 : 0,
+    t3_web_host_dashboard: () => { if (fleet) location.assign("/") },
+    t3_web_host_sign_out: () => { if (fleet && !fleet.closed) leave(true) },
     t3_web_host_open_socket: (n, id, idLen, u, uLen) => { const who = text(id, idLen); if (!who) own = Number(n); sockets.open(Number(n), who, text(u, uLen)) },
     t3_web_host_close_socket: (n) => sockets.close(Number(n)),
     t3_web_host_send: (n, at, len) => sockets.send(Number(n), text(at, len)),
     t3_web_host_greet: (ask, u, uLen) => { const url = text(u, uLen); answer(Number(ask), () => machines.greet(url)) },
     t3_web_host_pair: (ask, u, uLen, i, iLen, c, cLen, bound) => { const url = text(u, uLen), id = text(i, iLen), code = text(c, cLen); answer(Number(ask), () => machines.enlist(url, id, code, !!bound)) },
     t3_web_host_link_code: (ask, i, iLen, u, uLen, a, aLen) => { const id = text(i, iLen), url = text(u, uLen), access = text(a, aLen); answer(Number(ask), () => machines.linkCode(id, url, access)) },
-    t3_web_host_forget: (at, len) => { machines.forget(text(at, len)) },
-    t3_web_host_keep_threads: (i, iLen, t, tLen) => { machines.keepThreads(text(i, iLen), text(t, tLen)) },
-    t3_web_host_recall: (ask, i, iLen) => { const id = text(i, iLen); answer(Number(ask), () => machines.threadsOf(id)) },
+    t3_web_host_forget: (at, len) => { if (!fleet) machines.forget(text(at, len)) },
+    t3_web_host_keep_threads: (i, iLen, t, tLen) => { if (!fleet) machines.keepThreads(text(i, iLen), text(t, tLen)) },
+    t3_web_host_recall: (ask, i, iLen) => { const id = text(i, iLen); answer(Number(ask), () => fleet ? "" : machines.threadsOf(id)) },
     t3_web_host_fetch: async (n, id, w, wLen, u, uLen, secret, m, mLen, p, pLen, h, hLen, f, fLen, keep) => {
       const who = text(w, wLen), url = text(u, uLen), method = text(m, mLen), path = text(p, pLen), lines = text(h, hLen).split("\n"), name = text(f, fLen)
       const headers = {}
@@ -117,12 +187,13 @@ async function start() {
       let status = 0, got = ""
       if (!keep && name && !sent) got = "The file is no longer there."
       else if (sent && sent.size > MAX_FILE) got = `${name.split("/").pop()} is over 50 MB.`
-      else [status, got] = await (who ? machines.requestAt(who, url, method, path, headers, sent, !!keep, !!secret) : request(method, path, headers, sent, !!keep))
+      else [status, got] = await (fleet || who ? (fleet ?? machines).requestAt(who, url, method, path, headers, sent, !!keep, !!secret) : request(method, path, headers, sent, !!keep))
+      if (fleet && !sockets.all.has(Number(n))) return
       if (got instanceof Blob) got = files.keep(got, name)[0]
       put(CAME.answer, [Number(n), Number(id), status], utf8.encode(got))
     },
-    t3_web_host_load: (at, len) => { const key = text(at, len); let had = ""; if (key === "offer") { had = offer; offer = "" } else try { had = store(key).getItem("t3code:" + key) ?? "" } catch {} body = utf8.encode(had) },
-    t3_web_host_save: (at, len, t, tLen) => { const key = text(at, len); try { store(key).setItem("t3code:" + key, text(t, tLen)) } catch {} },
+    t3_web_host_load: (at, len) => { let had = ""; try { had = load(text(at, len)) ?? "" } catch {} body = utf8.encode(had) },
+    t3_web_host_save: (at, len, t, tLen) => { try { save(text(at, len), text(t, tLen)) } catch {} },
     t3_web_host_pick_files: () => files.pick(attach),
     t3_web_host_keep_text: (at, len) => attach([new File([text(at, len)], `pasted-text-${Date.now()}.txt`, { type: "text/plain" })]),
     t3_web_host_thumbnail: async (at, len, side) => {
@@ -133,9 +204,15 @@ async function start() {
       put(CAME.thumbnail, [rgba ? side : 0, name.length], all)
     },
     t3_web_host_open_file: (at, len) => files.show(text(at, len)),
-    t3_web_host_open_url: (at, len) => { const url = text(at, len); if (/^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer") },
+    t3_web_host_open_url: (at, len) => { const url = text(at, len); if ((!fleet || navigator.userActivation?.isActive) && /^https?:\/\//i.test(url)) window.open(url, "_blank", "noopener,noreferrer") },
   }
-  const { instance } = await WebAssembly.instantiateStreaming(fetch("/app.wasm"), { env: { ...host.imports(), ...page } })
+  if (fleet) {
+    const managed = (ask) => put(CAME.answered, [Number(ask), 0], utf8.encode("Manage machines on the dashboard."))
+    page.t3_web_host_greet = page.t3_web_host_pair = page.t3_web_host_link_code = managed
+    tell("Opening your machines…", "")
+  }
+  const { instance } = await WebAssembly.instantiateStreaming(fetch("/app.wasm", { mode: "same-origin", redirect: "error" }), { env: { ...host.imports(), ...page } })
+  if (host.stopped) return
   const program = instance.exports
   host.memory = program.memory
   program.__wasm_call_ctors()
@@ -145,16 +222,21 @@ async function start() {
     // The program notes what stopped it: a kind, a place, and the function's name.
     const at = program.__blood_last_trap_ptr?.() >>> 0, note = at ? new DataView(host.memory.buffer, at, 16) : null
     const [kind, place, name, len] = note ? [0, 4, 8, 12].map((i) => note.getUint32(i, true)) : []
-    console.error(e, kind ? `kind ${kind} at ${place} in ${name + len <= host.memory.buffer.byteLength ? host.string(name, len) : ""}` : "")
+    if (!fleet) console.error(e, kind ? `kind ${kind} at ${place} in ${name + len <= host.memory.buffer.byteLength ? host.string(name, len) : ""}` : "")
+    fleet?.dispose()
     sockets.closeAll()
     tell("The page stopped", "Something went wrong in this page. Your threads are safe on the server.", { again: true })
   }
   // For `web/check.mjs`: what is on screen, and which icons have no drawing.
-  globalThis.t3page = { host, missing }
+  if (!fleet) globalThis.t3page = { host, missing }
+  else fleet.refresh()
   host.run()
 }
 
-try { await enter(); await start() } catch (e) {
-  console.error(e)
+try {
+  if (dashboard) await start((await import("./fleet.js")).Fleet)
+  else { await enter(); await start() }
+} catch (e) {
+  if (!dashboard) console.error(e)
   tell("The page could not start", typeof WebAssembly === "undefined" ? "This browser has no WebAssembly." : "Try loading it again.", { again: true })
 }

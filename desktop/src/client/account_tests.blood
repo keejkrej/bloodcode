@@ -5,7 +5,7 @@ const CHECK_RELAY: str = "https://relay.example.com"
 fn test_session(token: str) -> Credential { .Bound { token: token.clone(), key: [7u8; 32], expires_ms: 500_000 } }
 
 test "cancelled manual and peer admissions cannot replace the current session" {
-    provide { std.sys.Host } {
+    provide { authcrypto.Native, std.sys.Host } {
         let h = Hub {}
         let card = Card { id: "box" }
         let add = t3desktop.model.Action.AddMachine { address: "https://box.example", code: "one" }
@@ -22,12 +22,16 @@ test "cancelled manual and peer admissions cannot replace the current session" {
         assert h.accept_pair(first, .None, card, "https://box.example", .Bearer("late")) != ""
         assert h.accept_pair(second, .None, card, "https://box.example", .Bearer("current")) == ""
         assert h.accept_pair(second, .None, card, "https://other.example", .Bearer("again")) != ""
+        assert h.slots.len() == 0 && h.job.state is .Busy
+        let .Some(a) = h.admission else { assert false; return }
+        h.enlisted(a.card, a.url, a.c, false)
+        h.end_job(.Done("box"))
         assert h.slots[0].saved.urls == ["https://box.example"] && h.slots[0].saved.has_session(.Some(.Bearer("current")))
         h.admit(Saved { id: "peer" }, false)
         let via = h.slots[1].n
         let _ = h.order(.ConnectMachine { through: "peer", id: "box" })
         let peer = h.job.n
-        assert h.slots[1].pair_request == .Some((peer, "box"))
+        assert h.slots[1].peer_request is .Some((job, .Pass("box"))) && job == peer
         let _ = h.order(.RemoveMachine("peer"))
         assert h.accept_pair(peer, .Some(via), card, "https://peer.example", .Bearer("late")) != ""
         assert h.slots.len() == 1 && h.slots[0].saved.has_session(.Some(.Bearer("current")))
@@ -38,8 +42,171 @@ test "cancelled manual and peer admissions cannot replace the current session" {
     }
 }
 
-test "an older credential can never authorize a replacement roster or legacy routes" {
+/// Inspect the roster at the instant a Keychain write might stall or fail.
+layer InterruptedWrite: Secrets needs { authcrypto.Native, std.sys.Fs } {
+    fn read(_home: str, _id: str, _ask_again: bool) -> Option<str> fails { Shut } { .None }
+    fn write(home: str, id: str, _ask_again: bool, _secret: str) fails { Shut } {
+        let path = std.path.join(home, "native-client-machines.json")
+        let pending = Roster.read(std.sys.Fs.read_text(path) ?? fail .Broken(1))
+        assert pending.machines.len() == 1 && pending.machines[0].id == id
+        assert pending.machines[0].alias == "Office"
+        assert !pending.machines[0].has_session(.Some(.Bearer("old")))
+        assert !pending.machines[0].has_session(.Some(.Bearer("new")))
+        pending.for_account(Ledger {})
+        assert pending.machines.len() == 0
+        fail .Locked
+    }
+}
+
+test "a rejected vault write or a blocked roster cannot publish an old pairing as new" {
+    provide { authcrypto.Native, std.sys.Host, InterruptedWrite } {
+        let dir = std.test.TempDir.with_prefix("pairing")?
+        defer dir.close_quiet()
+        let paths = wire.Paths.under(dir.path())
+        let h = Hub {}
+        let card = Card { id: "box", name: "Desktop" }
+        h.enlisted(card, "https://old.example", .Bearer("old"), false)
+        h.slots[0].saved.alias = "Office"
+        h.slots[0].active = .Some(.Bearer("old"))
+        save_roster(paths, h.roster())?
+        h.begin_job()
+        assert h.accept_pair(h.job.n, .None, card, "https://new.example", .Bearer("new")) == ""
+        assert h.job.state is .Busy && h.slots[0].saved.urls == ["https://old.example"]
+        let hub = std.sync.Shared.new_mutex<Vec<Hub>>([move h])
+        defer std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+        commit_pair(hub, paths, .Keychain)
+        let kept = load_roster(paths)
+        assert kept.machines[0].alias == "Office" && kept.machines[0].urls == ["https://new.example"]
+        assert !kept.machines[0].has_session(.Some(.Bearer("old")))
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job.state is .Done("box") && hh[0].lost is .Some(why) && why.contains("Keychain is locked")
+            hh[0].begin_job()
+            assert hh[0].accept_pair(hh[0].job.n, .None, card, "https://third.example", .Bearer("third")) == ""
+        })
+        // A non-file target makes the atomic roster commit fail even with a privileged test user.
+        std.sys.Fs.remove(roster_file(paths))?
+        std.sys.Fs.make_dir_all(roster_file(paths))?
+        commit_pair(hub, paths, .Keychain)
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job.state is .Failed(_) && hh[0].slots[0].saved.urls == ["https://new.example"]
+        })
+    }
+}
+
+layer UnreadableVault: Secrets {
+    fn read(_home: str, _id: str, _ask_again: bool) -> Option<str> fails { Shut } { fail .Locked }
+    fn write(_home: str, _id: str, _ask_again: bool, _secret: str) fails { Shut } { assert false }
+}
+
+test "a replacement never overwrites or deletes an unreadable prior credential" {
+    provide { authcrypto.Native, std.sys.Host, UnreadableVault } {
+        let dir = std.test.TempDir.with_prefix("locked")?
+        defer dir.close_quiet()
+        let paths = wire.Paths.under(dir.path())
+        let h = Hub {}
+        let card = Card { id: "box" }
+        h.admit(Saved { id: "box", device: "previous", urls: ["https://one.example"] }, false)
+        let before = h.roster()
+        save_roster(paths, before)?
+        h.begin_job()
+        assert h.accept_pair(h.job.n, .None, card, "https://two.example", .Bearer("new")) == ""
+        let hub = std.sync.Shared.new_mutex<Vec<Hub>>([move h])
+        defer std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+        commit_pair(hub, paths, .Keychain)
+        assert load_roster(paths).text() == before.text()
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job.state is .Failed(why) && why.contains("Keychain is locked")
+            assert hh[0].slots[0].saved.device == "previous"
+        })
+    }
+}
+
+test "owner discovery takes precedence over a pending peer credential" {
+    provide { authcrypto.Native, std.sys.Host, UnreadableVault } {
+        let h = hub_signed_in([])
+        let dir = std.test.TempDir.with_prefix("peer")?
+        defer dir.close_quiet()
+        h.admit(Saved { id: "via" }, false)
+        let via = h.slots[0].n
+        let request = t3desktop.model.Action.ConnectMachine { through: "via", id: "box" }
+        let _ = h.order(request)
+        assert h.accept_pair(h.job.n, .Some(via), Card { id: "box" }, "https://one.example", .Bearer("peer")) == ""
+        h.ledger.hear([Listed { id: "office", env: "box", url: "https://office.relay.example.com", online: true }])
+        let hub = std.sync.Shared.new_mutex<Vec<Hub>>([move h])
+        defer std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+        commit_pair(hub, wire.Paths.under(dir.path()), .Keychain)
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job.state is .Failed(_) && hh[0].slots.len() == 1
+            let _ = hh[0].order(request)
+            assert hh[0].job.state is .Failed(_)
+            hh[0].ledger.heard = false
+            hh[0].ledger.listed.clear()
+            let _ = hh[0].order(request)
+            assert hh[0].job.state is .Failed(_)
+        })
+    }
+}
+
+test "discovery removing either end of a link completes the waiting dialog" {
     provide { std.sys.Host } {
+        for gone in [0u64, 1u64] {
+            let h = Hub {}
+            h.admit(Saved { id: "one" }, false)
+            h.admit(Saved { id: "two" }, false)
+            let _ = h.order(.LinkMachines { from: "one", to: "two", access: "read-only" })
+            assert h.job.state is .Busy
+            h.drop_slot(gone)
+            assert h.job.state is .Failed(_) && !h.job_current(h.job.n)
+        }
+    }
+}
+
+test "a link reply cannot finish a later unlink, cancellation or pairing dialog" {
+    provide { std.sys.Host } {
+        let h = Hub {}
+        h.admit(Saved { id: "one" }, false)
+        h.admit(Saved { id: "two" }, false)
+        let _ = h.order(.LinkMachines { from: "one", to: "two", access: "read-only" })
+        let first = h.job.n
+        assert h.chores[0] is .Join { job, .. } && job == first && h.job_current(job)
+        let unlink = t3desktop.model.Action.UnlinkMachines { from: "one", to: "two" }
+        h.orders.push(unlink.clone())
+        assert !h.job_current(first)
+        h.orders.clear()
+        let _ = h.order(unlink)
+        let second = h.job.n
+        assert h.slots[0].peer_request is .Some((job, .Unlink("two"))) && job == second
+        let hub = std.sync.Shared.new_mutex<Vec<Hub>>([move h])
+        finish(hub, .Failed("stale"), first)
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job_current(second)
+            let _ = hh[0].order(.CancelMachineJob(second))
+        })
+        finish(hub, .Done(""), second)
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| {
+            assert hh[0].job.state is .Idle
+            let _ = hh[0].order(.AddMachine { address: "https://box.example", code: "one" })
+        })
+        finish(hub, .Failed("stale"), second)
+        std.sync.Shared.with_mutex<Vec<Hub>, ()>(hub, |mut hh: Vec<Hub>| { assert hh[0].job_current(second + 1) })
+        std.sync.Shared.release_mutex<Vec<Hub>>(move hub)
+    }
+}
+
+test "a superseded peer RPC is dropped and a missing reply times out" {
+    let s = Session.new(0)
+    s.request(.Peer(.Add), "peerLinks.link", "{}", 1)
+    s.cancel(.Peer(.Add))
+    s.request(.Peer(.Remove), "peerLinks.unlink", "{}", 2)
+    assert s.receive(wire.rpc.success("1", "{}"), 3)?.len() == 0
+    assert s.waiting(.Peer(.Remove))
+    let late = s.expire(COMMAND_WAIT_NS + 2)
+    assert late.len() == 1 && late[0] is .Failed { topic: .Peer(.Remove), .. }
+    assert s.receive(wire.rpc.success("2", "{}"), COMMAND_WAIT_NS + 3)?.len() == 0
+}
+
+test "an older credential can never authorize a replacement roster or legacy routes" {
+    provide { authcrypto.Native, std.sys.Host } {
         let h = Hub {}
         let card = Card { id: "box" }
         h.enlisted(card, "https://one.example", .Bearer("old"), false)
@@ -73,8 +240,39 @@ test "a rejected account session retries through its relay without asking for a 
     }
 }
 
+test "a rejected manual connection recovers with an independent relay grant" {
+    provide { authcrypto.Native, std.sys.Host } {
+        let h = hub_signed_in([])
+        let url = "https://office.relay.example.com"
+        h.ledger.session = .Some(test_session("account"))
+        h.ledger.hear([Listed { id: "office", env: "box", name: "Office", url: url.clone(), online: true }])
+        let old = Credential.Bearer("manual")
+        h.admit(Saved { id: "box", device: old.fingerprint() ?? "", urls: ["https://manual.example"], last: "https://manual.example" }, false)
+        // A live or temporarily unreachable machine keeps its separate pairing.
+        let _ = h.settle_account(SECOND)
+        assert h.chores.len() == 0 && !h.recovering(0)
+        h.slots[0].needs_grant = true
+        h.members[0].machine.state = .SignIn { reason: "Add it again with a new code." }
+        let _ = h.settle_account(2 * SECOND)
+        assert h.recovering(0) && !h.slots[0].saved.account
+        assert h.slots[0].saved.urls == ["https://manual.example"] && h.slots[0].saved.has_session(.Some(old.clone()))
+        let shown = h.view()
+        assert shown.machines.len() == 1 && shown.machines[0].account && shown.expected.len() == 0
+        assert shown.machines[0].state is .Offline { reason } && !reason.contains("code")
+        assert h.chores.len() == 1 && h.chores[0] is .Admit { .. }
+        let who = h.ledger.listed[0].clone()
+        let grant = test_session("new")
+        h.accept_machine(4, CHECK_RELAY, who, .Ok((Card { id: "box" }, grant.clone())), 3 * SECOND)
+        assert h.slots.len() == 1 && h.slots[0].saved.account && h.slots[0].saved.urls == [url.clone()]
+        assert h.slots[0].saved.has_session(.Some(grant)) && !h.slots[0].saved.has_session(.Some(old))
+        assert h.slots[0].incoming is .Some(.Bound { token: "new", .. })
+        let _ = h.order(.SignOut)
+        assert h.slots.len() == 0
+    }
+}
+
 test "only current sign-ins and renewals reach the vault and restart" {
-    provide { std.sys.Host, Secrets.Nowhere } {
+    provide { authcrypto.Native, std.sys.Host, Secrets.Nowhere } {
         let dir = std.test.TempDir.with_prefix("account")?
         defer dir.close_quiet()
         let paths = wire.Paths.under(dir.path())
@@ -117,7 +315,7 @@ test "only current sign-ins and renewals reach the vault and restart" {
 }
 
 test "only an outstanding machine admission on this login can replace the slot" {
-    provide { std.sys.Host } {
+    provide { authcrypto.Native, std.sys.Host } {
         let h = hub_signed_in([])
         h.ledger.session = .Some(test_session("relay"))
         h.admit(Saved { id: "" }, true)

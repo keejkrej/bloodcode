@@ -1,0 +1,154 @@
+/// Open all is a trusted client on the dashboard origin. No machine supplies its page or assets.
+namespace relayd.hub
+
+const FLEET: str = "/-relay/fleet"
+const FLEET_MAGIC: str = "BLOODCODE-FLEET/1\n"
+const MAX_BUNDLE: u64 = 25_165_824
+
+@derive(std.Json)
+struct FleetEntry { file: str, size: u64, digest: str }
+
+struct FleetAsset { file: str, kind: str, start: u64, end: u64 }
+struct FleetBundle { entries: Vec<FleetAsset> = [], data: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Hold one verified copy for this deployment. Never reopen paths supplied by a browser.
+fn load_fleet(dir: str) -> Option<FleetBundle> needs { std.sys.Fs, authcrypto.Native } {
+    let path = std.path.join(dir, "fleet.bundle")
+    let folder = (try std.sys.Fs.lstat(dir)).ok()?
+    let st = (try std.sys.Fs.lstat(path)).ok()?
+    if !(folder.kind is .Dir) || !(st.kind is .File) || st.len > MAX_BUNDLE || st.len <= FLEET_MAGIC.len() { return .None }
+    let fd = (try std.sys.Fs.open(path, .Read)).ok()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let data = std.bytes.Bytes.new()
+    while data.len() < st.len {
+        let n = (try std.sys.Fs.read_at(fd, data.len(), std.num.min(st.len - data.len(), 1_048_576), mut data)).ok()?
+        if n == 0 { return .None }
+    }
+    let header = FLEET_MAGIC.len()
+    if (std.bytes.to_str(data.view_range(0, header)) ?? "") != FLEET_MAGIC { return .None }
+    let end = header
+    while end < data.len() && end <= 65_536 && data.byte(end) != '\n' { end += 1 }
+    if end > 65_536 || end >= data.len() { return .None }
+    let files = std.json.decode_bytes<Vec<FleetEntry>>(data.view_range(header, end)) ?? return .None
+    let names = ["index.html", "icon.svg", "app.wasm", "page.css", "icons.js", "files.js", "machines.js",
+        "server.js", "paint.js", "host.js", "fleet.js", "main.js"]
+    if files.len() != names.len() { return .None }
+    let at = end + 1
+    let entries: Vec<FleetAsset> = []
+    for i in 0..files.len() {
+        let file = files[i]
+        if file.size == 0 || file.size > data.len() - at { return .None }
+        let digest = std.enc.hex_str(authcrypto.sha256(data.view_range(at, at + file.size))?)
+        let bits = std.text.split(names[i], ".")
+        let name = if i < 2 { names[i].clone() } else { "assets/${bits[0]}-${digest[0..8]}.${bits[1]}" }
+        if file.file != name || file.digest != digest { return .None }
+        let kind = match bits[1] {
+            "html" => "text/html; charset=utf-8"
+            "svg" => "image/svg+xml"
+            "wasm" => "application/wasm"
+            "css" => "text/css; charset=utf-8"
+            _ => "text/javascript; charset=utf-8"
+        }
+        entries.push(FleetAsset { file: name, kind, start: at, end: at + file.size })
+        at += file.size
+    }
+    if at != data.len() { return .None }
+    .Some(FleetBundle { entries: move entries, data: move data })
+}
+
+fn Hub.fleet_policy(h: Hub, b: Book) -> str {
+    let policy = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; worker-src 'none'; connect-src 'self'"
+    let ws = if h.settings.secure { "wss" } else { "ws" }
+    for m in b.machines {
+        policy.push(" ${h.settings.origin_of(m.label)} $ws://${h.settings.host_of(m.label)}")
+    }
+    policy
+}
+
+fn has_field(r: relay.Request, name: str, expected: str) -> bool {
+    let matching = r.fields.filter { f => f.name == name }
+    matching.len() == 1 && matching[0].value == expected
+}
+
+fn Hub.csrf(h: Hub, hash: str) -> Option<str> needs { authcrypto.Native } {
+    .Some(b64(authcrypto.hmac_sha256(h.settings.session_secret, "fleet csrf v1 $hash")?))
+}
+
+fn Hub.fleet_page(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str) needs { authcrypto.Native, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
+    if h.fleet.entries.is_empty() || r.target != path || r.upgrade || relay.field(r.fields, "service-worker") is .Some(_) {
+        h.answer(i, plain(404, "Nothing here."))
+        return
+    }
+    let session = b.session(cookie(r, SESSION_COOKIE), h.now) ?? {
+        let home = path == FLEET || path == "$FLEET/" || path == "$FLEET/index.html"
+        if home && (r.method == "GET" || r.method == "HEAD") {
+            h.answer(i, must_sign_in(h.settings.base(), h.settings.ways(), r, "Please sign in first."))
+        } else { h.answer(i, signed_out()) }
+        return
+    }
+    let origin = h.settings.origin()
+    let own = has_field(r, "origin", origin)
+    if relay.field(r.fields, "origin") is .Some(_) && !own { h.answer(i, trouble(403, "origin", "Use the dashboard origin.")); return }
+    let inner = path[FLEET.len()..].clone()
+    let api = has_field(r, "x-bloodcode-fleet", "1") &&
+        (relay.field(r.fields, "sec-fetch-site") is .None || has_field(r, "sec-fetch-site", "same-origin"))
+    if r.method == "GET" || r.method == "HEAD" {
+        if inner == "" { h.answer(i, redirect("$FLEET/")); return }
+        if inner == "/machines" {
+            if !api { h.answer(i, trouble(403, "origin", "Use the dashboard client.")); return }
+            let csrf = h.csrf(b.sessions[session].hash) ?? { h.answer(i, unsaved()); return }
+            h.answer(i, h.machines_json(b, csrf, b.sessions[session].made_ms + SESSION_MS))
+            return
+        }
+        let name = if inner == "/" { "index.html" } else { inner[1..].clone() }
+        let k = h.fleet.entries.find_index(|e| e.file == name) ?? { h.answer(i, plain(404, "Nothing here.")); return }
+        let entry = h.fleet.entries[k].clone()
+        let page = Page { kind: entry.kind.clone() }
+        if entry.file == "index.html" {
+            page.fields.push(relay.Field { name: "content-security-policy", value: h.fleet_policy(b) })
+        }
+        h.answer_with(i, page, entry.end - entry.start)
+        if r.method == "GET" { h.conns[i].sends = .Some(.Fleet { at: entry.start, end: entry.end }) }
+        return
+    }
+    if r.method != "POST" { h.answer(i, plain(405, "This address takes GET and POST.")); return }
+    if !api || !own { h.answer(i, trouble(403, "origin", "Use the dashboard client.")); return }
+    let kind = relay.field(r.fields, "content-type") ?? ""
+    if std.text.split(kind, ";")[0].trim() != "application/x-www-form-urlencoded" {
+        h.answer(i, trouble(415, "form", "A form is required."))
+        return
+    }
+    if r.length > MAX_FORM { h.answer(i, trouble(413, "form", "This form is too long.")); return }
+    h.conns[i].app = true
+    h.conns[i].role = .Form
+    h.form_arrived(mut b, i)
+}
+
+/// Check again after reading the body. The browser may have signed out meanwhile.
+fn Hub.fleet_form(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form: str) needs { authcrypto.Native, std.sys.Fs, std.sys.Stdio } {
+    let session = b.session(cookie(r, SESSION_COOKIE), h.now) ?? { h.answer(i, signed_out()); return }
+    let hash = b.sessions[session].hash.clone()
+    let csrf = h.csrf(hash) ?? { h.answer(i, unsaved()); return }
+    let supplied = relay.field(r.fields, "x-bloodcode-csrf") ?? ""
+    if !has_field(r, "x-bloodcode-csrf", supplied) || !authcrypto.equal(csrf, supplied) {
+        h.answer(i, trouble(403, "csrf", "Refresh the dashboard and try again."))
+        return
+    }
+    if path == "$FLEET/sign-out" {
+        let saved = b.sign_out(hash)
+        h.changed()
+        h.ask_to_forget(b)
+        let page = if saved { Page { status: 204 } } else { unsaved() }
+        page.fields.push(set_cookie(SESSION_COOKIE, "", 0))
+        h.answer(i, page)
+        return
+    }
+    let parts = std.text.split(path[FLEET.len()..].clone(), "/")
+    if parts.len() != 4 || parts[1] != "machines" || parts[3] != "connect" { h.answer(i, trouble(404, "unknown", "Nothing here.")); return }
+    let k = b.labelled(parts[2]) ?? { h.answer(i, trouble(404, "unknown", "Unknown machine.")); return }
+    let jkt = param(form, "dpop_jkt")
+    if !is_digest(jkt) { h.answer(i, trouble(400, "invalid_request", "A DPoP thumbprint is required.")); return }
+    let device = b.sessions[session].device.clone()
+    if !b.grant(device, b.machines[k].key.clone()) { h.answer(i, unsaved()); return }
+    h.ask(b, i, k, hash, .Fleet, .Pair { label: "$NAME, ${b.sessions[session].agent}", device, jkt, ticket: relay.tidy(param(form, "ticket"), 80) })
+}

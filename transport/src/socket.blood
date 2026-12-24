@@ -1,0 +1,199 @@
+/// Deadline-driven use of the same stream as the relay's nonblocking loop.
+namespace transport
+
+pub bundle IO = { Native, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+pub linear struct Socket {
+    priv stream: Stream
+    priv poll: std.sys.Poller
+    priv events: Vec<std.sys.PollEvent> = []
+    priv buffered: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn check_time(until: u64) needs { std.sys.Clock } fails { Error } {
+    if std.tasks.scope_cancelled() { fail .Cancelled }
+    if std.sys.Clock.now() >= until { fail .Timeout }
+}
+
+fn poll_for(raw: i32, want: std.sys.Interest) -> std.sys.Poller needs { std.sys.Poll } fails { Error } {
+    let poll = std.sys.Poll.open() ?? fail .Network
+    std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: 1 }, want) ?? {
+        let _ = try std.sys.Poll.close(mut poll)
+        fail .Network
+    }
+    poll
+}
+
+fn wait_until(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, until: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    match http.poll.wait_until(mut poll, mut events, .Some(until), .Some(50_000_000)) ?? fail .Network {
+        .Ready => check_time(until)?
+        .TimedOut => fail .Timeout
+        .Cancelled => fail .Cancelled
+    }
+}
+
+fn Socket.wait(mut s: Socket, step: Step, until: u64) needs { std.sys.Poll, std.sys.Clock } fails { Error } {
+    if step is .Again { return }
+    if step is .End { fail .Closed }
+    let want = if step is .Write { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    std.sys.Poll.modify(mut s.poll, s.stream.fd(), std.sys.Token { raw: 1 }, want) ?? fail .Network
+    wait_until(mut s.poll, mut s.events, until)?
+}
+
+fn Socket.attach(move stream: Stream) -> Socket needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    let poll = poll_for(stream.fd(), std.sys.Interest.of(.Readable)) catch { e => { stream.close(); fail e } }
+    Socket { stream: move stream, poll: move poll }
+}
+
+pub fn Socket.from_fd(move fd: std.os.Fd) -> Socket needs { Native, std.sys.Net, std.sys.Poll } fails { Error } {
+    Socket.attach(Stream.plain(move fd)?)?
+}
+
+fn Socket.handshake(mut s: Socket, until: u64) needs { IO } fails { Error } {
+    loop {
+        check_time(until)?
+        let step = s.stream.advance()?
+        if step is .Moved(_) { check_time(until)?; return }
+        s.wait(step, until)?
+    }
+}
+
+pub fn Socket.secure(move fd: std.os.Fd, host: str, until: u64) -> Socket
+    needs { IO, std.sys.TlsRoots } fails { Error }
+{
+    check_time(until) catch { e => { std.sys.Net.close_quiet(move fd); fail e } }
+    let roots = std.sys.TlsRoots.system_roots() ?? { std.sys.Net.close_quiet(move fd); fail .Roots }
+    let s = Socket.attach(Stream.client(move fd, host, roots)?)?
+    s.handshake(until) catch { e => { s.close(); fail e } }
+    move s
+}
+
+pub fn Socket.close(move s: Socket) needs { Native, std.sys.Net, std.sys.Poll } {
+    let Socket { stream, poll, .. } = move s
+    let _ = try std.sys.Poll.close(mut poll)
+    stream.close()
+}
+
+fn Socket.resume_read(s: Socket) -> bool { !s.buffered.is_empty() || s.stream.resume_read() || s.stream.wants_write() }
+
+pub fn Socket.flush(mut s: Socket, until: u64) needs { IO } fails { Error } {
+    while s.stream.wants_write() {
+        check_time(until)?
+        if !s.stream.flush()? { s.wait(.Write, until)? }
+    }
+}
+
+pub fn Socket.write_all(mut s: Socket, bytes: [u8], until: u64) needs { IO } fails { Error } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        check_time(until)?
+        let step = s.stream.write(bytes[at..])?
+        match step {
+            .Moved(n) => { if n == 0 { fail .Closed }; at += n }
+            _ => s.wait(step, until)?
+        }
+    }
+    s.flush(until)?
+}
+
+fn Socket.fill(mut s: Socket, until: u64) -> bool needs { IO } fails { Error } {
+    loop {
+        check_time(until)?
+        let step = s.stream.read(mut s.buffered, RECORD)?
+        match step {
+            .Moved(_) => return true
+            .End => return false
+            _ => s.wait(step, until)?
+        }
+    }
+}
+
+pub fn Socket.read(mut s: Socket, mut into: std.bytes.Bytes, most: u64, until: u64) -> u64 needs { IO } fails { Error } {
+    if most == 0 { return 0 }
+    check_time(until)?
+    if s.buffered.is_empty() && !s.fill(until)? { return 0 }
+    let n = std.num.min(s.buffered.len(), most)
+    into.push_bytes(s.buffered.view_range(0, n))
+    s.buffered.consume(n)
+    n
+}
+
+/// The streamed download reader uses this for HTTP head and chunk lines.
+pub fn Socket.read_line_str(mut s: Socket, most: u64, until: u64) -> Option<str> needs { IO } fails { Error } {
+    let scan: u64 = 0
+    loop {
+        check_time(until)?
+        let n = s.buffered.len()
+        let end = std.bytes.find_byte(s.buffered.view_of(), scan, n, '\n')
+        if end < n {
+            let last = if end > 0 && s.buffered.byte(end - 1) == '\r' { end - 1 } else { end }
+            if last > most { fail .TooLarge }
+            let line = s.buffered.to_str_range(0, last) ?? fail .Response
+            s.buffered.consume(end + 1)
+            return .Some(line)
+        }
+        if n > most && (n - 1 > most || s.buffered.byte(n - 1) != '\r') { fail .TooLarge }
+        scan = n
+        if !s.fill(until)? { if n == 0 { return .None }; fail .Closed }
+    }
+}
+
+test "socket deadlines apply before attempting a read and preserve buffered body bytes" {
+    provide { Native, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse("127.0.0.1:$port")?, .None)?
+        let s = Socket.from_fd(move fd)?
+        defer s.close()
+        let far = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        let timed: Result<Option<str>, Error> = try s.read_line_str(10, std.sys.Clock.now())
+        assert timed is .Err(.Timeout)
+        let until = http.read_deadline(std.sys.Clock.now(), 1000)
+        s.write_all(b"probe", until)?
+        std.sys.Net.send(far, b"name\r\n123")?
+        assert s.read_line_str(4, until)? == .Some("name")
+        let got = std.bytes.Bytes.new()
+        assert s.read(mut got, 3, until)? == 3
+        assert got.to_str()? == "123"
+    }
+}
+
+test "an unanswered TLS handshake honours its deadline" {
+    provide { Native, std.sys.Host } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let roots = std.sys.TlsRoots.system_roots()?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse("127.0.0.1:$port")?, .None)?
+        let s = Socket.attach(Stream.client(move fd, "localhost", roots)?)?
+        defer s.close()
+        let far = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        let timed: Result<(), Error> = try s.handshake(http.read_deadline(std.sys.Clock.now(), 30))
+        assert timed is .Err(.Timeout)
+    }
+}
+
+test "the native socket wait observes scoped task cancellation" {
+    provide { Native, std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.parse("127.0.0.1:0")?, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse("127.0.0.1:$port")?, .None)?
+        let s = Socket.from_fd(move fd)?
+        defer s.close()
+        let far = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move far)
+        let cancelled = scope {
+            let token = std.tasks.scope_token()
+            token.cancel()
+            let result: Result<Option<str>, Error> = try s.read_line_str(8, http.read_deadline(std.sys.Clock.now(), 1000))
+            result is .Err(.Cancelled)
+        }
+        assert cancelled
+    }
+}

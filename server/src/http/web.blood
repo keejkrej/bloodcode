@@ -32,9 +32,9 @@ pub fn listener(addr: u32, port: u16) -> httpd.ServerConfig {
 }
 
 /// `door` is the private address of a listener that T3 Connect opened, or 0.
-pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32): httpd.Exchange needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    /// The requests that asked for an upgrade, by the place of their connection.
-    let upgrades: std.sync.Shared<std.sync.Mutex<Map<u32, u64>>> = std.sync.Shared.new_mutex(Map.new())
+pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32): httpd.Exchange needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    /// Remember the response policy for each in-flight connection, including worker routes.
+    let replies: std.sync.Shared<std.sync.Mutex<Map<u32, (u64, bool, Option<str>)>>> = std.sync.Shared.new_mutex(Map.new())
 
     fn routes(mut b: httpd.RouterBuilder) fails { httpd.RouteConflict } {
         b.add(.Get, "/.well-known/t3/environment", ENVIRONMENT)?
@@ -61,7 +61,33 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
     /// carry headers that a proxy in front never saw, so the connection ends. This and `on_send` see
     /// every request, also those that `Areas` answers or that find it too busy.
     fn check_head(meta: httpd.RequestMeta, req: httpd.Request) -> httpd.ExchangeHeadVerdict {
-        if req.header("upgrade") is .Some(_) { std.sync.Shared.with_mutex(upgrades, |mut u| { u.insert(meta.conn_id.slot, meta.request_id) }) }
+        let origin = req.header("origin")
+        let marker = req.header("x-t3-relay")
+        if duplicate_header(req, "origin") || duplicate_header(req, "x-t3-relay") { return .Reply(httpd.Response.empty(400)) }
+        if req.header("x-bloodcode-asset") is .Some(_) {
+            if !asset_header_route(req) || duplicate_header(req, "x-bloodcode-asset") { return .Reply(httpd.Response.empty(400)) }
+        }
+        let allow: Option<str> = .None
+        if marker is .Some(_) {
+            let code = std.sync.Shared.with_mutex(live, |mut l| -> u16 {
+                if relayed(l.setup.relay_key, marker) != .Some(true) { return 400 }
+                if origin is .Some(value) {
+                    if !l.relay_browser(value) { return 403 }
+                }
+                0
+            })
+            if code != 0 { return .Reply(httpd.Response.empty(code)) }
+            allow = origin.clone()
+        } else if is_same_site(req) { allow = origin.clone() }
+        else if !is_agent_route(meta.route_id) {
+            let direct = door == 0 && direct_web_request(req) && std.sync.Shared.with_mutex(live, |mut l| -> bool {
+                l.setup.web_origin is .Some(client) && origin == .Some(client.clone())
+            })
+            if !direct { return .Reply(httpd.Response.empty(if req.header("cookie") is .Some(_) { 401 } else { 403 })) }
+            allow = origin.clone()
+        }
+        let wants = req.header("upgrade") is .Some(_)
+        std.sync.Shared.with_mutex(replies, |mut r| { r.insert(meta.conn_id.slot, (meta.request_id, wants, allow)) })
         .Proceed
     }
 
@@ -70,11 +96,15 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
     }
 
     fn on_send(meta: httpd.RequestMeta, mut head: httpd.ResponseHead) {
-        let wanted = std.sync.Shared.with_mutex(upgrades, |mut u| -> bool { u.remove(meta.conn_id.slot) == .Some(meta.request_id) })
+        let saved = std.sync.Shared.with_mutex(replies, |mut r| -> Option<(u64, bool, Option<str>)> { r.remove(meta.conn_id.slot) })
+        let (id, wanted, allow) = saved ?? return
+        if id != meta.request_id { return }
         if wanted && head.status != 101 { let _ = try head.headers.set("connection", "close") }
         // No page may read what the agents' tools answer.
         if is_agent_route(meta.route_id) { return }
-        let _ = try head.headers.set("access-control-allow-origin", "*")
+        let from = allow ?? return
+        let _ = try head.headers.set("access-control-allow-origin", from)
+        let _ = try head.headers.append("vary", "Origin")
         let _ = try head.headers.set("access-control-expose-headers", "etag,content-range,content-encoding")
     }
 
@@ -98,8 +128,8 @@ pub layer Site(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sy
     }
 }
 
-fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32, meta: httpd.RequestMeta, mut req: httpd.Request) -> httpd.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    if req.method() is .Options && !is_agent_route(meta.route_id) { return .Reply(preflight()) }
+fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.Shared<std.sync.Mutex<Files>>, door: u32, meta: httpd.RequestMeta, mut req: httpd.Request) -> httpd.Outcome needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    if req.method() is .Options && !is_agent_route(meta.route_id) { return .Reply(preflight(req)) }
     let path = (try std.bytes.to_str(req.path())).ok() ?? "/"
     // T3 Connect keeps what it cannot deliver for a day, but only when the answer is a 503. So a
     // home that goes back to the official server still gets the requests its tasks wait for.
@@ -119,11 +149,19 @@ fn outcome(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, files: std.sync.S
     })
 }
 
-fn preflight() -> httpd.Response {
+fn asset_header_route(req: httpd.Request) -> bool {
+    if req.header("x-t3-relay") is .None || req.header("origin") is .None { return false }
+    let path = (try std.bytes.to_str(req.path())).ok() ?? return false
+    (path == "/api/assets/file" && (req.method() is .Get || req.method() is .Options))
+        || (path == "/api/attachments/upload/file" && (req.method() is .Post || req.method() is .Options))
+}
+
+fn preflight(req: httpd.Request) -> httpd.Response {
+    let extra = if asset_header_route(req) { ",x-bloodcode-asset" } else { "" }
     httpd.Response.empty(204)
         .with_header("access-control-allow-methods", "GET, POST, OPTIONS")
         .with_header("access-control-max-age", "600")
-        .with_header("access-control-allow-headers", "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol")
+        .with_header("access-control-allow-headers", "authorization,b3,traceparent,content-type,content-encoding,dpop,if-none-match,if-modified-since,range,x-t3-orchestration-protocol$extra")
 }
 
 fn json(status: u16, body: str) -> httpd.Response {
@@ -186,7 +224,7 @@ fn refused(e: t3.auth.Refusal, reason: str) -> httpd.Response needs { std.sys.Ra
 }
 
 fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: httpd.Request, now: i64) -> httpd.Outcome
-    needs { sqlite.Raw, std.sys.Fs, std.sys.Random }
+    needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random }
 {
     let query = (try std.bytes.to_str(req.query())).ok() ?? ""
     match route {
@@ -215,15 +253,15 @@ fn answer(mut l: t3.rpc.Live, route: u32, path: str, req: httpd.Request, now: i6
 }
 
 /// Proves to the desktop app that this process is the server it started.
-fn readiness(l: t3.rpc.Live, query: str) -> httpd.Response {
+fn readiness(l: t3.rpc.Live, query: str) -> httpd.Response needs { authcrypto.Native } {
     let key = match l.setup.readiness_secret { .Some(s) => s.clone(), .None => return httpd.Response.empty(404) }
     let challenge = param(query, "challenge") ?? ""
     if challenge.is_empty() || challenge.len() > 128 { return httpd.Response.empty(400) }
-    let mac = std.crypto.hmac_sha256(std.bytes.of_str(key), std.bytes.of_str("t3-desktop-readiness:$challenge"))
-    httpd.Response.text(200, std.enc.hex_str(mac[0..32])).with_header("cache-control", "no-store")
+    let mac = authcrypto.hmac_sha256(key, "t3-desktop-readiness:$challenge") ?? return httpd.Response.empty(503)
+    httpd.Response.text(200, std.enc.hex_str(mac)).with_header("cache-control", "no-store")
 }
 
-fn session_state(l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn session_state(l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let who: Result<t3.auth.Session, t3.auth.Refusal> = try session_of(l, req, now)
     match who {
         .Ok(s) => json(200, "{\"authenticated\":true,\"auth\":${l.auth()},${t3.auth.scope_fields(s.scopes)},\"sessionMethod\":\"${s.method}\",\"sessionId\":${std.json.encode<str>(s.id)},\"expiresAt\":\"${t3.config.iso(s.expires_ms)}\"}")
@@ -245,7 +283,7 @@ fn filled(v: std.json.Value, key: str) -> Option<str> {
 
 fn is_https(req: httpd.Request) -> bool { first_value(req.header("x-forwarded-proto")) == "https" }
 
-fn browser_session(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Random } {
+fn browser_session(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { authcrypto.Native, sqlite.Raw, std.sys.Random } {
     let body = body_json(req) ?? return httpd.Response.empty(400)
     let given = filled(body, "credential") ?? return httpd.Response.empty(400)
     let replace: t3.auth.Replace = .Nothing
@@ -270,16 +308,20 @@ fn browser_session(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Re
 
 /// Turns a spent pairing credential into a session and tells whoever watches sign-ins.
 fn issue(mut l: t3.rpc.Live, grant: t3.auth.Grant, method: str, scopes: Vec<str>, move client: t3.auth.Client, replace: t3.auth.Replace, now: i64, binding: Option<t3.auth.Binding> = .None) -> t3.auth.Issued
-    needs { sqlite.Raw, std.sys.Random } fails { t3.auth.Refusal }
+    needs { authcrypto.Native, sqlite.Raw, std.sys.Random } fails { t3.auth.Refusal }
 {
     if grant.label is .Some(label) { client.label = .Some(label.clone()) }
     let ttl = if binding is .Some(_) { t3.auth.KEY_SESSION_TTL_MS } else { t3.auth.SESSION_TTL_MS }
     let made = t3.auth.issue_session(l.db, l.key, grant.subject, method, scopes, client, replace, now, ttl, binding)?
+    announce_session(mut l, grant, made, now)?
+    made
+}
+
+fn announce_session(mut l: t3.rpc.Live, grant: t3.auth.Grant, made: t3.auth.Issued, now: i64) needs { sqlite.Raw } fails { t3.auth.Refusal } {
     l.key_session(made.session)
     if grant.link_id is .Some(id) { l.link_removed(id) }
     l.sessions_ended(made.replaced)
     l.session_changed(made.session.id, now)?
-    made
 }
 
 /// A form field with something in it.
@@ -288,7 +330,7 @@ fn form(body: str, name: str) -> Option<str> {
     if v.is_empty() { .None } else { .Some(v) }
 }
 
-fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random } {
     let body = (try std.bytes.to_str(req.body_bytes())).ok() ?? ""
     let given = form(body, "subject_token") ?? return httpd.Response.empty(400)
     let kind = form(body, "subject_token_type") ?? ""
@@ -324,30 +366,10 @@ fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response nee
     if form(body, "client_label") is .Some(label) { client.label = .Some(label) }
     if device is .Some(d) { client.device = d.clone() }
     if form(body, "client_os") is .Some(os) { client.os = .Some(os) }
-    let key: Option<str> = match proof { .Some(p) => .Some(p.thumbprint.clone()), .None => .None }
-    let made: Result<t3.auth.Issued, t3.auth.Refusal> = try {
-        let grant = t3.auth.consume(l.db, l.desktop, given, wanted, now, key)?
-        if t3.auth.is_vouched(grant.subject) && key is .Some(k) {
-            t3.auth.trust_device(l.db, k, client, now)?
-            l.access_resync(now)?
-        }
-        let scopes = match wanted {
-            .Some(list) => { let held: Vec<str> = []; for s in list { if grant.scopes.contains(s) { held.push(s.clone()) } }; held }
-            .None => grant.scopes.clone()
-        }
-        if scopes.is_empty() { fail t3.auth.Refusal.ScopeNotGranted }
-        let replace: t3.auth.Replace = if grant.method == t3.auth.DESKTOP_SUBJECT { .SameSubject } else { .Nothing }
-        let method = if key is .Some(_) { "dpop-access-token" } else { "bearer-access-token" }
-        let binding: Option<t3.auth.Binding> = .None
-        if proof is .Some(p) {
-            let renews = t3.auth.renews(grant.subject)
-            if renews { t3.auth.spend_proof(spent, p, now)? }
-            binding = .Some(t3.auth.Binding { thumbprint: p.thumbprint.clone(), window_ms: if renews { .Some(t3.auth.RENEWAL_WINDOW_MS) } else { .None } })
-        }
-        issue(mut l, grant, method, scopes, client.clone(), replace, now, binding)?
-    }
+    let made: Result<(t3.auth.Grant, t3.auth.Issued), t3.auth.Refusal> = try t3.auth.pair_session(l.db, l.key, l.desktop, given, wanted, client, now, proof, spent)
     match made {
         .Err(e) => {
+            if e is .Internal(_) { return secret(httpd.Response.empty(503)) }
             if e is .ApprovalPending(id) {
                 let asked: Result<Option<t3.auth.PairingLink>, t3.auth.Refusal> = try t3.auth.record_request(l.db, id, client, now)
                 match asked {
@@ -357,7 +379,13 @@ fn token(mut l: t3.rpc.Live, req: httpd.Request, now: i64) -> httpd.Response nee
             }
             secret(refused(e, "access_token_issuance_failed"))
         }
-        .Ok(m) => secret(token_answer(m, now))
+        .Ok((grant, m)) => {
+            // Notify observers only after the pairing transaction commits. A failed
+            // notification must not turn a committed session into a failed exchange.
+            let _ = try announce_session(mut l, grant, m, now)
+            if t3.auth.is_vouched(grant.subject) && m.session.thumbprint.is_some() { let _ = try l.access_resync(now) }
+            secret(token_answer(m, now))
+        }
     }
 }
 
@@ -368,7 +396,7 @@ fn token_answer(m: t3.auth.Issued, now: i64) -> httpd.Response {
 
 /// Requests that need a session. Each checks its own scope.
 fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session, req: httpd.Request, now: i64) -> httpd.Response
-    needs { sqlite.Raw, std.sys.Fs, std.sys.Random }
+    needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random }
 {
     if route >= OTHER_API[0] {
         // The client's own traces. Nothing collects them here, and refusing makes it retry.
@@ -382,7 +410,7 @@ fn signed_in(mut l: t3.rpc.Live, route: u32, path: str, session: t3.auth.Session
             .Some(name) => if name == "rpc" || name == "media" { .Some(name.clone()) } else { return httpd.Response.empty(400) }
             .None => .None
         }
-        let ticket = t3.auth.issue_ticket(l.key, session, use_for, now)
+        let ticket = t3.auth.issue_ticket(l.key, session, use_for, now) ?? return httpd.Response.empty(503)
         return secret(json(200, "{\"ticket\":\"$ticket\",\"expiresAt\":\"${t3.config.iso(now + t3.auth.TICKET_TTL_MS)}\"}"))
     }
     if !session.scopes.contains(t3.auth.ACCESS_WRITE) { return scope_missing(t3.auth.ACCESS_WRITE) }
@@ -466,7 +494,7 @@ fn pairing_token(mut l: t3.rpc.Live, session: t3.auth.Session, req: httpd.Reques
     }
 }
 
-fn upgrade(mut l: t3.rpc.Live, req: httpd.Request, query: str, now: i64) -> httpd.Outcome needs { sqlite.Raw, std.sys.Fs, std.sys.Random } {
+fn upgrade(mut l: t3.rpc.Live, req: httpd.Request, query: str, now: i64) -> httpd.Outcome needs { authcrypto.Native, sqlite.Raw, std.sys.Fs, std.sys.Random } {
     if param(query, "orchestrationProtocol") != .Some("${t3.rpc.PROTOCOL}") {
         return .Reply(json(426, "{\"code\":\"orchestration_protocol_incompatible\",\"message\":\"Update this client to one that supports orchestration protocol ${t3.rpc.PROTOCOL}.\",\"orchestrationProtocolVersion\":${t3.rpc.PROTOCOL}}"))
     }
@@ -479,8 +507,9 @@ fn upgrade(mut l: t3.rpc.Live, req: httpd.Request, query: str, now: i64) -> http
     let window = match (try std.text.parse_u64(param(query, "ackWindow") ?? "1")).ok() { .Some(n) => std.num.max(1, std.num.min(n, 4)), .None => 1 }
     let up = t3.rpc.Upgrade { session, ack_window: window, parts: param(query, "frameParts") is .Some(_), door: l.door }
     let head = try {
-        httpd.ResponseHead.new(101).with_header("upgrade", "websocket")?.with_header("connection", "Upgrade")?
+        let response = httpd.ResponseHead.new(101).with_header("upgrade", "websocket")?.with_header("connection", "Upgrade")?
             .with_header("sec-websocket-accept", httpd.websocket_accept_key(key))?
+        if req.header("sec-websocket-protocol") is .Some(_) { response.with_header("sec-websocket-protocol", SOCKET_PROTOCOL)? } else { response }
     } catch { _ => return .Reply(httpd.Response.empty(400)) }
     .Upgrade { head, flight: httpd.FlightId.new(l.expect_socket(move up)) }
 }

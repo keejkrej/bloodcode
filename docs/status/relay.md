@@ -16,14 +16,46 @@ link flow exist for local compatibility tests. Hosted machines join through
 The dashboard accepts only the configured Railway subject. The browser
 authorization uses an independent cookie, state, nonce and S256 PKCE. The
 server verifies the signed ID token against the pinned issuer, client and
-published ES256 keys. The login queue has 64 slots. Response sizes and request
-times are bounded. The dashboard's secure, host-only session lasts 30 days.
+published ES256 keys. The login queue has 64 slots. The three issuer requests
+share a ten-second deadline and each response is limited to 128 KiB. Shutdown
+discards queued sign-ins and stops before the next request. An in-progress
+network call must return before shutdown completes. The dashboard's secure,
+host-only session lasts 30 days.
 
 HTTP and WebSockets to a machine share its tunnel. Each stream has a separate
 flow-control window, from 64 KiB to 1 MiB, with a combined budget of 24 MiB.
 Sockets take priority over file transfers. Visitor limits make stalled uploads
 and unanswered requests yield before established sockets. The connector
 forwards the public origin to keep a request from acquiring loopback privileges.
+
+## Open all in a browser
+
+The hub loads one verified, versioned web client from `RELAY_FLEET_DIR/fleet.bundle`
+at startup. Both Dockerfiles set the directory to a root-owned path outside the
+data volume. Only an authenticated dashboard session can load the page and its
+assets at `/-relay/fleet/`. Its content security policy limits scripts to this
+origin and connections to the registered machines. Connected machines never
+supply assets for the dashboard.
+
+The client sends `X-Bloodcode-Fleet: 1` on all API calls. A same-origin
+`GET /-relay/fleet/machines` returns the native roster plus a session-specific
+`csrf` value and `sessionExpiresAt`, the absolute expiry in Unix milliseconds.
+A roster refresh does not extend the session. Clear protected content at that
+time, including after a disconnected browser resumes. The following form
+requests also require a matching
+`X-Bloodcode-CSRF` header and the exact dashboard origin.
+
+- `POST /-relay/fleet/machines/<id>/connect` requires `dpop_jkt` and accepts a
+  pending approval `ticket`. The hub registers the grant against the browser
+  session before forwarding it. The machine verifies possession of the key
+  when exchanging the grant.
+- `POST /-relay/fleet/sign-out` clears the cookie and revokes that browser's
+  machine access. A successful response has status 204.
+
+Machine requests omit browser credentials and use DPoP. For WebSocket upgrades,
+the client offers `bloodcode.rpc.v1`, a `ticket.` prefix followed by an unpadded
+base64url ticket, and a `dpop.` prefix followed by the proof. Only the protocol
+name may be echoed. Secrets stay out of request URLs.
 
 ## Native API
 
@@ -48,6 +80,12 @@ limit. Proofs name the HTTP method and exact HTTPS URL without query or fragment
 Protected API calls also bind the proof to the access token. The relay remembers
 spent proof identifiers across restarts and refuses new ones if it cannot record
 them safely.
+
+An expired access token returns `401 expired`, including when the token
+expires during a long poll. The app can renew it. A revoked or unknown
+device returns `401 signed_out`. A temporary failure to sign or verify the
+token returns `503 temporarily_unavailable`. Keep the credentials and retry
+with a new proof.
 
 ### Notifications
 
@@ -103,10 +141,12 @@ blood test relay/src
 blood test relay/shared
 node relay/check/context.mjs
 node relay/check/oidc.mjs out/t3-relay
+node relay/check/shutdown.mjs out/t3-relay
 node relay/check/app.mjs out/t3-relay
 node relay/check/provision.mjs out/t3-relay
 node relay/check/feed.mjs out/t3-relay
 node relay/check/browser.mjs out/t3-relay out/bloodcode
+node relay/check/fleet.mjs out/t3-relay out/bloodcode
 node relay/check/integrated.mjs out/t3-relay out/bloodcode
 node server/src/way/check.mjs out/bloodcode out/t3-relay --feed
 node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
@@ -116,12 +156,21 @@ node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
   and failed replacement builds in a temporary Git repository.
 - `oidc` covers configuration failures, signature and claim checks, one-use
   state, browser binding, key rollover and rejection of other subjects.
+- `shutdown` delays discovery and token exchange to check the shared deadline
+  and stops a relay with pending sign-ins.
 - `app`, `provision` and `feed` cover proof replay, key restrictions,
   removal, reconnect, event order and bounded admission.
 - `browser` covers browser grants, session expiry, owner rotation and restart.
+- `fleet` checks the trusted asset boundary, cross-origin restrictions, WebSocket
+  protocols and four simultaneous machine sessions. Pass `relay/dist` as its
+  last argument to check a real release bundle instead of the small fixture.
 - `integrated` uses four real server processes with fresh homes and exercises
-  grant exchange, sign-out and offline recovery. The server's `--feed` check
-  exercises real notification transitions with a stand-in provider.
+  grant exchange, sign-out and offline recovery. Before removing an online
+  and a stopped machine, it records a real session and an unspent grant and
+  supplies an approval for the test key in each isolated database. It checks
+  the same rows after removal, including after a reconnect with a stale list.
+  The server's `--feed` check exercises real notification transitions with a
+  stand-in provider.
 - `chat --embedded` verifies 50 MB each way alongside a streamed answer,
   reconnect, process restart, payload integrity and revocation during a
   download. The additional `relay/check.sh` cases include the local compatibility
