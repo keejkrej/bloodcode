@@ -1,0 +1,111 @@
+/// Settles threads of a project whose action runs then, in a real shell.
+namespace t3.orch
+
+struct Yard { paths: wire.Paths, folder: str, ms: std.sync.Shared<std.sync.Mutex<i64>> }
+
+priv fn Yard.give(y: Yard, kind: str, thread: str, more: Vec<(str, J)> = []) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let ms = y.ms.with_mutex({ mut n => n += 1000; n })
+    let db = (try sqlite.Db.open(y.paths.db, .ReadWrite)).ok() ?? { assert false; return }
+    let done = dispatch_command(db, Setup {}, with(obj([("type", .Str(kind.clone())), ("commandId", .Str("c$ms")), ("threadId", .Str(thread.clone()))]), more.clone()), ms)
+    sqlite.Db.close(move db)
+    let why = if done.reply is .Fail(e) { e.clone() } else { "" }
+    assert why == ""
+}
+
+priv fn Yard.thread(y: Yard, id: str) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    y.give("thread.create", id, [("projectId", .Str("p")), ("title", .Str("Thread $id")), ("runtimeMode", .Str("approval-required")), ("modelSelection", J.stored(r#"{"instanceId":"codex","model":"m"}"#)),
+        ("interactionMode", .Str("default")), ("branch", .Str("topic")), ("worktreePath", .Str(y.folder.clone()))])
+}
+
+priv fn Yard.action(y: Yard, command: str) needs { std.sys.Fs } {
+    let script = obj([("id", .Str("down")), ("name", .Str("Down")), ("command", .Str(command.clone())), ("runOnSettle", .Bool(true))])
+    let _ = try std.sys.Fs.write_atomic(y.paths.settings, std.bytes.of_str(obj([("defaultProjectScripts", .Arr([script]))]).text()))
+}
+
+priv fn Yard.ran(y: Yard) -> u64 needs { std.sys.Fs } { small_text("${y.paths.base_dir}/work/ran").split("\n").filter({ l => !l.is_empty() }).len() }
+
+/// The same, with terminals that this test serves itself.
+priv fn with_shells(move w: t3.provider.Workspace, move own: t3.terminal.Terminals) -> t3.provider.Workspace {
+    let t3.provider.Workspace { registry, repos, files, terminals, tools, pulls, viewers } = move w
+    t3.terminal.Terminals.release(move terminals)
+    t3.provider.Workspace { registry, repos, files, terminals: own, tools, pulls, viewers }
+}
+
+@tag("unix")
+test "a project's action runs once when the last thread of a worktree settles" {
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw, pty.PtySys, std.os.Libc, t3.platform.WinSys } {
+        let paths = wire.Paths.under(std.sys.Fs.resolve(t3.config.test_home("settle-script")?)?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        let _ = t3.store.use_database(paths)?
+        let home = paths.base_dir.clone()
+        for d in ["work", "tree"] { std.sys.Fs.make_dir_all("$home/$d")? }
+        let clock = std.sync.Shared.new_mutex(SETUP_MS)
+        defer std.sync.Shared.release_mutex(move clock)
+        let y = Yard { paths: paths.clone(), folder: "$home/tree", ms: clock.share() }
+        defer { let Yard { ms, .. } = move y; ms.release_mutex() }
+        {
+            let db = sqlite.Db.open(paths.db, .ReadWrite)?
+            let project = J.stored(r#"{"type":"project.create","commandId":"project","projectId":"p","title":"p"}"#)
+            project.set("workspaceRoot", .Str("$home/work"))
+            let _ = mutate_project(db, Setup {}, project, SETUP_MS)
+            sqlite.Db.close(move db)
+        }
+        let mail = std.sync.Channel.unbounded<Mail>()
+        defer std.sync.Channel.release(move mail)
+        let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+        defer std.sync.Channel.release(move frames)
+        let guard = std.sync.Channel.unbounded<str>()
+        defer std.sync.Channel.release(move guard)
+        let desk = t3.terminal.Desk.open()?
+        defer t3.terminal.Desk.release(move desk)
+        let wiring = t3.provider.Wiring.open()?
+        defer t3.provider.Wiring.release(move wiring)
+        let around = t3.provider.Surroundings { vars: [("SHELL", "/bin/sh"), ("PATH", "/usr/bin:/bin")], user_home: home.clone(), path: "/usr/bin:/bin" }
+        let door = Orchestration.open(paths.db, paths.settings, mail, frames)?
+        let k = Bench { door, home: home.clone(), shell: "/bin/sh", vars: [], w: with_shells(t3.provider.Workspace.new(wiring, home, home, paths.db, around, .None), desk.terminals()) }
+        defer {
+            let Bench { door, w, .. } = move k
+            Orchestration.release(move door)
+            t3.provider.Workspace.release(move w)
+        }
+        let setup = t3.terminal.Setup { home: home.clone(), around, version: "0.1", id: "run" }
+        let out = frames.sink()
+        defer std.sync.Sink.release(move out)
+        let watched = guard.sink()
+        defer std.sync.Sink.release(move watched)
+        scope {
+            let shells = fork { t3.terminal.run_terminals(desk, setup, out, watched) }
+            let post = fork { while (try frames.recv()) is .Ok(f) { let _ = k.door.board.take(f) } }
+            y.action("echo $$T3CODE_WORKTREE_PATH >> $$T3CODE_PROJECT_ROOT/ran")
+            y.thread("a")
+            y.thread("b")
+            y.give("thread.settle", "a")
+            // It waits for the thread that still works there.
+            let held = run_queued(k) && y.ran() == 0 && queued_scripts(k).len() == 1
+            y.give("thread.settle", "b")
+            let once = !run_queued(k) && y.ran() == 1 && queued_scripts(k).is_empty()
+            // Told again, or taken up again before the shell came, nothing runs.
+            y.give("thread.unsettle", "b")
+            y.give("thread.settle", "b")
+            let again = queued_scripts(k).len() == 1
+            y.give("thread.unsettle", "b")
+            let left = !run_queued(k) && y.ran() == 1 && queued_scripts(k).is_empty()
+            // A thread that moves takes no script along.
+            y.give("thread.settle", "b")
+            y.give("thread.metadata.update", "b", [("worktreePath", .Str("$home/work"))])
+            let moved = queued_scripts(k).is_empty()
+            y.give("thread.metadata.update", "b", [("worktreePath", .Str("$home/tree"))])
+            // One that fails keeps its terminal, and does not run again.
+            y.action("exit 3")
+            y.give("thread.unsettle", "a")
+            y.give("thread.settle", "a")
+            let failed = !run_queued(k) && queued_scripts(k).is_empty() && k.w.terminals.folders() == ["$home/tree"]
+            k.w.terminals.stop()
+            shells.join_ok()
+            frames.close()
+            post.join_ok()
+            assert held && once && again && left && moved && failed
+        }
+    }
+}

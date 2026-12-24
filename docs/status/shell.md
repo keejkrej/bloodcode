@@ -150,6 +150,9 @@ be opened without signing in. The account connects other machines and lists thos
   `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+- Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
+  (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
+  `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
   (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
@@ -267,7 +270,8 @@ be opened without signing in. The account connects other machines and lists thos
   dropped. Without a page: Tools, Devices. Left out of the others: language, usage data,
   the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview width, shared panel width, math, rich text composer, resizing images, navigation
   entries, project grouping, side chat target, proactive panels, editing snooze times,
-  hosts and issue trackers, clean-up rules for worktrees and default actions.
+  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
+  and importing projects and scripts.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
