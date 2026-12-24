@@ -19,13 +19,16 @@ const RATE = 25_000_000 / 8;
 const DELAY = 15;
 function line(from, to) {
   let free = 0;
+  // Timers of different lengths may overtake each other, bytes on a line never do.
+  const queue = [];
   from.on("data", (d) => {
     if (!slow) return void to.write(d);
     const now = performance.now();
     free = Math.max(free, now) + (d.length / RATE) * 1000;
     // A home router's queue holds a tenth of a second.
     if (free - now > 100) { from.pause(); setTimeout(() => from.resume(), free - now - 100); }
-    setTimeout(() => to.write(d), free - now + DELAY);
+    queue.push(d);
+    setTimeout(() => to.write(queue.shift()), free - now + DELAY);
   });
 }
 const proxy = net.createServer((a) => {
