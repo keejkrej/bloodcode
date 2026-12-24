@@ -45,6 +45,11 @@ match the listed environment id and bind its session to the login's device key. 
 sees the registered machine name and never needs to type a pairing code. Removing a
 machine hides it here until the user asks for it again.
 
+On each account connection the first subscription asks only for server configuration.
+The authenticated snapshot must name the expected environment before the client can
+subscribe to threads and terminals or send pending work. A conflicting or missing ID
+closes the connection. A dashboard rename updates the machine even while it is online.
+
 The keeper processes sign-outs before it saves credentials. It rejects replies from
 cancelled attempts, older sign-ins and outdated machine lists. The public thumbprint in
 `userdata/native-client-account.json` must match the key in the stored credential and
@@ -66,6 +71,8 @@ delayed credential write and a signed-out restart. An expired test token followe
 sign-out and immediate quit must remove the device and revoke all four server sessions.
 The relay's legacy test-link mode is disabled. The check also verifies that attaching to a
 local CLI server twice only creates one device session.
+All four test servers have the same local name. The check verifies their distinct
+dashboard names and renames one while the desktop stays connected.
 Only the probe has a special loopback DNS provider, enabled alongside the test CA.
 The Keychain in this check is a temporary stand-in.
 
@@ -319,6 +326,9 @@ others, which appear in the list by themselves.
 - A machine's public environment id alone cannot authorize a new address. The client
   retries approved addresses and accepts new routes from the user or the authenticated
   relay for its own machines. Links reported by other machines cannot redirect a saved session.
+- After a Keychain or network wait, the desktop rechecks the approved address and the
+  current session before sending credentials. Queued HTTP requests also require a live
+  connection to the same machine at the same address.
 
 ## Files and links of another machine
 
@@ -340,6 +350,10 @@ with a server too old, a link that has ended or a machine that does not answer, 
 Links end 30 days after their last use: each use by an agent moves the end, looking at the list does not
 (`renewPeerLinkSession` in the original). Environments says so five days before, and offers "Link again…". A session made
 through a link does not end with it.
+
+The desktop reports a successful unlink only when both machines confirm it.
+If the other machine is offline or the reply omits confirmation, the app warns
+that the session may still need to be revoked on the other machine.
 
 | Checked (`fleet-check.mjs … connect`, official 6627 to official 6627) | |
 | --- | --- |

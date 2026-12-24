@@ -21,6 +21,7 @@ const origin = "https://" + domain;
 const serverLabel = "Same computer";
 const envFor = (name) => ({
   HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name, { environmentName: serverLabel }),
+  T3CODE_HOME: fs.mkdtempSync(path.join(root, "reference-")), T3CODE_RELAY_URL: "https://localhost:1",
   BLOODCODE_RELAY_CA: ca.pem,
 });
 
