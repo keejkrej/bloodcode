@@ -1,0 +1,66 @@
+#!/bin/sh
+# Exercise the sourced script with a synthetic user, checkout and offloaded cache.
+set -eu
+script=$(CDPATH= cd -P -- "$(dirname "$0")" && pwd -P)/dev-env.sh
+work=$(mktemp -d "${TMPDIR:-/tmp}/bloodcode-dev-env.XXXXXXXX")
+work=$(CDPATH= cd -P -- "$work" && env pwd -P)
+trap 'rm -rf "$work"' EXIT
+export HOME="$work/test user" BLOODCODE_HOMES=
+export BLOODCODE_HOME="$work/previous" T3CODE_HOME="$work/previous-official"
+shared="$work/main checkout"
+cache="$work/offloaded cache"
+mkdir -p "$shared" "$cache" "$HOME/.bloodcode" "$work/runtime/userdata" \
+    "$work/runtime/worktrees/checkout" "$BLOODCODE_HOME" "$T3CODE_HOME"
+ln -s "$work/runtime" "$HOME/.t3"
+ln -s "$cache" "$shared/.ref"
+cd "$HOME/.t3/worktrees/checkout"
+git() {
+    [ "$*" = "rev-parse --path-format=absolute --git-common-dir" ] || return 1
+    printf '%s\n' "$shared/.git"
+}
+
+# Any mkdir call is a failure, even when it would leave no files behind.
+reject() {
+    if (
+        set +e
+        BLOODCODE_HOMES=${1:-}
+        set -- probe
+        mkdir() { touch "$work/unexpected-mkdir"; return 1; }
+        . "$script" "$@" 2>/dev/null || [ -e "$work/unexpected-mkdir" ]
+    ); then
+        echo "dev-env failed to reject an unsafe home before mkdir" >&2
+        exit 1
+    fi
+}
+for protected in "$work/runtime/userdata" "$HOME/.bloodcode" "$BLOODCODE_HOME" "$T3CODE_HOME"; do
+    ln -s "$protected" "$cache/homes"
+    reject
+    reject "$cache/homes/missing/child"
+    rm "$cache/homes"
+done
+if [ "$HOME/.BLOODCODE" -ef "$HOME/.bloodcode" ]; then
+    reject "$HOME/.BLOODCODE/missing"
+fi
+for leaf in probe probe-official; do
+    ln -s "$work/runtime" "$cache/$leaf"
+    reject "$cache"
+    rm "$cache/$leaf"
+    (
+        HOME="$work/$leaf user"
+        mkdir "$HOME" "$cache/$leaf"
+        ln -s "$cache/$leaf" "$HOME/.bloodcode"
+        reject "$cache"
+    )
+    rmdir "$cache/$leaf"
+done
+
+# Preserve the logical names and the data across repeated use of the shared cache.
+set -- probe
+. "$script" "$@"
+[ "$BLOODCODE_HOME" = "$shared/.ref/homes/probe" ]
+[ "$T3CODE_HOME" = "$shared/.ref/homes/probe-official" ]
+[ -d "$cache/homes/probe-official" ]
+echo synthetic > "$cache/homes/probe/sentinel"
+. "$script" "$@"
+[ "$(cat "$BLOODCODE_HOME/sentinel")" = synthetic ]
+echo "Development home isolation and shared cache checks passed."
