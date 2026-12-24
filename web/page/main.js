@@ -102,6 +102,8 @@ async function start() {
     t3_web_host_pair: (ask, u, uLen, i, iLen, c, cLen, bound) => { const url = text(u, uLen), id = text(i, iLen), code = text(c, cLen); answer(Number(ask), () => machines.enlist(url, id, code, !!bound)) },
     t3_web_host_link_code: (ask, i, iLen, u, uLen, a, aLen) => { const id = text(i, iLen), url = text(u, uLen), access = text(a, aLen); answer(Number(ask), () => machines.linkCode(id, url, access)) },
     t3_web_host_forget: (at, len) => { machines.forget(text(at, len)) },
+    t3_web_host_keep_threads: (i, iLen, t, tLen) => { machines.keepThreads(text(i, iLen), text(t, tLen)) },
+    t3_web_host_recall: (ask, i, iLen) => { const id = text(i, iLen); answer(Number(ask), () => machines.threadsOf(id)) },
     t3_web_host_fetch: async (n, id, w, wLen, u, uLen, secret, m, mLen, p, pLen, h, hLen, f, fLen, keep) => {
       const who = text(w, wLen), url = text(u, uLen), method = text(m, mLen), path = text(p, pLen), lines = text(h, hLen).split("\n"), name = text(f, fLen)
       const headers = {}
