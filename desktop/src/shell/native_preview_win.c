@@ -50,7 +50,7 @@ typedef struct Page {
     uint64_t dirty;
     bool shown, loading, keys, give, clearing, catches;
     int progress;
-    char *failed, *net;
+    char *failed, *net, *going;
     const char *why;
     int code;
     // Seconds of `now_s`: until when an agent works on it out of the user's sight; when an agent last did
@@ -544,6 +544,9 @@ static void heard_start(Ear *e, void *a, void *b) {
         if (p && url) refuse(p, url, strcspn(url, ":"));
     } else {
         p->nav = nav;
+        free(p->going);
+        p->going = url;
+        url = NULL;
         free(p->failed);
         free(p->net);
         p->failed = p->net = NULL;
@@ -638,12 +641,7 @@ static void heard_end(Ear *e, void *a, void *b) {
     const char *why;
     int code = code_of(status, &why);
     if (code == -1) code = net_code(p->net);
-    LPWSTR at = NULL;
-    ICoreWebView2_get_Source(p->view, &at);
-    char *url = narrow(at);
-    CoTaskMemFree(at);
-    fail(p, p->wanted ? p->wanted : url, code, why);
-    free(url);
+    fail(p, p->going, code, why);
 }
 static void heard_popup(Ear *e, void *a, void *b) {
     (void)a;
@@ -767,6 +765,7 @@ static void drop(Page *p) {
     free(p->wanted);
     free(p->failed);
     free(p->net);
+    free(p->going);
     free(p->chosen);
     free(p);
 }
