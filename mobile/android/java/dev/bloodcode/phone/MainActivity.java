@@ -17,6 +17,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextWatcher;
@@ -95,8 +96,10 @@ public final class MainActivity extends Activity implements Painter.Listener {
         else if (Alerts.OPEN.equals(intent.getAction())) phone.openAlert(intent.getDataString());
     }
 
-    @Override protected void onStart() {
-        super.onStart();
+    @Override protected void onResume() {
+        super.onResume();
+        // A stopped singleTask activity can start before Android delivers onNewIntent.
+        // Consume the tap first. Showing the window dismisses the active notifications.
         Painter.listener = this;
         phone.show(this);
     }
@@ -318,7 +321,7 @@ public final class MainActivity extends Activity implements Painter.Listener {
 
         @Override protected void onDraw(Canvas c) { Painter.draw(c, px, dark ? 0xff000000 : 0xfffcfcfc); }
 
-        private void send(int kind, float x, float y) { if (app != 0) Native.input(app, kind, Math.round(x / px * 16), Math.round(y / px * 16), System.nanoTime()); }
+        private void send(int kind, float x, float y) { if (app != 0) Native.input(app, kind, Math.round(x / px * 16), Math.round(y / px * 16), SystemClock.elapsedRealtimeNanos()); }
         private void scroll(float dy) { if (dy != 0) { send(Native.MOVE, downX, downY); send(Native.SCROLL, 0, dy); kick(); } }
 
         boolean moving() { return !scroller.isFinished(); }

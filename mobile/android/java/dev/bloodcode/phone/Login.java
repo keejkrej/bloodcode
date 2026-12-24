@@ -63,7 +63,7 @@ final class Login {
         return origin + APP + "/authorize?" + form("client_id", "bloodcode", "response_type", "code",
             "redirect_uri", BACK, "state", state, "code_challenge_method", "S256",
             "code_challenge", Proof.base64(Proof.sha256(verifier)), "dpop_jkt", Proof.thumbprint(key),
-            "device", "Bloodcode on Android");
+            "device", "Android");
     }
 
     /** Null for a link that isn't ours, empty for an explicit cancellation, otherwise the POST

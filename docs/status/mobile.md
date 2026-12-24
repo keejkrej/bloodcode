@@ -2,7 +2,7 @@
 
 ## Android
 
-The Android app connects to a self-hosted Bloodcode relay. Tap **Login with Railway** and
+The Android app connects to a self-hosted Bloodcode relay. Tap **Sign in with Railway** and
 finish in the system browser. When Android returns to Bloodcode, the app lists the machines
 on that account. The phone needs no pairing link, device code or server address. A machine
 whose owner has enabled device approval waits for consent at that machine and retries.

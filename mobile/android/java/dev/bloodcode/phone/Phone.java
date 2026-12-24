@@ -123,6 +123,7 @@ public final class Phone extends Application {
     // ---- window and frame lifetime
 
     void show(MainActivity activity) {
+        if (window == activity) return;
         window = activity;
         main.removeCallbacks(rest);
         if (app == 0) return;
@@ -165,7 +166,7 @@ public final class Phone extends Application {
     int tell(int what, long n, String a, String b) { return tell(what, n, utf8(a), utf8(b)); }
     int tell(int what, long n, byte[] a, byte[] b) {
         if (app == 0) return 0;
-        int result = Native.tell(app, what, n, a, b, System.nanoTime());
+        int result = Native.tell(app, what, n, a, b, SystemClock.elapsedRealtimeNanos());
         kick();
         return result;
     }
@@ -183,7 +184,7 @@ public final class Phone extends Application {
     private void work() {
         waiting = false;
         boolean draw = window != null && window.beforeFrame();
-        int flags = Native.frame(app, draw, System.nanoTime(), System.currentTimeMillis());
+        int flags = Native.frame(app, draw, SystemClock.elapsedRealtimeNanos(), System.currentTimeMillis());
         if ((flags & Native.HAS_COMMANDS) != 0) {
             for (String line : new String(Native.take(app), StandardCharsets.UTF_8).split("\n")) {
                 if (line.isEmpty()) continue;
@@ -194,7 +195,7 @@ public final class Phone extends Application {
         if (draw && ((flags & Native.WANTS_FRAME) != 0 || window.moving())) { kick(); return; }
         if (waiting) return;
         long at = Native.next(app);
-        long ms = at < 0 || at == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1, (at - System.nanoTime()) / 1_000_000 + 1);
+        long ms = at < 0 || at == Long.MAX_VALUE ? Long.MAX_VALUE : Math.max(1, (at - SystemClock.elapsedRealtimeNanos()) / 1_000_000 + 1);
         if (window != null) ms = Math.min(ms, 1000);
         main.removeCallbacks(due);
         if (ms < Long.MAX_VALUE) main.postDelayed(due, ms);
@@ -439,10 +440,7 @@ public final class Phone extends Application {
             Relay.Route r = connections.route(action.thread);
             if (r == null || !r.machine.label.equals(action.machine)) continue;
             if (action.reply == null) tell(Native.SHOW, 0, action.thread, "");
-            else {
-                boolean late = SystemClock.elapsedRealtime() >= action.expires;
-                tell(Native.REPLIED, late ? 1 : 0, action.thread, action.reply);
-            }
+            else tell(Native.REPLIED, action.remaining(SystemClock.elapsedRealtime()), action.thread, action.reply);
         }
     }
 

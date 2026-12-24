@@ -152,6 +152,9 @@ final class NetCheck {
         NoticeQueue.Action tap = new NoticeQueue.Action("a", "m/tap", null, 0);
         NoticeQueue.Action first = new NoticeQueue.Action("a", "m/one", "first", 1);
         NoticeQueue.Action second = new NoticeQueue.Action("b", "n/two", "second", 2);
+        check("a cold reply has one deadline across restore, roster and delivery",
+            first.remaining(1) == 40_000 && first.remaining(39_101) == 900 && first.remaining(40_000) == 1
+            && first.remaining(40_001) == 1 && first.remaining(60_000) == 1);
         queue.add(tap);
         queue.add(first);
         queue.add(second);

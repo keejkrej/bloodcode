@@ -15,6 +15,10 @@ final class NoticeQueue {
             this.reply = reply; // null for a tap
             this.expires = now + 40_000;
         }
+
+        // REPLIED reserves 0 for a fresh reply from a legacy host and 1 for an expired one.
+        // Time spent restoring the account or waiting for the roster counts against the limit.
+        long remaining(long now) { return Math.max(1, Math.min(40_000, expires - now)); }
     }
 
     private final ArrayDeque<Action> actions = new ArrayDeque<>();
