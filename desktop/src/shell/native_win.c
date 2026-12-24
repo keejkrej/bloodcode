@@ -599,7 +599,7 @@ int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) {
     if (t3_preview_test_key(ch, mods)) return 1;
     UINT vk = ch >= 'a' && ch <= 'z' ? ch - 32 : ch == ' ' ? VK_SPACE : ch == '\r' ? VK_RETURN : ch == '\t' ? VK_TAB : ch == 0x1b ? VK_ESCAPE : ch == 0x7f ? VK_BACK
         : ch == 0xF700 ? VK_UP : ch == 0xF701 ? VK_DOWN : ch == 0xF702 ? VK_LEFT : ch == 0xF703 ? VK_RIGHT : 0;
-    bool named = vk && (ch < 'a' || ch > 'z') && ch != ' ';
+    bool named = vk && (ch < 'a' || ch > 'z'); // The space bar too: the toolkit's pump drops its text.
     send_key(vk, mods & 1, mods & 2, mods & 4, mods & 8, named ? 0 : mods & 2 && ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
     return 1;
 }

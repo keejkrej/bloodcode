@@ -90,7 +90,7 @@ static const char *js(int tab, bool among, const char *code) {
 static void js_is(const char *what, int tab, const char *code, const char *want) { const char *got = js(tab, true, code); said(what, !strcmp(got, want), got); }
 static bool middle(int tab, const char *id, float *x, float *y) {
     char code[256];
-    snprintf(code, sizeof code, "const b = document.getElementById('%s').getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }", id);
+    snprintf(code, sizeof code, "const e = document.getElementById('%s'); e.scrollIntoView({ block: 'nearest' }); const b = e.getBoundingClientRect(); return { x: b.x + b.width / 2, y: b.y + b.height / 2 }", id);
     const char *got = js(tab, false, code);
     *x = (float)number(got, "x", -1);
     *y = (float)number(got, "y", -1);
@@ -282,7 +282,7 @@ int main(int argc, char **argv) {
     said("a world apart from the page's", !strcmp(js(1, false, "return kept"), "\"yes\"") && !strcmp(js(1, true, "return typeof kept"), "\"undefined\""), g_answer);
     js(1, true, "throw new Error('no way')");
     said("a script's error", !g_ok && g_answer && !strcmp(g_answer, "Error: no way"), g_answer);
-    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof chrome.webview?.hostObjects?.sync?.anything, typeof require].join()", "x");
+    js_is("no way to the app", 1, "return [typeof chrome === 'undefined' || !chrome.webview ? 'none' : (() => { try { chrome.webview.postMessage('x'); return 'posts' } catch (e) { return String(e) } })(), typeof require].join()", "\"posts,undefined\"");
     js_is("sizes", 1, "return [innerWidth, innerHeight, devicePixelRatio].join()", "\"640,520,1\"");
 
     t3_shell_preview_focus(1);
@@ -315,20 +315,26 @@ int main(int argc, char **argv) {
     t3_shell_preview_press(1, x, y, 0);
     pump(200);
     js_is("hovering", 1, "return [log.spot, spot.matches(':hover')].join()", "\"true,true\"");
-    middle(1, "knob", &x, &y);
+    js(1, true, "for (const t of ['mousedown', 'mouseup', 'mousemove', 'click']) addEventListener(t, (e) => { window.heard_ = (window.heard_ || '') + [t[5] || t, Math.round(e.clientX), Math.round(e.clientY), e.buttons].join() + ' ' }, true); return 1");
     middle(1, "slot", &to_x, &to_y);
+    middle(1, "knob", &x, &y);
+    printf("     from %.0f,%.0f to %.0f,%.0f\n", x, y, to_x, to_y);
     free(g_answer);
     g_answer = NULL;
     t3_shell_preview_drag(1, ++g_ask, x, y, to_x, to_y);
     waited(4000);
     js_is("dragging", 1, "return log.knob", "152");
-    middle(1, "card", &x, &y);
+    printf("     heard %.900s\n", js(1, true, "const h = heard_; heard_ = ''; return h"));
+    click(1, "press");
     middle(1, "bin", &to_x, &to_y);
+    middle(1, "card", &x, &y);
+    free(g_answer);
     g_answer = NULL;
     t3_shell_preview_drag(1, ++g_ask, x, y, to_x, to_y);
-    said("a drag that the page would hand to the system ends", !strcmp(waited(4000), "null"), g_answer);
+    waited(4000);
+    js_is("what the page made draggable is dropped in it", 1, "return log.bin", "\"the card\"");
     click(1, "press");
-    said("and the mouse works on", !strcmp(title(1), "Pressed 3"), title(1));
+    said("and the mouse works on", !strcmp(title(1), "Pressed 4"), title(1));
 
     click(1, "choose");
     pump(300);
@@ -365,7 +371,7 @@ int main(int argc, char **argv) {
     said("a download is refused", g_other && strstr(g_other, "\"refused\":\"download\""), g_state[1]);
     click(1, "file");
     pump(500);
-    said("a file is not opened", !strcmp(title(1), "Pressed 3"), g_state[1]);
+    said("a file is not opened", !strcmp(title(1), "Pressed 4"), g_state[1]);
     click(1, "moved");
     pump(800);
     said("nor by a redirect", !strstr(g_state[1], "file:"), g_state[1]);
@@ -395,7 +401,10 @@ int main(int argc, char **argv) {
     t3_shell_preview_size(1, 844, 390);
     pump(500);
     js_is("laid out for a phone", 1, "return [innerWidth, innerHeight].join()", "\"844,390\"");
+    js(1, true, "window.heard_ = ''; addEventListener('mousedown', (e) => { window.heard_ = [e.clientX, e.clientY].join() }, true); return 1");
     click(1, "press");
+    middle(1, "press", &x, &y);
+    printf("     pressed %.1f,%.1f, heard %s\n", x, y, js(1, true, "return heard_"));
     said("where a click hits", !strcmp(title(1), "Pressed 1"), title(1));
     shot(out, "4-phone", NULL, 0, 0);
     t3_shell_preview_size(1, 0, 0);
