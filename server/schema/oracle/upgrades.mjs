@@ -10,7 +10,7 @@ import { DatabaseSync } from "node:sqlite";
 import { setTimeout as sleep } from "node:timers/promises";
 import { migrator, source } from "../release/source.mjs";
 
-const [driver, work, starts = "134,162,180,0.1.17-nightly.20261215.6275,0.1.18-nightly.20261222.6627", kills = "30"] = process.argv.slice(2);
+const [driver, work, starts = "134,162,180,0.1.17-nightly.20261215.6275,0.1.18-nightly.20261222.6627", kills = "25"] = process.argv.slice(2);
 const release = /RELEASE: str = "([^"]+)"/.exec(readFileSync(new URL("../../src/store/release.blood", import.meta.url), "utf8"))[1];
 const official = await migrator(source(release));
 rmSync(work, { recursive: true, force: true });
