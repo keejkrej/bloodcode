@@ -79,6 +79,7 @@ export async function signInService() {
     let body = "";
     for await (const part of req) body += part;
     const json = (status, value) => { res.writeHead(status, { "content-type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (app.beforeRequest) await app.beforeRequest(url.pathname);
     if (url.pathname === "/oauth/.well-known/openid-configuration") return json(200, {
       issuer: app.issuer, authorization_endpoint: app.url + "/auth", token_endpoint: app.url + "/token",
       jwks_uri: app.url + "/jwks", id_token_signing_alg_values_supported: ["ES256"], ...app.metadata,

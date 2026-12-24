@@ -11,8 +11,49 @@ base="$HOME/.bloodcode"
 dest="$base/bin"
 marker='.bloodcode-server-v1'
 [ ! -L "$base" ] && [ ! -L "$dest" ] || fail "refusing a linked installation directory"
+# The reverse link is unsafe too, even when the new home doesn't exist yet.
+other="$HOME/.t3"
+if [ -L "$other" ]; then
+  ours=$(cd -P "$HOME" && pwd -P)/.bloodcode
+  theirs=$(cd -P "$other" 2>/dev/null && pwd -P) || fail "cannot verify the target of $other"
+  case "$theirs/" in "$ours/"*) fail "$other points into $base" ;; esac
+  case "$ours/" in "$theirs/"*) fail "$base points into $other" ;; esac
+fi
+if [ -d "$base" ] && [ "$base" -ef "$other" ]; then fail "$base shares a directory with $other"; fi
 if [ ! -d "$base" ]; then mkdir -m 700 "$base"; fi
-[ -O "$base" ] || fail "the home belongs to another user"
+state="$base/userdata"
+runtime="$base/runtime"
+for dir in "$base" "$dest" "$runtime" "$runtime/versions" "$runtime/launcher-blood" "$state" \
+  "$state/secrets" "$state/attachments" "$state/logs" "$state/logs/terminals"; do
+  [ -e "$dir" ] || [ -L "$dir" ] || continue
+  [ -d "$dir" ] && [ ! -L "$dir" ] && [ -O "$dir" ] || fail "expected an unlinked, user-owned directory at $dir"
+  shared=$(find "$dir" -prune \( -perm -020 -o -perm -002 \) -print)
+  [ -z "$shared" ] || fail "refusing shared write access to $dir"
+done
+
+# Match the startup guard before replacing a usable installation. Never repair existing permissions.
+check_state_file() {
+  [ -e "$1" ] || [ -L "$1" ] || return 0
+  [ -f "$1" ] && [ ! -L "$1" ] && [ -O "$1" ] || fail "expected an unlinked, user-owned file at $1"
+  unsafe=$(find "$1" -prune \( -links +1 -o -perm -020 -o -perm -002 \) -print)
+  [ -z "$unsafe" ] || fail "refusing a linked or shared-writable file at $1"
+}
+for file in "$base/service.env" "$runtime/service-state.json" "$runtime/.restart-pending" \
+  "$runtime/.service-request" "$runtime/.service-stopping" "$state/logs/boot-service.log" \
+  "$state/logs/boot-service.log.1" "$state/preferences-imported" "$state/settings.json" \
+  "$state/keybindings.json" "$state/client-settings.json" "$state/environment-id" "$state/server-runtime.json"; do
+  check_state_file "$file"
+done
+for db in "$state/statev2.sqlite" "$state/server-owner.sqlite" "$runtime/service-launcher.lock"; do
+  for suffix in '' -wal -shm -journal; do check_state_file "$db$suffix"; done
+done
+for dir in "$state/secrets" "$state/logs/terminals"; do
+  [ -d "$dir" ] || continue
+  if [ "$dir" = "$state/secrets" ]; then pattern='*.bin'; else pattern='*.log'; fi
+  unsafe=$(find "$dir" -mindepth 1 -maxdepth 1 -iname "$pattern" \
+    \( ! -type f -o ! -user "$(id -u)" -o -links +1 -o -perm -020 -o -perm -002 \) -print)
+  [ -z "$unsafe" ] || fail "unsafe private file at $unsafe"
+done
 [ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -d "$payload" ] && [ ! -L "$payload" ] || fail "incomplete archive"
 [ -z "$(find "$payload" ! -type d ! -type f -print)" ] || fail "unexpected links or special files in the package"
 if command -v sha256sum >/dev/null; then hash() { sha256sum <"$1"; }

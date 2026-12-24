@@ -27,11 +27,34 @@ for direct access. Access through a relay uses the signed-in client and no code 
 | Linux | `bloodcode.service` in the systemd user unit directory | User manager startup, with lingering for operation after logout |
 | Windows | `bloodcode-<domain>-<user>` and `%LOCALAPPDATA%\bloodcode\bloodcode-task.xml` | User logon and a one-minute retry while signed in, at least privilege |
 
-The service stages its executable and adjacent `client/` under `runtime/versions` and tests the new
-copy before stopping the old service. macOS also has a stable launcher in `runtime/launcher-blood`.
-On Unix the state and secrets directories are created with mode 0700. The private key, registration
-file, service state and generated `service.env` use mode 0600. A Windows install relies on the
-user profile's access controls. Service files contain no relay credential.
+The standalone web client normally uses its own origin. To let a separate trusted web client add
+a machine directly, set `BLOODCODE_WEB_ORIGIN` on that machine to the page's exact origin, such as
+`https://client.example.org` or `http://127.0.0.1:4773`, then restart it. Use one origin without a
+path or wildcard. Only localhost and 127.0.0.1 support plain HTTP. The web client can discover
+the machine, exchange a pairing credential and use proof-bound tickets, thread history and diffs.
+The separate origin gets no browser cookie, agent tools or relay management access. The relay
+dashboard uses its own origin checks independently of this setting.
+
+The service stages its executable and any adjacent `client/` files under `runtime/versions` and
+tests the new copy before stopping the old service. On macOS, Linux and Windows, the service
+manager starts the [private launcher](../../server/src/cli/launcher.blood) at
+`runtime/launcher-blood/bloodcode` (`bloodcode.exe` on Windows). At startup the launcher checks
+its file identity and its separate SHA-256 receipt. Before each server start it verifies the
+[entire selected build](../../server/src/cli/builds.blood), including the executable and all web
+client files. The CLI recognizes old 12-digit hexadecimal build IDs only for migration or removal.
+
+An update from inside a running Windows task keeps the verified launcher and selects the new
+build. To replace the launcher itself, run `bloodcode service install` from a separate terminal.
+These checks assume the user account and private launcher are trusted.
+
+On Unix the state, secrets and service runtime directories are created with mode 0700. The private
+key, registration file, service state and generated `service.env` use mode 0600. A Windows install
+relies on the user profile's access controls. Service files contain no relay credential.
+
+The CLI checks both the registration on disk and the command loaded by the user's service
+manager. It leaves an unfamiliar program, a linked registration, or a systemd unit with a
+drop-in alone. Restart also checks the selected build and launcher before stopping the service.
+A malformed signing key blocks startup and stays in place for recovery.
 
 `node server/src/way/check.mjs BLOODCODE RELAY --feed` starts a built server and relay with fresh
 temporary homes and a local account provider. It checks refusal of unknown machines, management

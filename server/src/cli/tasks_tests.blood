@@ -20,7 +20,9 @@ struct Sched {
     waited: u64 = 0
 }
 
-layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost needs { std.sys.Fs } {
+layer FakeTasks(s: std.sync.Shared<std.sync.Mutex<Sched>>, base: str): TaskHost needs { std.sys.Fs, std.os.Libc } {
+    fn check_owned_file(path: str) fails { std.sys.IoError } { wire.check_file_owner(path)? }
+    fn check_owned_dir(path: str) fails { std.sys.IoError } { wire.check_dir_owner(path)? }
     fn schtasks(args: Vec<str>, _seconds: u64) -> Option<Answer> {
         // What `/Create` reads, before the lock is taken.
         let given = if args[0] == "/Create" { task_text(std.sys.Fs.read(args[2]) ?? []) } else { "" }
@@ -101,7 +103,7 @@ test "a scheduled task is the original's with our mark" {
     assert xml.contains("      <UserId>PC\\Ann &amp; Bö</UserId>\n      <LogonType>InteractiveToken</LogonType>\n      <RunLevel>LeastPrivilege</RunLevel>\n")
     assert xml.contains("        <Interval>PT1M</Interval>\n") && xml.contains("    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\n") && xml.contains("    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n    <Priority>5</Priority>\n  </Settings>\n")
     assert task_base(xml) == .Some(u.base.clone()) && task_mark(xml) == .Some(home_id(u.base)) && task_mark(unmarked(xml, u.base)) is .None
-    assert marked_home(xml) is .None
+    assert marked_home(xml, t.root, t.file) is .None
     // The Task Scheduler may spell quotes in its own way.
     assert task_base(std.text.replace(xml, "\"", "&quot;")) == .Some(u.base.clone())
     let bytes = task_bytes(xml)
@@ -113,7 +115,7 @@ test "a scheduled task is the original's with our mark" {
 }
 
 test "install, repair, restart and uninstall as a scheduled task" {
-    provide { std.sys.Host, sqlite.Raw } {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("tasks")?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let fake = std.sync.Shared.new_mutex(Fake {})
@@ -127,11 +129,24 @@ test "install, repair, restart and uninstall as a scheduled task" {
             assert h.install(one, false)? is .Installed
             assert told(s) == ["/Create", "/Run"]
             let xml = task_text(std.sys.Fs.read(h.unit_path)?)
-            assert xml == xml_of(s) && xml.contains("--headless \"${build_entry(h.base, one.version)}\" \"__service-launcher\" \"--base-dir\" \"${h.base}\"")
+            assert xml == xml_of(s) && xml.contains("--headless \"${launcher_entry(h.base)}\" \"__service-launcher\" \"--base-dir\" \"${h.base}\"")
             assert t3.platform.has_mode(h.unit_path, 0o600)? && read_service_env(h.base)? == "BLOODCODE_LAN=false\n"
             let now = h.status(.Some(one.version.clone()))
             assert now.current && !now.foreign && now.version == .Some(one.version.clone()) && now.problems.is_empty()
             assert h.install(one, false)? is .Same && told(s).is_empty()
+            bad_selections(h, one)?
+            assert told(s).is_empty()
+
+            // A legacy or edited action is never current even with a matching file and state.
+            for registered in [
+                std.text.replace(xml, launcher_entry(h.base), build_entry(h.base, one.version))
+                std.text.replace(xml, "<WorkingDirectory>", "<WorkingDirectory>/somewhere-else")
+            ] {
+                change(s, |mut t| { t.xml = .Some(registered.clone()) })
+                assert !h.status(.Some(one.version.clone())).current && (try h.restart()).is_err()
+                assert told(s).is_empty()
+            }
+            change(s, |mut t| { t.xml = .Some(xml.clone()) })
 
             // Switched off first, asked to stop, and ended as well, or `/Run` would do nothing.
             let two = fake_build(root, "two")?
@@ -151,10 +166,12 @@ test "install, repair, restart and uninstall as a scheduled task" {
             let bare = h.status(.Some(two.version.clone()))
             assert bare.installed && !bare.foreign && bare.other_base is .None && !bare.current
             assert h.restart()? is .Installed && h.install(two, false)? is .Updated && std.sys.Fs.exists(h.unit_path)?
-            // The same for a file that is broken.
+            // A broken local file is no authority to replace anything.
             std.sys.write_text(h.unit_path, "<Task>")?
             let broken = h.status(.Some(two.version.clone()))
-            assert broken.installed && !broken.foreign && !broken.current
+            assert broken.installed && broken.foreign && !broken.current
+            assert (try h.install(two, false)) is .Err(_)
+            std.sys.Fs.remove(h.unit_path)?
             assert h.install(two, false)? is .Updated && h.status(.Some(two.version.clone())).current
             // A task that somebody deleted comes back.
             change(s, |mut t| { t.xml = .None; t.counted = false; t.locked = false })
@@ -170,10 +187,13 @@ test "install, repair, restart and uninstall as a scheduled task" {
     }
 }
 
-fn host_line(program: str, base: str) -> str { "C:\\Windows\\System32\\conhost.exe --headless \"$program\" ${launcher_words(base)} \"--log-file\" \"x\"" }
+fn host_line(program: str, base: str) -> str {
+    let log_file = t3.platform.join(wire.Paths.under(base).logs_dir, "boot-service.log")
+    "C:\\Windows\\System32\\conhost.exe ${task_line(program, base, log_file, TASK_FILE)}"
+}
 
 test "a launcher that does not stop is ended only when it is ours" {
-    provide { std.sys.Host, sqlite.Raw } {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("stubborn")?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let fake = std.sync.Shared.new_mutex(Fake {})
@@ -188,11 +208,13 @@ test "a launcher that does not stop is ended only when it is ours" {
             change(s, |mut t| { t.listens = false })
             assert h.restart()? is .Installed && std.sync.Shared.with_mutex(s, |mut t| -> u64 { t.waited }) >= 25000
             // `/End` is refused. Only the console host of this home's own build is ended.
-            let ours = build_entry(h.base, one.version)
+            let ours = launcher_entry(h.base)
             let hosts: Vec<ConsoleHost> = [
                 ConsoleHost { pid: 1, began: 5, command: host_line(build_entry(h.base, "0.1.18"), h.base) }
                 ConsoleHost { pid: 2, began: 5, command: host_line(ours, "$root/other") }
                 ConsoleHost { pid: 3, began: 5, command: host_line("/elsewhere${ours}", h.base) }
+                ConsoleHost { pid: 6, began: 5, command: "${host_line(ours, h.base)} extra" }
+                ConsoleHost { pid: 7, began: 5, command: "other ${host_line(ours, h.base)}" }
                 ConsoleHost { pid: 4, began: 5, command: host_line(ours, h.base) }
                 ConsoleHost { pid: 5, began: 5, command: host_line(std.text.replace(ours, "bloodcode", "t3"), h.base) }
             ]
@@ -210,7 +232,7 @@ test "a launcher that does not stop is ended only when it is ours" {
 }
 
 test "from inside its own service a command leaves the stop to the launcher" {
-    provide { std.sys.Host, sqlite.Raw } {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("within")?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let fake = std.sync.Shared.new_mutex(Fake {})
@@ -227,7 +249,7 @@ test "from inside its own service a command leaves the stop to the launcher" {
             let two = fake_build(root, "two")?
             assert h.install(two, false)? is .Queued
             assert told(s) == ["/Create"] && std.sys.Fs.read_text(h.runtime(REQUEST_FILE))? == "restart"
-            assert h.status(.Some(two.version.clone())).problems == ["restart-pending"] && xml_of(s).contains(two.version)
+            assert h.status(.Some(two.version.clone())).problems == ["restart-pending"] && xml_of(s).contains(launcher_entry(h.base)) && !xml_of(s).contains(two.version)
             h.uninstall()?
             assert told(s) == ["/Delete /F"] && std.sys.Fs.read_text(h.runtime(REQUEST_FILE))? == "stop" && !std.sys.Fs.exists(h.unit_path)?
         } }
@@ -235,7 +257,7 @@ test "from inside its own service a command leaves the stop to the launcher" {
 }
 
 test "a task of somebody else is described and never changed" {
-    provide { std.sys.Host, sqlite.Raw } {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("strange")?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let fake = std.sync.Shared.new_mutex(Fake {})
@@ -246,10 +268,11 @@ test "a task of somebody else is described and never changed" {
             let h = task_host(root)
             let one = fake_build(root, "one")?
             let ours = h.render(h.plan(one.version, ""))
+            let task = h.task ?? return
             let theirs = unmarked(ours, h.base)
-            let edited = std.text.replace(ours, build_entry(h.base, one.version), "another.exe")
+            let edited = std.text.replace(ours, launcher_entry(h.base), "another.exe")
             let other_command = std.text.replace(ours, "conhost.exe", "another.exe")
-            assert marked_home(std.text.replace(ours, "\"", "&quot;")) == .Some(home_id(h.base))
+            assert marked_home(std.text.replace(ours, "\"", "&quot;"), task.root, task.file) == .Some(home_id(h.base))
             std.sys.Fs.make_dir_all(t3.platform.parent(h.unit_path) ?? "/")?
             // The task and the file as they can be found: both theirs, one of them missing, our file
             // beside their task, their file beside our task, and a file that nobody can read.
@@ -260,6 +283,13 @@ test "a task of somebody else is described and never changed" {
             cases.push((.Some(edited.clone()), .Some(ours.clone())))
             cases.push((.Some(ours.clone()), .Some(edited.clone())))
             cases.push((.Some(other_command.clone()), .None))
+            for bad in [
+                std.text.replace(ours, "C:\\Windows", "D:\\Elsewhere"),
+                std.text.replace(ours, "</Arguments>", " extra</Arguments>"),
+                std.text.replace(ours, "</Exec>", "</Exec><Exec><Command>other</Command></Exec>"),
+                std.text.replace(ours, task_title(h.base), task_title("/different")),
+                std.text.replace(ours, TASK_FILE, "other.xml")
+            ] { cases.push((.Some(bad.clone()), .None)) }
             for (xml, file) in cases {
                 let _ = try std.sys.Fs.remove(h.unit_path)
                 if file is .Some(text) { t3.config.write_private(h.unit_path, task_bytes(text))? }
@@ -282,22 +312,22 @@ test "a task of somebody else is described and never changed" {
             change(s, |mut t| { t.listens = false; t.locked = false })
             assert problem_of(try h.run_task(t, .Stop, "x")).contains("now belongs to another Bloodcode") && told(s).is_empty()
             // A launcher ends its own task only.
-            end_own_task(t.name, h.base)
+            end_own_task(t.name, h.base, t.root, t.file)
             assert told(s).is_empty()
             change(s, |mut x| { x.xml = .Some(edited.clone()) })
-            end_own_task(t.name, h.base)
+            end_own_task(t.name, h.base, t.root, t.file)
             assert told(s).is_empty()
             change(s, |mut x| { x.xml = .Some(ours.clone()) })
-            end_own_task(t.name, "$root/elsewhere")
+            end_own_task(t.name, "$root/elsewhere", t.root, t.file)
             assert told(s).is_empty()
-            end_own_task(t.name, h.base)
+            end_own_task(t.name, h.base, t.root, t.file)
             assert told(s) == ["/End"]
         } }
     }
 }
 
 test "ours for another home stays, and no answer means no change" {
-    provide { std.sys.Host, sqlite.Raw } {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
         let root = t3.config.test_home("unclear")?
         defer { let _ = try std.sys.Fs.remove_tree(root) }
         let fake = std.sync.Shared.new_mutex(Fake {})
@@ -342,4 +372,47 @@ test "a check's own task needs both the variable and its home, and nothing falls
     assert fails_plainly(try check_task("/c", .Some("0123456789ac"), "", id, false)) && fails_plainly(try check_task("/c", id, "", id, true))
     assert fails_plainly(try check_task("/c", .None, "bloodcode-check-0123456789ab.xml", .None, false))
     for bad in ["", "0123456789AB", "0123456789abc", "..\\bloodcode-PC"] { assert fails_plainly(try check_task("/c", .Some(bad.clone()), "", .Some(bad.clone()), false)) }
+}
+
+test "a failed task update restores the previous XML, selection and enabled task, and reports recovery failures" {
+    provide { std.sys.Host, sqlite.Raw, std.os.Libc } {
+        let root = t3.config.test_home("rollback-task")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let fake = std.sync.Shared.new_mutex(Fake {})
+        defer std.sync.Shared.release_mutex(move fake)
+        let s = std.sync.Shared.new_mutex(Sched {})
+        defer std.sync.Shared.release_mutex(move s)
+        provide { std.sys.Process.Test } { provide { FakeManager(fake), FakeTasks(s, "$root/t3 home") } {
+            let h = task_host(root)
+            let one = fake_build(root, "first")?
+            let two = fake_build(root, "second")?
+            assert h.install(one, false)? is .Installed
+            let _ = told(s)
+            let original = std.sys.Fs.read(h.unit_path)?
+            let registration = xml_of(s)
+            let state = std.sys.Fs.read_text(h.runtime("service-state.json"))?
+            change(s, |mut t| { t.refused = [("/Create", 5)] })
+            let error = message_of(try h.install(two, false))
+            assert error.contains("registering the scheduled task") && !error.contains("Recovery also failed")
+            assert told(s) == ["/Change /DISABLE", "/End", "/Create", "/Change /ENABLE", "/Run"]
+            assert h.status(.Some(one.version.clone())).current && xml_of(s) == registration
+            assert std.sys.Fs.read(h.unit_path)? == original && std.sys.Fs.read_text(h.runtime("service-state.json"))? == state
+            assert !std.sys.Fs.exists(h.runtime(".restart-pending"))?
+
+            // A task which is running stays running when its own upgrade fails.
+            h.inside = true
+            assert !message_of(try h.install(two, false)).contains("Recovery also failed")
+            assert told(s) == ["/Create"] && h.status(.Some(one.version.clone())).current
+            assert !std.sys.Fs.exists(h.runtime(REQUEST_FILE))?
+            h.inside = false
+
+            t3.config.write_atomic(h.runtime(".restart-pending"), "previous\n")?
+            change(s, |mut t| { t.refused = [("/Create", 5), ("/Run", 9)] })
+            let failure = message_of(try h.install(two, false))
+            assert failure.contains("exit code 5") && failure.contains("Recovery also failed") && failure.contains("exit code 9")
+            assert std.sys.Fs.read_text(h.runtime(".restart-pending"))? == "previous\n"
+            assert std.sys.Fs.read(h.unit_path)? == original && std.sys.Fs.read_text(h.runtime("service-state.json"))? == state
+            assert xml_of(s) == registration
+        } }
+    }
 }

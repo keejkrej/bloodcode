@@ -1,6 +1,7 @@
 // Runs a server on a home of its own in a temporary folder, and talks to it as a client does.
 // Used by the checks beside it.
 import { execFile, execFileSync, spawn } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
@@ -11,6 +12,20 @@ import zlib from "node:zlib";
 export const windows = process.platform === "win32";
 
 export const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/** Unblock a check and cancel the outstanding RPC even if the server never returns its exit. */
+export async function boundedCall(request, timeoutMs) {
+  let timer;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(request.tag + " timed out."));
+      try { request.stop(); } catch { /* The socket closed first. */ }
+      request.end({ _tag: "Failure", cause: [{ _tag: "Fail", error: { _tag: "TimedOut" } }] });
+    }, timeoutMs);
+  });
+  try { return await Promise.race([request.ended, deadline]); }
+  finally { clearTimeout(timer); }
+}
 /** Waits long enough for a login shell: on a busy Mac one can take ten seconds to start. */
 export async function until(test, ms = 25000) {
   for (const end = Date.now() + ms; Date.now() < end; await pause(25)) {
@@ -144,7 +159,7 @@ export function send(child, signal) {
  * has none of its own. `marks` are commands only this check would run.
  * `extra` is added to the server's environment, or replaces parts of it.
  */
-export async function startServer(binary, port, { root, home, settings, marks = [], extra = {} }) {
+export async function startServer(binary, port, { root, home, settings, marks = [], extra = {}, callTimeoutMs = 0 }) {
   binary = path.resolve(binary);
   const file = path.join(home, "userdata", "settings.json");
   if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
@@ -215,7 +230,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   const stream = (tag, payload = {}) => {
     const id = String(++ids);
     const request = { tag, got: [], over: false };
-    request.ended = new Promise((done) => (request.end = (exit) => { request.over = true; done(exit); }));
+    request.ended = new Promise((done) => (request.end = (exit) => { request.over = true; open.delete(id); done(exit); }));
     request.stop = () => socket.send(JSON.stringify({ _tag: "Interrupt", requestId: id }));
     open.set(id, request);
     socket.send(JSON.stringify({ _tag: "Request", id, tag, payload, headers: [] }));
@@ -234,6 +249,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   };
   const call = (tag, payload) => {
     const request = stream(tag, payload);
+    if (callTimeoutMs > 0) return boundedCall(request, callTimeoutMs);
     const late = setTimeout(() => void explain(tag), LONG_MS);
     late.unref();
     return request.ended.finally(() => clearTimeout(late));
@@ -283,6 +299,7 @@ export async function startServer(binary, port, { root, home, settings, marks = 
   return {
     /** For requests of this check that are not on the socket. */
     token,
+    pid: child.pid,
     stream,
     ask,
     upload,
@@ -305,4 +322,39 @@ export async function startServer(binary, port, { root, home, settings, marks = 
       if (how === "still running") child.kill("SIGKILL");
     },
   };
+}
+
+/** Stage a synthetic service release. Compute the build ID independently of the launcher. */
+export function stageServiceBuild(runtime, release, binary, client) {
+  const digest = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const hash = createHash("sha256").update(`bloodcode-build-v1\0${release}\0${digest(binary)}\0`);
+  const names = fs.readdirSync(client, { recursive: true })
+    .map((name) => name.split(path.sep).join("/"))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  for (const name of names) {
+    const file = path.join(client, name);
+    const info = fs.lstatSync(file);
+    if (info.isDirectory()) continue;
+    if (!info.isFile() || info.nlink !== 1) throw new Error("Expected an unlinked client file");
+    hash.update(`${name}\0${digest(file)}\0`);
+  }
+  const version = `${release}+blood.${hash.digest("hex")}`;
+  const dir = path.join(runtime, "versions", version);
+  const program = path.join(dir, windows ? "bloodcode.exe" : "bloodcode");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(binary, program, fs.constants.COPYFILE_EXCL);
+  fs.cpSync(client, path.join(dir, "client"), { recursive: true });
+  fs.writeFileSync(path.join(dir, ".install-complete"), version + "\n", { flag: "wx" });
+  return { version, program };
+}
+
+/** Reproduce the service manager's fixed entry independently of any selected release. */
+export function stageServiceLauncher(runtime, binary) {
+  const dir = path.join(runtime, "launcher-blood");
+  const program = path.join(dir, windows ? "bloodcode.exe" : "bloodcode");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(binary, program, fs.constants.COPYFILE_EXCL);
+  const digest = createHash("sha256").update(fs.readFileSync(program)).digest("hex");
+  fs.writeFileSync(path.join(dir, ".install-complete"), `bloodcode-launcher-v1\n${digest}\n`, { flag: "wx" });
+  return program;
 }

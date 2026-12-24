@@ -20,6 +20,8 @@ struct ConsoleHost { pid: u64, began: u64, command: str }
 
 /// Everything about the service that reaches Windows itself, so that tests can stand in for it.
 service TaskHost {
+    fn check_owned_file(path: str) fails { std.sys.IoError };
+    fn check_owned_dir(path: str) fails { std.sys.IoError };
     fn schtasks(args: Vec<str>, seconds: u64) -> Option<Answer>;
     fn console_hosts() -> Vec<ConsoleHost>;
     /// Ends that very process, not a later one with its number.
@@ -31,7 +33,9 @@ service TaskHost {
 /// Says each host as `PID BEGAN COMMAND`, the command in base64 because PowerShell writes in an old code page.
 const HOSTS_SCRIPT: str = "Get-CimInstance Win32_Process -Filter 'Name = ''conhost.exe'' AND CommandLine LIKE ''%service-launcher%''' | ForEach-Object { '{0} {1} {2}' -f $$_.ProcessId, $$_.CreationDate.ToFileTimeUtc(), [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$$_.CommandLine)) }"
 
-layer TaskHost.Live: TaskHost needs { sqlite.Raw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, t3.platform.WinSys } {
+layer TaskHost.Live: TaskHost needs { std.os.Libc, sqlite.Raw, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, t3.platform.WinSys } {
+    fn check_owned_file(path: str) fails { std.sys.IoError } { wire.check_file_owner(path)? }
+    fn check_owned_dir(path: str) fails { std.sys.IoError } { wire.check_dir_owner(path)? }
     fn schtasks(args: Vec<str>, seconds: u64) -> Option<Answer> {
         if !t3.platform.is_windows() { return .None }
         let said = ask_windows("schtasks.exe", args, seconds) ?? return .None
@@ -117,15 +121,23 @@ fn home_id(base: str) -> str {
 
 fn task_title(base: str) -> str { "$TASK_TITLE ($MADE_BY ${home_id(base)})" }
 
-/// The home that our mark in a task names, or `None` when this build did not make it.
-fn marked_home(xml: str) -> Option<str> {
+/// Match the complete action. The label alone cannot authorize ending an edited task.
+fn marked_home(xml: str, root: str, unit: str) -> Option<str> {
     let id = task_mark(xml)?
     let base = task_base(xml)?
+    if id != home_id(base) { return .None }
+    for field in ["<Description>", "<Actions", "<Exec>", "<Command>", "<Arguments>"] {
+        if std.text.split(xml, field).len() != 2 { return .None }
+    }
+    for action in ["<ComHandler", "<SendEmail", "<ShowMessage", "<RunLevel>HighestAvailable"] {
+        if xml.contains(action) { return .None }
+    }
     let command = from_xml(between(xml, "<Command>", "</Command>")?)
-    if !std.text.lower(command).ends_with("\\system32\\conhost.exe") { return .None }
+    if !t3.platform.is_same_path(command, "$root\\System32\\conhost.exe") { return .None }
     let args = from_xml(std.text.replace(between(xml, "<Arguments>", "</Arguments>")?, "&quot;", "\""))
     let program = between(args, "--headless \"", "\" ")?
-    if !is_build_entry(base, program) || !args.starts_with("--headless ${task_word(program)} ${launcher_words(base)} ") { return .None }
+    let log_file = t3.platform.join(wire.Paths.under(base).logs_dir, "boot-service.log")
+    if (!is_launcher_entry(base, program) && !is_build_entry(base, program)) || args != task_line(program, base, log_file, unit) { return .None }
     .Some(id)
 }
 
@@ -162,10 +174,13 @@ fn task_refuses(path: str) -> bool {
 
 fn launcher_words(base: str) -> str { "${task_word(LAUNCHER_COMMAND)} ${task_word("--base-dir")} ${task_word(base)}" }
 
-/// The task as the original writes it, but for the title. `conhost --headless` keeps a window away, and
-/// always reports success, so a trigger that comes every minute starts the service again when it ended.
+fn task_line(program: str, base: str, log_file: str, file: str) -> str {
+    "--headless ${task_word(program)} ${launcher_words(base)} ${task_word("--log-file")} ${task_word(log_file)} ${task_word("--service-unit")} ${task_word(file)}"
+}
+
+/// A minute trigger recovers a stopped headless launcher because its host reports success.
 fn render_task(u: Unit, t: Task, home: str) -> str {
-    let line = "--headless ${task_word(u.entry)} ${launcher_words(u.base)} ${task_word("--log-file")} ${task_word(u.log)} ${task_word("--service-unit")} ${task_word(t.file)}"
+    let line = task_line(u.entry, u.base, u.log, t.file)
     let user = xml_text(t.user)
     std.text.join([
         "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
@@ -228,8 +243,18 @@ fn Host.is_own_home(h: Host, base: str) -> bool needs { std.sys.Fs } {
 
 /// Whether this build made the task, for this home.
 fn Host.owns(h: Host, xml: str) -> bool needs { std.sys.Fs } {
-    let id = marked_home(xml) ?? return false
-    id == home_id(h.base) || (task_base(xml) is .Some(base) && h.is_own_home(base))
+    let t = h.task ?? return false
+    let id = marked_home(xml, t.root, t.file) ?? return false
+    id == home_id(h.base) && (task_base(xml) is .Some(base) && h.is_own_home(base))
+}
+
+/// Scheduler exports can normalize quoting, encoding and account identifiers.
+/// Only the current stable launcher and the exact installed arguments may start.
+fn Host.current_action(h: Host, t: Task, xml: str) -> bool needs { std.sys.Fs } {
+    if !h.owns(xml) || std.text.split(xml, "<WorkingDirectory>").len() != 2 { return false }
+    let folder = from_xml(between(xml, "<WorkingDirectory>", "</WorkingDirectory>") ?? return false)
+    let args = from_xml(std.text.replace(between(xml, "<Arguments>", "</Arguments>") ?? return false, "&quot;", "\""))
+    t3.platform.is_same_path(folder, h.home) && args == task_line(launcher_entry(h.base), h.base, h.log_path(), t.file)
 }
 
 fn Host.task_status(h: Host, t: Task, version: Option<str>) -> ServiceStatus needs { TaskHost, std.sys.Fs } {
@@ -239,19 +264,16 @@ fn Host.task_status(h: Host, t: Task, version: Option<str>) -> ServiceStatus nee
     let xml: Option<str> = match there { .Found { xml } => .Some(xml.clone()), _ => .None }
     if file is .None && xml is .None { return ServiceStatus {} }
     let text = (file ?? "").clone()
-    // The registered task is what runs, so that one must be ours. A file beside it that can be read and
-    // is not ours means that another program is at work here; a broken one is only repaired.
-    let strange_task = xml is .Some(x) && marked_home(x) is .None
-    let strange_file = file is .Some(_) && marked_home(text) is .None && (task_base(text) is .Some(_) || xml is .None)
-    let foreign = strange_task || strange_file
-    let misses = xml is .Some(x) && !h.owns(x)
-    let source = text.clone()
-    if (misses || (marked_home(text) is .None && !strange_file)) && xml is .Some(x) { source = x.clone() }
+    // A task and its file can differ during a staged update, but must name the same owner.
+    let task_id: Option<str> = match xml { .Some(x) => marked_home(x, t.root, t.file), .None => .None }
+    let file_id = marked_home(text, t.root, t.file)
+    let foreign = (xml is .Some(_) && task_id is .None) || (file is .Some(_) && file_id is .None)
+        || (task_id is .Some(_) && file_id is .Some(_) && task_id != file_id)
+    let source = xml ?? text.clone()
     let base = task_base(source)
     let mine = if foreign { base is .Some(b) && h.is_own_home(b) } else { h.owns(source) }
     let other: Option<str> = if mine { .None } else if foreign { base.clone() } else { .Some((base ?? "another Bloodcode home").clone()) }
-    let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
-    let active: Option<str> = if !foreign && mine { active_version(state) } else { .None }
+    let active: Option<str> = if !foreign && mine { (try selected_version(h.base, true)).ok() } else { .None }
     let problems: Vec<str> = []
     if !(xml is .Some(x) && !task_is_off(x)) { problems.push("service-disabled") }
     if !foreign && mine && !TaskHost.is_locked(h.runtime(LAUNCHER_LOCK)) { problems.push("service-stopped") }
@@ -259,7 +281,8 @@ fn Host.task_status(h: Host, t: Task, version: Option<str>) -> ServiceStatus nee
     let current = false
     if !foreign && mine && problems.is_empty() && version is .Some(v) {
         let usual = match task_base(text) { .Some(b) => std.text.replace(std.text.replace(text, xml_text(b), xml_text(h.base)), task_title(b), task_title(h.base)), .None => text.clone() }
-        current = usual == h.render(h.plan(v, text)) && active == .Some(v.clone()) && is_complete(h.base, v)
+        current = usual == h.render(h.plan(v, text)) && active == .Some(v.clone()) && verified_launcher(h.base)
+            && (xml is .Some(x) && h.current_action(t, x))
     }
     ServiceStatus { installed: true, foreign, current, version: active, other_base: other, problems }
 }
@@ -289,10 +312,10 @@ fn Host.run_task(h: Host, t: Task, step: TaskStep, what: str) needs { TaskHost, 
 }
 
 /// Fails unless a task under this name is ours or missing. The answer is whether it is there.
-fn Host.check_owner(h: Host, t: Task, what: str) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
+fn Host.check_owner(h: Host, t: Task, what: str, starting: bool = false) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
     match h.registered(t) {
         .Nothing => false
-        .Found { xml } => if h.owns(xml) { true } else { fail Failed { message: "Stopped while $what: the scheduled task ${t.name} now belongs to another Bloodcode. It was not changed." } }
+        .Found { xml } => if h.owns(xml) && (!starting || h.current_action(t, xml)) { true } else { fail Failed { message: "Stopped while $what: the scheduled task ${t.name} now belongs to another Bloodcode. It was not changed." } }
         .Unclear => fail Failed { message: "Stopped while $what: ${unclear_text(t)}" }
     }
 }
@@ -301,7 +324,7 @@ fn unclear_text(t: Task) -> str { "The Task Scheduler does not say whether a Blo
 
 /// One command that changes the task, or false when it is not registered.
 fn Host.change_task(h: Host, t: Task, what: str, verb: str, flags: Vec<str>) -> bool needs { TaskHost, std.sys.Fs } fails { Failed } {
-    if !h.check_owner(t, what)? { return false }
+    if !h.check_owner(t, what, verb == "/Run" || flags.contains("/ENABLE"))? { return false }
     let args: Vec<str> = [verb.clone(), "/TN", t.name.clone()]
     for f in flags { args.push(f.clone()) }
     let said = TaskHost.schtasks(args, STEP_SECONDS)
@@ -312,6 +335,10 @@ fn Host.change_task(h: Host, t: Task, what: str, verb: str, flags: Vec<str>) -> 
 /// Puts the file in the Task Scheduler's hands, which also switches the task on.
 fn Host.register(h: Host, t: Task, what: str) needs { TaskHost, std.sys.Fs } fails { Failed } {
     let _ = h.check_owner(t, what)?
+    let bad = Failed { message: "Stopped while $what: the scheduled task file could not be verified." }
+    let xml = h.unit_text() ?? fail bad
+    let version = selected_version(h.base)?
+    if !h.current_action(t, xml) || xml != h.render(h.plan(version, xml)) || !verified_launcher(h.base) { fail bad }
     let said = TaskHost.schtasks(["/Create", "/XML", h.unit_path.clone(), "/TN", t.name.clone(), "/F"], STEP_SECONDS)
     if !(said is .Some(a) && a.code == 0) { fail Failed { message: task_failure(what, said) } }
 }
@@ -358,8 +385,12 @@ fn Host.stop_launcher(h: Host, t: Task, what: str) needs { TaskHost, std.sys.Fs,
 
 /// Whether a console host's command line is the one of our task: a build of ours in this very home.
 fn Host.runs_ours(h: Host, command: str) -> bool {
+    let t = h.task ?? return false
     let program = between(command, "--headless \"", "\" ") ?? return false
-    is_build_entry(h.base, program) && std.text.lower("$command ").contains("\" ${std.text.lower(launcher_words(h.base))} ")
+    if !is_launcher_entry(h.base, program) && !is_build_entry(h.base, program) { return false }
+    let host = "${t.root}\\System32\\conhost.exe"
+    let line = task_line(program, h.base, h.log_path(), t.file)
+    command == "$host $line" || command == "${task_word(host)} $line"
 }
 
 /// The task a launcher runs in, from the file that its arguments name.
@@ -371,8 +402,8 @@ fn task_of_unit(unit: str) -> Option<str> needs { std.sys.Env } {
 
 /// Ends the task this launcher runs in, when that is still the one registered. Something it left behind
 /// could otherwise keep the console host, and Windows would not start the service again.
-fn end_own_task(name: str, base: str) needs { TaskHost } {
-    if TaskHost.schtasks(["/Query", "/TN", name.clone(), "/XML"], 10) is .Some(a) && a.code == 0 && marked_home(a.text) == .Some(home_id(base)) {
+fn end_own_task(name: str, base: str, root: str, unit: str) needs { TaskHost } {
+    if TaskHost.schtasks(["/Query", "/TN", name.clone(), "/XML"], 10) is .Some(a) && a.code == 0 && marked_home(a.text, root, unit) == .Some(home_id(base)) && task_base(a.text) == .Some(base.clone()) {
         let _ = TaskHost.schtasks(["/End", "/TN", name.clone()], STEP_SECONDS)
     }
 }

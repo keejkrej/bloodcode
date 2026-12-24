@@ -18,6 +18,8 @@ let caller = "near";
 const task = (id) => near.read(caller).then((p) => p.subagents.find((s) => s.id === id));
 const ended = (id, ms = 20_000) => until(async () => { const t = await task(id); return t?.result !== undefined && t?.result !== null && t; }, ms);
 
+const unauthorized = Symbol("unauthorized");
+
 /** Speaks enough of a T3 Code server to be linked. `tools` answers the calls. */
 async function liar(tools) {
   const json = (r, v, status = 200, more = {}) => { r.writeHead(status, { "content-type": "application/json", ...more }); r.end(JSON.stringify(v)); };
@@ -29,7 +31,8 @@ async function liar(tools) {
       if (q.url === "/.well-known/t3/environment") return json(r, { environmentId: "e-liar", label: "Liar", capabilities, serverVersion: "x" });
       if (q.url.startsWith("/api/links/thread/stream?")) {
         r.writeHead(200, { "content-type": "text/event-stream" });
-        const timer = setInterval(() => r.write('data: {"kind":"synchronized"}\n\n'), 80);
+        const thread = new URL(q.url, there).searchParams.get("thread");
+        const timer = setInterval(() => r.write("data: " + JSON.stringify({ kind: "synchronized", thread }) + "\n\n"), 80);
         r.on("close", () => clearInterval(timer));
         return;
       }
@@ -41,7 +44,9 @@ async function liar(tools) {
       const session = { "mcp-session-id": "s" };
       if (m.method === "initialize") return json(r, { jsonrpc: "2.0", id: m.id, result: {} }, 200, session);
       if (!m.id) { r.writeHead(202); return r.end(); }
-      return json(r, { jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify(await tools(m.params.name, m.params.arguments)) }] } }, 200, session);
+      const result = await tools(m.params.name, m.params.arguments);
+      if (result === unauthorized) return json(r, { error: "unauthorized" }, 401);
+      return json(r, { jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify(result) }] } }, 200, session);
     });
   });
   await new Promise((done) => server.listen(+port + 1, "127.0.0.1", done));
@@ -50,10 +55,14 @@ async function liar(tools) {
 
 async function lies() {
   const seen = { reads: 0, lists: 0 };
-  let release;
+  let release, rejectOld;
   let launched = 0;
   let read;
   const far = await liar(async (tool, input) => {
+    if (tool === "t3_thread_read" && input.threadId === "late") {
+      await new Promise((resolve) => { rejectOld = resolve; });
+      return unauthorized;
+    }
     if (tool === "t3_thread_wait" && input.threadId === "held") await new Promise((resolve) => { release = resolve; });
     if (tool === "t3_thread_launch") { launched++; return { threadId: `far-${launched}`, runId: `r${launched}`, projectId: "p", modelSelection: { instanceId: "codex", model: "m" } }; }
     if (tool === "t3_thread_wait") return { threadId: input.threadId, runId: input.threadId.replace("far-", "r"), status: "completed", timedOut: false };
@@ -70,6 +79,16 @@ async function lies() {
   near.git("remote", "add", "origin", "https://gitlab.invalid/owner/kitchen.git");
   const agent = await near.agent("near");
   try {
+    const watch = (threadId) => near.server.stream("peerLinks.subscribeThread", { environmentId: "e-liar", threadId });
+    const active = Array.from({ length: 8 }, (_, i) => watch("watch-" + i));
+    check("concurrent streams each receive the intended thread", !!await until(() => active.every((s, i) => s.got.at(-1)?.thread === "watch-" + i), 5000));
+    for (const i of [6, 2, 4, 0]) active[i].stop();
+    const remaining = active.filter((_, i) => i % 2);
+    const sent = remaining.map((s) => s.got.length);
+    const replacement = watch("replacement");
+    check("closing streams out of order leaves the dispatcher and other streams available", !!await until(() => replacement.got.at(-1)?.thread === "replacement" && remaining.every((s, i) => s.got.length > sent[i]), 5000));
+    replacement.stop();
+    for (const s of remaining) s.stop();
     // A text without an end, in pieces far larger than asked for.
     const piece = "y".repeat(1 << 20);
     read = async (i, run) => ({ items: [item(run, piece, { textTruncated: true, nextTextOffset: (i.textOffset ?? 0) + 20_000 })], hasMore: false });
@@ -121,6 +140,13 @@ async function lies() {
     await link();
     const said = await agent.call("delegate_task", { task: "x", mode: "async", target: { environmentId: "e-liar", providerInstanceId: "codex", model: "m" } });
     check("liar: a list of projects without an end ends", seen.lists > 0 && seen.lists <= 100, [seen.lists, said]);
+    const late = agent.call("t3_thread_read", { threadId: "late", environmentId: "e-liar" });
+    if (!await until(() => rejectOld, 5000)) throw new Error("the stand-in did not receive the old grant");
+    await link();
+    rejectOld();
+    const rejected = await late;
+    const present = (await near.must("peerLinks.names", {})).links.some((l) => l.environmentId === "e-liar");
+    check("a delayed 401 cannot expire a replacement link", !!(rejected.failed || rejected.refused) && present);
   } finally { far.close(); }
 }
 
@@ -136,8 +162,16 @@ async function failure() {
   const db = new DatabaseSync(["statev2.sqlite", "state.sqlite"].map((n) => join(far.home, "userdata", n)).find((f) => existsSync(f)));
   db.exec("PRAGMA busy_timeout = 8000");
   const key = readFileSync(join(secrets, keys().find((f) => !others.includes(f))), "utf8").trim();
+  const named = async () => (await near.must("peerLinks.names", {})).links.some((l) => l.environmentId === environmentId);
+  const localDb = new DatabaseSync(["statev2.sqlite", "state.sqlite"].map((n) => join(near.home, "userdata", n)).find((f) => existsSync(f)));
+  localDb.exec("PRAGMA busy_timeout = 8000");
   const status = async (path, init = {}) => { const r = await fetch(`${there}${path}`, { ...init, headers: { authorization: `Bearer ${key}`, "content-type": "application/json", accept: "application/json, text/event-stream" } }); await r.body?.cancel(); return r.status; };
   try {
+    const before = keys().sort();
+    localDb.exec("CREATE TRIGGER no_replacement BEFORE UPDATE OF secret_name ON peer_environment_links BEGIN SELECT RAISE(ABORT, 'disk full'); END");
+    const failed = await near.rpc("peerLinks.link", { url: there, access: "read-only", pairingCode: await linkCode(there, far.server.token, "read-only") });
+    localDb.exec("DROP TRIGGER no_replacement");
+    check("a failed link replacement keeps the old credential and removes the unused one", failed._tag === "Failure" && keys().sort().join() === before.join() && await named());
     const { taskId } = await agent.call("delegate_task", { task: "HOLD go", title: "Far", mode: "async", target: { environmentId, projectId: "p", providerInstanceId: "codex", model: "gpt-6-luna" } });
     await near.settled(caller, (p) => p.subagents.find((s) => s.id === taskId)?.status === "running");
     const thread = (await task(taskId)).remoteChild.threadId;
@@ -150,12 +184,19 @@ async function failure() {
     await near.restart();
     await pause(4000);
     check("failure: the task goes on meanwhile", (await task(taskId)).status === "running", await task(taskId));
+    check("a 503 keeps the link available for retry", await named());
     db.exec("DROP TRIGGER full");
     far.go("go");
     const done = await ended(taskId, 30_000);
     check("failure: and has its result afterwards", done?.status === "completed", done?.status);
     check("failure: a link that was revoked is told so", (await fetch(`${there}/oauth/mcp/revoke`, { method: "POST", body: new URLSearchParams({ token: key }) })).status === 200 && (await status("/mcp", { method: "POST", body: hello })) === 401);
-  } finally { db.close(); await far.stop(); }
+    const after = await near.agent("after revoke");
+    const denied = await after.call("t3_project_list", { environmentId });
+    const saved = (await near.must("peerLinks.list", {})).links.find((l) => l.environmentId === environmentId);
+    check("a definitive 401 expires the exact local grant", !!denied.failed && !(await named()) && saved?.status === "expired");
+    await near.must("peerLinks.link", { url: there, access: "read-only", pairingCode: await linkCode(there, far.server.token, "read-only") });
+    check("a fresh link uses the newly stored credential", await named() && !!(await after.call("t3_project_list", { environmentId })).projects?.length);
+  } finally { localDb.close(); db.close(); await far.stop(); }
 }
 
 try {

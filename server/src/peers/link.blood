@@ -37,8 +37,21 @@ fn step(origin: str, path: str, kind: str, body: str) -> (u16, t3.orch.J) needs 
     (r.status, v)
 }
 
+/// The S256 challenge for the verifier the link exchange will send.
+fn link_challenge(verifier: str) -> str needs { authcrypto.Native } fails { LinkError } {
+    let digest = authcrypto.sha256(verifier) ?? fail broken()
+    std.enc.base64_str(digest, .UrlNoPad)
+}
+
+test "the peer sends the same unpadded S256 challenge as the link endpoint expects" {
+    provide { authcrypto.Native } {
+        // The link endpoint fixture was generated independently with Node.
+        assert link_challenge("a-verifier-of-at-least-forty-three-letters-1234")? == "3z-qGhEJ8pzHc6H7v5u8-3Uiv2k-LMKm1BkTA6WtQ8s"
+    }
+}
+
 /// The other machine's key for this link, and for how many seconds it holds.
-fn sign_in(p: Peers, origin: str, code: str, access: str) -> (str, i64) needs { httpd.Client, std.sys.Random } fails { LinkError } {
+fn sign_in(p: Peers, origin: str, code: str, access: str) -> (str, i64) needs { authcrypto.Native, httpd.Client, std.sys.Random } fails { LinkError } {
     let odd = because("incompatible", "$origin answered in a shape this version does not understand. Update both environments.")
     let me = t3.orch.obj([("client_name", .Str(p.client_name())), ("redirect_uris", .Arr([.Str(LINK_REDIRECT)])), ("software_id", .Str(t3.auth.LINK_SOFTWARE))])
     let (status, registered) = step(origin, "/oauth/mcp/register", "application/json", me.text())?
@@ -46,7 +59,7 @@ fn sign_in(p: Peers, origin: str, code: str, access: str) -> (str, i64) needs { 
     let client = registered.str_at("client_id") ?? fail odd
     if client.is_empty() || client.len() > 10_240 { fail odd }
     let (verifier, state, resource) = (random_text(32)?, random_text(16)?, "$origin/mcp")
-    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let challenge = link_challenge(verifier)?
     let authorization = t3.orch.obj([("response_type", .Str("code")), ("client_id", .Str(client.clone())), ("redirect_uri", .Str(LINK_REDIRECT)), ("code_challenge", .Str(challenge)), ("code_challenge_method", .Str("S256")), ("state", .Str(state.clone())), ("resource", .Str(resource.clone()))])
     let decision = t3.orch.obj([("_tag", .Str("pairing-code")), ("access", .Str(access.clone())), ("code", .Str(code.clone()))])
     let (decided_status, decided) = step(origin, "/oauth/mcp/decision", "application/json", t3.orch.obj([("authorization", authorization), ("decision", decision)]).text())?
@@ -139,7 +152,7 @@ fn find_peer(w: Wish) -> (Peer, Vec<str>) needs { httpd.Client, std.sys.Clock, s
 }
 
 /// Links this server to another machine, or renews the link.
-fn Peers.link_with(p: Peers, w: Wish) -> Linked needs { sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { LinkError } {
+fn Peers.link_with(p: Peers, w: Wish) -> Linked needs { authcrypto.Native, sqlite.Raw, httpd.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { LinkError } {
     p.check_enabled()?
     let (peer, origins) = find_peer(w)?
     let primary = origins[0].clone()
@@ -161,30 +174,58 @@ fn Peers.link_with(p: Peers, w: Wish) -> Linked needs { sqlite.Raw, httpd.Client
     p.secrets.set(secret, token) catch { _ => fail broken() }
     let urls: Vec<t3.orch.J> = []
     for u in origins { urls.push(.Str(u.clone())) }
-    let before: Option<Link> = .None
-    let stored = try {
-        before = p.get(peer.environment)?
-        let _ = p.rows("INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1) ON CONFLICT (environment_id) DO UPDATE SET secret_name = excluded.secret_name, fenced = excluded.fenced, label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at, expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = NULL", [.Text(peer.environment.clone()), .Text(secret.clone()), .Text(peer.label.clone()), .Text(t3.orch.J.Arr(urls).text()), .Text(w.access.clone()), .Text(t3.config.iso(at)), .Text(t3.config.iso(at + seconds * 1000)), .Text(t3.config.iso(at))])?
-        p.get(peer.environment)? ?? fail broken()
-    } catch { LinkError { reason, message, answered_as } => {
-        // A key that no link names could never be removed.
-        let _ = try p.secrets.remove(secret)
-        fail LinkError { reason, message, answered_as }
+    let values: Vec<sqlite.Val> = [.Text(peer.environment.clone()), .Text(secret.clone()), .Text(peer.label.clone()), .Text(t3.orch.J.Arr(urls).text()), .Text(w.access.clone()), .Text(t3.config.iso(at)), .Text(t3.config.iso(at + seconds * 1000)), .Text(t3.config.iso(at))]
+    let (before, stored) = p.store_link(peer.environment, values) catch { _ => {
+        // Only a positively unreferenced credential can be cleaned up on an ambiguous disk error.
+        if (try p.get(peer.environment)) is .Ok(existing) {
+            if !(existing is .Some(l) && l.secret == secret) { let _ = try p.secrets.remove(secret) }
+        }
+        fail broken()
     } }
     if before is .Some(old) && old.secret != secret { let _ = try p.drop_key(old) }
     Linked { link: stored, already: false }
 }
 
+/// Read the old credential and replace its row in the same transaction. The new row comes
+/// from the write itself, so no subsequent read can fail after commit and lose the new key.
+fn Peers.store_link(p: Peers, environment: str, values: Vec<sqlite.Val>) -> (Option<Link>, Link) needs { sqlite.Raw } fails { LinkError } {
+    let db = sqlite.Db.open(p.db, .ReadWrite) catch { _ => fail broken() }
+    defer sqlite.Db.close(move db)
+    let _ = try db.script("PRAGMA busy_timeout = 10000")
+    let prior = Option<Link>.None
+    let saved: Vec<Vec<sqlite.Val>> = []
+    try {
+        db.script("BEGIN IMMEDIATE")?
+        let before = db.query("SELECT $COLUMNS FROM peer_environment_links WHERE environment_id = ?", [.Text(environment.clone())])?
+        if !before.is_empty() { prior = .Some(link_of(before[0])) }
+        saved = db.query("""
+            INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+            ON CONFLICT (environment_id) DO UPDATE SET secret_name = excluded.secret_name, fenced = excluded.fenced,
+                label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at,
+                expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = NULL
+            RETURNING $COLUMNS
+            """, values)?
+        db.script("COMMIT")?
+    } catch { _ => { let _ = try db.script("ROLLBACK"); fail broken() } }
+    if saved.len() != 1 { fail broken() }
+    (prior, link_of(saved[0]))
+}
+
 fn too_old(label: str) -> LinkError { because("incompatible", "$label runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.") }
 
-/// Forgets a key here, then ends its session on the other machine. Whether that worked, too.
-fn Peers.drop_key(p: Peers, l: Link) -> bool needs { httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
-    // Nothing here should depend on whether revocation can reach the old machine.
+/// Drop every local use of this grant, whether or not its machine can be reached.
+fn Peers.retire(p: Peers, l: Link) {
     p.held.with_mutex({ mut h => {
         h.awaited.retain({ a => a.environment != l.environment })
         for u in l.urls { let _ = h.sessions.remove("${l.secret} $u") }
     } })
     let _ = p.relays.send(.Removed(l.environment.clone()))
+}
+
+/// Forgets a key here, then ends its session on the other machine. Whether that worked, too.
+fn Peers.drop_key(p: Peers, l: Link) -> bool needs { httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    p.retire(l)
     if !link_secret(l.secret) { return false }
     let token = p.secrets.find(l.secret)
     p.secrets.remove(l.secret) catch { _ => fail broken() }

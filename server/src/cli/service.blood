@@ -71,7 +71,7 @@ fn this_host(args: Args) -> Host needs { std.sys.Env, std.sys.Fs, std.sys.Proces
     let mac = std.os.target() is .MacOs
     let windows = t3.platform.is_windows()
     let home = (if windows { t3.platform.home_dir() } else { nonblank(std.sys.Env.var("HOME")) }) ?? ""
-    let paths = wire.Paths.under(base_dir_of(args, .None))
+    let paths = wire.Paths.under(base_dir_of(args, .None)?)
     let uid = t3.platform.user_id()
     let by_sudo = t3.platform.is_root_by_sudo()
     let env: Option<Vec<str>> = .None
@@ -172,7 +172,12 @@ fn exit_code(o: std.sys.Output) -> i64 { match o.status { .Code { code } => code
 fn succeeded(o: Option<std.sys.Output>) -> bool { match o { .Some(out) => exit_code(out) == 0, .None => false } }
 
 fn Host.run_step(h: Host, s: Step) needs { TaskHost, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } fails { Failed } {
+    // daemon-reload can expose a changed fragment or new drop-in. Recheck
+    // what would be started, including when a failed update is recovered.
+    if s.program == "systemctl" && s.args.len() > 1 && (s.args[1] == "enable" || s.args[1] == "restart" || s.args[1] == "reset-failed") { h.confirm_service(true)? }
+    if s.program == "launchctl" && (s.args == ["enable", h.job()] || s.args == ["bootstrap", h.domain(), h.unit_path.clone()]) { h.confirm_service(true)? }
     if s.task is .Some(step) && h.task is .Some(t) {
+        if step is .SwitchOn || step is .Run { h.confirm_service(true)? }
         h.run_task(t, step, s.what) catch { Failed { message, code } => {
             h.note(message)
             fail Failed { message, code }
@@ -260,14 +265,15 @@ fn Host.remove_steps(h: Host) -> Vec<Step> {
 }
 
 /// The unit as it is installed, or `None`. One that cannot be read counts as installed.
-fn Host.unit_text(h: Host) -> Option<str> needs { std.sys.Fs } {
+fn Host.unit_text(h: Host) -> Option<str> needs { TaskHost, std.sys.Fs } {
+    if (try h.check_unit()) is .Err(_) { return .Some("") }
     if !(std.sys.Fs.exists(h.unit_path) ?? true) { return .None }
     if h.task is .Some(_) { return .Some(task_text(std.sys.Fs.read(h.unit_path) ?? [])) }
     .Some(std.sys.Fs.read_text(h.unit_path) ?? "")
 }
 
-fn Host.plan(h: Host, version: str, unit: str) -> Unit {
-    let entry = if h.mac { t3.platform.join(launcher_dir(h.base), wire.COMMAND) } else { build_entry(h.base, version) }
+fn Host.plan(h: Host, _version: str, unit: str) -> Unit {
+    let entry = launcher_entry(h.base)
     Unit { entry, base: h.base.clone(), log: h.log_path(), bin_dir: if h.bin_dir is .Some(_) { h.bin_dir.clone() } else { unit_env(unit, "BLOODCODE_INSTALL_BIN_DIR") } }
 }
 
@@ -282,8 +288,6 @@ fn Host.other_base(h: Host, unit: str) -> Option<str> needs { std.sys.Fs } {
     let same = t3.platform.normalize(base) == h.base || (std.sys.Fs.resolve(base) ?? base) == (std.sys.Fs.resolve(h.base) ?? h.base)
     if same { .None } else { .Some(base) }
 }
-
-fn active_version(state: str) -> Option<str> { t3.config.get_str(t3.config.parse(state) ?? return .None, "activeVersion") }
 
 fn Host.launchd_loaded(h: Host) -> Option<bool> needs { std.sys.Process } {
     let said = h.probe("launchctl", ["print", h.job()]) ?? return .None
@@ -320,20 +324,25 @@ fn Host.problems(h: Host) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
 /// What is installed, compared with `version` when that is known.
 fn Host.status(h: Host, version: Option<str>) -> ServiceStatus needs { TaskHost, std.sys.Fs, std.sys.Process } {
     if h.home == "" || (h.uid == "" && h.task is .None) { return ServiceStatus { supported: false } }
+    if (try h.check_unit()) is .Err(_) { return ServiceStatus { installed: true, foreign: true } }
     if h.task is .Some(t) { return h.task_status(t, version) }
-    let unit = h.unit_text() ?? return ServiceStatus {}
-    let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
+    let unit = h.unit_text() ?? {
+        if !h.manager_matches(.None) && (h.mac || succeeded(h.probe("systemctl", ["--user", "show-environment"]))) {
+            return ServiceStatus { installed: true, foreign: true }
+        }
+        return ServiceStatus {}
+    }
     let other = h.other_base(unit)
-    let foreign = !service_entry(unit, h.mac)
+    let foreign = !h.our_unit(unit) || !h.manager_matches(.Some(unit.clone()))
     // The state file lies in the home it is about.
-    let active: Option<str> = if !foreign && other is .None { active_version(state) } else { .None }
+    let active: Option<str> = if !foreign && other is .None { (try selected_version(h.base, true)).ok() } else { .None }
     let problems = h.problems()
     let current = false
     if !foreign && other is .None && problems.len() == 0 && version is .Some(v) {
         let usual = match unit_env(unit, "BLOODCODE_HOME") { .Some(base) => std.text.replace(unit, base, h.base), .None => unit.clone() }
         let want = h.render(h.plan(v, unit))
         let same = if h.mac { without_path(usual) == without_path(want) } else { usual == want }
-        current = same && active == .Some(v.clone()) && is_complete(h.base, v) && (!h.mac || launcher_is(h.base, v))
+        current = same && active == .Some(v.clone()) && verified_launcher(h.base)
     }
     ServiceStatus { installed: true, foreign, current, version: active, other_base: other, problems }
 }
@@ -407,12 +416,12 @@ fn Host.half_updated(h: Host, state: str) -> bool needs { std.sys.Fs } {
     std.sys.Fs.exists(t3.platform.join(h.runtime("db-backup/$id"), ".restore-pending")) ?? true
 }
 
-fn Host.write_files(h: Host, version: str, unit: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
-    std.sys.Fs.make_dir_all(t3.platform.parent(h.unit_path) ?? h.home.clone())?
+fn Host.write_files(h: Host, version: str, unit: str) needs { TaskHost, std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    h.prepare_unit()?
+    publish_launcher_for(h.base, version, h.inside && h.task is .Some(_))?
     // The files can be the new version's when starting it fails; this keeps such an install open to repair.
     t3.config.write_atomic(h.runtime(".restart-pending"), "$version\n")?
     t3.config.write_atomic(h.runtime("service-state.json"), state_text(version))?
-    if h.mac { publish_launcher(h.base, version)? }
     let text = h.render(h.plan(version, unit))
     if h.task is .Some(_) { t3.config.write_private(h.unit_path, task_bytes(text))? } else { t3.config.write_atomic(h.unit_path, text)? }
 }
@@ -436,6 +445,7 @@ fn Host.hand_over(h: Host, program: Vec<str>) needs { TaskHost, std.sys.Fs, std.
 
 /// Stops the installed service. A task is switched off first, and goes back on when it would not stop.
 fn Host.stop(h: Host) needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(false)?
     h.run_steps(h.stop_steps()) catch { Failed { message, code } => {
         if h.task is .Some(t) { let _ = try h.run_step(t.step("enabling the scheduled task again", .SwitchOn)) }
         fail Failed { message, code }
@@ -448,6 +458,7 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
     if !before.supported { fail Failed { message: "Background setup supports Linux with systemd, macOS with launchd and Windows with Task Scheduler, and this user has no home directory or user id." } }
     h.refuse_others(before)?
     if before.current { return .Same }
+    if before.installed && before.version is .None { fail Failed { message: "The installed Bloodcode service has no verified selection. Its registration was left alone." } }
     let entry = h.plan(b.version, "").entry
     if h.task is .Some(_) && [entry.clone(), h.log_path(), h.home.clone()].any({ p => task_refuses(p) }) {
         fail Failed { message: "The Task Scheduler cannot run Bloodcode from ${json_text(h.base)}: a path contains %, $$(, a quote or a control character that it would read as its own. Choose another Bloodcode home with --base-dir." }
@@ -461,7 +472,14 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
     let state = std.sys.Fs.read_text(h.runtime("service-state.json")) ?? ""
     if h.half_updated(state) { fail Failed { message: "A remote server update is still pending. Let the Bloodcode that started it finish it, then retry." } }
     // Creating logs recursively first would give userdata the process's default permissions.
-    let made: Option<()> = try { t3.config.prepare_home(wire.Paths.under(h.base))?; std.sys.Fs.make_dir_all(h.runtime("versions"))? }
+    let made: Option<()> = try {
+        t3.config.prepare_home(wire.Paths.under(h.base))?
+        let dirs: Vec<str> = [t3.platform.join(h.base, "runtime"), h.runtime("versions"), launcher_dir(h.base)]
+        for dir in dirs {
+            TaskHost.check_owned_dir(dir)?
+            wire.private_dir(dir)?
+        }
+    }
     if made is .None { fail Failed { message: "Cannot create ${h.logs_dir}." } }
     // A new service listens on this machine only, until `bloodcode up` opens the local network.
     if !before.installed {
@@ -477,16 +495,12 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
             return found.install(b, downgrade)?
         }
     }
+    if !before.installed && h.task is .None && !h.manager_matches(.None) { fail Failed { message: "Cannot verify the service manager registration. Nothing was installed." } }
     install_build(h.base, b)?
     h.preflight(b)?
-    if before.installed && h.inside && h.task is .Some(t) {
-        // The launcher starts what is selected, so nothing has to stop it from outside.
-        h.write_files(b.version, "") catch { e => fail Failed { message: "Could not set up the Bloodcode background service: ${describe(e)}" } }
-        h.run_step(t.step("registering the scheduled task", .Register))?
-        h.request("restart")?
-        return .Queued
-    }
+    if before.installed && h.task is .Some(t) { return h.update_task(t, b)? }
     if before.installed && h.inside {
+        h.confirm_service(false)?
         let again: Vec<str> = [build_entry(h.base, b.version), "service", "install", "--base-dir", h.base.clone()]
         if downgrade { again.push("--allow-downgrade") }
         if !h.mac {
@@ -517,8 +531,12 @@ fn Host.install(h: Host, b: Build, downgrade: bool) -> Change needs { TaskHost, 
 
 /// `Installed` stands for restarted here.
 fn Host.restart(h: Host) -> Change needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(true)?
     if h.inside && h.mac && h.launchd_loaded() != .Some(false) {
-        h.hand_over(["/bin/sh", "-c", RELOAD_SCRIPT.clone(), "_", h.job(), h.domain(), h.unit_path.clone()])?
+        // The helper runs outside this job. Re-enter the guarded command there,
+        // in case the loaded registration changes before launchd schedules it.
+        let version = selected_version(h.base)?
+        h.hand_over([h.plan(version, "").entry, "service", "restart", "--base-dir", h.base.clone()])?
         return .Queued
     }
     if h.inside && h.task is .Some(t) {
@@ -545,12 +563,17 @@ fn Host.restart(h: Host) -> Change needs { TaskHost, std.sys.Host } fails { Fail
 
 /// Stops the service and removes its files. The Bloodcode home, its state and `service.env` stay.
 fn Host.uninstall(h: Host) needs { TaskHost, std.sys.Host } fails { Failed } {
+    h.confirm_service(false)?
     // From inside, the stop comes last: it ends this command as well.
     if h.task is .Some(_) && !h.inside { h.stop()? }
     h.run_steps(h.remove_steps())?
     let gone: Option<()> = try {
+        h.check_unit()?
         if h.task is .None || std.sys.Fs.exists(h.unit_path)? { std.sys.Fs.remove(h.unit_path)? }
-        if h.mac && std.sys.Fs.exists(launcher_dir(h.base))? { std.sys.Fs.remove_tree(launcher_dir(h.base))? }
+        if !(h.inside && h.task is .Some(_)) && verified_launcher(h.base) {
+            check_launcher_files(h.base)?
+            std.sys.Fs.remove_tree(launcher_dir(h.base))?
+        }
     }
     if gone is .None { fail Failed { message: "The service was stopped, but ${h.unit_path} could not be removed." } }
     if h.task is .Some(_) && h.inside { h.request("stop")? }

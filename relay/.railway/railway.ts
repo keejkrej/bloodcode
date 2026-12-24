@@ -7,7 +7,7 @@ const domain = "connect.example.com";
 export default defineRailway(() => {
   const data = volume("relay-data", { sizeMB: 512 });
   const relay = service("relay", {
-    build: { builder: "DOCKERFILE", dockerfilePath: "relay/Dockerfile", watchPatterns: ["relay/**", "wire/**", "transport/**", "tools/platforms/sysroot.sh", "tools/platforms/openssl.sh", "tools/platforms/cache.pl", "workspace.blood", "**/package.blood", "package.lock", "NOTICE.md", "vendor/httpd/LICENSE", "docs/licenses/OpenSSL.txt"] },
+    build: { builder: "DOCKERFILE", dockerfilePath: "relay/Dockerfile", watchPatterns: ["relay/**", "wire/**", "web/**", "desktop/src/**", "transport/**", "tools/platforms/sysroot.sh", "tools/platforms/openssl.sh", "tools/platforms/cache.pl", "workspace.blood", "**/package.blood", "package.lock", "NOTICE.md", "vendor/httpd/LICENSE", "docs/licenses/OpenSSL.txt"] },
     healthcheck: "/-relay/health",
     healthcheckTimeout: 60,
     // Two relays would each know only some of the machines.

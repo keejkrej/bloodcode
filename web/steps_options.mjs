@@ -48,8 +48,8 @@ export default async (t) => {
   const efforts = async () => (await seen(/^Reasoning: /)).map((n) => n.label)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
-  await press("Add project", "button"); await wait("Project folder")
+  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  await press("Add project…", "button"); await wait("Project folder")
   await type(t.repo); await sleep(100); await key("Enter")
   await wait("Pick a thread to continue")
   await press("New thread", "button"); await wait("Message")

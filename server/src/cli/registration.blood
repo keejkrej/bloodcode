@@ -1,0 +1,112 @@
+/// An on-disk registration and the job currently loaded under its name can differ.
+namespace t3.cli
+
+/// The user's own folder may be linked. Check every level of the manager's
+/// registration directory underneath it, including an alternate XDG config root.
+fn Host.unit_dirs(h: Host) -> Vec<str> fails { std.sys.IoError } {
+    let dir = t3.platform.parent(h.unit_path) ?? fail std.sys.io(.Denied, h.unit_path)
+    let depth: u64 = if h.task is .Some(_) { 1 } else if h.mac { 2 } else { 3 }
+    let dirs: Vec<str> = []
+    for i in 0..depth {
+        if i > 0 { dir = t3.platform.parent(dir) ?? fail std.sys.io(.Denied, h.unit_path) }
+        if t3.platform.is_same_path(dir, h.home) { break }
+        dirs.push(dir.clone())
+    }
+    dirs.reverse()
+    dirs
+}
+
+fn Host.check_unit(h: Host) needs { TaskHost, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = t3.platform.parent(h.unit_path) ?? fail std.sys.io(.Denied, h.unit_path)
+    let name = match h.task { .Some(t) => t.file.clone(), .None => if h.mac { PLIST_FILE.clone() } else { wire.SYSTEMD_UNIT.clone() } }
+    if (t3.platform.file_name(h.unit_path) ?? "") != name { fail std.sys.io(.Denied, h.unit_path) }
+    wire.check_home(dir, h.home)?
+    for folder in h.unit_dirs()? { TaskHost.check_owned_dir(folder)? }
+    TaskHost.check_owned_file(h.unit_path)?
+}
+
+fn Host.prepare_unit(h: Host) needs { TaskHost, std.sys.Fs } fails { std.sys.IoError } {
+    h.check_unit()?
+    let dirs = h.unit_dirs()?
+    if !dirs.is_empty() { std.sys.Fs.make_dir_all(t3.platform.parent(dirs[0]) ?? fail std.sys.io(.Denied, h.unit_path))? }
+    for dir in dirs { wire.private_dir(dir)? }
+    h.check_unit()?
+}
+
+/// The file as generated. Extra settings could override the program, its home, or log files.
+fn Host.our_unit(h: Host, text: str) -> bool {
+    if !service_entry(text, h.mac) { return false }
+    let base = unit_env(text, "BLOODCODE_HOME") ?? return false
+    let entry = if h.mac { launcher_entry(base) } else {
+        from_systemd(between(text, "\nExecStart=", " $LAUNCHER_COMMAND\n") ?? return false)
+    }
+    let log_file = t3.platform.join(wire.Paths.under(base).logs_dir, "boot-service.log")
+    let u = Unit { entry, base, log: log_file, bin_dir: unit_env(text, "BLOODCODE_INSTALL_BIN_DIR") }
+    if h.mac { text == render_plist(u, h.home, unit_env(text, "PATH") ?? return false) } else { text == render_unit(u) }
+}
+
+fn one_field(lines: str, prefix: str) -> Option<str> {
+    let value: Option<str> = .None
+    for raw in std.text.split(lines, "\n") {
+        let line = raw.trim()
+        if !line.starts_with(prefix) { continue }
+        if value is .Some(_) { return .None }
+        value = .Some(line[prefix.len()..].clone())
+    }
+    value
+}
+
+/// Validate the launch agent actually loaded in this user's GUI domain.
+fn Host.loaded_agent(h: Host, text: str, unit: str) -> bool {
+    let base = unit_env(unit, "BLOODCODE_HOME") ?? return false
+    let program = launcher_entry(base)
+    if one_field(text, "path = ") != .Some(h.unit_path.clone()) || one_field(text, "program = ") != .Some(program.clone()) { return false }
+    let args = between(text, "arguments = {", "}") ?? return false
+    let words: Vec<str> = []
+    for line in std.text.split(args, "\n") { if !line.trim().is_empty() { words.push(line.trim().clone()) } }
+    if words != [program, LAUNCHER_COMMAND.clone()] { return false }
+    one_field(text, "BLOODCODE_HOME => ") == .Some(base.clone()) && one_field(text, "$MADE_BY_ENV => ") == .Some(MADE_BY)
+}
+
+/// The user manager may have loaded a different fragment or applied a drop-in.
+fn Host.loaded_unit(h: Host, text: str, unit: str) -> bool {
+    if one_field(text, "LoadState=") != .Some("loaded") || one_field(text, "FragmentPath=") != .Some(h.unit_path.clone()) { return false }
+    if one_field(text, "DropInPaths=") != .Some("") || one_field(text, "NeedDaemonReload=") != .Some("no") { return false }
+    let entry = from_systemd(between(unit, "\nExecStart=", " $LAUNCHER_COMMAND\n") ?? return false)
+    let action = one_field(text, "ExecStart=") ?? return false
+    action.starts_with("{ path=$entry ; argv[]=$entry $LAUNCHER_COMMAND ; ") && std.text.split(action, "argv[]=").len() == 2
+}
+
+/// No loaded job is also safe. Unrecognizable output is never a grant to replace a job.
+fn Host.manager_matches(h: Host, unit: Option<str>) -> bool needs { std.sys.Process } {
+    if h.mac {
+        let said = h.probe("launchctl", ["print", h.job()]) ?? return false
+        if exit_code(said) == 113 { return true }
+        return exit_code(said) == 0 && h.loaded_agent(said.stdout, unit ?? return false)
+    }
+    let args: Vec<str> = ["--user", "show", "--all", "--no-pager", "--property=LoadState,FragmentPath,DropInPaths,ExecStart,NeedDaemonReload", wire.SYSTEMD_UNIT.clone()]
+    let said = h.probe("systemctl", args) ?? return false
+    if one_field(said.stdout, "LoadState=") == .Some("not-found") {
+        return (exit_code(said) == 0 || exit_code(said) == 4) && (one_field(said.stdout, "FragmentPath=") ?? "").is_empty() && (one_field(said.stdout, "ExecStart=") ?? "").is_empty()
+    }
+    exit_code(said) == 0 && h.loaded_unit(said.stdout, unit ?? return false)
+}
+
+/// Re-read immediately before changing or starting an existing registration.
+fn Host.confirm_service(h: Host, starting: bool) needs { TaskHost, std.sys.Fs, std.sys.Process } fails { Failed } {
+    let active = h.status(.None)
+    h.refuse_others(active)?
+    if !active.installed { fail Failed { message: "The Bloodcode service registration changed. Retry." } }
+    let bad = Failed { message: "The staged Bloodcode service could not be verified. Reinstall it before restarting." }
+    let version = active.version ?? fail bad
+    if !starting { return }
+    if std.text.split(version, BUILD_MARK)[1].len() != 64 || !verified_launcher(h.base) { fail bad }
+    if h.task is .Some(t) {
+        let xml = match h.registered(t) { .Found { xml } => xml.clone(), .Nothing => h.unit_text() ?? fail bad, .Unclear => fail bad }
+        if !h.current_action(t, xml) { fail bad }
+        if h.unit_text() is .Some(file) && file != h.render(h.plan(version, file)) { fail bad }
+    } else if !h.mac {
+        let exec = between(h.unit_text() ?? fail bad, "\nExecStart=", " $LAUNCHER_COMMAND\n") ?? fail bad
+        if !is_launcher_entry(h.base, from_systemd(exec)) { fail bad }
+    }
+}

@@ -15,13 +15,13 @@ pub enum Relayed {
     Read { to: t3.core.Target, input: t3.orch.J }
     /// The client no longer reads this, or left when `request` is empty.
     Left(t3.core.Target)
-    Over(t3.core.Target)
+    Over(u64)
     Removed(str)
     Pause
     Stop
 }
 
-linear struct Relay { to: t3.core.Target, environment: str, stop: std.tasks.CancelSource, task: std.tasks.Task<(), std.tasks.NoError> }
+linear struct Relay { to: t3.core.Target, environment: str, slot: u64, stop: std.tasks.CancelSource, task: std.tasks.Task<(), std.tasks.NoError> }
 
 /// A stream on its way to the task that runs it.
 linear struct Given { to: t3.core.Target, input: t3.orch.J, stop: std.tasks.CancelSource }
@@ -84,7 +84,7 @@ fn Peers.read_there(p: Peers, what: str, input: t3.orch.J, more: [(str, str)]) -
     let v = (try t3.orch.J.parse(body)).ok()
     if answer.status != 200 {
         let why = refusal_of(answer.status, (v ?? .Null).str_or("error", ""), label)
-        p.read_went(r, .Some(why.clone()), .None)
+        if answer.status == 401 { p.rejected(r.link) } else { p.read_went(r, .Some(why.clone()), .None) }
         fail why
     }
     p.read_went(r, .None, answer.header("t3-link-expires-at"))
@@ -173,12 +173,12 @@ fn Peers.pass_on(p: Peers, out: std.sync.Sink<t3.core.Frame>, to: t3.core.Target
     }
     if status == 200 { return no_answer(label) }
     let why = refusal_of(status, t3.orch.J.stored(refused).str_or("error", ""), label)
-    p.read_went(r, .Some(why.clone()), .None)
+    if status == 401 { p.rejected(r.link) } else { p.read_went(r, .Some(why.clone()), .None) }
     why
 }
 
-/// Runs the next stream that was given.
-fn relay_task(p: Peers, out: std.sync.Sink<t3.core.Frame>, over: std.sync.Sink<Relayed>, given: std.sync.Channel<Given>)
+/// Each task owns exactly the request that the dispatcher will join on completion.
+fn relay_task(p: Peers, out: std.sync.Sink<t3.core.Frame>, over: std.sync.Sink<Relayed>, given: std.sync.Channel<Given>, slot: u64)
     needs { sqlite.Raw, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Random, httpd.HostLookup, std.tasks.Tasks }
 {
     let next: Option<Given> = try given.recv()
@@ -187,7 +187,7 @@ fn relay_task(p: Peers, out: std.sync.Sink<t3.core.Frame>, over: std.sync.Sink<R
     let why = provide { std.sys.TlsRoots.Live, httpd.ClientFetch(PEER_NET), t3.connect.CurlForHttps(p.road) } { p.relay_stream(out, to, input, stop) }
     if !stop.is_cancelled() { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request, why.text()) }) }
     std.tasks.CancelSource.close(move stop)
-    let _ = over.send(.Over(to))
+    let _ = over.send(.Over(slot))
 }
 
 fn drop_given(move g: Given) { let Given { stop, .. } = move g; std.tasks.CancelSource.close(move stop) }
@@ -198,27 +198,38 @@ pub fn run_relays(p: Peers, mail: std.sync.Channel<Relayed>, out: std.sync.Sink<
 {
     let over = mail.sink()
     defer std.sync.Sink.release(move over)
-    let given = std.sync.Channel.unbounded<Given>()
-    defer std.sync.Channel.close_drain(move given) { move left => drop_given(move left) }
+    // Keep a separate channel for each running task. A later worker may run first.
+    let boxes = Vec.new_linear<std.sync.Channel<Given>>()
+    let free: Vec<u64> = []
+    for i in 0..RELAYS { boxes.push_linear(std.sync.Channel.unbounded<Given>()); free.push(i) }
     scope {
         let relays = Vec.new_linear<Relay>()
         while (try mail.recv()) is .Ok(m) {
             match m {
                 .Read { to, input } => {
-                    if relays.len() >= RELAYS {
+                    if free.is_empty() {
                         let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.failure(to.request, Unread { reason: "unreachable", label: .None, message: "Too many threads of linked machines are open here. Close one, then try again." }.text()) })
                         continue
                     }
+                    let slot = free.pop() ?? continue
                     let stop = std.tasks.CancelSource.new()
-                    match move given.send(Given { to: to.clone(), input: input.clone(), stop: stop.share() }) { .Ok(_) => {}, .Err(.Full { item }) => drop_given(move item), .Err(.Closed { item }) => drop_given(move item) }
-                    let task = fork { relay_task(p, out, over, given) }
-                    relays.push_linear(Relay { to: to.clone(), environment: input.str_or("environmentId", ""), stop: move stop, task: move task })
+                    match move boxes[slot].send(Given { to: to.clone(), input: input.clone(), stop: stop.share() }) {
+                        .Ok(_) => {}
+                        .Err(.Full { item }) | .Err(.Closed { item }) => {
+                            drop_given(move item)
+                            std.tasks.CancelSource.close(move stop)
+                            free.push(slot)
+                            continue
+                        }
+                    }
+                    let task = fork { relay_task(p, out, over, boxes[slot], slot) }
+                    relays.push_linear(Relay { to: to.clone(), environment: input.str_or("environmentId", ""), slot, stop: move stop, task: move task })
                 }
                 .Left(to) => for i in 0..relays.len() { if relays[i].to.conn == to.conn && (to.request.is_empty() || relays[i].to.request == to.request) { relays[i].stop.cancel() } }
-                .Over(to) => {
+                .Over(slot) => {
                     let i: u64 = 0
-                    while i < relays.len() && !(relays[i].to.conn == to.conn && relays[i].to.request == to.request) { i += 1 }
-                    if i < relays.len() { match move (try relays.swap_remove(i)) { .Ok(done) => end_relay(move done), .Err(_) => {} } }
+                    while i < relays.len() && relays[i].slot != slot { i += 1 }
+                    if i < relays.len() { match move (try relays.swap_remove(i)) { .Ok(done) => { free.push(done.slot); end_relay(move done) }, .Err(_) => {} } }
                 }
                 .Removed(environment) => for i in 0..relays.len() {
                     if relays[i].environment == environment { stop_read(out, relays[i], "unknown_link", "This environment is no longer linked to that one.") }
@@ -229,6 +240,7 @@ pub fn run_relays(p: Peers, mail: std.sync.Channel<Relayed>, out: std.sync.Sink<
         }
         for r in move relays { r.stop.cancel(); end_relay(move r) }
     }
+    for box in move boxes { std.sync.Channel.close_drain(move box) { move left => drop_given(move left) } }
 }
 
 fn stop_read(out: std.sync.Sink<t3.core.Frame>, r: Relay, reason: str, message: str) {

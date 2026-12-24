@@ -1,0 +1,269 @@
+namespace t3.cli
+
+/// Exercise the launcher's selection without starting a service or binding a port.
+fn build_runner(root: str) -> Runner needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base = t3.platform.join(root, "home")
+    std.sys.Fs.make_dir_all(versions_dir(base))?
+    Runner { base: base.clone(), runtime: t3.platform.join(base, "runtime"), log: t3.platform.join(base, "test.log") }
+}
+
+fn select_build(l: Runner, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(t3.platform.join(l.runtime, "service-state.json"), state_text(version))?
+}
+
+/// Edit bytes in place, keeping the executable bit and file size.
+fn edit_build(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    assert std.sys.Fs.lstat(path)?.len == text.len()
+    let fd = std.sys.Fs.open(path, .WriteOnlyNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+}
+
+test "staged builds verify intact releases on install, update and rollback" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("builds")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let one = fake_build(root, "one")?
+        // Independently computed by stageServiceBuild in tools/test-server.mjs.
+        assert one.version == "0.1.18-nightly.1+blood.8fccb950b622b6b3279becc89a2d5929fc6378ef02a40dacf934dab6643a50f5"
+        let two = fake_build(root, "two")?
+        two.version = identify_build("0.1.19", two.binary, two.client)?.version
+        for b in [one.clone(), two.clone(), one.clone()] {
+            install_build(l.base, b)?
+            select_build(l, b.version)?
+            assert is_complete(l.base, b.version) && l.selected()? == b.version
+            publish_launcher_for(l.base, b.version)?
+            assert verified_launcher(l.base)
+        }
+        // A server without a web client is supported. Adding a client changes the build.
+        let plain = Build { version: identify_build("0.1.19", two.binary, .None)?.version, binary: two.binary, client: .None }
+        install_build(l.base, plain)?
+        select_build(l, plain.version)?
+        assert l.selected()? == plain.version
+        let extra = t3.platform.join(versions_dir(l.base), "${plain.version}/client")
+        std.sys.Fs.make_dir_all(extra)?
+        std.sys.write_text(t3.platform.join(extra, "index.html"), "page")?
+        assert (try l.selected()).is_err()
+    } }
+}
+
+test "a running task can switch and roll back releases without rewriting its private launcher" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("running-launcher")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let one = fake_build(root, "one")?
+        let two = fake_build(root, "two")?
+        for h in [fake_host(root, true), fake_host(root, false), task_host(root)] {
+            let entry = h.plan(one.version, "").entry
+            assert is_launcher_entry(h.base, entry) && !is_build_entry(h.base, entry)
+            assert h.plan(two.version, "").entry == entry
+        }
+        install_build(l.base, one)?
+        install_build(l.base, two)?
+        assert (try publish_launcher_for(l.base, one.version, true)).is_err()
+        publish_launcher_for(l.base, one.version)?
+        let program = launcher_entry(l.base)
+        let marker = t3.platform.join(launcher_dir(l.base), BUILD_DONE)
+        let original = std.sys.Fs.lstat(program)?
+        let receipt = std.sys.Fs.lstat(marker)?
+        for b in [two.clone(), one.clone(), two.clone()] {
+            publish_launcher_for(l.base, b.version, true)?
+            select_build(l, b.version)?
+            assert running_launcher(l.base, program) && !running_launcher(l.base, build_entry(l.base, b.version))
+            assert l.selected()? == b.version && verified_launcher(l.base)
+            assert std.sys.Fs.lstat(program)? == original && std.sys.Fs.lstat(marker)? == receipt
+        }
+        prune_builds(l.base, two.version, program)
+        assert !is_complete(l.base, one.version) && verified_launcher(l.base) && l.selected()? == two.version
+        edit_build(build_entry(l.base, two.version), "binary one")?
+        assert running_launcher(l.base, program) && !is_complete(l.base, two.version)
+        assert (try l.selected()).is_err() && (try publish_launcher_for(l.base, two.version, true)).is_err()
+        assert std.sys.Fs.read_text(program)? == "binary one"
+    } }
+}
+
+test "only an external install can migrate an old launcher or repair an invalid receipt" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("old-launcher")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let one = fake_build(root, "one")?
+        let two = fake_build(root, "two")?
+        install_build(l.base, two)?
+        let dir = launcher_dir(l.base)
+        wire.private_dir(dir)?
+        let program = launcher_entry(l.base)
+        let marker = t3.platform.join(dir, BUILD_DONE)
+        let _ = std.sys.Fs.copy_file(one.binary, program)?
+        let legacy = "0.1.18-nightly.1+blood.0123456789ab\n"
+        let stale = launcher_receipt(build_hash(one.binary, true)?)
+        for (invalid, unchanged) in [(legacy, "binary one"), (stale, "binary two")] {
+            std.sys.write_text(marker, invalid)?
+            assert !verified_launcher(l.base) && (try publish_launcher_for(l.base, two.version, true)).is_err()
+            assert std.sys.Fs.read_text(program)? == unchanged
+            publish_launcher_for(l.base, two.version)?
+            assert verified_launcher(l.base) && std.sys.Fs.read_text(program)? == "binary two"
+        }
+        for path in [program.clone(), marker.clone()] {
+            let outside = t3.platform.join(root, "linked")
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(outside))?
+            assert !verified_launcher(l.base) && (try publish_launcher_for(l.base, two.version)).is_err()
+            std.sys.Fs.remove(outside)?
+            assert verified_launcher(l.base)
+        }
+        std.sys.write_text(t3.platform.join(dir, "extra"), "unverified")?
+        assert !verified_launcher(l.base) && (try publish_launcher_for(l.base, two.version)).is_err()
+    } }
+}
+
+test "staged builds reject same-size edits, missing or extra files and changed release names" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("edits")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let b = fake_build(root, "one")?
+        install_build(l.base, b)?
+        select_build(l, b.version)?
+        let dir = t3.platform.join(versions_dir(l.base), b.version)
+        let asset = t3.platform.join(dir, "client/assets/a.js")
+        let pending = t3.platform.join(l.runtime, ".restart-pending")
+        for (path, changed) in [(build_entry(l.base, b.version), "binary two"), (t3.platform.join(dir, "client/index.html"), "page two"), (asset.clone(), "xy")] {
+            let original = std.sys.Fs.read_text(path)?
+            edit_build(path, changed)?
+            std.sys.write_text(pending, "pending")?
+            assert !is_complete(l.base, b.version) && (try l.selected()).is_err() && std.sys.Fs.exists(pending)?
+            assert (try install_build(l.base, b)).is_err()
+            prune_builds(l.base, "", b.binary)
+            assert std.sys.Fs.read_text(path)? == changed
+            edit_build(path, original)?
+            assert l.selected()? == b.version && !std.sys.Fs.exists(pending)?
+        }
+        let extra = t3.platform.join(dir, "client/extra.js")
+        std.sys.write_text(extra, "js")?
+        assert (try l.selected()).is_err()
+        std.sys.Fs.remove(asset)?
+        assert (try l.selected()).is_err()
+        std.sys.Fs.rename(extra, asset)?
+        assert l.selected()? == b.version
+        let renamed = std.text.replace(b.version, "0.1.18-nightly.1", "0.1.19")
+        let other = t3.platform.join(versions_dir(l.base), renamed)
+        std.sys.Fs.rename(dir, other)?
+        select_build(l, renamed)?
+        assert (try l.selected()).is_err()
+        std.sys.write_text(t3.platform.join(other, BUILD_DONE), "$renamed\n")?
+        assert (try l.selected()).is_err()
+    } }
+}
+
+test "staged builds reject a changed source during copying and an edited launcher" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("staging")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let b = fake_build(root, "one")?
+        let source = t3.platform.join(b.client ?? "", "assets/a.js")
+        edit_build(source, "xx")?
+        assert (try install_build(l.base, b)).is_err() && std.sys.Fs.list(versions_dir(l.base))?.is_empty()
+        edit_build(source, "js")?
+        install_build(l.base, b)?
+        publish_launcher_for(l.base, b.version)?
+        let launcher = launcher_entry(l.base)
+        edit_build(launcher, "binary two")?
+        assert !verified_launcher(l.base) && is_complete(l.base, b.version)
+        assert (try publish_launcher_for(l.base, b.version, true)).is_err()
+        std.sys.write_text(t3.platform.join(l.runtime, "service-state.json"), "{\"protocol\":3,\"activeVersion\":\"${b.version}\"}")?
+        assert (try l.selected()).is_err()
+        let legacy = "0.1.18-nightly.1+blood.0123456789ab"
+        let dir = t3.platform.join(versions_dir(l.base), legacy)
+        std.sys.Fs.make_dir_all(dir)?
+        let _ = std.sys.Fs.copy_file(b.binary, build_entry(l.base, legacy))?
+        std.sys.write_text(t3.platform.join(dir, BUILD_DONE), "$legacy\n")?
+        select_build(l, legacy)?
+        assert is_build_entry(l.base, build_entry(l.base, legacy)) && (try l.selected()).is_err()
+    } }
+}
+
+@tag("unix")
+test "staged builds copy the Mac bundle's client but never follow other source links" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("bundle-build")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let b = fake_build(root, "one")?
+        let helpers = "$root/Test.app/Contents/Helpers"
+        let resources = "$root/Test.app/Contents/Resources"
+        std.sys.Fs.make_dir_all(helpers)?
+        std.sys.Fs.make_dir_all(resources)?
+        let binary = "$helpers/bloodcode"
+        let _ = std.sys.Fs.copy_file(b.binary, binary)?
+        std.sys.Fs.rename(b.client ?? "", "$resources/client")?
+        std.sys.Fs.symlink("../Resources/client", "$helpers/client")?
+        let source = source_client(binary, .Some("$helpers/client"))?
+        if std.os.target() is .MacOs {
+            assert source == .Some("$resources/client")
+            install_build(l.base, Build { version: b.version.clone(), binary: binary.clone(), client: source.clone() })?
+            assert is_complete(l.base, b.version)
+        } else { assert (try identify_build("0.1.18-nightly.1", binary, source)).is_err() }
+        std.sys.Fs.remove("$helpers/client")?
+        std.sys.Fs.symlink("missing", "$helpers/client")?
+        assert (try source_client(binary, .None)).is_err()
+        std.sys.Fs.remove("$helpers/client")?
+        std.sys.Fs.symlink("$resources/client", "$helpers/client")?
+        let unexpected = source_client(binary, .Some("$helpers/client"))?
+        assert (try identify_build("0.1.18-nightly.1", binary, unexpected)).is_err()
+        std.sys.Fs.symlink("$resources/client", "$resources/client/assets/loop")?
+        assert (try identify_build("0.1.18-nightly.1", binary, .Some("$resources/client"))).is_err()
+    } }
+}
+
+test "staged builds reject linked files, directories and service state without touching their targets" {
+    provide { std.sys.Host, std.os.Libc } { provide { NoTasks } {
+        let root = t3.config.test_home("linked-builds")?
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        let l = build_runner(root)?
+        let b = fake_build(root, "one")?
+        install_build(l.base, b)?
+        select_build(l, b.version)?
+        publish_launcher_for(l.base, b.version)?
+        let dir = t3.platform.join(versions_dir(l.base), b.version)
+        let outside = t3.platform.join(root, "outside")
+        let files: Vec<str> = [build_entry(l.base, b.version), t3.platform.join(dir, BUILD_DONE), t3.platform.join(dir, "client/index.html"), t3.platform.join(dir, "client/assets/a.js")]
+        for path in files {
+            std.sys.Fs.link_os(std.path.OsPath.from_str(path), std.path.OsPath.from_str(outside))?
+            assert (try l.selected()).is_err() && (try install_build(l.base, b)).is_err()
+            std.sys.Fs.remove(outside)?
+            assert l.selected()? == b.version
+        }
+        let paths = files.clone()
+        for d in [versions_dir(l.base), dir.clone(), t3.platform.join(dir, "client"), t3.platform.join(dir, "client/assets")] { paths.push(d.clone()) }
+        for path in paths {
+            std.sys.Fs.rename(path, outside)?
+            if t3.platform.can_link(outside, path)? {
+                assert (try l.selected()).is_err() && (try install_build(l.base, b)).is_err()
+                prune_builds(l.base, "", b.binary)
+                assert std.sys.Fs.lstat(path)?.kind is .Symlink && std.sys.Fs.exists(outside)?
+                std.sys.Fs.remove(path)?
+            }
+            std.sys.Fs.rename(outside, path)?
+            assert l.selected()? == b.version
+        }
+        let state = t3.platform.join(l.runtime, "service-state.json")
+        std.sys.Fs.link_os(std.path.OsPath.from_str(state), std.path.OsPath.from_str(outside))?
+        assert (try l.selected()).is_err()
+        std.sys.Fs.remove(outside)?
+        std.sys.Fs.rename(state, outside)?
+        if t3.platform.can_link(outside, state)? { assert (try l.selected()).is_err(); std.sys.Fs.remove(state)? }
+        std.sys.Fs.rename(outside, state)?
+        for path in [launcher_dir(l.base), t3.platform.join(launcher_dir(l.base), BUILD_DONE), launcher_entry(l.base)] {
+            std.sys.Fs.rename(path, outside)?
+            if t3.platform.can_link(outside, path)? {
+                assert !verified_launcher(l.base) && (try publish_launcher_for(l.base, b.version)).is_err()
+                std.sys.Fs.remove(path)?
+            }
+            std.sys.Fs.rename(outside, path)?
+            assert verified_launcher(l.base)
+        }
+    } }
+}

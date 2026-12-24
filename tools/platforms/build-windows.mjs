@@ -18,7 +18,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { copyPackage, replaceSource, sourcePath } from "./build-inputs.mjs";
+import { cacheDirectory, cachedFile, copyPackage, replaceSource, sourcePath, verifiedInputs } from "./build-inputs.mjs";
 
 const BLOOD = "0.0.21";
 const kinds = {
@@ -36,40 +36,40 @@ const windows = process.platform === "win32";
 const out = path.resolve(process.argv[2] ?? path.join(root, "out", windows ? "windows-x64/bloodcode.exe" : "windows-try/bloodcode"));
 const cache = path.resolve(process.env.BLOODCODE_CACHE ?? (windows ? path.join(process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData/Local"), "bloodcode") : path.join(os.homedir(), ".cache/bloodcode")));
 const downloads = path.join(cache, "downloads");
-fs.mkdirSync(downloads, { recursive: true });
+cacheDirectory(cache);
+cacheDirectory(downloads);
 
 /** The file at `url`, from the cache when it is there. It is checked every time. */
 async function fetched(url, name, sum) {
   const file = path.join(downloads, name);
   const right = () => createHash("sha256").update(fs.readFileSync(file)).digest("hex") === sum;
-  if (fs.existsSync(file)) return right() ? file : stop(`${file} is damaged; delete it and try again`);
+  if (cachedFile(file)) return right() ? file : stop(`${file} is damaged; delete it and try again`);
   console.log(`downloading ${url}`);
   const answer = await fetch(url);
   if (!answer.ok) stop(`${url} answered ${answer.status}`);
   const part = `${file}.${process.pid}.part`;
-  fs.writeFileSync(part, Buffer.from(await answer.arrayBuffer()));
+  const bytes = Buffer.from(await answer.arrayBuffer());
+  if (createHash("sha256").update(bytes).digest("hex") !== sum) stop(`${url} is not the expected file`);
+  fs.writeFileSync(part, bytes, { flag: "wx", mode: 0o600 });
   fs.renameSync(part, file);
-  return right() ? file : (fs.rmSync(file), stop(`${url} is not the expected file`));
+  return file;
 }
 
 /** The archive's content in a folder of the cache. Windows has had this `tar`, which also reads zip files, since 2018. */
-function unpacked(archive, name) {
-  const dir = path.join(cache, name);
-  if (fs.existsSync(dir)) return dir;
-  const part = fs.mkdtempSync(path.join(cache, ".new-"));
-  const tar = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe") : "tar";
-  const done = spawnSync(tar, ["-xf", archive, "-C", part], { stdio: "inherit", windowsHide: true });
-  if (done.status !== 0) stop(`cannot unpack ${archive}${done.error ? `: ${done.error.message}` : ""}`);
-  fs.renameSync(part, dir);
-  return dir;
+function unpacked(archive, name, pin, required) {
+  return verifiedInputs(cache, name, pin, required, (stage) => {
+    const tar = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe") : "tar";
+    const done = spawnSync(tar, ["-xf", archive, "-C", stage], { stdio: "inherit", windowsHide: true });
+    if (done.status !== 0) throw new Error("cannot unpack " + archive, { cause: done.error });
+  });
 }
 
 const [bloodFile, sqliteFile] = await Promise.all([
   fetched(`https://github.com/anomalyco/blood/releases/download/v${BLOOD}/${kind.file}`, kind.file, kind.sum),
   fetched(`https://sqlite.org/2026/${SQLITE}.zip`, `${SQLITE}.zip`, SQLITE_SUM),
 ]);
-const blood = unpacked(bloodFile, `blood-${BLOOD}-${process.platform}-${process.arch}`);
-const sqlite = path.join(unpacked(sqliteFile, SQLITE), SQLITE);
+const blood = unpacked(bloodFile, `blood-${BLOOD}-${process.platform}-${process.arch}`, kind.sum, [kind.program, kind.library + "/sysroot.k2"]);
+const sqlite = path.join(unpacked(sqliteFile, SQLITE, SQLITE_SUM, [SQLITE + "/sqlite3.c", SQLITE + "/sqlite3.h"]), SQLITE);
 
 // No POSIX shell is needed on Windows. The archive and checksum come from the same
 // pin as the cross builds. nmake produces static MSVC libraries in the temporary tree.
@@ -80,30 +80,23 @@ async function nativeOpenSSL() {
   if (!version || !sum) stop("cannot find the OpenSSL version and checksum in openssl.sh");
   const name = "openssl-" + version;
   const archive = await fetched("https://github.com/openssl/openssl/releases/download/" + name + "/" + name + ".tar.gz", name + ".tar.gz", sum);
-  const sdk = path.join(cache, name + "-msvc-x64-" + sum.slice(0, 12));
-  if (fs.existsSync(sdk)) return sdk;
-  const temp = fs.mkdtempSync(path.join(cache, ".ssl-"));
-  const source = path.join(temp, name);
+  const required = ["include/openssl/ssl.h", "include/openssl/crypto.h", "include/openssl/configuration.h", "lib/ssl.lib", "lib/crypto.lib"];
   const make = (program, args, cwd) => {
     const done = spawnSync(program, args, { cwd, windowsHide: true, stdio: "inherit" });
     if (done.status !== 0) throw new Error(program + " failed. Use an x64 Native Tools Command Prompt, Strawberry Perl and NASM. See docs/WINDOWS.md.");
   };
-  try {
+  return verifiedInputs(cache, name + "-msvc-x64", sum, required, (staged, temp) => {
+    const source = path.join(temp, name);
     make(path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/tar.exe"), ["-xf", archive], temp);
     make("perl.exe", ["Configure", "VC-WIN64A", "no-shared", "no-module", "no-dso", "no-engine",
       "no-autoload-config", "no-legacy", "no-async", "no-sock", "no-apps", "no-docs", "no-tests"], source);
     make("nmake.exe", ["build_libs"], source);
-    const staged = path.join(temp, "sdk");
     fs.mkdirSync(path.join(staged, "lib"), { recursive: true });
     fs.cpSync(path.join(source, "include/openssl"), path.join(staged, "include/openssl"), { recursive: true });
     for (const lib of ["ssl", "crypto"]) {
       fs.copyFileSync(path.join(source, "lib" + lib + ".lib"), path.join(staged, "lib", lib + ".lib"));
     }
-    fs.renameSync(staged, sdk);
-  } finally {
-    fs.rmSync(temp, { recursive: true, force: true });
-  }
-  return sdk;
+  });
 }
 
 fs.mkdirSync(path.join(root, "out"), { recursive: true });
@@ -118,7 +111,9 @@ const sdk = windows ? await nativeOpenSSL() : null;
 if (!windows && spawnSync("sh", [path.join(here, "openssl.sh"), "mac"], { cwd: root, stdio: "inherit" }).status !== 0) stop("cannot prepare the Mac OpenSSL libraries");
 for (const name of cryptoPackages) {
   const dest = path.join(copy, name, ".openssl");
-  if (windows) fs.cpSync(sdk, path.join(dest, "windows"), { recursive: true });
+  if (windows) {
+    for (const sub of ["include", "lib"]) fs.cpSync(path.join(sdk, sub), path.join(dest, "windows", sub), { recursive: true });
+  }
   else fs.cpSync(path.join(root, name, ".openssl"), dest, { recursive: true });
 }
 /** Changes one place in a file, and fails when the file no longer has it. */
@@ -144,6 +139,7 @@ const env = {
   // Any 64-bit processor. Blood would otherwise assume AVX2.
   BLOOD_CPU: process.env.BLOOD_CPU ?? "generic",
 };
+cacheDirectory(env.BLOOD_PKG_CACHE);
 const store = path.join(root, ".blood", "store-windows-src");
 fs.mkdirSync(path.dirname(store), { recursive: true });
 const program = path.join(blood, kind.program);
@@ -159,7 +155,7 @@ const stream = "server/reactor_stream.blood";
 const hash = fs.readFileSync(path.join(copy, "package.lock"), "utf8").match(/name: "http"\s[^}]*hash: "blake3:([0-9a-f]{64})"/)?.[1];
 const dest = "vendor/httpd/" + stream;
 if (!hash || fs.readFileSync(sourcePath(copy, dest), "utf8").includes("BLOODCODE")) stop("review vendor/httpd before updating this build");
-const source = fs.readFileSync(path.join(env.BLOOD_PKG_CACHE, hash, stream), "utf8");
+const source = fs.readFileSync(sourcePath(env.BLOOD_PKG_CACHE, hash + "/" + stream), "utf8");
 replaceSource(copy, dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
 // What a tag calls "unix" needs a Unix shell, its signals or its services.
 if (process.env.BLOODCODE_TEST) run(["--db", store, "test", ...process.env.BLOODCODE_TEST.split(" "), ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");

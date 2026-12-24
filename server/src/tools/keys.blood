@@ -58,14 +58,20 @@ pub fn Toolbox.listen(b: Toolbox, port: u16) { b.held.with_mutex({ mut h => h.ur
 /// This server as an agent on this machine reaches it.
 fn Toolbox.base(b: Toolbox) -> str { b.held.with_mutex({ mut h => h.url.replace("/mcp", "") }) }
 
-fn hash_of(token: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(token))) }
+/// Only the digest identifies a credential inside the registry. Compute it before
+/// changing the registry, so a failed provider cannot grant or revoke access.
+struct CheckedKey { hash: str, agent: Option<Caller> = .None }
+
+fn credential_hash(token: str) -> Option<str> needs { authcrypto.Native } {
+    .Some(std.enc.hex_str(authcrypto.sha256(token)?))
+}
 
 /// A new credential for the process that is about to serve `thread`. Earlier ones of the thread end.
-pub fn Toolbox.issue(b: Toolbox, thread: str, instance: str, browser: bool, now: i64) -> Option<Access> needs { std.sys.Random } {
+pub fn Toolbox.issue(b: Toolbox, thread: str, instance: str, browser: bool, now: i64) -> Option<Access> needs { authcrypto.Native, std.sys.Random } {
     let random = (try std.sys.Random.bytes(32)).ok() ?? return .None
     if random.len() < 32 { return .None }
     let token = std.enc.base64_str(random, .UrlNoPad)
-    let hash = hash_of(token)
+    let hash = credential_hash(token)?
     b.revoke(thread)
     let url = b.held.with_mutex({ mut h =>
         if !h.url.is_empty() { h.credentials.push(Credential { hash: hash.clone(), thread: thread.clone(), instance: instance.clone(), used_ms: now }) }
@@ -92,48 +98,52 @@ pub fn Toolbox.touch(b: Toolbox, thread: str, now: i64) {
     b.held.with_mutex({ mut h => for i in 0..h.credentials.len() { if h.credentials[i].thread == thread { h.credentials[i].used_ms = now } } })
 }
 
-/// Whom a credential stands for. None when it is unknown, ended or idle for too long.
-pub fn Toolbox.caller(b: Toolbox, token: str, now: i64) -> Option<Caller> {
-    if token.is_empty() || token.len() > 200 { return .None }
-    let hash = hash_of(token)
-    b.held.with_mutex({ mut h =>
+/// A linked machine also uses its credential to identify sessions and calls,
+/// but only a local agent has an entry here. None means hashing was unavailable.
+fn Toolbox.checked(b: Toolbox, token: str, now: i64) -> Option<CheckedKey> needs { authcrypto.Native } {
+    let hash = credential_hash(token)?
+    if token.is_empty() || token.len() > 200 { return .Some(CheckedKey { hash }) }
+    let agent = b.held.with_mutex({ mut h =>
         let found: Option<Caller> = .None
         for i in 0..h.credentials.len() {
-            if h.credentials[i].hash != hash || now - h.credentials[i].used_ms > IDLE_MS { continue }
+            if !authcrypto.equal(h.credentials[i].hash, hash) || now - h.credentials[i].used_ms > IDLE_MS { continue }
             h.credentials[i].used_ms = now
             found = .Some(Caller { thread: h.credentials[i].thread.clone(), instance: h.credentials[i].instance.clone() })
         }
         found
     })
+    .Some(CheckedKey { hash, agent })
 }
 
-priv fn open_session(b: Toolbox, token: str, id: str) {
-    let hash = hash_of(token)
+/// Whom a credential stands for. None when it is unknown, ended or idle for too long.
+pub fn Toolbox.caller(b: Toolbox, token: str, now: i64) -> Option<Caller> needs { authcrypto.Native } {
+    if token.is_empty() || token.len() > 200 { return .None }
+    b.checked(token, now)?.agent
+}
+
+priv fn open_session(b: Toolbox, key: CheckedKey, id: str) {
     b.held.with_mutex({ mut h =>
-        h.opened.push(Opened { id: id.clone(), hash: hash.clone() })
+        h.opened.push(Opened { id: id.clone(), hash: key.hash.clone() })
         let mine: u64 = 0
-        for o in h.opened { if o.hash == hash { mine += 1 } }
-        if mine > SESSIONS && h.opened.find_index({ o => o.hash == hash }) is .Some(oldest) { let _ = try h.opened.remove(oldest) }
+        for o in h.opened { if o.hash == key.hash { mine += 1 } }
+        if mine > SESSIONS && h.opened.find_index({ o => o.hash == key.hash }) is .Some(oldest) { let _ = try h.opened.remove(oldest) }
     })
 }
 
 /// Whether `id` is an open session of this credential. Another one's is as unknown as none.
-priv fn knows_session(b: Toolbox, token: str, id: str) -> bool {
-    let hash = hash_of(token)
-    b.held.with_mutex({ mut h => h.opened.any({ o => o.id == id && o.hash == hash }) })
+priv fn knows_session(b: Toolbox, key: CheckedKey, id: str) -> bool {
+    b.held.with_mutex({ mut h => h.opened.any({ o => o.id == id && o.hash == key.hash }) })
 }
 
-priv fn close_session(b: Toolbox, token: str, id: str) {
-    let hash = hash_of(token)
-    b.held.with_mutex({ mut h => h.opened.retain({ o => o.id != id || o.hash != hash }) })
+priv fn close_session(b: Toolbox, key: CheckedKey, id: str) {
+    b.held.with_mutex({ mut h => h.opened.retain({ o => o.id != id || o.hash != key.hash }) })
 }
 
 /// Notes a call that starts, so that its client can cancel it.
-priv fn begin_call(b: Toolbox, token: str, id: str) -> u64 {
-    let hash = hash_of(token)
+priv fn begin_call(b: Toolbox, key: CheckedKey, id: str) -> u64 {
     b.held.with_mutex({ mut h =>
         h.calls += 1
-        h.running.push(Running { number: h.calls, hash: hash.clone(), id: id.clone() })
+        h.running.push(Running { number: h.calls, hash: key.hash.clone(), id: id.clone() })
         h.calls
     })
 }
@@ -141,9 +151,8 @@ priv fn begin_call(b: Toolbox, token: str, id: str) -> u64 {
 /// Call when a call begun by the endpoint was answered.
 pub fn Toolbox.end_call(b: Toolbox, number: u64) { b.held.with_mutex({ mut h => h.running.retain({ r => r.number != number }) }) }
 
-priv fn cancel_call(b: Toolbox, token: str, id: str) {
-    let hash = hash_of(token)
-    b.held.with_mutex({ mut h => for i in 0..h.running.len() { if h.running[i].hash == hash && h.running[i].id == id { h.running[i].dropped = true } } })
+priv fn cancel_call(b: Toolbox, key: CheckedKey, id: str) {
+    b.held.with_mutex({ mut h => for i in 0..h.running.len() { if h.running[i].hash == key.hash && h.running[i].id == id { h.running[i].dropped = true } } })
 }
 
 /// Whether anybody still wants the answer of a call. Waiting calls ask this often.
@@ -191,21 +200,23 @@ pub fn Toolbox.close(b: Toolbox) {
 }
 
 /// For tests: a credential, or a failed test.
-priv fn issued(b: Toolbox, thread: str, now: i64) -> Access needs { std.sys.Random } fails { std.NotFound } {
+priv fn issued(b: Toolbox, thread: str, now: i64) -> Access needs { authcrypto.Native, std.sys.Random } fails { std.NotFound } {
     match b.issue(thread, if thread == "b" { "claudeAgent" } else { "codex" }, false, now) { .Some(a) => move a, .None => fail std.NotFound {} }
 }
 
 test "a credential stands for one thread until its process ends" {
-    provide { std.sys.Random.Live } {
+    provide { authcrypto.Native, std.sys.Random.Live } {
         let b = Toolbox.new()
         defer Toolbox.release(move b)
+        assert credential_hash("example") == .Some("50d858e0985ecc7f60418aaf0cc5ab587f42c2570a884095a9e8ccacd0f6545c")
         assert b.issue("a", "codex", false, 0) is .None
         b.listen(4000)
         let first = issued(b, "a", 0)?
         let other = issued(b, "b", 0)?
         assert first.url == "http://127.0.0.1:4000/mcp" && first.token.len() == 43 && first.token != other.token
         assert b.caller(first.token, 1) == .Some(Caller { thread: "a", instance: "codex" }) && b.caller(other.token, 1) == .Some(Caller { thread: "b", instance: "claudeAgent" })
-        assert b.caller("", 1) is .None && b.caller("${first.token}x", 1) is .None && b.caller(hash_of(first.token), 1) is .None
+        let .Some(hashed) = credential_hash(first.token) else { assert false; return }
+        assert b.caller("", 1) is .None && b.caller("${first.token}x", 1) is .None && b.caller(hashed, 1) is .None
         // The thread's next process gets a new one, and the old one ends.
         let second = issued(b, "a", 2)?
         assert b.caller(first.token, 3) is .None && b.caller(second.token, 3).is_some() && b.caller(other.token, 3).is_some()
@@ -217,7 +228,7 @@ test "a credential stands for one thread until its process ends" {
 }
 
 test "an idle credential wakes with a turn only" {
-    provide { std.sys.Random.Live } {
+    provide { authcrypto.Native, std.sys.Random.Live } {
         let b = Toolbox.new()
         defer Toolbox.release(move b)
         b.listen(1)
@@ -232,25 +243,27 @@ test "an idle credential wakes with a turn only" {
 }
 
 test "sessions and calls belong to their credential" {
-    provide { std.sys.Random.Live } {
+    provide { authcrypto.Native, std.sys.Random.Live } {
         let b = Toolbox.new()
         defer Toolbox.release(move b)
         b.listen(1)
         let a = issued(b, "a", 0)?
         let c = issued(b, "c", 0)?
-        open_session(b, a.token, "s")
-        assert knows_session(b, a.token, "s") && !knows_session(b, c.token, "s")
-        close_session(b, c.token, "s")
-        assert knows_session(b, a.token, "s")
-        for i in 0..SESSIONS { open_session(b, a.token, "more $i") }
-        assert !knows_session(b, a.token, "s") && knows_session(b, a.token, "more 0")
-        let mine = begin_call(b, a.token, "1")
-        let theirs = begin_call(b, c.token, "1")
-        cancel_call(b, a.token, "1")
+        let .Some(ka) = b.checked(a.token, 1) else { assert false; return }
+        let .Some(kc) = b.checked(c.token, 1) else { assert false; return }
+        open_session(b, ka, "s")
+        assert knows_session(b, ka, "s") && !knows_session(b, kc, "s")
+        close_session(b, kc, "s")
+        assert knows_session(b, ka, "s")
+        for i in 0..SESSIONS { open_session(b, ka, "more $i") }
+        assert !knows_session(b, ka, "s") && knows_session(b, ka, "more 0")
+        let mine = begin_call(b, ka, "1")
+        let theirs = begin_call(b, kc, "1")
+        cancel_call(b, ka, "1")
         assert !b.is_wanted(mine) && b.is_wanted(theirs)
         b.end_call(mine)
         b.revoke("c")
-        assert !b.is_wanted(theirs) && !knows_session(b, c.token, "s")
+        assert !b.is_wanted(theirs) && !knows_session(b, kc, "s")
         for _ in 0..WAITERS - OWN_WAITERS { assert b.start_waiting(true) }
         assert !b.start_waiting(true)
         for _ in 0..OWN_WAITERS { assert b.start_waiting() }

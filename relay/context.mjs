@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { verifyFleet } from "./fleet.mjs";
 
 const mode = process.argv[2] ?? "source";
 if (!["source", "prebuilt"].includes(mode)) throw new Error("Usage: node relay/context.mjs [source|prebuilt]");
@@ -22,9 +23,9 @@ const rules = fs.readFileSync(checked(filter), "utf8").split(/\r?\n/).map((s) =>
 if (rules.shift() !== "**" || !rules.length || rules.some((s) => !s.startsWith("!") || s.includes("..") || s.includes("\\"))) {
   throw new Error("Expected an explicit Docker context allowlist");
 }
-// Source input is restricted further to files known to Git. Only the two generated prebuilt
+// Source input is restricted further to files known to Git. Only the four generated prebuilt
 // files are allowed outside the index. Hidden directories, symbolic links and hard links are excluded.
-const generated = mode === "prebuilt" ? ["relay/dist/t3-relay", "relay/dist/t3-relay.sha256"] : [];
+const generated = mode === "prebuilt" ? ["relay/dist/t3-relay", "relay/dist/t3-relay.sha256", "relay/dist/fleet.bundle", "relay/dist/fleet.bundle.sha256"] : [];
 const tracked = execFileSync("git", ["ls-files", "-z"], { cwd: root, encoding: "utf8" }).split("\0");
 const files = [dockerfile, filter, ...new Set([...tracked, ...generated].filter((f) =>
   f && !f.split("/").some((part) => part.startsWith(".")) && rules.some((s) => path.matchesGlob(f, s.slice(1)))))];
@@ -42,6 +43,10 @@ try {
     const manifest = fs.readFileSync(path.join(target, generated[1]), "utf8");
     if (file.length < 64 || file.subarray(0, 6).toString("hex") !== "7f454c460201" || file.readUInt16LE(18) !== 62 ||
         manifest !== digest + "  t3-relay\n") throw new Error("Build the Linux x64 relay with relay/build.sh image first");
+    const bundle = fs.readFileSync(path.join(target, generated[2]));
+    const expected = createHash("sha256").update(bundle).digest("hex") + "  fleet.bundle\n";
+    if (fs.readFileSync(path.join(target, generated[3]), "utf8") !== expected) throw new Error("Invalid fleet checksum");
+    verifyFleet(bundle);
   }
   console.log(target);
 } catch (error) {

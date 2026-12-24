@@ -1,6 +1,6 @@
 // Exercise a local signed OpenID provider and a fresh hub. No real account or connection.
 import path from "node:path";
-import { Browser, check, Device, finish, nonce, press, relay, root, signIn, signInService, start, stop, until } from "./stand.mjs";
+import { Browser, check, Device, finish, nonce, press, relay, request, root, signIn, signInService, start, stop, until } from "./stand.mjs";
 
 const program = path.resolve(process.argv[2]);
 const service = await signInService();
@@ -48,6 +48,31 @@ for (const [field, value] of [["state", "bad"], ["iss", "https://example.com"], 
   const calls = service.tokens;
   check("bad " + field + " consumes login without a token request", (await b.open(back.href)).status === 403 && (await b.open(old)).status === 403 && service.tokens === calls);
 }
+for (const [label, suffix] of [
+  ["duplicate state", "state=other"], ["encoded duplicate state", "%73tate=other"],
+  ["duplicate code", "code=unused"], ["encoded duplicate code", "c%6Fde="],
+  ["duplicate issuer", "iss=" + encodeURIComponent(service.issuer)], ["encoded duplicate issuer", "%69ss=wrong"],
+  ["repeated error", "error=&err%6fr=access_denied"], ["empty error", "error="],
+  ["another duplicate field", "scope=openid&sc%6fpe=openid"], ["malformed key", "bad%zz=1"], ["malformed value", "scope=%zz"],
+]) {
+  const b = fresh();
+  const back = await startLogin(b);
+  const calls = service.tokens;
+  const rejected = await b.open(back.href + "&" + suffix, { follow: false });
+  check(label + " consumes login without a token request", rejected.status === 403 &&
+    (await b.open(back.href)).status === 403 && service.tokens === calls && !b.jar.get(r.domain)?.has("__Host-homeport"));
+}
+const encoded = fresh();
+const encodedBack = await startLogin(encoded);
+check("a single encoded parameter name retains its meaning", (await encoded.open(encodedBack.href.replace("state=", "%73tate="))).status === 200);
+const native = new Device(r, "Desktop");
+const ask = native.opens();
+check("a native request cannot supply a second encoded state",
+  (await fresh().open(ask + "&%73tate=other")).status === 400);
+const duplicateGrant = await request(r.port, { method: "POST", host: r.domain, path: "/-relay/app/token",
+  headers: { "content-type": "application/x-www-form-urlencoded" }, body: "grant_type=authorization_code&%67rant_type=other" });
+check("token requests reject a repeated grant type before redemption",
+  duplicateGrant.status === 400 && JSON.parse(duplicateGrant.body).error === "invalid_request");
 const original = fresh();
 const initial = await startLogin(original);
 check("a different browser cannot finish the login", (await fresh().open(initial.href)).status === 403 && (await original.open(initial.href)).status === 200);

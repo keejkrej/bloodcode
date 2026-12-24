@@ -81,6 +81,8 @@ The calling thread can lower the effective grant on every call (`T3-Mode-Limit`)
 the tool and requested action against that grant. Below full access, `linkOrigin` marks the new thread
 and its descendants, including when a limited caller uses a full-access link. Marked agents stay in
 their project, cannot change the owner's threads or settings, and cannot use this machine's other links.
+When a linked launch omits its mode, the project default applies up to the caller's limit. An absent
+or unrecognized default requires approval even on a full-access link.
 The owner may pair an app or request a new link code through a full-access link. Neither operation
 is an agent tool.
 
@@ -101,7 +103,8 @@ must match the chosen environment ID and must not point back to this machine.
 
 - A call fails with a sentence that names the machine. Nothing is queued for later.
 - A key that was revoked or has run out is refused with 401. The link then counts as expired until the
-  user links again.
+  user links again. A late refusal for an older key cannot expire its replacement. A stream checks its
+  grant again before writing queued data, including its final message.
 - When the machine that is called cannot check the key, because its disk is full or its database busy, ours
   answers 503. A caller takes that for a machine that is away and asks again. The official server answers
   401 there too, and work given to it then ends as failed.
@@ -123,6 +126,11 @@ with `t3_attachment_prepare_upload` and calls `t3_thread_import` there, which on
 conversation goes along (at most 2,000 messages and 4 MB of text). The thread's mode is lowered to the
 link's access. What is asked and how far it got is stored before each step, so a restart goes on from
 there and the same thread is never made twice.
+
+The receiver rechecks the grant while waiting, after unpacking and when storing the thread. If the
+sender loses the acknowledgement and the user links again, an authorized read of the exact destination
+thread in the expected project can confirm its arrival. The new session does not take ownership or
+repeat the first turn.
 
 The receiver limits the bundle to 50 MiB and checks the snapshot before creating a worktree.
 Its files may total at most 256 MiB across 100,000 paths, counting every copy of a shared blob.
@@ -237,8 +245,9 @@ app talking to our server about links.
 ## Running the checks
 
 For offline checks, point `BLOODCODE` to an isolated build and run each check separately from
-`server/src/tools/check`. The two-machine checks also use the next port. The local pull-request
-fixture uses a stand-in forge and a local repository.
+`server/src/tools/check`. The two-machine checks also use the next port. The HTTPS check uses four
+more ports and needs OpenSSL. Its loopback proxy uses TLS 1.2 on macOS for system curl compatibility.
+The handoff and pull-request fixtures use local Git repositories.
 
 ```
 node work.mjs "$BLOODCODE" 4441
@@ -246,6 +255,8 @@ node permissions.mjs "$BLOODCODE" 4691
 node errands.mjs "$BLOODCODE" 4621 --local
 node sent.mjs "$BLOODCODE" 4661
 node faults.mjs "$BLOODCODE" 4671
+node handoff.mjs "$BLOODCODE" 4698
+node https.mjs "$BLOODCODE" 4681
 node local-pulls.mjs "$BLOODCODE" 4481
 ```
 

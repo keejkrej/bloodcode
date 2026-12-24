@@ -1,0 +1,132 @@
+/// The host keeps the original files. The client keeps their handles, any successful uploads,
+/// and the complete submission until the server accepts it or the user discards it.
+namespace t3desktop.client
+
+struct Unsent { message: Message, why: str, birth: Option<Birth> = .None }
+
+fn Unsent.id(u: Unsent) -> str { "${u.message.attempt}/unsent" }
+fn Unsent.shown_on(u: Unsent) -> str { if u.birth is .Some(b) { b.from.clone() } else { u.message.thread_id.clone() } }
+
+/// A lost acknowledgement must never offer a second copy of a message already on screen.
+fn Open.received_message(o: Open, m: Message) -> bool {
+    o.id == m.thread_id && (o.said.find_index(|x| x.id == m.message_id) is .Some(_) || o.rows.find_index(|r| r.message_id == m.message_id) is .Some(_))
+}
+
+fn Message.preview(m: Message) -> t3desktop.model.Entry {
+    let names = m.files.map(|f| f.name.clone())
+    let pictures = m.files.map(|f| if f.mime.starts_with("image/") { "file:${f.path}" } else { "" })
+    t3desktop.model.Entry {
+        id: m.message_id.clone(), run_id: m.run_id.clone(), at_ms: m.at_ms
+        body: .User { text: m.text.clone(), attachments: names, pictures: shown_pictures(pictures) }
+    }
+}
+
+fn Message.destination(m: Message) -> str {
+    let c = std.json.Cursor.new(std.bytes.of_str(m.selection))
+    let provider = (try text(c, "instanceId")).ok() ?? ""
+    let model = (try text(c, "model")).ok() ?? ""
+    if model == "" { "Thread default" } else if provider == "" { model } else { "$provider · $model" }
+}
+
+fn Unsent.show(u: Unsent, mut entries: Vec<t3desktop.model.Entry>) {
+    entries.push(u.message.preview())
+    let label = if u.birth is .Some(_) { "Side chat · ${u.message.destination()}" } else { u.message.destination() }
+    entries.push(t3desktop.model.Entry { id: u.id(), body: .Notice { text: u.why.clone(), error: true }, retry_with: .Some(label) })
+}
+
+fn Store.enqueue(mut s: Store, move m: Message, move birth: Option<Birth>) {
+    if m.files.find_index(|f| f.size == 0) is .Some(i) {
+        let why = "Not sent. ${m.files[i].name} cannot be attached."
+        s.error = .Some(why.clone())
+        s.outbox.push(move m)
+        s.keep_message(s.outbox.len() - 1, why, move birth)
+        return
+    }
+    if birth is .Some(b) { s.births.push(b.clone()) }
+    if m.mode is .Queue {
+        let files = m.files.map(|f| f.name.clone())
+        s.begin(m.key, m.thread_id, .Queued(t3desktop.model.Queued { id: m.message_id.clone(), text: m.text.clone(), files, busy: true }))
+    } else { s.begin(m.key, m.thread_id, .Message(m.preview())) }
+    s.outbox.push(move m)
+}
+
+fn Store.keep_message(mut s: Store, i: u64, why: str, move birth: Option<Birth>) {
+    let m = s.outbox.remove(i) ?? return
+    s.revert(m.key)
+    if s.draft(m.thread_id) is .Some(d) { s.drafts[d].launching = false; s.drafts[d].thread.status = .Idle }
+    if s.open is .Some(o) && o.received_message(m) { return }
+    s.unsent.push(Unsent { message: move m, why: why.clone(), birth: move birth })
+}
+
+fn Store.unconfirmed(mut s: Store, key: str, why: str) {
+    let reason = "Delivery was not confirmed. Check the conversation before retrying. $why"
+    if s.births.find_index(|b| b.key == key) is .Some(i) {
+        let b = s.births.remove(i) ?? return
+        let at = s.outbox.find_index(|m| m.thread_id == b.opens) ?? return
+        s.keep_message(at, reason, .Some(b))
+    } else if s.outbox.find_index(|m| m.key == key) is .Some(i) { s.keep_message(i, reason, .None) }
+}
+
+/// Stop covers everything this thread submitted before the press, including files that are still
+/// being uploaded. An already dispatched command waits for its answer but must not replay on loss.
+fn Store.stop_local(mut s: Store, thread_id: str) {
+    let i: u64 = 0
+    while i < s.outbox.len() {
+        if s.outbox[i].thread_id != thread_id { i += 1; continue }
+        if s.outbox[i].dispatched {
+            if !s.outbox[i].sent { s.keep_message(i, "Delivery was not confirmed. Check the conversation before retrying.", .None); continue }
+            s.outbox[i].stopped = true
+            i += 1
+            continue
+        }
+        s.keep_message(i, "Stopped before sending.", .None)
+    }
+}
+
+fn Store.retry_message(mut s: Store, thread_id: str, id: str, discard: bool) -> Vec<Out> needs { std.sys.Random } {
+    let .Some(o) = s.open else { return [] }
+    if o.id != thread_id { return [] }
+    let at = s.unsent.find_index(|u| u.id() == id && u.shown_on() == thread_id) ?? return []
+    let m = s.unsent[at].message.clone()
+    if discard || o.received_message(m) { let _ = try s.unsent.remove(at); return [] }
+    if o.stale || find(s.archived, thread_id) is .Some(_) || s.outbox.find_index(|x| x.key == m.key || x.message_id == m.message_id) is .Some(_) { return [] }
+    for i in 0..m.files.len() {
+        if m.files[i].id != "" { continue }
+        let f = m.files[i]
+        let at = s.known.find_index(|k| k.path == f.path && k.size > 0) ?? { s.error = .Some("Not sent. ${f.name} is unavailable."); return [] }
+        if f.size != 0 && s.known[at].size != f.size { s.error = .Some("Not sent. ${f.name} changed size. Attach it to a new message."); return [] }
+        if f.size == 0 { m.files[i] = s.known[at].clone() }
+    }
+    if m.launch is .Some(_) {
+        let d = s.draft(m.thread_id) ?? { s.error = .Some("This thread has already started. Check its messages before sending again."); return [] }
+        if s.drafts[d].launching { s.error = .Some("This thread is still starting."); return [] }
+        s.drafts[d].launching = true
+        s.drafts[d].thread.status = .Queued
+    }
+    // A rejected command has a negative receipt and needs a fresh id. An uncertain command must
+    // keep its id for server deduplication. The message id is stable across both kinds of retry.
+    let kept = s.unsent.remove(at) ?? return []
+    let birth: Option<Birth> = .None
+    if kept.birth is .Some(b) {
+        let next = b.clone()
+        if !b.sent {
+            next.key = new_id()
+            next.payload = b.payload.replace(quoted(b.key), quoted(next.key))
+        }
+        next.sent = false
+        birth = .Some(move next)
+    }
+    m.attempt = new_id()
+    if !m.dispatched { m.key = m.attempt.clone() }
+    m.sent = false
+    m.stopped = false
+    s.enqueue(move m, move birth)
+    s.flush()
+}
+
+/// Upload keys identify the attempt and are deliberately separate from message command ids.
+fn Store.upload_failed(mut s: Store, attempt: str, why: str) {
+    let i = s.outbox.find_index(|m| m.attempt == attempt) ?? return
+    s.error = .Some("Send failed. $why")
+    s.keep_message(i, "Not sent. $why", .None)
+}

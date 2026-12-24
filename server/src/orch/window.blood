@@ -78,15 +78,20 @@ FROM latest_owner AS owner
 
 fn distinct(column: str) -> str { "json_group_array(DISTINCT $column) FILTER (WHERE $column IS NOT NULL)" }
 
-fn cohort_of(db: sqlite.Db, thread_id: str, item_ids: Vec<str>) -> Cohort needs { sqlite.Raw } fails { ReadError } {
-    let ids = J.Arr(item_ids.map({ id => J.Str(id.clone()) })).text()
-    let fields: Vec<str> = ["run_id", "node_id", "provider_thread_id", "provider_turn_id", "message", "plan", "checkpoint", "handoff"]
+fn cohort_of(db: sqlite.Db, thread_id: str, items: Vec<Item>) -> Cohort needs { sqlite.Raw } fails { ReadError } {
+    // Headers already name the messages. Only inspect the JSON of the other
+    // three kinds of card that carry references, skipping large tool outputs.
+    let ids = id_list(items.map({ i => i.id.clone() }))
+    let messages: Map<str, bool> = Map.new()
+    for i in items { if i.message_id != "" { messages.insert(i.message_id.clone(), true) } }
+    let fields: Vec<str> = ["run_id", "node_id", "provider_thread_id", "provider_turn_id", "plan", "checkpoint", "handoff"]
     let columns = std.text.join(fields.map({ c => distinct(c) }), ", ")
     let sql = """
         SELECT $columns FROM (
           SELECT item.run_id, item.node_id, item.provider_thread_id, item.provider_turn_id,
-            json_extract(item.payload_json, '$$.messageId') AS message, json_extract(item.payload_json, '$$.planId') AS plan,
-            json_extract(item.payload_json, '$$.checkpointId') AS checkpoint, json_extract(item.payload_json, '$$.contextHandoffId') AS handoff
+            CASE WHEN item.type IN ('proposed_plan','todo_list') THEN json_extract(item.payload_json, '$$.planId') END AS plan,
+            CASE WHEN item.type = 'checkpoint' THEN json_extract(item.payload_json, '$$.checkpointId') END AS checkpoint,
+            CASE WHEN item.type = 'handoff' THEN json_extract(item.payload_json, '$$.contextHandoffId') END AS handoff
           FROM json_each(?2) AS wanted
           CROSS JOIN orchestration_v2_projection_turn_items AS item ON item.turn_item_id = wanted.value
           WHERE item.thread_id = ?1)
@@ -96,7 +101,7 @@ fn cohort_of(db: sqlite.Db, thread_id: str, item_ids: Vec<str>) -> Cohort needs 
     let nodes = rows(db, NODES, [.Text(thread_id.clone()), .Text(named[1].clone()), .Text(named[0].clone())])?[0][0].text()
     let out = Cohort {
         runs: named[0].clone(), nodes, provider_threads: named[2].clone(), provider_turns: named[3].clone(),
-        messages: named[4].clone(), plans: named[5].clone(), checkpoints: named[6].clone(), handoffs: named[7].clone(),
+        messages: id_list(messages.keys()), plans: named[4].clone(), checkpoints: named[5].clone(), handoffs: named[6].clone(),
     }
     let todo = rows(db, TODO, [.Text(thread_id.clone())])?
     if todo.get_view(0) is .Some(t) {
@@ -192,6 +197,36 @@ pub fn kept_rows(db: sqlite.Db, thread_id: str, window: Option<Cohort>, name: st
         for n in named { params.push(.Text(n.clone())) }
     }
     rows(db, sql.replace("KEPT", "($condition)"), params)?
+}
+
+/// Keep the same fields and mark shortened text just as the task card does.
+fn agent_preview(key: str) -> str {
+    let field = "json_extract(a.payload_json, '$$.$key')"
+    "'$$.$key', CASE WHEN length($field) > chars THEN substr($field, 1, chars) || ?4 ELSE $field END"
+}
+
+/// Keep every task still at work and just the finished ones whose cards are
+/// in this window. A result can be megabytes. Divide the allowance across
+/// these tasks before reading bodies, leaving up to four bytes per character
+/// for each of the three text fields. Links and control fields stay intact.
+fn window_subagents(db: sqlite.Db, thread_id: str, items: Vec<Row>) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let ids = J.Arr(card_agents(thread_id, items)).text()
+    let details: Vec<str> = ["prompt", "progress", "result"]
+    let fields = std.text.join(details.map({ k => agent_preview(k) }), ", ")
+    let sql = """
+        WITH tasks AS MATERIALIZED (
+          SELECT subagent_id FROM orchestration_v2_projection_subagents
+          WHERE thread_id = ?1 AND (status IN ('pending','starting','running','waiting','idle')
+            OR completion_delivery_state IN ('pending','claimed') OR subagent_id IN (SELECT value FROM json_each(?2)))
+        ), allowance AS (
+          SELECT ?3 / max(count(*), 1) AS bytes, ?3 / (12 * max(count(*), 1)) AS chars FROM tasks
+        )
+        SELECT CASE WHEN octet_length(a.payload_json) <= bytes THEN a.payload_json
+          ELSE json_replace(a.payload_json, $fields) END
+        FROM allowance CROSS JOIN tasks CROSS JOIN orchestration_v2_projection_subagents AS a ON a.subagent_id = tasks.subagent_id
+        ORDER BY COALESCE(a.started_at, ''), a.subagent_id ASC
+        """
+    rows(db, sql, [.Text(thread_id.clone()), .Text(ids), .Int(OPEN_BYTES / 4), .Text(TRUNCATED)])?.map({ r => J.Raw(r[0].text()) })
 }
 
 /// Nodes of finished steps, which are dropped from storage because their item says the same.
