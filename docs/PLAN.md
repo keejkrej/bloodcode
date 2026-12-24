@@ -32,7 +32,6 @@ against the other side's assumptions.
 | B1 | `proofKeyThumbprint` on client sessions and the `environmentConnectHttp.ts` split; the `setProjectMcpServer` patch and the policy keys `mcpGateway` and `remote`; invalid provider instances are skipped and kept instead of the settings file being rejected |
 | B2 | Cleanup for `deleteOldToolCalls`, `continuation` with `resumeRunId`, `thread.background-work.settle`, `approvalBatch`, restart notes that name their run; calling `Git.restore_worktree` and `Git.forget_worktree` when a thread's worktree is gone |
 | B4 | `eager` MCP servers, the CommandRelay and StdioMcp changes, `childNeedsStop` without rolled-back runs, the workflow trigger query |
-| F2 | `fileLinkOpenTarget`, desktop `copyFile` and `closeDevTools`, the browser recording event |
 
 Strike a line when it is done. Do not claim a capability before the server does what it promises.
 

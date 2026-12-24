@@ -20,9 +20,13 @@ pub struct Link {
     pub approve: bool = false
 }
 
-/// A device that waits, or one that may come in once.
+/// A device that waits, or one that may come in once. `number` is what people compare, `ticket` what
+/// nobody can guess.
 @derive(std.Json)
-struct Guest { label: str, until_ms: i64 }
+struct Guest { number: str, ticket: str, label: str, until_ms: i64 }
+
+/// More than this many waiting devices push out the oldest.
+const MAX_WAITING: u64 = 20
 
 /// How long someone at the machine has, and how long an allowed device has.
 const GUEST_MS: i64 = 600_000
@@ -33,30 +37,37 @@ pub struct State { pub pid: u64, pub state: str, pub since_ms: i64, pub origin: 
 
 pub struct Home { pub dir: str }
 
+/// `std.path`'s own functions read every path as POSIX does, so these stand in for them.
+fn join(dir: str, child: str) -> str { std.path.normalize_in(std.path.host_flavor(), std.path.join_in(std.path.host_flavor(), dir, child)) }
+fn above(path: str) -> Option<str> { (try std.path.parent_in(std.path.host_flavor(), path)).ok() }
+fn name_of(path: str) -> str { std.path.file_name_in(std.path.host_flavor(), path) ?? "" }
+
 /// The user's own folder, which Windows names differently.
 fn user_folder() -> str needs { std.sys.Env } { std.sys.Env.var(if std.os.target() is .Windows { "USERPROFILE" } else { "HOME" }) ?? "." }
 
 pub fn open_home(flag: str) -> Home needs { std.sys.Env } {
     let given = if flag != "" { flag.clone() } else { std.sys.Env.var("T3_RELAY_HOME") ?? "" }
-    Home { dir: if given != "" { given } else { std.path.join(user_folder(), ".t3-relay") } }
+    Home { dir: if given != "" { given } else { join(user_folder(), ".t3-relay") } }
 }
 
-fn Home.link_file(h: Home) -> str { std.path.join(h.dir, "link.json") }
-fn Home.state_file(h: Home) -> str { std.path.join(h.dir, "state.json") }
+fn Home.link_file(h: Home) -> str { join(h.dir, "link.json") }
+fn Home.state_file(h: Home) -> str { join(h.dir, "state.json") }
 /// Locked by the connector for as long as it runs. The system lets go of it however that ends.
-fn Home.lock_file(h: Home) -> str { std.path.join(h.dir, "running.lock") }
-fn Home.waiting_file(h: Home) -> str { std.path.join(h.dir, "waiting.json") }
-fn Home.allowed_file(h: Home) -> str { std.path.join(h.dir, "allowed.json") }
+fn Home.lock_file(h: Home) -> str { join(h.dir, "running.lock") }
+fn Home.waiting_file(h: Home) -> str { join(h.dir, "waiting.json") }
+fn Home.allowed_file(h: Home) -> str { join(h.dir, "allowed.json") }
 /// The service's own copy of the program, and what it says.
-pub fn Home.program(h: Home) -> str { std.path.join(h.dir, if std.os.target() is .Windows { "t3-relay.exe" } else { "t3-relay" }) }
-pub fn Home.log_file(h: Home) -> str { std.path.join(h.dir, "log.txt") }
+pub fn Home.program(h: Home) -> str { join(h.dir, if std.os.target() is .Windows { "t3-relay.exe" } else { "t3-relay" }) }
+pub fn Home.log_file(h: Home) -> str { join(h.dir, "log.txt") }
 
 /// Replaces a file that only this user may read.
-fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+fn write_private(path: str, text: str) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } { write_private_bytes(path, std.bytes.of_str(text))? }
+
+fn write_private_bytes(path: str, bytes: [u8]) needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
     let temp = "$path.${relay.random_hex(8)}.tmp"
     try {
         let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(temp), .CreateNew, 0o600)?
-        let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, std.bytes.of_str(text))?; std.sys.Fs.sync(fd, .Ordered)? }
+        let wrote: Result<(), std.sys.IoError> = try { std.sys.Fs.write_all(fd, bytes)?; std.sys.Fs.sync(fd, .Ordered)? }
         std.sys.Fs.close(move fd)?
         wrote?
         std.sys.Fs.rename(temp, path)?
@@ -108,29 +119,58 @@ pub fn Home.state(h: Home) -> Option<State> needs { std.sys.Fs } {
     (try std.json.decode<State>(text)).ok()
 }
 
-fn read_guest(path: str, now: i64) -> Option<Guest> needs { std.sys.Fs } {
-    let text: str = std.sys.Fs.read_text(path) ?? return .None
-    let g = std.json.decode<Guest>(text) ?? return .None
-    if g.until_ms > now && g.until_ms <= now + GUEST_MS { .Some(g) } else { .None }
+/// The devices in one of the two files whose time is not over.
+fn read_guests(path: str, now: i64) -> Vec<Guest> needs { std.sys.Fs } {
+    let text: str = std.sys.Fs.read_text(path) ?? return []
+    let all: Vec<Guest> = std.json.decode<Vec<Guest>>(text) ?? return []
+    all.filter { g => g.until_ms > now && g.until_ms <= now + GUEST_MS }
 }
 
-/// Whether a new device may come in. When this machine asks first, that takes an earlier
-/// `allow_waiting` for this very name, which counts once.
-pub fn Home.may_enter(h: Home, label: str, now: i64) -> bool needs { std.sys.Fs, std.sys.Random } {
-    let l = h.link() ?? return false
-    if !l.approve { return true }
-    let allowed = match read_guest(h.allowed_file(), now) { .Some(g) => g.label == label, .None => false }
-    if allowed && (try std.sys.Fs.remove(h.allowed_file())) is .Ok(_) { return true }
-    let _ = try write_private(h.waiting_file(), std.json.encode<Guest>(Guest { label: label.clone(), until_ms: now + GUEST_MS }))
-    false
+fn save_guests(path: str, all: Vec<Guest>) -> bool needs { std.sys.Fs, std.sys.Random } {
+    let saved: Result<(), std.sys.IoError> = try write_private(path, std.json.encode<Vec<Guest>>(all))
+    saved is .Ok(_)
 }
 
-/// Lets the waiting device in when it asks again, and says which one that is.
-pub fn Home.allow_waiting(h: Home, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
-    let g = read_guest(h.waiting_file(), now) ?? return .None
-    let saved: Result<(), std.sys.IoError> = try write_private(h.allowed_file(), std.json.encode<Guest>(Guest { label: g.label.clone(), until_ms: now + GUEST_MS }))
-    let _ = try std.sys.Fs.remove(h.waiting_file())
-    if saved is .Ok(_) { .Some(g.label) } else { .None }
+/// Four digits that no other waiting device has.
+fn new_number(taken: Vec<Guest>) -> str needs { std.sys.Random } {
+    while true {
+        let b = relay.key_of(relay.random_hex(32)) ?? [0; 32]
+        let n = "${1000 + (b[0].to_u64() * 65_536 + b[1].to_u64() * 256 + b[2].to_u64()) % 9000}"
+        if taken.find_index(|g| g.number == n) is .None { return n }
+    }
+    ""
+}
+
+/// Whether a new device may come in: nothing if it may, or what it has to wait for. When this machine
+/// asks first, only the very question that someone here allowed gets in, and once.
+pub fn Home.must_wait(h: Home, label: str, ticket: str, now: i64) -> Option<relay.Wait> needs { std.sys.Fs, std.sys.Random } {
+    let l = h.link() ?? return .Some(relay.Wait { number: "", ticket: "" })
+    if !l.approve { return .None }
+    let allowed = read_guests(h.allowed_file(), now)
+    if !ticket.is_empty() && allowed.find_index(|g| g.ticket == ticket && g.label == label) is .Some(i) {
+        let _ = allowed.try_remove(i)
+        // One that cannot be crossed off could come in again.
+        if save_guests(h.allowed_file(), allowed) { return .None }
+    }
+    let waiting = read_guests(h.waiting_file(), now)
+    if !ticket.is_empty() && waiting.find_index(|g| g.ticket == ticket && g.label == label) is .Some(i) { return .Some(relay.Wait { number: waiting[i].number.clone(), ticket: ticket.clone() }) }
+    if waiting.len() >= MAX_WAITING { let _ = waiting.try_remove(0) }
+    let g = Guest { number: new_number(waiting), ticket: relay.random_hex(16), label: label.clone(), until_ms: now + GUEST_MS }
+    let wait = relay.Wait { number: g.number.clone(), ticket: g.ticket.clone() }
+    waiting.push(g)
+    let _ = save_guests(h.waiting_file(), waiting)
+    .Some(wait)
+}
+
+pub fn Home.waiting(h: Home, now: i64) -> u64 needs { std.sys.Fs } { read_guests(h.waiting_file(), now).len() }
+
+/// Lets the waiting device with this number in when it asks again, and says what it calls itself.
+pub fn Home.allow(h: Home, number: str, now: i64) -> Option<str> needs { std.sys.Fs, std.sys.Random } {
+    let waiting = read_guests(h.waiting_file(), now)
+    let g = waiting[waiting.find_index(|g| g.number == number) ?? return .None].clone()
+    let allowed = read_guests(h.allowed_file(), now).filter { x => x.ticket != g.ticket }
+    allowed.push(Guest { number: g.number.clone(), ticket: g.ticket.clone(), label: g.label.clone(), until_ms: now + GUEST_MS })
+    if save_guests(h.allowed_file(), allowed) { .Some(g.label) } else { .None }
 }
 
 /// Removes everything the connector ever wrote.
@@ -150,7 +190,7 @@ test "a connector runs only while it holds its home, whatever an old note says" 
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close_quiet(move dir)
-        let h = Home { dir: std.path.join(dir.path(), "home") }
+        let h = Home { dir: join(dir.path(), "home") }
         // This very process lives, but it is no connector.
         std.sys.Fs.create_dir_mode(h.dir, 0o700)?
         h.tell("online", "https://a.example.com", 1)
@@ -165,5 +205,26 @@ test "a connector runs only while it holds its home, whatever an old note says" 
         assert h.state() is .None
         h.forget()
         assert !std.sys.Fs.exists(h.dir)?
+    }
+}
+
+test "what was allowed for one device lets no other in" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let h = Home { dir: join(dir.path(), "home") }
+        h.save(Link { relay: "https://c", relay_key: "", seed: "", approve: true })?
+        let nobody = relay.Wait { number: "", ticket: "" }
+        let mine = h.must_wait("Chrome on Mac", "", 1000) ?? nobody
+        let other = h.must_wait("Chrome on Mac", "", 1000) ?? nobody
+        assert mine.number.len() == 4 && mine.number != other.number && mine.ticket != other.ticket && h.waiting(1000) == 2
+        assert h.allow("0000", 1000) is .None && h.allow(mine.number, 1000) == .Some("Chrome on Mac")
+        // The same name, no ticket, another's ticket: all still wait.
+        assert h.must_wait("Chrome on Mac", "", 2000) is .Some(_)
+        assert (h.must_wait("Chrome on Mac", other.ticket, 2000) ?? nobody) == other
+        assert h.must_wait("Safari", mine.ticket, 2000) is .Some(_)
+        assert h.must_wait("Chrome on Mac", mine.ticket, 2000) is .None
+        assert h.must_wait("Chrome on Mac", mine.ticket, 2000) is .Some(_)
+        assert h.allow(other.number, 1000 + GUEST_MS) is .None
     }
 }
