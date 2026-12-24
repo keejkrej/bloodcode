@@ -31,7 +31,7 @@ export default async (t) => {
   const add = async (link) => { await press("Add environment", "button"); await press("backend.example.com"); await type(link); await key("Enter") }
   const online = (name) => wait(new RegExp(`^${name}, Online`), { ms: 15000 })
   const palette = async (what) => { await key("k", 4); await sleep(250); await type(what); await sleep(250); await key("Enter"); await sleep(300) }
-  const remove = async (name) => { await press(new RegExp(`^${name}, `)); await press(`More actions for ${name}`, "button"); await press(/^Remove from this device/); await press("Remove", "button"); await sleep(600) }
+  const remove = async (name) => { await press(new RegExp(`^${name}, (Online|Offline)`)); await press(`More actions for ${name}`, "button"); await press(/^Remove from this device/); await press("Remove", "button"); await sleep(600) }
   const store = (base, name) => t.js(`(async () => {
     const db = await new Promise((ok) => { const r = indexedDB.open(${JSON.stringify(base)}, 1); r.onupgradeneeded = () => r.result.createObjectStore(${JSON.stringify(name)}); r.onsuccess = () => ok(r.result) })
     const s = db.transaction(${JSON.stringify(name)}).objectStore(${JSON.stringify(name)}), of = (r) => new Promise((ok) => { r.onsuccess = () => ok(r.result) })
@@ -82,12 +82,12 @@ export default async (t) => {
   say(await reads(/Not connected: message not sent/) && (await seen("Submit message", "button")).length === 0, "and a message to it is not sent, with the reason"); await shot("unsent")
 
   await page.go(t.origin); await wait(/^(Message|New thread)/); await t.words()
-  const row = await wait(new RegExp(title.slice(0, 12).replace(/[^\w ]/g, ".")), { ms: 9000 })
+  const named = new RegExp(title.slice(0, 12).replace(/[^\w ]/g, ".")), row = await wait(named, { ms: 9000 }) && (await seen(named))[0] // The last one is the header's.
   say(row, `loaded again without it, the page still lists its thread (${title})`)
   if (row) { await t.mouse(row.x + row.w / 2, row.y + row.h / 2); await sleep(400) }
   say(await reads(/Two is away\. Only the list of its threads is kept here/, 12000) && (await seen("Message")).length === 0, "which says why its messages are not there, and takes no new one"); await shot("away")
   await environments()
-  say(await wait(/^Two, Offline/, { ms: 9000 }) && await press(/^Two, Offline/) && await reads(/Threads .*ago|Threads as of|Threads just/), "the machine's row says how old the list is"); await shot("old")
+  say(await wait(/^Two, Offline/, { ms: 9000 }) && await press(/^Two, Offline/) && await reads(/as of (just now|.* ago)/), "the machine's row says how old the list is"); await shot("old")
   await more.two.start()
   say(await online("Two") && Object.keys(await lists()).includes(id), "it comes back by itself")
   await remove("Two")
