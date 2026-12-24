@@ -8,7 +8,7 @@ HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-preview
 case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-preview|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "port $PORT is busy" >&2; exit 1; fi
 mkdir -p "$HOME_DIR"; rm -f "$OUT"/page-*.png "$OUT/preview-timeout.png"
-node "$(dirname "$0")/preview_page.mjs" "$PORT" > "$OUT/page.log" 2>&1 & S=$!
+: > "$OUT/page.log"; node "$(dirname "$0")/preview_page.mjs" "$PORT" > "$OUT/page.log" 2>&1 & S=$!
 trap 'kill $S 2>/dev/null || true' EXIT
 i=0; until grep -q ready "$OUT/page.log" || [ $i -ge 40 ]; do sleep 0.1; i=$((i+1)); done
 RC=0
