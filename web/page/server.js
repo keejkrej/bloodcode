@@ -4,11 +4,16 @@
 import { doorTo, renewing } from "./machines.js"
 const NOT_THERE = "The T3 server is not answering."
 
-/** Takes the pairing code out of the address, so it is in no history entry, bookmark or picture. */
+/** Takes the pairing code out of the address, so it is in no history entry, bookmark or picture.
+    With `host`, the link is about another machine: then it is an `offer`, and its code is not this
+    server's. The program asks the user before anything is sent there. */
 export function takeCode() {
-  const code = new URLSearchParams(location.hash.slice(1)).get("token") ?? ""
-  if (code || location.pathname === "/pair") history.replaceState(null, "", "/")
-  return code
+  const link = location.search + location.hash, code = new URLSearchParams(location.hash.slice(1)).get("token") ?? ""
+  const paired = location.pathname === "/pair", host = paired ? new URLSearchParams(location.search).get("host")?.trim() : ""
+  if (code || paired) history.replaceState(null, "", "/")
+  if (!host) return { code, offer: "" }
+  try { if (new URL(host).origin === location.origin) return { code, offer: "" } } catch {}
+  return { code: "", offer: link }
 }
 
 /** "yes" with a session, "no" without one, "gone" when nothing answers. */

@@ -34,13 +34,19 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
 are in `web/steps_family.mjs` and `web/steps_agents.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull
-requests in `web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks in
+requests in `web/steps_pulls.mjs` and `steps_pull_writes.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks in
 `web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). Each run has a home of its own, so all of
 them can run at once on different ports. Steps may export `prepare({ root, home, agent })`,
 which gives the server its folder, environment and settings, and
 `machines({ t3, port, home })`, which starts more machines beside it.
 
 - Pairing by link; the code leaves the address. A reload stays signed in, with the same thread open.
+- A link to another machine, `/pair?host=…&label=…#token=…` (`web/steps_offer.mjs`, ports as for `steps_fleet.mjs`,
+  21 s): the page asks, with the machine's address and the link's name for it. Before the press nothing goes there; Cancel
+  has the focus. The code goes only to that machine's `/oauth/token` and is in no address, history entry, storage or
+  text of the page. What "Add environment" refuses is refused with the same reason. A browser that this
+  server does not know pairs with it first. A code in the query (`?token=`) is not used: it has been sent
+  to this page's server already. When `host` is this page's own server, the link works like its own.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
 - An approval with the exact command (nothing runs before it), and a question with choices.
 - The changes of a turn, a terminal, a dropped picture that reaches the agent.
