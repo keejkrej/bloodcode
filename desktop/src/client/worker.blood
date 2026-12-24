@@ -12,6 +12,8 @@ struct Work {
     wake_rx: std.os.Fd
     /// This machine's slot in the hub.
     n: u64
+    /// A reconnect can reuse the same address, access token and signing key.
+    generation: u64 = 0
     local: bool
     options: Options
     home: str
@@ -196,13 +198,8 @@ fn Work.connect(mut w: Work, origin: str, pairing: Option<str>) -> Trouble
 fn Work.stay(mut w: Work, move socket: Wire)
     needs { authcrypto.Native, Fetch, http.HostLookup, std.sys.TlsRoots, transport.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env, std.tasks.Tasks, Secrets }
 {
+    w.generation += 1
     let target = w.destination(w.using) ?? { socket.close(); return }
-    if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| {
-        let i = h[0].slot(target.slot) ?? return false
-        if !h[0].permits(target, false) { return false }
-        h[0].slots[i].active = .Some(target.clone())
-        true
-    }) { socket.close(); return }
     let registered = try { std.sys.Poll.register(mut w.poller, socket.fd, std.sys.Token { raw: SOCKET }, std.sys.Interest.of(.Readable))?; true } catch { _ => false }
     let fd = socket.fd
     if registered { w.converse(mut socket) }
@@ -384,7 +381,7 @@ fn Work.open_route(mut w: Work, id: str, address: str) -> Wire
 
 fn Work.destination(w: Work, route: str) -> Option<Endpoint> {
     let .Some(c) = w.session else { return .None }
-    .Some(Endpoint { slot: w.n, route: route.clone(), url: w.url.clone(), session: c.clone() })
+    .Some(Endpoint { slot: w.n, generation: w.generation, route: route.clone(), url: w.url.clone(), session: c.clone() })
 }
 
 /// A vault read or greeting can block. Check before sending even a fresh token and
@@ -470,13 +467,20 @@ fn Work.converse(mut w: Work, mut socket: Wire)
                 }
             }
         }
-        if w.link.wrong_machine { return }
+        if !open || w.link.wrong_machine { return }
         w.actions()
+        if w.closing { return }
+        let target = w.destination(w.using) ?? return
+        let online = w.link.online
+        if !std.sync.Shared.with_mutex<Vec<Hub>, bool>(w.hub, |mut h: Vec<Hub>| h[0].dispatchable(target, online)) { return }
         if w.roused() { w.link.doubt(std.sys.Clock.now()) }
         if w.moves() { w.link.act(.Reconnect, std.sys.Clock.now()) }
         if !w.link.tick(std.sys.Clock.now()) { open = false }
-        for frame in w.link.take_frames() { if open && !socket.send(frame) { open = false } }
-        if open && !w.closing {
+        for frame in w.link.take_frames() {
+            // A successful write can block long enough for sign-out or removal.
+            if !open || !target.current(w.hub, online) || !socket.send(frame) { return }
+        }
+        if open && online {
             if std.sys.Clock.now() >= w.renew_ns {
                 let _ = try { w.refresh(w.using.clone())?; true } catch { _ => false }
                 w.renew_ns = w.renew_at()
@@ -579,6 +583,7 @@ fn Work.actions(mut w: Work) needs { std.sys.Net, std.sys.Clock, std.sys.Random,
             _ => w.link.act(action, std.sys.Clock.now())
         }
     }
+    if w.closing { return }
     for pass in move w.link.take_passes() {
         let .Some((job, target)) = std.mem.replace(mut w.pass_for, .None) else { continue }
         let via = w.n
@@ -617,6 +622,7 @@ fn Work.take(mut w: Work) -> Vec<t3desktop.model.Action> needs { std.sys.Clock }
         if pending is .Some((job, _)) && !h[0].job_current(job) { pending = .None }
         (std.mem.replace(mut h[0].slots[i].actions, []), h[0].closing, pending)
     })
+    if closing { w.closing = true; return [] }
     if ask is .Some((job, request)) {
         // A late reply for an older request must never complete the new dialog.
         w.link.cancel(.Peer(.Pass))
@@ -633,7 +639,6 @@ fn Work.take(mut w: Work) -> Vec<t3desktop.model.Action> needs { std.sys.Clock }
             .Unlink(id) => { w.join_for = .Some(job); w.link.part(id, now) }
         }
     }
-    if closing { w.closing = true }
     actions
 }
 
@@ -647,6 +652,7 @@ fn Work.sleep(mut w: Work, ns: u64) needs { std.sys.Poll, std.sys.Net } {
 fn Work.pause(mut w: Work) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Env } {
     loop {
         w.actions()
+        if w.closing { return }
         let _ = w.jobs_came()
         let now = std.sys.Clock.now()
         let _ = w.link.tick(now)

@@ -21,6 +21,7 @@ const origin = "https://" + domain;
 const serverLabel = "Same computer";
 const envFor = (name) => ({
   HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name, { environmentName: serverLabel }),
+  T3CODE_HOME: fs.mkdtempSync(path.join(root, "reference-")), T3CODE_RELAY_URL: "https://localhost:1",
   BLOODCODE_RELAY_CA: ca.pem,
 });
 
@@ -101,18 +102,25 @@ async function localSessions(env) {
 }
 const online = ["signed-in", "count:" + (machines.length + 1), ...machines.flatMap((_, i) => ["on:" + (i + 1), "is:online"]), "machines", "account"];
 const browser = new Browser();
-async function authorize(child) {
+async function authorize(child, checkAmbiguous = false) {
   const url = await until(() => child.said.match(/  page (https:\/\/[^\s]+)/)?.[1], 30000);
   if (!url || new URL(url).origin !== origin) throw new Error("No authorization URL for this relay");
   const { to } = await press(browser, await browser.open(url), { origin });
   const back = new URL(url).searchParams.get("redirect_uri");
   if (!/^http:\/\/127\.0\.0\.1:\d+\/back$/.test(back) || !to.startsWith(back + "?")) throw new Error("Unexpected callback address");
+  if (checkAmbiguous) {
+    for (const extra of ["state=other", "%63ode=another", "error=access_denied"]) {
+      const refused = await fetch(to + "&" + extra, { redirect: "error", signal: AbortSignal.timeout(5000) });
+      await refused.text();
+      check("the desktop rejects a crossed or repeated " + decodeURIComponent(extra.split("=")[0]) + " in a browser callback", refused.status === 404);
+    }
+  }
   const callback = await fetch(to, { redirect: "error", signal: AbortSignal.timeout(20000) });
   return callback.ok && (await callback.text()).includes("You are signed in");
 }
 const begin = ["count:1", "sign-in:", "page"];
 const first = await launch([...begin, ...online, ...(transfer?.steps ?? [])]);
-check("the app accepts the signed Railway sign-in", await authorize(first));
+check("the app accepts the signed Railway sign-in", await authorize(first, true));
 const output = await completed(first, "desktop login");
 if (transfer) {
   const { file, to, digest } = transfer;
