@@ -61,6 +61,8 @@ began = Date.now();
 const down = await send("GET", asset.relativeUrl);
 const downMs = Date.now() - began;
 check(`50 MB go up (${upMs} ms) and down (${downMs} ms) unharmed`, up.status === 204 && down.status === 200 && hash(down.body) === hash(big), [up.status, down.status, down.body.length]);
+// What a transfer held up still arrives in this time, and its age tells.
+await pause(1000);
 const during = [...seen.values()].slice(from).sort((a, b) => a - b);
 const at = (list, q) => list[Math.floor((list.length - 1) * q)];
 console.log(`     age of a piece of the answer when it is seen, median and worst: ${at(quiet, 0.5)} and ${at(quiet, 1)} ms alone, ${at(during, 0.5)} and ${at(during, 1)} ms during the transfers`);

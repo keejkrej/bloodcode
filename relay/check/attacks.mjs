@@ -139,9 +139,19 @@ const guesses = await Promise.all(Array.from({ length: 45 }, () => thief.open(`$
 check("guessing is stopped after a while", guesses.some((g) => g.status === 429), guesses.map((g) => g.status));
 check("for that address alone", (await me.open(`${r.origin}/`)).status === 200);
 good.paths["/hang"] = Object.assign(() => {}, { early: true });
-const hang = Array.from({ length: 256 }, () => { const q = http.request({ host: "127.0.0.1", port: r.port, path: "/hang", headers: { host: A.host, "x-forwarded-for": "2001:db8:9::1" }, agent: false }); q.on("error", () => {}); q.end(); return q; });
-await until(() => good.asked.filter((a) => a.url === "/hang").length === 256, 5000);
-check("one home cannot take every connection", (await request(r.port, { host: A.host, headers: { "x-forwarded-for": "2001:db8:9::2" } })).status === 429 && (await request(r.port, { host: A.host, headers: { "x-forwarded-for": "2001:db8:a::2" } })).status === 200);
+const ended = [];
+const hang = [];
+// In groups, because macOS queues no more than 128 new connections for the relay.
+for (let i = 0; i < 256; i += 1) {
+  const q = http.request({ host: "127.0.0.1", port: r.port, path: "/hang", headers: { host: A.host, "x-forwarded-for": "2001:db8:9::1" }, agent: false });
+  q.on("error", (e) => ended.push(e.code)); q.on("response", (a) => ended.push(a.statusCode)); q.end();
+  hang.push(q);
+  if (i % 64 === 63) await pause(30);
+}
+const arrived = () => good.asked.filter((a) => a.url === "/hang").length;
+await until(() => arrived() === 256, 5000);
+const [same, neighbour] = [(await request(r.port, { host: A.host, headers: { "x-forwarded-for": "2001:db8:9::2" } })).status, (await request(r.port, { host: A.host, headers: { "x-forwarded-for": "2001:db8:a::2" } })).status];
+check("one home cannot take every connection", same === 429 && neighbour === 200, { arrived: arrived(), same, neighbour, ended: ended.reduce((n, x) => ({ ...n, [x]: (n[x] ?? 0) + 1 }), {}) });
 for (const q of hang) q.destroy();
 check("the stuck ones are thrown out", await until(() => slow.every((s) => s.closed || s.readableEnded || s.destroyed), 14000));
 

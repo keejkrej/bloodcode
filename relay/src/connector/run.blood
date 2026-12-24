@@ -8,6 +8,12 @@ const TICK_NS: u64 = 1_000_000_000
 const READ_LOCAL: u64 = 32_768
 const MAX_LOCALS: u64 = 512
 const CONNECT_MS: i64 = 5_000
+/// A page can bring a hundred requests at once, but a server's queue for new connections is short
+/// (128 on macOS), and a full one looks like no server. So only this many connections are new at a
+/// time, and one that was refused is tried again.
+const MAX_NEW: u64 = 48
+const NEW_MS: i64 = 40
+const TRIES: u64 = 5
 const BACKOFF_MIN_MS: i64 = 500
 const BACKOFF_MAX_MS: i64 = 30_000
 /// A machine that slept notices it by its clock.
@@ -16,7 +22,11 @@ const SLEPT_MS: i64 = 10_000
 /// One request on its way to the local server.
 struct Local {
     id: u64
-    fd: i32
+    /// Negative while it waits for its turn.
+    fd: i32 = -1
+    /// When its turn comes, and once connected, when that was.
+    from_ms: i64
+    tries: u64 = 0
     line: relay.Line
     method: str
     upgrade: bool
@@ -146,7 +156,7 @@ fn keep(home: Home, move link: Link, wants: relay.Wants, name: str, system: str,
                 let went: Result<bool, std.sys.IoError> = try carry(mut poller, mut w, mut s, home, mut link, seed, mark, signals, early, errands, done, tell)
                 (move w).close()
                 let stopped = went?
-                for l in s.locals { std.sys.Net.close_quiet(std.os.from_raw(l.fd)) }
+                for l in s.locals { if l.fd >= 0 { std.sys.Net.close_quiet(std.os.from_raw(l.fd)) } }
                 if stopped || s.leave { home.tell("stopped", link.origin, relay.now_ms()); return .Stopped }
                 if s.phase == .Ready || s.origin != "" { pause = BACKOFF_MIN_MS; asks = .Attach } else { pause = std.num.min(BACKOFF_MAX_MS, std.num.max(BACKOFF_MIN_MS, pause * 2)) }
                 match s.refused {
@@ -198,6 +208,7 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, home: Home, mu
         for word in words { s.hear(word, home, mut link, seed, errands, tell) }
         words.clear()
         let now = relay.now_ms()
+        let queued = s.dial_queued(now)
         for i in 0..s.locals.len() { s.pump(i, now) }
         for i in 0..s.locals.len() { s.flush_local(i, now) }
         s.settle(mut poller)
@@ -209,7 +220,7 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, home: Home, mu
             blocked = waiting
             std.sys.Poll.modify(mut poller, raw, std.sys.Token { raw: RELAY }, if waiting { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) })?
         }
-        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(TICK_NS))?
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(if queued { 10_000_000 } else { TICK_NS }))?
         let woke = relay.now_ms()
         if std.sys.Signals.try_recv(signals)? is .Some(_) { stop = true; break }
         // After sleep the old connection only looks alive.
@@ -280,21 +291,44 @@ fn Session.start(mut s: Session, stream: u32, r: relay.Request, client: str, mar
     let (host, scheme) = host_part(s.origin)
     let refuse: Option<u8> = if s.phase != .Ready || r.host != host || s.locals.len() >= MAX_LOCALS || s.local(stream) is .Some(_) { .Some(relay.RESET_REFUSED) } else if s.server is .None { .Some(relay.RESET_NO_SERVER) } else { .None }
     if refuse is .Some(code) { s.tunnel.send(.Reset { stream, code }, now); return }
-    let port: u16 = match s.server { .Some(x) => x.port, .None => 0 }
-    let start: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port })
-    let (fd, connecting) = match move start {
-        .Err(_) => { s.tunnel.send(.Reset { stream, code: relay.RESET_NO_SERVER }, now); return }
-        .Ok(c) => match move c {
-            .Connected { fd } => (std.os.into_raw(move fd), false)
-            .InProgress { fd } => (std.os.into_raw(move fd), true)
-        }
-    }
     let line = relay.Line { stream, live: r.upgrade }
     line.writes(r.length == relay.UNKNOWN, r.length)
     if r.upgrade { line.writes(false, relay.UNKNOWN) }
     relay.write_request(mut line.out.bytes, for_server(r, client, host, scheme, mark))
-    s.locals.push(Local { id: s.next_id, fd, line: move line, method: r.method.clone(), upgrade: r.upgrade, connecting, until_ms: now + CONNECT_MS })
+    s.locals.push(Local { id: s.next_id, from_ms: now, line: move line, method: r.method.clone(), upgrade: r.upgrade, until_ms: now + CONNECT_MS })
     s.next_id += 1
+}
+
+/// Connects the requests whose turn it is. `true` while others still wait.
+fn Session.dial_queued(mut s: Session, now: i64) -> bool needs { std.sys.Net } {
+    let port: u16 = match s.server { .Some(x) => x.port, .None => 0 }
+    let fresh: u64 = 0
+    for l in s.locals { if l.fd >= 0 && !l.answered && now - l.from_ms < NEW_MS { fresh += 1 } }
+    let queued = false
+    for i in 0..s.locals.len() {
+        if s.locals[i].fd >= 0 || s.locals[i].over is .Some(_) { continue }
+        if s.locals[i].from_ms > now || fresh >= MAX_NEW { queued = true; continue }
+        let start: Result<std.os.TcpConnectStart, std.sys.IoError> = try std.sys.Net.connect_start(.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port })
+        match move start {
+            .Err(_) => { s.refused_locally(i, now); queued = true }
+            .Ok(c) => {
+                match move c {
+                    .Connected { fd } => { s.locals[i].fd = std.os.into_raw(move fd); s.locals[i].connecting = false }
+                    .InProgress { fd } => { s.locals[i].fd = std.os.into_raw(move fd) }
+                }
+                s.locals[i].from_ms = now
+                fresh += 1
+            }
+        }
+    }
+    queued
+}
+
+/// The local server took no connection. It may only be busy, so there are a few more tries.
+fn Session.refused_locally(mut s: Session, i: u64, now: i64) {
+    if s.locals[i].tries >= TRIES { s.locals[i].over = .Some(.Some(relay.RESET_NO_SERVER)); return }
+    s.locals[i].from_ms = now + (25 << s.locals[i].tries).to_i64()
+    s.locals[i].tries += 1
 }
 
 /// Something happened on a local socket.
@@ -302,7 +336,15 @@ fn Session.local_ready(mut s: Session, i: u64, e: std.sys.PollEvent, mut bytes: 
     let fd = std.os.from_raw(s.locals[i].fd)
     if s.locals[i].connecting && (e.writable || e.hangup || e.error) {
         let ok: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(fd)
-        if ok is .Err(_) { s.locals[i].over = .Some(.Some(relay.RESET_NO_SERVER)) } else { s.locals[i].connecting = false }
+        if ok is .Err(_) {
+            // The poller forgets a socket that closes.
+            std.sys.Net.close_quiet(move fd)
+            s.locals[i].fd = -1
+            s.locals[i].watched = std.sys.Interest.empty()
+            s.refused_locally(i, relay.now_ms())
+            return
+        }
+        s.locals[i].connecting = false
     }
     if s.locals[i].connecting || s.locals[i].over is .Some(_) || !(e.readable || e.hangup || e.error) { let _ = std.os.into_raw(move fd); return }
     bytes.clear()
@@ -375,12 +417,15 @@ fn Session.settle(mut s: Session, mut poller: std.sys.Poller) needs { std.sys.Ne
     while i < s.locals.len() {
         if s.locals[i].over is .Some(told) {
             let l = s.locals.try_remove(i) ?? break
-            let _ = try std.sys.Poll.deregister(mut poller, l.fd)
-            std.sys.Net.close_quiet(std.os.from_raw(l.fd))
+            if l.fd >= 0 {
+                let _ = try std.sys.Poll.deregister(mut poller, l.fd)
+                std.sys.Net.close_quiet(std.os.from_raw(l.fd))
+            }
             s.spare += l.line.extra()
             if told is .Some(code) { s.tunnel.send(.Reset { stream: l.line.stream, code }, relay.now_ms()) }
             continue
         }
+        if s.locals[i].fd < 0 { i += 1; continue }
         let want = std.sys.Interest.empty()
         if !s.locals[i].connecting && (!s.locals[i].answered || s.locals[i].line.wants_more()) { want = want.with(.Readable) }
         if s.locals[i].connecting || s.locals[i].line.out.waiting() > 0 { want = want.with(.Writable) }
