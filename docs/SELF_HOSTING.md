@@ -123,7 +123,8 @@ Use a clean checkout of the intended revision, Node 24 or newer and the
 repository root as the working directory. Pick one of the following paths.
 
 **Build in Docker.** The source image installs the pinned Blood toolchain and
-builds the Linux x64 relay from the locked workspace.
+builds the Linux x64 relay and the dashboard's WebAssembly client from the
+locked workspace.
 
 ```sh
 context=$(node relay/context.mjs source)
@@ -131,8 +132,8 @@ dockerfile=relay/Dockerfile
 ```
 
 **Build locally.** With the repository's Blood toolchain, LLVM, LLD and native
-build prerequisites available, build a fresh Linux x64 binary and its checksum.
-The prebuilt image checks the checksum again.
+build prerequisites available, build the Linux x64 server and the trusted
+Open all client. The prebuilt image checks both checksums again.
 
 ```sh
 relay/build.sh image
@@ -142,8 +143,9 @@ dockerfile=relay/Dockerfile.prebuilt
 
 The staging command prints a new temporary directory. It applies the selected
 Dockerfile's allowlist, rejects linked files and omits local configuration, compiled
-caches and unrelated distribution files. In prebuilt mode, only the server and
-its matching checksum come from `relay/dist`. A checksum checks the copy,
+caches and unrelated distribution files. Prebuilt deployments take only
+`t3-relay`, `fleet.bundle` and their two matching `.sha256` files from
+`relay/dist`. A checksum checks the copy,
 so build from a trusted checkout. Inspect the staged files before uploading.
 
 ```sh
@@ -198,7 +200,10 @@ bloodcode relay status --json
 
 Open the dashboard and choose **Login with Railway**. Confirm that the
 registered machines appear. **Open** starts a tracked browser session on an
-online machine. In the native app, use the same dashboard origin and Railway
+online machine. **Open all** opens the bundled Bloodcode web client on the
+dashboard origin. It uses a browser key for machine access and keeps the
+dashboard cookie private. Machine servers cannot supply the dashboard's
+client code. In the native app, use the same dashboard origin and Railway
 account. A successful sign-in lists all machines. No separate connector or
 pairing service runs on them.
 

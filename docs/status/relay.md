@@ -25,6 +25,32 @@ Sockets take priority over file transfers. Visitor limits make stalled uploads
 and unanswered requests yield before established sockets. The connector
 forwards the public origin to keep a request from acquiring loopback privileges.
 
+## Open all in a browser
+
+The hub loads one verified, versioned web client from `RELAY_FLEET_DIR/fleet.bundle`
+at startup. Both Dockerfiles set the directory to a root-owned path outside the
+data volume. Only an authenticated dashboard session can load the page and its
+assets at `/-relay/fleet/`. Its content security policy limits scripts to this
+origin and connections to the registered machines. Connected machines never
+supply assets for the dashboard.
+
+The client sends `X-Bloodcode-Fleet: 1` on all API calls. A same-origin
+`GET /-relay/fleet/machines` returns the native roster plus a session-specific
+`csrf` value. The following form requests also require a matching
+`X-Bloodcode-CSRF` header and the exact dashboard origin.
+
+- `POST /-relay/fleet/machines/<id>/connect` requires `dpop_jkt` and accepts a
+  pending approval `ticket`. The hub registers the grant against the browser
+  session before forwarding it. The machine verifies possession of the key
+  when exchanging the grant.
+- `POST /-relay/fleet/sign-out` clears the cookie and revokes that browser's
+  machine access. A successful response has status 204.
+
+Machine requests omit browser credentials and use DPoP. For WebSocket upgrades,
+the client offers `bloodcode.rpc.v1`, a `ticket.` prefix followed by an unpadded
+base64url ticket, and a `dpop.` prefix followed by the proof. Only the protocol
+name may be echoed. Secrets stay out of request URLs.
+
 ## Native API
 
 The following paths are relative to `https://<dashboard>/-relay/app`.
@@ -107,6 +133,7 @@ node relay/check/app.mjs out/t3-relay
 node relay/check/provision.mjs out/t3-relay
 node relay/check/feed.mjs out/t3-relay
 node relay/check/browser.mjs out/t3-relay out/bloodcode
+node relay/check/fleet.mjs out/t3-relay out/bloodcode
 node relay/check/integrated.mjs out/t3-relay out/bloodcode
 node server/src/way/check.mjs out/bloodcode out/t3-relay --feed
 node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
@@ -119,6 +146,9 @@ node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
 - `app`, `provision` and `feed` cover proof replay, key restrictions,
   removal, reconnect, event order and bounded admission.
 - `browser` covers browser grants, session expiry, owner rotation and restart.
+- `fleet` checks the trusted asset boundary, cross-origin restrictions, WebSocket
+  protocols and four simultaneous machine sessions. Pass `relay/dist` as its
+  last argument to check a real release bundle instead of the small fixture.
 - `integrated` uses four real server processes with fresh homes and exercises
   grant exchange, sign-out and offline recovery. The server's `--feed` check
   exercises real notification transitions with a stand-in provider.

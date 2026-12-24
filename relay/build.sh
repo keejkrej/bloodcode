@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds `t3-relay` for release. usage: relay/build.sh mac|linux-x64|linux-arm64|windows-x64 [OUT_FILE]
-#        relay/build.sh image    Linux x64 and its checksum for Dockerfile.prebuilt
+#        relay/build.sh image    Linux x64, trusted web client and checksums for Dockerfile.prebuilt
 # The Linux ones are single static programs that need nothing on the target. They build from a Mac
 # or on Linux, with LLVM's clang and lld (brew install llvm lld) and the pinned C library that
 # tools/platforms/sysroot.sh fetches once. The one for Windows builds the same way with
@@ -12,22 +12,24 @@ if [ "$target" = image ]; then
     dist=$root/relay/dist
     [ ! -L "$dist" ] || { echo "build: relay/dist cannot be a symbolic link" >&2; exit 1; }
     mkdir -p "$dist"
-    for path in "$dist/t3-relay" "$dist/t3-relay.sha256"; do
+    for path in "$dist/t3-relay" "$dist/t3-relay.sha256" "$dist/fleet.bundle" "$dist/fleet.bundle.sha256"; do
         if [ -L "$path" ] || { [ -e "$path" ] && ! perl -e 'exit((-f $ARGV[0] && (stat _)[3] == 1) ? 0 : 1)' "$path"; }; then
             echo "build: unsafe output path under relay/dist" >&2
             exit 1
         fi
     done
-    # Invalidate the previous pair before doing anything that can fail. The Docker context
-    # accepts only the new server binary and its matching checksum.
-    rm -f "$dist/t3-relay.sha256"
+    # An interrupted build must leave no usable pair from an earlier release.
+    rm -f "$dist/t3-relay.sha256" "$dist/fleet.bundle.sha256"
     work=$(mktemp -d "$dist/.image-XXXXXX")
     trap 'rm -rf "$work"' EXIT
     "$0" linux-x64 "$work/t3-relay"
     [ -s "$work/t3-relay" ] && [ -x "$work/t3-relay" ] || exit 1
+    "$root/web/build" "$work/client" --fleet
+    node "$root/relay/fleet.mjs" "$work/client" "$work/fleet.bundle"
     (cd "$work" && shasum -a 256 t3-relay >t3-relay.sha256)
-    mv -f "$work/t3-relay" "$dist/t3-relay"
-    mv -f "$work/t3-relay.sha256" "$dist/t3-relay.sha256"
+    for name in t3-relay fleet.bundle t3-relay.sha256 fleet.bundle.sha256; do
+        mv -f "$work/$name" "$dist/$name"
+    done
     echo "$dist/t3-relay"
     exit 0
 fi
