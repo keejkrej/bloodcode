@@ -160,8 +160,9 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     if (w == 0 || h == 0 || (double)w * h > 150e6) goto done;
     UINT turn = turn_of(frame);
     if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &plain)) || FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &small)) || FAILED(IWICImagingFactory_CreateBitmapFlipRotator(wic, &up))) goto done;
-    // Premultiplied while it is scaled, or see-through parts would color the edges.
-    if (FAILED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPRGBA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
+    // Premultiplied while it is scaled, or see-through parts would color the edges. Blue first, for the scaler gives
+    // that whatever it takes.
+    if (FAILED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
     // The short side fills the square. A very long strip is a little blurred instead of huge.
     double k = (double)side / (w < h ? w : h), longest = (w > h ? w : h) * k;
     UINT sw = (UINT)fmax(1.0, ceil(w * k)), sh = (UINT)fmax(1.0, ceil(h * k));
@@ -175,10 +176,13 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     if (sw < side || sh < side) goto done;
     WICRect middle = { (INT)(sw - side) / 2, (INT)(sh - side) / 2, (INT)side, (INT)side };
     if (FAILED(IWICBitmapFlipRotator_CopyPixels(up, &middle, side * 4, side * side * 4, out))) goto done;
-    // The renderer wants straight alpha.
+    // The renderer wants red first and straight alpha.
     for (uint32_t y = 0; y < side; y++) for (uint32_t x = 0; x < side; x++) {
         uint8_t *p = out + ((size_t)y * side + x) * 4;
         uint32_t a = p[3];
+        uint8_t blue = p[0];
+        p[0] = p[2];
+        p[2] = blue;
         if (a != 0 && a != 255) for (int c = 0; c < 3; c++) { uint32_t v = (p[c] * 255u + a / 2) / a; p[c] = (uint8_t)(v > 255 ? 255 : v); }
         p[3] = (uint8_t)(a * inside(x, y, side, side, (float)side / 11.2f) / 255);
     }
