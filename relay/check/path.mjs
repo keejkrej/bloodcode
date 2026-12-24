@@ -53,7 +53,6 @@ socket.onmessage = (m) => heard.push(m.data);
 await new Promise((ok, no) => { socket.onopen = ok; socket.onerror = () => no(new Error("the socket did not open")); });
 socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: "server.getConfig", payload: {}, headers: [] }));
 check("a chat's socket works through the relay", await until(() => heard.join("").includes("\"requestId\":\"1\"")), heard);
-socket.close();
 
 const phone = await me.open(`${r.origin}/machines/${label}/phone`, { form: {} });
 check("the phone page has an app link and a QR code", /href="t3code:\/\/pair\?pairingUrl=http%3A%2F%2F/.test(phone.body) && phone.body.includes("class=\"qr\""), phone.body);
@@ -67,6 +66,7 @@ const after = await me.open(`${at}/signout`, { form: { id } });
 check("a device can be signed out", !after.body.includes("<h2>Homeport, Chrome on Mac</h2>") && after.body.includes("Signed in to"), after.body);
 const still = await request(r.port, { method: "POST", host: new URL(origin).host, path: "/api/auth/websocket-ticket/rpc", headers: { authorization: `Bearer ${bearer}` }, body: "" });
 check("its token is worthless then", still.status === 401, still.status);
+check("and its open socket ends", await until(() => socket.readyState === WebSocket.CLOSED, 3000));
 check("made-up devices are refused", (await me.open(`${at}/signout`, { form: { id: "--help" } })).body.includes("not signed in any more"));
 
 const behind = await new Promise((done) => { let out = ""; const s = net.connect(port, "127.0.0.1", () => s.write(`GET /ws HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /api/auth/session HTTP/1.1\r\nHost: y\r\n\r\n`)); s.on("data", (d) => (out += d)); s.on("error", () => {}); setTimeout(() => { s.destroy(); done(out); }, 600); });

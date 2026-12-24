@@ -12,6 +12,34 @@ const STUCK_MS: i64 = 60_000
 
 fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
 
+/// How long the relay before this one may take to stop.
+const HANDOVER_MS: i64 = 10_000
+
+/// Takes the data folder for this relay alone, until the file is closed. Two at once would each know
+/// only some of the machines, and each would send the other's visitors away.
+fn occupy(folder: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { relay.Trouble } {
+    let path = std.path.join(folder, "relay.lock")
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateNoFollow, 0o600) catch { e => fail relay.Trouble { message: "Cannot open $path: $e" } }
+    let began = relay.now_ms()
+    let told = false
+    while true {
+        let got: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)
+        let late = relay.now_ms() - began >= HANDOVER_MS
+        match got {
+            .Ok(_) => break
+            .Err(e) if e.kind is .WouldBlock && !late => {
+                if !told { told = true; log("Another relay still uses $folder. This one waits for it to stop.") }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            .Err(e) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail relay.Trouble { message: if e.kind is .WouldBlock { "Another relay uses $folder, so this one does not start. There must be exactly one: a second copy would send visitors away. On Railway, set the service to one replica in one region." } else { "Cannot lock $path: $e" } }
+            }
+        }
+    }
+    move fd
+}
+
 /// Runs the relay until the platform stops it.
 pub fn serve(s: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks, std.os.Libc } fails { relay.Trouble, std.sys.IoError } {
     let now = relay.now_ms()
@@ -25,6 +53,8 @@ pub fn serve(s: Settings) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.
     defer std.sync.Channel.release(move jobs)
     let done = std.sync.Channel.unbounded<SignedIn>()
     defer std.sync.Channel.release(move done)
+    let held = occupy(s.data)?
+    defer std.sys.Fs.close_quiet(move held)
     let book = Book.open(s.data, now)?
     defer Book.close(move book)
     book.settle_way(s.key_hash, now)?
@@ -78,8 +108,10 @@ fn turn(mut h: Hub, mut b: Book, mut poller: std.sys.Poller, listener: std.os.Fd
 fn accept(mut h: Hub, listener: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, std.os.Libc } {
     // A few at a time, so that a flood does not keep the others waiting.
     for _ in 0..64 {
-        let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => { if !(e.kind is .WouldBlock) && !e.is_interrupted() { log("The relay cannot take a connection: $e") }; return } }
         let used = h.conns.len() - h.free.len()
+        // Whoever dawdles with a request makes room, and the next turn takes the newcomer.
+        if used >= MAX_CONNS && h.drop_dawdler() { return }
+        let fd: std.os.Fd = std.sys.Net.accept_nonblocking(listener) catch { e => { if !(e.kind is .WouldBlock) && !e.is_interrupted() { log("The relay cannot take a connection: $e") }; return } }
         if used >= MAX_CONNS { std.sys.Net.close_quiet(move fd); continue }
         let from: Option<u32> = try std.os.peer_addr(fd)
         let i = h.open(std.os.into_raw(move fd))
@@ -88,11 +120,25 @@ fn accept(mut h: Hub, listener: std.os.Fd) needs { std.sys.Net, std.sys.Stdio, s
     }
 }
 
+/// Ends the oldest connection that has not finished its request or its goodbye.
+fn Hub.drop_dawdler(mut h: Hub) -> bool {
+    let oldest: Option<u64> = .None
+    for i in 0..h.conns.len() {
+        let c = h.conns[i].role
+        if c != .Fresh && c != .Form && c != .Leaving { continue }
+        if h.conns[i].gone { return true }
+        if h.conns[i].until_ms < (match oldest { .Some(o) => h.conns[o].until_ms, .None => i64.MAX }) { oldest = .Some(i) }
+    }
+    if oldest is .Some(i) { h.conns[i].gone = true }
+    oldest is .Some(_)
+}
+
 fn read(mut h: Hub, mut b: Book, i: u64, mut bytes: std.bytes.Bytes) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Random } {
     let fd = std.os.from_raw(h.conns[i].fd)
     bytes.clear()
     let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(fd, mut bytes, if h.conns[i].role == .Machine { READ_MACHINE } else { READ_VISITOR })
     let _ = std.os.into_raw(move fd)
+    if got is .Ok(_) { h.conns[i].heard_ms = h.now }
     match got {
         .Ok(n) if n > 0 => match h.conns[i].role {
             .Fresh | .Form => h.arrived(mut b, i, bytes.view_of())
@@ -204,11 +250,20 @@ fn Hub.tick(mut h: Hub, b: Book) {
                     .None => { h.conns[i].gone = true }
                 }
             }
-            .Through => if h.conns[i].line.out.waiting() > 0 && now - h.conns[i].moved_ms > STUCK_MS { h.cut(i, relay.RESET_GONE) }
+            .Through => {
+                // Only an upload that the relay waits for can be late.
+                if h.conns[i].line.live || !h.conns[i].line.wants_more() { h.conns[i].heard_ms = now }
+                if h.conns[i].line.out.waiting() > 0 && now - h.conns[i].moved_ms > STUCK_MS { h.cut(i, relay.RESET_GONE) }
+                else if now - h.conns[i].heard_ms > UPLOAD_MS {
+                    let before = !h.conns[i].answered
+                    h.leave(i, relay.RESET_GONE)
+                    if before { h.answer(i, plain(408, "The rest of this request did not come.")) } else { h.conns[i].gone = true }
+                }
+            }
             .Leaving => if h.conns[i].line.out.waiting() == 0 && late || now - h.conns[i].moved_ms > STUCK_MS { h.conns[i].gone = true }
             .Machine => {
                 h.conns[i].peer.words = 0
-                if !h.conns[i].tunnel.tick(now) { h.conns[i].gone = true }
+                if h.conns[i].tunnel.broken is .Some(_) || !h.conns[i].tunnel.tick(now) { h.conns[i].gone = true }
                 if late {
                     if h.conns[i].peer.step == .Linking && !h.conns[i].tunnel.closing { h.refuse(i, .Expired) } else { h.conns[i].gone = true }
                 }

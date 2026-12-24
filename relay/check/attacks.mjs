@@ -5,6 +5,7 @@ import path from "node:path";
 import { approve, Browser, check, finish, frame, identity, link, messages, nonce, online, onward, pause, relay, request, root, SETUP, signIn, signInService, standInServer, start, stop, transcript, until, word, wordOf } from "./stand.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
+import { execFileSync } from "node:child_process";
 
 const program = path.resolve(process.argv[2]);
 const app = await signInService();
@@ -139,19 +140,61 @@ check("the health answer reveals nothing", (await request(r.port, { host: "healt
 // ---- behind a refused upgrade ----
 // A server that refuses, keeps the connection and would read whatever comes next as a request.
 let taken = "";
-const naive = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { taken += d; if (taken.includes("\r\n\r\n")) setTimeout(() => s.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), 100); }); }).listen(0, "127.0.0.1");
+const naive = net.createServer((s) => { s.on("error", () => {}); s.on("data", (d) => { if (String(d).startsWith("GET /.well-known")) return s.end('HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{"environmentId":"e-2"}'); taken += d; if (taken.includes("\r\n\r\n")) setTimeout(() => s.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"), 100); }); }).listen(0, "127.0.0.1");
 await new Promise((ok) => naive.once("listening", ok));
 const fs = (await import("node:fs")).default;
 const note = path.join(good.home, "userdata", "server-runtime.json"), told = fs.readFileSync(note, "utf8");
 fs.writeFileSync(note, JSON.stringify({ ...JSON.parse(told), port: naive.address().port }));
 await pause(1500);
 const hidden = await raw(`GET /ws HTTP/1.1\r\n${H}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\nGET /evil HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 127.0.0.1\r\n\r\n`, 800);
+// The note of a server that crashed, after something else took its port.
+let stray = 0;
+const squatter = http.createServer((q, a) => { if (q.url !== "/.well-known/t3/environment") stray += 1; a.end("a private page"); }).listen(0, "127.0.0.1");
+await new Promise((ok) => squatter.once("listening", ok));
+fs.writeFileSync(note, JSON.stringify({ ...JSON.parse(told), port: squatter.address().port }));
+await pause(2500);
+const lost = await request(r.port, { host: A.host });
+check("another program on the server's old port is not shown to the world", lost.status === 503 && stray === 0 && !lost.body.includes("private"), [lost.status, stray]);
+squatter.close();
 fs.writeFileSync(note, told);
 naive.close();
-await pause(1500);
+await until(async () => (await request(r.port, { host: A.host })).status === 200);
 check("nothing hides behind an upgrade that is refused", hidden.startsWith("HTTP/1.1 404") && taken.startsWith("GET /ws") && !taken.includes("evil"), taken);
 
+// ---- one key, two codes ----
+// A raw connection of a machine that proves its key and tells what it hears.
+const box = (key, address, wants = "Link") => new Promise((done) => {
+  const n = nonce(), s = net.connect(r.port, "127.0.0.1", () => s.write(`GET /-relay/attach HTTP/1.1\r\nHost: ${r.domain}\r\nX-Forwarded-For: ${address}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n`));
+  let up = false;
+  s.words = [];
+  s.on("error", () => {});
+  s.on("data", (d) => { if (!up) { up = true; d = d.subarray(d.indexOf("\r\n\r\n") + 4); s.write(masked(hello(key.key, n, wants))); messagesOf(s, (w) => { s.words.push(w); if (w.Challenge) s.write(masked(word({ Proof: { signature: key.sign("machine", transcript(key.key, n, w.Challenge.key, w.Challenge.nonce)) } }))); else done(s); }); } });
+  s.on("close", () => { s.over = true; done(s); });
+});
+const double = identity();
+const [w1, w2] = [await box(double, "192.0.2.200"), await box(double, "192.0.2.200")];
+const codes = [w1, w2].map((s) => s.words.find((w) => w.Linking)?.Linking.code);
+const both = [await approve(me, r, codes[0]), await approve(me, r, codes[1])].map((a) => a.done.status);
+const twins = [...new Set([...(await me.open(`${r.origin}/`)).body.matchAll(/machines\/(x-\w+)\/open/g)].map((m) => m[1]))];
+check("one key is linked once, whichever codes it waited with", codes.every(Boolean) && JSON.stringify(both) === "[404,200]" && twins.length === 1, { codes, both, twins });
+await me.open(`${r.origin}/machines/${twins[0]}/remove`, { form: { sure: "yes" } });
+const ghost = await box(double, "192.0.2.200", "Attach");
+check("and a removed machine's key opens nothing", await until(() => w2.over, 3000) && refusal(ghost.words) === "Unknown", ghost.words);
+for (const s of [w1, w2, ghost]) s.destroy();
+
 // ---- taking too much ----
+// Machines that ask without end and never listen. macOS counts what is compressed only in `top`.
+const memory = () => process.platform === "darwin"
+  ? (([, n, unit]) => Number(n) * { K: 1 / 1024, M: 1, G: 1024 }[unit])(execFileSync("top", ["-l", "1", "-pid", String(r.child.pid), "-stats", "mem"], { encoding: "utf8" }).trim().split("\n").at(-1).match(/(\d+)([KMG])/))
+  : Number(fs.readFileSync(`/proc/${r.child.pid}/status`, "utf8").match(/VmRSS:\s+(\d+)/)[1]) / 1024;
+const deaf = await Promise.all(Array.from({ length: 6 }, (_, i) => box(identity(), `192.0.2.${210 + i}`)));
+const size = memory();
+const pings = Buffer.concat(Array.from({ length: 4000 }, () => { const f = masked(crypto.randomBytes(120)); f[0] = 0x89; return f; }));
+for (const s of deaf) s.pause();
+for (const end = Date.now() + 5000; Date.now() < end; await pause(1)) for (const s of deaf) if (!s.over && s.writableLength < 2e6) s.write(pings);
+const grown = memory() - size;
+check("machines that ping and never read cost no memory", deaf.every((s) => s.bytesWritten > 5e6 || s.over) && grown < 24, { grown, sent: deaf.map((s) => s.bytesWritten) });
+for (const s of deaf) s.destroy();
 const slow = await Promise.all(Array.from({ length: 200 }, () => new Promise((done) => { const s = net.connect(r.port, "127.0.0.1", () => { s.write("GET / HTTP/1.1\r\nHost:"); done(s); }); s.on("error", () => {}); })));
 const flood = await Promise.all(Array.from({ length: 48 }, (_, i) => new Promise((done) => {
   const key = identity(), n = nonce();
@@ -165,7 +208,7 @@ const waits = flood.filter((f) => f.code).length;
 E.child.kill("SIGKILL");
 await until(() => E.child.exitCode !== null || E.child.signalCode);
 const returned = start(program, ["run", "--home", E.home]);
-check("codes that wait do not keep a linked machine out", waits > 0 && waits <= 20 && await until(() => returned.said.includes("Online at"), 5000), { waits, said: returned.said });
+check("codes that wait do not keep a linked machine out", waits > 0 && waits <= 8 && await until(() => returned.said.includes("Online at"), 5000), { waits, said: returned.said });
 for (const f of flood) f.s.destroy();
 E.child = returned;
 const quick = Date.now();
@@ -195,7 +238,7 @@ for (const q of hang) q.destroy();
 check("the stuck ones are thrown out", await until(() => slow.every((s) => s.closed || s.readableEnded || s.destroyed), 14000));
 
 // ---- a relay that lies ----
-async function fakeRelay(act) {
+async function fakeRelay(act, { first, origin } = {}) {
   const key = identity();
   const server = http.createServer().listen(0, "127.0.0.1");
   await new Promise((ok) => server.once("listening", ok));
@@ -210,8 +253,9 @@ async function fakeRelay(act) {
       const w = wordOf(m);
       if (!w) return;
       heard.push(w);
+      if (w.Hello && first) return say(first);
       if (w.Hello) { const n = nonce(); at.about = transcript(w.Hello.key, w.Hello.nonce, key.key, n); say({ Challenge: { key: key.key, nonce: n, signature: key.sign("relay", at.about) } }); }
-      if (w.Proof) { say({ Welcome: { origin: `http://box.connect.localhost:${server.address().port}` } }); act({ say, key, about: at.about, heard }); }
+      if (w.Proof) { say({ Welcome: { origin: origin ?? `http://box.connect.localhost:${server.address().port}` } }); act({ say, key, about: at.about, heard }); }
     });
   });
   return { origin: `http://connect.localhost:${server.address().port}`, heard, close: () => { server.closeAllConnections(); server.close(); } };
@@ -230,6 +274,17 @@ check("a question with a wrong signature gets no code", c1.said.includes("could 
 check("a recorded question gets no second code", c2.said.includes("could not prove") && answers(repeated) === 1 && (await commands()) === before + 1, [c2.said, repeated.heard]);
 await Promise.all([stop(c1), stop(c2)]);
 forged.close(); repeated.close();
+// Whoever answers in the relay's place cannot make a linked machine leave, nor name it as it likes.
+const [rude, elsewhere] = [await fakeRelay(() => {}, { first: { Refused: { why: "Removed" } } }), await fakeRelay(() => {}, { origin: "http://box.example.com" })];
+const linked = (home, f) => { fs.mkdirSync(home, { mode: 0o700 }); fs.writeFileSync(path.join(home, "link.json"), JSON.stringify({ relay: f.origin, relay_key: "", seed: crypto.randomBytes(32).toString("hex"), origin: "", base_dir: good.home, t3: good.t3, approve: false }), { mode: 0o600 }); return start(program, ["run", "--home", home]); };
+const [c3, c4] = [linked(path.join(root, "f3"), rude), linked(path.join(root, "f4"), elsewhere)];
+await until(() => rude.heard.filter((w) => w.Hello).length > 1 && elsewhere.heard.filter((w) => w.Hello).length > 1, 8000);
+check("a relay that did not prove itself cannot dismiss a machine", rude.heard.filter((w) => w.Hello).length > 1 && c3.exitCode === null, c3.said);
+check("a relay gives out no address but its own", c4.said.includes("not its own") && !c4.said.includes("Online") && c4.exitCode === null, c4.said);
+await Promise.all([stop(c3), stop(c4)]);
+rude.close(); elsewhere.close();
+const second = start(program, ["serve"], { PORT: "1", RELAY_DATA: r.data, RELAY_DOMAIN: r.domain, RELAY_KEY: "k".repeat(40) });
+check("a second relay on the same volume does not start", await until(() => second.exitCode === 1, 14000) && second.said.includes("exactly one"), second.said);
 await stop(r.child);
 const swapped = await relay(program, app, { port: r.port });
 check("a relay with another key is not trusted", await until(() => A.child.said.includes("its key changed from")), A.child.said);

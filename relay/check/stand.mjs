@@ -237,6 +237,8 @@ export async function rpc(origin, bearer) {
 export async function standInServer(home) {
   const box = { home, asked: [], codes: [], paths: {}, t3: path.join(home, "t3") };
   const server = http.createServer(async (req, res) => {
+    // The connector asks this before it serves anyone. It is not a visitor.
+    if (req.url === "/.well-known/t3/environment" && !req.headers["x-forwarded-for"]) return res.end('{"environmentId":"e-1"}');
     const seen = { method: req.method, url: req.url, headers: req.headers, raw: req.rawHeaders, bytes: 0, hash: crypto.createHash("sha256") };
     box.asked.push(seen);
     const act = box.paths[req.url.split("?")[0]];

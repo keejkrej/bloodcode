@@ -29,9 +29,11 @@ Railway account or this service can use every machine that is linked to it, just
   permissions stay with `t3` on the machine.
 - The relay stores a salted hash of the key, the names and public keys of the machines, hashes of
   dashboard sessions, and a short activity list with the address of a wrong try. It stores and logs no tokens and no traffic.
-- `t3-relay approve on` on a machine makes every new device wait until someone runs `t3-relay allow`
-  there. This stops a stranger who gets into your dashboard. It does not stop whoever controls the
+- `t3-relay approve on` on a machine makes every new device wait. Its page shows a number, and it
+  comes in only after someone runs `t3-relay allow NUMBER` there. This stops a stranger who gets into your dashboard. It does not stop whoever controls the
   service itself, because they can read a token that is already in use.
+- A page of one machine can set cookies for the whole domain and so disturb the others, but it cannot
+  read theirs or the dashboard's. Link only machines you trust.
 - The TLS library is Blood's own. It speaks TLS 1.3 only, and nobody has audited it.
 
 What would remove this trust is TLS that ends on your computer: Railway's TCP proxy would pass bytes
@@ -195,7 +197,12 @@ ones you made with other addresses stay as they are.
 - Railway ends a plain request after 15 minutes, or after 5 without data, and an upload must finish
   in 5. That matters only for big files on slow lines: 50 MB needs about 1.5 Mbit/s. Chats and
   terminals use WebSockets, which have no such limit, and clients reconnect by themselves.
-- One address may hold 256 connections. Sign-ins and codes are limited to a few dozen a minute.
+- One address may hold 256 connections, and one machine serves 480 visitors at once. When it is full, the
+  address with the most gives one up. An upload that sends nothing for a minute ends. Sign-ins and codes are limited to a few dozen a minute.
+- **There must be exactly one relay.** `railway scale REGION=1` adds a copy beside the one in another region.
+  To move it, name both in one command: `railway scale OLD=0 NEW=1`. A second relay on the same volume waits
+  ten seconds, says so in its log and does not start.
+- Every request takes the way to the relay's region and back, once for you and once for the machine.
 - When the relay restarts, open connections end and return within seconds. Nothing else is lost.
 - There are no notifications: the phone app gets those from T3's own service.
 
@@ -204,13 +211,19 @@ ones you made with other addresses stay as they are.
 - **Update the relay:** step 4 again. Machines, sessions and keys are on the volume.
 - **Update a connector:** run `./t3-relay service install` with the new program.
 - **A lost device:** press Sign out everywhere under Activity. Then open each machine in the dashboard,
-  press Show devices, and sign the device out there.
+  press Show devices, and sign the device out there. That ends its connections through the relay at once.
+  A device that reaches the machine directly, in your own network, stays connected until it reconnects.
+  T3 Code's own settings, under Connections, end both at once.
 - **A lost machine:** press Remove. Its key is worthless at once, and `t3-relay link` makes a new one.
 - **Replace a machine's key:** `t3-relay unlink`, remove it in the dashboard, then link it again.
 - **Replace the key:** change `RELAY_KEY`. When the relay starts again, everyone is signed out of the
   dashboard and the old key is worthless. Phones and browsers that opened a machine keep their own
   sign-in there; end those under Show devices.
 - **Replace the sign-in app's secret:** make a new one and change `RELAY_SIGNIN_SECRET`.
+- **What Sign out everywhere does not do:** it ends the dashboard's sessions only. Whoever opened a machine
+  before has a sign-in with that machine, and it goes on: open connections stay, and a code that was handed
+  out still works for its 5 minutes. A page of the machine can also make itself further sign-ins.
+  So look at Show devices on every machine too, once at once and once after 5 minutes.
 - **If you think someone got in:** change the key first, which signs everyone out of the dashboard. If
   you sign in with Railway, change that password, then press Sign out everywhere under Activity. Then
   remove machines you don't know. On each machine look at `t3 auth session list`, and end what you don't know with
@@ -225,7 +238,7 @@ ones you made with other addresses stay as they are.
 Without `RELAY_DOMAIN` the relay uses the free name that Railway gives the service. There is room for
 **one machine**, which gets that name, and the dashboard is at `/-relay/home`. The first visit leads
 there. **Use this only to try it, with a key that you use nowhere else and a machine that holds nothing
-you would miss.** With a key, the relay starts like this only if you set `RELAY_SHARE_NAME=yes`.
+you would miss.** The relay starts like this only if you set `RELAY_SHARE_NAME=yes`.
 
 The machine's pages and the dashboard share one origin. The relay keeps them from framing the dashboard,
 from holding on to its window, and from registering a service worker that stands before it. What remains:

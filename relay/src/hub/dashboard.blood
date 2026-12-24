@@ -73,6 +73,9 @@ fn Hub.form_arrived(mut h: Hub, mut b: Book, i: u64) needs { std.sys.Fs, std.sys
     h.submit(mut b, i, r, path_of(r.target), form)
 }
 
+/// Something was done, but the volume does not know.
+fn not_saved(base: str, title: str, what: str) -> Page { Page { status: 500, body: message(title, "The relay cannot write to its volume. $what Make room on the volume first.", base) } }
+
 /// The dashboard's own part of a path, or `None` for one that is not the dashboard's.
 fn Hub.inner(h: Hub, path: str) -> Option<str> {
     let base = h.settings.base()
@@ -149,8 +152,7 @@ fn Hub.submit(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form
     let hash = b.sessions[session].hash.clone()
     match inner {
         "/signout" => {
-            b.sign_out(hash)
-            let page = redirect("$base/")
+            let page = if b.sign_out(hash) { redirect("$base/") } else { not_saved(base, "Signed out, but not saved", "This session would return when the relay restarts. Then sign out again.") }
             page.fields.push(set_cookie(SESSION_COOKIE, "", 0))
             h.answer(i, page)
         }
@@ -158,7 +160,7 @@ fn Hub.submit(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form
             let saved = b.sign_out_all()
             h.logins.clear()
             b.happened("Signed out everywhere", h.now)
-            let page = if saved { redirect("$base/") } else { Page { status: 500, body: message("Signed out, but not saved", "Every session has ended, but the relay cannot write to its volume. They would return when it restarts. Make room on the volume, then sign in and do this again.", base) } }
+            let page = if saved { redirect("$base/") } else { not_saved(base, "Signed out, but not saved", "Every session has ended, but they would return when the relay restarts. Then sign in and do this again.") }
             page.fields.push(set_cookie(SESSION_COOKIE, "", 0))
             h.answer(i, page)
         }
@@ -198,10 +200,11 @@ fn Hub.submit(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form
                 }
                 "remove" => {
                     if param(form, "sure") != "yes" { h.answer(i, redirect("$base/machines/${b.machines[k].label}")); return }
-                    if h.online(b.machines[k].key) is .Some(m) { h.refuse(m, .Removed); h.lose(m) }
-                    b.drop(k)
+                    let key = b.machines[k].key.clone()
+                    for m in 0..h.conns.len() { if h.conns[m].role == .Machine && h.conns[m].peer.key == key && !h.conns[m].tunnel.closing { h.refuse(m, .Removed); h.lose(m) } }
+                    let saved = b.drop(key)
                     b.happened("Removed $title", h.now)
-                    h.answer(i, redirect("$base/"))
+                    h.answer(i, if saved { redirect("$base/") } else { not_saved(base, "$title is gone, but not for good", "It would return when the relay restarts. Then remove it again.") })
                 }
                 _ => h.answer(i, plain(404, "Nothing here."))
             }
@@ -213,13 +216,26 @@ fn Hub.submit(mut h: Hub, mut b: Book, i: u64, r: relay.Request, path: str, form
 
 fn Hub.start_login(mut h: Hub, i: u64) needs { std.sys.Random } {
     h.logins = h.logins.filter { l => l.until_ms > h.now }
-    if h.logins.len() >= MAX_LOGINS { let _ = h.logins.try_remove(0) }
+    let from = h.conns[i].from.clone()
+    if h.logins.len() >= MAX_LOGINS { h.drop_login() }
     let secret = relay.random_hex(32)
-    let l = Login { cookie: hash_of(secret), state: relay.random_hex(16), verifier: relay.random_hex(32), until_ms: h.now + LOGIN_MS }
+    let l = Login { cookie: hash_of(secret), state: relay.random_hex(16), verifier: relay.random_hex(32), until_ms: h.now + LOGIN_MS, from }
     let page = redirect(authorize_url(h.settings.signin, h.back(), l.state, l.verifier))
     page.fields.push(set_cookie(LOGIN_COOKIE, secret, LOGIN_MS / 1000))
     h.logins.push(l)
     h.answer(i, page)
+}
+
+/// Makes room for another sign-in. Whoever began the most loses the oldest, so that a stranger's do
+/// not push out the owner's.
+fn Hub.drop_login(mut h: Hub) {
+    let most: u64 = 0
+    let at: u64 = 0
+    for k in 0..h.logins.len() {
+        let n = h.logins.filter { l => l.from == h.logins[k].from }.len()
+        if n > most { most = n; at = k }
+    }
+    let _ = h.logins.try_remove(at)
 }
 
 fn Hub.back(h: Hub) -> str { "${h.settings.origin()}${h.settings.base()}/signin/callback" }
@@ -261,7 +277,8 @@ pub fn Hub.signed_in(mut h: Hub, mut b: Book, done: SignedIn) needs { std.sys.Fs
         .Some(owner) => {
             let _ = h.logins.try_remove(at)
             if owner != who {
-                b.happened("Refused a sign-in by someone else", h.now)
+                // Once in a while is enough: a flood of these must not push everything else out.
+                if h.now >= h.told_ms { b.happened("Refused a sign-in by someone else", h.now); h.told_ms = h.now + TOLD_MS }
                 h.login_failed(i, "This relay belongs to someone else.")
                 return
             }
@@ -327,6 +344,12 @@ fn Hub.link_answered(mut h: Hub, mut b: Book, i: u64, code: str, yes: bool) need
     let m = h.waiting_with(code) ?? { h.answer(i, Page { status: 404, body: link_page(base, "", "This machine does not wait any more. Start again on it.") }); return }
     let p = h.conns[m].peer.clone()
     if !yes { h.refuse(m, .Declined); h.answer(i, redirect("$base/")); return }
+    // Codes wait for minutes, and meanwhile the last place may be taken.
+    if b.machine(p.key) is .Some(_) || !h.has_room(b) {
+        h.refuse(m, .Crowded)
+        h.answer(i, Page { status: 409, body: message("There is no room", if h.settings.shared { "Without a domain of its own this relay takes one machine, and it has one. Remove that one first." } else { "Remove a machine first." }, base) })
+        return
+    }
     let title = if p.name.is_empty() { "Machine" } else { p.name.clone() }
     b.add(Machine { key: p.key.clone(), label: label_for(title, std.text.ascii_lower_str(new_code())[0..5]), title: title.clone(), system: p.system.clone(), added_ms: h.now, seen_ms: h.now })
     b.happened("Added $title", h.now)

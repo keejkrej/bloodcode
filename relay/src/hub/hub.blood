@@ -53,6 +53,8 @@ pub struct Conn {
     pub until_ms: i64 = 0
     /// When the socket last took bytes.
     pub moved_ms: i64 = 0
+    /// When it last gave some, or was not asked for any.
+    pub heard_ms: i64 = 0
     pub rx: std.bytes.Bytes = std.bytes.Bytes.new()
     pub request: Option<relay.Request> = .None
     pub line: relay.Line = relay.Line {}
@@ -105,6 +107,8 @@ pub struct Hub {
     pub wrong: Wrong = Wrong {}
     pub now: i64
     pub saved_ms: i64 = 0
+    /// Until then the activity list keeps quiet about strangers' accounts.
+    pub told_ms: i64 = 0
 }
 
 /// With a few to spare below 1024, how many files a process may often have open.
@@ -113,11 +117,17 @@ pub const MAX_CONNS: u64 = 1000
 const MAX_STRANGERS: u64 = 40
 const PROOF_MS: i64 = 10_000
 /// Machines whose code waits for the owner.
-const MAX_LINKING: u64 = 20
-const MAX_LINKING_FROM_ONE: u64 = 3
+const MAX_LINKING: u64 = 8
+const MAX_LINKING_FROM_ONE: u64 = 4
 /// What a machine may say about itself within a second. It has no reason to come near this.
 const MAX_WORDS: u64 = 200
-const SAVE_MS: i64 = 10_000
+const SAVE_MS: i64 = 60_000
+/// Visitors of one machine, fewer than its connector takes, and of all machines together. The rest
+/// of `MAX_CONNS` stays for the dashboard and for machines that return.
+const MAX_VISITORS: u64 = 480
+const MAX_THROUGH: u64 = 800
+/// An upload that pauses for this long is over.
+const UPLOAD_MS: i64 = 60_000
 const LINK_MS: i64 = 600_000
 const HOLD_MS: i64 = 6_000
 const MAX_HELD: u64 = 64
@@ -136,7 +146,7 @@ pub fn Hub.open(mut h: Hub, fd: i32) -> u64 {
     if i == h.conns.len() { h.conns.push(Conn { id: i.to_u32() }) }
     // The upper half changes with every use, so a late frame never reaches the next visitor.
     let id = ((((h.conns[i].id >> 16) + 1) & 0xffff) << 16) | i.to_u32()
-    h.conns[i] = Conn { id, fd, role: .Fresh, until_ms: h.now + 10_000, moved_ms: h.now }
+    h.conns[i] = Conn { id, fd, role: .Fresh, until_ms: h.now + 10_000, moved_ms: h.now, heard_ms: h.now }
     i
 }
 
@@ -262,7 +272,11 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
 
 /// Sends a visitor to a machine, or waits a moment when it has just left.
 fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
-    if h.online(b.machines[m].key) is .Some(at) { h.connect(i, at); return }
+    if !h.make_room(i, 0, MAX_THROUGH) { h.answer(i, full()); return }
+    if h.online(b.machines[m].key) is .Some(at) {
+        if h.make_room(i, h.conns[at].id, MAX_VISITORS) { h.connect(i, at) } else { h.answer(i, full()) }
+        return
+    }
     let held: u64 = 0
     for c in h.conns { if c.role == .Held { held += 1 } }
     if h.now - b.machines[m].seen_ms < HOLD_MS && held < MAX_HELD {
@@ -271,6 +285,33 @@ fn Hub.toward(mut h: Hub, mut b: Book, i: u64, m: u64) {
         return
     }
     h.offline(b, i, m, false)
+}
+
+fn full() -> Page {
+    let page = plain(503, "Too many visitors at once. Try again in a moment.")
+    page.fields.push(relay.Field { name: "retry-after", value: "5" })
+    page
+}
+
+/// Whether visitor `i` fits beside the others of a machine's connection, or of all with `via` 0. When
+/// they are too many, the address that has the most of them gives one up, unless it is `i`'s own. So
+/// a few addresses cannot keep everybody else out.
+fn Hub.make_room(mut h: Hub, i: u64, via: u32, most: u64) -> bool {
+    let here: Vec<u64> = []
+    for k in 0..h.conns.len() { if h.conns[k].role == .Through && !h.conns[k].gone && (via == 0 || h.conns[k].via == via) { here.push(k) } }
+    if here.len() < most { return true }
+    let count: Map<str, u64> = Map.new()
+    for k in here { count.insert(h.conns[k].from.clone(), (count.get(h.conns[k].from) ?? 0) + 1) }
+    let own = count.get(h.conns[i].from) ?? 0
+    let top = own
+    let who = ""
+    for k in here { let n = count.get(h.conns[k].from) ?? 0; if n > top + 1 { top = n; who = h.conns[k].from.clone() } }
+    if top == own { return false }
+    // The one that has been quiet the longest.
+    let quiet = here[0]
+    for k in here { if h.conns[k].from == who && (h.conns[quiet].from != who || h.conns[k].heard_ms < h.conns[quiet].heard_ms) { quiet = k } }
+    h.cut(quiet, relay.RESET_GONE)
+    true
 }
 
 fn Hub.offline(mut h: Hub, b: Book, i: u64, m: u64, running: bool) {
@@ -324,11 +365,13 @@ pub fn Hub.from_visitor(mut h: Hub, i: u64, bytes: [u8]) {
 
 // ---- what machines send ----
 
-/// Drops what a machine must not do to its visitors' browsers: cookies for its neighbours, and
-/// ones that pass for the dashboard's.
+/// Drops what a machine must not do to its visitors' browsers: cookies for its neighbours, ones that
+/// pass for the dashboard's, and the end of everybody's.
 fn safe_fields(fields: Vec<relay.Field>) -> Vec<relay.Field> {
     let out: Vec<relay.Field> = []
     for f in fields {
+        // This one empties the browser for the whole domain: the dashboard and every other machine.
+        if f.name == "clear-site-data" { continue }
         if f.name != "set-cookie" { out.push(f.clone()); continue }
         if f.value.trim().starts_with(COOKIE_PREFIX) { continue }
         let parts = std.text.split(f.value, ";")
