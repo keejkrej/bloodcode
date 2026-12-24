@@ -276,7 +276,7 @@ export class Host {
       const bytes = utf8.encode(text)
       this.commits.push(bytes)
       this.push(EV.commit, composed ? 1 : 0, bytes.length, text.codePointAt(0))
-    } else for (const ch of text) this.push(EV.text, 0, ch.codePointAt(0))
+    } else for (const ch of text) this.push(EV.text, 0, 0, ch.codePointAt(0))
     this.run()
   }
   click(a, b, button) {

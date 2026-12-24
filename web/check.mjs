@@ -77,6 +77,15 @@ try {
     // Lines still arriving move it, so wait until it stands still.
     for (let i = 0, was; n && i < 40 && (!was || was.x !== n.x || was.y !== n.y); i++) { was = n; await sleep(120); n = await wait(want, { role }) }
     if (!n) return say(false, `there is something to press called ${want}`)
+    // A page of the settings scrolls in its window, which ends before the screen does.
+    // The first of that name is all that is around the window.
+    const close = (await seen("Close settings", "button"))[1]
+    const h = close && await js("innerHeight"), over = close && Math.max(0, close.y - 12)
+    for (let i = 0; close && i < 4 && (n.y + n.h > h - over - 4 || n.y + n.h / 2 < close.y); i++) {
+      await page.wheel(n.x + n.w / 2, h / 2, n.y + n.h / 2 - h / 2)
+      await sleep(400)
+      n = await wait(want, { role }) ?? n
+    }
     await mouse(n.x + n.w / 2, n.y + n.h / 2)
     await sleep(150)
     return true
