@@ -95,8 +95,9 @@ Claude and Codex get the MCP servers from T3 Code's settings (`config/agent_serv
   unavailable. Codex must be able to check for a server of its own by the same name and disable it. If discovery
   fails or the exclusion cannot be applied, the turn stops before opening the provider thread. Restoring the
   credential takes effect on the next new session.
-  Provider exits use fixed error descriptions. An integration test has each scripted CLI print the entire MCP
-  configuration to standard error and checks that no event includes its dummy credential.
+  CLI exits, structured provider errors and failed text generation use fixed error descriptions. The server
+  keeps known error codes and retry information, including sign-in and usage-limit failures. The stand-ins
+  put dummy credentials in standard error, JSON failures and retries to check that no event repeats them.
 - **A server that does not start** does not stop the turn. The provider list names it (`mcpStartupFailures`), as the
   original's does, until it works, its settings change or it is switched off. The thread also gets one notice, which the
   original does not have. It says whether the server could not be started or reached, wants a sign-in, did not answer,
