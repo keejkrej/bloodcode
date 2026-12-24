@@ -1,0 +1,154 @@
+/// Signing in to T3 Connect from this machine: in its own browser, or with a code on any device.
+/// The terminal's side of both is [[t3.cli]]'s.
+namespace t3.connect
+
+const DEVICE_GRANT: str = "urn:ietf:params:oauth:grant-type:device_code"
+/// How often the service is asked when it does not say, and how much rarer after it was too often.
+const USUAL_INTERVAL_S: i64 = 5
+const SLOWER_BY_S: i64 = 5
+
+pub const TIMED_OUT: str = "Timed out waiting for T3 Connect authorization."
+const NOT_AUTHORIZED: str = "Could not authorize the T3 Connect CLI."
+pub const BAD_CALLBACK: str = "Invalid T3 Connect authorization callback."
+
+pub fn no_sign_in(why: str) -> Problem { .SignIn { message: why.clone(), login: false } }
+
+/// One try at signing in with this machine's browser. The service sends the browser back to
+/// [[REDIRECT_URI]] with a code that only the holder of `verifier` can use.
+pub struct Attempt { state: str, verifier: str, pub url: str }
+
+pub fn Attempt.new() -> Attempt needs { std.sys.Env, std.sys.Random } fails { Problem } {
+    let app = hosted_app()?
+    let verifier = b64url(random(32)?)
+    let state = b64url(random(16)?)
+    let challenge = b64url(std.crypto.sha256(std.bytes.of_str(verifier)))
+    Attempt { url: "$app/connect#state=$state&challenge=$challenge&port=$LOOPBACK_PORT", state, verifier }
+}
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Problem } {
+    let bytes = std.sys.Random.bytes(n) catch { _ => fail no_sign_in(NOT_AUTHORIZED) }
+    bytes.clone()
+}
+
+/// What a request that reached the callback's address was.
+@derive(Eq, Show)
+pub enum Callback { Code(str), Invalid, Elsewhere }
+
+/// Reads a request's first line. Anything on this machine can send one, so only the state that
+/// went out with the link makes it count.
+pub fn Attempt.read(a: Attempt, line: str) -> Callback {
+    let parts = std.text.split(line, " ")
+    if parts.len() < 2 || parts[0] != "GET" { return .Elsewhere }
+    let u: Option<std.url.Url> = try std.url.parse("http://127.0.0.1:$LOOPBACK_PORT${parts[1]}")
+    let url = u ?? return .Elsewhere
+    if url.path != "/callback" { return .Elsewhere }
+    let query = url.query ?? ""
+    let state: Option<str> = try std.url.query_param(query, "state")
+    let code: Option<str> = try std.url.query_param(query, "code")
+    if !std.crypto.ct_eq(std.bytes.of_str(state ?? ""), std.bytes.of_str(a.state)) || (code ?? "").is_empty() { .Invalid } else { .Code(code ?? "") }
+}
+
+/// Trades a code for a sign-in.
+pub fn Attempt.redeem(a: Attempt, code: str) -> CliToken needs { std.sys.Env, std.sys.Clock, http.Client } fails { Problem } {
+    let service = sign_in()?
+    let fields: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", REDIRECT_URI.clone()), ("client_id", service.client.clone()), ("code_verifier", a.verifier.clone())]
+    let answer = post_form("${service.origin}/oauth/token", fields).ok() ?? fail no_sign_in(NOT_AUTHORIZED)
+    if answer.status < 200 || answer.status >= 300 { fail no_sign_in(NOT_AUTHORIZED) }
+    granted(answer, "", t3.config.now_ms()) ?? fail no_sign_in(NOT_AUTHORIZED)
+}
+
+/// A sign-in that a person approves on any device.
+pub struct DeviceCode { secret: str, interval_s: i64, until: i64, pub page: str, pub code: str, pub minutes: i64 }
+
+pub fn ask_device_code() -> DeviceCode needs { std.sys.Env, std.sys.Clock, http.Client } fails { Problem } {
+    let service = sign_in()?
+    let bad = no_sign_in(NOT_AUTHORIZED)
+    let answer = post_form("${service.origin}/oauth/device_authorization", [("client_id", service.client.clone()), ("scope", SIGN_IN_SCOPES.clone())]).ok() ?? fail bad
+    if answer.status < 200 || answer.status >= 300 { fail bad }
+    device_code_in(t3.config.parse(answer.body) ?? .Null, t3.config.now_ms()) ?? fail bad
+}
+
+fn device_code_in(v: std.json.Value, now: i64) -> Option<DeviceCode> {
+    let life = std.num.min(t3.config.get_i64(v, "expires_in")?, 86_400)
+    let plain = t3.config.get_str(v, "verification_uri")?
+    let page = t3.config.get_str(v, "verification_uri_complete") ?? plain
+    let code = t3.config.get_str(v, "user_code")?
+    // Both go to a terminal, which control characters could redraw.
+    if std.bytes.of_str("$page$code").any({ b => b < 32 || b == 127 }) { return .None }
+    .Some(DeviceCode {
+        secret: t3.config.get_str(v, "device_code")?, page, code
+        interval_s: std.num.max(t3.config.get_i64(v, "interval") ?? USUAL_INTERVAL_S, 1)
+        until: now + life * 1000, minutes: std.num.max((life + 30) / 60, 1)
+    })
+}
+
+/// What the service said to one question about a device code.
+enum Verdict { Granted(CliToken), Pending, Slower, Failed(str) }
+
+fn verdict(a: Option<Answer>, now: i64) -> Verdict {
+    // No answer or a broken service: the code may still be good, so ask again, but later.
+    let answer = a ?? return .Slower
+    if answer.status >= 500 { return .Slower }
+    if answer.status >= 200 && answer.status < 300 { return match granted(answer, "", now) { .Some(t) => .Granted(t), .None => .Failed(NOT_AUTHORIZED.clone()) } }
+    match t3.config.get_str(t3.config.parse(answer.body) ?? .Null, "error") ?? "" {
+        "authorization_pending" => .Pending
+        "slow_down" => .Slower
+        "expired_token" => .Failed(TIMED_OUT.clone())
+        "access_denied" => .Failed("T3 Connect authorization was denied in the browser.")
+        _ => .Failed(NOT_AUTHORIZED.clone())
+    }
+}
+
+/// Waits until somebody approved the code, turned it down, or it expired.
+pub fn DeviceCode.wait(d: DeviceCode) -> CliToken needs { std.sys.Env, std.sys.Clock, http.Client } fails { Problem } {
+    let service = sign_in()?
+    let every = d.interval_s
+    loop {
+        let left = d.until - t3.config.now_ms()
+        if left <= 0 { fail no_sign_in(TIMED_OUT) }
+        std.time.sleep(std.time.Duration { ns: std.num.min(every * 1000, left) * 1_000_000 })
+        if t3.config.now_ms() >= d.until { fail no_sign_in(TIMED_OUT) }
+        let asked = post_form("${service.origin}/oauth/token", [("grant_type", DEVICE_GRANT.clone()), ("device_code", d.secret.clone()), ("client_id", service.client.clone())])
+        match verdict(asked.ok(), t3.config.now_ms()) {
+            .Granted(token) => return token
+            .Pending => {}
+            .Slower => { every += SLOWER_BY_S }
+            .Failed(why) => fail no_sign_in(why)
+        }
+    }
+}
+
+pub fn store_token(s: Secrets, t: CliToken) needs { std.sys.Fs, std.sys.Random } fails { Problem } { s.set(CLI_TOKEN, t.json())? }
+
+/// Forgets the CLI's sign-in on this machine.
+pub fn forget_token(s: Secrets) needs { std.sys.Fs } fails { Problem } {
+    s.remove(CLI_TOKEN) catch { _ => fail no_sign_in("Could not remove the stored T3 Connect CLI credential.") }
+}
+
+/// Ends the link at the relay with the CLI's sign-in. `None` when nobody is signed in, `false`
+/// when the relay knew no such link.
+pub fn Connect.unlink_at_relay(c: Connect) -> Option<bool> needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Clock, http.Client } fails { Problem } {
+    let token = c.token()? ?? return .None
+    let answer = ask_relay(.Delete, "${relay_url()?}/v1/client/environment-links/${escaped(c.environment)}", .Some(token.access), .None, RELAY_TIMEOUT_MS, t3.config.now_ms())?
+    .Some(t3.config.get_bool(answer, "ok") ?? fail unanswered("The relay returned an unexpected response."))
+}
+
+test "only the browser that got the link can finish the sign-in" {
+    let a = Attempt { state: "s-1", verifier: "v", url: "" }
+    assert a.read("GET /callback?code=c%2F1&state=s-1 HTTP/1.1") == .Code("c/1")
+    assert a.read("GET /callback?state=s-1&code=x&state=other HTTP/1.1") == .Code("x")
+    for bad in ["GET /callback?code=c&state=s-2 HTTP/1.1", "GET /callback?code=c HTTP/1.1", "GET /callback?state=s-1 HTTP/1.1", "GET /callback HTTP/1.1"] { assert a.read(bad) is .Invalid }
+    for other in ["POST /callback?code=c&state=s-1 HTTP/1.1", "GET /favicon.ico HTTP/1.1", "", "GET"] { assert a.read(other) is .Elsewhere }
+}
+
+fn said(status: u16, body: str) -> Option<Answer> { .Some(Answer { status, body: body.clone(), retry_after: .None, ray: .None }) }
+
+test "a device code is asked about until the service gives a final word" {
+    assert verdict(.None, 0) is .Slower && verdict(said(503, ""), 0) is .Slower && verdict(said(400, r#"{"error":"slow_down"}"#), 0) is .Slower
+    assert verdict(said(400, r#"{"error":"authorization_pending"}"#), 0) is .Pending
+    assert verdict(said(400, r#"{"error":"access_denied"}"#), 0) is .Failed(_) && verdict(said(302, ""), 0) is .Failed(_)
+    assert verdict(said(200, r#"{"access_token":"a","refresh_token":"r","expires_in":60,"token_type":"Bearer"}"#), 5) is .Granted(t) && t.expires_ms == 60_005
+    let v = t3.config.parse(r#"{"device_code":"d","user_code":"AB-CD","verification_uri":"https://x","expires_in":600}"#)?
+    assert device_code_in(v, 0) is .Some(d) && d.minutes == 10 && d.interval_s == 5 && d.page == "https://x"
+    assert device_code_in(t3.config.parse(r#"{"device_code":"d","user_code":"\u001b[2J","verification_uri":"https://x","expires_in":600}"#)?, 0) is .None
+}

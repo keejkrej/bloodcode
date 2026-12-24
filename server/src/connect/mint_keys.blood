@@ -1,0 +1,205 @@
+/// The keys whose signatures count as the relay's. Linking pins one. Later the relay may publish
+/// manifests, each signed by a key of the set it replaces, and what a manifest leaves out is retired.
+namespace t3.connect
+
+const MAX_KEYS: u64 = 8
+const MAX_MANIFESTS: u64 = 256
+const DISCOVERY_MS: u64 = 3_000
+const REFRESH_EVERY_MS: i64 = 60_000
+const REFRESH_AHEAD_MS: i64 = 86_400_000
+const REFRESH_BACKOFF_MS: i64 = 2_000
+const READY_EVERY_MS: i64 = 86_400_000
+const READY_RETRY_MS: i64 = 600_000
+
+/// The keys in force. `root` is the pinned key they descend from.
+struct KeySet { root: str, generation: i64, keys: Vec<MintKey> }
+
+/// The set together with the two files it was read from.
+struct Snapshot { pinned: str, stored: Option<str>, set: KeySet }
+
+/// When to ask the relay about its keys again. `epoch` counts the links made since the start.
+pub struct KeyTimes {
+    epoch: u64 = 0
+    generation: i64 = 0
+    next: i64 = 0
+    failures: i64 = 0
+    succeeded: Option<i64> = .None
+    ready_next: i64 = 0
+    /// Set when a token verified and a look at the relay's list is due. The keeper does it.
+    refresh_due: bool = false
+    ready_due: bool = false
+}
+
+/// A link was written or removed, so what was learnt for the old one is void.
+fn KeyTimes.relinked(mut t: KeyTimes) { let epoch = t.epoch + 1; t = KeyTimes { epoch } }
+
+enum Checked {
+    Good(std.json.Value)
+    Bad
+    /// Signed with a key this home does not know, which may be too new rather than false.
+    Unknown
+}
+
+fn unreadable() -> Problem { disk("The relay's keys cannot be read.") }
+
+fn manifest_keys(v: std.json.Value) -> Option<Vec<MintKey>> {
+    let list = t3.config.items_of(t3.config.get(v, "keys") ?? .Null)
+    if list.is_empty() || list.len() > MAX_KEYS { return .None }
+    let out: Vec<MintKey> = []
+    for item in list {
+        let key = mint_key_of(item)?
+        for have in out { if have.kid == key.kid { return .None } }
+        out.push(key)
+    }
+    .Some(out)
+}
+
+/// Reads the manifest before the pin. Linking writes them the other way round, so an old pin is
+/// never taken without the manifest that may have retired it.
+fn read_keys(s: Secrets) -> Snapshot needs { std.sys.Fs } fails { Problem } {
+    let stored = s.get(MINT_MANIFEST)?
+    let pinned = s.get(MINT_KEY)? ?? fail disk("Cloud mint public key is not installed for this environment.")
+    if stored is .Some(text) {
+        let v = t3.config.parse(text) ?? .Null
+        let root = t3.config.get_str(v, "root") ?? fail unreadable()
+        let generation = t3.config.get_i64(v, "generation") ?? fail unreadable()
+        // A set that cannot be read verifies nothing. Falling back would revive retired keys.
+        let keys = manifest_keys(v) ?? fail unreadable()
+        if generation < 1 { fail unreadable() }
+        if root == pinned { return Snapshot { pinned, stored, set: KeySet { root, generation, keys } } }
+    }
+    let keys: Vec<MintKey> = []
+    if mint_key_of_pem(pinned) is .Some(key) { keys.push(key) }
+    Snapshot { pinned: pinned.clone(), stored, set: KeySet { root: pinned, generation: 0, keys } }
+}
+
+fn KeySet.usable(set: KeySet) -> Vec<MintKey> {
+    let out: Vec<MintKey> = []
+    for key in set.keys { if key.public is .Some(_) { out.push(key.clone()) } }
+    out
+}
+
+fn KeySet.key(set: KeySet, kid: str) -> Option<Vec<u8>> {
+    for key in set.keys { if key.kid == kid { return key.public.clone() } }
+    .None
+}
+
+/// The set after `manifests`, taking each that a key of the set so far signed.
+fn follow(issuer: str, start: KeySet, manifests: Vec<str>) -> KeySet {
+    let set = start.clone()
+    for token in manifests {
+        let kid = t3.config.get_str(header_of(token) ?? .Null, "kid") ?? continue
+        let signer = set.key(kid) ?? continue
+        let claims = open_token(token, signer.view_of(), KEY_MANIFEST) ?? continue
+        let generation = t3.config.get_i64(claims, "gen") ?? continue
+        if t3.config.get_str(claims, "iss") != .Some(issuer_name(issuer)) || generation <= set.generation || generation < 1 { continue }
+        let keys = manifest_keys(claims) ?? continue
+        set = KeySet { root: set.root.clone(), generation, keys }
+    }
+    set
+}
+
+fn KeySet.stored(set: KeySet) -> str {
+    let keys: Vec<str> = []
+    for key in set.keys { keys.push(t3.config.text_of(key.raw)) }
+    "{\"root\":${quoted(set.root)},\"generation\":${set.generation},\"keys\":[${std.text.join(keys, ",")}]}"
+}
+
+fn manifests_in(v: std.json.Value) -> Vec<str> fails { Problem } {
+    let list = t3.config.items_of(t3.config.get(v, "manifests") ?? fail unanswered("The relay returned an unexpected response."))
+    if list.len() > MAX_MANIFESTS { fail unanswered("The relay returned an unexpected response.") }
+    let out: Vec<str> = []
+    for item in list { if item is .Str { value } { out.push(value.clone()) } }
+    out
+}
+
+/// Keeps a newer set unless the link changed while the relay was asked.
+fn Connect.keep_keys(c: Connect, epoch: u64, start: Snapshot, reached: KeySet) needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    if reached.generation <= start.set.generation { return }
+    let kept: Result<(), Problem> = std.sync.Shared.with_mutex(c.keys, |mut t| -> Result<(), Problem> { try {
+        if t.epoch != epoch { return .Ok(()) }
+        let now = read_keys(c.secrets)?
+        if now.pinned != start.pinned || now.stored != start.stored { return .Ok(()) }
+        c.secrets.set(MINT_MANIFEST, reached.stored())?
+        t.generation = reached.generation
+    } })
+    kept?
+}
+
+/// Follows the relay's manifests from the set in force. Asked at most once a minute, because
+/// anyone can send a token that names an unknown key.
+fn Connect.refresh_keys(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    std.sync.Shared.with_mutex(c.refreshing, |_| {
+        let now = t3.config.now_ms()
+        let due: Option<u64> = std.sync.Shared.with_mutex(c.keys, |mut t| -> Option<u64> { t.refresh_due = false; if now < t.next { .None } else { .Some(t.epoch) } })
+        let epoch = match due { .Some(e) => e, .None => return }
+        let done: Result<(), Problem> = try {
+            let start = read_keys(c.secrets)?
+            let relay = c.secrets.get(RELAY_URL)? ?? return
+            let v = match (try ask_relay(.Get, "${issuer_name(relay)}/v1/cloud-mint-keys?after=${start.set.generation}", .None, .None, DISCOVERY_MS, now)) {
+                .Ok(found) => found
+                // A relay without the list has never changed its key.
+                .Err(e) => if e is .Relay { status, .. } && status == 404 { t3.config.parse("{\"manifests\":[]}") ?? .Null } else { fail e }
+            }
+            c.keep_keys(epoch, start, follow(issuer, start.set, manifests_in(v)?))?
+        }
+        let ended = t3.config.now_ms()
+        std.sync.Shared.with_mutex(c.keys, |mut t| {
+            if t.epoch != epoch { return }
+            match done {
+                .Ok(_) => { t.failures = 0; t.next = now + REFRESH_EVERY_MS; t.succeeded = .Some(now) }
+                .Err(_) => { t.next = ended + std.num.min(REFRESH_EVERY_MS, REFRESH_BACKOFF_MS << std.num.min(t.failures, 10)); t.failures += 1 }
+            }
+        })
+    })
+}
+
+/// Tells the relay that this home can verify its newer key, so it may retire the older one.
+fn Connect.report_ready(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+    let _: Option<()> = try {
+        let now = t3.config.now_ms()
+        let epoch = std.sync.Shared.with_mutex(c.keys, |mut t| -> u64 { t.ready_due = false; t.epoch })
+        let start = read_keys(c.secrets)?
+        let relay = c.secrets.get(RELAY_URL)? ?? return
+        let credential = c.secrets.get(CREDENTIAL)? ?? return
+        let kids: Vec<str> = []
+        for key in start.set.usable() { kids.push(quoted(key.kid)) }
+        if kids.len() < 2 { return }
+        let body = "{\"generation\":${start.set.generation},\"keys\":[${std.text.join(kids, ",")}]}"
+        let v = ask_relay(.Post, "${issuer_name(relay)}/v1/environments/${escaped(c.environment)}/mint-key-readiness", .Some(credential), .Some(body), DISCOVERY_MS, now)?
+        c.keep_keys(epoch, start, follow(issuer, start.set, manifests_in(v)?))?
+        let wait = match t3.config.get_i64(v, "retryAfterSeconds") { .Some(s) => std.num.min(READY_EVERY_MS, std.num.max(60_000, s * 1000)), .None => READY_EVERY_MS }
+        std.sync.Shared.with_mutex(c.keys, |mut t| { if t.epoch == epoch { t.ready_next = now + wait } })
+    }
+}
+
+/// Checks a token of the relay's with the keys in force.
+fn Connect.check_token(c: Connect, token: str, typ: str, issuer: str, audience: str) -> Checked
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem }
+{
+    let header = header_of(token) ?? return .Bad
+    let named = t3.config.get(header, "kid")
+    let kid = t3.config.get_str(header, "kid")
+    if named is .Some(_) && kid is .None { return .Bad }
+    if !c.secrets.has(MINT_KEY)? { fail disk("Cloud mint public key is not installed for this environment.") }
+    let set = match (try read_keys(c.secrets)) { .Ok(s) => s.set.clone(), .Err(_) => return .Unknown }
+    if kid is .Some(id) && set.key(id) is .None {
+        c.refresh_keys(issuer)
+        set = match (try read_keys(c.secrets)) { .Ok(s) => s.set.clone(), .Err(_) => return .Unknown }
+    }
+    let usable = set.usable()
+    let key = match kid {
+        .Some(id) => set.key(id) ?? return .Unknown
+        // Relays from before key ids sign with the pinned key, which counts until it is retired.
+        .None => if set.generation == 0 && !usable.is_empty() { usable[0].public.clone() ?? return .Bad } else { return .Bad }
+    }
+    let claims = open_token(token, key.view_of(), typ) ?? return .Bad
+    let now = t3.config.now_ms()
+    if !claims_hold(claims, issuer, audience, now) { return .Bad }
+    std.sync.Shared.with_mutex(c.keys, |mut t| {
+        let checked = match t.succeeded { .Some(at) => now - at <= REFRESH_AHEAD_MS, .None => false }
+        if now >= t.next && !checked { t.refresh_due = true }
+        if kid is .Some(_) && usable.len() > 1 && now >= t.ready_next { t.ready_due = true; t.ready_next = now + READY_RETRY_MS }
+    })
+    .Good(claims)
+}

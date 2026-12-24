@@ -1,0 +1,169 @@
+/// What a thread's list row means to somebody away from the machine: working, waiting for them,
+/// finished or failed. The rules are the original's, so its phone app shows the same.
+namespace t3.connect
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Starting, Running, WaitingForApproval, WaitingForInput, Completed, Failed }
+
+fn Phase.id(p: Phase) -> str {
+    match p {
+        .Starting => "starting"
+        .Running => "running"
+        .WaitingForApproval => "waiting_for_approval"
+        .WaitingForInput => "waiting_for_input"
+        .Completed => "completed"
+        .Failed => "failed"
+    }
+}
+
+fn Phase.headline(p: Phase) -> str {
+    match p {
+        .Starting => "Starting agent"
+        .Running => "Agent is working"
+        .WaitingForApproval => "Approval needed"
+        .WaitingForInput => "Waiting for input"
+        .Completed => "Agent finished"
+        .Failed => "Agent failed"
+    }
+}
+
+fn Phase.is_working(p: Phase) -> bool { p is .Starting || p is .Running }
+fn Phase.is_waiting(p: Phase) -> bool { p is .WaitingForApproval || p is .WaitingForInput }
+fn Phase.is_result(p: Phase) -> bool { p is .Completed || p is .Failed }
+
+/// Something only the user can end, named so that each wait alerts once.
+struct Wait { id: str, input: bool }
+
+/// A wait of a thread below the one shown, with that thread's own time.
+struct ChildWait { child: str, wait: Wait, updated_at: str }
+
+fn is_side_chat(t: t3.orch.J) -> bool { t.path("lineage", "sideChat") is .Some(v) && v is .Bool(b) && b }
+fn is_child(t: t3.orch.J) -> bool { t.path("lineage", "relationshipToParent") is .Some(v) && v is .Str(s) && s == "subagent" }
+fn is_step(t: t3.orch.J) -> bool { t.path("lineage", "workflowStep") is .Some(v) && v is .Bool(b) && b }
+fn is_shown(t: t3.orch.J) -> bool { !is_child(t) && !is_side_chat(t) && !is_step(t) }
+
+fn tasks_of(t: t3.orch.J) -> Vec<t3.orch.J> { if t.copy_at("pendingBackgroundTasks") is .Some(.Arr(tasks)) { tasks } else { [] } }
+
+/// Whether the thread's work goes on after its run.
+fn holds_completion(tasks: Vec<t3.orch.J>) -> bool { tasks.any({ t => t.is_true("awaited") || t.str_or("kind", "") is "subagent" | "background_task" }) }
+
+/// Whether the monitor that started the last run still watches.
+fn watches_on(t: t3.orch.J, tasks: Vec<t3.orch.J>) -> bool {
+    t.is_true("latestRunBackgroundWake") && tasks.any({ k => k.is_str("kind", "monitor") && !k.str_or("taskId", "").starts_with("pull-request-watch:") })
+}
+
+/// What a subagent or side chat waits on the user for. Its parent answers other questions.
+fn child_wait(t: t3.orch.J) -> Option<Wait> {
+    if !t.lacks("archivedAt") { return .None }
+    let subagent = is_child(t) && !t.is_str("creationSource", "provider")
+    if !subagent && !is_side_chat(t) { return .None }
+    if subagent && t.copy_at("pendingRuntimeRequest") is .Some(request) && !request.is_null() {
+        let kind = request.str_or("kind", "")
+        let only_user = request.is_true("userOnly")
+        // A link card outlives the run that posted it, as does a background agent's approval.
+        let outlives = only_user || (kind != "user_input" && (t.int_at("runningSubagentCount") ?? 0) > 0)
+        if kind != "auth_refresh" && (kind != "user_input" || only_user) && (!t.lacks("activityRunStatus") || outlives) {
+            return .Some(Wait { id: request.str_or("id", ""), input: kind == "user_input" })
+        }
+    }
+    let (best, best_at) = ("", "")
+    for task in tasks_of(t) {
+        if !task.is_true("needsUserAction") { continue }
+        let (id, at) = (task.str_or("taskId", ""), task.str_or("needsUserActionAt", ""))
+        if best.is_empty() || at > best_at || (at == best_at && id > best) { best = id; best_at = at }
+    }
+    if best.is_empty() { return .None }
+    .Some(Wait { id: if best_at.is_empty() { "background:$best" } else { "background:$best@$best_at" }, input: true })
+}
+
+fn raw_phase(t: t3.orch.J, child: Option<ChildWait>) -> Option<Phase> {
+    let kind = if t.path("pendingRuntimeRequest", "kind") is .Some(.Str(k)) { k.clone() } else { "" }
+    if kind == "user_input" { return .Some(.WaitingForInput) }
+    if !t.lacks("pendingRuntimeRequest") && kind != "auth_refresh" { return .Some(.WaitingForApproval) }
+    let tasks = tasks_of(t)
+    if tasks.any({ k => k.is_true("needsUserAction") }) { return .Some(.WaitingForInput) }
+    // A parent may have finished its own turn while a child goes on.
+    if child is .Some(c) { return .Some(if c.wait.input { .WaitingForInput } else { .WaitingForApproval }) }
+    match t.str_at("activityRunStatus") ?? t.str_or("status", "") {
+        "preparing" | "starting" => .Some(.Starting)
+        "running" | "waiting" => .Some(.Running)
+        "completed" => .Some(if holds_completion(tasks) || watches_on(t, tasks) { .Running } else { .Completed })
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+/// The phase to show for the thread, or `None` when it has nothing to say.
+fn phase_of(t: t3.orch.J, child: Option<ChildWait>) -> Option<Phase> {
+    let side = is_side_chat(t)
+    if !side && !is_shown(t) { return .None }
+    let phase = raw_phase(t, child)?
+    // Its waits reach the user through its parent.
+    if side && !phase.is_result() { return .None }
+    // A stopped run, or a scheduled check that said nothing, has no result.
+    if phase is .Completed && (t.is_true("latestRunStopRequested") || t.is_true("latestRunQuiet")) { return .None }
+    // Another environment asked for this work, and tells its user.
+    if !t.lacks("delegatedFrom") && phase.is_result() { return .None }
+    if t.is_str("settledOverride", "settled") {
+        let status = t.str_at("activityRunStatus") ?? t.str_or("status", "")
+        if (phase.is_result() || (phase is .Running && status == "completed")) && !holds_completion(tasks_of(t)) { return .None }
+    }
+    .Some(phase)
+}
+
+/// What the relay gets to show for a thread.
+struct Shown { phase: Phase, project_title: str, thread_title: str, model: str, updated_at: str, link: str }
+
+/// The state as JSON, without its time when `at` is `None`.
+fn Shown.json(s: Shown, environment: str, thread: str, at: Option<str>) -> str {
+    let detail = match s.phase { .Completed => ",\"detail\":\"Review the completed task.\"", .Failed => ",\"detail\":\"The agent run failed.\"", _ => "" }
+    let time = if at is .Some(t) { ",\"updatedAt\":${quoted(t)}" } else { "" }
+    "{\"environmentId\":${quoted(environment)},\"threadId\":${quoted(thread)},\"projectTitle\":${quoted(s.project_title)},\"threadTitle\":${quoted(s.thread_title)},\"phase\":\"${s.phase.id()}\",\"headline\":\"${s.phase.headline()}\"$detail,\"modelTitle\":${quoted(s.model)}$time,\"deepLink\":${quoted(s.link)}}"
+}
+
+fn show(environment: str, project_title: str, t: t3.orch.J, child: Option<ChildWait>) -> Option<Shown> {
+    let phase = phase_of(t, child)?
+    let own = t.str_or("updatedAt", "")
+    .Some(Shown {
+        phase, project_title: project_title.clone(), thread_title: t.str_or("title", ""), model: if t.path("modelSelection", "model") is .Some(.Str(m)) { m.clone() } else { "" }
+        updated_at: match child { .Some(c) => if c.updated_at > own { c.updated_at.clone() } else { own }, .None => own }
+        link: "/threads/${escaped(environment)}/${escaped(t.str_or("id", ""))}"
+    })
+}
+
+/// Whether the user put the thread aside for a time that its last run ended in.
+fn completed_while_snoozed(t: t3.orch.J) -> bool {
+    let ended = t3.orch.time_of(t, "latestRunCompletedAt") ?? return false
+    if t3.orch.time_of(t, "snoozedAt") is .Some(from) && ended < from { return false }
+    t3.orch.is_snoozed(t, ended)
+}
+
+fn row(more: str) -> t3.orch.J { t3.orch.J.stored("{\"id\":\"thread:1\",\"title\":\"T\",\"status\":\"idle\",\"updatedAt\":\"2026-01-02T00:00:00.000Z\",\"modelSelection\":{\"model\":\"m\"},\"pendingBackgroundTasks\":[],\"lineage\":{\"relationshipToParent\":null}$more}") }
+
+fn phase_with(more: str) -> Option<Phase> { phase_of(row(more), .None) }
+
+fn wait_with(more: str) -> Option<Wait> { child_wait(t3.orch.J.stored("{\"lineage\":{\"relationshipToParent\":\"subagent\"},\"archivedAt\":null$more}")) }
+
+test "a thread's row says what its user should know" {
+    assert phase_with("") is .None
+    assert phase_with(",\"activityRunStatus\":\"starting\"") == .Some(.Starting)
+    assert phase_with(",\"activityRunStatus\":\"waiting\"") == .Some(.Running)
+    assert phase_of(t3.orch.J.stored(row("").text().replace("\"idle\"", "\"completed\"")), .None) == .Some(.Completed)
+    assert phase_with(",\"activityRunStatus\":\"completed\",\"settledOverride\":\"settled\"") is .None
+    assert phase_with(",\"activityRunStatus\":\"completed\",\"latestRunStopRequested\":true") is .None
+    assert phase_with(",\"activityRunStatus\":\"failed\",\"delegatedFrom\":{}") is .None
+    assert phase_with(",\"activityRunStatus\":\"running\",\"pendingRuntimeRequest\":{\"kind\":\"command_approval\"}") == .Some(.WaitingForApproval)
+    assert phase_with(",\"activityRunStatus\":\"running\",\"pendingRuntimeRequest\":{\"kind\":\"auth_refresh\"}") == .Some(.Running)
+    assert phase_with(",\"pendingRuntimeRequest\":{\"kind\":\"user_input\"}") == .Some(.WaitingForInput)
+}
+
+test "a state reads as the original writes it, and links to its thread" {
+    let shown = show("env", "P", row(",\"activityRunStatus\":\"running\""), .None) ?? return
+    assert shown.json("env", "thread:1", .Some(shown.updated_at.clone())) == "{\"environmentId\":\"env\",\"threadId\":\"thread:1\",\"projectTitle\":\"P\",\"threadTitle\":\"T\",\"phase\":\"running\",\"headline\":\"Agent is working\",\"modelTitle\":\"m\",\"updatedAt\":\"2026-01-02T00:00:00.000Z\",\"deepLink\":\"/threads/env/thread%3A1\"}"
+}
+
+test "a subagent waits for the user only with a card or a background task that needs them" {
+    assert wait_with(",\"activityRunStatus\":\"running\",\"pendingRuntimeRequest\":{\"id\":\"r\",\"kind\":\"user_input\"}") is .None
+    assert wait_with(",\"pendingRuntimeRequest\":{\"id\":\"r\",\"kind\":\"user_input\",\"userOnly\":true}") is .Some(w) && w.input && w.id == "r"
+    assert wait_with(",\"pendingBackgroundTasks\":[{\"taskId\":\"a\",\"needsUserAction\":true,\"needsUserActionAt\":\"1\"},{\"taskId\":\"b\",\"needsUserAction\":true,\"needsUserActionAt\":\"2\"}]") is .Some(w) && w.id == "background:b@2"
+}

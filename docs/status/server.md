@@ -28,15 +28,15 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 ## Different on purpose
 
 - A blank `--base-dir ""` counts as left out. The original takes it as `~/.t3`.
-- `pair`, `status` and `doctor` do not suggest `t3 connect`, `--tailscale` or `--fix`, which this build lacks.
-- `t3 up` sets up the service and pairing only. Where the original goes on to T3 Connect or Tailscale, it says that this build lacks them and changes nothing. `status --json` has `connect: null`.
+- `pair`, `status` and `doctor` do not suggest `--tailscale` or `--fix`, which this build lacks.
+- `t3 up` sets up the service, pairing and T3 Connect. Where the original goes on to Tailscale, it says that this build lacks it and changes nothing.
 - `service install` copies this binary and its `client/` to `runtime/versions/<version>+blood.<hash>` and its launcher to `runtime/launcher-blood`. It never touches the official versions there.
 - Our unit has the original's name, because only one of the two can serve a home, and the mark `T3CODE_SERVICE_BUILD=bloodcode`. A unit without the mark is described, never replaced, restarted or removed.
 - Under our launcher the server listens on loopback unless `service.env` or `up --lan` says otherwise. The launcher gives a stopping server 15 seconds.
 - An instance of another driver is kept as it is, and a change to one is refused. A variable that takes its value from a secret provider can be kept but not added.
 - A variable sent as "value kept" that has no saved value is refused. The original saves it without a value.
 - A file that keeps its name across builds has the time it was replaced in its `ETag`. The original's has only size and modification time, which a build can keep. Only files that `client/.vite/manifest.json` lists and that carry a hash are kept for good, as in the original.
-- Unknown `/.well-known/…` paths and `/mcp` answer 404.
+- Unknown `/.well-known/…` paths answer 404.
 - `project add` prints its error alone, without the original's stack trace.
 - Invalid payloads for settings and keybindings are typed failures. The original dies with a defect.
 - Unknown `/api/…` paths answer 404. The original serves the web client's page.
@@ -46,12 +46,12 @@ working was run on macOS (arm64), on fresh test homes. What was run on Linux is 
 
 Each of these is refused with a message or an error, except where noted.
 
-- DPoP, T3 Connect, MCP sign-in, and pairing codes for agents or linked environments. A key-bound credential is always refused.
+- MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `T3CODE_TAILSCALE_SERVE` only prints a warning.
 - IPv6 listeners.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
-- `t3 thread`, which the original runs over its MCP orchestrator, and `connect`. Other commands that `t3 --help` lists and this page does not are refused too.
+- `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
 - `service protect` on Linux, and a service on Windows (`docs/WINDOWS.md` lists what else is missing there). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
 - Migrations of settings from old versions, and client addresses in the session list when listening beyond loopback.
