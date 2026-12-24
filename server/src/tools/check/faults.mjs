@@ -18,6 +18,8 @@ let caller = "near";
 const task = (id) => near.read(caller).then((p) => p.subagents.find((s) => s.id === id));
 const ended = (id, ms = 20_000) => until(async () => { const t = await task(id); return t?.result !== undefined && t?.result !== null && t; }, ms);
 
+const unauthorized = Symbol("unauthorized");
+
 /** Speaks enough of a T3 Code server to be linked. `tools` answers the calls. */
 async function liar(tools) {
   const json = (r, v, status = 200, more = {}) => { r.writeHead(status, { "content-type": "application/json", ...more }); r.end(JSON.stringify(v)); };
@@ -42,7 +44,9 @@ async function liar(tools) {
       const session = { "mcp-session-id": "s" };
       if (m.method === "initialize") return json(r, { jsonrpc: "2.0", id: m.id, result: {} }, 200, session);
       if (!m.id) { r.writeHead(202); return r.end(); }
-      return json(r, { jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify(await tools(m.params.name, m.params.arguments)) }] } }, 200, session);
+      const result = await tools(m.params.name, m.params.arguments);
+      if (result === unauthorized) return json(r, { error: "unauthorized" }, 401);
+      return json(r, { jsonrpc: "2.0", id: m.id, result: { content: [{ type: "text", text: JSON.stringify(result) }] } }, 200, session);
     });
   });
   await new Promise((done) => server.listen(+port + 1, "127.0.0.1", done));
@@ -51,10 +55,14 @@ async function liar(tools) {
 
 async function lies() {
   const seen = { reads: 0, lists: 0 };
-  let release;
+  let release, rejectOld;
   let launched = 0;
   let read;
   const far = await liar(async (tool, input) => {
+    if (tool === "t3_thread_read" && input.threadId === "late") {
+      await new Promise((resolve) => { rejectOld = resolve; });
+      return unauthorized;
+    }
     if (tool === "t3_thread_wait" && input.threadId === "held") await new Promise((resolve) => { release = resolve; });
     if (tool === "t3_thread_launch") { launched++; return { threadId: `far-${launched}`, runId: `r${launched}`, projectId: "p", modelSelection: { instanceId: "codex", model: "m" } }; }
     if (tool === "t3_thread_wait") return { threadId: input.threadId, runId: input.threadId.replace("far-", "r"), status: "completed", timedOut: false };
@@ -132,6 +140,13 @@ async function lies() {
     await link();
     const said = await agent.call("delegate_task", { task: "x", mode: "async", target: { environmentId: "e-liar", providerInstanceId: "codex", model: "m" } });
     check("liar: a list of projects without an end ends", seen.lists > 0 && seen.lists <= 100, [seen.lists, said]);
+    const late = agent.call("t3_thread_read", { threadId: "late", environmentId: "e-liar" });
+    if (!await until(() => rejectOld, 5000)) throw new Error("the stand-in did not receive the old grant");
+    await link();
+    rejectOld();
+    const rejected = await late;
+    const present = (await near.must("peerLinks.names", {})).links.some((l) => l.environmentId === "e-liar");
+    check("a delayed 401 cannot expire a replacement link", !!(rejected.failed || rejected.refused) && present);
   } finally { far.close(); }
 }
 
