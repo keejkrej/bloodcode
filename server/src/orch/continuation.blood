@@ -1,0 +1,360 @@
+/// Work that goes on by itself after a restart, unless the setting `continueThreadsAfterServerUpdate`
+/// is off: a turn the restart cut, or a thread whose agent waited for something in the background.
+///
+/// What is to go on is noted as an owed effect when the turn is settled, by the server that ends or,
+/// after a crash, by the next one. The engine then sends the agent a message of its own. Its id comes
+/// from the run it goes on with, so a run is taken up once at most, however often the server starts.
+namespace t3.orch
+
+const CONTINUE_PROMPT: str = "Continue where you left off. Your last turn was cut short, so a command or other action it started may have finished or may still be running. Before you repeat one that changes state, confirm it did not take effect and is not still running; if you cannot tell, say so instead of repeating it."
+const LOST_HEAD: str = "Note: the T3 server restarted, and this background work was cancelled before it finished. It will not report back on its own, so resume or restart what you still need and wait for its result:"
+
+const CONTINUE: str = "provider-runtime.continue"
+/// The run that a run goes on with.
+const ORIGIN: str = "restartContinuationOfRunId"
+
+/// Crashes in a row that a turn may meet and still go on.
+const MOST_CRASHES: i64 = 3
+/// The same without a count: so many continuations within [[CHAIN_MS]].
+const CHAIN_MS: i64 = 300000
+/// How often a prompt no provider took up is sent again.
+const MOST_RESENDS: i64 = 3
+/// How old the note of the server that ended may be, for a message of the user to be sent again.
+const RESEND_AGE_MS: i64 = 300000
+
+/// The settings as the user wrote them. Null when they cannot be read, and then nothing goes on.
+fn restart_settings(path: str) -> J needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(path) ?? true) { return J.Obj([]) }
+    J.stored(t3.config.relax(small_text(path)))
+}
+
+/// Whether threads of the project go on by themselves.
+fn goes_on(settings: J, project: str) -> bool {
+    if !(settings is .Obj(_)) { return false }
+    let key = "continueThreadsAfterServerUpdate"
+    let own = (settings.copy_at("projectSettingsOverrides") ?? J.Null).copy_at(project) ?? J.Null
+    if own.has(key) { own.is_true(key) } else { !settings.has(key) || settings.is_true(key) }
+}
+
+fn is_disabled(settings: J, instance: str) -> bool {
+    ((settings.copy_at("providerInstances") ?? J.Null).copy_at(instance) ?? J.Null).get("enabled") is .Some(.Bool(false))
+}
+
+fn continuation_effect(run: str) -> str { "effect:restart-continuation:$run" }
+
+/// Whether the run is about to go on.
+fn is_continued_soon(db: sqlite.Db, run: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, "SELECT 1 FROM orchestration_v2_effect_outbox WHERE effect_id = ? AND status IN ('pending', 'running')", [.Text(continuation_effect(run))])?
+}
+
+/// The runs of a thread that are about to go on.
+fn continued_soon(db: sqlite.Db, id: str) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    records(db, "runs", id, "'effect:restart-continuation:' || run_id IN (SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ?1 AND effect_type = '$CONTINUE' AND status IN ('pending', 'running'))", [])?
+}
+
+/// Whether a run counts for nothing: a restart cancelled it before it began.
+fn is_passed_over(run: J) -> bool { never_started(run) && run.lacks(ORIGIN) }
+
+/// The turn of the run's last attempt.
+fn last_turn(db: sqlite.Db, id: str, run: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    record(db, "provider_turns", id, "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+}
+
+/// Work the agent is held to wait for. A shell is most often a server that is left on.
+fn is_awaited(work: J) -> bool { work.is_true("awaited") || !(work.str_or("kind", "") is "shell" | "monitor") }
+
+/// Whether only the run's background work was lost, not its turn.
+fn lost_only_work(db: sqlite.Db, id: str, run: J) -> bool needs { sqlite.Raw } fails { ReadError } {
+    run.str_or("status", "") is "completed" | "waiting" | "cancelled" && run.len_at("restartCancelledBackgroundWork") > 0 && !last_turn(db, id, run)?.is_str("status", "cancelled")
+}
+
+/// Why a thread must not go on by itself, or nothing. `settled` is a run whose turn was over.
+fn held_back(db: sqlite.Db, thread: J, run: J, settled: bool, ms: i64) -> str needs { sqlite.Raw } fails { ReadError } {
+    let id = thread.str_or("id", "")
+    if !thread.lacks("archivedAt") { return "archived" }
+    if !thread.lacks("deletedAt") { return "deleted" }
+    if thread.is_str("settledOverride", "settled") { return "settled" }
+    if time_of(thread, "snoozedUntil") is .Some(until) { if until > ms { return "snoozed" } }
+    let turn = last_turn(db, id, run)?
+    if !settled && !turn.is_true("promptDropped") && turn.str_or("status", "") is "completed" | "failed" | "interrupted" { return "its turn is over" }
+    for r in records(db, "runtime_requests", id, "status IN ('pending', 'expired', 'cancelled')", [])? {
+        let how = (r.copy_at("responseCapability") ?? J.Null).str_or("type", "")
+        if r.str_or("kind", "") is "dynamic_tool_call" | "auth_refresh" || how == "message" { continue }
+        if r.is_str("status", "pending") || (how == "not_resumable" && !turn.is_null() && r.is_str("providerTurnId", turn.str_or("id", ""))) { return "it waited for an answer" }
+    }
+    for s in records(db, "turn_items", id, "run_id = ?2 AND type = 'secret_request'", [.Text(run.str_or("id", ""))])? {
+        if s.is_str("secretStatus", "pending") || (s.is_str("secretStatus", "cancelled") && !s.lacks("completedAt") && s.is_str("completedAt", run.str_or("completedAt", ""))) { return "it waited for a secret" }
+    }
+    ""
+}
+
+/// Whether someone stopped the run, or the run that gave it its task, before the restart.
+fn stop_reached(db: sqlite.Db, thread: J, run: J) -> bool needs { sqlite.Raw } fails { ReadError } {
+    if is_stopping(db, run.str_or("id", ""))? { return true }
+    let line = thread.copy_at("lineage") ?? J.Null
+    let origin = thread.copy_at("forkedFrom") ?? J.Null
+    let name = run.str_at("delegatedTaskId") ?? if origin.is_str("type", "node") { origin.str_or("nodeId", "") } else { "" }
+    if !line.is_str("relationshipToParent", "subagent") || line.lacks("parentThreadId") || name.len() == 0 { return false }
+    let task = record(db, "subagents", line.str_or("parentThreadId", ""), "subagent_id = ?2 AND $OPEN", [.Text(name)])? ?? J.Null
+    if task.lacks("runId") || !task.lacks("result") { return false }
+    is_stopping(db, task.str_or("runId", ""))?
+}
+
+/// The run a thread goes on with, as it stands before the end of its server is settled. `alive` are
+/// the sessions that were open: records of an older crash must not wake anything.
+fn run_to_continue(db: sqlite.Db, thread: J, alive: Vec<str>, ms: i64) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let id = thread.str_or("id", "")
+    let found = parsed_rows(db, """
+        SELECT payload_json FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status <> 'queued'
+          AND (json_extract(payload_json, '$$.startedAt') IS NOT NULL OR json_extract(payload_json, '$$.$ORIGIN') IS NOT NULL)
+        ORDER BY COALESCE(json_extract(payload_json, '$$.completedAt'), '9') DESC, ordinal DESC LIMIT 1
+        """, [.Text(id.clone())])?
+    let run = found.get(0) ?? return .None
+    let status = run.str_or("status", "")
+    // Made to go on, but no provider took it up yet.
+    let made = status == "starting" && !run.lacks(ORIGIN)
+    let settled = status is "completed" | "waiting"
+    if status != "running" && !made && !settled { return .None }
+    if held_back(db, thread, run, settled, ms)?.len() > 0 { return .None }
+    let instance = run.str_or("providerInstanceId", "")
+    if !thread.is_str("providerInstanceId", instance) { return .None }
+    let owner = record(db, "provider_threads", id, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+    let native = owner.copy_at("nativeThreadRef") ?? J.Null
+    if !owner.is_str("appThreadId", id) || !owner.lacks("ownerNodeId") || !owner.is_str("providerInstanceId", instance) || owner.str_or("status", "") is "closed" | "archived" { return .None }
+    if native.lacks("nativeId") || !native.is_str("strength", "strong") || !native.is_str("driver", owner.str_or("driver", "")) { return .None }
+    if made { return .Some(run) }
+    if !alive.contains(owner.str_or("providerSessionId", "")) { return .None }
+    if settled {
+        for l in find_lost(db, id)?.by { if l.0 == owner.str_or("id", "") && l.1.any({ w => is_awaited(w) }) { return .Some(run) } }
+        return .None
+    }
+    if !owner.is_str("status", "active") || !last_turn(db, id, run)?.is_str("status", "running") { return .None }
+    .Some(run)
+}
+
+/// Notes that the run goes on when the next server starts. After a crash that is this one, and the
+/// crash counts; a server that ended as asked costs nothing.
+fn owe_continuation(db: sqlite.Db, tx: Tx, id: str, run: J, crashed: bool) needs { sqlite.Raw } fails { ReadError } {
+    let name = run.str_or("id", "")
+    let count: i64 = if crashed { 1 } else { 0 }
+    if crashed && !run.lacks(ORIGIN) && !(run.str_or("status", "") is "completed" | "waiting") { count += crashes_before(db, run)? ?? 0 }
+    let _ = owe_effect(db, tx, id, if crashed { tx.command.clone() } else { "command:restart-prepare:$name" }, continuation_effect(name),
+        obj([("type", .Str(CONTINUE)), ("sourceRunId", .Str(name)), ("processLossCount", J.int(count))]))?
+}
+
+/// The crashes counted when this continuation was made.
+fn crashes_before(db: sqlite.Db, run: J) -> Option<i64> needs { sqlite.Raw } fails { ReadError } {
+    let kept = parsed_rows(db, "SELECT payload_json FROM orchestration_v2_effect_outbox WHERE effect_id = ?", [.Text(continuation_effect(run.str_or(ORIGIN, "")))])?
+    if kept.get_view(0) is .Some(e) { e.int_at("processLossCount") } else { .None }
+}
+
+fn from_user(message: J) -> bool { message.is_str("createdBy", "user") && message.lacks("scheduledTaskId") && message.lacks("notification") && message.lacks("delegatedCompletion") }
+
+fn resend_command(run: str) -> str { "command:restart-resend:$run" }
+
+/// Whether a prompt that no provider took up is sent again. Nobody looks at what an agent or a
+/// schedule sent. A message of the user is sent again only when it made the thread and the server
+/// ended as asked just now; any other waits for the user.
+fn may_resend(db: sqlite.Db, thread: J, run: J, message: J, crashed: bool, ms: i64) -> bool needs { sqlite.Raw } fails { ReadError } {
+    let id = thread.str_or("id", "")
+    let name = run.str_or("id", "")
+    let person = from_user(message)
+    if !run.is_str("status", "starting") || !run.lacks("startedAt") || !run.lacks(ORIGIN) { return false }
+    if person {
+        if run.int_at("ordinal") != .Some(1) || run.is_true("queueHeld") || has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND run_id <> ?", [.Text(id.clone()), .Text(name.clone())])?
+            || has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ? AND status = 'pending'", [.Text(id.clone())])? { return false }
+    } else if !message.lacks("notification") || !message.lacks("delegatedCompletion") || (message.lacks("scheduledTaskId") && !message.is_str("creationSource", "mcp")) { return false }
+    if held_back(db, thread, run, false, ms)?.len() > 0 || stop_reached(db, thread, run)? { return false }
+    let tries: i64 = 0
+    let noted = false
+    for r in rows(db, "SELECT status, attempt_count, created_at FROM orchestration_v2_effect_outbox WHERE command_id = ?", [.Text(resend_command(name))])? {
+        if r[1].int() > 0 { tries += 1 } else if r[0].text() == "pending" && ms - (parse_iso(r[2].text()) ?? 0) <= RESEND_AGE_MS { noted = true }
+    }
+    tries < MOST_RESENDS && (noted || !person || !crashed)
+}
+
+/// Notes that the run is handed to a provider again. Call it after older notes were cancelled.
+fn owe_resend(db: sqlite.Db, tx: Tx, id: str, run: J) needs { sqlite.Raw } fails { ReadError } {
+    let name = run.str_or("id", "")
+    let _ = owe_effect(db, tx, id, resend_command(name), "effect:restart-resend:$name:${tx.command}", obj([("type", .Str("provider-turn.start")), ("runId", .Str(name))]))?
+}
+
+/// The background work that the agent is told of when it goes on with `source`, and whether the
+/// turn it all began with was over, so that nothing else has to go on.
+fn lost_since(db: sqlite.Db, id: str, source: J) -> (Vec<J>, bool) needs { sqlite.Raw } fails { ReadError } {
+    let run = source.clone()
+    let parts: Vec<Vec<J>> = [members(run, "restartCancelledBackgroundWork")]
+    let seen: Vec<str> = [run.str_or("id", "")]
+    while !run.lacks(ORIGIN) && !was_heard(db, run)? {
+        let from = record(db, "runs", id, "run_id = ?2", [.Text(run.str_or(ORIGIN, ""))])? ?? break
+        if seen.contains(from.str_or("id", "")) { break }
+        seen.push(from.str_or("id", ""))
+        parts.push(members(from, "restartCancelledBackgroundWork"))
+        run = from.clone()
+    }
+    let work: Vec<J> = []
+    for i in 0..parts.len() { add_work(mut work, parts[parts.len() - 1 - i]) }
+    (work, lost_only_work(db, id, run)?)
+}
+
+/// Whether a turn of the run completed.
+fn was_heard(db: sqlite.Db, run: J) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_provider_turns WHERE status = 'completed'
+          AND run_attempt_id IN (SELECT attempt_id FROM orchestration_v2_projection_run_attempts WHERE run_id = ?)
+        """, [.Text(run.str_or("id", ""))])?
+}
+
+fn lost_note(work: Vec<J>) -> str { note_of(LOST_HEAD, work.map({ w => "${w.str_or("kind", "")}: ${w.str_or("label", "")}" })) }
+
+/// A continuation that failed before its provider took the prompt; sending it again repeats nothing.
+fn failed_early(db: sqlite.Db, id: str, run: J) -> bool needs { sqlite.Raw } fails { ReadError } {
+    if !run.is_str("status", "failed") || run.lacks(ORIGIN) { return false }
+    let turn = last_turn(db, id, run)?
+    turn.is_null() || turn.is_true("promptDropped")
+}
+
+/// Tries such a continuation again a minute later, and then after three more.
+fn owe_retry(db: sqlite.Db, mut tx: Tx, id: str, name: str) needs { sqlite.Raw } fails { ReadError } {
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(name.clone())])? ?? return
+    if !failed_early(db, id, run)? || is_stopping(db, name)? { return }
+    if record(db, "turn_items", id, "run_id = ?2 AND type = 'error' AND status = 'failed'", [.Text(name.clone())])? is .Some(e) {
+        // These fail the same way however often they start.
+        if (e.copy_at("failure") ?? J.Null).str_or("class", "") is "usage_limit" | "permission_error" | "validation_error" { return }
+    }
+    let starts: u64 = 1
+    let before = run.clone()
+    while starts < 3 {
+        before = record(db, "runs", id, "run_id = ?2", [.Text(before.str_or(ORIGIN, ""))])? ?? break
+        if !failed_early(db, id, before)? { break }
+        starts += 1
+    }
+    let wait: i64 = match starts { 1 => 60000, 2 => 180000, _ => return }
+    let request = obj([("type", .Str(CONTINUE)), ("sourceRunId", .Str(name.clone()))])
+    if crashes_before(db, run)? is .Some(n) { request.set("processLossCount", J.int(n)) }
+    let effect = continuation_effect(name)
+    if !owe_effect(db, tx, id, "command:restart-continuation-retry:$name", effect, request)? { return }
+    let _ = rows(db, "UPDATE orchestration_v2_effect_outbox SET available_at = ?2 WHERE effect_id = ?1", [.Text(effect), .Text(iso(tx.ms + wait))])?
+    tx.resumes = true
+}
+
+/// Stop, on a thread that was about to go on by itself. Returns whether it was.
+fn stop_continuation(db: sqlite.Db, mut tx: Tx, id: str, reason: str, by: J) -> bool needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let runs = continued_soon(db, id)?
+    for run in runs {
+        let request = signal_item(run, "interrupt-request", "run_interrupt_request", "completed", "Interrupt requested", reason, last_turn(db, id, run)?.copy_at("id") ?? .Null, .Null, tx.now)
+        if !by.is_null() { request.set("stoppedBy", by.clone()) }
+        emit(db, mut tx, id, "turn-item.updated", about_run(run, run.str_or("rootNodeId", "")), move request)?
+        settle_effect(db, tx, continuation_effect(run.str_or("id", "")), "cancelled", reason)?
+    }
+    runs.len() > 0
+}
+
+/// Later than any time.
+const NEVER: i64 = 4611686018427387904
+
+/// Something that is to go on now.
+struct Resume { effect: str, thread: str, run: str, crashes: Option<i64>, again: bool }
+
+/// What is due to go on, and when to look again.
+fn due_resumes(db: sqlite.Db, ms: i64) -> (Vec<Resume>, i64) needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<Resume> = []
+    let next = NEVER
+    for r in rows(db, """
+        SELECT effect_id, thread_id, effect_type, payload_json, available_at FROM orchestration_v2_effect_outbox WHERE status = 'pending'
+          AND (effect_type = '$CONTINUE' OR (effect_type = 'provider-turn.start' AND command_id LIKE 'command:restart-resend:%')) ORDER BY created_at, rowid
+        """, [])? {
+        let at = parse_iso(r[4].text()) ?? 0
+        if at > ms {
+            next = std.num.min(next, at)
+            continue
+        }
+        let what = J.stored(r[3].text())
+        let again = r[2].text() != CONTINUE
+        out.push(Resume { effect: r[0].text(), thread: r[1].text(), run: what.str_or(if again { "runId" } else { "sourceRunId" }, ""), crashes: what.int_at("processLossCount"), again })
+    }
+    (out, next)
+}
+
+/// The message that lets the run go on, or why there is none.
+fn plan_continuation(db: sqlite.Db, settings: J, r: Resume, ms: i64) -> Result<J, str> needs { sqlite.Raw, std.sys.Fs } fails { ReadError } {
+    let message = "message:restart-continuation:${r.run}"
+    let id = r.thread.clone()
+    let thread = read_thread(db, id)? ?? J.Null
+    if thread.is_null() { return .Err("the thread is gone") }
+    if !goes_on(settings, thread.str_or("projectId", "")) { return .Err("the setting is off") }
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE message_id = ?", [.Text(message.clone())])? { return .Err("it went on already") }
+    let run = record(db, "runs", id, "run_id = ?2", [.Text(r.run.clone())])? ?? J.Null
+    let settled = lost_only_work(db, id, run)?
+    let fit = if settled { members(run, "restartCancelledBackgroundWork").any({ w => is_awaited(w) }) } else { run.is_str("status", "cancelled") }
+    if !fit && !failed_early(db, id, run)? { return .Err("no restart cut it") }
+    let why = held_back(db, thread, run, settled, ms)?
+    if why.len() > 0 { return .Err(why) }
+    for newer in records(db, "runs", id, "status <> 'queued' AND run_id <> ?2", [.Text(r.run.clone())])? { if !is_passed_over(newer) && ran_after(newer, run) { return .Err("another run came after it") } }
+    let instance = run.str_or("providerInstanceId", "")
+    if !thread.is_str("providerInstanceId", instance) { return .Err("the thread has another provider now") }
+    if is_disabled(settings, instance) { return .Err("its provider is disabled") }
+    if r.crashes is .Some(n) { if n > MOST_CRASHES { return .Err("too many restarts cut it") } } else {
+        let since = (time_of(run, "completedAt") ?? time_of(run, "requestedAt") ?? 0) - CHAIN_MS
+        let links: i64 = 0
+        let link = run.clone()
+        while !link.lacks(ORIGIN) && links < MOST_CRASHES && (time_of(link, "requestedAt") ?? 0) >= since {
+            links += 1
+            link = record(db, "runs", id, "run_id = ?2", [.Text(link.str_or(ORIGIN, ""))])? ?? break
+        }
+        if links >= MOST_CRASHES { return .Err("too many restarts cut it") }
+    }
+    if stop_reached(db, thread, run)? { return .Err("it was stopped") }
+    if maintenance(record(db, "messages", id, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null).len() > 0 { return .Err("it was a command to the provider") }
+    if !(std.sys.Fs.exists(thread_cwd(db, thread)?) ?? true) { return .Err("its folder is gone") }
+    let (work, all_over) = lost_since(db, id, run)?
+    let text = if work.len() == 0 { CONTINUE_PROMPT.clone() } else if all_over { lost_note(work) } else { "${lost_note(work)}\n\n$CONTINUE_PROMPT" }
+    let summary = if all_over { "T3 Code restarted and stopped background work" } else { "T3 Code restarted and resumed this turn" }
+    .Ok(obj([("type", .Str("message.dispatch")), ("commandId", .Str("command:restart-continuation:${r.run}")), ("threadId", .Str(id)), ("messageId", .Str(message)), ("text", .Str(text.clone())),
+        ("notification", obj([("source", obj([("kind", .Str("system"))])), ("outcome", .Str("updated")), ("summary", .Str(summary)), ("detail", .Str(text))])),
+        ("attachments", .Arr([])), ("modelSelection", run.copy_at("modelSelection") ?? .Null), ("dispatchMode", obj([("type", .Str("start_immediately"))])),
+        ("createdBy", .Str("agent")), ("creationSource", .Str("server")), (ORIGIN, .Str(r.run.clone()))]))
+}
+
+/// Lets one thing go on, and says why if it does not.
+fn resume(db: sqlite.Db, setup: Setup, settings: J, r: Resume, ms: i64) -> (Tx, str) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    if r.again { return send_again(db, setup, r, ms) }
+    let planned = plan_continuation(db, settings, r, ms) catch { e => .Err("$e") }
+    let tx = Tx.new("", ms)
+    let why = match planned {
+        .Err(e) => e.clone()
+        .Ok(c) => {
+            let done = dispatch_command(db, setup, c, ms)
+            tx = done.tx
+            if done.reply is .Fail(e) { J.stored(e).str_or("message", "it was refused") } else { "" }
+        }
+    }
+    let _ = try settle_effect(db, tx, r.effect, "succeeded", "")
+    (tx, why)
+}
+
+/// Hands a run to the provider again that never took it up.
+fn send_again(db: sqlite.Db, setup: Setup, r: Resume, ms: i64) -> (Tx, str) needs { sqlite.Raw, std.sys.Random } {
+    let tx = Tx.new(resend_command(r.run), ms)
+    let done = try {
+        begin(db)?
+        let thread = read_thread(db, r.thread)? ?? J.Null
+        let run = record(db, "runs", r.thread, "run_id = ?2 AND status = 'starting'", [.Text(r.run.clone())])? ?? J.Null
+        let ready = !thread.is_null() && thread.lacks("deletedAt") && !run.is_null()
+        if ready {
+            let owner = record(db, "provider_threads", r.thread, "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+            let message = record(db, "messages", r.thread, "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+            tx.chores.push(baseline_of(db, thread, run)?)
+            send_to_provider(db, setup, mut tx, thread, run, owner, message, true)?
+        }
+        settle_effect(db, tx, r.effect, if ready { "succeeded" } else { "cancelled" }, "")?
+        mark_projected(db, tx)?
+        commit(db)?
+        ready
+    }
+    match done {
+        .Ok(true) => (tx, "")
+        .Ok(false) => (Tx.new("", ms), "it does not wait to start")
+        .Err(e) => { rollback(db); (Tx.new("", ms), "$e") }
+    }
+}
