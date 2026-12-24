@@ -5,6 +5,7 @@
 #   writes  the same commands on an empty database, up to the first message handed to a provider
 #   turns   whole turns with a scripted provider
 #   queue   work on waiting messages and a command's output, against the official server's record
+#   carries forks, side chats, merging back and another provider, with the same provider
 #   rewinds checkpoints, turn diffs and rewinds in Git repositories, with the same provider
 # The parts run at the same time, each on its own copy. Their output is in WORK_DIR/*.log.
 set -e
@@ -15,7 +16,7 @@ work=$(cd "$1" && pwd)
 driver=$work/orch-driver
 "$here/build.sh" "$work" "$driver"
 for file in reads.sqlite reads.jsonl writes.jsonl queue.json; do gunzip -c "$here/../fixtures/$file.gz" > "$work/$file"; done
-for part in writes turns rewinds queue; do
+for part in writes turns carries rewinds queue; do
     rm -rf "$work/$part"
     mkdir -p "$work/$part/files"
     python3 "$oracle/empty.py" "$work/reads.sqlite" "$work/$part/state.sqlite"
@@ -34,6 +35,7 @@ writes() {
 python3 "$oracle/compare.py" "$work/reads.jsonl" "$driver" "$work/reads.sqlite" > "$work/reads.log" 2>&1 & reads=$!
 writes > "$work/writes.log" 2>&1 & writes=$!
 node "$oracle/turns.mjs" "$driver" "$work/turns/state.sqlite" "$work/turns/files" > "$work/turns.log" 2>&1 & turns=$!
+node "$oracle/turns.mjs" "$driver" "$work/carries/state.sqlite" "$work/carries/files" carries > "$work/carries.log" 2>&1 & carries=$!
 node "$oracle/turns.mjs" "$driver" "$work/rewinds/state.sqlite" "$work/rewinds/files" rewinds > "$work/rewinds.log" 2>&1 & rewinds=$!
 queue() {
     node "$oracle/queue.mjs" "engine:$driver:$work/queue/state.sqlite" - "$work/queue/state.sqlite" "$work/queue/files" "$work/queue/ours.json"
@@ -41,7 +43,7 @@ queue() {
 }
 queue > "$work/queue.log" 2>&1 & queue=$!
 status=0
-for part in "reads $reads" "writes $writes" "turns $turns" "rewinds $rewinds" "queue $queue"; do
+for part in "reads $reads" "writes $writes" "turns $turns" "carries $carries" "rewinds $rewinds" "queue $queue"; do
     set -- $part
     if wait "$2"; then said=ok; else said=FAILED; status=1; fi
     echo "== $1: $said"

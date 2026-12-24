@@ -1,0 +1,623 @@
+/// Forks, side chats and merging back: a thread that goes on from a point of another one, and how
+/// the first run after it, or after a change of provider, gets to know what was said before.
+namespace t3.orch
+
+fn on_side(thread: J) -> bool { thread.path("lineage", "sideChat") is .Some(.Bool(true)) }
+
+/// The run a fork or a merge starts from.
+fn source_run(db: sqlite.Db, source: str, point: J) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    match point.str_or("type", "") {
+        "run" => record(db, "runs", source, "run_id = ?2", [.Text(point.str_or("runId", ""))])?
+        "checkpoint" => {
+            let at = record(db, "checkpoints", source, "checkpoint_id = ?2", [.Text(point.str_or("checkpointId", ""))])? ?? J.Null
+            record(db, "runs", source, "run_id = ?2", [.Text(at.str_or("runId", ""))])?
+        }
+        // The newest finished run with a snapshot, or whose snapshot is being taken.
+        _ => record(db, "runs", source, """
+            status = 'completed' AND (json_extract(payload_json, '$$.checkpointId') IS NOT NULL OR EXISTS (
+              SELECT 1 FROM orchestration_v2_effect_outbox AS owed WHERE owed.thread_id = ?1 AND owed.effect_type = 'checkpoint.capture'
+                AND owed.status IN ('pending', 'running') AND json_extract(owed.payload_json, '$$.runId') = run_id))
+            """, [])?
+    }
+}
+
+/// Whether a live fork still shows a run of a thread that was deleted.
+fn shown_elsewhere(db: sqlite.Db, source: str, run: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_threads AS fork
+        JOIN orchestration_v2_projection_runs AS last ON last.run_id = json_extract(fork.payload_json, '$$.forkedFrom.runId')
+        JOIN orchestration_v2_projection_runs AS wanted ON wanted.run_id = ?2 AND wanted.thread_id = ?1
+        WHERE fork.deleted_at IS NULL AND json_extract(fork.payload_json, '$$.forkedFrom.threadId') = ?1 AND wanted.ordinal <= last.ordinal
+        """, [.Text(source.clone()), .Text(run.clone())])?
+}
+
+fn owner_of(db: sqlite.Db, run: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    record(db, "provider_threads", run.str_or("threadId", ""), "provider_thread_id = ?2", [.Text(run.str_or("providerThreadId", ""))])? ?? J.Null
+}
+
+fn turn_of_run(db: sqlite.Db, run: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    record(db, "provider_turns", run.str_or("threadId", ""), "run_attempt_id = ?2", [.Text(run.str_or("activeAttemptId", ""))])? ?? J.Null
+}
+
+/// A point of a thread as transfers record it.
+fn point_of(db: sqlite.Db, run: J) -> J needs { sqlite.Raw } fails { ReadError } {
+    let out = obj([("threadId", run.copy_at("threadId") ?? .Null), ("runId", run.copy_at("id") ?? .Null)])
+    if run.str_at("checkpointId") is .Some(id) { out.set("checkpointId", .Str(id)) }
+    let owner = owner_of(db, run)?
+    if !owner.lacks("nativeThreadRef") { out.set("providerThreadRef", owner.copy_at("nativeThreadRef") ?? .Null) }
+    let turn = turn_of_run(db, run)?
+    if !turn.lacks("nativeTurnRef") { out.set("providerTurnRef", turn.copy_at("nativeTurnRef") ?? .Null) }
+    out
+}
+
+fn new_transfer(kind: str, source: str, target: str, point: J, instance: str, c: J, now: str) -> J needs { std.sys.Random } fails { ReadError } {
+    let id = "${join_id("context-transfer", ["type", kind.clone(), "source-thread", source.clone(), "target-thread", target.clone()])}:${uuid4()?}"
+    obj([("id", .Str(id)), ("type", .Str(kind.clone())), ("sourceThreadId", .Str(source.clone())), ("targetThreadId", .Str(target.clone())),
+        ("sourcePoint", point.clone()), ("basePoint", .Null), ("sourceProviderInstanceId", .Str(instance.clone())), ("targetProviderInstanceId", .Null), ("targetRunId", .Null),
+        ("status", .Str("pending")), ("resolution", .Null), ("createdBy", c.copy_at("createdBy") ?? .Str("user")), ("error", .Null),
+        ("createdAt", .Str(now.clone())), ("updatedAt", .Str(now.clone())), ("consumedAt", .Null)])
+}
+
+/// `thread.fork`. `id` is the new thread.
+fn fork_thread(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let from = c.str_or("sourceThreadId", "")
+    let side = c.is_true("sideChat")
+    let point = c.copy_at("sourcePoint") ?? J.Null
+    let .Some(source) = read_thread(db, from)? else { fail ReadError.NotFound { thread_id: from } }
+    let run = source_run(db, from, point)?
+    let gone = !source.lacks("deletedAt")
+    if gone && (side || !(if run is .Some(r) { shown_elsewhere(db, from, r.str_or("id", ""))? } else { false })) { refuse("Thread $from was deleted.")? }
+    // Nothing prepares this folder anymore once the first run has it.
+    if side && (lacks_worktree(db, source, from)? || (source.lacks("worktreePath") && worktree_unmade(db, source, from)?)) {
+        refuse("Thread $from has no worktree yet. Start the side chat once its worktree is set up.")?
+    }
+    if side && has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND status = 'preparing'", [.Text(from.clone())])? {
+        refuse("Thread $from is still preparing its worktree. Start the side chat once its worktree is set up.")?
+    }
+    if read_thread(db, id)? is .Some(_) {
+        fail Refusal.Named { name: "OrchestratorThreadAlreadyExistsError", message: "Thread $id already exists. Use a new thread id." }
+    }
+    let any = run.is_some()
+    let last = run ?? J.Null
+    if !any && !(side && point.is_str("type", "latest_stable")) { refuse("No stable source run was found for fork source ${point.str_or("type", "")}.")? }
+    if any && !(last.str_or("status", "") is "completed" | "waiting" | "failed" | "interrupted" | "cancelled") {
+        refuse("Fork source run ${last.str_or("id", "")} is ${last.str_or("status", "")}; in-progress and rolled-back runs cannot be forked.")?
+    }
+    if side && on_side(source) { refuse("A side chat cannot start another side chat.")? }
+    if side && (is_subagent(source) || !source.lacks("delegatedFrom")) { refuse("A subagent cannot start a side chat.")? }
+    let at: J = .Str(c.str_or("createdAt", tx.now))
+    let thread = forked_thread(source, c, id, last, side, at)
+    let instance = if any { last.str_or("providerInstanceId", "") } else { source.str_or("providerInstanceId", "") }
+    let transfer = new_transfer("fork", from, id, if any { point_of(db, last)? } else { obj([("threadId", .Str(from.clone()))]) }, instance, c, c.str_or("createdAt", tx.now))?
+    let owner = if any { owner_of(db, last)? } else { J.Null }
+    if (owner.copy_at("nativeThreadRef") ?? J.Null).is_str("strength", "strong") {
+        let usage = turn_of_run(db, last)?.copy_at("tokenUsage") ?? J.Null
+        if last.str_or("status", "") is "completed" | "waiting" && !usage.is_null() { transfer.set("sourceTokenUsage", usage) }
+    } else { transfer.set("error", .Str("Source provider thread does not expose a strong native thread ref.")) }
+    emit(db, mut tx, id, "thread.created", instance_of(thread), move thread)?
+    emit(db, mut tx, id, "context-transfer.created", About { instance }, move transfer)?
+}
+
+/// The new thread's record: the source's settings without what is about the source alone.
+fn forked_thread(source: J, c: J, id: str, last: J, side: bool, at: J) -> J {
+    let from = source.str_or("id", "")
+    let t = source.clone()
+    for key in ["delegatedFrom", "launchedFrom", "workflowRun", "handoff", "movedSubagentBranches", "rollbackRequestId", "group", "limitRecovery", "rollbackFailure",
+        "rollbackUnrestored", "guestShare", "opens", "historyOrigin"] { if t.has(key) { t.remove(key) } }
+    if source.copy_at("historyOrigin") is .Some(v) { t.set("historyOrigin", v) }
+    let requests: Vec<J> = []
+    if source.get("pullRequests") is .Some(.Arr(list)) { for p in list {
+        let kept = p.clone()
+        for key in ["watch", "endedWatch", "reviewTarget"] { if kept.has(key) { kept.remove(key) } }
+        requests.push(kept)
+    } }
+    t.set("pullRequests", .Arr(requests))
+    t.set("createdBy", c.copy_at("createdBy") ?? .Str("user"))
+    t.set("creationSource", c.copy_at("creationSource") ?? .Str("web"))
+    t.set("id", .Str(id.clone()))
+    t.set("title", .Str(c.str_or("title", "${source.str_or("title", "")} fork")))
+    for key in ["titleRegeneration", "lastTitleRegeneration"] { t.set(key, .Null) }
+    t.set("titleRenamed", .Bool(false))
+    t.set("activeProviderThreadId", .Null)
+    let old = source.copy_at("lineage") ?? J.Null
+    let lineage = obj([("parentThreadId", .Str(from.clone())), ("relationshipToParent", .Str("fork")), ("rootThreadId", old.copy_at("rootThreadId") ?? .Str(from.clone()))])
+    if side { lineage.set("sideChat", .Bool(true)) } else {
+        let beside = if old.is_true("sideChat") { old.copy_at("parentThreadId") ?? J.Null } else { old.copy_at("sideChatContextThreadId") ?? J.Null }
+        if !beside.is_null() { lineage.set("sideChatContextThreadId", beside) }
+    }
+    t.set("lineage", lineage)
+    t.set("forkedFrom", if last.is_null() { J.Null } else { obj([("type", .Str("run")), ("threadId", .Str(from)), ("runId", last.copy_at("id") ?? .Null)]) })
+    t.set("createdAt", at.clone())
+    t.set("updatedAt", at.clone())
+    for key in ["archivedAt", "settledOverride", "settledAt", "unsettledAt", "snoozedUntil", "snoozedAt", "lastSnoozeWakeAt", "limitRecovery", "rollbackFailure", "rollbackUnrestored",
+        "pinnedAt", "pinOrderKey", "activeOrderKey", "activeOrderAt", "autoSettleDisabledAt", "guestShare", "lastVisitedAt", "opens", "deletedAt"] { t.set(key, .Null) }
+    t
+}
+
+fn update_transfer(db: sqlite.Db, mut tx: Tx, transfer: J, run: str, instance: str, changes: Vec<(str, J)>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let next = with(transfer, changes)
+    next.set("updatedAt", .Str(tx.now.clone()))
+    emit(db, mut tx, transfer.str_or("targetThreadId", ""), "context-transfer.updated", About { run: run.clone(), instance: instance.clone() }, move next)?
+}
+
+fn transfers(db: sqlite.Db, thread: str, filter: str) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    parsed_rows(db, "SELECT payload_json FROM orchestration_v2_projection_context_transfers WHERE target_thread_id = ?1 AND $filter ORDER BY rowid", [.Text(thread.clone())])?
+}
+
+/// `thread.merge_back`: the next message to `id` brings along what its fork did.
+fn merge_back(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let from = c.str_or("sourceThreadId", "")
+    let .Some(source) = read_thread(db, from)? else { fail ReadError.NotFound { thread_id: from } }
+    let .Some(target) = read_thread(db, id)? else { fail ReadError.NotFound { thread_id: id.clone() } }
+    let lineage = source.copy_at("lineage") ?? J.Null
+    if !lineage.is_str("relationshipToParent", "fork") || !lineage.is_str("parentThreadId", id) { refuse("Thread $from is not a fork of $id.")? }
+    if !source.lacks("deletedAt") { refuse("Thread $from was deleted.")? }
+    if !target.lacks("deletedAt") || !target.lacks("archivedAt") { refuse("Thread $id is archived or deleted.")? }
+    if has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE thread_id = ? AND $LIVE_RUN LIMIT 1", [.Text(id.clone())])? {
+        refuse("Finish or stop the target thread's active work and clear its queue before merging back.")?
+    }
+    let waiting = transfers(db, id, "type = 'merge_back' AND status = 'pending'")?
+    if waiting.any({ t => !t.is_str("sourceThreadId", from) }) { refuse("Thread $id already has pending context from another side chat or fork. Send a message there first.")? }
+    let point = c.copy_at("sourcePoint") ?? J.Null
+    let .Some(run) = source_run(db, from, point)? else { fail Refusal.Reason { message: "No stable source run was found for merge-back source ${point.str_or("type", "")}." } }
+    if !(run.str_or("status", "") is "completed" | "waiting") {
+        refuse("Merge-back source run ${run.str_or("id", "")} is ${run.str_or("status", "")}; only provider-finished runs are supported.")?
+    }
+    let made = transfers(db, from, "type = 'fork'")?.filter({ t => t.is_str("sourceThreadId", id) })
+    if made.len() == 0 { refuse("No fork transfer exists between $id and $from.")? }
+    let instance = run.str_or("providerInstanceId", "")
+    let transfer = new_transfer("merge_back", from, id, point_of(db, run)?, instance, c, c.str_or("createdAt", tx.now))?
+    transfer.set("basePoint", made[made.len() - 1].copy_at("sourcePoint") ?? .Null)
+    transfer.set("targetProviderInstanceId", .Str((target.copy_at("modelSelection") ?? J.Null).str_or("instanceId", "")))
+    if owner_of(db, run)?.is_null() { transfer.set("error", .Str("Source merge-back run has no provider thread.")) }
+    for old in waiting { update_transfer(db, mut tx, old, "", instance, [("status", .Str("superseded")), ("error", .Str("Superseded by merge-back transfer ${transfer.str_or("id", "")}."))])? }
+    emit(db, mut tx, id, "context-transfer.created", About { instance }, move transfer)?
+}
+
+/// A session to go on in a copy of, and where to cut it.
+struct Original { native: str, mark: Option<str> }
+
+/// The conversation behind the source of a fork, if the provider can copy it as it was then.
+fn original_of(db: sqlite.Db, setup: Setup, transfer: J, instance: str) -> Option<Original> needs { sqlite.Raw } fails { ReadError } {
+    let source = transfer.str_or("sourceThreadId", "")
+    let .Some(run) = record(db, "runs", source, "run_id = ?2", [.Text((transfer.copy_at("sourcePoint") ?? J.Null).str_or("runId", ""))])? else { return .None }
+    if !(run.str_or("status", "") is "completed" | "waiting") || !run.is_str("providerInstanceId", instance) || !(driver_of(db, setup, instance)? is "codex" | "claudeAgent") { return .None }
+    let owner = owner_of(db, run)?
+    let ref_ = owner.copy_at("nativeThreadRef") ?? J.Null
+    let .Some(native) = ref_.str_at("nativeId") else { return .None }
+    if !ref_.is_str("strength", "strong") { return .None }
+    let turn = turn_of_run(db, run)?
+    if mark_of(turn) is .Some(mark) { return .Some(Original { native, mark: .Some(mark) }) }
+    // Without a mark only the end of the conversation is known, so nothing may have come after.
+    let later = has_rows(db, """
+        SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
+        JOIN orchestration_v2_projection_run_attempts AS attempt ON attempt.attempt_id = turn.run_attempt_id
+        JOIN orchestration_v2_projection_runs AS run ON run.run_id = attempt.run_id
+        WHERE turn.provider_thread_id = ?1 AND turn.ordinal > ?2 AND run.status <> 'rolled_back'
+        """, [.Text(owner.str_or("id", "")), .Int(turn.int_at("ordinal") ?? 0)])? || active_run(db, source)?.is_some()
+    if later { .None } else { .Some(Original { native, mark: resume_mark(owner) }) }
+}
+
+/// What a run brings from other conversations: records stored before its own (`first`), after its
+/// conversation (`then`) and after its message (`last`).
+struct Carry { handoff: str = "", item: J = .Null, first: Vec<(str, J)> = [], then: Vec<(str, J)> = [], last: Vec<(str, J)> = [], ids: Vec<J> = [], forked_from: J = .Null }
+
+fn store_carry(db: sqlite.Db, mut tx: Tx, thread: str, run: str, instance: str, events: Vec<(str, J)>) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    for (kind, body) in events { emit(db, mut tx, thread, kind, About { run: run.clone(), instance: instance.clone() }, body.clone())? }
+}
+
+/// What a run is told is shown in the transcript too.
+fn handoff_item(handoff: J, title: str, from: Vec<J>, given: str, node: str, model: J, now: str) -> J {
+    let instances: Vec<J> = []
+    let models: Vec<J> = []
+    let seen: Vec<str> = []
+    for r in from {
+        let m = r.copy_at("modelSelection") ?? J.Null
+        let key = "${m.str_or("instanceId", "")} ${m.str_or("model", "")}"
+        if !seen.contains(key) { models.push(m) }
+        seen.push(key)
+        let i = r.copy_at("providerInstanceId") ?? J.Null
+        if !instances.any({ x => x.same(i) }) { instances.push(i) }
+    }
+    if from.len() == 0 && given.len() > 0 { instances.push(.Str(given.clone())) }
+    let at: J = .Str(now.clone())
+    let run = handoff.str_or("targetRunId", "")
+    obj([("id", .Str(signal_item_id(run, "context-handoff:${handoff.str_or("id", "")}"))), ("threadId", handoff.copy_at("threadId") ?? .Null), ("runId", .Str(run)),
+        ("nodeId", .Str(node.clone())), ("providerThreadId", handoff.copy_at("toProviderThreadId") ?? .Null), ("providerTurnId", .Null), ("nativeItemRef", .Null), ("parentItemId", .Null),
+        ("ordinal", J.int(0)), ("status", .Str("completed")), ("title", .Str(title.clone())), ("startedAt", at.clone()), ("completedAt", at.clone()), ("updatedAt", at),
+        ("type", .Str("handoff")), ("contextHandoffId", handoff.copy_at("id") ?? .Null), ("fromProviderThreadIds", handoff.copy_at("fromProviderThreadIds") ?? .Null),
+        ("toProviderThreadId", handoff.copy_at("toProviderThreadId") ?? .Null), ("fromProviderInstanceIds", .Arr(instances)), ("toProviderInstanceId", model.copy_at("instanceId") ?? .Null),
+        ("fromModelSelections", .Arr(models)), ("toModel", model.copy_at("model") ?? .Null), ("strategy", handoff.copy_at("strategy") ?? .Null), ("summary", handoff.copy_at("summaryText") ?? .Null)])
+}
+
+fn carried_as(how: str, handoff: J) -> J { obj([("strategy", .Str(how.clone())), ("contextHandoffId", handoff.copy_at("id") ?? .Null)]) }
+
+/// The whole talk up to the source run of a fork, as text.
+fn fork_history(db: sqlite.Db, thread: J, transfer: J, source: J, run: str, to: str, to_instance: str, now: str) -> J needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let from = source.str_or("threadId", "")
+    let parent = read_thread(db, from)? ?? J.Null
+    let runs = taken_runs(db, from, source.str_or("id", ""), thread.str_or("id", ""))?
+    let (own, cleared) = own_history(db, parent, runs)?
+    let past: Vec<Past> = if cleared { [] } else { inherited_history(db, parent)?.0 }
+    past.append_cloned(own)
+    let route = Route { shown: if on_side(thread) { from.clone() } else { "" }, thread: thread.str_or("id", ""), run: run.clone(), transfer: transfer.str_or("id", ""), from: [source.str_or("providerThreadId", "")],
+        from_instance: source.str_or("providerInstanceId", ""), to: to.clone(), to_instance: to_instance.clone() }
+    history_handoff(route, false, runs, past, now)?
+}
+
+/// What a side chat is told of the thread beside it: what happened there since the source run, or
+/// everything when there was none.
+fn side_handoff(db: sqlite.Db, thread: J, transfer: J, source: J, run: str, to: str, to_instance: str, now: str) -> J needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let from = transfer.str_or("sourceThreadId", "")
+    let runs = records(db, "runs", from, "ordinal > ?2 AND status NOT IN ('queued', 'rolled_back')", [.Int(source.int_at("ordinal") ?? 0)])?
+    let past: Vec<Past> = []
+    let parent = read_thread(db, from)? ?? J.Null
+    if source.is_null() { for p in inherited_history(db, parent)?.0 { if digest_line(p.item) is .Some(line) { past.push(Past { item: .Str(line), ..p.clone() }) } } }
+    past.append_cloned(digest(db, from, runs, source.is_null() && parent.is_str("historyOrigin", "v1_import"))?)
+    let lines: Vec<str> = []
+    for p in past { if p.item is .Str(line) { lines.push(line.clone()) } }
+    let route = Route { thread: thread.str_or("id", ""), run: run.clone(), transfer: transfer.str_or("id", ""), from: [], from_instance: transfer.str_or("sourceProviderInstanceId", to_instance),
+        to: to.clone(), to_instance: to_instance.clone() }
+    handoff_record(route, run_span(runs, past), "manual_context", side_text(from, lines), .Null, now)?
+}
+
+/// Works out what the run `run` has to be told. `owner` is the conversation it will have, or nothing
+/// when it gets a new one, which will be called `to`.
+fn plan_carry(db: sqlite.Db, setup: Setup, now: str, thread: J, owner: J, to: str, run: str, node: str, model: J) -> Carry needs { sqlite.Raw, std.sys.Random } fails { ReadError, Refusal } {
+    let out = Carry {}
+    let me = thread.str_or("id", "")
+    let instance = model.str_or("instanceId", "")
+    let at: J = .Str(now.clone())
+    let forks = transfers(db, me, "type = 'fork' AND status = 'pending'")?
+    let merges = transfers(db, me, "type = 'merge_back' AND status = 'pending'")?
+    if forks.get_view(0) is .Some(t) {
+        let point = t.copy_at("sourcePoint") ?? J.Null
+        let source = record(db, "runs", t.str_or("sourceThreadId", ""), "run_id = ?2", [.Text(point.str_or("runId", ""))])? ?? J.Null
+        if source.is_null() && !(on_side(thread) && point.lacks("runId")) { refuse("Pending fork transfer ${t.str_or("id", "")} has no resolvable source provider thread.")? }
+        let native = !source.is_null() && original_of(db, setup, t, instance)?.is_some()
+        let mine: Vec<(str, J)> = [("targetProviderInstanceId", .Str(instance.clone())), ("targetRunId", .Str(run.clone())), ("error", .Null), ("updatedAt", at.clone())]
+        let told_as: J = .Null
+        if native {
+            out.first.push(("context-transfer.updated", with(t, mine)))
+            out.forked_from = obj([("providerThreadId", source.copy_at("providerThreadId") ?? .Null), ("providerTurnId", turn_of_run(db, source)?.copy_at("id") ?? .Null)])
+        } else if !source.is_null() {
+            let handoff = fork_history(db, thread, t, source, run, to, instance, now)?
+            told_as = carried_as("portable_context", handoff)
+            out.ids.push(handoff.copy_at("id") ?? .Null)
+            out.handoff = handoff.str_or("id", "")
+            if !on_side(thread) { out.item = handoff_item(handoff, "Fork context", [source.clone()], "", node, model, now) }
+            out.then.push(("context-handoff.updated", handoff))
+        }
+        if on_side(thread) {
+            let handoff = side_handoff(db, thread, t, source, run, to, instance, now)?
+            if source.is_null() { told_as = carried_as("portable_context", handoff) }
+            out.ids.push(handoff.copy_at("id") ?? .Null)
+            out.then.push(("context-handoff.updated", handoff))
+        }
+        if !told_as.is_null() {
+            let resolved = with(with(t, mine), [("status", .Str("resolved_portable")), ("resolution", told_as)])
+            out.first.push(("context-transfer.updated", resolved.clone()))
+            out.last.push(("context-transfer.updated", with(resolved, [("status", .Str("consumed")), ("consumedAt", at.clone())])))
+        }
+    }
+    let active = record(db, "provider_threads", me, "provider_thread_id = ?2", [.Text(thread.str_or("activeProviderThreadId", ""))])? ?? J.Null
+    if !active.is_null() && !active.is_str("providerInstanceId", instance) { plan_switch(db, now, thread, active, owner, to, run, node, model, merges.len() > 0, mut out)? }
+    if merges.len() == 0 { return out }
+    let t = merges[merges.len() - 1].clone()
+    let from = t.str_or("sourceThreadId", "")
+    let point = t.copy_at("sourcePoint") ?? J.Null
+    let source = record(db, "runs", from, "run_id = ?2", [.Text(point.str_or("runId", ""))])? ?? J.Null
+    if source.is_null() { refuse("Pending merge-back transfer ${t.str_or("id", "")} has no resolvable source run.")? }
+    if merges.any({ m => !m.is_str("sourceThreadId", from) }) { refuse("Thread $me has pending merge-back transfers from multiple forks.")? }
+    let runs = records(db, "runs", from, "ordinal <= ?2 AND status <> 'rolled_back'", [.Int(source.int_at("ordinal") ?? 0)])?
+    let route = Route { thread: me, run: run.clone(), transfer: t.str_or("id", ""), from: [source.str_or("providerThreadId", "")], from_instance: source.str_or("providerInstanceId", ""), to: to.clone(), to_instance: instance.clone() }
+    let handoff = merge_handoff(route, from, runs, own_history(db, read_thread(db, from)? ?? J.Null, runs)?.0, now)?
+    out.then.push(("context-handoff.updated", handoff.clone()))
+    for old in merges {
+        if old.is_str("id", t.str_or("id", "")) { continue }
+        out.then.push(("context-transfer.updated", with(old, [("status", .Str("superseded")), ("error", .Str("Superseded by merge-back transfer ${t.str_or("id", "")}.")), ("updatedAt", at.clone())])))
+    }
+    out.then.push(("context-transfer.updated", with(t, [("targetProviderInstanceId", .Str(instance)), ("targetRunId", .Str(run.clone())), ("status", .Str("consumed")),
+        ("resolution", carried_as("fork_delta_context", handoff)), ("error", .Null), ("updatedAt", at.clone()), ("consumedAt", at)])))
+    if out.handoff.len() == 0 { out.handoff = handoff.str_or("id", "") }
+    if out.item.is_null() { out.item = handoff_item(handoff, "Merge-back context", [source], "", node, model, now) }
+    out
+}
+
+/// What another provider has to be told to go on: everything, or what it missed since it was last used.
+fn plan_switch(db: sqlite.Db, now: str, thread: J, active: J, owner: J, to: str, run: str, node: str, model: J, merging: bool, mut out: Carry) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let me = thread.str_or("id", "")
+    let instance = model.str_or("instanceId", "")
+    let runs = records(db, "runs", me, "status <> 'rolled_back' AND run_id <> ?2", [.Text(run.clone())])?
+    let from = fresh_start(db, runs)?
+    let known = J.Null
+    for r in runs {
+        if !was_worked(r) || owner.is_null() || !r.is_str("providerThreadId", to) { continue }
+        if r.is_str("status", "completed") || !turn_of_run(db, r)?.is_null() { known = r.clone() }
+    }
+    let whole = owner.is_null() || owner.lacks("nativeThreadRef") || merging
+    let seen = if whole && merging { 0i64 } else { known.int_at("ordinal") ?? 0 }
+    let covered = runs.filter({ r => was_worked(r) && (r.int_at("ordinal") ?? 0) >= from && (r.int_at("ordinal") ?? 0) > seen })
+    let past: Vec<Past> = []
+    if whole && from == 0 { past = inherited_history(db, thread)?.0 }
+    if covered.len() == 0 && past.len() == 0 { return }
+    let imported = whole && from == 0 && thread.is_str("historyOrigin", "v1_import") && runs.any({ r => r.is_str("status", "completed") })
+    past.append_cloned(past_rows(db, me, covered, imported)?)
+    let last = if covered.len() > 0 { covered[covered.len() - 1].clone() } else { J.Null }
+    let from_instance = if last.is_null() { active.str_or("providerInstanceId", "") } else { last.str_or("providerInstanceId", "") }
+    let owners: Vec<str> = []
+    for r in covered { if r.str_at("providerThreadId") is .Some(p) { if !owners.contains(p) { owners.push(p) } } }
+    if covered.len() == 0 { owners.push(active.str_or("id", "")) }
+    let at: J = .Str(now.clone())
+    let point = if last.is_null() { obj([("threadId", .Str(me.clone()))]) } else { point_of(db, last)? }
+    let transfer = new_transfer("provider_handoff", me, me, point, from_instance, .Null, now)?
+    let handoff = history_handoff(Route { thread: me, run: run.clone(), transfer: transfer.str_or("id", ""), from: owners, from_instance: from_instance.clone(), to: to.clone(), to_instance: instance.clone() }, !whole, runs, past, now)?
+    if !whole && !known.is_null() { transfer.set("basePoint", point_of(db, known)?) }
+    for (key, value) in [("targetProviderInstanceId", J.Str(instance)), ("targetRunId", J.Str(run.clone())), ("status", J.Str("consumed")),
+        ("resolution", carried_as(if whole { "portable_context" } else { "delta_context" }, handoff)), ("consumedAt", at)] { transfer.set(key, value.clone()) }
+    out.ids.push(handoff.copy_at("id") ?? .Null)
+    out.handoff = handoff.str_or("id", "")
+    out.item = handoff_item(handoff, "Provider handoff", covered, from_instance, node, model, now)
+    out.then.push(("context-transfer.created", transfer))
+    out.then.push(("context-handoff.updated", handoff))
+}
+
+const RUN_OF: str = "SELECT payload_json FROM orchestration_v2_projection_runs WHERE run_id = ?"
+
+fn is_told(handoff: J, native: Option<str>) -> bool {
+    let d = handoff.copy_at("delivery") ?? J.Null
+    d.str_or("status", "") is "inline" | "injected" && native is .Some(n) && d.is_str("nativeThreadId", n)
+}
+
+/// What the conversation of a run is still to be told: histories, and a side chat's own frame.
+struct Untold { histories: Vec<J>, side: J = .Null }
+
+fn untold(db: sqlite.Db, thread: J, run: J, owner: J) -> Untold needs { sqlite.Raw } fails { ReadError } {
+    let me = thread.str_or("id", "")
+    let out = Untold { histories: [] }
+    let all = records(db, "context_handoffs", me, "status = 'ready'", [])?
+    if all.len() == 0 { return out }
+    let mine = run.str_or("id", "")
+    let to = owner.str_or("id", "")
+    let native = (owner.copy_at("nativeThreadRef") ?? J.Null).str_at("nativeId")
+    let made: Map<str, str> = Map.new()
+    for t in transfers(db, me, "type IN ('fork', 'subagent_result')")? { made.insert(t.str_or("id", ""), t.str_or("type", "")) }
+    let sides: Vec<J> = []
+    for h in all {
+        let kind = made.lookup(h.str_or("transferId", "")) ?? ""
+        if kind == "subagent_result" { continue }
+        let beside = on_side(thread) && h.is_str("strategy", "manual_context") && !h.lacks("transferId")
+        let wanted = h.str_or("targetRunId", "")
+        let d = h.copy_at("delivery") ?? J.Null
+        let pending = wanted == mine
+        if !pending {
+            let found = rows(db, RUN_OF, [.Text(wanted)])?
+            let then = if found.get_view(0) is .Some(r) { J.stored(r[0].text()) } else { J.Null }
+            let status = then.str_or("status", "")
+            if status == "rolled_back" { pending = kind == "fork" || (h.is_str("toProviderThreadId", to) && d.is_null()) }
+            else if beside || h.is_str("toProviderThreadId", to) {
+                if status == "completed" && d.is_null() {
+                    let said = record(db, "messages", me, "message_id = ?2", [.Text(then.str_or("userMessageId", ""))])? ?? J.Null
+                    pending = opens_with_command(said.str_or("text", ""))
+                } else if status is "failed" | "interrupted" | "cancelled" {
+                    // What this thread itself said is in the session that took it.
+                    pending = true
+                    if d.str_or("status", "") is "inline" | "injected" && h.len_at("fromProviderThreadIds") > 0 {
+                        let ours = true
+                        if h.get("fromProviderThreadIds") is .Some(.Arr(list)) { for p in list { if p is .Str(name) {
+                            if record(db, "provider_threads", me, "provider_thread_id = ?2", [.Text(name.clone())])?.is_none() { ours = false }
+                        } } }
+                        pending = !ours
+                    }
+                }
+            }
+        }
+        if beside { sides.push(with(h, [("pending", .Bool(pending && d.is_null()))])) } else if pending && !is_told(h, native) { out.histories.push(h.clone()) }
+    }
+    let again = out.histories.any({ h => h.is_str("strategy", "full_thread_summary") })
+    for h in sides {
+        if !out.side.is_null() || !(h.is_true("pending") || (again && !(h.is_str("toProviderThreadId", to) && is_told(h, native)))) { continue }
+        let side = h.clone()
+        side.remove("pending")
+        out.side = side
+    }
+    out
+}
+
+/// A provider runs a command only when it opens the prompt, so such a turn brings nothing along.
+fn opens_with_command(text: str) -> bool {
+    let t = text.trim()
+    if !t.starts_with("/") { return false }
+    let end = std.text.skip_bytes(t, 1, { b => !std.text.is_ascii_space(b) && b != 47 })
+    end > 1 && (end == t.len() || std.text.is_ascii_space(t.byte(end)))
+}
+
+/// Keeps commands quoted in a history from being run, with an invisible mark after the slash.
+fn quoted(text: str) -> str {
+    if !text.contains("/") { return text.clone() }
+    let out = std.text.Builder.new()
+    let from: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) != 47 || (i > 0 && !std.text.is_ascii_space(text.byte(i - 1))) { continue }
+        let end = std.text.skip_bytes(text, i + 1, { b => !std.text.is_ascii_space(b) && b != 47 })
+        if end == i + 1 || (end < text.len() && text.byte(end) == 47) { continue }
+        out.push_str(text[from..i + 1])
+        out.push_str("\u{2060}")
+        from = i + 1
+    }
+    out.push_str(text[from..text.len()])
+    (move out).finish()
+}
+
+/// Room for history in the next prompt of a conversation.
+fn history_room(db: sqlite.Db, thread: str, owner: J, prompt: str, images: u64) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let used: i64 = 0
+    let window: i64 = 128000
+    let measured = false
+    if !owner.lacks("nativeThreadRef") && record(db, "provider_turns", thread, "provider_thread_id = ?2 AND json_extract(payload_json, '$$.tokenUsage.usedTokens') IS NOT NULL", [.Text(owner.str_or("id", ""))])? is .Some(turn) {
+        let usage = turn.copy_at("tokenUsage") ?? J.Null
+        measured = true
+        used = usage.int_at("usedTokens") ?? 0
+        if usage.int_at("maxTokens") is .Some(most) { if most > 0 { window = most } }
+    }
+    let work = std.num.min(if measured { 16000i64 } else { std.num.max(16000i64, (window + 3) / 4) }, (window + 1) / 2)
+    std.num.max(0i64, std.num.min(HISTORY_LIMIT, window - used - json_size(prompt) - images.to_i64() * 8192 - work))
+}
+
+/// The histories as they go into the prompt, and each one with a note of what of it did.
+fn pack_told(db: sqlite.Db, thread: str, owner: J, histories: Vec<J>, room: i64) -> (str, Vec<J>) needs { sqlite.Raw } fails { ReadError } {
+    if histories.len() == 0 { return ("", []) }
+    let native = (owner.copy_at("nativeThreadRef") ?? J.Null).str_at("nativeId")
+    let seen: Vec<str> = []
+    for h in records(db, "context_handoffs", thread, "to_provider_thread_id = ?2", [.Text(owner.str_or("id", ""))])? {
+        if is_told(h, native) {
+            let d = h.copy_at("delivery") ?? J.Null
+            if d.get("itemIds") is .Some(.Arr(ids)) { for i in ids { if i is .Str(s) { seen.push(s.clone()) } } }
+        }
+    }
+    let places: Vec<str> = []
+    let old: Vec<str> = []
+    let lines: Vec<J> = []
+    let left: Vec<str> = []
+    let count: i64 = 0
+    for h in histories {
+        let strategy = h.str_or("strategy", "")
+        let history = h.copy_at("history") ?? J.Null
+        let span = h.copy_at("coveredRunOrdinals") ?? J.Null
+        let own = h.str_or("threadId", "")
+        let covers = history.str_or("coverage", "From thread $own, runs ${span.int_at("from") ?? 1}-${span.int_at("to") ?? 1}. Recover history with t3_thread_read, view=activity, afterPosition=-1; paginate with afterPosition=nextPosition, and use itemId/textOffset for long items.")
+        places.push("Context handoff (${if strategy == "fork_delta_summary" { "merge_back / fork_delta_summary" } else { strategy }}):\n$covers")
+        if history.is_null() { old.push(h.str_or("summaryText", "")) }
+        count += history.int_at("omittedItems") ?? 0
+        if history.get("omittedItemIds") is .Some(.Arr(ids)) { for i in ids { if i is .Str(s) { left.push(s.clone()) } } }
+        if history.get("messages") is .Some(.Arr(list)) { for m in list {
+            let id = m.str_or("itemId", "")
+            if seen.contains(id) { continue }
+            seen.push(id)
+            let line = m.clone()
+            // Quoting hides the command, so it is told apart first.
+            if m.is_str("role", "user") && is_compact_text(m.str_or("text", "")) { line.set("compactionCommand", .Bool(m.is_true("compactionCommand"))) }
+            line.set("text", .Str(quoted(m.str_or("text", ""))))
+            lines.push(line)
+        } }
+    }
+    let coverage = std.text.join(places, "\n")
+    if history_size([], coverage) > std.num.min(4000i64, room / 2) {
+        let kinds: Vec<str> = []
+        for h in histories { if !kinds.contains(h.str_or("strategy", "")) { kinds.push(h.str_or("strategy", "")) } }
+        coverage = "Context handoff (${std.text.join(kinds, ", ")}). ${histories.len()} handoff records; detailed coverage references omitted. Recover an omitted item only when the request needs it, with t3_thread_read({threadId:\"$thread\",view:\"activity\",itemId:\"<omitted item ID>\",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Follow fork/handoff source references in activity. Items included below need no read."
+    }
+    let earlier = quoted(std.text.join(old, "\n\n"))
+    if earlier.len() > 0 && history_size([], "$coverage\n$earlier") + 512 <= room { coverage = "$coverage\n$earlier" }
+    let chosen = choose(lines, coverage, left, count, room)
+    // Too little room for even the frame: it waits for a shorter prompt.
+    if history_size(chosen.messages, chosen.context) > room { return ("", []) }
+    let done: Vec<J> = []
+    for h in histories {
+        let included: Vec<J> = []
+        let missing: Vec<J> = []
+        if (h.copy_at("history") ?? J.Null).get("messages") is .Some(.Arr(list)) { for m in list {
+            let id = m.str_or("itemId", "")
+            if chosen.omitted.contains(id) { missing.push(.Str(id.clone())) }
+            if chosen.messages.any({ c => c.is_str("itemId", id) }) { included.push(.Str(id)) }
+        } }
+        done.push(with(h, [("delivery", obj([("nativeThreadId", .Null), ("status", .Str("inline")), ("runId", .Null), ("omittedItemIds", .Arr(missing)), ("itemIds", .Arr(included))]))]))
+    }
+    (history_text(chosen.messages, chosen.context), done)
+}
+
+/// What a run's prompt starts with, and the handoffs that are told with it.
+fn told_first(db: sqlite.Db, thread: J, run: J, owner: J, message: J, prompt: str, images: u64) -> (str, Vec<J>) needs { sqlite.Raw } fails { ReadError } {
+    if opens_with_command(message.str_or("text", "")) { return ("", []) }
+    let id = thread.str_or("id", "")
+    let u = untold(db, thread, run, owner)?
+    let (text, done) = pack_told(db, id, owner, u.histories, history_room(db, id, owner, prompt, images)?)?
+    if u.side.is_null() { return (text, done) }
+    done.push(with(u.side, [("toProviderThreadId", owner.copy_at("id") ?? .Null), ("delivery", obj([("nativeThreadId", .Null), ("status", .Str("inline")), ("runId", .Null), ("itemIds", .Arr([]))]))]))
+    let frame = u.side.str_or("summaryText", "")
+    (if text.len() > 0 { "$text\n\n$frame" } else { frame }, done)
+}
+
+/// A prompt with what comes before the user's own words.
+fn with_context(context: str, prompt: str) -> str { if context.len() == 0 { prompt.clone() } else { "$context\n\nUser message:\n$prompt" } }
+
+/// The run's fork that waits for its copy to be made.
+fn open_fork(db: sqlite.Db, run: J) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let found = transfers(db, run.str_or("threadId", ""), "type = 'fork' AND status = 'pending'")?
+    for t in found { if t.is_str("targetRunId", run.str_or("id", "")) && t.lacks("resolution") { return .Some(t.clone()) } }
+    .None
+}
+
+/// Notes that a run's conversation exists: its fork is made. Before `owner` learns its session.
+fn finish_fork(db: sqlite.Db, mut tx: Tx, run: J, ref_: J) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(t) = open_fork(db, run)? else { return }
+    update_transfer(db, mut tx, t, run.str_or("id", ""), run.str_or("providerInstanceId", ""), [("status", .Str("consumed")),
+        ("resolution", obj([("strategy", .Str("native_fork")), ("providerThreadRef", ref_.clone())])), ("error", .Null), ("consumedAt", .Str(tx.now.clone()))])?
+}
+
+/// Notes what the session `native` has been told with this run. `owner` is its conversation from before.
+fn note_told(db: sqlite.Db, mut tx: Tx, setup: Setup, thread: J, run: J, owner: J, native: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let id = run.str_or("id", "")
+    let message = record(db, "messages", thread.str_or("id", ""), "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+    let (prompt, images) = prompt_of(setup, message)
+    let (_, done) = told_first(db, thread, run, owner, message, prompt, images.len())?
+    for h in done {
+        let d = with(h.copy_at("delivery") ?? J.Null, [("nativeThreadId", .Str(native.clone())), ("runId", .Str(id.clone()))])
+        emit(db, mut tx, thread.str_or("id", ""), "context-handoff.updated", About { run: id.clone(), instance: run.str_or("providerInstanceId", "") }, with(h, [("delivery", d), ("updatedAt", .Str(tx.now.clone()))]))?
+    }
+}
+
+/// The copy a run was to go on in could not be made, so it gets the talk as text in a new session.
+fn fork_as_text(db: sqlite.Db, setup: Setup, mut tx: Tx, thread: J, run: J, owner: J, why: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let .Some(t) = open_fork(db, run)? else { return }
+    let id = run.str_or("id", "")
+    let instance = run.str_or("providerInstanceId", "")
+    let point = t.copy_at("sourcePoint") ?? J.Null
+    let source = record(db, "runs", t.str_or("sourceThreadId", ""), "run_id = ?2", [.Text(point.str_or("runId", ""))])? ?? J.Null
+    let handoff = fork_history(db, thread, t, source, id, owner.str_or("id", ""), instance, tx.now)?
+    let about = About { run: id.clone(), instance: instance.clone() }
+    let at: J = .Str(tx.now.clone())
+    let ids: Vec<J> = if owner.copy_at("handoffIds") is .Some(.Arr(list)) { list } else { [] }
+    ids.push(handoff.copy_at("id") ?? .Null)
+    let fresh = with(owner, [("nativeThreadRef", .Null), ("handoffIds", .Arr(ids)), ("forkedFrom", .Null), ("updatedAt", at.clone())])
+    emit(db, mut tx, thread.str_or("id", ""), "provider-thread.updated", About { driver: owner.str_or("driver", ""), instance: instance.clone() }, fresh.clone())?
+    emit(db, mut tx, thread.str_or("id", ""), "context-handoff.updated", about, handoff.clone())?
+    update_transfer(db, mut tx, t, id, instance, [("targetProviderInstanceId", .Str(instance.clone())), ("status", .Str("resolved_portable")), ("resolution", carried_as("portable_context", handoff)), ("error", .Null)])?
+    let notice = signal_item(run, "native-fork-fallback", "system_notice", "completed", "Native fork failed",
+        "Could not fork the source conversation natively ($why). Started a fresh session with its history.", .Null, .Null, tx.now)
+    emit(db, mut tx, thread.str_or("id", ""), "turn-item.updated", about, move notice)?
+    let message = record(db, "messages", thread.str_or("id", ""), "message_id = ?2", [.Text(run.str_or("userMessageId", ""))])? ?? J.Null
+    send_to_provider(db, setup, mut tx, thread, run, fresh, message, true)?
+}
+
+test "a command goes to the provider alone, a path does not" {
+    for t in ["/compact", "  /review the diff", "/a"] { assert opens_with_command(t) }
+    for t in ["", "/", "/etc/hosts is a file", "see /help", "//x"] { assert !opens_with_command(t) }
+}
+
+test "commands quoted in a history cannot run" {
+    assert quoted("/compact now") == "/\u{2060}compact now"
+    assert quoted("look at /etc/hosts and a/b") == "look at /etc/hosts and a/b"
+    assert quoted("first\n/clear") == "first\n/\u{2060}clear"
+    assert quoted("/") == "/" && quoted("ends /x") == "ends /\u{2060}x"
+}
+
+test "what comes before a message is kept apart from it" {
+    assert with_context("", "hi") == "hi"
+    assert with_context("before", "hi") == "before\n\nUser message:\nhi"
+}
+
+test "a fork keeps the settings of its source and nothing about the source itself" {
+    let source = J.stored("{\"id\":\"a\",\"title\":\"T\",\"projectId\":\"p\",\"branch\":\"b\",\"worktreePath\":\"/w\",\"activeProviderThreadId\":\"x\",\"titleRenamed\":true,\"delegatedFrom\":{\"a\":1},\"group\":{\"id\":\"g\"},\"pullRequests\":[{\"number\":1,\"watch\":{}}],\"lineage\":{\"parentThreadId\":\"r\",\"relationshipToParent\":\"fork\",\"rootThreadId\":\"r\"}}")
+    let run = J.stored("{\"id\":\"run-1\"}")
+    let t = forked_thread(source, J.Obj([]), "new", run, false, .Str("now"))
+    assert t.is_str("title", "T fork") && t.is_str("branch", "b") && t.is_str("worktreePath", "/w") && !t.is_true("titleRenamed")
+    assert t.lacks("activeProviderThreadId") && t.lacks("delegatedFrom") && t.lacks("group")
+    assert (t.copy_at("pullRequests") ?? J.Null).text() == "[{\"number\":1}]"
+    assert (t.copy_at("lineage") ?? J.Null).text() == "{\"parentThreadId\":\"a\",\"relationshipToParent\":\"fork\",\"rootThreadId\":\"r\"}"
+    assert (t.copy_at("forkedFrom") ?? J.Null).is_str("runId", "run-1")
+    let side = forked_thread(source, J.Obj([]), "beside", .Null, true, .Str("now"))
+    assert on_side(side) && side.lacks("forkedFrom")
+    // A fork of a side chat still knows what it was beside.
+    assert (forked_thread(side, J.Obj([]), "kept", run, false, .Str("now")).copy_at("lineage") ?? J.Null).is_str("sideChatContextThreadId", "a")
+}
