@@ -42,8 +42,7 @@ public final class Phone extends Application {
     private String incoming;
     private Net exchange;
     private long generation;
-    private Alerts.Alert alert;
-    private String alertReply;
+    private final NoticeQueue actions = new NoticeQueue();
     private Photos.Picker picker;
     private int photoNumber;
 
@@ -379,8 +378,7 @@ public final class Phone extends Application {
 
     void updatesOff(String reason) {
         requesting = null;
-        alert = null;
-        alertReply = null;
+        actions.clear();
         prefs.edit().remove("updates").remove("cursor").apply();
         stopService(new Intent(this, WatchService.class));
         alerts.quiet("");
@@ -392,36 +390,38 @@ public final class Phone extends Application {
         if (!wantsUpdates()) return;
         Alerts.Alert tap = alerts.open(data);
         if (tap == null) return;
-        alert = tap;
-        alertReply = null;
+        actions.add(new NoticeQueue.Action(tap.machine, tap.thread, null, SystemClock.elapsedRealtime()));
         readyForAlerts();
     }
 
     void answer(Alerts.Alert response, String json) {
         if (!wantsUpdates()) return;
-        alert = response;
-        alertReply = json;
+        NoticeQueue.Action action = new NoticeQueue.Action(response.machine, response.thread, json, SystemClock.elapsedRealtime());
+        actions.add(action);
         readyForAlerts();
+        // A service can receive a reply during a cold start with no network. Do not
+        // send that answer much later if the roster eventually becomes available.
+        if (actions.contains(action)) main.postDelayed(() -> {
+            if (actions.contains(action)) alerts.progress(response, false);
+        }, 40_000);
     }
 
     void readyForAlerts() {
-        if (alert == null || connections == null || !connections.hasRoster()) return;
-        if (alertReply == null && window == null) return;
-        Relay.Route r = connections.route(alert.thread);
-        if (r != null && r.machine.label.equals(alert.machine)) {
-            if (alertReply == null || window != null) tell(Native.SHOW, 0, alert.thread, "");
-            else tell(Native.REPLIED, 0, alert.thread, alertReply);
+        if (connections == null || !connections.hasRoster() || !wantsUpdates()) return;
+        for (NoticeQueue.Action action; (action = actions.next(window != null)) != null; ) {
+            Relay.Route r = connections.route(action.thread);
+            if (r == null || !r.machine.label.equals(action.machine)) continue;
+            if (action.reply == null) tell(Native.SHOW, 0, action.thread, "");
+            else {
+                boolean late = SystemClock.elapsedRealtime() >= action.expires;
+                tell(Native.REPLIED, late ? 1 : 0, action.thread, action.reply);
+            }
         }
-        alert = null;
-        alertReply = null;
     }
 
     void removed(Relay.Route old) {
         if (picker != null && picker.route == old) discardPicker();
-        if (alert != null && old.machine.label.equals(alert.machine)) {
-            alert = null;
-            alertReply = null;
-        }
+        actions.removed(old.machine.label);
         alerts.removed(old.machine);
     }
 

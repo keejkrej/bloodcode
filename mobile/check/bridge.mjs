@@ -69,6 +69,7 @@ const proof = (key, method, url, token) => {
 const signed = (s, method, url) => ({ authorization: `DPoP ${s.token}`, dpop: proof(s.key, method, url, s.token) });
 const tell = (what, n = 0, a = "", b = "") => call("tell", { what, n, a, b });
 const drop = (n) => { const s = sockets.get(n); sockets.delete(n); s?.close(); };
+let answerMode, held;
 const commands = {
   fields: (o) => { fields = o.list; },
   save: (o) => { saved = o.text; },
@@ -95,11 +96,30 @@ const commands = {
     const w = new WebSocket(`${o.url.replace("http", "ws")}/ws?orchestrationProtocol=2&frameParts=1&wsTicket=${encodeURIComponent(ticket)}&dpop=${encodeURIComponent(proof(s.key, "GET", `${o.url}/ws`, ticket))}`);
     sockets.set(o.n, w);
     w.onopen = () => { if (sockets.get(o.n) === w) tell(OPENED, o.n); };
-    w.onmessage = (m) => { if (sockets.get(o.n) === w) tell(FRAME, o.n, m.data); };
+    w.onmessage = (m) => {
+      if (sockets.get(o.n) !== w) return;
+      if (held?.socket === w) held.frames.push(m.data);
+      else tell(FRAME, o.n, m.data);
+    };
     w.onclose = () => { if (sockets.get(o.n) === w) { sockets.delete(o.n); tell(CLOSED, o.n, "", "lost"); } };
     w.onerror = () => {};
   },
-  send: (o) => { thread = /"message\.dispatch".*?"threadId":"([^"]+)"/.exec(o.text)?.[1] ?? thread; const s = sockets.get(o.n); if (s?.readyState === 1) s.send(o.text); },
+  send(o) {
+    thread = /"message\.dispatch".*?"threadId":"([^"]+)"/.exec(o.text)?.[1] ?? thread;
+    const s = sockets.get(o.n);
+    if (s?.readyState !== 1) return;
+    if (answerMode && o.text.includes('"runtime-request.respond"')) {
+      const mode = answerMode;
+      answerMode = null;
+      if (mode === "reject") {
+        const error = { _tag: "OrchestrationV2DispatchCommandError", commandId: "test", commandType: "runtime-request.respond", message: "Refused by test server." };
+        return tell(FRAME, o.n, JSON.stringify({ _tag: "Exit", requestId: JSON.parse(o.text).id,
+          exit: { _tag: "Failure", cause: [{ _tag: "Fail", error }] } }));
+      }
+      held = { socket: s, n: o.n, frames: [] };
+    }
+    s.send(o.text);
+  },
   async fetch(o) {
     const s = vault.get(o.id), url = o.url + o.path, body = o.file ? fs.readFileSync(o.file) : o.text || undefined;
     const r = await fetch(url, { method: o.method, body, headers: { ...o.headers, ...(o.signed ? signed(s, o.method, url) : {}) } }).catch(() => undefined);
@@ -278,8 +298,23 @@ check("the relay's word brings a notification with the whole command", await uns
 check("of the right thread", notice()?.title.includes("Checked by phone") && notice().place === "garden", notice());
 check("then it lets go again", await unseen(() => sockets.size === 0, 6000), sockets.size);
 check("nothing runs before the answer", !fs.existsSync(path.join(repo, "approved.txt")));
-await tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "accept" }));
+const approve = () => tell(REPLIED, 0, notice().thread, JSON.stringify({ request: notice().request, how: "accept" }));
+answerMode = "reject";
+await approve();
+check("a refused answer reports a failure and does not reach the agent",
+  await unseen(() => notice()?.what === "unsent") && !fs.existsSync(path.join(repo, "approved.txt")));
+await feed("asks");
+check("the original request can still be reviewed", await unseen(() => notice()?.what === "approval"));
+answerMode = "delay";
+await approve();
 check("“Approve” in the notification reaches the agent", await unseen(() => fs.existsSync(path.join(repo, "approved.txt"))));
+await feed("clear");
+await unseen(() => false, 3500);
+check("an answer waits for confirmation beyond three seconds and a clear hint",
+  held?.frames.length > 0 && sockets.get(held.n) === held.socket && notices.size === 1);
+const delayed = held;
+held = null;
+for (const frame of delayed?.frames ?? []) await tell(FRAME, delayed.n, frame);
 check("and the notification goes", await unseen(() => notices.size === 0, 3000), said);
 check("it lets go once more", await unseen(() => sockets.size === 0, 8000), sockets.size);
 await feed("done");

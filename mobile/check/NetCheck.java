@@ -137,6 +137,25 @@ final class NetCheck {
         throw new AssertionError("missing " + what);
     }
 
+    private static void noticeQueue() {
+        NoticeQueue queue = new NoticeQueue();
+        NoticeQueue.Action tap = new NoticeQueue.Action("a", "m/tap", null, 0);
+        NoticeQueue.Action first = new NoticeQueue.Action("a", "m/one", "first", 1);
+        NoticeQueue.Action second = new NoticeQueue.Action("b", "n/two", "second", 2);
+        queue.add(tap);
+        queue.add(first);
+        queue.add(second);
+        check("two replies survive restoration even when a tap is waiting for a window",
+            queue.next(false) == first && queue.next(false) == second && queue.next(false) == null && queue.next(true) == tap);
+        queue.add(first);
+        queue.add(second);
+        queue.removed("a");
+        check("retiring a machine drops only its own notification actions", queue.next(true) == second && queue.next(true) == null);
+        queue.add(first);
+        queue.clear();
+        check("sign-out clears every unprocessed notification action", queue.next(true) == null);
+    }
+
     public static void main(String[] args) throws Exception {
         String origin = args[0];
         Net n = new Net();
@@ -145,6 +164,7 @@ final class NetCheck {
             catch (SSLHandshakeException expected) { check("an untrusted relay receives no request", true); }
             return;
         }
+        noticeQueue();
         for (String bad : List.of(origin.replace("https:", "http:"), origin + "/", origin + "#x", origin + "?x",
                 "https://u@host", "https://a:0", "https://a:99999", "https://host:0443", "https://host./"))
             try { new Net.Place(bad); throw new AssertionError("bad origin accepted"); } catch (Net.Refused expected) { }
