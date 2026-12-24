@@ -94,7 +94,7 @@ requests and by hand. Its run page offers three downloads:
 | --- | --- | --- |
 | `Bloodcode-mac` | The disk image for Apple silicon, signed ad hoc | Gatekeeper blocks it. Allow it in **System Settings → Privacy & Security**. |
 | `Bloodcode-windows` | The x64 installer, not signed | SmartScreen warns. Choose **More info → Run anyway**. |
-| `Bloodcode-android-test` | The test app, for arm64 | It installs beside a release and has no relay address, so it cannot sign in. |
+| `Bloodcode-android-test` | The test app, for arm64 | It installs beside a release and has no relay address, so it cannot sign in. Each run signs with a new key: uninstall the previous test app first. |
 
 The downloads are public. The workflow has no signing keys and no relay address. Use the
 commands in this guide for signed builds or builds with a preset relay.
@@ -102,7 +102,11 @@ commands in this guide for signed builds or builds with a preset relay.
 The Windows installer wraps the package below. It needs no administrator rights, adds a
 Start menu entry and an uninstaller, and starts no background service. Uninstalling removes
 the program and a background service, and keeps `%USERPROFILE%\.bloodcode`. The workflow
-installs it, starts the server and uninstalls it on a Windows machine before offering it.
+installs it, starts the server, updates and uninstalls it on a Windows machine before offering it as
+`Bloodcode-windows`. A run also shows `windows-unchecked` for a day, which hands the installer
+from one job to the next. Do not use that one. An update also refreshes a background service that
+is already there. A service for a custom home stays: remove it first with
+`bloodcode service uninstall --base-dir FOLDER`.
 To make it locally, run `tools/platforms/package.sh windows-x64`, then
 `tools/platforms/setup/build.sh`. The second needs `makensis`.
 
@@ -146,7 +150,7 @@ Expand-Archive .\bloodcode-windows-x64.zip -DestinationPath .
 
 On Windows the installer creates a private directory for the current account, Local
 System and local Administrators. It refuses existing Bloodcode directories owned by
-another account or granting others write access. It also checks for shared read access
+any other account or granting others write access. It also checks for shared read access
 to the home, runtime, user data and secrets, including rights inherited by new files.
 The installer leaves existing permissions alone.
 The portable executable rejects linked state files and directories at startup. It does

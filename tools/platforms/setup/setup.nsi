@@ -60,6 +60,16 @@ Section
     Abort
   ${EndIf}
 
+  ; A background service runs its own copy of the program. Update it, but never set one up.
+  ${If} ${FileExists} "$LOCALAPPDATA\bloodcode\bloodcode-task.xml"
+    DetailPrint "Updating the background service. This can take a few minutes."
+    nsExec::ExecToLog '"$PROFILE\.bloodcode\bin\bloodcode.exe" service install'
+    Pop $0
+    ${If} $0 != 0
+      MessageBox MB_ICONEXCLAMATION "Bloodcode was installed, but its background service still runs the old version. The details show the reason. To try again, run: bloodcode service install" /SD IDOK
+    ${EndIf}
+  ${EndIf}
+
   SetOutPath "$INSTDIR"
   File "Bloodcode.cmd"
   File "bloodcode.ico"
@@ -79,12 +89,15 @@ Section Uninstall
   StrCpy $1 "$PROFILE\.bloodcode\bin"
   ${If} ${FileExists} "$1\.bloodcode-server-v1"
     ; Does nothing when there is no background service.
-    nsExec::ExecToLog '"$1\bloodcode.exe" service uninstall'
-    Pop $0
-    ${If} $0 != 0
-      SetErrorLevel 2
-      MessageBox MB_ICONSTOP "The background service could not be removed, so nothing was uninstalled. The details show the reason." /SD IDOK
-      Abort
+    ${If} ${FileExists} "$1\bloodcode.exe"
+      nsExec::ExecToLog '"$1\bloodcode.exe" service uninstall'
+      Pop $0
+      ${If} $0 != 0
+        MessageBox MB_ICONEXCLAMATION|MB_YESNO|MB_DEFBUTTON2 "The background service could not be checked or removed. The details show the reason. Remove Bloodcode anyway? A scheduled task named bloodcode may remain." /SD IDNO IDYES anyway
+        SetErrorLevel 2
+        Abort
+        anyway:
+      ${EndIf}
     ${EndIf}
     ; A running program cannot be deleted. Find that out before removing the rest.
     ClearErrors
@@ -95,7 +108,26 @@ Section Uninstall
       Abort
     ${EndIf}
     RMDir /r "$1"
+    ${If} ${FileExists} "$1\*.*"
+      ; Without its mark, the installer would take the rest of the folder for something else.
+      FileOpen $2 "$1\.bloodcode-server-v1" w
+      FileWrite $2 "Bloodcode server"
+      FileClose $2
+      SetErrorLevel 2
+      MessageBox MB_ICONSTOP "Something still uses the folder $1. Close it and try again." /SD IDOK
+      Abort
+    ${EndIf}
   ${EndIf}
+  ; The previous programs that updates kept.
+  FindFirst $2 $3 "$PROFILE\.bloodcode\.install.*"
+  ${DoWhile} $3 != ""
+    ${If} ${FileExists} "$PROFILE\.bloodcode\$3\previous\.bloodcode-server-v1"
+      RMDir /r "$PROFILE\.bloodcode\$3\previous"
+      RMDir "$PROFILE\.bloodcode\$3"
+    ${EndIf}
+    FindNext $2 $3
+  ${Loop}
+  FindClose $2
   Delete "$SMPROGRAMS\Bloodcode.lnk"
   Delete "$INSTDIR\Bloodcode.cmd"
   Delete "$INSTDIR\bloodcode.ico"

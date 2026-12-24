@@ -43,5 +43,6 @@ Run "$support\uninstall.exe" @('/S', "_?=$support")
 foreach ($path in @((Join-Path $base 'bin'), "$support\Bloodcode.cmd", $link, $key)) {
   if (Test-Path -LiteralPath $path) { throw "Left behind by the uninstaller: $path" }
 }
+if (Get-ChildItem -LiteralPath $base -Force -Filter '.install*') { throw 'The uninstaller left a previous program behind.' }
 if (-not (Test-Path -LiteralPath (Join-Path $base 'userdata'))) { throw 'The uninstaller removed the user data.' }
 Write-Output 'ok  uninstalled, the data stays'
