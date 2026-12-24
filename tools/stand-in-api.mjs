@@ -8,6 +8,17 @@ class Answer { constructor(status, value, more = {}) { this.status = status; thi
 
 export const headers = () => ({ "Content-Type": "application/json", "X-Ratelimit-Limit": "5000", "X-Ratelimit-Remaining": "4900", "X-Ratelimit-Reset": String(Math.floor(Date.now() / 1000) + 3000) });
 
+const revisions = (p) => `${p.baseRefOid}...${p.headRefOid}`;
+
+function validReviewLines(pull, { commit_id, comments = [] }) {
+  if (!Array.isArray(comments)) return false;
+  if (!comments.length) return true;
+  if (commit_id !== pull.headRefOid || pull.patchFor !== revisions(pull) || typeof pull.patch !== "string") return false;
+  // Both inline review fixtures add a single file with one line. Get its name from the actual patch.
+  const file = pull.patch.match(/^--- \/dev\/null\n\+\+\+ b\/(.+)\n@@ -0,0 \+1 @@\n\+/m)?.[1];
+  return file && comments.every((c) => c?.path === file && c.side === "RIGHT" && c.line === 1 && c.start_line === undefined && c.start_side === undefined);
+}
+
 /** Answers one request as `{status, text, headers}`. `where` is a path without its leading slash. */
 export function respond(folder, method, where, body, accept = "") {
   try { answerOne(folder, method, where, body, accept); } catch (e) { if (e instanceof Answer) return e; throw e; }
@@ -133,7 +144,6 @@ function answerOne(folder, method, where, body, accept) {
       const number = rest.match(/^pulls\/(\d+)$/)?.[1];
       const pair = diff && rest.match(/^compare\/([a-f0-9]{7,64}\.\.\.[a-f0-9]{7,64})$/i)?.[1];
       if (number || pair) {
-        const revisions = (p) => `${p.baseRefOid}...${p.headRefOid}`;
         const pull = number ? find(id, number) : state.pulls.find((p) => p.repository === id && revisions(p) === pair);
         if (!pull) answer(404, { message: "Not Found" });
         if (!diff) answer(200, { base: { ref: pull.baseRefName, sha: pull.baseRefOid }, head: { ref: pull.headRefName, sha: pull.headRefOid }, changed_files: pull.changedFiles });
@@ -181,7 +191,13 @@ function answerOne(folder, method, where, body, accept) {
       save();
       answer(201, { number, html_url: pull.url, title: pull.title, draft: pull.isDraft, state: "open", base: { ref: pull.baseRefName }, head: { ref: pull.headRefName } });
     }
-    if (method === "POST" && /^pulls\/\d+\/(reviews|requested_reviewers)$/.test(rest)) answer(201, { id: 1 });
+    if (method === "POST" && /^pulls\/\d+\/reviews$/.test(rest)) {
+      const pull = find(id, rest.split("/")[1]);
+      if (!pull) answer(404, { message: "Not Found" });
+      if (!validReviewLines(pull, body ?? {})) answer(422, { message: "The comment is not on the current diff." });
+      answer(201, { id: 1 });
+    }
+    if (method === "POST" && /^pulls\/\d+\/requested_reviewers$/.test(rest)) answer(201, { id: 1 });
     if (method === "DELETE" && /^pulls\/\d+\/requested_reviewers$/.test(rest)) answer(200, { id: 1 });
     if ((method === "POST" || method === "DELETE") && /^issues\/\d+\/labels/.test(rest) && find(id, rest.split("/")[1])) answer(200, []);
     const said = (i) => ({ number: i.number, html_url: `https://github.com/${id}/issues/${i.number}`, state: i.state.toLowerCase(), labels: i.labels.map((name) => ({ name })), assignees: i.assignees.map((login) => ({ login })) });

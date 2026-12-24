@@ -62,3 +62,22 @@ test("a moved head or retargeted base cannot reuse a stale web diff", (t) => {
   }
   assert.ok(calls().every((r) => !r.unknown && !r.writes))
 })
+
+test("the stand-in accepts inline reviews only on the added line of the pinned patch", (t) => {
+  const { dir, put } = fixture(t)
+  const remark = { path: "five.txt", line: 1, side: "RIGHT", body: "Why?" }
+  const submit = (comments, commit_id = head) => respond(dir, "POST", "repos/acme/app/pulls/5/reviews", { commit_id, event: "COMMENT", comments }).status
+  assert.equal(submit([remark]), 201)
+  for (const change of [{ path: "a.txt" }, { line: 0 }, { line: 2 }, { side: "LEFT" }, { start_line: 2, start_side: "RIGHT" }]) {
+    assert.equal(submit([{ ...remark, ...change }]), 422)
+  }
+  assert.equal(submit([remark, { ...remark, line: 2 }]), 422)
+  assert.equal(submit([remark], moved), 422)
+  for (const [nextBase, nextHead] of [[moved, head], [base, moved]]) {
+    put({ ...pullFive(base, head, patch), baseRefOid: nextBase, headRefOid: nextHead })
+    assert.equal(submit([remark], nextHead), 422)
+  }
+  put(pullFive(base, head, patch.replaceAll("five.txt", "acme-fix-five.txt")))
+  assert.equal(submit([remark]), 422)
+  assert.equal(submit([{ ...remark, path: "acme-fix-five.txt" }]), 201)
+})

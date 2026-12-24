@@ -38,13 +38,16 @@ for (const [branch, to, ref] of [["fix-five", "acme", "refs/heads/fix-five"], ["
 git(app, "checkout", "-q", "main");
 
 const sent = () => requests().filter((r) => r.writes);
-const pull = (number, more) => aPull(number, { baseRefOid: base, headRefOid: heads["acme fix-five"], ...more });
+const head = heads["acme fix-five"];
+const patchFor = `${base}...${head}`;
+const patch = `${git(app, "diff", "--no-ext-diff", "--no-color", patchFor)}\n`;
+const pull = (number, more) => aPull(number, { baseRefOid: base, headRefOid: head, ...more });
 fs.writeFileSync(stateFile, JSON.stringify({
   fail: null,
   repositories: Object.fromEntries(["acme/app", "guest/app", "acme/readonly"].map((name) => [name, { viewerPermission: name === "acme/readonly" ? "READ" : "WRITE", autoMergeAllowed: true, mergeCommitAllowed: true, squashMergeAllowed: true, rebaseMergeAllowed: false }])),
   subjects: { IC_1: { __typename: "IssueComment", issue: null, pullRequest: { id: "PR_5" } }, RC_1: { __typename: "PullRequestReviewComment", reviewCommentPullRequest: { id: "PR_5" } }, RT_1: { __typename: "PullRequestReviewThread", threadPullRequest: { id: "PR_5" } }, IC_9: { __typename: "IssueComment", pullRequest: { id: "PR_7" } } },
   pulls: [
-    pull(5),
+    pull(5, { patchFor, patch, deletions: 0 }),
     pull(6, { headRefName: "main", headRefOid: heads["guest main"], isCrossRepository: true, headRepository: { id: "R_2", name: "app", nameWithOwner: "guest/app", viewerPermission: "READ" }, headRepositoryOwner: { __typename: "User", login: "guest" } }),
     { ...pull(5), repository: "acme/readonly", id: "PR_readonly_5" },
     pull(7, { headRefName: "gone", headRefOid: heads["acme gone"], state: "MERGED", mergedAt: "2026-01-02T00:00:00Z", closedAt: "2026-01-02T00:00:00Z", headGone: true }),
@@ -86,7 +89,6 @@ const single = await startAgain("lint");
 check("a named check starts again alone", single.names === "lint true" && single.sent === "POST repos/acme/app/actions/jobs/12/rerun", single);
 const blank = await startAgain(" ");
 check("a blank name starts nothing", blank.sent === "" && blank.got._tag === "Failure", blank);
-const head = heads["acme fix-five"];
 await write("a comment", "comment", { body: "Hello \"there\" $x" }, [["AddComment", { subjectId: "PR_5", body: "Hello \"there\" $x" }]]);
 await write("an empty comment sends nothing", "comment", { body: " \n" }, [], "A comment cannot be empty.");
 await write("a new title and body", "update", { title: "New title", body: "" }, [["UpdatePullRequest", { pullRequestId: "PR_5", title: "New title", body: "" }]]);
@@ -100,7 +102,7 @@ await write("a review without a head is refused", "submitReview", approval, [], 
 await write("a review of an older head is refused", "submitReview", { ...approval, expectedHeadSha: base }, [], wrongHead);
 await write("a matching head prefix is refused", "submitReview", { ...approval, expectedHeadSha: head.slice(0, 7) }, [], wrongHead);
 await write("an approval uses the exact head", "submitReview", { ...approval, expectedHeadSha: head }, [[reviews, { commit_id: head, event: "APPROVE", body: "", comments: [] }]]);
-const line = { verdict: "request-changes", body: "No", comments: [{ path: "a.txt", position: { kind: "added", newLine: 1 }, body: "Why?" }], expectedHeadSha: head };
+const line = { verdict: "request-changes", body: "No", comments: [{ path: "acme-fix-five.txt", position: { kind: "added", newLine: 1 }, body: "Why?" }], expectedHeadSha: head };
 const reviewed = { ...line, expectedBaseSha: base };
 await write("a line review without a base is refused", "submitReview", line, [], wrongBase);
 await write("a matching base prefix is refused", "submitReview", { ...line, expectedBaseSha: base.slice(0, 7) }, [], wrongBase);
@@ -109,7 +111,7 @@ await write("the current base cannot authorize an older head", "submitReview", {
 change((s) => { s.pulls[0].baseRefOid = heads["guest main"]; });
 await write("a line review of an older base is refused even with the current head", "submitReview", reviewed, [], wrongBase);
 change((s) => { s.pulls[0].baseRefOid = base; });
-await write("a review with a comment on a line", "submitReview", reviewed, [[reviews, { commit_id: head, event: "REQUEST_CHANGES", body: "No", comments: [{ path: "a.txt", line: 1, side: "RIGHT", body: "Why?" }] }]]);
+await write("a review on the line added by fix-five", "submitReview", reviewed, [[reviews, { commit_id: head, event: "REQUEST_CHANGES", body: "No", comments: [{ path: "acme-fix-five.txt", line: 1, side: "RIGHT", body: "Why?" }] }]]);
 await write("a reply", "replyToThread", { threadId: "RT_1", body: "Because" }, [["AddReviewThreadReply", { threadId: "RT_1", body: "Because" }]]);
 await write("a resolved conversation", "setThreadResolution", { threadId: "RT_1", resolved: true }, [["ResolveReviewThread", { threadId: "RT_1" }]]);
 await write("a reopened conversation", "setThreadResolution", { threadId: "RT_1", resolved: false }, [["UnresolveReviewThread", { threadId: "RT_1" }]]);
