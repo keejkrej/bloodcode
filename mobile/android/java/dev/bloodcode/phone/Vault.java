@@ -6,7 +6,12 @@ import android.security.keystore.KeyGenParameterSpec;
 import android.security.keystore.KeyProperties;
 import android.util.Base64;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
+import java.security.PrivateKey;
+import java.security.Signature;
+import java.security.interfaces.ECPublicKey;
+import java.security.spec.ECGenParameterSpec;
 import java.util.Arrays;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
@@ -14,58 +19,89 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.GCMParameterSpec;
 
 /**
- * The credential of the one server this phone is paired with, encrypted with a key that never
- * leaves the phone's Keystore. It is kept together with the address it is for, and only given out
- * for that address. The app takes no part in backups (see the manifest).
+ * What lets this phone in, at the relay and at each machine: small texts under a name, encrypted
+ * with a key that never leaves the phone's Keystore, and a second key that signs. Sessions are tied
+ * to that one, so a stolen text is worth nothing without the phone. The app takes no part in
+ * backups (see the manifest).
  */
-final class Vault {
-    private static final String ALIAS = "server-credential";
+final class Vault implements Relay.Store {
+    private static final String SEAL = "seal", DEVICE = "device";
     private final SharedPreferences prefs;
 
     Vault(Context c) { prefs = c.getSharedPreferences("vault", Context.MODE_PRIVATE); }
 
-    private static SecretKey key(boolean make) throws Exception {
-        KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
-        ks.load(null);
-        SecretKey k = (SecretKey) ks.getKey(ALIAS, null);
+    private static KeyStore keys() throws Exception { KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); return ks; }
+
+    private static synchronized SecretKey seal(boolean make) throws Exception {
+        SecretKey k = (SecretKey) keys().getKey(SEAL, null);
         if (k != null || !make) return k;
         KeyGenerator g = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        g.init(new KeyGenParameterSpec.Builder(ALIAS, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
+        g.init(new KeyGenParameterSpec.Builder(SEAL, KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
             .setKeySize(256).setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build());
         return g.generateKey();
     }
 
+    // ---- the phone's own key
+
+    synchronized void prepare() throws Exception {
+        KeyStore ks = keys();
+        if (!ks.containsAlias(DEVICE)) {
+            KeyPairGenerator g = KeyPairGenerator.getInstance(KeyProperties.KEY_ALGORITHM_EC, "AndroidKeyStore");
+            g.initialize(new KeyGenParameterSpec.Builder(DEVICE, KeyProperties.PURPOSE_SIGN).setAlgorithmParameterSpec(new ECGenParameterSpec("secp256r1")).setDigests(KeyProperties.DIGEST_SHA256).build());
+            g.generateKeyPair();
+        }
+    }
+
+    @Override public ECPublicKey publicKey() throws Exception {
+        return (ECPublicKey) keys().getCertificate(DEVICE).getPublicKey();
+    }
+
+    @Override public byte[] sign(byte[] text) throws Exception {
+        Signature s = Signature.getInstance("SHA256withECDSA");
+        s.initSign((PrivateKey) keys().getKey(DEVICE, null));
+        s.update(text);
+        return s.sign();
+    }
+
+    // ---- texts
+
     /** False when it could not be kept. */
-    boolean keep(String origin, String token) {
+    @Override public synchronized boolean keep(String name, String text) {
         try {
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
-            c.init(Cipher.ENCRYPT_MODE, key(true));
-            c.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
-            byte[] sealed = c.doFinal(token.getBytes(StandardCharsets.UTF_8)), iv = c.getIV();
+            c.init(Cipher.ENCRYPT_MODE, seal(true));
+            c.updateAAD(name.getBytes(StandardCharsets.UTF_8));
+            byte[] sealed = c.doFinal(text.getBytes(StandardCharsets.UTF_8)), iv = c.getIV();
             byte[] all = Arrays.copyOf(iv, iv.length + sealed.length);
             System.arraycopy(sealed, 0, all, iv.length, sealed.length);
-            return prefs.edit().putString("sealed", iv.length + ":" + Base64.encodeToString(all, Base64.NO_WRAP)).commit();
+            return prefs.edit().putString(name, iv.length + ":" + Base64.encodeToString(all, Base64.NO_WRAP)).commit();
         } catch (Exception e) { return false; }
     }
 
-    /** The credential for `origin`, or null. The seal does not open for another address. */
-    String get(String origin) {
+    /** The text called `name`, or null. A seal does not open under another name. */
+    @Override public String get(String name) {
         try {
-            String s = prefs.getString("sealed", "");
+            String s = prefs.getString(name, "");
             int cut = s.indexOf(':');
-            SecretKey k = key(false);
+            SecretKey k = seal(false);
             if (cut < 0 || k == null) return null;
             int n = Integer.parseInt(s.substring(0, cut));
             byte[] all = Base64.decode(s.substring(cut + 1), Base64.NO_WRAP);
             Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
             c.init(Cipher.DECRYPT_MODE, k, new GCMParameterSpec(128, all, 0, n));
-            c.updateAAD(origin.getBytes(StandardCharsets.UTF_8));
+            c.updateAAD(name.getBytes(StandardCharsets.UTF_8));
             return new String(c.doFinal(all, n, all.length - n), StandardCharsets.UTF_8);
         } catch (Exception e) { return null; }
     }
 
-    void forget() {
+    @Override public synchronized void forget(String name) { prefs.edit().remove(name).commit(); }
+
+    /** Local sign-out precedes the best-effort network call. Keep the signing key only
+     * until that final request finishes, then remove it as well. */
+    synchronized void clearTexts() { prefs.edit().clear().commit(); }
+
+    synchronized void forgetAll() {
         prefs.edit().clear().commit();
-        try { KeyStore ks = KeyStore.getInstance("AndroidKeyStore"); ks.load(null); ks.deleteEntry(ALIAS); } catch (Exception e) { /* The sealed text is gone already. */ }
+        try { KeyStore ks = keys(); ks.deleteEntry(SEAL); ks.deleteEntry(DEVICE); } catch (Exception e) { /* The sealed texts are gone already. */ }
     }
 }

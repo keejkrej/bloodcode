@@ -30,5 +30,3 @@ start_server() {
 stop_server() { [ -z "$SERVER" ] || { kill "$SERVER" 2>/dev/null; wait "$SERVER" 2>/dev/null; SERVER=; } || true; }
 clean() { stop_server; rm -rf "${ROOT:?}"; }
 trap clean EXIT
-# A pairing code. It works once and only for this server, and still it is not printed.
-pairing_code() { "$T3" auth pairing create --base-dir "$HOME_DIR" --ttl 5m --json | python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(d.get("credential") or d["token"])'; }
