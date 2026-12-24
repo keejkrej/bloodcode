@@ -73,6 +73,62 @@ fn read_keys(s: Secrets) -> Snapshot needs { std.sys.Fs } fails { Problem } {
     Snapshot { pinned: pinned.clone(), stored, set: KeySet { root: pinned, generation: 0, keys } }
 }
 
+/// The key a relay signed with when this home was linked last, and when it became another one.
+/// Every link takes the relay's key as it comes, as the official server does, so this only tells.
+@derive(Eq, Show)
+struct SeenKey { issuer: str, kid: str, before: Option<str> = .None, changed: Option<i64> = .None, announced: bool = false }
+
+fn seen_key(v: std.json.Value) -> Option<SeenKey> {
+    .Some(SeenKey {
+        issuer: t3.config.get_str(v, "issuer")?, kid: t3.config.get_str(v, "kid")?
+        before: t3.config.get_str(v, "before"), changed: t3.config.get_i64(v, "changedAt"), announced: t3.config.get_bool(v, "announced") == .Some(true)
+    })
+}
+
+fn SeenKey.json(k: SeenKey) -> str {
+    let change = match k.changed { .Some(at) => ",\"before\":${quoted(k.before ?? "")},\"changedAt\":$at,\"announced\":${k.announced}", .None => "" }
+    "{\"issuer\":${quoted(k.issuer)},\"kid\":${quoted(k.kid)}$change}"
+}
+
+/// `known` are the keys that counted until now. Among them is what the old key signed for.
+fn SeenKey.next(last: SeenKey, issuer: str, kid: str, known: Vec<str>, now: i64) -> SeenKey {
+    if last.issuer != issuer { return SeenKey { issuer: issuer.clone(), kid: kid.clone() } }
+    if last.kid == kid { return last.clone() }
+    SeenKey { issuer: issuer.clone(), kid: kid.clone(), before: .Some(last.kid.clone()), changed: .Some(now), announced: known.contains(kid) }
+}
+
+/// The key of the last link and those that counted beside it. A home the official server linked has
+/// only the pinned one.
+fn last_key(s: Secrets) -> Option<(SeenKey, Vec<str>)> needs { std.sys.Fs } {
+    let known: Vec<str> = []
+    let pinned: Option<SeenKey> = .None
+    let read: Result<Snapshot, Problem> = try read_keys(s)
+    if read is .Ok(found) {
+        for key in found.set.keys { known.push(key.kid.clone()) }
+        if mint_key_of_pem(found.pinned) is .Some(key) && s.find(RELAY_ISSUER) is .Some(issuer) { pinned = .Some(SeenKey { issuer, kid: key.kid.clone() }) }
+    }
+    if s.find(MINT_KEY_SEEN) is .Some(text) && seen_key(t3.config.parse(text) ?? .Null) is .Some(seen) { return .Some((seen, known)) }
+    .Some((pinned?, known))
+}
+
+/// Remembers the key of a new link, and says so when it is not the last one.
+fn Connect.note_key(c: Connect, l: NewLink, last: Option<(SeenKey, Vec<str>)>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let key = mint_key_of_pem(l.mint_key) ?? return
+    let now = t3.config.now_ms()
+    let next = match last { .Some((seen, known)) => seen.next(l.issuer, key.kid, known, now), .None => SeenKey { issuer: l.issuer.clone(), kid: key.kid.clone() } }
+    if next.changed == .Some(now) {
+        c.log(if next.announced { "INFO" } else { "WARN" }, if next.announced { "T3 Connect signs with another key, which the one before had announced" } else { "T3 Connect signs with another key, which the one before had not announced" }, "\"before\":${quoted(next.before ?? "")},\"now\":${quoted(next.kid)}")
+    }
+    // The link works without this.
+    let _ = try c.secrets.set(MINT_KEY_SEEN, next.json())
+}
+
+/// What `t3 connect status` says about it, or `None` when the key never changed.
+pub fn key_change(s: Secrets) -> Option<(i64, bool)> needs { std.sys.Fs } {
+    let seen = seen_key(t3.config.parse(s.find(MINT_KEY_SEEN)?) ?? .Null)?
+    .Some((seen.changed?, seen.announced))
+}
+
 fn KeySet.usable(set: KeySet) -> Vec<MintKey> {
     let out: Vec<MintKey> = []
     for key in set.keys { if key.public is .Some(_) { out.push(key.clone()) } }
@@ -128,7 +184,7 @@ fn Connect.keep_keys(c: Connect, epoch: u64, start: Snapshot, reached: KeySet) n
 
 /// Follows the relay's manifests from the set in force. Asked at most once a minute, because
 /// anyone can send a token that names an unknown key.
-fn Connect.refresh_keys(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+fn Connect.refresh_keys(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, httpd.Client } {
     std.sync.Shared.with_mutex(c.refreshing, |_| {
         let now = t3.config.now_ms()
         let due: Option<u64> = std.sync.Shared.with_mutex(c.keys, |mut t| -> Option<u64> { t.refresh_due = false; if now < t.next { .None } else { .Some(t.epoch) } })
@@ -155,7 +211,7 @@ fn Connect.refresh_keys(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Ran
 }
 
 /// Tells the relay that this home can verify its newer key, so it may retire the older one.
-fn Connect.report_ready(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } {
+fn Connect.report_ready(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, httpd.Client } {
     let _: Option<()> = try {
         let now = t3.config.now_ms()
         let epoch = std.sync.Shared.with_mutex(c.keys, |mut t| -> u64 { t.ready_due = false; t.epoch })
@@ -175,7 +231,7 @@ fn Connect.report_ready(c: Connect, issuer: str) needs { std.sys.Fs, std.sys.Ran
 
 /// Checks a token of the relay's with the keys in force.
 fn Connect.check_token(c: Connect, token: str, typ: str, issuer: str, audience: str) -> Checked
-    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, http.Client } fails { Problem }
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock, httpd.Client } fails { Problem }
 {
     let header = header_of(token) ?? return .Bad
     let named = t3.config.get(header, "kid")
