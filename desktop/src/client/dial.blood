@@ -24,7 +24,7 @@ pub fn DialError.message(e: DialError) -> str {
 }
 
 /// A connected socket and its descriptor, which the worker polls beside its own wake.
-pub linear struct Wire { pub conn: http.WsConn, pub fd: i32 }
+pub linear struct Wire { pub conn: transport.WebSocket, pub fd: i32 }
 
 const GRANT: str = "urn:ietf:params:oauth:grant-type:token-exchange"
 const PAIRING: str = "urn:t3:params:oauth:token-type:environment-bootstrap"
@@ -53,38 +53,8 @@ pub fn pairing_form(token: str) -> str {
     ])
 }
 
-fn certificate_trouble(kind: http.TlsErrorKind) -> Option<str> {
-    match kind {
-        .UnknownCa => .Some("Its certificate is not from an authority this computer trusts.")
-        .HostnameMismatch => .Some("Its certificate is for another name.")
-        .Expired => .Some("Its certificate is not valid today.")
-        .BadCert => .Some("Its certificate is not valid.")
-        _ => .None
-    }
-}
-
-/// Why no encryption came about, from a `tls.Error` in words, the only form `http` passes on.
-/// Only TLS 1.3 is spoken here. A server that knows the message says so (alert 70); an older one
-/// just picks TLS 1.2, or finds nothing it knows in the offer (alert 40).
-fn why_no_encryption(shown: str) -> str {
-    if shown.contains("VersionDowngrade") || shown.contains("code: 70") {
-        return "It only offers older encryption (TLS 1.2 or below). This app needs TLS 1.3: turn it on where the address leads, or use another address."
-    }
-    if shown.contains("code: 40") || shown.contains("code: 71") {
-        return "It refused this app's encryption. It may be too old for TLS 1.3, which this app needs: turn that on where the address leads, or use another address."
-    }
-    if shown.contains("Rule.BadRecord,") || shown.contains("Rule.RecordOverflow") {
-        return "What answers there does not speak https. Check the port."
-    }
-    "No encrypted connection to the T3 server could be made."
-}
-
 fn why_no_answer(e: http.ClientError) -> DialError {
     match e {
-        .Request { kind: .Tls { kind, detail }, .. } => {
-            if certificate_trouble(kind) is .Some(why) { return .Untrusted { why } }
-            .Unreachable { why: why_no_encryption(detail) }
-        }
         .Request { kind: .Dns { host, .. }, .. } => .Unreachable { why: "$host could not be found on the network." }
         .Request { .. } => .Unreachable { why: "The T3 server is not answering." }
         .Response { .. } => .Unreachable { why: "The T3 server broke off its answer." }
@@ -169,21 +139,27 @@ pub fn settled(o: Origin) -> Origin needs { http.HostLookup } fails { DialError 
     Origin { secure: false, host: found[0].clone(), port: o.port }
 }
 
-fn token_request(url: str, body: str, key: Option<[u8; 32]>) -> Credential needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+fn token_request(url: str, body: str, key: Option<[u8; 32]>) -> Credential needs { authcrypto.Native, Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
     let place = "$url/oauth/token"
     let req = http.ClientRequest.post(place).with_text_body(body)
         .with_header("content-type", "application/x-www-form-urlencoded") ?? fail .Unreachable { why: "The pairing request is malformed." }
     if key is .Some(k) {
-        req = req.with_header("dpop", proof(k, "POST", place, "", fresh_id(), std.sys.Clock.wall().ns / 1_000_000_000)) ?? fail .Unreachable { why: "The pairing request is malformed." }
+        let signed = proof(k, "POST", place, "", fresh_id(), std.sys.Clock.wall().ns / 1_000_000_000) ?? fail .Unreachable { why: "Could not sign the pairing request." }
+        req = req.with_header("dpop", signed) ?? fail .Unreachable { why: "The pairing request is malformed." }
     }
     let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
+    paired(res, key, std.sys.Clock.wall().ns / 1_000_000)?
+}
+
+/// A session must match the request. Older machines can omit a bearer token's type.
+fn paired(res: http.ClientResponse, key: Option<[u8; 32]>, now_ms: i64) -> Credential fails { DialError } {
     let token = string_field(res, "access_token")?
+    let kind = try { std.json.Cursor.new(res.bytes()).opt_str("token_type")? } catch { std.json.Bad { .. } => fail .Refused { status: res.status, why: "Its answer had an invalid token type." } }
     if key is .Some(k) {
-        // A server that ignores the proof gives a plain token.
-        if string_field(res, "token_type")? == "DPoP" {
-            return .Bound { token, key: k, expires_ms: expires_at(res, std.sys.Clock.wall().ns / 1_000_000)? }
-        }
+        if kind != .Some("DPoP") { fail .Untrusted { why: "The machine did not tie the session to this app." } }
+        return .Bound { token, key: k, expires_ms: expires_at(res, now_ms)? }
     }
+    if kind is .Some(name) && std.text.ascii_lower_str(name) != "bearer" { fail .Untrusted { why: "The machine returned an unexpected session type." } }
     .Bearer(token)
 }
 
@@ -196,39 +172,39 @@ fn expires_at(res: http.ClientResponse, now_ms: i64) -> i64 fails { DialError } 
 
 /// Trades a pairing or desktop bootstrap token for a session. `renews` as the machine's `Card`
 /// says it, and never for the desktop's own token, which does not renew.
-pub fn pair(url: str, token: str, renews: bool) -> Credential needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
-    let key: Option<[u8; 32]> = if renews { new_key() } else { .None }
+pub fn pair(url: str, token: str, renews: bool) -> Credential needs { authcrypto.Native, Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+    let key: Option<[u8; 32]> = if renews { .Some(new_key() ?? fail .Unreachable { why: "Could not create a sign-in key." }) } else { .None }
     token_request(url, pairing_form(token), key)?
 }
 
 /// The next token of a session, for one that is about to end or has. Others come back as they are.
-pub fn renewed(url: str, c: Credential) -> Credential needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+pub fn renewed(url: str, c: Credential) -> Credential needs { authcrypto.Native, Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
     match c {
         .Bearer(token) => .Bearer(token.clone())
         .Bound { token, key, expires_ms } => {
             if !c.stale(std.sys.Clock.wall().ns / 1_000_000) { return .Bound { token: token.clone(), key, expires_ms } }
             let body = form([("grant_type", GRANT), ("subject_token", token.clone()), ("subject_token_type", ACCESS), ("requested_token_type", ACCESS)])
-            let next = token_request(url, body, .Some(key))?
-            if !next.bound() { fail .Untrusted { why: "The renewed session is no longer tied to this app." } }
-            next
+            token_request(url, body, .Some(key))?
         }
     }
 }
 
-pub fn ticket(url: str, c: Credential) -> str needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+pub fn ticket(url: str, c: Credential) -> str needs { authcrypto.Native, Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
     let place = "$url/api/auth/websocket-ticket/rpc"
     let req = http.ClientRequest.post(place)
-    for (name, value) in c.headers("POST", place) { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
+    let headers = c.headers("POST", place) ?? fail .Unreachable { why: "Could not sign this request." }
+    for (name, value) in headers { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
     let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 10_000 }))?
     string_field(res, "ticket")?
 }
 
 /// A code from this machine that lets another one link to it, and nothing else.
-pub fn link_code(url: str, c: Credential, access: str) -> str needs { Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
+pub fn link_code(url: str, c: Credential, access: str) -> str needs { authcrypto.Native, Fetch, std.sys.Clock, std.sys.Random } fails { DialError } {
     let place = "$url/api/auth/pairing-token"
     let req = http.ClientRequest.post(place).with_text_body("{\"label\":\"T3 Code link\",\"access\":${quoted(access)},\"purpose\":\"peer-link\"}")
         .with_header("content-type", "application/json") ?? fail .Unreachable { why: "The request is malformed." }
-    for (name, value) in c.headers("POST", place) { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
+    let headers = c.headers("POST", place) ?? fail .Unreachable { why: "Could not sign this request." }
+    for (name, value) in headers { req = req.with_header(name, value) ?? fail .Unauthorized { why: "The saved session is malformed." } }
     let res = send_http(move req.with_timeout(http.ClientTimeout { total_ms: 8000 }))?
     string_field(res, "credential")?
 }
@@ -243,12 +219,13 @@ pub fn ready(origin: str) -> bool needs { Fetch } {
 const MAX_FILE: u64 = 52_428_800
 
 /// Carries out one job of a `Link`, and says how it went as `Link.http_done` wants it.
-pub fn perform(url: str, session: Option<Credential>, job: Job) -> (u16, str) needs { Fetch, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
+pub fn perform(url: str, session: Option<Credential>, job: Job) -> (u16, str) needs { authcrypto.Native, Fetch, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Random } {
     let place = "$url${job.path}"
     let req = if job.method == "POST" { http.ClientRequest.post(place) } else { http.ClientRequest.get(place) }
     if job.session {
         let .Some(c) = session else { return (0, "There is no session.") }
-        for (name, value) in c.headers(job.method, place) { req = req.with_header(name, value) ?? return (0, "The saved session is malformed.") }
+        let headers = c.headers(job.method, place) ?? return (0, "Could not sign this request.")
+        for (name, value) in headers { req = req.with_header(name, value) ?? return (0, "The saved session is malformed.") }
     }
     for (name, value) in job.headers { req = req.with_header(name, value) ?? return (0, "The request is malformed.") }
     if job.text.len() > 0 { req = req.with_bytes_body(std.bytes.of_str(job.text)) }
@@ -307,38 +284,31 @@ fn dial_one(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.sys.
     fail std.sys.io(.TimedOut, "connect")
 }
 
-fn handshake_trouble(e: tls.Error) -> DialError {
+fn native_trouble(e: transport.Error) -> DialError {
     match e {
-        .Cert { fault: .UnknownIssuer, .. } => .Untrusted { why: "Its certificate is not from an authority this computer trusts." }
-        .Cert { fault: .NameMismatch, .. } => .Untrusted { why: "Its certificate is for another name." }
-        .Cert { fault: .Expired | .NotYetValid, .. } => .Untrusted { why: "Its certificate is not valid today." }
-        .Cert { .. } => .Untrusted { why: "Its certificate is not valid." }
-        _ => .Unreachable { why: why_no_encryption(std.text.show(e)) }
+        .Issuer => .Untrusted { why: "Its certificate is not from an authority this computer trusts." }
+        .Name => .Untrusted { why: "Its certificate is for another name." }
+        .Date => .Untrusted { why: "Its certificate is not valid today." }
+        .Certificate => .Untrusted { why: "Its certificate is not valid." }
+        .Roots => .Untrusted { why: "This computer's trusted certificates could not be read." }
+        .Version => .Unreachable { why: "The server needs to offer TLS 1.3. Check its encryption settings." }
+        .Protocol => .Unreachable { why: "No encrypted connection could be made. Check the address and port." }
+        .TooLarge => .Refused { status: 0, why: "The server's answer was too large." }
+        .Response | .Closed => broke_off()
+        _ => .Unreachable { why: "The T3 server is not answering." }
     }
 }
 
-/// Encrypts `fd` and checks that the other end is `o.host`, by the roots of `std.sys.TlsRoots`.
-fn secured(move fd: std.os.Fd, o: Origin, deadline: u64) -> http.Socket
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DialError }
+fn secured(move fd: std.os.Fd, o: Origin, until: u64) -> transport.Socket
+    needs { transport.IO, std.sys.TlsRoots } fails { DialError }
 {
-    let ready: (tls.ServerName, tls.TrustStore, Vec<u8>) = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        (tls.ServerName.parse(o.host)?, tls.TrustStore.system()?, std.sys.Random.bytes(32)?.view_of().to_vec())
-    } catch { _ => { std.sys.Net.close_quiet(move fd); fail .Unreachable { why: "No encrypted connection could be prepared." } } }
-    let (server_name, roots, random) = move ready
-    let seed: [u8; 32] = [0; 32]
-    for i in 0..32 { seed[i] = random[i] }
-    let hs = tls.io.Handshake.client_manual(tls.ClientConfig { server_name, roots, alpn: ["http/1.1"] }, move fd, seed, std.sys.Clock.wall())
-    try { http.Socket.handshake(move hs, deadline)? } catch {
-        std.sys.IoError { .. } => fail .Unreachable { why: "The T3 server did not open an encrypted connection." }
-        e => fail handshake_trouble(e)
-    }
+    transport.Socket.secure(move fd, o.host, until) catch { e => fail native_trouble(e) }
 }
 
 /// Opens the socket at `o`, which `settled` has checked.
 /// `c` got the ticket. One bound to a key proves itself once more here.
 pub fn Wire.open(o: Origin, wsTicket: str, c: Credential) -> Wire
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { DialError }
+    needs { authcrypto.Native, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, transport.Native, http.HostLookup } fails { DialError }
 {
     let nonce: [u8; 16] = [0; 16]
     let random = std.sys.Random.bytes(16) ?? fail .Unreachable { why: "No random bytes for the socket." }
@@ -346,22 +316,25 @@ pub fn Wire.open(o: Origin, wsTicket: str, c: Credential) -> Wire
     let target = WS_PATH.clone()
     std.enc.push_percent(mut target, wsTicket, .Component)
     let extra: Vec<(str, str)> = []
-    if c is .Bound { key, .. } { extra.push(("dpop", proof(key, "GET", "${o.url()}/ws", wsTicket, fresh_id(), std.sys.Clock.wall().ns / 1_000_000_000))) }
+    if c is .Bound { key, .. } {
+        let signed = proof(key, "GET", "${o.url()}/ws", wsTicket, fresh_id(), std.sys.Clock.wall().ns / 1_000_000_000) ?? fail .Unreachable { why: "Could not sign the socket request." }
+        extra.push(("dpop", signed))
+    }
     let client = http.WsClient.connect(o.authority(), target, nonce, extra, .None, http.WsClientConfig { max_frame_bytes: MAX_MESSAGE, max_message_bytes: MAX_MESSAGE })
         ?? fail .Refused { status: 0, why: "The socket address is malformed." }
     let fd = open_tcp(o)?
     let raw = fd.borrow().raw_fd()
     let deadline = http.read_deadline(std.sys.Clock.now(), OPEN_TIMEOUT_MS)
-    let sock = if o.secure { secured(move fd, o, deadline)? } else { http.Socket.from_fd(move fd) ?? fail .Unreachable { why: "The socket could not be set up." } }
-    let conn = try { http.WsConn.from_socket(move sock, move client, deadline)? } catch {
-        http.WsConnError.Protocol(http.WsError.BadUpgrade { status, .. }) => fail .Refused { status, why: "It did not open the socket." }
-        http.WsConnError.Protocol(_e) => fail .Unreachable { why: "The T3 server refused the socket." }
-        http.WsConnError.Transport(_e) => fail .Unreachable { why: "The T3 server did not open the socket." }
+    let sock = if o.secure { secured(move fd, o, deadline)? } else { transport.Socket.from_fd(move fd) ?? fail .Unreachable { why: "The socket could not be set up." } }
+    let conn = try { transport.WebSocket.open(move sock, move client, deadline)? } catch {
+        transport.WsError.Protocol(http.WsError.BadUpgrade { status, .. }) => fail .Refused { status, why: "It did not open the socket." }
+        transport.WsError.Protocol(_e) => fail .Unreachable { why: "The T3 server refused the socket." }
+        transport.WsError.Transport(_e) => fail .Unreachable { why: "The T3 server did not open the socket." }
     }
     Wire { conn: move conn, fd: raw }
 }
 
-pub fn Wire.send(mut w: Wire, frame: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Wire.send(mut w: Wire, frame: str) -> bool needs { transport.IO, std.sys.Random } {
     try { w.conn.send_text(frame, http.read_deadline(std.sys.Clock.now(), SEND_TIMEOUT_MS))?; true } catch { _ => false }
 }
 
@@ -370,10 +343,10 @@ pub enum Heard { Frame(str), Nothing, Closed }
 
 /// The next text frame already here. A deadline that has passed reads nothing at all, so this
 /// allows a millisecond.
-pub fn Wire.next(mut w: Wire) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Wire.next(mut w: Wire) -> Heard needs { transport.IO, std.sys.Random } {
     loop {
         let event = try { w.conn.next_event(std.sys.Clock.now() + 1_000_000)? } catch {
-            http.WsConnError.Transport(http.FetchError.Timeout) => return .Nothing
+            transport.WsError.Transport(transport.Error.Timeout) => return .Nothing
             _ => return .Closed
         }
         match move event {
@@ -385,9 +358,9 @@ pub fn Wire.next(mut w: Wire) -> Heard needs { std.sys.Net, std.sys.Poll, std.sy
     }
 }
 
-pub fn Wire.close(move w: Wire) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+pub fn Wire.close(move w: Wire) needs { transport.IO, std.sys.Random } {
     let Wire { conn, .. } = move w
-    http.WsConn.close(move conn, http.WsClose.normal(), 200)
+    conn.close(200)
 }
 
 test "the pairing form matches what the original desktop posts" {
@@ -399,4 +372,20 @@ test "a machine's card is read, and one with an odd id is not taken" {
     assert Card.read(std.bytes.of_str(raw)) == .Some(Card { id: "env-1", name: "Mini", icon: "mac-mini", os: "darwin", version: "1.2", renews: true })
     assert Card.read(std.bytes.of_str("{\"environmentId\":\"a/b\",\"label\":\"\",\"serverVersion\":\"\"}")) is .None
     assert Card.read(std.bytes.of_str("<html>")) is .None
+}
+
+test "the session must match the pairing proof, including when a machine ignores it" {
+    let bound = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"access_token\":\"example\",\"token_type\":\"DPoP\",\"expires_in\":60}") }
+    let plain = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"access_token\":\"example\",\"token_type\":\"Bearer\"}") }
+    let legacy = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"access_token\":\"example\"}") }
+    let other = http.ClientResponse { status: 200, body: std.bytes.of_str("{\"access_token\":\"example\",\"token_type\":\"Other\"}") }
+    let key: Option<[u8; 32]> = .Some([7; 32])
+    assert (try paired(plain, key, 1000)) is .Err(.Untrusted { .. })
+    assert (try paired(legacy, key, 1000)) is .Err(.Untrusted { .. })
+    assert (try paired(other, key, 1000)) is .Err(.Untrusted { .. })
+    assert (try paired(bound, key, 1000)) is .Ok(.Bound { expires_ms: 61_000, .. })
+    assert (try paired(bound, .None, 1000)) is .Err(.Untrusted { .. })
+    assert (try paired(other, .None, 1000)) is .Err(.Untrusted { .. })
+    assert (try paired(plain, .None, 1000)) is .Ok(.Bearer(_))
+    assert (try paired(legacy, .None, 1000)) is .Ok(.Bearer(_))
 }
