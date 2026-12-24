@@ -55,11 +55,20 @@ static WKWebsiteDataStore *store(void) {
     return g_store;
 }
 
+// The window of a check is never active, and AppKit keeps the first click into such a window to itself.
+@interface T3WebView : WKWebView
+@end
+@implementation T3WebView
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return t3_shell_is_quiet() || [super acceptsFirstMouse:e]; }
+@end
+
 @interface T3Page : NSObject <WKNavigationDelegate, WKUIDelegate>
 @property(nonatomic) uint64_t tab;
 @property(nonatomic, strong) WKWebView *view;
 @property(nonatomic, copy) NSString *failed, *why;
 @property(nonatomic) NSInteger code;
+// An agent works on it out of the user's sight, until this time.
+@property(nonatomic) NSTimeInterval staged;
 @end
 
 static NSArray<NSString *> *watched(void) { return @[ @"URL", @"title", @"loading", @"estimatedProgress", @"canGoBack", @"canGoForward" ]; }
@@ -186,7 +195,7 @@ int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *address, uint64_t len
             c.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeAll;
             p = [[T3Page alloc] init];
             p.tab = tab;
-            p.view = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:c];
+            p.view = [[T3WebView alloc] initWithFrame:NSMakeRect(0, 0, 800, 600) configuration:c];
             p.view.hidden = YES;
             p.view.navigationDelegate = p;
             p.view.UIDelegate = p;
@@ -226,9 +235,12 @@ int32_t t3_shell_preview_do(uint64_t tab, uint32_t what, uint32_t n) {
 // Shows this tab at a place counted from the content's top left, and hides the others. 0 hides all.
 void t3_shell_preview_place(uint64_t tab, float x, float y, float w, float h) {
     @autoreleasepool {
+        NSView *base = metal();
         for (NSNumber *key in g_pages) {
             T3Page *p = g_pages[key];
             bool on = key.unsignedLongLongValue == tab && w >= 1.0f && h >= 1.0f;
+            if (on && p.staged != 0.0) { p.staged = 0.0; [base.superview addSubview:p.view positioned:NSWindowAbove relativeTo:base]; }
+            if (!on && p.staged != 0.0) continue;
             if (on) {
                 NSView *root = p.view.superview;
                 NSRect at = NSMakeRect(x, root.isFlipped ? y : root.bounds.size.height - y - h, w, h);
@@ -241,6 +253,51 @@ void t3_shell_preview_place(uint64_t tab, float x, float y, float w, float h) {
                 p.view.hidden = !on;
             }
         }
+    }
+}
+
+// A page nobody looks at is asleep. For an agent it is woken under the window's own view, where it
+// has a size and runs but cannot be seen, and put back to sleep half a minute after the last use.
+static void stage(T3Page *p) {
+    enum { STAGE_S = 30 };
+    if (!p.view.hidden && p.staged == 0.0) return;
+    NSView *base = metal(), *root = base.superview;
+    bool on = p.staged != 0.0;
+    p.staged = NSDate.timeIntervalSinceReferenceDate + STAGE_S;
+    if (!on) {
+        [root addSubview:p.view positioned:NSWindowBelow relativeTo:nil];
+        p.view.frame = NSInsetRect(root.bounds, 1.0, 1.0);
+        p.view.hidden = NO;
+    }
+    __weak T3Page *weak = p;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (STAGE_S + 1) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        T3Page *q = weak;
+        if (!q || q.staged == 0.0 || q.staged > NSDate.timeIntervalSinceReferenceDate) return;
+        q.staged = 0.0;
+        q.view.hidden = YES;
+        NSView *over = metal();
+        if (over && q.view.superview) [over.superview addSubview:q.view positioned:NSWindowAbove relativeTo:over];
+    });
+}
+
+// A click at a point of the page, in its own points from the top left. The user's pointer stays
+// where it is, and the page sees a real click.
+int32_t t3_shell_preview_press(uint64_t tab, float x, float y) {
+    @autoreleasepool {
+        T3Page *p = page(tab);
+        NSWindow *win = p.view.window;
+        if (!win) return 0;
+        stage(p);
+        NSPoint at = [p.view convertPoint:NSMakePoint(x, p.view.isFlipped ? y : p.view.bounds.size.height - y) toView:nil];
+        static NSInteger number;
+        number++;
+        NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+        NSResponder *keys = win.firstResponder;
+        [p.view mouseMoved:[NSEvent mouseEventWithType:NSEventTypeMouseMoved location:at modifierFlags:0 timestamp:now windowNumber:win.windowNumber context:nil eventNumber:number clickCount:0 pressure:0.0f]];
+        [p.view mouseDown:[NSEvent mouseEventWithType:NSEventTypeLeftMouseDown location:at modifierFlags:0 timestamp:now windowNumber:win.windowNumber context:nil eventNumber:number clickCount:1 pressure:1.0f]];
+        [p.view mouseUp:[NSEvent mouseEventWithType:NSEventTypeLeftMouseUp location:at modifierFlags:0 timestamp:now + 0.05 windowNumber:win.windowNumber context:nil eventNumber:number clickCount:1 pressure:0.0f]];
+        if (win.firstResponder != keys) [win makeFirstResponder:keys];
+        return 1;
     }
 }
 
@@ -322,7 +379,11 @@ int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const u
         T3Page *p = page(tab);
         NSString *body = string(code, len);
         if (!p || !body) return 0;
-        WKContentWorld *world = among ? WKContentWorld.pageWorld : [WKContentWorld worldWithName:@"t3code"];
+        stage(p);
+        // Kept, because its variables hold the elements a snapshot named.
+        static WKContentWorld *own;
+        if (!own) own = [WKContentWorld worldWithName:@"t3code"];
+        WKContentWorld *world = among ? WKContentWorld.pageWorld : own;
         [p.view callAsyncJavaScript:body arguments:@{} inFrame:nil inContentWorld:world completionHandler:^(id value, NSError *e) {
             NSString *text = nil;
             if (!e) {
@@ -330,7 +391,7 @@ int32_t t3_shell_preview_run(uint64_t tab, uint64_t ask, uint32_t among, const u
                 NSString *list = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"[null]";
                 text = [list substringWithRange:NSMakeRange(1, list.length - 2)];
             } else text = e.userInfo[@"WKJavaScriptExceptionMessage"] ?: e.localizedDescription;
-            tell(@{ @"tab" : @(p.tab), @"ask" : @(ask), @"ok" : @(e == nil), @"value" : text ?: @"" });
+            tell(@{ @"tab" : @(p.tab), @"ask" : @(ask), @"ok" : @((bool)(e == nil)), @"value" : text ?: @"" });
         }];
         return 1;
     }
@@ -342,6 +403,7 @@ int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, u
         T3Page *p = page(tab);
         NSString *file = string(path, len);
         if (!p || file.length == 0) return 0;
+        stage(p);
         WKSnapshotConfiguration *how = [[WKSnapshotConfiguration alloc] init];
         how.afterScreenUpdates = !p.view.hidden && !t3_shell_is_quiet();
         [p.view takeSnapshotWithConfiguration:how completionHandler:^(NSImage *image, NSError *e) {
