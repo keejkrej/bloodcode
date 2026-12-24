@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { check, finish, root, start, stop, until } from "../../../relay/check/stand.mjs";
-import { stageServiceBuild } from "../../../tools/test-server.mjs";
+import { stageServiceBuild, stageServiceLauncher } from "../../../tools/test-server.mjs";
 
 if (process.platform === "win32") throw new Error("On Windows use tools/platforms/service-check.mjs");
 const binary = fs.realpathSync(process.argv[2]);
@@ -35,13 +35,14 @@ fs.writeFileSync(path.join(base, "service.env"), [
 ].join("\n"), { mode: 0o600 });
 
 const writeState = (version) => fs.writeFileSync(path.join(runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: version }), { mode: 0o600 });
+const entry = stageServiceLauncher(runtime, binary);
 async function selected(release, page) {
   const client = path.join(root, "client");
   fs.mkdirSync(client, { recursive: true });
   fs.writeFileSync(path.join(client, "index.html"), page);
-  const { version, program } = stageServiceBuild(runtime, release, binary, client);
+  const { version } = stageServiceBuild(runtime, release, binary, client);
   writeState(version);
-  const launcher = start(program, ["__service-launcher"], env);
+  const launcher = start(entry, ["__service-launcher"], env);
   try {
     const boot = await until(async () => {
       if (launcher.exitCode !== null) throw new Error("Launcher exited early");
@@ -63,6 +64,6 @@ async function selected(release, page) {
 await selected("0.0.1", "first page");
 await selected("0.0.2", "second page");
 writeState("0.0.3");
-const unrecognized = start(binary, ["__service-launcher"], env);
+const unrecognized = start(entry, ["__service-launcher"], env);
 check("an unrelated version cannot launch", !!await until(() => unrecognized.exitCode === 1) && !fs.existsSync(record));
 await finish();

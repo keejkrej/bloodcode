@@ -331,3 +331,14 @@ export function stageServiceBuild(runtime, release, binary, client) {
   fs.writeFileSync(path.join(dir, ".install-complete"), version + "\n", { flag: "wx" });
   return { version, program };
 }
+
+/** Reproduce the service manager's fixed entry independently of any selected release. */
+export function stageServiceLauncher(runtime, binary) {
+  const dir = path.join(runtime, "launcher-blood");
+  const program = path.join(dir, windows ? "bloodcode.exe" : "bloodcode");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  fs.copyFileSync(binary, program, fs.constants.COPYFILE_EXCL);
+  const digest = createHash("sha256").update(fs.readFileSync(program)).digest("hex");
+  fs.writeFileSync(path.join(dir, ".install-complete"), `bloodcode-launcher-v1\n${digest}\n`, { flag: "wx" });
+  return program;
+}

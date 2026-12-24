@@ -15,7 +15,7 @@ import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
-import { check, finish, makeRoot, pause, stageServiceBuild, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
+import { check, finish, makeRoot, pause, stageServiceBuild, stageServiceLauncher, until, windows, WINDOWS_NEEDS } from "../test-server.mjs";
 
 const refuse = (why) => { console.error(`service-check: ${why}`); process.exit(2); };
 const [given, wanted, flag] = process.argv.slice(2);
@@ -80,6 +80,7 @@ async function byHand() {
   const at = makeHome("bloodcode home");
   const unit = `bloodcode-check-${randomBytes(6).toString("hex")}.xml`;
   const builds = [1, 2].map((n) => stageServiceBuild(at.runtime, `0.0.${n}`, binary, client));
+  const launcher = stageServiceLauncher(at.runtime, binary);
   const select = (build) => fs.writeFileSync(path.join(at.runtime, "service-state.json"), JSON.stringify({ protocol: 4, activeVersion: build.version }));
   const ask = (wish) => fs.writeFileSync(path.join(at.runtime, ".service-request"), wish);
   const words = ["__service-launcher", "--base-dir", at.home, "--log-file", at.log, "--service-unit", unit];
@@ -92,11 +93,11 @@ async function byHand() {
   const within = (gone, ms) => Promise.race([gone, pause(ms).then(() => "still running")]);
 
   select(builds[0]);
-  const first = start(builds[0].program, words);
+  const first = start(launcher, words);
   const one = await served(at);
   check("the launcher starts the selected build, with service.env", one, read(at.log));
   check("and its log has what the server says", read(at.log).includes("Bloodcode server is ready."), read(at.log));
-  const second = start(builds[0].program, words);
+  const second = start(launcher, words);
   check("a second launcher waits for the first", (await within(second.gone, 2500)) === "still running" && (await served(at)) === one, read(at.log));
   second.end();
   await second.gone;
@@ -113,7 +114,7 @@ async function byHand() {
   if (windows) {
     // The task's own command. Ending the task ends only this console host.
     const before = read(at.log).length;
-    const line = ["--headless", ...[builds[1].program, ...words].map((word) => `"${word}"`)].join(" ");
+    const line = ["--headless", ...[launcher, ...words].map((word) => `"${word}"`)].join(" ");
     const host = start(path.join(process.env.SystemRoot, "System32", "conhost.exe"), [line], { windowsVerbatimArguments: true });
     check("the task's own command starts it as well", await served(at, two), read(at.log).slice(before));
     host.end();
@@ -148,7 +149,8 @@ async function asTask() {
   if (unmarked.status !== 1 || unset.status !== 1 || xml(theirs) !== own) return check("the user's own task is as before", xml(theirs) === own);
   try {
     const made = t3(on, "service", "install");
-    check("install registers the task", made.status === 0 && xml(name).includes("Bloodcode server (bloodcode "), made);
+    check("install registers the task with its stable launcher", made.status === 0 && xml(name).includes("Bloodcode server (bloodcode ")
+      && xml(name).includes(path.join(at.runtime, "launcher-blood", "bloodcode.exe")), made);
     const one = await served(at);
     check("and the task starts the server", one, read(at.log));
     const status = t3(on, "service", "status");
