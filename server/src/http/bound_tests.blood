@@ -1,0 +1,217 @@
+/// Key-bound credentials as a client of the HTTP side meets them.
+namespace t3.web
+
+/// A device with its own P-256 key.
+struct Device { secret: [u8; 32], x: str, y: str, count: i64 = 0 }
+
+fn b64u(bytes: [u8]) -> str { std.enc.base64_str(bytes, .UrlNoPad) }
+
+fn device(seed: u8) -> Device {
+    let secret: [u8; 32] = [seed; 32]
+    let point: [u8; 65] = [0; 65]
+    tls.p256_public_into(secret, mut point)
+    Device { secret, x: b64u(point[1..33]), y: b64u(point[33..65]) }
+}
+
+fn Device.thumbprint(d: Device) -> str { t3.auth.thumbprint_of(d.x, d.y) }
+
+/// Copies a DER integer at `at` into a 32-byte half and returns where the next one starts.
+fn half_of(der: Vec<u8>, at: u64, mut out: std.bytes.Bytes) -> u64 {
+    let len = der[at + 1].to_u64()
+    let from = at + 2
+    let skip = if len > 32 { len - 32 } else { 0 }
+    for _ in len - skip..32 { out.push_byte(0) }
+    for i in from + skip..from + len { out.push_byte(der[i]) }
+    from + len
+}
+
+fn Device.proof_at(mut d: Device, method: str, url: str, token: str, iat: i64) -> str {
+    d.count += 1
+    let ath = if token.is_empty() { "" } else { ",\"ath\":\"${t3.auth.token_hash(token)}\"" }
+    let header = "{\"typ\":\"dpop+jwt\",\"alg\":\"ES256\",\"jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"${d.x}\",\"y\":\"${d.y}\"}}"
+    let claims = "{\"htm\":\"$method\",\"htu\":\"$url\",\"jti\":\"proof-${d.count}\",\"iat\":$iat$ath}"
+    let body = "${b64u(std.bytes.of_str(header))}.${b64u(std.bytes.of_str(claims))}"
+    let digest = std.crypto.sha256(std.bytes.of_str(body))
+    let der = tls.ecdsa_p256_sign(d.secret, digest[0..32])
+    let raw = std.bytes.Bytes.new()
+    let next = half_of(der, 2, mut raw)
+    let _ = half_of(der, next, mut raw)
+    "$body.${b64u(raw.view_of())}"
+}
+
+fn Device.proof(mut d: Device, method: str, url: str, token: str) -> str needs { std.sys.Clock } { d.proof_at(method, url, token, t3.config.now_ms() / 1000) }
+
+const BOX: str = "https://box.example.test"
+
+/// A request as the tunnel delivers it.
+fn tunnelled(move r: http.TestReq) -> http.TestReq { r.host("box.example.test").header("x-forwarded-proto", "https") }
+
+fn Device.get(mut d: Device, path: str, token: str) -> http.TestReq needs { std.sys.Clock } {
+    let proof = d.proof("GET", "$BOX$path", token)
+    tunnelled(http.TestReq.get(path)).header("authorization", "DPoP $token").header("dpop", proof)
+}
+
+fn Device.post(mut d: Device, path: str, token: str) -> http.TestReq needs { std.sys.Clock } {
+    let proof = d.proof("POST", "$BOX$path", token)
+    tunnelled(http.TestReq.post(path)).header("authorization", "DPoP $token").header("dpop", proof)
+}
+
+fn Device.exchange(mut d: Device, credential: str) -> http.TestReq needs { std.sys.Clock } {
+    let proof = d.proof("POST", "$BOX/oauth/token", "")
+    tunnelled(trade(credential, "&client_label=Phone&client_device_type=mobile")).header("dpop", proof)
+}
+
+fn Device.renew(mut d: Device, token: str, more: str) -> http.TestReq needs { std.sys.Clock } {
+    let form = "grant_type=${encoded(GRANT)}&subject_token=$token&subject_token_type=${encoded(ACCESS_TOKEN)}&requested_token_type=${encoded(ACCESS_TOKEN)}$more"
+    let proof = d.proof("POST", "$BOX/oauth/token", "")
+    tunnelled(http.TestReq.post("/oauth/token")).header("content-type", "application/x-www-form-urlencoded").body_text(form).header("dpop", proof)
+}
+
+fn field_of(r: http.TestRes, name: str) -> str {
+    let v = t3.config.parse(r.body_text() ?? "") ?? .Null
+    match t3.config.get(v, name) { .Some(found) => if found is .Str { value } { value.clone() } else { t3.config.text_of(found) }, .None => "" }
+}
+
+/// The credential the relay's mint request would be answered with.
+fn minted(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, thumbprint: str, approval: bool) -> t3.auth.PairingLink needs { sqlite.Raw, std.sys.Host } fails { t3.auth.Refusal } {
+    let now = t3.config.now_ms()
+    let made = std.sync.Shared.with_mutex(live, |mut l| -> Result<(t3.auth.PairingLink, bool), t3.auth.Refusal> { try t3.auth.connect_credential(l.db, thumbprint, approval, now) })
+    made?.0
+}
+
+fn links(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>) -> str needs { sqlite.Raw, std.sys.Host } fails { t3.auth.Refusal } {
+    let now = t3.config.now_ms()
+    let all = std.sync.Shared.with_mutex(live, |mut l| -> Result<Vec<t3.auth.PairingLink>, t3.auth.Refusal> { try t3.auth.list_pairing_links(l.db, now) })
+    let out: Vec<str> = []
+    for l in all? { out.push(l.json()) }
+    std.text.join(out, "\n")
+}
+
+test "a credential made for one device's key is worth nothing to another, nor without a proof" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("bound")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let files = std.sync.Shared.new_mutex(Files.open(.None))
+        defer std.sync.Shared.release_mutex(move files)
+        let (mine, theirs) = (device(1), device(2))
+        let credential = minted(live, mine.thumbprint(), false)?.credential
+        provide { Site(live, files) } {
+            let s = http.TestServer.new()?
+            assert s.call(tunnelled(trade(credential, ""))).status == 401
+            assert s.call(theirs.exchange(credential)).status == 401
+            let old = mine.proof_at("POST", "$BOX/oauth/token", "", t3.config.now_ms() / 1000 - 400)
+            let late = s.call(tunnelled(trade(credential, "")).header("dpop", old))
+            assert late.status == 401 && field_of(late, "dpopFailureReason") == "time_window" && late.header("www-authenticate") == .Some("DPoP")
+            let in = s.call(mine.exchange(credential))
+            assert in.status == 200 && field_of(in, "token_type") == "DPoP" && field_of(in, "expires_in") == "3600"
+            assert s.call(mine.exchange(credential)).status == 401
+            let token = field_of(in, "access_token")
+
+            let state = s.call(mine.get("/api/auth/session", token))
+            assert field_of(state, "authenticated") == "true" && field_of(state, "sessionMethod") == "dpop-access-token"
+            // The token alone, someone else's proof, another path's, another host's.
+            assert field_of(s.call(http.TestReq.get("/api/auth/session").bearer(token)), "authenticated") == "false"
+            let plain = s.call(http.TestReq.post("/api/auth/websocket-ticket").bearer(token))
+            assert plain.status == 401 && field_of(plain, "dpopFailureReason") == "invalid_proof" && plain.header("www-authenticate") is .None
+            let other = s.call(theirs.post("/api/auth/websocket-ticket", token))
+            assert other.status == 401 && field_of(other, "dpopFailureReason") == "key_mismatch" && other.header("www-authenticate") == .Some("DPoP")
+            let path = "/api/auth/websocket-ticket"
+            let elsewhere = mine.proof("POST", "https://other.example.test$path", token)
+            let wrong = s.call(tunnelled(http.TestReq.post(path)).header("authorization", "DPoP $token").header("dpop", elsewhere))
+            assert field_of(wrong, "dpopFailureReason") == "request_mismatch"
+            // Used once, a proof is spent.
+            let once = mine.post(path, token)
+            assert s.call(once.clone()).status == 200
+            assert field_of(s.call(once), "dpopFailureReason") == "replay"
+
+            // A socket's ticket needs its own proof, in the query where a browser can put it.
+            let ticket = field_of(s.call(mine.post("$path/rpc", token)), "ticket")
+            let open = "/ws?orchestrationProtocol=2&wsTicket=$ticket"
+            assert s.call(tunnelled(http.TestReq.get(open))).status == 401
+            let stolen = theirs.proof("GET", "$BOX/ws", ticket)
+            assert s.call(tunnelled(http.TestReq.get("$open&dpop=$stolen"))).status == 401
+            let own = mine.proof("GET", "$BOX/ws", ticket)
+            // 400 is the handshake, which this request lacks: the credential passed.
+            assert s.call(tunnelled(http.TestReq.get("$open&dpop=$own"))).status == 400
+            assert s.call(tunnelled(http.TestReq.get("$open&dpop=$own"))).status == 401
+            // What came over T3 Connect asks the relay again and does not renew by itself.
+            assert s.call(mine.renew(token, "")).status == 401
+        }
+    }
+}
+
+test "a paired device renews its token with its key, until someone revokes it" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("renew")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let files = std.sync.Shared.new_mutex(Files.open(.None))
+        defer std.sync.Shared.release_mutex(move files)
+        let (mine, theirs) = (device(1), device(2))
+        let admin = issued(live, t3.auth.admin_scopes(), t3.auth.SESSION_TTL_MS)?
+        provide { Site(live, files) } {
+            let s = http.TestServer.new()?
+            let first = s.call(mine.exchange(code(live, t3.auth.standard_scopes(), 60_000)?))
+            let token = field_of(first, "access_token")
+            assert first.status == 200 && !token.is_empty()
+            assert s.call(theirs.renew(token, "")).status == 401
+            assert s.call(mine.renew(token, "&scope=orchestration:read")).status == 400
+            let next = s.call(mine.renew(token, ""))
+            assert next.status == 200 && field_of(next, "token_type") == "DPoP" && field_of(next, "scope") == field_of(first, "scope")
+            let fresh = field_of(next, "access_token")
+            assert field_of(s.call(mine.get("/api/auth/session", fresh)), "authenticated") == "true"
+            // The same session goes on, so revoking it ends both tokens and the renewal.
+            let id = field_of(s.call(mine.get("/api/auth/session", fresh)), "sessionId")
+            assert field_of(s.call(post("/api/auth/clients/revoke", admin.token, "{\"sessionId\":\"$id\"}")), "revoked") == "true"
+            assert field_of(s.call(mine.get("/api/auth/session", fresh)), "authenticated") == "false"
+            assert s.call(mine.renew(token, "")).status == 401
+        }
+    }
+}
+
+test "with approval on, a new device waits until someone lets it in, and one already in does not" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let home = t3.config.test_home("approve")?
+        defer { let _ = try std.sys.Fs.remove_tree(home) }
+        let live = test_live(home)?
+        defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
+        let files = std.sync.Shared.new_mutex(Files.open(.None))
+        defer std.sync.Shared.release_mutex(move files)
+        let (known, fresh, unwanted) = (device(1), device(2), device(3))
+        let admin = issued(live, t3.auth.admin_scopes(), t3.auth.SESSION_TTL_MS)?
+        let reader = issued(live, ["orchestration:read"], t3.auth.SESSION_TTL_MS)?
+        provide { Site(live, files) } {
+            let s = http.TestServer.new()?
+            assert s.call(known.exchange(minted(live, known.thumbprint(), false)?.credential)).status == 200
+            assert s.call(known.exchange(minted(live, known.thumbprint(), true)?.credential)).status == 200
+
+            let link = minted(live, fresh.thumbprint(), true)?
+            let waits = s.call(fresh.exchange(link.credential))
+            assert waits.status == 403 && field_of(waits, "_tag") == "EnvironmentConnectApprovalPendingError"
+            // Asking again is the same request, and the approver sees who asks.
+            assert minted(live, fresh.thumbprint(), true)?.credential == link.credential
+            assert links(live)?.contains("\"connectDeviceRequest\":{\"verificationCode\":\"${t3.auth.verification_code(fresh.thumbprint())}\",\"client\":{\"label\":\"Phone\"")
+            let ask = "{\"pairingLinkId\":\"${link.id}\"}"
+            assert s.call(post("/api/auth/connect-devices/approve", reader.token, ask)).status == 403
+            assert field_of(s.call(post("/api/auth/connect-devices/approve", admin.token, ask)), "approved") == "true"
+            assert links(live)?.is_empty()
+            assert s.call(fresh.exchange(link.credential)).status == 200
+
+            // A denial stands until it expires.
+            let denied = minted(live, unwanted.thumbprint(), true)?
+            assert field_of(s.call(post("/api/auth/pairing-links/revoke", admin.token, "{\"id\":\"${denied.id}\"}")), "revoked") == "true"
+            assert field_of(s.call(post("/api/auth/connect-devices/approve", admin.token, "{\"pairingLinkId\":\"${denied.id}\"}")), "approved") == "false"
+            assert minted(live, unwanted.thumbprint(), true)?.credential == denied.credential
+            assert s.call(unwanted.exchange(denied.credential)).status == 401
+
+            // Revoking a device ends its sessions and what it could still spend.
+            let unspent = minted(live, fresh.thumbprint(), true)?
+            assert field_of(s.call(post("/api/auth/connect-devices/revoke", admin.token, "{\"proofKeyThumbprint\":\"${fresh.thumbprint()}\"}")), "revoked") == "true"
+            assert s.call(fresh.exchange(unspent.credential)).status == 401
+            assert s.call(fresh.exchange(minted(live, fresh.thumbprint(), true)?.credential)).status == 403
+        }
+    }
+}
