@@ -29,6 +29,7 @@ export class Host {
     this.memory = null
     this.events = []
     this.waited = 0
+    this.due = 0
     this.drained = 0
     this.shown = 0
     this.turning = false
@@ -50,6 +51,7 @@ export class Host {
   // ---- memory
   bytes(at, len) { return new Uint8Array(this.memory.buffer, at, len) }
   string(at, len) { return len ? text8.decode(this.bytes(at, len)) : "" }
+  /** Copies bytes into a slice the program gave; asked with an empty one, says how many there are. */
   put(at, cap, bytes) {
     if (cap === 0) return BigInt(bytes.length)
     if (bytes.length > cap) return 0n
@@ -78,10 +80,12 @@ export class Host {
     this.turning = true
     clearTimeout(this.timer)
     this.drained = this.shown = 0
+    this.due = Infinity
     try { this.turn() } catch (e) { this.stopped = true; this.onstop(e); return } finally { this.turning = false }
+    this.pasted = ""
     if (this.stopped) return
-    if (this.events.length || this.drained || this.shown || this.waited <= 0) this.wake()
-    else this.later(this.waited)
+    if (this.events.length || this.drained || this.shown || this.waited <= 0 || this.due <= 0) this.wake()
+    else this.later(Math.min(this.waited, this.due))
   }
 
   // ---- size
@@ -279,7 +283,10 @@ export class Host {
     let best = "default", least = Infinity
     for (const n of this.nodes.values()) {
       if (n.role !== 7 && n.role !== 8 && n.role !== 9) continue
-      if (x < n.x || y < n.y || x >= n.x + n.w || y >= n.y + n.h || n.w * n.h >= least || n.flags & 8) continue
+      if (n.w * n.h >= least || n.flags & 8) continue
+      let left = n.x, top = n.y
+      for (let p = this.nodes.get(n.parent); p; p = this.nodes.get(p.parent)) { left += p.x; top += p.y }
+      if (x < left || y < top || x >= left + n.w || y >= top + n.h) continue
       least = n.w * n.h
       best = n.role === 8 ? "text" : "pointer"
     }
@@ -293,25 +300,38 @@ export class Host {
       const id = v.getBigUint64(gone + i * 8, true), n = this.nodes.get(id)
       if (n) { n.el.remove(); this.nodes.delete(id) }
     }
+    const grown = new Set()
     for (let i = 0; i < count; i++, at += 64) {
       const id = v.getBigUint64(at, true)
       let n = this.nodes.get(id)
       if (!n) {
-        n = { el: document.createElement("div") }
-        n.el.addEventListener("click", () => { this.push(EV.press, 1, Number(BigInt.asIntN(32, id)), Number(BigInt.asIntN(32, id >> 32n))); this.run() })
+        n = { el: document.createElement("div"), text: document.createTextNode(""), parent: null }
+        n.el.append(n.text)
+        n.el.addEventListener("click", (e) => { e.stopPropagation(); this.push(EV.press, 1, Number(BigInt.asIntN(32, id)), Number(BigInt.asIntN(32, id >> 32n))); this.run() })
         this.nodes.set(id, n)
-        this.mirror.append(n.el)
+      }
+      // A node's place is told from its parent's corner, and parents come before their children.
+      const parent = v.getBigUint64(at + 8, true)
+      if (n.parent !== parent || !n.el.isConnected) {
+        n.parent = parent
+        const over = this.nodes.get(parent)?.el ?? this.mirror
+        over.append(n.el)
+        grown.add(over)
       }
       n.x = v.getFloat32(at + 16, true); n.y = v.getFloat32(at + 20, true)
       n.w = v.getFloat32(at + 24, true); n.h = v.getFloat32(at + 28, true)
       n.role = v.getUint8(at + 56); n.flags = v.getUint8(at + 57)
       const part = (o) => { const from = v.getUint32(at + o, true), len = v.getUint32(at + o + 4, true); return from + len <= textLen ? this.string(text + from, len) : "" }
-      const label = part(32), value = part(40), el = n.el
+      n.el.node = n
+      // A control without a label of its own is called by its value.
+      const el = n.el
+      let label = part(32), value = part(40)
+      if (!label && n.role !== 8) { label = value; value = "" }
       const role = ROLES[n.role] ?? ""
       if (role) el.setAttribute("role", role); else el.removeAttribute("role")
       const set = (name, on) => { if (on === null) el.removeAttribute(name); else el.setAttribute(name, on) }
       set("aria-label", role ? label : null)
-      el.textContent = role === "textbox" ? value : role ? "" : label
+      n.text.data = role === "textbox" ? value : role ? "" : label
       if (role !== "textbox" && value) set("aria-description", value); else set("aria-description", null)
       set("aria-checked", role === "switch" ? String(!!(n.flags & 1)) : null)
       set("aria-expanded", n.flags & 2 ? "true" : null)
@@ -319,10 +339,17 @@ export class Host {
       set("aria-disabled", n.flags & 8 ? "true" : null)
       el.style.cssText = `left:${n.x}px;top:${n.y}px;width:${n.w}px;height:${n.h}px`
     }
+    // Read from top to bottom, whenever they came.
+    for (const over of grown) {
+      const all = [...over.children], sorted = all.toSorted((a, b) => a.node.y - b.node.y || a.node.x - b.node.x)
+      if (all.some((el, i) => el !== sorted[i])) over.append(...sorted)
+    }
     if (moved || focus !== this.focusId) {
       this.nodes.get(this.focusId)?.el.removeAttribute("data-focus")
       this.nodes.get(focus)?.el.setAttribute("data-focus", "")
       this.focusId = focus
+      // The field itself hears of its focus with the next event only.
+      this.push(EV.mods)
     }
     return 1n
   }
@@ -332,9 +359,6 @@ export class Host {
     this.copying = text
     try { return document.execCommand("copy") } finally { this.copying = undefined }
   }
-  /** Keeps a decoded picture under `id` for the app to draw. */
-  keepPicture(id, bitmap) { this.painter.pictures.set(id, bitmap); this.wake() }
-
   imports() {
     const one = () => 1n, none = () => 0n
     const poll = (_host, wait, at, len) => {
@@ -369,6 +393,14 @@ export class Host {
         f[2] = f[6] = screen.width; f[3] = f[7] = screen.height; f[14] = this.painter.scale
         return 1n
       },
+      blood_ui_image: (_h, id, at, len, w, h) => {
+        const side = document.createElement("canvas")
+        side.width = Number(w); side.height = Number(h)
+        side.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(this.bytes(at, len)), Number(w), Number(h)), 0, 0)
+        this.painter.pictures.set(Number(id), side)
+        return 1n
+      },
+      blood_ui_image_release: (_h, id) => { this.painter.pictures.delete(Number(id)); return 1n },
       blood_ui_measure_text: (_h, at, len, size, face) => widthOf(this.string(at, len), Number(face), Math.round(size * 16)),
       blood_ui_font_metrics: (_h, size, face, at, len) => {
         if (len < 4) return 0n
@@ -380,7 +412,7 @@ export class Host {
         this.painter.frame(this.memory.buffer, { quads, quadCount, tris, triCount, icons, iconCount, runs, runCount, text, textLen, strokes, strokeCount, images, imageCount, clips, clipCount })
         return 1n
       },
-      blood_ui_a11y_update: (_h, at, n, gone, goneCount, text, textLen, focus, moved) => this.a11y(at, n, gone, goneCount, text, textLen, focus, moved !== 0n),
+      blood_ui_a11y_update: (_h, at, n, gone, goneCount, text, textLen, focus, moved) => this.a11y(at, n, gone, goneCount, text, textLen, BigInt.asUintN(64, focus), moved !== 0n),
       blood_ui_clipboard_read: (_h, at, cap) => this.put(at, cap, utf8.encode(this.pasted)),
       blood_ui_clipboard_write: (_h, at, len) => (this.copy(this.string(at, len)) ? 1n : 0n),
       blood_ui_set_ime_cursor: (_h, at, len) => {

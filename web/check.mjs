@@ -1,0 +1,86 @@
+// The steps of `check.sh`, which sets up the home and the repository.
+import { execFileSync, spawn } from "node:child_process"
+import { existsSync, readFileSync, writeFileSync, openSync } from "node:fs"
+import { dirname, join } from "node:path"
+import { fileURLToPath } from "node:url"
+import { open, sleep } from "./chrome.mjs"
+
+const [t3, port, out, client, home, repo] = process.argv.slice(2)
+const origin = `http://127.0.0.1:${port}`
+const agent = join(dirname(fileURLToPath(import.meta.url)), "../desktop/src/shell/stand_in_claude.mjs")
+writeFileSync(join(home, "userdata/settings.json"), JSON.stringify({
+  defaultRuntimeMode: "approval-required",
+  providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: agent } } },
+}))
+const env = { ...process.env, T3CODE_CLIENT_DIR: client }
+
+let server = null
+const listening = async () => { try { return (await fetch(`${origin}/.well-known/t3/environment`)).ok } catch { return false } }
+async function start() {
+  const log = openSync(join(home, "server.log"), "a")
+  server = spawn(t3, ["serve", "--base-dir", home, "--host", "127.0.0.1", "--port", port], { env, cwd: home, stdio: ["ignore", log, log] })
+  for (let i = 0; i < 100; i++) { if (await listening()) return; await sleep(100) }
+  throw new Error("the server did not start; see server.log in the home")
+}
+async function stop() {
+  if (!server) return
+  const gone = new Promise((r) => server.on("exit", r))
+  server.kill("SIGTERM")
+  await Promise.race([gone, sleep(8000).then(() => server?.kill("SIGKILL"))])
+  await gone
+  server = null
+}
+
+let failed = 0
+const say = (ok, what) => { console.log(`${ok ? "ok  " : "FAIL"} ${what}`); if (!ok) failed++; return ok }
+const began = Date.now()
+let page = null
+try {
+  await start()
+  const code = JSON.parse(execFileSync(t3, ["auth", "pairing", "create", "--json", "--base-dir", home], { env, cwd: home })).credential
+  page = await open({ width: 1200, height: 800 })
+  const { js, mouse, key, type } = page
+
+  // What the page tells screen readers is also how this check reads the screen.
+  const nodes = () => js(`[...document.querySelectorAll("#mirror div")].map((e) => { const b = e.getBoundingClientRect(); return { role: e.getAttribute("role") ?? "", label: e.getAttribute("aria-label") ?? e.firstChild?.data ?? "", value: e.firstChild?.data ?? "", x: b.x, y: b.y, w: b.width, h: b.height, off: e.getAttribute("aria-disabled") === "true" } })`)
+  const seen = async (want, role) => (await nodes()).filter((n) => (!role || n.role === role) && (typeof want === "string" ? n.label === want : want.test(n.label) || want.test(n.value)))
+  const wait = async (want, { role, ms = 8000 } = {}) => {
+    for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) { const all = await seen(want, role); if (all.length) return all[all.length - 1] }
+    return null
+  }
+  // The conversation's words are drawn, not told; the painter notes them when asked to.
+  const words = () => js("(t3page.host.painter.read ??= [], t3page.host.painter.read.join(' '))")
+  const reads = async (want, ms = 8000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(80)) if (want.test(await words())) return true; console.log(`     it reads: ${(await words()).slice(0, 700)}`); return false }
+  const press = async (want, role) => {
+    const n = await wait(want, { role })
+    if (!n) return say(false, `there is something to press called ${want}`)
+    await mouse(n.x + n.w / 2, n.y + n.h / 2)
+    await sleep(150)
+    return true
+  }
+  let shots = 0
+  const shot = async (name) => { await sleep(120); await page.shot(join(out, `${++shots}-${name}.png`)) }
+  const dump = async () => writeFileSync(join(out, "screen.json"), JSON.stringify(await nodes(), null, 1))
+  const file = (name) => { const p = join(repo, name); return existsSync(p) ? readFileSync(p, "utf8").trim() : "" }
+  const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
+  const steps = { page, js, mouse, key, type, nodes, seen, wait, press, words, reads, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
+
+  // `STEPS` names another file, to try something out.
+  await (await import(process.env.STEPS ?? "./steps.mjs")).default(steps)
+
+  const errors = page.errors.filter((e) => !(steps.down && /ERR_CONNECTION|WebSocket connection to/.test(e)))
+  say(errors.length === 0, `the page had no errors${errors.length ? `: ${[...new Set(errors)].slice(0, 5).join(" | ").slice(0, 600)}` : ""}`)
+  const other = page.requests.filter((u) => !/^(data|blob|about):/.test(u) && new URL(u).host !== `127.0.0.1:${port}`)
+  say(other.length === 0, `nothing was asked of another address${other.length ? `: ${other.slice(0, 3)}` : ""}`)
+  say(!page.requests.some((u) => u.split("#")[0].includes(code) || /token=|ticket=/i.test(u.split("#")[0])), "no address that was asked for held a code or token")
+  const missing = await js("[...t3page.missing].join(' ')")
+  say(missing === "", `every icon has a drawing${missing ? `, but not ${missing}` : ""}`)
+} catch (e) {
+  say(false, `the check went on to its end: ${e.stack ?? e}`)
+  if (page) await page.shot(join(out, "stopped.png")).catch(() => {})
+} finally {
+  await page?.close()
+  await stop()
+}
+console.log(`${failed ? `${failed} failed` : "all good"} in ${Math.round((Date.now() - began) / 1000)} s`)
+process.exit(failed ? 1 : 0)
