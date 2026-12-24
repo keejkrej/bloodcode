@@ -17,3 +17,4 @@ int32_t t3_shell_test_drop(const uint8_t *path, uint64_t len, uint32_t step) { (
 int32_t t3_shell_test_press(uint64_t host, float x, float y, uint32_t right) { (void)host; (void)x; (void)y; (void)right; return 0; }
 int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) { (void)host; (void)ch; (void)mods; return 0; }
 int32_t t3_shell_test_menu(uint32_t tag) { (void)tag; return 0; }
+int32_t t3_shell_test_unseen(void) { return 0; }
