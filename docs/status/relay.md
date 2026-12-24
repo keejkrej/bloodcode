@@ -4,6 +4,10 @@ State on 2026-12-24. `relay/` holds one program, `t3-relay`: `serve` is the rela
 the other commands are the connector on each machine. `docs/SELF_HOSTING.md` is the guide for the
 person who runs it. Nothing was deployed, and no Railway service, sign-in or relay was contacted.
 
+**An experiment, being finished.** The owner uses T3 Connect and has this built for fun, but complete and
+tested. Open before a real machine is linked: the independent security review, a run on Linux and on
+Railway, and why `load` once lost an upload (`Error: aborted ... ECONNRESET`, 1 of 5 runs on a busy Mac).
+
 "Official" is `t3` 0.1.18-nightly.20261222.6627.
 
 ## How it works

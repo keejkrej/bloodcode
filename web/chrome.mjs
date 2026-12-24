@@ -4,9 +4,12 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 
+const MAC = process.platform === "darwin"
+const CHROME = process.env.CHROME ?? (MAC ? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" : "google-chrome")
+
 export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
   const profile = mkdtempSync(join(tmpdir(), "t3-web-chrome-"))
-  const chrome = spawn(process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", [
+  const chrome = spawn(CHROME, [
     "--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check",
     "--use-mock-keychain", "--mute-audio", "--disable-background-networking", "--disable-component-update", "--disable-sync",
     `--window-size=${width},${height}`, "about:blank",
@@ -51,7 +54,9 @@ export async function open({ width = 1280, height = 860, scale = 2 } = {}) {
       for (const type of ["mousePressed", "mouseReleased"]) await cdp("Input.dispatchMouseEvent", { type, x, y, button, clickCount: 1 })
     }
     const CODES = { Enter: 13, Escape: 27, Tab: 9, Backspace: 8, ArrowDown: 40, ArrowUp: 38 }
-    const key = async (name, modifiers = 0) => {
+    // 4 is Command. Elsewhere shortcuts have Control in its place.
+    const key = async (name, wanted = 0) => {
+      const modifiers = !MAC && wanted & 4 ? wanted - 4 | 2 : wanted
       const code = CODES[name] ?? name.toUpperCase().charCodeAt(0)
       const p = { key: name, code: CODES[name] ? name : `Key${name.toUpperCase()}`, windowsVirtualKeyCode: code, modifiers }
       await cdp("Input.dispatchKeyEvent", { type: "keyDown", ...p, text: name === "Enter" ? "\r" : undefined })
