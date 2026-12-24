@@ -71,9 +71,21 @@ be opened without signing in. The account connects other machines and lists thos
   and `App.is_slim()` are the only questions the screens ask about it.
 - `update.blood` turns messages into state, `frame.blood` draws it. Views do no I/O.
 - `side.blood` is the bar above a thread (project, "/", title with its menu, and the buttons for details, terminal
-  and right panel), the head and the empty list of the right panel, and the details card. `hover.blood` is the card
+  and right panel) and the head of the right panel. `hover.blood` is the card
   beside a thread's row. `brand.blood` draws the app's name; `BRAND_W` there is its width, which the sidebar's
   least width follows. `marks.blood` draws a provider's mark with the letters of its account.
+- The right panel keeps its tabs for each thread (`App.panels`, saved as `rightPanels`): `tabs.blood` has the strip,
+  its menu and the list of what can be opened, `files.blood` the tree and search, `file_bar.blood` the path above a
+  file, `panel_terms.blood` terminals that live in a tab, `agents.blood` the subagents. Linked items are the pull
+  requests of `pulls.blood`.
+- `details.blood` is the details card: which rows there are, their order and their menu. `meters.blood` draws its
+  tasks, context and machine load, `scripts.blood` the project's actions, `editors.blood` "Open in", `refs.blood`
+  the branch picker. Which rows are off is in the server's settings, whether the card is closed in ours.
+- `thread_menus.blood` has a thread's menu for the title and the row, with inner menus (`MenuItem.sub`).
+  `thread_groups.blood` groups threads and edits a group's name, colour and icon, `row_drag.blood` sorts pinned and
+  active rows by dragging.
+- `App.order` and `Action.Ask` send a request a view words itself; the answer is in `Data.answer(of, key)`.
+  `Data.can(id, ability)` asks what a server can do. Without the ability the control is not there.
 - `pane.blood` joins the chat pane (`desktop/src/chat`, see [chat.md](chat.md)) to the window: where it
   sits, which keys are its own, and its actions and effects. `turn` there is the window's update.
 - `drafts.blood` keeps drafts in `userdata/bloodcode-drafts.json`: readable only by its owner, replaced in
@@ -220,12 +232,15 @@ be opened without signing in. The account connects other machines and lists thos
 
 ## Missing compared with the original
 
-- Terminals in the right panel, "add selection to composer" and the size of a grid shared with another client. A
+- "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
 - The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
-  Files, Linked items, Device or Subagents in the right panel; no project scripts in the details; no tooltips;
-  threads without a project; the blur behind dialogs.
-- Thread groups, moving a thread to another project: not in the model.
+  Device in the right panel; no tooltips; threads without a project; the blur behind dialogs.
+- Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
+- Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
+  open the linked items. The running task is the first open one of the plan, because the plan does not say.
+- A group's icon is one of 60, without search, emoji or letters.
+- Moving a thread to another project: not in the model.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
 - Agents in the browser: only the left button. Sign-in questions of a server (HTTP authentication) cannot
@@ -240,7 +255,7 @@ be opened without signing in. The account connects other machines and lists thos
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
   dropped. Without a page: SnapShots, Tools, Devices. Left out of the others: language, usage data,
   font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
-  entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
+  entries, project grouping, side chat target, proactive panels, editing snooze times and keybindings,
   hosts and issue trackers, clean-up rules for worktrees and default actions.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
