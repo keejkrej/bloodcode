@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
@@ -101,10 +102,10 @@ export async function signInService() {
   return app;
 }
 
-/** One request with full control over its head. `host` decides what the relay sees. */
+/** One request with full control over its head. `host` decides what the relay sees. Without a port it goes to that host, over https. */
 export function request(port, { method = "GET", host, path: where = "/", headers = {}, body, agent } = {}) {
   return new Promise((done, failed) => {
-    const req = http.request({ host: "127.0.0.1", port, method, path: where, agent, headers: { host, ...headers, ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) } }, (res) => {
+    const req = (port ? http : https).request({ host: port ? "127.0.0.1" : host, port: port || 443, method, path: where, agent, headers: { host, ...headers, ...(body !== undefined && { "content-length": Buffer.byteLength(body) }) } }, (res) => {
       const parts = [];
       res.on("data", (p) => parts.push(p));
       res.on("end", () => done({ status: res.statusCode, headers: res.headers, body: Buffer.concat(parts).toString() }));
