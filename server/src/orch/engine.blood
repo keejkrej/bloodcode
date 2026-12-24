@@ -14,6 +14,8 @@ pub enum Mail {
     Configure(Setup)
     /// A worker finished a chore.
     Finished { ticket: u64, report: Report }
+    /// Messages may use the thread's folder, or it will not come.
+    Freed { thread: str }
     Stop
 }
 
@@ -25,6 +27,7 @@ pub struct Orchestration {
     path: str
     asked: std.sync.Shared<std.sync.Mutex<Asked>>
     answers: std.sync.Sink<Answer>
+    pub board: Board
 }
 
 struct Answer { id: u64, reply: t3.core.Reply }
@@ -36,8 +39,8 @@ linear struct Asked { last: u64, answers: std.sync.Channel<Answer> }
 const PATIENCE_NS: u64 = 30_000_000_000
 
 /// Settles what an earlier server left behind in the database file `path`, then opens the way in,
-/// so that no client can see or send anything before.
-pub fn Orchestration.open(path: str, mail: std.sync.Channel<Mail>) -> Orchestration
+/// so that no client can see or send anything before. `clients` is where frames for clients go.
+pub fn Orchestration.open(path: str, mail: std.sync.Channel<Mail>, clients: std.sync.Channel<t3.core.Frame>) -> Orchestration
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sqlite.Error } {
     let db = sqlite.Db.open(path, .ReadWrite)?
     patient(db)
@@ -46,15 +49,16 @@ pub fn Orchestration.open(path: str, mail: std.sync.Channel<Mail>) -> Orchestrat
     sqlite.Db.close(move db)
     let answers = std.sync.Channel.unbounded<Answer>()
     let heard = answers.sink()
-    Orchestration { mail: mail.sink(), path: path.clone(), asked: std.sync.Shared.new_mutex(Asked { last: 0, answers }), answers: move heard }
+    Orchestration { mail: mail.sink(), path: path.clone(), asked: std.sync.Shared.new_mutex(Asked { last: 0, answers }), answers: move heard, board: Board.new(clients.sink()) }
 }
 
 pub fn Orchestration.share(o: Orchestration) -> Orchestration {
-    Orchestration { mail: o.mail.share(), path: o.path.clone(), asked: o.asked.share(), answers: o.answers.share() }
+    Orchestration { mail: o.mail.share(), path: o.path.clone(), asked: o.asked.share(), answers: o.answers.share(), board: o.board.share() }
 }
 pub fn Orchestration.release(move o: Orchestration) {
-    let Orchestration { mail, asked, answers, .. } = move o
+    let Orchestration { mail, asked, answers, board, .. } = move o
     mail.release()
+    Board.release(move board)
     answers.release()
     std.sync.Shared.release_mutex_with(move asked, |move a| {
         let Asked { answers, .. } = move a
@@ -89,13 +93,32 @@ pub fn forward_events(o: Orchestration, events: std.sync.Channel<t3.core.Provide
 pub fn handle(o: Orchestration, git: t3.vcs.Git, tag: str, payload: str, to: t3.core.Target) -> t3.core.Reply needs { sqlite.Raw, std.sys.Clock, std.sys.Process, std.sys.Fs } {
     match tag {
         x if x == t3.core.CANCEL => {
+            o.board.unwatch(to)
             let _ = o.mail.send(.Cancel { to: to.clone() })
             .Unknown
         }
-        "orchestration.subscribeShell" | "orchestration.subscribeThread" | "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "orchestration.launchThread" | "projects.mutate" => {
+        "orchestration.subscribeShell" | "orchestration.subscribeThread" | "orchestration.subscribeCommandOutput" | "orchestration.dispatchCommand" | "projects.mutate" => {
             let _ = o.mail.send(.Call { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
             .Streaming
         }
+        "orchestration.launchThread" => {
+            let db = sqlite.Db.open(o.path, .ReadWrite) catch { e => return .Defect("The database cannot be opened: ${e.message}") }
+            patient(db)
+            let checked = check_launch(db, git, J.stored(payload))
+            sqlite.Db.close(move db)
+            match checked {
+                .Ok(ready) => {
+                    let _ = o.mail.send(.Call { tag: tag.clone(), payload: ready.text(), to: to.clone() })
+                    .Streaming
+                }
+                .Err(refusal) => .Fail(refusal.text())
+            }
+        }
+        "subscribeWorktreeSetup" => {
+            o.board.watch(J.stored(payload).str_or("threadId", ""), to)
+            .Streaming
+        }
+        "worktreeSetup.cancel" => .Value("{\"cancelled\":${o.board.cancel(J.stored(payload).str_or("threadId", ""))}}")
         "orchestration.getThreadProjection" | "orchestration.getTurnItem" | "orchestration.getArchivedShellSnapshot" | "orchestration.getOlderSettledThreads"
         | "orchestration.getThreadTitles" | "orchestration.searchThreads" => {
             let input = J.stored(payload)
@@ -143,14 +166,29 @@ struct Viewer { to: t3.core.Target, thread: str, input: J, sent: i64 }
 const BATCH: u64 = 256
 
 /// What the engine keeps in memory.
-struct State { setup: Setup, streams: Streams, viewers: Vec<Viewer>, readers: Vec<Reader>, crew: Crew }
+struct State { setup: Setup, streams: Streams, viewers: Vec<Viewer>, readers: Vec<Reader>, crew: Crew, parked: Vec<Parked> = [] }
 
-/// The ways out: to clients, to providers and to the workers that touch folders.
-pub struct Ways { pub clients: std.sync.Sink<t3.core.Frame>, pub providers: std.sync.Sink<t3.core.ProviderCommand>, pub chores: std.sync.Sink<Job> }
+/// A message that waits until its thread's worktree is there.
+struct Parked { to: t3.core.Target, payload: str, thread: str }
+
+/// The steps of a launch and what it notes arrive under these names, which no client can send.
+const INSIDER: str = "step of a launch"
+const NOTE: str = "note of a launch"
+
+/// The ways out: to clients, to providers and to the workers that touch folders or take long.
+pub struct Ways {
+    pub clients: std.sync.Sink<t3.core.Frame>
+    pub providers: std.sync.Sink<t3.core.ProviderCommand>
+    pub chores: std.sync.Sink<Job>
+    pub errands: std.sync.Sink<Errand>
+    pub board: Board
+}
 
 /// Closes the ways. The channels stay with who made them.
 pub fn Ways.release(move w: Ways) {
-    let Ways { clients, providers, chores } = move w
+    let Ways { clients, providers, chores, errands, board } = move w
+    errands.release()
+    Board.release(move board)
     clients.release()
     providers.release()
     chores.release()
@@ -200,9 +238,14 @@ pub fn run_orchestration(door: Orchestration, setup: Setup, mail: std.sync.Chann
                 .Cancel { to } => {
                     s.viewers.retain({ v => v.to.conn != to.conn || (to.request.len() > 0 && v.to.request != to.request) })
                     s.readers.retain({ r => r.to.conn != to.conn || (to.request.len() > 0 && r.to.request != to.request) })
+                    s.parked.retain({ p => p.to.conn != to.conn || (to.request.len() > 0 && p.to.request != to.request) })
                 }
                 .Configure(next) => { s.setup = next.clone() }
                 .Finished { ticket, report } => take_report(db, mut s, ticket, report, ways)
+                .Freed { thread } => {
+                    let waited = std.mem.replace(mut s.parked, [])
+                    for p in waited { if p.thread == thread { answer_call(db, mut s, "orchestration.dispatchCommand", p.payload, p.to, ways) } else { s.parked.push(p.clone()) } }
+                }
                 .Stop => { running = false }
                 .Event(_) => {}
             }
@@ -296,6 +339,10 @@ fn publish(db: sqlite.Db, mut s: State, tx: Tx, ways: Ways) needs { sqlite.Raw, 
         let _ = ways.providers.send(p.clone())
     }
     if tx.chores.len() > 0 { hand_out(mut s, ways) }
+    if tx.ended.len() > 0 { ways.board.stop_runs(tx.ended) }
+    for p in tx.preparations {
+        if ways.board.enlist(p.command, p.thread, p.run, p.holds(), p.alone) is .Some(ticket) { let _ = ways.errands.send(.Prepare { ticket, what: p.clone() }) }
+    }
     if tx.sent.len() == 0 { return }
     let shown = try {
         let changes: Option<Vec<J>> = .None
@@ -353,7 +400,12 @@ fn answer_call(db: sqlite.Db, mut s: State, tag: str, payload: str, to: t3.core.
         if open_output(db, input, to, ways) is .Some(reader) { s.readers.push(reader.clone()) }
         return
     }
-    let text = match take_command(db, mut s, tag, input, ways) {
+    let gate: Gate = if tag == "orchestration.dispatchCommand" { gate_of(db, ways.board, input) } else { .Open }
+    if gate is .Wait {
+        s.parked.push(Parked { to: to.clone(), payload: payload.clone(), thread: input.str_or("threadId", "") })
+        return
+    }
+    let text = match (if gate is .Shut(e) { t3.core.Reply.Fail(e.clone()) } else { take_command(db, mut s, tag, input, ways) }) {
         .Value(v) => wire.rpc.success(to.request, v)
         .Fail(e) => wire.rpc.failure(to.request, e)
         .Defect(e) => wire.rpc.defect(to.request, e)
@@ -372,10 +424,43 @@ fn take_command(db: sqlite.Db, mut s: State, tag: str, input: J, ways: Ways) -> 
     let done = match tag {
         "projects.mutate" => mutate_project(db, s.setup, input, ms)
         "orchestration.launchThread" => launch_thread(db, s.setup, input, ms)
+        x if x == NOTE => Outcome { reply: .Value("null"), tx: note_branch(db, input, ms) }
+        x if x != INSIDER && is_internal(input) => Outcome {
+            reply: .Fail(refused(input, input.str_or("type", ""), command_thread(input), "OrchestratorDispatchError", "Only the server itself sends this command.", .Null).text()), tx: Tx.new("", ms) }
         _ => dispatch_command(db, s.setup, input, ms)
     }
     publish(db, mut s, done.tx, ways)
     done.reply
+}
+
+/// Whether a message may reach its thread now.
+enum Gate { Open, Wait, Shut(str) }
+
+/// A launch without a message makes its worktree with no run to queue behind. A message must not
+/// start in the project's own folder meanwhile, nor in the worktree before its setup script ended.
+fn gate_of(db: sqlite.Db, board: Board, c: J) -> Gate needs { sqlite.Raw, std.sys.Clock } {
+    let id = c.str_or("threadId", "")
+    if !c.is_str("type", "message.dispatch") { return .Open }
+    let how = (c.copy_at("dispatchMode") ?? J.Null).str_or("type", "start_immediately")
+    let held = board.is_held(id)
+    let lost = board.folder_failure(id)
+    if (!held && lost.is_none()) || !(how is "start_immediately" | "queue_after_active") { return .Open }
+    try {
+        let thread = read_thread(db, id)? ?? J.Null
+        if thread.is_null() || active_run(db, id)? is .Some(_) || lacks_worktree(db, thread, id)? || read_receipt(db, c.str_or("commandId", ""), false)? is .Some(_) { return .Open }
+        let away = thread.lacks("worktreePath")
+        if held && away { return .Wait }
+        if held {
+            let why = "Thread $id is still preparing its worktree. Send the message once its worktree is set up."
+            write_receipt(db, c.str_or("commandId", ""), "message.dispatch", false, id, iso(now_ms()), thread_sequence(db, id)?, .Some(why.clone()))?
+            return .Shut(refused(c, "message.dispatch", id, "OrchestratorDispatchError", why, .Str(why.clone())).text())
+        }
+        if lost is .Some(reason) && away {
+            let why = "This thread's worktree could not be created, so it will not run in the project's own checkout. Launch a new thread to try again. $reason"
+            return .Shut(refused(c, "message.dispatch", id, TURNED_DOWN, why, .Str(why.clone())).text())
+        }
+    } catch { e => return .Shut(refused(c, "message.dispatch", id, "OrchestratorDispatchError", "The database refused the command: $e", .Str("$e")).text()) }
+    .Open
 }
 
 /// Stopping or cancelling a run can let the next one start.

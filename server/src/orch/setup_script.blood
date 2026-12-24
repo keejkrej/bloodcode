@@ -1,0 +1,282 @@
+/// Runs a project's setup script in a terminal the user can see, and learns how it ended. The
+/// script is typed into the user's own shell, as the original does, so that it finds what an
+/// interactive shell would. A line with a random token, printed after it, carries the exit code.
+namespace t3.orch
+
+struct Script { id: str, name: str, command: str, waits: bool }
+
+fn first_setup(scripts: J) -> Option<Script> {
+    if scripts is .Arr(list) { for s in list { if s.is_true("runOnWorktreeCreate") {
+        return .Some(Script { id: s.str_or("id", ""), name: s.str_or("name", ""), command: s.str_or("command", ""), waits: s.copy_at("async") is .Some(.Bool(false)) })
+    } } }
+    .None
+}
+
+/// The script for new worktrees that the settings and the project ask for.
+fn script_of(settings: J, project: J) -> Option<Script> {
+    let id = project.str_or("projectId", project.str_or("id", ""))
+    let everywhere = settings.copy_at("defaultProjectScripts") ?? J.Null
+    if settings.get("projectSettingsOverrides") is .Some(all) { if all.path(id, "defaultProjectScripts") is .Some(own) { return first_setup(own) } }
+    if settings.is_true("projectSettingsFolded") { return first_setup(everywhere) }
+    if settings.path("projectScriptOverrides", id) is .Some(own) { return first_setup(if own.is_null() { everywhere } else { own.to_owned() }) }
+    if project.len_at("scripts") > 0 { return first_setup(project.copy_at("scripts") ?? .Null) }
+    first_setup(everywhere)
+}
+
+/// A line longer than this can get lost before the shell reads its input itself.
+const LINE_BYTES: u64 = 1023
+const DONE: str = "__T3_SETUP_DONE__"
+const PASTE_ON: str = "\u{1b}[?2004h"
+const PASTE_OFF: str = "\u{1b}[?2004l"
+
+/// Text for `printf %b` inside single quotes.
+fn quoted_script(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) {
+        if b == '\'' { out.push_str("'\\''") } else if b == '\\' || b < 32 || b == 127 {
+            out.push_str("\\0")
+            for shift in [6u8, 3u8, 0u8] { out.push_byte(48 + (b >> shift & 7)) }
+        } else { out.push_byte(b) }
+    }
+    (move out).into_str() ?? ""
+}
+
+/// The script as lines to type into a POSIX shell. The subshell contains exits and syntax errors.
+fn posix_lines(command: str, sentinel: str) -> Vec<str> {
+    let text = std.text.replace(command, "\r\n", "\n")
+    let tail = "; eval \"$${__t3_command%_}\" ); printf '\\n$sentinel%s\\n' \"$$?\""
+    let whole = "( __t3_command=$$(printf '%b_' '${quoted_script(text)}')$tail"
+    if whole.len() + 2 <= LINE_BYTES { return [whole] }
+    let append = "__t3_command=\"$$__t3_command\""
+    let most = LINE_BYTES - append.len() - 4
+    let out: Vec<str> = []
+    let chunk = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let size = std.text.decode_char(text, at).len
+        let more = quoted_script(text[at..at + size])
+        if chunk.len() + more.len() > most {
+            out.push("${if out.len() == 0 { "__t3_command=" } else { append }}'$chunk'")
+            chunk = ""
+        }
+        chunk.push(more)
+        at += size
+    }
+    out.push("${if out.len() == 0 { "__t3_command=" } else { append }}'$chunk'")
+    out.push("( __t3_command=$$(printf '%b_' \"$$__t3_command\")$tail; unset __t3_command")
+    out
+}
+
+fn fish_lines(command: str, sentinel: str) -> Vec<str> {
+    let out: Vec<str> = ["begin"]
+    for line in std.text.replace(command, "\r\n", "\n").split("\n") { out.push(line.clone()) }
+    out.push("end; printf '\\n$sentinel%s\\n' $$status")
+    out
+}
+
+/// Text without the terminal's control sequences. One that is still open at the end counts as such.
+fn plain_line(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b = std.bytes.of_str(s)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != 27 {
+            if b[i] >= 32 && b[i] != 127 || b[i] == 9 { out.push_byte(b[i]) }
+            i += 1
+            continue
+        }
+        i += 1
+        if i >= b.len() { break }
+        if b[i] == '[' {
+            i += 1
+            while i < b.len() && b[i] >= 32 && b[i] < 64 { i += 1 }
+            i += 1
+        } else if b[i] == ']' {
+            while i < b.len() && b[i] != 7 && b[i] != 27 { i += 1 }
+            i += if i < b.len() && b[i] == 27 { 2 } else { 1 }
+        } else {
+            while i < b.len() && b[i] >= 32 && b[i] < 48 { i += 1 }
+            i += 1
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// A script at work, as its watcher sees it.
+struct Watched {
+    /// The terminals' name for this worker.
+    conn: u64
+    thread: str
+    terminal: str
+    sentinel: str
+    lines: Vec<str>
+    typed: bool = false
+    /// Whether the shell's line editor takes input.
+    editing: bool = false
+    /// Whether something runs in the shell, so that its quiet means that it waits for the user.
+    busy: bool = false
+    seen: u64 = 0
+    quiet_since: i64 = 0
+    rest: str = ""
+    carry: str = ""
+    gone: bool = false
+    code: Option<i64> = .None
+}
+
+/// Opens the script's terminal. The caller must end the watch with [[end_watch]].
+fn open_script(b: Board, shells: t3.terminal.Terminals, shell: str, s: Script, thread: str, root: str, worktree: str, ms: i64) -> Watched needs { std.sys.Random } fails { ReadError } {
+    let sentinel = "${DONE}_${std.text.replace(uuid4()?, "-", "")}:"
+    let terminal = "setup-${s.id}"
+    let conn = b.open_box()
+    let who = [("threadId", J.Str(thread.clone())), ("terminalId", J.Str(terminal.clone()))]
+    let to = t3.core.Target { conn, request: "close" }
+    // A shell that is still there may stand in a worktree that was deleted.
+    let _ = t3.terminal.handle(shells, "terminal.close", obj(who.to_vec()).text(), to)
+    let env = obj([("T3CODE_PROJECT_ROOT", .Str(root.clone())), ("T3CODE_WORKTREE_PATH", .Str(worktree.clone())), ("COLORTERM", .Str("")), ("T3CODE_TERMINAL_SHELL", .Str("")),
+        ("NO_COLOR", .Str("1")), ("FORCE_COLOR", .Str("0"))])
+    let open = with(obj(who.to_vec()), [("cwd", .Str(worktree.clone())), ("worktreePath", .Str(worktree.clone())), ("env", env)])
+    let _ = t3.terminal.handle(shells, "terminal.open", open.text(), t3.core.Target { conn, request: "open" })
+    let _ = t3.terminal.handle(shells, "terminal.observe", obj(who.to_vec()).text(), t3.core.Target { conn, request: "watch" })
+    let fish = shell.ends_with("/fish")
+    Watched { conn, thread: thread.clone(), terminal, sentinel: sentinel.clone(), lines: if fish { fish_lines(s.command, sentinel) } else { posix_lines(s.command, sentinel) }, quiet_since: ms }
+}
+
+fn end_watch(b: Board, shells: t3.terminal.Terminals, w: Watched) {
+    let _ = t3.terminal.handle(shells, t3.core.CANCEL, "null", t3.core.Target { conn: w.conn, request: "" })
+    b.close_box(w.conn)
+}
+
+/// How long a shell without a line editor must be quiet before the script is typed.
+const QUIET_MS: i64 = 3000
+
+/// Takes in what the terminal said since the last look. Returns the lines the script printed.
+fn Watched.look(mut w: Watched, b: Board, shells: t3.terminal.Terminals, ms: i64) -> Vec<str> {
+    let out: Vec<str> = []
+    for text in b.empty_box(w.conn) {
+        let frame = J.stored(text)
+        if frame.is_str("_tag", "Exit") {
+            // Only opening it can fail in a way that matters: then no shell ever comes.
+            if frame.is_str("requestId", "open") && frame.path("exit", "_tag") is .Some(.Str(tag)) && tag != "Success" { w.gone = true }
+            continue
+        }
+        if frame.get("values") is .Some(.Arr(events)) { for e in events {
+            w.quiet_since = ms
+            let kind = e.str_or("type", "")
+            if kind is "exited" | "closed" | "error" { w.gone = true }
+            if kind == "activity" { w.busy = e.is_true("hasRunningSubprocess") }
+            if kind == "output" { w.read(e.str_or("data", ""), mut out) }
+            if kind == "snapshot" && !w.typed { if e.path("snapshot", "history") is .Some(.Str(history)) { w.notice(history) } }
+        } }
+    }
+    if !w.typed && !w.gone {
+        let quiet = ms - w.quiet_since >= QUIET_MS && !w.busy
+        if w.editing || quiet {
+            w.typed = true
+            // A line editor takes the whole text as one paste, so that no plugin rewrites it.
+            let text = if w.editing { "\u{1b}[200~ ${std.text.join(w.lines, "\n ")}\u{1b}[201~\r" } else { " ${std.text.join(w.lines, "\r ")}\r" }
+            let write = obj([("threadId", .Str(w.thread.clone())), ("terminalId", .Str(w.terminal.clone())), ("data", .Str(text))])
+            let _ = t3.terminal.handle(shells, "terminal.write", write.text(), t3.core.Target { conn: w.conn, request: "write" })
+        }
+    }
+    out
+}
+
+/// Notices whether the line editor reads. The marks can be cut between two pieces of output.
+fn Watched.notice(mut w: Watched, data: str) {
+    let text = "${w.carry}$data"
+    let on = last_of(text, PASTE_ON)
+    let off = last_of(text, PASTE_OFF)
+    if on != off { w.editing = on > off }
+    let from = if text.len() > 7 { text.len() - 7 } else { 0 }
+    while from < text.len() && !text.is_char_boundary(from) { from += 1 }
+    w.carry = text[from..text.len()].clone()
+}
+
+/// The place after the last `mark`, or 0.
+fn last_of(text: str, mark: str) -> u64 {
+    let at: u64 = 0
+    while (try std.text.find(text[at..text.len()], mark)).ok() is .Some(n) { at = at + n + mark.len() }
+    at
+}
+
+const REST_LIMIT: u64 = 4096
+
+fn Watched.read(mut w: Watched, data: str, mut out: Vec<str>) {
+    if !w.typed { w.notice(data) }
+    let all = "${w.rest}$data"
+    let from: u64 = 0
+    let bytes = std.bytes.of_str(all)
+    // A bare carriage return redraws a line, so each version counts as one.
+    for i in 0..bytes.len() { if bytes[i] == 10 || bytes[i] == 13 {
+        w.line(all[from..i], mut out)
+        from = i + 1
+    } }
+    w.rest = all[from..all.len()].clone()
+    if w.rest.len() > REST_LIMIT {
+        let cut = w.rest.len() - REST_LIMIT
+        while !w.rest.is_char_boundary(cut) { cut += 1 }
+        w.rest = w.rest[cut..w.rest.len()].clone()
+    }
+}
+
+fn Watched.line(mut w: Watched, raw: str, mut out: Vec<str>) {
+    if (try std.text.find(raw, w.sentinel)).ok() is .Some(at) {
+        let from = at + w.sentinel.len()
+        let to = from
+        while to < raw.len() && (raw.byte(to) == '-' || std.text.is_ascii_digit(raw.byte(to))) { to += 1 }
+        // The shell also echoes the line that prints the code, with `%s` in its place.
+        if to > from && w.code.is_none() { w.code = (try std.text.parse_i64(raw[from..to])).ok() }
+        return
+    }
+    let text = plain_line(raw).trim_end().clone()
+    if text.len() == 0 { return }
+    // The echo of what was typed stands after the prompt; output that only ends alike has no space before.
+    for typed in w.lines {
+        let before = text.len() - std.num.min(typed.len(), text.len())
+        if typed.len() > 0 && text.ends_with(typed) && (before == 0 || text.byte(before - 1) == ' ') { return }
+    }
+    out.push(cut_line(text))
+}
+
+/// The start of a long line.
+fn cut_line(text: str) -> str {
+    if text.len() <= 400 { return text.clone() }
+    let to: u64 = 400
+    while !text.is_char_boundary(to) { to -= 1 }
+    text[0..to].clone()
+}
+
+test "the script to run comes from the project, then from the settings" {
+    let project = J.stored(r#"{"projectId":"p","scripts":[{"id":"a","name":"A","command":"x"},{"id":"b","name":"B","command":"y","runOnWorktreeCreate":true,"async":false}]}"#)
+    let .Some(s) = script_of(.Null, project) else { assert false; return }
+    assert s.id == "b" && s.waits
+    let settings = J.stored(r#"{"defaultProjectScripts":[{"id":"d","name":"D","command":"z","runOnWorktreeCreate":true}]}"#)
+    let bare = J.stored(r#"{"projectId":"p","scripts":[]}"#)
+    let .Some(d) = script_of(settings, bare) else { assert false; return }
+    assert d.id == "d" && !d.waits
+    assert script_of(J.stored(r#"{"projectSettingsOverrides":{"p":{"defaultProjectScripts":[]}},"defaultProjectScripts":[{"id":"d","command":"z","runOnWorktreeCreate":true}]}"#), project).is_none()
+}
+
+test "scripts are typed as complete lines that no quote can break" {
+    let short = posix_lines("echo 'a'\necho \\b", "MARK:")
+    assert short.len() == 1
+    assert short[0] == "( __t3_command=$$(printf '%b_' 'echo '\\''a'\\''\\0012echo \\0134b'); eval \"$${__t3_command%_}\" ); printf '\\nMARK:%s\\n' \"$$?\""
+    let long = posix_lines(std.text.repeat("echo 'ä';\n", 300), "MARK:")
+    assert long.len() > 4
+    for l in long { assert l.len() < LINE_BYTES && !l.contains("\n") }
+}
+
+test "a watcher reads the exit code but not the echo of its own line" {
+    let w = Watched { conn: 1, thread: "t", terminal: "x", sentinel: "MARK:", lines: ["printf 'MARK:%s'"], typed: true }
+    let out: Vec<str> = []
+    w.read("\u{1b}[1m% printf 'MARK:%s'\r\nline \u{1b}[32mone\u{1b}[0m\r\nti", mut out)
+    w.read("ck\rtock\r\n\r\nMARK:3", mut out)
+    assert w.code.is_none()
+    w.read("\r\n% ", mut out)
+    assert out == ["line one", "tick", "tock"] && w.code == .Some(3)
+    let fresh = Watched { conn: 1, thread: "t", terminal: "x", sentinel: "MARK:", lines: [] }
+    fresh.notice("hello \u{1b}[?20")
+    assert !fresh.editing
+    fresh.notice("04h")
+    assert fresh.editing
+}

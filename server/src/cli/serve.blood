@@ -202,6 +202,31 @@ fn run_hub_logged(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, mail: std.
     } }
 }
 
+/// Answers calls until their queues close.
+fn run_lanes(live: std.sync.Shared<std.sync.Mutex<t3.rpc.Live>>, areas: t3.rpc.Areas, any: std.sync.Channel<t3.rpc.Job>, typing: std.sync.Channel<t3.rpc.Job>, commands: std.sync.Channel<t3.rpc.Job>, out: std.sync.Sink<t3.core.Frame>)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.tasks.Tasks }
+{
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..RPC_THREADS { tasks.push_linear(fork { t3.rpc.run_worker(live, areas, any, out) }) }
+        tasks.push_linear(fork { t3.rpc.run_worker(live, areas, typing, out) })
+        t3.rpc.run_worker(live, areas, commands, out)
+        for t in move tasks { t.join_ok() }
+    }
+}
+
+/// Runs what the engine hands to others until both channels close.
+fn run_hands(areas: t3.rpc.Areas, paths: wire.Paths, around: t3.provider.Surroundings, chores: std.sync.Channel<t3.orch.Job>, errands: std.sync.Channel<t3.orch.Errand>)
+    needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks }
+{
+    scope {
+        let hands = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CHORE_THREADS { hands.push_linear(fork { t3.orch.run_chores(areas.orchestration, areas.workspace.repos.git, paths.base_dir, around, chores) }) }
+        t3.orch.run_errands(areas.orchestration, areas.workspace, paths.base_dir, around, errands)
+        for t in move hands { t.join_ok() }
+    }
+}
+
 /// Runs orchestration. Without it nothing can be stored, so the server stops with it.
 fn run_engine(door: t3.orch.Orchestration, setup: t3.orch.Setup, requests: std.sync.Channel<t3.orch.Mail>, ways: t3.orch.Ways, stop: http.ServerHandle)
     needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio }
@@ -221,6 +246,13 @@ fn open_db(paths: wire.Paths, desktop: bool, now: i64) -> (sqlite.Db, Option<str
     if made is .Some(link) { return (move db, .Some(link.credential.clone())) }
     sqlite.Db.close(move db)
     fail Failed { message: "Cannot write to ${paths.db}." }
+}
+
+fn desktop_of(o: Options, now: i64) -> t3.auth.Desktop {
+    match o.launcher {
+        .Some(l) => t3.auth.Desktop { token: .Some(l.token.clone()), secret: l.secret.clone(), started_ms: now }
+        .None => t3.auth.Desktop {}
+    }
 }
 
 fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.PtySys, std.os.Libc } fails { Failed, std.sys.IoError } {
@@ -250,12 +282,16 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     defer std.sync.Channel.release(move news)
     let chores = std.sync.Channel.unbounded<t3.orch.Job>()
     defer std.sync.Channel.release(move chores)
+    let errands = std.sync.Channel.unbounded<t3.orch.Errand>()
+    defer std.sync.Channel.release(move errands)
+    let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+    defer std.sync.Channel.release(move frames)
     let pool = http.WorkerPool.new(http.WorkerConfig { workers: HTTP_WORKERS, offload: http.OffloadOptions { max_in_flight: HTTP_WAITING }, max_response_bytes: t3.web.AREA_RESPONSE_BYTES }) catch {
         _ => fail Failed { message: "This machine allows too few threads." }
     }
     defer http.WorkerPool.release(move pool)
     // Settles what an earlier server left running, before anyone can look.
-    let orchestration = t3.orch.Orchestration.open(paths.db, requests) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
+    let orchestration = t3.orch.Orchestration.open(paths.db, requests, frames) catch { e => fail Failed { message: "Cannot open ${paths.db}: ${e.message}" } }
     let around = t3.provider.read_surroundings()
     let wiring = t3.provider.Wiring.open() catch { e => { t3.orch.Orchestration.release(move orchestration); fail e } }
     defer t3.provider.Wiring.release(move wiring)
@@ -270,10 +306,6 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let port = server.port()
     let origin = local_origin(o.host, port)
     let (cookie, old_cookie) = cookie_of(paths, environment, o.host, o.desktop, port)
-    let desktop = match o.launcher {
-        .Some(l) => t3.auth.Desktop { token: .Some(l.token.clone()), secret: l.secret.clone(), started_ms: now }
-        .None => t3.auth.Desktop {}
-    }
     let orchestration_setup = t3.rpc.orchestration_setup(paths, machine.home, settings.value)
     let setup = t3.rpc.Setup {
         paths: paths.clone(), cwd: o.cwd.clone(), host: o.host.clone(), port, origin: origin.clone(), desktop: o.desktop
@@ -285,24 +317,22 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     }
 
     let mail = std.sync.Channel.unbounded<t3.rpc.Mail>()
-    let frames = std.sync.Channel.unbounded<t3.core.Frame>()
     let any = std.sync.Channel.unbounded<t3.rpc.Job>()
     let typing = std.sync.Channel.unbounded<t3.rpc.Job>()
     let commands = std.sync.Channel.unbounded<t3.rpc.Job>()
     let quit = std.sync.Channel.unbounded<()>()
     defer std.sync.Channel.release(move mail)
-    defer std.sync.Channel.release(move frames)
     defer std.sync.Channel.release(move any)
     defer std.sync.Channel.release(move typing)
     defer std.sync.Channel.release(move commands)
     defer std.sync.Channel.release(move quit)
-    let live = std.sync.Shared.new_mutex(t3.rpc.Live.new(setup, move db, key, desktop, settings.value, frames.sink(), mail.sink(), waker.share(), .Some(areas.share())))
+    let live = std.sync.Shared.new_mutex(t3.rpc.Live.new(setup, move db, key, desktop_of(o, now), settings.value, frames.sink(), mail.sink(), waker.share(), .Some(areas.share())))
     defer std.sync.Shared.release_mutex_with(move live, |move l| t3.rpc.Live.close(move l))
     let out = frames.sink()
     defer std.sync.Sink.release(move out)
     let post = mail.sink()
     defer std.sync.Sink.release(move post)
-    let ways = t3.orch.Ways { clients: out.share(), providers: turns.sink(), chores: chores.sink() }
+    let ways = t3.orch.Ways { clients: out.share(), providers: turns.sink(), chores: chores.sink(), errands: errands.sink(), board: areas.orchestration.board.share() }
     defer t3.orch.Ways.release(move ways)
 
     let owner = t3.config.uuid()
@@ -317,14 +347,10 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
     let code: u8 = 0
     scope {
         let hub_task = fork { run_hub_logged(live, mail, any, typing, commands, handover, handle) }
-        let forwarder_task = fork { t3.rpc.run_forwarder(frames, post, waker) }
-        let typing_task = fork { t3.rpc.run_worker(live, areas, typing, out) }
-        let commands_task = fork { t3.rpc.run_worker(live, areas, commands, out) }
-        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        let chore_tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..RPC_THREADS { tasks.push_linear(fork { t3.rpc.run_worker(live, areas, any, out) }) }
+        let forwarder_task = fork { t3.rpc.run_forwarder(areas.orchestration.board, frames, post, waker) }
+        let lanes_task = fork { run_lanes(live, areas, any, typing, commands, out) }
         let engine_task = fork { run_engine(areas.orchestration, orchestration_setup, requests, ways, handle) }
-        for _ in 0..CHORE_THREADS { chore_tasks.push_linear(fork { t3.orch.run_chores(areas.orchestration, areas.workspace.repos.git, paths.base_dir, around, chores) }) }
+        let hands_task = fork { run_hands(areas, paths, around, chores, errands) }
         let news_task = fork { t3.orch.forward_events(areas.orchestration, news) }
         let workspace_task = fork { t3.provider.run_workspace(areas.workspace, wiring, around, t3.rpc.SERVER_VERSION, owner, turns, news_sink, out) }
         let http_task = fork { provide { http.SseHub.None, t3.web.Areas(live) } { http.WorkerPool.run(pool) } }
@@ -337,6 +363,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         }
         http.WorkerPool.close(pool)
         http_task.join_ok()
+        // A launch at work takes back what nobody can use yet, which the engine must record.
+        areas.orchestration.board.close()
         // What the agents still say is stored before the engine ends.
         std.sync.Channel.close(turns)
         workspace_task.join_ok()
@@ -345,7 +373,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         areas.orchestration.stop()
         engine_task.join_ok()
         std.sync.Channel.close(chores)
-        Vec.drain_with(move chore_tasks) { move t => t.join_ok() }
+        std.sync.Channel.close(errands)
+        hands_task.join_ok()
         let _ = post.send(t3.rpc.Mail.Stop)
         waker.wake()
         std.sync.Channel.close(any)
@@ -355,10 +384,8 @@ fn run(o: Options) -> u8 needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks, pty.
         std.sync.Channel.close(quit)
         hub_task.join_ok()
         forwarder_task.join_ok()
-        typing_task.join_ok()
-        commands_task.join_ok()
         watch_task.join_ok()
-        Vec.drain_with(move tasks) { move t => t.join_ok() }
+        lanes_task.join_ok()
         if fault is .Some(why) { log("The HTTP server failed: $why"); code = 1 }
     }
     code
