@@ -19,7 +19,7 @@ const git = (...args) => execFileSync("git", ["-C", repo, ...args], { encoding: 
 const nap = (n) => `9${port}${n}`;
 const sleeper = (n) => running(windows ? new RegExp(`\\bping(\\.exe)?"? +-n ${nap(n)} `, "i") : new RegExp(`^sleep ${nap(n)}$`)).length > 0;
 // The plainest shell of the system: on Windows PowerShell would run the user's profile and keep what is typed in the user's history.
-if (windows) process.env.T3CODE_TERMINAL_SHELL ??= "cmd";
+if (windows) process.env.BLOODCODE_TERMINAL_SHELL ??= process.env.T3CODE_TERMINAL_SHELL ??= "cmd";
 const words = windows
   ? { answer: "for /f %i in ('set /a 6*7') do @echo made-%i", size: "mode con", folder: "echo [%cd%]", sleep: (n) => `ping -n ${nap(n)} 127.0.0.1`, behind: (n) => `start /b ping -n ${nap(n)} 127.0.0.1` }
   : { answer: "echo made-$((6*7))", size: "stty size", folder: "echo \"[$(pwd -P)]\"", sleep: (n) => `sleep ${nap(n)}`, behind: (n) => `sleep ${nap(n)} &` };

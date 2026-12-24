@@ -53,7 +53,7 @@ if [ -n "$rig" ]; then t3=("$here/server/src/connect/check/run.sh" "$rig" "$try"
 else
   t3=(env -i HOME="$HOME" USER="${USER:-}" LOGNAME="${LOGNAME:-}" SHELL="${SHELL:-/bin/sh}" PATH="$PATH" TERM="${TERM:-dumb}"
     LANG="${LANG:-en_US.UTF-8}" TMPDIR="${TMPDIR:-/tmp}" SSH_AUTH_SOCK="${SSH_AUTH_SOCK:-}"
-    T3CODE_HOME="$try" T3CODE_ENVIRONMENT_MACHINE_KIND=server T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 "$bin")
+    T3CODE_HOME="$try" BLOODCODE_HOME="$try" T3CODE_ENVIRONMENT_MACHINE_KIND=server BLOODCODE_ENVIRONMENT_MACHINE_KIND=server T3CODE_TELEMETRY_ENABLED=false DO_NOT_TRACK=1 "$bin")
 fi
 t3() { "${t3[@]}" "$@"; }
 

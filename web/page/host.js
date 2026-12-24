@@ -391,7 +391,7 @@ export class Host {
       blood_ui_gpu_fence: one, blood_ui_set_min_size: one, blood_ui_set_overlay_hits: one, blood_ui_toggle_fullscreen: none,
       blood_ui_watch_fd: none, blood_ui_rearm_fd: none, blood_ui_unwatch_fd: none, blood_ui_set_visible: one, blood_ui_set_logical_size: () => {},
       blood_ui_set_panel_origin: none, blood_ui_set_screen_share_private: none, blood_ui_set_window_level: none, blood_ui_font: one,
-      blood_ui_set_title: (_h, at, len) => { document.title = this.string(at, len) || "T3 Code"; return 1n },
+      blood_ui_set_title: (_h, at, len) => { document.title = this.string(at, len) || "Bloodcode"; return 1n },
       blood_ui_set_theme: (_h, light) => { document.documentElement.style.colorScheme = light ? "light" : "dark"; return 1n },
       blood_ui_window_display: (_h, at, len) => {
         if (!len) return 0n
