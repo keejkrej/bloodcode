@@ -1,4 +1,4 @@
-// Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY
+// Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY [SYNTHETIC_LONG_FIXTURE]
 // Real desktop client, hub and embedded connectors. Only the Railway issuer and OS
 // Keychain are stand-ins. All listeners and the test DNS provider stay on loopback.
 import fs from "node:fs";
@@ -6,11 +6,11 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import net from "node:net";
 import path from "node:path";
 import { once } from "node:events";
-import { fleet } from "./fleet-machines.mjs";
+import { fleet, largeFile } from "./fleet-machines.mjs";
 import { Browser, check, finish, freePort, press, relay, root, signInService, start, stop, until } from "../relay/check/stand.mjs";
 
-const [probe, server, hub] = process.argv.slice(2).map((name) => fs.realpathSync(name));
-if (!probe || !server || !hub) throw new Error("Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY");
+const [probe, server, hub, fixture] = process.argv.slice(2).map((name) => fs.realpathSync(name));
+if (!probe || !server || !hub) throw new Error("Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY [SYNTHETIC_LONG_FIXTURE]");
 const { certificate, homeOf, proxy } = fleet(root);
 const ca = certificate("root");
 const leaf = certificate("relay", "DNS:connect.localhost,DNS:*.connect.localhost", ca);
@@ -35,8 +35,18 @@ async function control(env, ...args) {
   return JSON.parse(await completed(cmd, "relay " + args[0]));
 }
 const machines = [];
+let transfer;
+const hash = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
 for (const name of ["Office", "Workshop", "Studio", "Lab"]) {
   const env = envFor(name);
+  if (fixture && name === "Office") {
+    const { copyLongHome, threadId } = await import("./long-home.mjs");
+    const setup = copyLongHome(fs.mkdtempSync(path.join(root, "long-")), fixture);
+    Object.assign(env, setup.extra, { BLOODCODE_HOME: setup.home });
+    fs.writeFileSync(path.join(setup.home, "userdata/settings.json"), JSON.stringify({ ...setup.settings, environmentName: name }), { mode: 0o600 });
+    const file = largeFile(setup.repo), to = path.join(root, "through-relay.dmg");
+    transfer = { file, to, digest: hash(file), steps: [`thread:${threadId}`, "shown", `download:${file} ${to}`, "downloaded"] };
+  }
   const { key } = await control(env, "prepare");
   machines.push({ name, key, env });
 }
@@ -55,7 +65,8 @@ const door = net.createServer((a) => {
     const b = net.connect(chunk[0] === 22 ? edge.server.address().port : r.port, "127.0.0.1");
     b.on("error", () => b.destroy());
     a.on("close", () => b.destroy());
-    b.on("close", () => a.destroy());
+    // Let pipe finish any queued encrypted bytes after a clean upstream EOF.
+    b.on("close", () => { if (!b.readableEnded) a.destroy(); });
     b.write(chunk);
     a.pipe(b).pipe(a);
   });
@@ -96,9 +107,17 @@ async function authorize(child) {
   return callback.ok && (await callback.text()).includes("You are signed in");
 }
 const begin = ["count:1", "sign-in:", "page"];
-const first = await launch([...begin, ...online]);
+const first = await launch([...begin, ...online, ...(transfer?.steps ?? [])]);
 check("the app accepts the signed Railway sign-in", await authorize(first));
 const output = await completed(first, "desktop login");
+if (transfer) {
+  const { file, to, digest } = transfer;
+  const bytes = fs.existsSync(to) ? fs.statSync(to).size : 0;
+  const unchanged = hash(file) === digest;
+  const progress = output.match(/^  download .*? (\d+ of \d+ done=\w+)/m)?.[1];
+  check("the TLS relay delivers the entire 60 MiB file from a synthetic thread",
+    unchanged && bytes === 60 * 1024 * 1024 && hash(to) === digest, { unchanged, bytes, progress });
+}
 const active = output.split("\n").filter((line) => /\.connect\.localhost:\d+ Reach\.Computer encrypted ACTIVE/.test(line));
 check("one login opens four remote machines under their registered names", railway.tokens === 1 && machines.every(({ name }) => active.some((line) => line.includes(" " + name + " ["))));
 check("only the Keychain holds the relay and four machine sessions", vault().length === 5 && !fs.existsSync(path.join(data, "native-client-sessions")));

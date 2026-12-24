@@ -6,17 +6,20 @@ T3 server (0.1.18-nightly.20261222.6627).
 
 ## Try it
 
-`desktop/probe` is the client without a window. The home is a required argument.
+`desktop/probe` is the client without a window. Use an isolated test home and
+stand-in providers. On Apple silicon, stage OpenSSL using `tools/platforms/openssl.sh mac`
+before the first build.
 
 ```sh
+. tools/dev-env.sh f1
 blood build t3probe.main -o probe
-./probe T3_BINARY TEST_HOME 48861 online add:/some/dir new 'send:Reply with OK' idle archive
+./probe BLOODCODE TEST_HOME 48861 online
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, keychain, away, connect, streams, links, renew, resume, moved, account
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, home, keychain, providers, away, connect, streams, links, renew, resume, moved, account
 node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 links ours-ours       # also connect and moved between two Bloodcode servers
-node tools/desktop-relay.mjs PROBE BLOODCODE RELAY
+node tools/desktop-relay.mjs PROBE BLOODCODE RELAY                              # optionally append a synthetic long-thread fixture
 clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
 node desktop/src/shell/fleet_check.mjs APP OUR_T3 OFFICIAL_T3 48866 out/fleet    # the real window; with `connect` at the end, the way through a link
 STEPS=$PWD/web/steps_fleet.mjs OFFICIAL_T3=OFFICIAL_T3 web/check.sh OUR_T3 48872 out/web-fleet out/client
@@ -49,10 +52,19 @@ the relay address must match as well. A restart can reconnect existing machines 
 the relay's list is unavailable. Local sign-out and remote revocation remove the account
 and its machines. This computer and separately paired machines remain.
 
+An expired manual pairing with a machine in the account can be recovered automatically.
+The relay must grant a fresh session before its address replaces the manual routes.
+An active or temporarily unreachable manual session keeps its original routes. On sign-out
+the app renews the device's access token before asking the relay to revoke the device.
+Quitting gives the sign-out request up to six seconds to finish. If the relay is unreachable,
+the app still removes local access and advises signing the device out in the dashboard.
+
 `tools/desktop-relay.mjs` runs the desktop probe, four real Bloodcode servers and a
 relay with a local signed Railway identity fixture and a loopback TLS proxy. It checks
 one browser login, encrypted routes, restart, dashboard revocation, sign-out during a
-delayed credential write and a signed-out restart. It also checks that attaching to a
+delayed credential write and a signed-out restart. An expired test token followed by
+sign-out and immediate quit must remove the device and revoke all four server sessions.
+The relay's legacy test-link mode is disabled. The check also verifies that attaching to a
 local CLI server twice only creates one device session.
 Only the probe has a special loopback DNS provider, enabled alongside the test CA.
 The Keychain in this check is a temporary stand-in.
@@ -118,11 +130,14 @@ node tools/long-thread.mjs BLOODCODE 48871 FOLDER 500 17000 60
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER open
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER work
 node tools/long-check.mjs PROBE BLOODCODE BLOODCODE 48872 FOLDER files
+node tools/desktop-relay.mjs PROBE BLOODCODE RELAY FOLDER
 ```
 
 `open` measures the first window and follows the older-page cursors to the start.
 `work` steers and interrupts the stand-in, answers an approval and question and sends
 another message after loading history. `files` exercises downloads during a conversation.
+The last command checks a download through the signed-in desktop and local TLS relay.
+Both download checks compare a 60 MiB synthetic file by SHA-256 before and after transfer.
 The separate `burst` check expects a generated run of 60 large synthetic replies named
 `burst-01` through `burst-60`. It compares the final reply and each history entry against
 the original text by length and digest. The client opts into pruning off-screen message
@@ -239,7 +254,10 @@ vault keep their local session in `userdata/native-client-session`.
 Each saved route belongs to a specific proof key or bearer fingerprint. The desktop
 drops earlier unbound routes on restart and requires a fresh pairing for those
 manually added machines. A failed replacement cannot combine a previous Keychain
-item with newly saved routes.
+item with newly saved routes. Before replacing a manual session the keeper atomically
+clears the old credential binding on disk. A blocked Keychain write leaves the job pending.
+Cancellation during the write restores the previous approved pairing when possible.
+If the keeper cannot read the previous session safely, it stops before changing the binding.
 
 Ad-hoc signatures can cause macOS to prompt for access again after an update. A denial
 or a locked Keychain stops automatic retries. The user can retry with Reconnect or sign
