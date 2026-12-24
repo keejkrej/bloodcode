@@ -72,7 +72,7 @@ export default async (t) => {
   say(await inside(760, 620), "everything fits a window of 760 by 620"); await shot("small")
   await page.size(390, 844, 3, true); await sleep(500)
   say(await inside(390, 844), "and a phone"); await shot("phone")
-  await press("Toggle sidebar"); say(await wait("Close sidebar"), "where the threads slide in"); await shot("phone-threads"); await t.dump()
+  await press("Toggle main sidebar"); say(await wait("Close sidebar"), "where the threads slide in"); await shot("phone-threads"); await t.dump()
 
   // Once the first draft has been sent, New thread must open and focus a different draft.
   await press("Close sidebar")

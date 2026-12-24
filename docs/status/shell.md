@@ -58,6 +58,10 @@ be opened without signing in. The account connects other machines and lists thos
 - `loop.blood` has the parts of that loop that the browser's page shares ([web.md](web.md)). `App.in_browser`
   and `App.is_slim()` are the only questions the screens ask about it.
 - `update.blood` turns messages into state, `frame.blood` draws it. Views do no I/O.
+- `side.blood` is the bar above a thread (project, "/", title with its menu, and the buttons for details, terminal
+  and right panel), the head and the empty list of the right panel, and the details card. `hover.blood` is the card
+  beside a thread's row. `brand.blood` draws the app's name; `BRAND_W` there is its width, which the sidebar's
+  least width follows. `marks.blood` draws a provider's mark with the letters of its account.
 - `pane.blood` joins the chat pane (`desktop/src/chat`, see [chat.md](chat.md)) to the window: where it
   sits, which keys are its own, and its actions and effects. `turn` there is the window's update.
 - `drafts.blood` keeps drafts in `userdata/bloodcode-drafts.json`: readable only by its owner, replaced in
@@ -144,6 +148,7 @@ be opened without signing in. The account connects other machines and lists thos
 | Legacy T3 Code thread links, new-thread prompts up to 8,000 Unicode characters and pairing invitations that need confirmation | Input and parsing tests |
 | Window place and size kept between runs | Real window |
 | Sidebar: pinned, active, working, settled, search, project scope, grouping, rename, keys | Tests and PNGs |
+| Bar, details, right panel, hover card, letters for accounts, and "New thread in..." in the palette, laid out as in the original (`--state work` and `work-*`) | Tests, and PNGs beside the original |
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
@@ -185,6 +190,9 @@ be opened without signing in. The account connects other machines and lists thos
 
 - Terminals in the right panel, "add selection to composer" and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
+- The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
+  Files, Linked items, Device or Subagents in the right panel; no project scripts in the details; no tooltips;
+  threads without a project; the blur behind dialogs.
 - Thread groups, moving a thread to another project: not in the model.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
