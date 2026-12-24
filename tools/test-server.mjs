@@ -129,6 +129,8 @@ export const running = (pattern) => table().filter((p) => pattern.test(p.command
  * whichever one is sent, so Ctrl+C is pressed in the hidden console that the program has to itself.
  */
 export function send(child, signal) {
+  // Once Node knows that it ended, Windows may give its number to another program.
+  if (child.exitCode !== null || child.signalCode !== null) return;
   if (!windows || signal === "KILL") return void child.kill(`SIG${signal}`);
   try {
     execFileSync(powershell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", fileURLToPath(new URL("platforms/ctrl-c.ps1", import.meta.url)), String(child.pid)], quiet);

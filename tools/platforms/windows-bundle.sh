@@ -16,7 +16,7 @@ out=$(cd "$out" && pwd)
 "$here/build.sh" windows-x64 "$out/t3.exe"
 "$root/web/build" "$out/client"
 cp "$root/tools/test-server.mjs" "$root/tools/workspace-check.mjs" "$out/tools/"
-for f in check.ps1 node.ps1 ctrl-c.ps1 own-shell.ps1 check.mjs stand-in.mjs; do cp "$here/$f" "$out/tools/platforms/"; done
+for f in check.ps1 node.ps1 ctrl-c.ps1 own-shell.ps1 check.mjs service-check.mjs stand-in.mjs; do cp "$here/$f" "$out/tools/platforms/"; done
 cp "$root/docs/WINDOWS.md" "$out/"
 
 # The version, address and sum that node.ps1 fetches when no Node is beside it.
