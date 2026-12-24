@@ -39,6 +39,15 @@ against the other side's assumptions.
    can reach its open terminals and apps: one check approved everything, and the agent typed into
    a live terminal pane. If an agent looks for terminals, sessions or apps outside the test
    folder, stop the turn.
+7. `gh`, Git remotes and other tools here are signed in as a real person. Never write through them:
+   no pull request, comment, review, merge, label, push, fork or issue on any real host. Read-only
+   calls may touch public repositories only. Test writes against a stand-in `gh` or a local fake
+   API, and local bare repositories. A test must fail closed if its stand-in is missing.
+8. Nothing a person at this machine would notice: no visible windows, sound, microphone, macOS
+   permission prompts, notifications, or changes to login items. Never run `launchctl` or write to
+   `~/Library/LaunchAgents`. What needs one of these stays untested, and your report says so.
+9. Schedules, delegated work and agent tools start real work. Run them only on fresh homes with a
+   stand-in provider; stop the server afterwards. The rules on real providers (4 and 6) still hold.
 
 ## Areas
 
@@ -49,10 +58,11 @@ the smallest additive change and list it in your report.
 |---|---|
 | B1 server | `server/src/{main.blood,cli,http,rpc,auth,config}` |
 | B2 orchestration | `server/src/{store,orch}`, `server/schema` |
-| B3 providers | `server/src/{provider,vcs,terminal,files}` |
+| B3 providers | `server/src/{provider,vcs,terminal,files,pulls}` |
+| B4 agent tools | `server/src/tools`: the MCP endpoint, T3's agent tools, delegated work |
 | F1 client | `desktop/src/client`, `desktop/src/model` |
 | F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
-| F3 chat | `desktop/src/chat` |
+| F3 chat | `desktop/src/chat`, `web` |
 
 Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
 
