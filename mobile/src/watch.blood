@@ -23,7 +23,7 @@ struct Due { thread: str, what: News, until: u64 }
 @derive(Eq, Show)
 struct Reply { thread: str, request: str, how: str, text: str, until: u64 }
 
-struct InFlight { reply: Reply, key: str, until: u64 }
+struct InFlight { reply: Reply, key: str, message: str }
 
 struct Watch {
     hidden: bool = false
@@ -97,6 +97,8 @@ fn Watch.retire(mut w: Watch, machine: str) {
 }
 
 fn Watch.add(mut w: Watch, thread: str, what: News, now: u64) {
+    // A replacement may arrive before the host drains an earlier clear.
+    w.gone.retain { id => id != thread }
     w.due.retain { n => n.thread != thread }
     w.due.push(Due { thread: thread.clone(), what, until: now + TELL_NS })
     w.wake(now, TELL_NS + 10 * S)
@@ -117,7 +119,8 @@ fn Watch.hear(mut w: Watch, line: str, now: u64) {
             if what != "asks" && what != "clear" && what != "done" && what != "failed" { return }
             // A clear ends a request. It cannot certify delivery or dismiss
             // an unrelated result already displayed for this thread.
-            if what == "clear" && w.shown.find_index(|n| n.thread == id && !(n.what is .Asks)) is .Some(_) { return }
+            if what == "clear" && (w.shown.find_index(|n| n.thread == id && !(n.what is .Asks)) is .Some(_) ||
+                w.due.find_index(|n| n.thread == id && !(n.what is .Asks)) is .Some(_)) { return }
             w.forget(id)
             if what == "asks" { w.add(id, .Asks, now) } else if what == "done" { w.add(id, .Done, now) } else if what == "failed" { w.add(id, .Failed, now) }
             else { w.gone.push(id) }
@@ -128,27 +131,26 @@ fn Watch.hear(mut w: Watch, line: str, now: u64) {
             w.seen.retain { n => !(n.what is .Asks) || open.contains(n.thread) }
             for id in open { if w.shown.find_index(|n| n.thread == id && n.what is .Asks) is .None && w.seen.find_index(|n| n.thread == id && n.what is .Asks) is .None { w.add(id, .Asks, now) } }
             for n in w.shown { if n.what is .Asks && !open.contains(n.thread) { w.gone.push(n.thread.clone()) } }
-            for id in w.gone { w.forget(id) }
+            w.shown.retain { n => !(n.what is .Asks) || open.contains(n.thread) }
         }
         true
     } catch { std.json.Bad { .. } => false }
 }
 
-fn parse_reply(thread: str, line: str, now: u64) -> Option<Reply> {
+fn parse_reply(thread: str, line: str, now: u64, remaining_ms: u64) -> Option<Reply> {
     let request = t3desktop.shell.json_str(line, "request", "")
     let how = t3desktop.shell.json_str(line, "how", "")
     let text = t3desktop.shell.json_str(line, "text", "").trim()
     if how == "text" { if text == "" { return .None } } else if request == "" || (how != "accept" && how != "decline") { return .None }
-    .Some(Reply { thread: thread.clone(), request, how, text: text.clone(), until: now + REPLY_NS })
+    let budget = if remaining_ms == 0 { REPLY_NS } else if remaining_ms < 2 || remaining_ms > 40_000 { 0 } else { remaining_ms * 1_000_000 }
+    .Some(Reply { thread: thread.clone(), request, how, text: text.clone(), until: now.saturating_add(budget) })
 }
 
-fn Watch.reply(mut w: Watch, thread: str, line: str, now: u64) {
-    if !w.hidden { return }
-    let r = parse_reply(thread, line, now) ?? return
-    w.forget(thread)
-    w.gone.retain { id => id != thread }
-    w.replies.push(r)
-    w.wake(now, REPLY_NS + 5 * S)
+fn Watch.reply(mut w: Watch, r: Reply, now: u64) {
+    w.forget(r.thread)
+    w.gone.retain { id => id != r.thread }
+    w.replies.push(r.clone())
+    w.wake(now, r.until.saturating_sub(now))
 }
 
 /// Preserve every unsent response, including a previous draft in the same thread.
@@ -164,12 +166,15 @@ fn Live.keep_reply(mut l: Live, r: Reply) {
 /// Leaves the screen. False while something is still being sent, unless `force`.
 fn Live.hide(mut l: Live, force: bool, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
     if l.watch.hidden { return true }
+    // Closing a foreground thread below also ticks the connection.
+    l.receipts(now)
     if !force && (l.a.asks.len() > 0 || l.awaiting.len() > 0 || l.m.sending()) { return false }
     let d = l.m.data()
     let open = d.open_thread.clone() ?? ""
     l.watch = Watch { hidden: true, seen: wanted(d), was_open: open.clone() }
     if open != "" { l.m.act(.OpenThread(""), now); l.m.tick(now); l.pass_on(now) }
-    if l.awaiting.len() > 0 { l.watch.wake(now, REPLY_NS + 5 * S) } else { l.hang_up(now) }
+    for v in l.awaiting { l.watch.wake(now, v.reply.until.saturating_sub(now)) }
+    if l.awaiting.len() == 0 { l.hang_up(now) }
     l.pass_on(now)
     true
 }
@@ -212,7 +217,8 @@ fn Live.notify(mut l: Live, d: t3desktop.model.Data, thread: str, what: News, ho
     let list = ""
     for o in options { list.push("${if list == "" { "" } else { "," }}${quoted(o)}") }
     // A clipped request always opens the thread to review the full text.
-    let complete = cut(text, WORDS) == text
+    let complete = how != "asks" && cut(text, WORDS) == text &&
+        (how != "approval" || ((d.open_thread ?? "") == thread && verified_command(d, request, text)))
     l.say("{\"do\":\"notify\",\"complete\":${complete},\"thread\":${quoted(thread)},\"what\":\"${how}\",\"title\":${quoted(cut(title, 120))},\"place\":${quoted(place)},\"text\":${quoted(cut(text, WORDS))},\"request\":${quoted(request)},\"options\":[${list}]}")
     l.watch.forget(thread)
     l.watch.shown.push(Note { thread: thread.clone(), what })
@@ -235,6 +241,25 @@ fn Live.read(mut l: Live, thread: str, now: u64) {
     l.watch.reading = thread.clone()
     l.watch.reading_until = now + 8 * S
     l.m.observe_thread(thread, now)
+}
+
+/// The request prompt can be a title, a reason or a clipped tool summary. Allow
+/// one-tap decisions only for a matching command item in the very same run.
+fn verified_command(d: t3desktop.model.Data, request: str, text: str) -> bool {
+    let i = t3desktop.chat.waiting(d, true) ?? return false
+    let entry = d.entries[i]
+    let .Approval { request_id, title, detail, .. } = entry.body else { return false }
+    if request_id != request || entry.run_id == "" || title != "Run a command" || detail.trim() == "" { return false }
+    // Claude clips the fallback prompt at the last UTF-8 boundary at or before byte 400.
+    if detail.len() >= 397 || text != "${title}\n${detail}" || cut(text, WORDS) != text { return false }
+    let parts = request.split(":")
+    if parts.len() != 8 || parts[0] != "runtime-request" || parts[1] != "provider" || parts[2] == "" ||
+        parts[3] != "provider-turn" || parts[4] == "" || parts[5] != "native-request" || parts[6] == "" || parts[7] == "" { return false }
+    let id = "turn-item:provider:${parts[2]}:native-item:${parts[6]}"
+    for e in d.entries {
+        if e.id == id && e.run_id == entry.run_id && e.body is .Command { command, running: true, .. } && command == detail { return true }
+    }
+    false
 }
 
 /// What the open thread asks: the kind, the words, the request and the choices.
@@ -261,7 +286,7 @@ fn question_in(d: t3desktop.model.Data) -> Option<(str, str, str, Vec<str>)> {
 
 /// The host can sleep past a deadline. Finish once, without trying a late answer
 /// or scheduling the same expired deadline on every subsequent frame.
-fn Live.expire_watch(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random } {
+fn Live.expire_watch(mut l: Live, now: u64) {
     let d = l.m.data()
     for x in std.mem.replace(mut l.watch.due, []) { l.notify_bare(d, x.thread, x.what) }
     for r in std.mem.replace(mut l.watch.replies, []) { l.unconfirmed(d, r) }
@@ -272,16 +297,17 @@ fn Live.expire_watch(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Rando
 
 /// Hidden and connected: finds out what there is to tell and tells it, and sends the answers.
 fn Live.look_out(mut l: Live, now: u64) needs { std.sys.Clock, std.sys.Random } {
-    if l.m.rev == l.watch.rev && now < l.watch.check_at { return }
+    if l.m.rev == l.watch.rev && now < l.watch.check_at && l.watch.replies.find_index(|r| now >= r.until) is .None { return }
     l.watch.rev = l.m.rev
     l.watch.check_at = now + S / 2
+    let reading = l.watch.reading.clone()
+    if reading != "" && !l.replying(reading) && l.watch.due.find_index(|x| x.thread == reading && x.what is .Asks) is .None { l.stop_reading(now) }
     let d = l.m.data()
     let want = wanted(d)
-    // The feed decides which requests to show or clear. A machine may still report
-    // the old request just after the user answered it, or mark a thread read as we
-    // fetch its question. Neither should create a new notification.
+    // A machine may still report the old request just after the user answered it.
+    // Only the feed decides which requests to show or clear.
     for r in l.watch.replies.clone() {
-        if l.awaiting.find_index(|v| v.reply.thread == r.thread) is .Some(_) { continue }
+        if now < r.until && l.awaiting.find_index(|v| v.reply.thread == r.thread) is .Some(_) { continue }
         if l.send_reply(d, r, now) { l.watch.replies.retain { x => x != r } }
     }
     for x in l.watch.due.clone() {
@@ -310,7 +336,7 @@ fn Live.replying(l: Live, thread: str) -> bool {
 
 /// True when this reply no longer needs to wait for the machine or the request.
 fn Live.send_reply(mut l: Live, d: t3desktop.model.Data, r: Reply, now: u64) -> bool needs { std.sys.Clock, std.sys.Random } {
-    if now >= r.until { l.stop_reading(now); l.unconfirmed(d, r); return true }
+    if now >= r.until { if l.watch.reading == r.thread { l.stop_reading(now) }; l.unconfirmed(d, r); return true }
     if !fresh(d, r.thread) { return false }
     if r.request == "" {
         l.dispatch(d, r, .Send { thread_id: r.thread.clone(), text: r.text.clone(), attachments: [], mode: .Auto }, now)
@@ -320,8 +346,8 @@ fn Live.send_reply(mut l: Live, d: t3desktop.model.Data, r: Reply, now: u64) -> 
         if l.watch.reading == "" { l.read(r.thread, now) }
         return false
     }
-    if question_in(d) is .Some((how, _, request, _)) {
-        if request == r.request && how == "approval" && r.how != "text" {
+    if question_in(d) is .Some((how, text, request, _)) {
+        if request == r.request && how == "approval" && r.how != "text" && verified_command(d, request, text) {
             l.dispatch(d, r, .Approve { thread_id: r.thread.clone(), request_id: request, decision: r.how.clone() }, now)
         } else if request == r.request && how == "question" && r.how == "text" {
             l.dispatch(d, r, .Answer { thread_id: r.thread.clone(), request_id: request, text: r.text.clone() }, now)
@@ -341,30 +367,38 @@ fn Live.send_reply(mut l: Live, d: t3desktop.model.Data, r: Reply, now: u64) -> 
 fn Live.dispatch(mut l: Live, d: t3desktop.model.Data, r: Reply, a: t3desktop.model.Action, now: u64) needs { std.sys.Clock, std.sys.Random } {
     let key = l.m.dispatch_reply(a, now)
     if key == "" { l.unconfirmed(d, r); return }
-    l.awaiting.push(InFlight { reply: r.clone(), key, until: now + REPLY_NS })
-    l.watch.wake(now, REPLY_NS + 5 * S)
+    let message = l.m.reply_message(r.thread, key)
+    l.awaiting.push(InFlight { reply: r.clone(), key, message })
+    l.watch.wake(now, r.until.saturating_sub(now))
 }
 
 /// A server event about the thread is not a receipt for a particular action.
 fn Live.receipts(mut l: Live, now: u64) {
     if l.awaiting.len() == 0 { return }
-    for v in std.mem.replace(mut l.awaiting, []) {
+    for v in move std.mem.replace(mut l.awaiting, []) {
         let thread = v.reply.thread.clone()
-        match l.m.reply_status(thread, v.key) {
+        match l.m.settle_reply(thread, v.key, v.message, now >= v.reply.until, now) {
             .Confirmed => {
                 if l.watch.shown.find_index(|n| n.thread == thread) is .None { l.say("{\"do\":\"quiet\",\"thread\":${quoted(thread)}}") }
                 continue
             }
-            .Pending => if now < v.until { l.awaiting.push(InFlight { reply: v.reply.clone(), key: v.key.clone(), until: v.until }); continue }
+            .Pending => { l.awaiting.push(move v); continue }
             .Failed => ()
         }
         let d = l.m.data()
-        l.unconfirmed(d, v.reply)
+        // The outbox retains a submitted message for explicit Retry with its
+        // original identifiers. A second copy in the composer could duplicate it.
+        if v.message == "" { l.keep_reply(v.reply) }
+        l.warn_reply(d, v.reply)
     }
 }
 
 fn Live.unconfirmed(mut l: Live, d: t3desktop.model.Data, r: Reply) {
     l.keep_reply(r)
+    l.warn_reply(d, r)
+}
+
+fn Live.warn_reply(mut l: Live, d: t3desktop.model.Data, r: Reply) {
     let text = "Could not confirm your reply. Open the thread to check before trying again."
     if !l.watch.hidden { l.a.say(text); l.dirty = true; return }
     let none: [str; 0] = []

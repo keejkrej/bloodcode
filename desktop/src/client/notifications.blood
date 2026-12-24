@@ -2,6 +2,11 @@
 /// leave unread state alone, including turns that finish during the subscription.
 namespace t3desktop.client
 
+/// Cached drafts and live sockets must use the same test for route continuity.
+pub fn Roster.same_route(r: Roster, s: Saved) -> Option<u64> {
+    r.machines.find_index(|n| n.id == s.id && n.urls == s.urls && n.sealed == s.sealed && n.account == s.account)
+}
+
 pub fn Machines.observe_thread(mut m: Machines, thread: str, now: u64) {
     let keys = [x.machine.id.clone() for x in m.members]
     let .To(list) = m.focus.route(.OpenThread(thread.clone()), keys) else { return }
@@ -10,11 +15,87 @@ pub fn Machines.observe_thread(mut m: Machines, thread: str, now: u64) {
         let i = m.ix(key) ?? continue
         m.list[i].link.observing = raw != ""
         m.list[i].link.store.open_thread(raw)
+        // A foreground open of this same thread can follow before another tick.
+        // End its background stream now so the new open gets a full snapshot.
+        if raw == "" && m.list[i].link.online { m.list[i].link.watch(now) }
         // Clear an older snapshot immediately, even when the next frame is very close.
         m.list[i].link.publish(now)
         m.publish(i)
     }
     m.next_ns = now
+}
+
+/// Keep the stable message id as well as its command id. A request response
+/// has only a command id and is never part of the message outbox.
+pub fn Machines.reply_message(m: Machines, thread: str, key: str) -> str {
+    let machine = t3desktop.model.machine_of(thread)
+    let raw = own(machine, thread) ?? return ""
+    let i = m.ix(machine) ?? return ""
+    for msg in m.list[i].link.store.outbox {
+        if msg.key == key && msg.thread_id == raw { return msg.message_id.clone() }
+    }
+    ""
+}
+
+/// A frame can still be waiting for the host when it wakes after the deadline.
+/// Withdraw only calls still here. A receipt already on the way can still settle
+/// an uncertain delivery, including after the user opened the thread.
+fn Session.withdraw(mut s: Session, key: str) {
+    let ids: Vec<str> = []
+    for c in s.calls { if c.topic is .Command { key: k, .. } && k == key { ids.push(c.id.clone()) } }
+    if ids.len() == 0 { return }
+    let removed: Vec<str> = []
+    for frame in move std.mem.replace(mut s.out, []) {
+        let id = (try std.json.Cursor.new(std.bytes.of_str(frame)).opt_str("id")).ok() ?? .None
+        if id is .Some(n) && ids.contains(n) { removed.push(n.clone()) } else { s.out.push(move frame) }
+    }
+    s.calls.retain { c => !removed.contains(c.id) }
+}
+
+/// Reconcile by the server's message id, never by text or by another turn's
+/// status. At the deadline the exact submission moves to explicit Retry only.
+pub fn Machines.settle_reply(mut m: Machines, thread: str, key: str, message: str, expired: bool, now: u64) -> ReplyStatus {
+    let state = m.reply_status(thread, key)
+    if state is .Confirmed { return state }
+    let machine = t3desktop.model.machine_of(thread)
+    let raw = own(machine, thread) ?? return .Failed
+    let i = m.ix(machine) ?? return .Failed
+    let link = m.list[i].link
+    if message != "" && link.store.open is .Some(o) && o.id == raw &&
+        (o.rows.find_index(|r| r.message_id == message) is .Some(_) || o.said.find_index(|x| x.id == message) is .Some(_)) {
+        m.list[i].link.session.withdraw(key)
+        m.list[i].link.store.succeeded(key, now)
+        m.list[i].link.changed = true
+        return .Confirmed
+    }
+    if !expired || !(state is .Pending) { return state }
+    if message != "" && link.store.outbox.find_index(|x| x.thread_id == raw && x.key == key && x.message_id == message) is .None { return .Failed }
+    m.list[i].link.session.withdraw(key)
+    if message != "" {
+        m.list[i].link.store.unconfirmed(key, "The notification reply timed out.")
+    } else { m.list[i].link.store.revert(key) }
+    m.list[i].link.changed = true
+    m.next_ns = now
+    .Failed
+}
+
+/// A successful HTTP transfer alone is insufficient to delete the host's file.
+/// Confirm the exact upload attempt was still waiting and received its file id.
+pub fn Machines.phone_fetched(mut m: Machines, socket: u64, id: u64, status: u16, body: str, now: u64) -> bool {
+    let i = m.by_socket(socket) ?? return false
+    let k = m.list[i].link.errands.find_index(|e| e.0 == id) ?? return false
+    let errand = m.list[i].link.errands[k].1.clone()
+    if errand is .Upload { key } && status >= 200 && status < 300 {
+        let at = m.list[i].link.store.outbox.find_index(|msg| msg.attempt == key)
+        let file: Option<u64> = if at is .Some(j) { m.list[i].link.store.outbox[j].files.find_index(|f| f.id == "" && f.place != "") } else { .None }
+        m.http_done(socket, id, status, body, now)
+        let j = at ?? return false
+        let n = file ?? return false
+        let f = m.list[i].link.store.outbox[j].files[n]
+        return f.id != "" && f.id == f.place
+    }
+    m.http_done(socket, id, status, body, now)
+    !(errand is .Upload { .. })
 }
 
 test "a background notification subscribes without a visit until the person actually opens it" {
@@ -35,6 +116,54 @@ test "a background notification subscribes without a visit until the person actu
         m.observe_thread("", 4 * S)
         m.act(.OpenThread("m/thread-1"), 4 * S)
         m.tick(4 * S)
-        assert frames_to(m.take_wishes(), 7).any(|f| f.contains("thread.visit"))
+        let opened = frames_to(m.take_wishes(), 7)
+        assert opened.any(|f| f.contains("thread.visit")) && id_of(opened, "orchestration.subscribeThread") != ""
+    }
+}
+
+test "a phone notification upload must still have its original socket and waiting file" {
+    provide { std.sys.Host } {
+        for outcome in ["lost", "stopped", "received", "refused"] {
+            let m = Machines.new("", Host {})
+            m.admit(Saved { id: "m" }, false)
+            m.list[0].socket = 7
+            connected(mut m.list[0].link, S)
+            m.list[0].link.file("picked:first", "first.png", 5)
+            let ask = upload_ask(mut m.list[0].link, "first", ["picked:first"])
+            let job = upload_job(mut m.list[0].link, ask, "one")
+            if outcome == "lost" { m.received(7, "broken frame", 2 * S) }
+            if outcome == "stopped" { m.list[0].link.act(.Interrupt("thread-1"), 2 * S) }
+            assert !m.phone_fetched(7, job.id + 1, 200, "", 3 * S)
+            assert m.phone_fetched(7, job.id, if outcome == "refused" { 413 } else { 200 }, "", 3 * S) == (outcome == "received")
+            assert !m.phone_fetched(7, job.id, 200, "", 3 * S)
+            if outcome == "received" { assert m.list[0].link.store.outbox[0].files[0].id == "one" }
+        }
+    }
+}
+
+test "an uncertain notification leaves the outbox on timeout and resolves on its own late receipt" {
+    provide { std.sys.Host } {
+        for lost in [false, true] {
+            let m = Machines.new("", Host {})
+            m.admit(Saved { id: "m" }, false)
+            m.list[0].socket = 7
+            connected(mut m.list[0].link, S)
+            m.publish(0)
+            let key = m.dispatch_reply(.Send { thread_id: "m/thread-1", text: "thanks", attachments: [] }, 2 * S)
+            let id = m.reply_message("m/thread-1", key)
+            assert id != "" && key != "" && m.reply_message("m/elsewhere", key) == ""
+            m.tick(2 * S)
+            let request = id_of(frames_to(m.take_wishes(), 7), DISPATCH)
+            assert request != ""
+            if lost { m.closed(7, 3 * S, .Lost) }
+            assert m.settle_reply("m/thread-1", key, id, true, 4 * S) is .Failed
+            assert m.list[0].link.store.outbox.len() == 0 && m.list[0].link.store.flush().len() == 0
+            assert m.list[0].link.store.unsent.len() == 1
+            assert m.list[0].link.store.unsent[0].message.message_id == id && m.list[0].link.store.unsent[0].message.key == key
+            if !lost {
+                m.received(7, finished(request, "null"), 5 * S)
+                assert m.list[0].link.store.unsent.len() == 0 && m.list[0].link.store.flush().len() == 0
+            }
+        }
     }
 }
