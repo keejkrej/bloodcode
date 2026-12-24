@@ -112,26 +112,34 @@ git("-c", "user.name=Check", "-c", "user.email=check@example.invalid", "commit",
 const server = await startServer(binary, port, { ...place, settings, extra });
 const { call, stream } = server;
 const reason = (exit) => exit.cause?.[0]?.error ?? exit.cause?.[0]?.defect;
-// Only a registered project may be written to.
-const project = await call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Check", workspaceRoot: repo });
-check("the repository becomes a project", project._tag === "Success", project);
 
 // Providers
 const config = (await call("server.getConfig")).value;
 const ids = ["codex", "claudeAgent"];
-const isolated = ids.every((id) => config?.settings?.providerInstances?.[id]?.config?.binaryPath === settings.providerInstances[id].config.binaryPath
-  && config.providers.some((p) => p.instanceId === id && p.driver === id && p.enabled))
-  && config.providers.every((p) => !p.enabled || ids.includes(p.instanceId));
+const active = config?.providers?.filter((p) => p.enabled !== false) ?? [];
+const isolated = active.length === ids.length && ids.every((id) =>
+  config.settings?.providerInstances?.[id]?.config?.binaryPath === settings.providerInstances[id].config.binaryPath
+  && active.some((p) => p.instanceId === id && p.driver === id && p.enabled === true));
 check("server.getConfig enables only the two configured stand-ins", isolated);
 if (!isolated) {
   await server.stop();
   finish(root);
 }
-const refreshed = (await call("server.refreshProviders", {})).value.providers;
-check("Codex stand-in supplied its model", fs.existsSync(codex + ".called") && refreshed.some((p) => p.instanceId === "codex" && p.status === "ready"
-  && p.version === "0.157.0" && p.models.some((m) => m.slug === "stand-in")));
-check("Claude stand-in supplied its account", fs.existsSync(claude + ".called") && refreshed.some((p) => p.instanceId === "claudeAgent" && p.status === "ready"
-  && p.version === "2.1.170" && p.auth?.email === "workspace@example.invalid"));
+const refreshed = (await call("server.refreshProviders", { fresh: true })).value?.providers ?? [];
+const codexReady = fs.existsSync(codex + ".called") && refreshed.some((p) => p.instanceId === "codex" && p.status === "ready"
+  && p.version === "0.157.0" && p.models?.some((m) => m.slug === "stand-in"));
+const claudeReady = fs.existsSync(claude + ".called") && refreshed.some((p) => p.instanceId === "claudeAgent" && p.status === "ready"
+  && p.version === "2.1.170" && p.auth?.email === "workspace@example.invalid");
+check("Codex stand-in supplied its model", codexReady);
+check("Claude stand-in supplied its account", claudeReady);
+if (!codexReady || !claudeReady) {
+  await server.stop();
+  finish(root);
+}
+
+// Only a registered project may be written to.
+const project = await call("projects.mutate", { type: "project.create", commandId: "p", projectId: "p", title: "Check", workspaceRoot: repo });
+check("the repository becomes a project", project._tag === "Success", project);
 const skill = (name) => {
   fs.mkdirSync(path.join(repo, ".claude/skills", name), { recursive: true });
   fs.writeFileSync(path.join(repo, ".claude/skills", name, "SKILL.md"), "---\ndescription: Use when: checking\n---\n");

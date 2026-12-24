@@ -35,10 +35,14 @@ export async function startServer(scenario, port, { root, repo, settings, extra 
   const shown = structuredClone(settings);
   if (scenario === "wrong-path") shown.providerInstances.codex.config.binaryPath = "codex";
   if (scenario === "other-driver") providers.push({ instanceId: "other", driver: "other", enabled: true });
+  if (scenario === "implicit-default") providers.push({ instanceId: "other", driver: "other" });
   return {
     stop: () => console.log("stopped fixture"),
     call(tag, payload) {
-      if (tag === "projects.mutate") return { _tag: "Success" };
+      if (tag === "projects.mutate") {
+        assert.equal(scenario, "isolated", "unsafe configuration reached project creation");
+        return { _tag: "Success" };
+      }
       if (tag === "server.getConfig") return { value: { settings: shown, providers } };
       if (tag === "server.refreshProviders") {
         console.log("refresh requested");
@@ -69,15 +73,15 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       ...system, PATH: process.env.PATH, TMPDIR: dir, TMP: dir, TEMP: dir, HOME: dir, USERPROFILE: dir,
       CODEX_HOME: dir, CLAUDE_CONFIG_DIR: dir, T3_CHECK_SETTINGS: path.join(dir, "must-not-read"),
     };
-    for (const scenario of ["isolated", "wrong-path", "other-driver", "wrong-account", "no-contact"]) {
+    for (const scenario of ["isolated", "wrong-path", "other-driver", "implicit-default", "wrong-account", "no-contact"]) {
       const probe = net.createServer();
       await new Promise((resolve) => probe.listen(0, "127.0.0.1", resolve));
       const port = String(probe.address().port);
       await new Promise((resolve) => probe.close(resolve));
       const got = spawnSync(process.execPath, [script, scenario, port], { env, encoding: "utf8", timeout: 15000 });
       assert.equal(got.status, scenario === "isolated" ? 0 : 1, got.stderr + got.stdout);
-      if (scenario === "wrong-path" || scenario === "other-driver") {
-        assert.match(got.stdout, /stopped fixture/);
+      if (scenario !== "isolated") assert.match(got.stdout, /stopped fixture/);
+      if (["wrong-path", "other-driver", "implicit-default"].includes(scenario)) {
         assert.doesNotMatch(got.stdout, /refresh requested/);
       } else {
         assert.match(got.stdout, /refresh requested/);

@@ -2,7 +2,10 @@
 import io, json, unittest
 from contextlib import redirect_stdout
 
-from compare import compare
+if __package__:
+    from .compare import compare
+else:
+    from compare import compare
 
 
 def record(output, method="orchestration.getThreadProjection", query=None):
@@ -60,14 +63,24 @@ class CompareTest(unittest.TestCase):
                 self.assertTrue(compare([row], responses(bad)))
 
     def test_unrelated_fields_are_significant(self):
-        for field in ("type", "etag", "exit", "body", "value"):
-            old = {"body": {"traceId": "a"}, "value": {"providerSessions": [{"status": "ready", "updatedAt": "then"}]}}
+        session = {"status": "ready", "updatedAt": "then"}
+        old = {"body": {"traceId": "a"}, "value": {"providerSessions": [session]}}
+        for field in ("type", "etag", "exit"):
             with self.subTest(field=field):
                 self.assertTrue(compare([record(old)], responses({**old, field: None})))
         for field in ("status", "updatedAt"):
-            self.assertTrue(compare([record(old)], responses({"body": old["body"], "value": {"providerSessions": [
-                {**old["value"]["providerSessions"][0], field: "changed"}]}})))
+            changed = {"providerSessions": [{**session, field: "changed"}]}
+            self.assertTrue(compare([record(old)], responses({**old, "value": changed})))
+        self.assertTrue(compare([record(old)], responses({**old, "body": {"traceId": "trace"}})))
         self.assertTrue(compare([record({"value": 1})], responses({"value": True})))
+
+    def test_only_the_driver_trace_on_the_missing_thread_is_known(self):
+        body = {"reason": "thread_not_found", "traceId": "recorded"}
+        row = record({"status": 404, "body": body}, "GET", "/api/orchestration/threads/missing")
+        actual = {"status": 404, "body": {**body, "traceId": "trace"}}
+        self.assertFalse(compare([row], responses(actual)))
+        for wrong in ({"reason": "wrong"}, {"traceId": "wrong"}):
+            self.assertTrue(compare([row], responses({**actual, "body": {**actual["body"], **wrong}})))
 
     def test_only_the_project_list_has_a_request_timestamp(self):
         body = {"projects": [], "updatedAt": "2026-01-01T00:00:00.000Z"}
