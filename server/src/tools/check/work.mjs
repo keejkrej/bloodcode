@@ -88,7 +88,7 @@ async function stopping() {
   const tree = await parent.call("delegate_task", { task: `CALL delegate_task {"task":"HOLD never"}\nHOLD never` });
   const [below] = (await lab.settled(tree.childThreadId, (p) => p.subagents.length === 1)).subagents;
   await lab.settled(below.childThreadId, (p) => p.runs[0]?.status === "running");
-  await lab.command("stopper", "run.interrupt", { runId: (await lab.read("stopper")).runs[0].id });
+  await lab.command("stopper", "run.interrupt", { runId: (await lab.read("stopper")).runs[0].id, holdQueue: true });
   for (const [name, id] of [["child", tree.childThreadId], ["grandchild", below.childThreadId], ["other child", slow.childThreadId]]) check(`stopping a parent stops its ${name}`, (await lab.settled(id, done)).runs[0].status === "interrupted");
   await pause(500);
   check("and wakes nobody", told("stopper", "Delegated").length === 0);
