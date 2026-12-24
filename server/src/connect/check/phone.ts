@@ -2,6 +2,7 @@
 // clients' own code: sign the requests, ask the relay for the machine, connect, open the socket.
 // phone.ts DIR BASEPORT KEYFILE USER STEP...  The key stays in KEYFILE, so runs share one device.
 // Steps: list status connect exchange session socket rpc:TAG[:JSON] watch:TAG:SECONDS register activity pause:SECONDS unlink
+//        link:PORT:TOKEN, as the web and desktop apps link the server they are signed in to
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeHttps from "node:https";
@@ -70,7 +71,9 @@ const main = Effect.gen(function* () {
   const wanted = process.env.PHONE_MACHINE;
   if (!wanted && machines.length > 1) throw new Error("several machines: set PHONE_MACHINE");
   const environmentId = (wanted ?? machines[0]?.environmentId) as never;
-  let connected: any, access: any, socket: any, id = 0;
+  // PHONE_RESUME: what PHONE_SAVE kept, so an app that was signed in before goes on as it is.
+  let { connected, access }: any = process.env.PHONE_RESUME ? JSON.parse(NodeFS.readFileSync(process.env.PHONE_RESUME, "utf8")) : {};
+  let socket: any, id = 0;
   const waiting = new Map<string, (exit: any) => void>();
   const chunks: any[] = [];
   const call = (tag: string, payload: unknown = {}) => new Promise<any>((resolve) => {
@@ -142,6 +145,22 @@ const main = Effect.gen(function* () {
         if (!asked) { print(step, "nothing to decide"); break; }
         print(step, (yield* name === "approve" ? relay.approveHostRequest({ clerkToken, requestId: asked.requestId, hostKeyThumbprint: tag || asked.hostKeyThumbprint } as never)
           : relay.rejectHostRequest({ clerkToken, requestId: asked.requestId } as never) as any).status);
+        break;
+      }
+      case "link": {
+        const local = async (path: string, body: unknown) => {
+          const r = await fetch(`http://127.0.0.1:${tag}/api/connect/${path}`, { method: "POST", headers: { authorization: `Bearer ${more}`, "content-type": "application/json" }, body: JSON.stringify(body) });
+          if (!r.ok) throw new Error(`${path}: ${r.status} ${await r.text()}`);
+          return await r.json() as any;
+        };
+        const wants = { notificationsEnabled: true, liveActivitiesEnabled: true, managedTunnelsEnabled: true };
+        const relayUrl = `https://localhost:${base}`, here = `http://127.0.0.1:${tag}`;
+        const { challenge } = yield* relay.createEnvironmentLinkChallenge({ clerkToken, payload: wants });
+        const proof = yield* Effect.promise(() => local("link-proof", { challenge, relayIssuer: relayUrl, origin: { localHttpHost: "127.0.0.1", localHttpPort: Number(tag) },
+          endpoint: { httpBaseUrl: `${here}/`, wsBaseUrl: `${here.replace("http", "ws")}/`, providerKind: "cloudflare_tunnel" } }));
+        const link = (yield* relay.linkEnvironment({ clerkToken, payload: { proof, ...wants } })) as any;
+        const { relayIssuer, cloudUserId, environmentCredential, cloudMintPublicKey, endpointRuntime } = link;
+        print(step.split(":")[0]!, yield* Effect.promise(() => local("relay-config", { relayUrl, relayIssuer, cloudUserId, environmentCredential, cloudMintPublicKey, endpointRuntime })));
         break;
       }
       case "unlink": print(step, yield* relay.unlinkEnvironment({ clerkToken, environmentId })); break;

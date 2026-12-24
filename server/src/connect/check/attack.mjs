@@ -12,6 +12,17 @@ const sign = async (typ, claims, extra = {}) => (await post(`http://127.0.0.1:${
 const thumb = "A".repeat(43);
 const now = () => Math.floor(Date.now() / 1000);
 
+// A server that is not linked yet refuses everything, which would say nothing about it.
+async function linked({ name, port, environment, user }) {
+  for (let i = 0; i < 120; i++) {
+    const proof = await sign("t3-cloud-health+jwt", { iss: RELAY, aud: `t3-env:${environment}`, sub: user, jti: crypto.randomUUID(), iat: now(), exp: now() + 60, environmentId: environment, nonce: crypto.randomUUID(), scope: ["environment:status"] });
+    if ((await post(`http://127.0.0.1:${port}/api/t3-connect/health`, { proof })).status === 200) return;
+    await new Promise((done) => setTimeout(done, 500));
+  }
+  console.log(`${name} is not linked: nothing was checked`);
+  process.exit(2);
+}
+
 async function run({ port, environment, user }) {
   const seen = {};
   for (const kind of ["health", "mint"]) {
@@ -76,6 +87,7 @@ const allowed = new Set(["good", "nonce, first", "id, first", "expired within th
 const all = [];
 for (const t of targets) {
   const [name, port, environment, user] = t.split("=");
+  await linked({ name, port, environment, user });
   all.push([name, await run({ port, environment, user })]);
 }
 let bad = 0;
