@@ -161,30 +161,58 @@ fn Peers.link_with(p: Peers, w: Wish) -> Linked needs { sqlite.Raw, httpd.Client
     p.secrets.set(secret, token) catch { _ => fail broken() }
     let urls: Vec<t3.orch.J> = []
     for u in origins { urls.push(.Str(u.clone())) }
-    let before: Option<Link> = .None
-    let stored = try {
-        before = p.get(peer.environment)?
-        let _ = p.rows("INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1) ON CONFLICT (environment_id) DO UPDATE SET secret_name = excluded.secret_name, fenced = excluded.fenced, label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at, expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = NULL", [.Text(peer.environment.clone()), .Text(secret.clone()), .Text(peer.label.clone()), .Text(t3.orch.J.Arr(urls).text()), .Text(w.access.clone()), .Text(t3.config.iso(at)), .Text(t3.config.iso(at + seconds * 1000)), .Text(t3.config.iso(at))])?
-        p.get(peer.environment)? ?? fail broken()
-    } catch { LinkError { reason, message, answered_as } => {
-        // A key that no link names could never be removed.
-        let _ = try p.secrets.remove(secret)
-        fail LinkError { reason, message, answered_as }
+    let values: Vec<sqlite.Val> = [.Text(peer.environment.clone()), .Text(secret.clone()), .Text(peer.label.clone()), .Text(t3.orch.J.Arr(urls).text()), .Text(w.access.clone()), .Text(t3.config.iso(at)), .Text(t3.config.iso(at + seconds * 1000)), .Text(t3.config.iso(at))]
+    let (before, stored) = p.store_link(peer.environment, values) catch { _ => {
+        // Only a positively unreferenced credential can be cleaned up on an ambiguous disk error.
+        if (try p.get(peer.environment)) is .Ok(existing) {
+            if !(existing is .Some(l) && l.secret == secret) { let _ = try p.secrets.remove(secret) }
+        }
+        fail broken()
     } }
     if before is .Some(old) && old.secret != secret { let _ = try p.drop_key(old) }
     Linked { link: stored, already: false }
 }
 
+/// Read the old credential and replace its row in the same transaction. The new row comes
+/// from the write itself, so no subsequent read can fail after commit and lose the new key.
+fn Peers.store_link(p: Peers, environment: str, values: Vec<sqlite.Val>) -> (Option<Link>, Link) needs { sqlite.Raw } fails { LinkError } {
+    let db = sqlite.Db.open(p.db, .ReadWrite) catch { _ => fail broken() }
+    defer sqlite.Db.close(move db)
+    let _ = try db.script("PRAGMA busy_timeout = 10000")
+    let prior = Option<Link>.None
+    let saved: Vec<Vec<sqlite.Val>> = []
+    try {
+        db.script("BEGIN IMMEDIATE")?
+        let before = db.query("SELECT $COLUMNS FROM peer_environment_links WHERE environment_id = ?", [.Text(environment.clone())])?
+        if !before.is_empty() { prior = .Some(link_of(before[0])) }
+        saved = db.query("""
+            INSERT INTO peer_environment_links (environment_id, secret_name, label, urls_json, access, linked_at, expires_at, last_reached_at, last_error, fenced)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 1)
+            ON CONFLICT (environment_id) DO UPDATE SET secret_name = excluded.secret_name, fenced = excluded.fenced,
+                label = excluded.label, urls_json = excluded.urls_json, access = excluded.access, linked_at = excluded.linked_at,
+                expires_at = excluded.expires_at, last_reached_at = excluded.last_reached_at, last_error = NULL
+            RETURNING $COLUMNS
+            """, values)?
+        db.script("COMMIT")?
+    } catch { _ => { let _ = try db.script("ROLLBACK"); fail broken() } }
+    if saved.len() != 1 { fail broken() }
+    (prior, link_of(saved[0]))
+}
+
 fn too_old(label: str) -> LinkError { because("incompatible", "$label runs a T3 Code version that cannot keep a linked agent's limits. Update it, then link again.") }
 
-/// Forgets a key here, then ends its session on the other machine. Whether that worked, too.
-fn Peers.drop_key(p: Peers, l: Link) -> bool needs { httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
-    // Nothing here should depend on whether revocation can reach the old machine.
+/// Drop every local use of this grant, whether or not its machine can be reached.
+fn Peers.retire(p: Peers, l: Link) {
     p.held.with_mutex({ mut h => {
         h.awaited.retain({ a => a.environment != l.environment })
         for u in l.urls { let _ = h.sessions.remove("${l.secret} $u") }
     } })
     let _ = p.relays.send(.Removed(l.environment.clone()))
+}
+
+/// Forgets a key here, then ends its session on the other machine. Whether that worked, too.
+fn Peers.drop_key(p: Peers, l: Link) -> bool needs { httpd.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } fails { LinkError } {
+    p.retire(l)
     if !link_secret(l.secret) { return false }
     let token = p.secrets.find(l.secret)
     p.secrets.remove(l.secret) catch { _ => fail broken() }
