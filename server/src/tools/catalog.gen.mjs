@@ -14,6 +14,7 @@ export const offered = [
   "link_pull_request", "link_pull_requests", "unlink_pull_request", "unlink_pull_requests", "list_thread_pull_requests", "watch_pull_request", "unwatch_pull_request",
   "pull_request_read", "pull_request_list", "pull_request_create", "pull_request_update", "pull_request_respond", "pull_request_review", "pull_request_merge", "ci_logs", "ci_rerun",
   "t3_environment_read", "t3_worktree_status", "t3_worktree_list", "send_to_user",
+  "preview_status", "preview_open", "preview_navigate", "preview_snapshot", "preview_act", "preview_evaluate", "preview_wait_for", "t3_preview_close",
 ];
 
 /** What this server cannot do for a tool: arguments it leaves out, and words that promise them. */
@@ -34,6 +35,16 @@ export const changes = {
   pull_request_read: { without: ["artifact"], choices: { "include.items": ["body", "checks", "threads", "comments", "diff"] }, words: [["threads: unresolved. artifacts: GitHub metadata.", "threads: unresolved."]] },
   pull_request_create: { without: ["private", "stack"] },
   pull_request_merge: { without: ["stack"] },
+  // The browser is the panel of a connected app, which cannot do everything the original's own browser can.
+  preview_status: { words: [["owner, dialog, URL, title, loading and viewport.", "URL, title and loading."], [" `tabs`: thread tabs; `profiles`: logins. Read any tab; act on yours or unclaimed tabs without human control.", " `tabs`: thread tabs."]] },
+  preview_open: { without: ["profileId"] },
+  preview_act: {
+    without: ["values", "source", "target", "paths"],
+    choices: { action: ["click", "type", "press", "scroll"] },
+    words: [[/ hover: shows menus.*?<input type=file>\./, ""], ["`button`, `clickCount` 1 to 3", "left `button`, `clickCount` 1 to 3"]],
+  },
+  preview_evaluate: { words: [[" Needs your tab, or an unclaimed one. To read a tab the user drives, use `preview_snapshot`.", ""], [" Show results with `html_render`, never page tools.", ""]] },
+  preview_snapshot: { words: [["Returns page state, elements, diagnostics, and screenshot size.", "Returns page text, elements, and screenshot size."], [", even in frames", ""], ["on your own or an unclaimed tab, `preview_evaluate`", "`preview_evaluate`"]] },
   t3_project_create: { needs: ["workspaceRoot"], words: [[/ No `workspaceRoot`: makes .*$/, ""]] },
   t3_environment_read: { words: [["identity, preferences and current machine load. To pick the least loaded machine, read each linked environment and compare `machine`.", "identity and preferences."]] },
 };

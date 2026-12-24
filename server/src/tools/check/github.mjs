@@ -49,19 +49,19 @@ function parse(text) {
 
 const WHEN = "2026-01-02T00:00:00Z";
 export const person = (login) => ({ __typename: "User", id: `U_${login}`, databaseId: login.length, login, avatarUrl: `https://example.com/${login}`, name: null });
-const page = (nodes) => ({ totalCount: nodes.length, pageInfo: { hasNextPage: false, hasPreviousPage: false, endCursor: null, startCursor: null }, nodes });
+const page = (nodes) => ({ totalCount: nodes.length, filteredCount: 0, pageInfo: { hasNextPage: false, hasPreviousPage: false, endCursor: null, startCursor: null }, nodes });
 
 export function pull(number, { head, base, ...more }) {
   const url = `https://github.com/acme/app/pull/${number}`;
   const comment = (id, login, body, extra) => ({ __typename: "IssueComment", id, databaseId: Number(id.replace(/\D/g, "")), author: person(login), body, createdAt: WHEN, updatedAt: WHEN, lastEditedAt: null, url: `${url}#${id}`, isMinimized: false, viewerCanUpdate: false, viewerDidAuthor: false, reactionGroups: [], ...extra });
   const talk = (id, isResolved, bodies) => ({
     __typename: "PullRequestReviewThread", id, path: "a.txt", line: 2, originalLine: 2, startLine: null, originalStartLine: null, diffSide: "RIGHT", startDiffSide: null, isResolved, isOutdated: false, subjectType: "LINE", viewerCanResolve: true, viewerCanUnresolve: true, viewerCanReply: true, resolvedBy: null,
-    comments: page(bodies.map((body, i) => comment(`${id}${i}`, i ? "bob" : "ann", body, { __typename: "PullRequestReviewComment", diffHunk: "@@ -1 +1,2 @@\n a\n+five", path: "a.txt", replyTo: null, pullRequestReview: { id: "PRR_1", databaseId: 1 } }))),
+    comments: page(bodies.map((body, i) => comment(`${id}${i}`, i ? "bob" : "ann", body, { __typename: "PullRequestReviewComment", diffHunk: "@@ -1 +1,2 @@\n a\n+five", path: "a.txt", replyTo: null, pullRequestReview: { id: "PRR_1", databaseId: 1, url: `${url}#PRR_1` } }))),
   });
   const checks = [["unit", 11, "FAILURE"], ["lint", 12, "FAILURE"], ["build", 13, "SUCCESS"], ["docs", 14, "SKIPPED"]].map(([name, job, conclusion]) => ({
     __typename: "CheckRun", id: `C_${job}`, databaseId: job, name, status: "COMPLETED", conclusion, startedAt: WHEN, completedAt: WHEN, title: null, summary: null, detailsUrl: `https://github.com/acme/app/actions/runs/900/job/${job}`, isRequired: false, pendingDeploymentRequest: null, checkSuite: { id: "CS_1", app: { slug: "github-actions", name: "GitHub Actions", databaseId: 15368 }, workflowRun: { id: "WR_1", databaseId: 900, runNumber: 1, url: "https://github.com/acme/app/actions/runs/900", event: "push", workflow: { id: "W_1", name: "CI" } } },
   }));
-  const commit = { __typename: "Commit", oid: head, messageHeadline: "Work on five", messageBody: "", committedDate: WHEN, authoredDate: WHEN, additions: 1, deletions: 0, changedFilesIfAvailable: 1, authors: page([{ name: "T", email: "t@example.com", user: person("someone") }]), statusCheckRollup: { state: "FAILURE", contexts: { ...page(checks), checkRunCount: 4, statusContextCount: 0, checkRunCountsByState: [], statusContextCountsByState: [] } } };
+  const commit = { __typename: "Commit", id: `C_${head}`, parents: { ...page([{ oid: base }]) }, oid: head, messageHeadline: "Work on five", messageBody: "", committedDate: WHEN, authoredDate: WHEN, additions: 1, deletions: 0, changedFilesIfAvailable: 1, authors: page([{ name: "T", email: "t@example.com", avatarUrl: "https://example.com/t", user: person("someone") }]), statusCheckRollup: { state: "FAILURE", contexts: { ...page(checks), checkRunCount: 4, statusContextCount: 0, checkRunCountsByState: [], statusContextCountsByState: [] } } };
   const p = {
     __typename: "PullRequest", id: `PR_${number}`, databaseId: number, number, title: `Pull ${number}`, body: `Body ${number}`, url, state: "OPEN", isDraft: false, baseRefName: "main", baseRefOid: base, headRefName: "fix-five", headRefOid: head, createdAt: "2026-01-01T00:00:00Z", updatedAt: WHEN, mergedAt: null, closedAt: null, lastEditedAt: null,
     isCrossRepository: false, headRepositoryOwner: { __typename: "User", login: "acme" }, additions: 1, deletions: 0, changedFiles: 1, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", viewerCanUpdate: true, viewerCanUpdateBranch: true, viewerCanEnableAutoMerge: true, viewerCanDisableAutoMerge: false, viewerDidAuthor: false, viewerMergeBodyText: "", viewerMergeHeadlineText: "",
@@ -162,6 +162,7 @@ export function startGitHub(socket, state) {
       if (method === "GET" && part.startsWith("actions/runs?")) return [200, { total_count: 0, workflow_runs: [] }];
       if (method === "GET" && part.startsWith("stacks")) return [404, { message: "Not Found" }]; // a host without stacks
       if (method === "POST" && part === "pulls") {
+        if (body.head === body.base) return [422, { message: "Validation Failed", errors: [{ message: `No commits between ${body.base} and ${body.head}` }] }];
         const made = pull(Math.max(...state.pulls.map((x) => x.number)) + 1, { head: state.branches?.(body.head) ?? state.pulls[0].headRefOid, base: state.pulls[0].baseRefOid, title: body.title, body: body.body, isDraft: body.draft === true, headRefName: body.head, baseRefName: body.base });
         state.pulls.push(made);
         return [201, shown(made)];

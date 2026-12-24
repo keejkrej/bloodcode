@@ -128,6 +128,7 @@ export async function callEverything(lab, keep) {
   await call(me, "create_threads", { threads: [{ prompt: "SAY a", target: { model: "nope" } }] }, "create with no such model");
   for (const t of made.threads ?? []) if (t.runId) await lab.settled(t.threadId, done);
   const launched = await call(me, "t3_thread_launch", { title: "Launched", message: "SAY launched", clientRequestId: "l1" }, "launch");
+  await lab.settled(launched.threadId, (p) => p.runs[0]?.status !== "preparing");
   await call(me, "t3_thread_launch", { title: "Launched", message: "SAY launched", clientRequestId: "l1" }, "launch again");
   await call(me, "t3_thread_list", { clientRequestId: "l1" }, "list the launched");
   await call(me, "t3_thread_launch", { title: "In a worktree", workspaceStrategy: { type: "worktree", branch: "side" } }, "launch in a worktree");

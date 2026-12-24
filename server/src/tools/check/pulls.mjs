@@ -169,6 +169,10 @@ if (binary === "--tools") {
   finish(scratch());
 }
 const known = [
+  [/^(snooze|unsnooze)\.answer\.sequence$/, "how many events came before"],
+  [/^watch for no reason\.answer\.refused$/, "whether an optional choice may be null"],
+  [/^(read a missing one|respond and fail to reopen|respond and fail|merge and fail)\.answer\.failed$/, "the words for a failure of GitHub"],
+  [/^create from the base branch\.answer\.failed$/, "refused here before GitHub refuses it"],
   [/^links\.answer\.rows/, "address of a link that is made again"],
 ];
 const [ours, theirs] = await Promise.all([ask(binary, Number(given)), ask(official, Number(given) + 1), without()]);
