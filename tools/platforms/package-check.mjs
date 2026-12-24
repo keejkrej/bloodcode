@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,7 +64,13 @@ try {
   const expected = sha(join(payload, program));
   assert.equal(sha(join(bin, program)), expected);
   if (!windows) for (const dir of [base, bin, join(bin, program)]) assert.equal(lstatSync(dir).mode & 0o777, 0o700);
-  for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir));
+  for (const dir of ["userdata", "runtime"]) mkdirSync(join(base, dir), { mode: 0o700 });
+  if (!windows) for (const dir of [base, bin, join(base, "userdata"), join(base, "runtime")]) {
+    chmodSync(dir, 0o720);
+    install(false);
+    assert.equal(lstatSync(dir).mode & 0o777, 0o720);
+    chmodSync(dir, 0o700);
+  }
   for (const name of ["userdata/settings.json", "runtime/unchanged", "service.env"]) writeFileSync(join(base, name), "keep");
   writeFileSync(join(bin, "from-previous-version"), "old");
   install(true);

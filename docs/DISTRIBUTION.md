@@ -122,6 +122,18 @@ Expand-Archive .\bloodcode-windows-x64.zip -DestinationPath .
 & "$env:USERPROFILE\.bloodcode\bin\bloodcode.exe" serve
 ```
 
+On Windows the installer creates a private directory for the current account, Local
+System and local Administrators. It refuses existing Bloodcode directories owned by
+another account or granting others write access. It leaves existing permissions alone.
+The portable executable rejects linked state files and directories at startup. It does
+not audit Windows access control lists. Use a private, user-owned folder for portable
+or custom homes.
+
+To verify a release on Windows from its source checkout, extract the checked archive
+into a new folder. Run `tools\platforms\check-install-windows.ps1 PATH_TO_EXTRACTED_PACKAGE`
+with the folder containing `install.ps1`. This checks ownership, an upgrade, and refusal
+of an unsafe access rule in a temporary profile. It never starts the server.
+
 ### Running and updating
 
 The server listens locally on port 4773 by default. Keep its terminal private. To run
@@ -133,7 +145,7 @@ the home. Remote enrollment is a separate operator action.
 ### Building and testing archives
 
 Start with the prerequisites in [PLATFORMS.md](PLATFORMS.md). Cross-packaging also
-uses Node 22 or newer, Perl, make, tar, zip, file and shasum. Run the desired target
+uses Node 22 or newer, Perl, make, tar, zip, unzip, file and shasum. Run the desired target
 from the repository root.
 
 ```sh
