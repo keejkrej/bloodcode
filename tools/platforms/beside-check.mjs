@@ -1,26 +1,37 @@
 // Shows that Bloodcode leaves T3 Code alone: started with nothing but its name, in a terminal of a running
 // official server and then beside it, it finds a home, port and names of its own, and T3 Code's home stays as it is.
-// Both live in the usual places of a user folder that is made here. Codex runs with a stand-in model.
+// Both live in the usual places of a user folder that is made here. Only stand-ins answer provider and service-manager requests.
 // usage: node beside-check.mjs OUR_SERVER OFFICIAL_T3 PORT WORK_DIR [OUR_APP]
 // OFFICIAL_T3 is what `server/schema/release/follow.mjs official VERSION` prints. PORT is for the official server; ours
 // must find 4773 free. OUR_APP is the desktop program with `bloodcode` beside it; its window stays unseen. Under a minute.
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, createHmac, randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
+import { basename, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
 import { connect, bearer } from "../../server/schema/oracle/client.mjs";
-import { startModel } from "../../server/schema/oracle/stand-in.mjs";
 
 const [oursAt, official, port, workDir, app] = process.argv.slice(2);
 if (!workDir) throw new Error("usage: beside-check.mjs OUR_SERVER OFFICIAL_T3 PORT WORK_DIR [OUR_APP]");
 const OURS = 4773;
-if (!Number.isInteger(Number(port)) || Number(port) < 1024 || Number(port) > 65535 || [3773, OURS].includes(Number(port))) throw new Error("name an unused test port, distinct from either server's default");
+if (!/^[1-9]\d{3,4}$/.test(port) || Number(port) < 1024 || Number(port) > 65535 || [3773, OURS].includes(Number(port))) throw new Error("name an unused test port, distinct from either server's default");
+// Binding proves availability without sending anything to a listener, even a non-HTTP one.
+const isFree = (p) => new Promise((done) => {
+  const probe = createServer().once("error", () => done(false));
+  probe.listen(Number(p), "127.0.0.1", () => probe.close((error) => done(!error)));
+});
+async function requireFree(p) {
+  if (!(await isFree(p))) throw new Error(`port ${p} must be free`);
+}
+await requireFree(OURS);
+await requireFree(port);
 mkdirSync(workDir, { recursive: true });
 if (readdirSync(workDir).length) throw new Error(`${workDir} is not empty`);
 const work = mkdtempSync(join(realpathSync(resolve(workDir)), "beside-")), ours = realpathSync(oursAt);
-const codex = process.env.CODEX ?? execFileSync("/bin/sh", ["-c", "command -v codex"], { encoding: "utf8" }).trim();
-if ([work, ours, codex, process.execPath].some((s) => /['\r\n]/.test(s))) throw new Error("use paths without quotes or newlines for the test terminal");
+const standIn = fileURLToPath(new URL("./stand-in.mjs", import.meta.url));
+if (work.includes(":") || [work, ours, standIn, process.execPath].some((s) => /['\r\n]/.test(s))) throw new Error("use paths without quotes, colons or newlines for the test terminal");
 let bad = 0;
 const check = (what, ok, seen) => { if (!ok) bad++; console.log(`${ok ? "ok  " : "FAIL"} ${what}${ok || seen === undefined ? "" : `: ${JSON.stringify(seen).slice(0, 600)}`}`); };
 const until = async (test, ms = 30000) => { for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) { const got = await test(); if (got) return got; } };
@@ -28,12 +39,33 @@ const mine = new Set();
 process.on("exit", () => mine.forEach((c) => c.kill("SIGKILL")));
 
 const user = join(work, "user"), theirs = join(user, ".t3"), home = join(user, ".bloodcode"), repo = join(work, "repo");
-for (const d of [user, theirs, repo]) mkdirSync(d, { recursive: true });
-writeFileSync(join(user, ".zprofile"), `export PATH='${dirname(codex)}:${dirname(process.execPath)}':"$PATH"\n`);
-const base = { HOME: user, USER: process.env.USER, SHELL: "/bin/zsh", TMPDIR: process.env.TMPDIR ?? "/tmp", PATH: "/usr/bin:/bin:/usr/sbin:/sbin", T3CODE_RELAY_URL: "https://localhost:1", T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true" };
+const bin = join(work, "bin"), tmp = join(work, "tmp"), nowhere = join(work, "no-bus");
+const CODEX_HOME = join(user, ".codex"), CLAUDE_CONFIG_DIR = join(user, ".claude");
+for (const d of [theirs, repo, bin, tmp, CODEX_HOME, CLAUDE_CONFIG_DIR]) mkdirSync(d, { recursive: true });
+// A login shell can replace PATH. Restore just the fixture, with no system fallback for a missing stand-in.
+for (const profile of [".zprofile", ".zshrc", ".zlogin", ".profile"]) writeFileSync(join(user, profile), `export PATH='${bin}'\n`);
+for (const program of ["/usr/bin/git", "/usr/bin/env", "/bin/sh", "/bin/zsh", "/bin/sleep"]) {
+  if (existsSync(program)) symlinkSync(program, join(bin, basename(program)));
+}
+symlinkSync(process.execPath, join(bin, "node"));
+const stub = (name, body) => {
+  const file = join(bin, name);
+  writeFileSync(file, `#!/bin/sh\n${body}\n`, { mode: 0o700 });
+  return file;
+};
+const asked = join(work, "manager.called");
+stub("launchctl", `[ "$1" = print ] || exit 1\necho launchctl > '${asked}'\nexit 113`);
+stub("systemctl", `[ "$1 $2" = "--user show" ] || exit 1\necho systemctl > '${asked}'\necho LoadState=not-found`);
+// An unconfigured first launch (including the desktop welcome screen) must stay signed out.
+for (const name of ["codex", "claude"]) stub(name, "exit 1");
+const codex = stub("test-codex", `exec '${process.execPath}' '${standIn}' codex "$@"`);
+const base = {
+  HOME: user, USER: "fixture", SHELL: "/bin/zsh", TMPDIR: tmp, PATH: bin, CODEX_HOME, CLAUDE_CONFIG_DIR,
+  XDG_RUNTIME_DIR: nowhere, DBUS_SESSION_BUS_ADDRESS: `unix:path=${nowhere}/bus`, DBUS_SYSTEM_BUS_ADDRESS: `unix:path=${nowhere}/system`,
+  GIT_CONFIG_NOSYSTEM: "1", GIT_TERMINAL_PROMPT: "0", T3CODE_RELAY_URL: "https://127.0.0.1:1",
+  T3CODE_TELEMETRY_ENABLED: "false", DO_NOT_TRACK: "1", OTEL_SDK_DISABLED: "true",
+};
 execFileSync("/usr/bin/git", ["init", "-q", "-b", "main", repo], { env: base });
-const isFree = async (p) => !(await fetch(`http://127.0.0.1:${p}/`).then(() => true, (e) => e.cause?.code !== "ECONNREFUSED"));
-if (!(await isFree(OURS)) || !(await isFree(port))) throw new Error(`ports ${OURS} and ${port} must be free`);
 
 const about = async (p) => { const r = await fetch(`http://127.0.0.1:${p}/.well-known/t3/environment`).catch(() => null); return r?.ok ? r.json() : null; };
 const ok = (exit) => { if (exit._tag !== "Success") throw new Error(JSON.stringify(exit).slice(0, 600)); return exit.value; };
@@ -54,6 +86,7 @@ const differ = (a, b) => [...new Set([...Object.keys(a), ...Object.keys(b)])].fi
 
 /** T3 Code's own server, as its desktop app starts it, on the home that a user has. */
 async function startOfficial() {
+  await requireFree(port);
   const file = openSync(join(work, "official.log"), "a", 0o600), secret = randomBytes(32).toString("hex");
   const token = createHmac("sha256", secret).update(`t3-desktop-bootstrap:${Math.floor(Date.now() / 43_200_000)}`).digest("hex");
   const child = spawn(official, ["--bootstrap-fd", "0"], { cwd: user, env: { ...base, T3CODE_HOME: theirs }, stdio: ["pipe", file, file] });
@@ -84,22 +117,29 @@ const make = async (client, id, title) => {
   const by = { createdBy: "user", creationSource: "web" };
   const order = (type, commandId, more) => client.call("orchestration.dispatchCommand", { type, commandId, threadId: id, ...more });
   ok(await client.call("projects.mutate", { commandId: `project-${id}`, projectId: "p", type: "project.create", title: "p", workspaceRoot: repo }));
-  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "gpt-6-luna" }, runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null }));
+  ok(await order("thread.create", `new-${id}`, { ...by, projectId: "p", title, modelSelection: { instanceId: "codex", model: "stand-in" }, runtimeMode: "approval-required", interactionMode: "default", branch: null, worktreePath: null }));
   ok(await order("message.dispatch", `say-${id}`, { ...by, messageId: `say-${id}`, text: `TITLE=${title} hello`, attachments: [], dispatchMode: { type: "start_immediately" } }));
-  return until(async () => { const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value; return t?.runs?.[0]?.status === "completed" && t; });
+  return until(async () => {
+    const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value;
+    return t?.runs?.[0]?.status === "completed" && t.turnItems?.some((i) => i.type === "assistant_message" && i.text === "The stand-in ran its command (one two).");
+  });
 };
 const words = async (client, id) => { const t = (await client.call("orchestration.getThreadProjection", { threadId: id })).value; return JSON.stringify([t.thread, t.runs, t.messages]); };
 
-// Only the stand-in model knows the provider paths. Each server gets them independently.
-const stand = join(work, "model");
-const model = await startModel(work, stand);
-const fake = JSON.parse(readFileSync(join(stand, "userdata/settings.json"), "utf8"));
+// Include a model preference so the import exclusion below exercises a present field.
+const fake = {
+  providerInstances: {
+    codex: { driver: "codex", enabled: true, usageAccess: "denied", config: { binaryPath: codex, homePath: CODEX_HOME } },
+    claudeAgent: { driver: "claudeAgent", enabled: false, config: { binaryPath: join(bin, "claude") } },
+  },
+  textGenerationModelSelection: { instanceId: "codex", model: "stand-in" },
+};
 const read = (file) => JSON.parse(readFileSync(join(home, "userdata", file), "utf8"));
 const env2 = { ...base, T3CODE_HOME: theirs, T3CODE_PORT: port, T3CODE_THREAD_ID: "theirs" };
 mkdirSync(join(theirs, "userdata"), { mode: 0o700 });
 writeFileSync(join(theirs, "userdata/settings.json"), JSON.stringify({ ...fake, defaultAppearance: "dark", enableProviderUpdateChecks: false }), { mode: 0o600 });
 writeFileSync(join(theirs, "userdata/client-settings.json"), '{"wordWrap":false,"unknown":"omit me"}', { mode: 0o600 });
-try {
+{
   let their = await startOfficial();
   check("T3 Code answers in its own home", await make(their.client, "theirs", "Theirs"));
   await sleep(1500);
@@ -113,6 +153,7 @@ try {
   const inside = await type("echo \"[$T3CODE_HOME]\" \"[$T3CODE_THREAD_ID]\" end-$((1+1))", /end-2/);
   check("a terminal of T3 Code names its home and thread", inside.includes(`[${theirs}] [theirs]`), inside);
   // Keep the process in the foreground so Ctrl+C can stop only the server in this test's terminal.
+  await requireFree(OURS);
   await type(`echo begin-$((1+2)); '${ours}' serve > '${work}/ours.log' 2>&1`, /begin-3/);
   const own = await until(() => about(OURS));
   check("Bloodcode started there listens on its own port", own && own.environmentId !== who.environmentId);
@@ -147,6 +188,7 @@ try {
   await their.stop();
   const still = contents(theirs);
   const log = openSync(join(work, "ours.log"), "a", 0o600);
+  await requireFree(OURS);
   const again = spawn(ours, ["serve"], { cwd: repo, env: env2, stdio: ["ignore", log, log] });
   mine.add(again);
   closeSync(log);
@@ -163,7 +205,9 @@ try {
     }
     return r.stdout + r.stderr;
   };
+  rmSync(asked, { force: true });
   const spoken = run(["status"]) + run(["doctor"]);
+  check("service status used the fixture manager", existsSync(asked) && readFileSync(asked, "utf8").trim() === (process.platform === "darwin" ? "launchctl" : "systemctl"));
   check("`status` and `doctor` do not speak of T3 Code's home", !spoken.includes(theirs) && spoken.includes("Nothing to repair"));
   run(["pair", "--json"], "Unrecognized flag: --json");
   check("pair produces a local link", run(["pair"]).includes("App link: bloodcode://"));
@@ -175,10 +219,10 @@ try {
 
   if (app) {
     // Use a new, empty Bloodcode home and the original synthetic T3 Code home. No draft or
-    // unsubmitted turn is needed for startup. Hide the earlier test's Codex path, too.
+    // unsubmitted turn is needed for startup. Keep the fixture PATH for this login shell too.
     if (!readFileSync(app).includes("--startup-test")) throw new Error("rebuild the desktop with --startup-test support");
     renameSync(home, join(work, "earlier-bloodcode"));
-    renameSync(join(user, ".zprofile"), join(work, "earlier-zprofile"));
+    await requireFree(OURS);
     const shots = join(work, "shots"); mkdirSync(shots);
     const log = openSync(join(work, "app.log"), "w", 0o600);
     const child = spawn(realpathSync(app), ["--startup-test", shots], { cwd: repo, env: { ...env2, CFFIXED_USER_HOME: user }, stdio: ["ignore", log, log] });
@@ -192,14 +236,13 @@ try {
     check("our app opens the signed-out welcome screen out of sight", result === 0 && report.includes("ok   the window is out of sight") && report.includes("ok   a fresh local server opened the welcome screen") && existsSync(join(shots, "startup.png")));
     check("our app acknowledges the selected preferences", report.includes("ok   selected preferences were imported") && read("settings.json").defaultAppearance === "dark");
     check("and ends its own server", await until(() => isFree(OURS), 10000));
-    renameSync(join(work, "earlier-zprofile"), join(user, ".zprofile"));
     check("T3 Code's home still has not changed by a byte", differ(still, contents(theirs)).length === 0, differ(still, contents(theirs)));
   }
   their = await startOfficial();
   check("T3 Code opens as before", (await words(their.client, "theirs")) === said && (await about(port)).environmentId === who.environmentId);
   await their.stop();
   check("nothing else of ours lies in the user's folder", readdirSync(user).filter((f) => /blood/i.test(f)).join() === ".bloodcode" && !existsSync(join(user, "Library/LaunchAgents")), readdirSync(user));
-} finally { model.close(); }
+}
 console.log(bad ? `${bad} failed, look at ${work}` : "all right");
 if (!bad) rmSync(work, { recursive: true, force: true });
 process.exit(bad ? 1 : 0);
