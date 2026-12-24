@@ -1,5 +1,5 @@
-/// Plain requests to a T3 server. The HTTP library's client dials IPv4 only, so a request to an
-/// IPv6 address goes over a socket of our own, one request on each.
+/// Native HTTPS and explicitly local HTTP. The HTTP library's cleartext client
+/// dials IPv4 only, so a plain IPv6 request uses its own socket.
 namespace t3desktop.client
 
 pub shareable service Fetch {
@@ -7,8 +7,10 @@ pub shareable service Fetch {
     fn send(req: http.ClientRequest) -> http.ClientResponse fails { DialError }
 }
 
-pub layer Fetch.Live: Fetch needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+pub layer Fetch.Live: Fetch needs { http.Client, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, transport.Native } {
     fn send(req: http.ClientRequest) -> http.ClientResponse fails { DialError } {
+        let url = http.parse_url(req.url) ?? fail broke_off()
+        if url.scheme is .Https { return transport.https(req, true) catch { e => fail native_trouble(e) } }
         if six(req.url) is .Some((o, path)) { return exchange(o, path, req)? }
         try { http.Client.execute(req)? } catch { e => fail why_no_answer(e) }
     }
@@ -27,11 +29,11 @@ fn six(url: str) -> Option<(Origin, str)> {
 fn broke_off() -> DialError { .Unreachable { why: "The T3 server broke off its answer." } }
 
 fn exchange(o: Origin, path: str, req: http.ClientRequest) -> http.ClientResponse
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } fails { DialError }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, transport.Native } fails { DialError }
 {
     let until = std.sys.Clock.now() + (if req.timeout.total_ms > 0 { req.timeout.total_ms } else { 10_000 }) * 1_000_000
     let fd = open_tcp(o)?
-    let s = if o.secure { secured(move fd, o, until)? } else { try { http.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
+    let s = if o.secure { secured(move fd, o, until)? } else { try { transport.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
     let body: Vec<u8> = match req.body { .Empty => [], .Bytes { data } => data.clone(), .Text { data } | .Json { data } => std.bytes.of_str(data) }
     let method = if req.method is .Post { "POST" } else { "GET" }
     let head = "$method $path HTTP/1.1\r\nhost: ${o.authority()}\r\nconnection: close\r\n"
@@ -48,18 +50,18 @@ fn exchange(o: Origin, path: str, req: http.ClientRequest) -> http.ClientRespons
     match got { .Ok(r) => r, .Err(e) => fail e }
 }
 
-fn read_answer(mut s: http.Socket, most: u64, until: u64) -> http.ClientResponse
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError }
+fn read_answer(mut s: transport.Socket, most: u64, until: u64) -> http.ClientResponse
+    needs { transport.IO } fails { DialError }
 {
     let out = read_head(mut s, until)?
     let body = std.bytes.Bytes.new()
     if (out.headers.get("transfer-encoding") ?? "").contains("chunked") {
         loop {
-            let line = next_line(mut s, until)?
+            let line = response_line(mut s, until)?
             let size = chunk_size(line) ?? fail broke_off()
             if size == 0 { break }
             read_exactly(mut s, mut body, size, most, until)?
-            let _ = next_line(mut s, until)?
+            let _ = response_line(mut s, until)?
         }
     } else if out.headers.get("content-length") is .Some(text) {
         read_exactly(mut s, mut body, std.num.parse_u64(text) ?? fail broke_off(), most, until)?
@@ -74,15 +76,15 @@ fn read_answer(mut s: http.Socket, most: u64, until: u64) -> http.ClientResponse
     out
 }
 
-fn read_head(mut s: http.Socket, until: u64) -> http.ClientResponse needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
-    let first = next_line(mut s, until)?
+fn read_head(mut s: transport.Socket, until: u64) -> http.ClientResponse needs { transport.IO } fails { DialError } {
+    let first = response_line(mut s, until)?
     if first.len() < 12 || !(first.starts_with("HTTP/1.1 ") || first.starts_with("HTTP/1.0 ")) || !first.is_char_boundary(12) || (first.len() > 12 && first.byte(12) != 32) {
         fail .Refused { status: 0, why: "No T3 server answers there." }
     }
     let status = std.num.parse_u64(first[9..12].clone()) ?? fail .Refused { status: 0, why: "No T3 server answers there." }
     let out = http.ClientResponse { status: status.to_u16() }
     for _ in 0..200 {
-        let line = next_line(mut s, until)?
+        let line = response_line(mut s, until)?
         if line.len() == 0 { return out }
         let colon = place_of(line, ":") ?? fail broke_off()
         out.headers.append(line[..colon].clone(), line[colon + 1..].trim()) ?? fail broke_off()
@@ -90,12 +92,18 @@ fn read_head(mut s: http.Socket, until: u64) -> http.ClientResponse needs { std.
     fail broke_off()
 }
 
+/// The sign-in callback is a separate plain loopback HTTP listener.
 fn next_line(mut s: http.Socket, until: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
     let line: Option<str> = s.read_line_str(16_384, until) ?? fail broke_off()
     line ?? fail broke_off()
 }
 
-fn read_exactly(mut s: http.Socket, mut body: std.bytes.Bytes, size: u64, most: u64, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+fn response_line(mut s: transport.Socket, until: u64) -> str needs { transport.IO } fails { DialError } {
+    let line: Option<str> = s.read_line_str(16_384, until) ?? fail broke_off()
+    line ?? fail broke_off()
+}
+
+fn read_exactly(mut s: transport.Socket, mut body: std.bytes.Bytes, size: u64, most: u64, until: u64) needs { transport.IO } fails { DialError } {
     if size > most || body.len() + size > most { fail .Refused { status: 0, why: "Its answer was too long." } }
     let left = size
     while left > 0 {
@@ -124,12 +132,12 @@ const TOLD_NS: u64 = 200_000_000
 
 /// Writes what `job.path` answers to `job.to` as it comes. The file appears there once it is whole.
 fn fetch_file(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, url: str, job: Job) -> (u16, str)
-    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs }
+    needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, transport.Native, std.sys.Fs }
 {
     let o = Origin.parse(url) ?? return (0, "This address may not be used.")
-    let s: http.Socket = try {
+    let s: transport.Socket = try {
         let fd = open_tcp(o)?
-        if o.secure { secured(move fd, o, std.sys.Clock.now() + STILL_NS)? } else { try { http.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
+        if o.secure { secured(move fd, o, std.sys.Clock.now() + STILL_NS)? } else { try { transport.Socket.from_fd(move fd)? } catch { _ => fail broke_off() } }
     } catch { e => return (0, e.message()) }
     let said: Result<u16, str> = try {
         let until = std.sys.Clock.now() + STILL_NS
@@ -147,8 +155,8 @@ fn fetch_file(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, url: st
     match said { .Ok(status) => (status, ""), .Err(why) => (0, why) }
 }
 
-fn copy_body(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: http.Socket, head: http.ClientResponse)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { DialError, std.sys.IoError, tls.Error }
+fn copy_body(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: transport.Socket, head: http.ClientResponse)
+    needs { transport.IO, std.sys.Fs } fails { DialError, std.sys.IoError, transport.Error }
 {
     let out = std.sys.AtomicFile.create(job.to, 0o600)?
     let whole = try { pour(hub, slot, job, mut s, head, mut out)?; "" } catch { std.sys.IoError { .. } => "It did not come whole, or could not be written to ${job.to}.", DialError.Refused { why, .. } => why, _ => "The T3 server broke off its answer." }
@@ -156,8 +164,8 @@ fn copy_body(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job
     out.commit()?
 }
 
-fn pour(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: http.Socket, head: http.ClientResponse, mut out: std.sys.AtomicFile)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs } fails { DialError, std.sys.IoError, tls.Error }
+fn pour(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut s: transport.Socket, head: http.ClientResponse, mut out: std.sys.AtomicFile)
+    needs { transport.IO, std.sys.Fs } fails { DialError, std.sys.IoError, transport.Error }
 {
     // EOF alone cannot distinguish a whole file from a broken connection.
     let size = download_size(head)?
@@ -169,7 +177,7 @@ fn pour(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut
         if std.tasks.scope_cancelled() { fail broke_off() }
         let until = std.sys.Clock.now() + STILL_NS
         if chunked && left == 0 {
-            left = chunk_size(next_line(mut s, until)?) ?? fail broke_off()
+            left = chunk_size(response_line(mut s, until)?) ?? fail broke_off()
             if left == 0 {
                 // The last chunk ends with a complete trailer section, even when it is empty.
                 read_trailers(mut s, until)?
@@ -183,7 +191,7 @@ fn pour(hub: std.sync.Shared<std.sync.Mutex<Vec<Hub>>>, slot: u64, job: Job, mut
         out.write_all(buf.view_of())?
         got += n
         left = left.saturating_sub(n)
-        if chunked && left == 0 && next_line(mut s, until)? != "" { fail broke_off() }
+        if chunked && left == 0 && response_line(mut s, until)? != "" { fail broke_off() }
         let now = std.sys.Clock.now()
         if now >= told + TOLD_NS { told = now; came(hub, slot, Came { id: job.id, over: false, got, size: size ?? 0 }) }
     }
@@ -202,9 +210,9 @@ fn download_size(head: http.ClientResponse) -> Option<u64> fails { DialError } {
     .Some(std.num.parse_u64(lengths[0]) ?? fail broke_off())
 }
 
-fn read_trailers(mut s: http.Socket, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { DialError } {
+fn read_trailers(mut s: transport.Socket, until: u64) needs { transport.IO } fails { DialError } {
     for _ in 0..200 {
-        let line = next_line(mut s, until)?
+        let line = response_line(mut s, until)?
         if line == "" { return }
         if !line.contains(":") { fail broke_off() }
     }
@@ -238,7 +246,7 @@ test "chunk sizes allow extensions after a semicolon" {
 }
 
 test "an answer over IPv6 comes back whole, chunked or not" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, transport.Native, std.tasks.Tasks = std.tasks.PoolTasks } {
         provide { http.DnsLookup } { provide { http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } { provide { Fetch.Live } {
             for answer in ["HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello", "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n3\r\nhel\r\n2;a\r\nlo\r\n0\r\n\r\n", "HTTP/1.1 200 OK\r\n\r\nhello"] {
                 let heard = std.sys.Net.listen(std.sys.SocketAddr.parse("[::1]:0")?, std.sys.ListenOptions {})?
