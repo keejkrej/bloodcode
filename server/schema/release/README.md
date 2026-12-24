@@ -48,3 +48,25 @@ older database (exit 76) and leave it alone; so does everything with a newer one
 
 **Going back** to an older T3: stop the server, move `statev2.sqlite`, `statev2.sqlite-wal` and
 `statev2.sqlite-shm` aside, and copy the backup to `statev2.sqlite`. Work done since is not in it.
+`upgrade-homes.mjs` with `T3_BEFORE` does exactly this with the older release.
+
+## What a started server deletes
+
+For someone who switches from 6627, whose own server already does the second and third:
+
+1. The first start changes the shape of the database and deletes none of its content; just before, it
+   writes a complete copy beside it, `userdata/statev2.migration-178.backup.sqlite`.
+2. As soon as it runs, and every hour after, it deletes the records of internal steps (such as "start
+   this turn" or "save a checkpoint") that were finished more than a week ago.
+3. For the first time between one minute and six hours after the start, and then every six hours, it
+   deletes entries of the change log that are more than a day old, and what is left of threads you had
+   already deleted; the messages, answers and tool calls of your other threads are stored apart from
+   that log and stay.
+4. Old tool calls and reasoning (threads left alone for 30 days, delegated ones for 2, and output from
+   before a compaction) go only if you turn on "delete old tool calls", which is off at first, and only
+   while the database uses more than 1 GiB.
+5. To get everything back, stop the server, move `statev2.sqlite`, `statev2.sqlite-wal` and
+   `statev2.sqlite-shm` out of `userdata`, copy the backup to `statev2.sqlite` and start the old T3;
+   what you did since is not in it, and the backup stays until the second upgrade after this one.
+
+Nothing goes that 6701 would keep (`tidy.mjs`). The backups are ours alone: the original makes none.
