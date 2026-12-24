@@ -57,18 +57,32 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   colors from one theme, `themes_io.blood` reads and writes files.
 - Browser panel: `preview.blood` (tabs, addresses, news), `preview_view.blood`, `preview_io.blood`, and
   `native_preview.m` with a `WKWebView` for each tab, laid over the window's own view. Pages get no
-  script handler, http and https only, no camera, microphone or downloads. Cookies are in a store of
+  script handler, http and https only, no camera, microphone or downloads. The page gives way while a
+  menu over it, the palette or a dialog is open, because it lies above everything the window draws. Cookies are in a store of
   our own (macOS 14), and checks keep none.
 - Agents in the browser panel: `App.browse(BrowseAsk { id, thread_id, tab, act })` in `browse.blood`, with
-  the answer in `App.browsed` under the same id. It can list tabs, open, go back, forward and reload,
-  take a snapshot, click, type, press a key, scroll, evaluate and make a picture. It works only in tabs
-  of that thread. A page nobody looks at is woken behind the window for half a minute, and a page gets
+  the answer in `App.browsed` under the same id. It does everything the original's tools name: `BROWSE_CAN`
+  in `serve.blood` is the list. It works only in tabs of that thread. A page nobody looks at is woken behind the window for half a minute, and a page gets
   the keys only from the user's click or from the app, never from a script.
 - `serve.blood` does that work for the server's agents. `client/browse.blood` offers the panel on the
   stream `previewAutomation.connect` and answers each request with `previewAutomation.respond`. These
   two are ours: the original drives its tabs over file descriptors with Chrome's protocol, which WebKit
   lacks. The messages have the shapes of the original's `previewAutomation.ts`. A server that does not
   know the stream, like the original, is left alone.
+- Uploads: `page_file` in `preview_io.blood` follows links first and gives a page only plain files inside
+  the thread's folder, none of T3's own. A file picker that an agent's click opened waits for the agent;
+  only the user's own click shows a panel. What a page asks with `alert`, `confirm` or `prompt` waits for
+  the user when they see the page, and for an agent that worked in it within the last minute.
+- Recordings: `native_preview.m` makes an MP4 (H.264, up to 1920 points, 10 minutes) from the page's own
+  pictures, so macOS asks for nothing. They go to `browser-artifacts` in the state folder, where the
+  server keeps its pictures, and go on while the page is out of sight. The original's `recording` event
+  is not sent: it belongs to the channel on which its server moves the pointer in the desktop's tabs.
+  Here the app moves it and draws it into the recording itself.
+- WebKit drops plain mouse moves while the window is not the active one, so an agent's pointer moves as
+  a drag without a pressed button. The page sees an ordinary move.
+- Files that messages name: `chat/files.blood` finds them, `file.blood` shows them in a dialog or beside the
+  chat (`fileLinkOpenTarget`), `client/file.blood` reads them. "Copy file" puts the file itself on the
+  clipboard, but nothing of T3's own state.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -101,6 +115,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
 | `file:`, `mailto:`, redirects to a file and downloads are refused; the page finds nothing of the app and brings no cookies | Real window, test page |
 | An agent's snapshot, click, typing, keys, scrolling, waiting, script and picture, also in a page nobody sees, without taking the keys from the user | Real window, test page |
+| An agent hovers, chooses in lists, drags (with the page's own drag events or the mouse), gives files, answers what a page asks, sets size and appearance, and records | Real window, test page; the recording was opened and looked at once by hand |
+| A link out of the thread's folder is not uploaded | Real window; tests with paths outside, folders and T3's own files |
+| Files named in messages: dialog or side panel, line, Copy file, a file that is missing or not text | Real window, our server; tests; PNGs |
 | The agents' stream: offer, request, answer, a stream that ends, a server that does not know it | Tests; the real window against the official server, which does not know it |
 | An agent of our server uses the panel through the `preview_*` tools, which leave with the app | `server/src/tools/check/window.mjs`: a stand-in agent, our server, the real window |
 | Dictation: button and Cmd+Shift+D, level and time, words as they come, Enter keeps, Escape drops | Real window with a generated tone and a scripted recogniser; tests |
@@ -117,7 +134,9 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
 - Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
   microphone), real speech, a denied permission, a missing dictation language, and how reading sounds.
 - The browser panel on a screen: how the page sits in its place, the menu and palette over it, dialogs
-  of a page, trackpad gestures, and cookies after a restart. Dev servers found by a real server.
+  of a page as the user sees them, trackpad gestures, and cookies after a restart. The inspector: a check only
+  asks WebKit whether there is one, and tests cover when it is closed.
+- "Record page" and the menu's sizes by hand; checks go through the agent's side of the same code. Dev servers found by a real server.
 
 ## Missing compared with the original
 
@@ -132,11 +151,12 @@ Without `--t3` the app runs the `t3` beside itself, which is where the bundle pu
   original copies a web link.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
-- Agents in the browser: not offered are hover, drag, select, uploads, dialogs, resizing, color scheme
-  and recordings. Keys are sent as events of the page, so what only the system's
+- Agents in the browser: only the left button. Sign-in questions of a server (HTTP authentication) cannot
+  be answered. Recordings show the pointer but no pressed keys. Uploads, recordings, "Copy file" and Finder
+  need the server on this Mac. Keys are sent as events of the page, so what only the system's
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
-- Browser: not there: find on the page, the device toolbar, picking elements and notes for the agent, recordings, picture in picture,
-  profiles, `prompt()` dialogs, downloads, and tabs after a restart.
+- Browser: not there: find on the page, the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
+  profiles, downloads, and tabs after a restart.
 - Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
   voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
