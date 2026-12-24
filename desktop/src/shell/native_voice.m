@@ -4,6 +4,8 @@
 // a made-up microphone and recogniser instead, and speech goes into memory, never to a loudspeaker.
 #import <AVFoundation/AVFoundation.h>
 #import <AppKit/AppKit.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <NaturalLanguage/NaturalLanguage.h>
 #import <Speech/Speech.h>
 #include <math.h>
@@ -55,6 +57,7 @@ typedef void (^T3Heard)(NSString *text, bool closed, bool last, NSString *fault)
 @end
 
 @interface T3SystemEars : NSObject <T3Ears>
+@property(nonatomic, copy) NSArray<NSString *> *terms;
 @property(nonatomic, strong) SFSpeechRecognizer *recogniser;
 @property(nonatomic, strong) SFSpeechAudioBufferRecognitionRequest *request;
 @property(nonatomic, strong) SFSpeechRecognitionTask *task;
@@ -89,6 +92,7 @@ typedef void (^T3Heard)(NSString *text, bool closed, bool last, NSString *fault)
     self.request.shouldReportPartialResults = YES;
     self.request.addsPunctuation = YES;
     self.request.taskHint = SFSpeechRecognitionTaskHintDictation;
+    self.request.contextualStrings = self.terms ?: @[];
     self.task = [self.recogniser recognitionTaskWithRequest:self.request resultHandler:^(SFSpeechRecognitionResult *got, NSError *e) {
         if (got) heard(got.bestTranscription.formattedString, got.speechRecognitionMetadata != nil, got.final, nil);
         // 1110: there was no speech in it. 203 and 216: ended with nothing more to say.
@@ -101,7 +105,17 @@ typedef void (^T3Heard)(NSString *text, bool closed, bool last, NSString *fault)
 - (void)drop { [self.task cancel]; }
 @end
 
+// The system's number for the microphone with this id, or 0.
+static AudioDeviceID device_of(NSString *uid) {
+    AudioObjectPropertyAddress at = { kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    CFStringRef want = (__bridge CFStringRef)uid;
+    AudioDeviceID id = kAudioObjectUnknown;
+    UInt32 size = sizeof id;
+    return AudioObjectGetPropertyData(kAudioObjectSystemObject, &at, sizeof want, &want, &size, &id) == noErr ? id : kAudioObjectUnknown;
+}
+
 @interface T3SystemMicrophone : NSObject <T3Microphone>
+@property(nonatomic, copy) NSString *uid;
 @property(nonatomic, strong) AVAudioEngine *engine;
 @property(nonatomic, strong) id watch;
 @end
@@ -111,6 +125,9 @@ typedef void (^T3Heard)(NSString *text, bool closed, bool last, NSString *fault)
     if (t3_shell_is_quiet()) return @"no-mic";
     self.engine = [[AVAudioEngine alloc] init];
     AVAudioInputNode *in = self.engine.inputNode;
+    // One that is gone meanwhile leaves the system's default.
+    AudioDeviceID chosen = self.uid.length ? device_of(self.uid) : kAudioObjectUnknown;
+    if (chosen != kAudioObjectUnknown && in.audioUnit) AudioUnitSetProperty(in.audioUnit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &chosen, sizeof chosen);
     AVAudioFormat *format = [in outputFormatForBus:0];
     if (!in || format.sampleRate == 0.0 || format.channelCount == 0) return @"no-mic";
     [in installTapOnBus:0 bufferSize:(AVAudioFrameCount)(format.sampleRate / 12.0) format:format block:^(AVAudioPCMBuffer *sound, AVAudioTime *at) { (void)at; sink(sound); }];
@@ -247,7 +264,7 @@ void t3_shell_voice_finish(uint32_t keep) {
     }
 }
 
-void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) {
+void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len, const uint8_t *mic, uint64_t mic_len, const uint8_t *terms, uint64_t terms_len) {
     @autoreleasepool {
         t3_shell_voice_finish(0);
         T3Recording *r = [[T3Recording alloc] init];
@@ -262,9 +279,13 @@ void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) 
         // The system ends a program that asks for these without saying why.
         NSDictionary *info = NSBundle.mainBundle.infoDictionary;
         if (!info[@"NSSpeechRecognitionUsageDescription"] || !info[@"NSMicrophoneUsageDescription"]) { [r fail:@"not-bundled"]; return; }
-        r.ears = [T3SystemEars forLanguage:string(language, len)];
-        if (!r.ears) { [r fail:@"not-here"]; return; }
-        r.microphone = [[T3SystemMicrophone alloc] init];
+        T3SystemEars *ears = [T3SystemEars forLanguage:string(language, len)];
+        if (!ears) { [r fail:@"not-here"]; return; }
+        ears.terms = [string(terms, terms_len) componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet];
+        r.ears = ears;
+        T3SystemMicrophone *from = [[T3SystemMicrophone alloc] init];
+        from.uid = string(mic, mic_len);
+        r.microphone = from;
         [SFSpeechRecognizer requestAuthorization:^(SFSpeechRecognizerAuthorizationStatus may) {
             dispatch_async(dispatch_get_main_queue(), ^{
                 if (r.over) return;
@@ -315,7 +336,7 @@ void t3_shell_voice_hush(void) {
     @autoreleasepool { T3Reader *was = g_reader; g_reader = nil; [was.voice stopSpeakingAtBoundary:AVSpeechBoundaryImmediate]; }
 }
 
-void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, uint32_t speed) {
+void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, const uint8_t *voice, uint64_t voice_len, uint32_t speed) {
     @autoreleasepool {
         t3_shell_voice_hush();
         T3Reader *r = [[T3Reader alloc] init];
@@ -325,7 +346,8 @@ void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const
         g_reader = r;
         NSString *words = string(text, len);
         AVSpeechUtterance *u = [AVSpeechUtterance speechUtteranceWithString:words];
-        u.voice = voice_for(words, string(language, language_len));
+        NSString *named = string(voice, voice_len);
+        u.voice = (named.length ? [AVSpeechSynthesisVoice voiceWithIdentifier:named] : nil) ?: voice_for(words, string(language, language_len));
         // The system's scale is steep above its usual rate, so faster speech is eased as in the original.
         float by = (float)speed / 100.0f;
         u.rate = AVSpeechUtteranceDefaultSpeechRate * (by > 1.0f ? 1.0f + (by - 1.0f) / 3.0f : by);
@@ -350,4 +372,34 @@ uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap) {
         memcpy(out, next.bytes, next.length);
         return next.length;
     }
+}
+
+// The microphones (0) or the voices (1), a line each: its id, a tab, its name.
+uint64_t t3_shell_voice_list(uint32_t what, uint8_t *out, uint64_t cap) {
+    @autoreleasepool {
+        NSMutableString *all = [NSMutableString string];
+        if (what == 0 && t3_shell_is_quiet()) {
+            [all appendString:@"check-1\tDesk microphone\ncheck-2\tHeadset\n"];
+        } else if (what == 0) {
+            // Their names are no secret; listening is what needs the user's permission.
+            AVCaptureDeviceDiscoverySession *found = [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:@[ AVCaptureDeviceTypeMicrophone, AVCaptureDeviceTypeExternal ] mediaType:AVMediaTypeAudio position:AVCaptureDevicePositionUnspecified];
+            for (AVCaptureDevice *d in found.devices) [all appendFormat:@"%@\t%@\n", d.uniqueID, d.localizedName];
+        } else {
+            NSArray *voices = [AVSpeechSynthesisVoice.speechVoices sortedArrayUsingComparator:^(AVSpeechSynthesisVoice *a, AVSpeechSynthesisVoice *b) { return [a.name localizedStandardCompare:b.name]; }];
+            // The voices of the user's languages; there are hundreds of others.
+            for (AVSpeechSynthesisVoice *v in voices) for (NSString *mine in NSLocale.preferredLanguages) {
+                if (![[v.language componentsSeparatedByString:@"-"].firstObject isEqualToString:[mine componentsSeparatedByString:@"-"].firstObject]) continue;
+                [all appendFormat:@"%@\t%@ (%@)\n", v.identifier, v.name, v.language];
+                break;
+            }
+        }
+        NSData *text = [all dataUsingEncoding:NSUTF8StringEncoding];
+        if (text.length > cap) return 0;
+        memcpy(out, text.bytes, text.length);
+        return text.length;
+    }
+}
+
+int32_t t3_shell_keys_down(void) {
+    return (NSEvent.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagShift | NSEventModifierFlagOption | NSEventModifierFlagControl)) != 0;
 }

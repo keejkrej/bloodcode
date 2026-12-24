@@ -3,6 +3,7 @@ void t3_shell_install(uint64_t host) { (void)host; }
 void t3_shell_strip_clear(float height) { (void)height; }
 void t3_shell_strip_add(float x0, float x1) { (void)x0; (void)x1; }
 int32_t t3_shell_system_dark(void) { return 1; }
+uint64_t t3_shell_font_names(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
 int32_t t3_shell_day24(void) { return 0; }
 void t3_shell_chime(void) {}
 float t3_shell_screen_height(void) { return 0.0f; }
@@ -43,8 +44,20 @@ int32_t t3_shell_preview_film_end(uint64_t tab, uint64_t ask) { (void)tab; (void
 int32_t t3_shell_preview_shot(uint64_t tab, uint64_t ask, const uint8_t *path, uint64_t len) { (void)tab; (void)ask; (void)path; (void)len; return 0; }
 int32_t t3_shell_preview_press(uint64_t tab, float x, float y, uint32_t times) { (void)times; (void)tab; (void)x; (void)y; return 0; }
 int32_t t3_shell_voice_can(void) { return 0; }
-void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len) { (void)ask; (void)language; (void)len; }
+void t3_shell_voice_listen(uint64_t ask, const uint8_t *language, uint64_t len, const uint8_t *mic, uint64_t mic_len, const uint8_t *terms, uint64_t terms_len) { (void)ask; (void)language; (void)len; (void)mic; (void)mic_len; (void)terms; (void)terms_len; }
+uint64_t t3_shell_voice_list(uint32_t what, uint8_t *out, uint64_t cap) { (void)what; (void)out; (void)cap; return 0; }
+int32_t t3_shell_keys_down(void) { return 0; }
 void t3_shell_voice_finish(uint32_t keep) { (void)keep; }
-void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, uint32_t speed) { (void)ask; (void)text; (void)len; (void)language; (void)language_len; (void)speed; }
+void t3_shell_voice_speak(uint64_t ask, const uint8_t *text, uint64_t len, const uint8_t *language, uint64_t language_len, const uint8_t *voice, uint64_t voice_len, uint32_t speed) { (void)voice; (void)voice_len; (void)ask; (void)text; (void)len; (void)language; (void)language_len; (void)speed; }
 void t3_shell_voice_hush(void) {}
 uint64_t t3_shell_voice_take(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
+
+int32_t t3_shell_snap_can(void) { return 0; }
+uint32_t t3_shell_snap_access(void) { return 0; }
+void t3_shell_snap_ask(uint32_t reader) { (void)reader; }
+int32_t t3_shell_snap_watch(uint32_t kind, uint32_t which, const uint8_t *key, uint64_t len) { (void)kind; (void)which; (void)key; (void)len; return 0; }
+int32_t t3_shell_snap_free(uint32_t mods, const uint8_t *key, uint64_t len) { (void)mods; (void)key; (void)len; return 0; }
+int32_t t3_shell_snap_held(void) { return 0; }
+void t3_shell_snap_play(uint32_t click) { (void)click; }
+void t3_shell_snap_shoot(uint32_t how) { (void)how; }
+uint64_t t3_shell_snap_take(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }
