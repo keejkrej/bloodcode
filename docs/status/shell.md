@@ -246,7 +246,7 @@ be opened without signing in. The account connects other machines and lists thos
 - "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
 - The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
-  Device in the right panel; no tooltips; threads without a project; the blur behind dialogs.
+  Device in the right panel; the blur behind dialogs.
 - Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
 - Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
   open the linked items. The running task is the first open one of the plan, because the plan does not say.
