@@ -21,7 +21,7 @@ static OSStatus trouble, unwritten;
 static NSString *text(const uint8_t *at, uint64_t len) { return [[NSString alloc] initWithBytes:at length:len encoding:NSUTF8StringEncoding]; }
 
 static NSMutableDictionary *item(NSString *store) {
-    return [@{ (id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"T3 Code machine sessions", (id)kSecAttrAccount : store } mutableCopy];
+    return [@{ (id)kSecClass : (id)kSecClassGenericPassword, (id)kSecAttrService : @"Bloodcode machine sessions", (id)kSecAttrAccount : store } mutableCopy];
 }
 
 static OSStatus open_store(NSString *store, bool ask_again) {
@@ -61,7 +61,7 @@ static OSStatus keep(NSMutableDictionary *next) {
     OSStatus st = SecItemUpdate((__bridge CFDictionaryRef)q, (__bridge CFDictionaryRef)value);
     if (st == errSecItemNotFound) {
         [q addEntriesFromDictionary:value];
-        q[(id)kSecAttrLabel] = @"T3 Code machine sessions";
+        q[(id)kSecAttrLabel] = @"Bloodcode machine sessions";
         st = SecItemAdd((__bridge CFDictionaryRef)q, NULL);
     }
     if (st == errSecSuccess) held = next;

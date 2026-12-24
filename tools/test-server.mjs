@@ -81,13 +81,13 @@ export const WINDOWS_NEEDS = ["SystemRoot", "SystemDrive", "windir", "ComSpec", 
  * What a server gets from this shell. The rest stays out: an agent that inherits the address of a
  * terminal multiplexer or of another agent's session can reach it.
  */
-const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_CLIENT_DIR",
-  ...(windows ? WINDOWS_NEEDS : []), ...(windows ? ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "T3CODE_TERMINAL_SHELL"] : [])];
+const passed = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TERM", "TMPDIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "T3CODE_CLIENT_DIR", "BLOODCODE_CLIENT_DIR",
+  ...(windows ? WINDOWS_NEEDS : []), ...(windows ? ["USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "T3CODE_TERMINAL_SHELL", "BLOODCODE_TERMINAL_SHELL"] : [])];
 const environment = (home) => ({
   ...Object.fromEntries(passed.filter((name) => process.env[name]).map((name) => [name, process.env[name]])),
   DO_NOT_TRACK: "1",
   T3CODE_TELEMETRY_ENABLED: "false",
-  T3CODE_HOME: home,
+  T3CODE_HOME: home, BLOODCODE_HOME: home,
 });
 
 export const powershell = windows ? path.join(process.env.SystemRoot ?? "C:\\Windows", "System32/WindowsPowerShell/v1.0/powershell.exe") : "";

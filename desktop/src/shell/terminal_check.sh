@@ -5,8 +5,8 @@
 [ -n "${T3_STRICT:-}" ] || exec sh "$(dirname "$0")/strict.sh" "$0" "$@"
 set -eu
 APP=$1; T3=$2; PORT=$3; mkdir -p "$4"; OUT=$(cd "$4" && pwd)
-HOME_DIR=${T3CODE_HOME:?source tools/dev-env.sh first}-terminal
-case "$HOME_DIR" in "$HOME/.t3"*|*/.t3-terminal|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
+HOME_DIR=${BLOODCODE_HOME:?source tools/dev-env.sh first}-terminal
+case "$HOME_DIR" in "$HOME/.t3"*|"$HOME/.bloodcode"*|*/.t3-terminal|*/.t3/*) echo "refusing the live home" >&2; exit 1;; esac
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "port $PORT is busy" >&2; exit 1; fi
 rm -rf "$HOME_DIR"; mkdir -p "$HOME_DIR"
 PROJECT=$(mktemp -d "${TMPDIR:-/tmp}/t3-term.XXXXXX")

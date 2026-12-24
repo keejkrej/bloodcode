@@ -9,7 +9,7 @@
 set -eu
 T3=$(cd "$(dirname "$1")" && pwd)/$(basename "$1"); PORT=$2; mkdir -p "$3"; OUT=$(cd "$3" && pwd)
 CLIENT=$(cd "${4:-$(dirname "$T3")/client}" && pwd)
-: "${T3CODE_HOME:?source tools/dev-env.sh first}"
+: "${BLOODCODE_HOME:?source tools/dev-env.sh first}"
 if lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1; then echo "port $PORT is busy" >&2; exit 1; fi
 ROOT=$(cd "$(mktemp -d "${TMPDIR:-/tmp}/t3-web-check.XXXXXX")" && pwd -P)
 # A home for each run, so that several can run side by side.

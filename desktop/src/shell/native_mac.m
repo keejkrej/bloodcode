@@ -204,7 +204,7 @@ void t3_shell_install(uint64_t host) {
         take_drops();
         NSMenu *bar = NSApp.mainMenu;
         NSMenu *app = bar.itemArray.firstObject.submenu;
-        add(app, 0, @"About T3 Code", 7010, @"");
+        add(app, 0, @"About Bloodcode (unofficial)", 7010, @"");
         [app insertItem:[NSMenuItem separatorItem] atIndex:1];
         add(app, 2, @"Settings…", 7001, @",");
         [app insertItem:[NSMenuItem separatorItem] atIndex:3];
