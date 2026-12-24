@@ -34,7 +34,7 @@ uses `google-chrome` or what `CHROME` names. `t3` serves the `client/` beside it
 
 All of this is in `web/check.sh`, on a real server with a stand-in for `claude`. Forks, side chats and agents
 are in `web/steps_family.mjs` and `web/steps_agents.mjs`, see [forks-and-agents.md](forks-and-agents.md), pull
-requests in `web/steps_pulls.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks in
+requests in `web/steps_pulls.mjs` and `steps_pull_writes.mjs`, see [pull-requests.md](pull-requests.md), and scheduled tasks in
 `web/steps_tasks.mjs`, see [scheduled-tasks.md](scheduled-tasks.md). Each run has a home of its own, so all of
 them can run at once on different ports. Steps may export `prepare({ root, home, agent })`,
 which gives the server its folder, environment and settings, and
