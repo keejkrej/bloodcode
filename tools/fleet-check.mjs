@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT add|tls|keychain|providers|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT home|add|tls|keychain|providers|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -62,6 +62,18 @@ function peer(name, binary, port, label, env = {}) {
 
 const local = homeOf("local");
 const parts = {
+  /** A relative app home must not be resolved twice when the backend changes directory. */
+  async home() {
+    const r = await drive(path.relative(root, local), base, ["count:1", "is:online", "error-free"]).done;
+    show(r);
+    check("desktop and backend share one absolute home", r.code === 0 &&
+      fs.existsSync(path.join(local, "userdata/statev2.sqlite")) && !fs.existsSync(path.join(local, path.basename(local))));
+    const other = path.join(root, ".t3");
+    fs.mkdirSync(other);
+    const unsafe = await drive("local/../.t3", base, ["is:online"]).done;
+    check("ambiguous app homes are rejected before the server starts", unsafe.code !== 0 &&
+      unsafe.lines.some((line) => line === "no client") && fs.readdirSync(other).length === 0);
+  },
   /** A remote machine has a missing CLI and a signed-out CLI. Only its scan changes. */
   async providers() {
     const box = machine("providers", ours, base + 1);
