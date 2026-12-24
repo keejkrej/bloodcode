@@ -46,6 +46,7 @@ against the other side's assumptions.
 8. Nothing a person at this machine would notice: no visible windows, sound, microphone, macOS
    permission prompts, notifications, or changes to login items. Never run `launchctl` or write to
    `~/Library/LaunchAgents`. What needs one of these stays untested, and your report says so.
+   Simulators and emulators are fine for M1, run through T3 Code's device tools.
 9. Schedules, delegated work and agent tools start real work. Run them only on fresh homes with a
    stand-in provider; stop the server afterwards. The rules on real providers (4 and 6) still hold.
 
@@ -63,6 +64,7 @@ the smallest additive change and list it in your report.
 | F1 client | `desktop/src/client`, `desktop/src/model` |
 | F2 shell | `desktop/src/{main.blood,shell}`, `desktop/bundle` |
 | F3 chat | `desktop/src/chat`, `web` |
+| M1 mobile | `mobile`: the iPhone and Android apps |
 
 Namespaces follow folders: `t3.orch`, `t3desktop.chat`.
 
