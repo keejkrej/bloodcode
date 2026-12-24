@@ -4,7 +4,8 @@ State on 2026-12-24. The server is developed on macOS (arm64).
 
 | Target | State |
 | --- | --- |
-| Linux x64, Linux arm64 | Builds from a Mac. **Never run**: no Linux machine was available. |
+| Linux arm64 | Builds from a Mac and on Linux. Run on 2026-12-24 on Ubuntu 24.04 (kernel 7.0, 4 KB pages): all tests and `check.sh` pass. Not tried: real systemd, real providers, 64 KB pages. |
+| Linux x64 | Builds from a Mac. First run in progress. |
 | Windows x64 | Does not build yet. |
 
 ## Build for Linux
