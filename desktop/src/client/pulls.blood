@@ -1,0 +1,558 @@
+/// Pull requests: the ones a thread is linked to, the one that is being read, what a new one
+/// would hold, and making it. The rules for what can be made are the original's
+/// `GitActionsControl.logic`.
+///
+/// Making one writes to a real host, so it is sent once, only for what the user saw, and never
+/// again by itself: not after a lost socket and not after a refusal. No I/O.
+namespace t3desktop.client
+
+/// A larger patch is cut there, and the panel says so.
+const PATCH_MAX: u64 = 4_194_304
+const NOTES_MAX: u64 = 300
+
+/// The folder that is being watched.
+struct RepoState {
+    cwd: str = ""
+    local: bool = false
+    remote: bool = false
+    error: str = ""
+    branch: str = ""
+    repo: bool = false
+    origin: bool = false
+    main: bool = false
+    dirty: bool = false
+    files: u64 = 0
+    added: u64 = 0
+    removed: u64 = 0
+    ahead: u64 = 0
+    behind: u64 = 0
+    /// Commits the main branch does not have.
+    fresh: u64 = 0
+    /// The number of the branch's open pull request.
+    open_pull: u64 = 0
+}
+
+pub struct PullDesk {
+    can: bool = false
+    can_link: bool = false
+    can_watch: bool = false
+    /// The thread whose panel shows.
+    looks: str = ""
+    repo: RepoState = RepoState {}
+    /// The thread the open page belongs to, and the link it was read for.
+    of: str = ""
+    page: Option<t3desktop.model.PullPage> = .None
+    seen: Option<t3desktop.model.Pull> = .None
+    asked: bool = false
+    cursor: str = ""
+    work: t3desktop.model.GitWork = .None
+    work_id: str = ""
+    work_thread: str = ""
+}
+
+fn PullDesk.read_caps(mut d: PullDesk, caps: std.json.Cursor) fails { std.json.Bad } {
+    d.can = caps.bool_or("threadPullRequests", false)? && caps.bool_or("pullRequests", false)?
+    d.can_link = d.can && caps.bool_or("threadPullRequestLinking", false)?
+    d.can_watch = d.can && caps.bool_or("threadPullRequestWatch", false)?
+}
+
+// ---- reading
+
+/// A count from the server; a negative or huge one is as good as none.
+fn count(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let v = c.opt_field(key)? ?? return 0
+    if !(v.kind()? is .Number) { return 0 }
+    let n = (try v.as_i64()).ok() ?? 0
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+fn sub(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    let v = c.opt_field(key)? ?? return .None
+    if v.kind()? is .Object { .Some(v) } else { .None }
+}
+
+/// The JSON of each item of a list.
+fn items_of(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let out: Vec<str> = []
+    let v = c.opt_field(key)? ?? return out
+    if !(v.kind()? is .Array) { return out }
+    let all = v
+    while all.next_elem()? is .Some(e) { out.push(raw_text(e)?) }
+    out
+}
+
+fn login(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } { if sub(c, key)? is .Some(a) { word(a, "login")? } else { "" } }
+
+/// `https://HOST/OWNER/NAME/pull/12` and what other hosts call it.
+pub fn parse_pull_url(url: str) -> Option<t3desktop.model.Pull> {
+    let rest = url.trim()
+    if rest.starts_with("https://") { rest = rest[8..].clone() } else if rest.starts_with("http://") { rest = rest[7..].clone() } else { return .None }
+    for stop in ["?", "#"] { rest = rest.split(stop)[0].clone() }
+    let parts: Vec<str> = []
+    for p in rest.split("/") { if p.len() > 0 { parts.push(p.clone()) } }
+    let at = parts.find_index(|p| p is "pull" | "pulls" | "merge_requests" | "pull-requests") ?? return .None
+    if at < 3 || at + 1 >= parts.len() { return .None }
+    let number = std.num.parse_u64(parts[at + 1]) ?? return .None
+    if number == 0 { return .None }
+    let names: Vec<str> = []
+    for i in 1..at { if parts[i] != "-" { names.push(parts[i].clone()) } }
+    if names.len() < 2 { return .None }
+    let host = std.text.lower(parts[0])
+    if host.contains("@") || host.contains(" ") { return .None }
+    .Some(t3desktop.model.Pull { host, repository: std.text.join(names, "/"), number, url: url.trim(), source: "manual" })
+}
+
+fn pull_state(name: str, draft: bool) -> t3desktop.model.PullState { match name { "merged" => .Merged, "closed" => .Closed, _ => if draft { .Draft } else { .Open } } }
+fn verdict_of(name: str) -> t3desktop.model.Verdict { match name { "passing" | "success" => .Passed, "failing" | "failure" => .Failed, "pending" => .Pending, "action-required" => .Held, _ => .Quiet } }
+fn review_of(name: str) -> t3desktop.model.Review { match std.text.lower(name) { "approved" => .Approved, "changes-requested" | "changes_requested" => .Changes, "review-required" => .Needed, _ => .Unknown } }
+
+/// What a snapshot and a detail both say.
+fn fill_pull(mut p: t3desktop.model.Pull, c: std.json.Cursor) fails { std.json.Bad } {
+    p.title = word(c, "title")?
+    p.state = pull_state(word(c, "state")?, c.bool_or("isDraft", false)?)
+    p.head = word(c, "headBranch")?
+    p.base = word(c, "baseBranch")?
+    p.author = login(c, "author")?
+    p.review = review_of(word(c, "reviewDecision")?)
+    p.conflicts = word(c, "mergeability")? == "conflicting"
+    p.added = count(c, "additions")?
+    p.removed = count(c, "deletions")?
+    p.files = count(c, "changedFiles")?
+    p.updated_ms = millis(word(c, "updatedAt")?)
+}
+
+fn Shell.read_pulls(mut s: Shell, c: std.json.Cursor) fails { std.json.Bad } {
+    s.pulls = []
+    if !(c.kind()? is .Array) { return }
+    let all = c
+    while all.next_elem()? is .Some(e) {
+        let p = t3desktop.model.Pull { host: word(e, "host")?, repository: word(e, "repository")?, number: count(e, "number")?, url: word(e, "url")?, source: word(e, "source")?, watched: sub(e, "watch")? is .Some(_) }
+        if p.source == "stack-dismissed" || p.number == 0 { continue }
+        if sub(e, "snapshot")? is .Some(now) {
+            fill_pull(mut p, now)?
+            p.checks = verdict_of(word(now, "checksState")?)
+        }
+        s.pulls.push(move p)
+    }
+}
+
+/// `branchPullRequest` says only which one it is.
+fn short_pull(c: std.json.Cursor) -> Option<t3desktop.model.Pull> fails { std.json.Bad } {
+    if !(c.kind()? is .Object) { return .None }
+    let p = parse_pull_url(word(c, "url")?) ?? return .None
+    p.source = "branch"
+    .Some(p)
+}
+
+fn Shell.all_pulls(s: Shell) -> Vec<t3desktop.model.Pull> {
+    if s.pulls.len() == 0 { if s.own_pull is .Some(p) { return [p.clone()] } }
+    s.pulls.clone()
+}
+
+/// How all of them stand together.
+fn sum_of(checks: Vec<t3desktop.model.PullCheck>) -> t3desktop.model.Verdict {
+    let out: t3desktop.model.Verdict = .Quiet
+    for c in checks {
+        match c.verdict {
+            .Failed => return .Failed
+            .Pending | .Held => out = .Pending
+            .Passed => { if out is .Quiet { out = .Passed } }
+            .Quiet => ()
+        }
+    }
+    out
+}
+
+fn read_page(mut p: t3desktop.model.PullPage, value: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(value))
+    fill_pull(mut p.pull, c)?
+    let url = word(c, "url")?
+    if url.len() > 0 { p.pull.url = url }
+    p.body = word(c, "body")?
+    p.reviewers = []
+    for r_json in items_of(c, "reviewers")? { let r = std.json.Cursor.new(std.bytes.of_str(r_json)); p.reviewers.push(word(r, "login")?) }
+    p.labels = []
+    for l_json in items_of(c, "labels")? { let l = std.json.Cursor.new(std.bytes.of_str(l_json)); p.labels.push(word(l, "name")?) }
+    p.checks = []
+    for k_json in items_of(c, "checks")? {
+        let k = std.json.Cursor.new(std.bytes.of_str(k_json))
+        p.checks.push(t3desktop.model.PullCheck { name: word(k, "name")?, verdict: verdict_of(word(k, "status")?), note: word(k, "description")?, url: word(k, "url")?, required: k.bool_or("required", false)? })
+    }
+    // What needs a look comes first.
+    p.checks.sort_by { a, b => if rank(a.verdict) < rank(b.verdict) { .Less } else if rank(a.verdict) > rank(b.verdict) { .Greater } else { .Equal } }
+    p.pull.checks = sum_of(p.checks)
+    p.known = true
+}
+
+fn rank(v: t3desktop.model.Verdict) -> u64 { match v { .Failed => 0, .Held => 1, .Pending => 2, .Passed => 3, .Quiet => 4 } }
+
+fn read_note(c: std.json.Cursor) -> t3desktop.model.PullNote fails { std.json.Bad } {
+    t3desktop.model.PullNote { id: word(c, "id")?, who: login(c, "author")?, at_ms: millis(word(c, "createdAt")?), text: word(c, "body")?, review: review_of(word(c, "reviewState")?), path: word(c, "path")? }
+}
+
+fn read_talk(mut p: t3desktop.model.PullPage, value: str) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(value))
+    // Each entry is a remark with its answers, so that they stay together.
+    let talks: Vec<Vec<t3desktop.model.PullNote>> = []
+    for e_json in items_of(c, "comments")? {
+        let e = std.json.Cursor.new(std.bytes.of_str(e_json))
+        // The host lists remarks on lines here too; they come with their conversations below.
+        if word(e, "kind")? == "review-comment" { continue }
+        let n = read_note(e)?
+        if n.text.trim().len() == 0 && n.review is .Unknown { continue }
+        talks.push([n])
+    }
+    p.cut = c.bool_or("commentsTruncated", false)? || c.bool_or("reviewThreadsTruncated", false)?
+    for key in ["reviewThreads", "overviewThreads"] {
+        for t_json in items_of(c, key)? {
+            let t = std.json.Cursor.new(std.bytes.of_str(t_json))
+            let one: Vec<t3desktop.model.PullNote> = []
+            let path = word(t, "path")?
+            let line = count(t, "line")?
+            let resolved = t.bool_or("isResolved", false)?
+            let outdated = t.bool_or("isOutdated", false)?
+            for e_json in items_of(t, "comments")? {
+                let e = std.json.Cursor.new(std.bytes.of_str(e_json))
+                let n = read_note(e)?
+                n.path = path.clone()
+                n.line = line
+                n.resolved = resolved
+                n.outdated = outdated
+                n.reply = one.len() > 0
+                one.push(n)
+            }
+            if one.len() > 0 { talks.push(move one) }
+        }
+    }
+    talks.sort_by { a, b => if a[0].at_ms < b[0].at_ms { .Less } else if a[0].at_ms > b[0].at_ms { .Greater } else { .Equal } }
+    p.notes = []
+    for t in talks { for n in t { p.notes.push(n.clone()) } }
+    if p.notes.len() > NOTES_MAX {
+        // The newest matter most.
+        p.notes = p.notes[p.notes.len() - NOTES_MAX..].to_vec()
+        p.cut = true
+    }
+    p.commits = []
+    for e_json in items_of(c, "commits")? { let e = std.json.Cursor.new(std.bytes.of_str(e_json)); p.commits.push(t3desktop.model.PullCommit { id: word(e, "oid")?, title: word(e, "messageHeadline")?, at_ms: millis(word(e, "committedDate")?) }) }
+}
+
+// ---- the page that is open
+
+fn PullDesk.is_open(d: PullDesk, key: str) -> bool { if d.page is .Some(p) { p.pull.key() == key } else { false } }
+
+fn PullDesk.came(mut d: PullDesk, key: str, value: str) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    p.busy = false
+    p.error = ""
+    let whole = p.clone()
+    d.page = .Some(if (try read_page(mut p, value)).is_err() { whole.error = "The pull request could not be read."; whole } else { p })
+}
+
+fn PullDesk.talk_came(mut d: PullDesk, key: str, value: str) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    p.talk_busy = false
+    p.talk_error = ""
+    let whole = p.clone()
+    d.page = .Some(if (try read_talk(mut p, value)).is_err() { whole.talk_error = "The conversation could not be read."; whole } else { p })
+}
+
+fn PullDesk.no_answer(mut d: PullDesk, key: str, why: str, talk: bool) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    if talk { p.talk_busy = false; p.talk_error = why.clone() } else { p.busy = false; p.error = why.clone() }
+    d.page = .Some(p)
+}
+
+fn PullDesk.files_came(mut d: PullDesk, key: str, value: str) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    let was = p.patch.clone()
+    let bad = try {
+        let c = std.json.Cursor.new(std.bytes.of_str(value))
+        let part = c.field("patch")?.as_str()?
+        d.cursor = word(c, "nextCursor")?
+        if p.patch.len() > 0 && part.len() > 0 && !p.patch.ends_with("\n") { p.patch.push("\n") }
+        p.patch.push(part)
+        false
+    } catch { std.json.Bad { .. } => true }
+    p.patch_busy = false
+    p.patch_error = if bad { "The changes could not be read." } else { "" }
+    if bad { p.patch = was }
+    if p.patch.len() > PATCH_MAX { d.cursor = ""; p.patch_error = "These changes are too many to show here. The rest is on the host's page." }
+    p.patch_more = d.cursor.len() > 0
+    d.page = .Some(p)
+}
+
+fn PullDesk.no_files(mut d: PullDesk, key: str, why: str) {
+    if !d.is_open(key) { return }
+    let p = std.mem.replace(mut d.page, .None) ?? return
+    p.patch_busy = false
+    p.patch_error = why.clone()
+    p.patch_more = d.cursor.len() > 0
+    d.page = .Some(p)
+}
+
+// ---- the folder
+
+/// `VcsStatusStreamEvent`s. A part that is missing keeps what was known.
+fn PullDesk.repo_values(mut d: PullDesk, cwd: str, values: str) {
+    if d.repo.cwd != cwd { return }
+    let r = d.repo.clone()
+    let ok = try {
+        let items = std.json.Cursor.new(std.bytes.of_str(values))
+        while items.next_elem()? is .Some(e) {
+            if sub(e, "local")? is .Some(l) {
+                r.local = true
+                r.repo = l.bool_or("isRepo", false)?
+                r.origin = l.bool_or("hasPrimaryRemote", false)?
+                r.main = l.bool_or("isDefaultRef", false)?
+                r.branch = word(l, "refName")?
+                r.dirty = l.bool_or("hasWorkingTreeChanges", false)?
+                if sub(l, "workingTree")? is .Some(w) {
+                    r.files = items_of(w, "files")?.len()
+                    if count(w, "fileCount")? > r.files { r.files = count(w, "fileCount")? }
+                    r.added = count(w, "insertions")?
+                    r.removed = count(w, "deletions")?
+                }
+            }
+            if sub(e, "remote")? is .Some(m) {
+                r.remote = true
+                r.ahead = count(m, "aheadCount")?
+                r.behind = count(m, "behindCount")?
+                r.fresh = if has(m, "aheadOfDefaultCount")? { count(m, "aheadOfDefaultCount")? } else { r.ahead }
+                r.open_pull = 0
+                if sub(m, "pr")? is .Some(pr) { if word(pr, "state")? == "open" { r.open_pull = count(pr, "number")? } }
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+    if ok { r.error = ""; d.repo = r } else { d.repo.error = "The state of the repository could not be read." }
+}
+
+fn PullDesk.repo_ended(mut d: PullDesk, cwd: str, why: str) {
+    if d.repo.cwd != cwd { return }
+    d.repo.local = false
+    d.repo.remote = false
+    d.repo.error = if why.len() > 0 { why.clone() } else { "Git status is unavailable." }
+}
+
+fn RepoState.next(r: RepoState) -> (t3desktop.model.NextStep, bool) {
+    if r.error.len() > 0 { return (.Nothing("Git status is unavailable."), false) }
+    if !r.local { return (.Nothing(""), false) }
+    if !r.repo { return (.Nothing("This folder is not in a Git repository."), false) }
+    if r.branch.len() == 0 { return (.Nothing("Detached HEAD: check out a branch before creating a pull request."), false) }
+    if !r.origin { return (.Nothing("Add an \"origin\" remote before creating a pull request."), false) }
+    if !r.remote { return (.Nothing(""), false) }
+    if r.behind > 0 { return (.Nothing("Branch is behind upstream. Pull/rebase before creating a pull request."), false) }
+    if r.open_pull > 0 {
+        if r.dirty { return (.CommitAndPush, false) }
+        if r.ahead > 0 { return (.Push, false) }
+        return (.Nothing("Everything here is in pull request #${r.open_pull} already."), false)
+    }
+    if r.dirty { return (.CommitAndOpen, r.main) }
+    if r.fresh == 0 { return (.Nothing("No local commits to include in a pull request."), false) }
+    if r.main { return (.Nothing("These commits are on ${r.branch} itself. Move them to a branch of their own first."), false) }
+    (.Open, false)
+}
+
+fn RepoState.view(r: RepoState) -> t3desktop.model.Repo {
+    let (next, branches_off) = r.next()
+    t3desktop.model.Repo { known: r.local && r.remote, error: r.error.clone(), branch: r.branch.clone(), changed: if r.dirty { r.files } else { 0 }, added: r.added, removed: r.removed, ahead: r.ahead, behind: r.behind, next, branches_off }
+}
+
+// ---- making one
+
+/// `GitActionProgressEvent`s.
+fn PullDesk.work_values(mut d: PullDesk, id: str, values: str) {
+    if d.work_id != id { return }
+    let _ = try {
+        let items = std.json.Cursor.new(std.bytes.of_str(values))
+        while items.next_elem()? is .Some(e) {
+            match word(e, "kind")? {
+                "phase_started" => { let label = word(e, "label")?; d.work = .Doing(if label.ends_with("...") { "${label[0..label.len() - 3]}…" } else { label }) }
+                "action_failed" => {
+                    let why = word(e, "message")?
+                    let made = word(e, "createdBranch")?
+                    if made.len() > 0 { why = "$why The new branch $made is checked out now." }
+                    d.work = .Failed(if why.len() > 0 { why } else { "Git gave no reason." })
+                }
+                "action_finished" => {
+                    let title = "Done"
+                    let note = ""
+                    let url = ""
+                    if sub(e, "result")? is .Some(r) {
+                        if sub(r, "toast")? is .Some(t) { title = word(t, "title")?; note = word(t, "description")? }
+                        if sub(r, "pr")? is .Some(p) { url = word(p, "url")? }
+                    }
+                    d.work = .Done { title, note, url }
+                }
+                _ => ()
+            }
+        }
+        true
+    } catch { std.json.Bad { .. } => false }
+}
+
+fn PullDesk.work_ended(mut d: PullDesk, id: str, why: str) {
+    if d.work_id != id { return }
+    d.work_id = ""
+    if d.work is .Doing(_) { d.work = .Failed(if why.len() > 0 { why.clone() } else { "It ended without saying how. Look at the branch before trying again." }) }
+}
+
+fn PullDesk.disconnected(mut d: PullDesk) {
+    d.repo = RepoState {}
+    if d.page is .Some(p) {
+        let kept = p.clone()
+        // Asked again once there is a server, except for the changes.
+        kept.busy = true
+        kept.patch_busy = false
+        d.page = .Some(kept)
+        d.asked = false
+    }
+    if d.work is .Doing(_) { d.work = .Failed("The connection dropped before Git was done. It may have gone through: look at the branch before trying again.") }
+    d.work_id = ""
+}
+
+fn action_of(o: t3desktop.model.NextStep) -> str { match o { .Open => "create_pr", .CommitAndOpen => "commit_push_pr", .Push => "push", .CommitAndPush => "commit_push", .Nothing(_) => "" } }
+
+fn Store.make_pull(mut s: Store, thread_id: str, step: t3desktop.model.NextStep, branch: str, message: str) -> Vec<Out> needs { std.sys.Random } {
+    let kind = action_of(step)
+    let (now, off) = s.pulls.repo.next()
+    let cwd = s.folder_of(thread_id)
+    if s.pulls.work is .Doing(_) { s.error = .Some("Git action in progress."); return [] }
+    if kind.len() == 0 || cwd.len() == 0 || s.pulls.repo.cwd != cwd || step != now || branch != s.pulls.repo.branch { s.error = .Some("The folder has changed meanwhile, so nothing was done. Look at it again first."); return [] }
+    let shell = s.shell(thread_id) ?? return []
+    let id = new_id()
+    s.pulls.work = .Doing("Starting…")
+    s.pulls.work_id = id.clone()
+    s.pulls.work_thread = thread_id.clone()
+    let more = ""
+    if kind.starts_with("commit") {
+        if message.trim().len() > 0 { more.push(",\"commitMessage\":${quoted(message.trim())}") }
+        if off { more.push(",\"featureBranch\":true") }
+    }
+    [.Rpc { topic: .GitWork(id.clone()), tag: "git.runStackedAction", payload: "{\"actionId\":${quoted(id)},\"cwd\":${quoted(cwd)},\"action\":\"$kind\",\"expectedBranch\":${quoted(branch)},\"threadId\":${quoted(thread_id)},\"projectId\":${quoted(shell.thread.project_id)}$more}" }]
+}
+
+// ---- the view's wishes
+
+/// Where the thread works; empty when there is no such place yet.
+fn Store.folder_of(s: Store, thread_id: str) -> str {
+    let shell = s.shell(thread_id) ?? return ""
+    shell.thread.worktree.clone() ?? s.root_of(shell.thread.project_id)
+}
+
+fn pull_members(project: str, p: t3desktop.model.Pull) -> str { "\"projectId\":${quoted(project)},\"host\":${quoted(p.host)},\"repository\":${quoted(p.repository)},\"number\":${p.number}" }
+
+fn Store.linked(s: Store, thread_id: str, key: str) -> Option<t3desktop.model.Pull> {
+    for p in (s.shell(thread_id) ?? return .None).all_pulls() { if p.key() == key { return .Some(p.clone()) } }
+    .None
+}
+
+fn Store.pull_act(mut s: Store, thread_id: str, act: t3desktop.model.PullAct, online: bool) -> Vec<Out> needs { std.sys.Random } {
+    if !s.pulls.can { return [] }
+    match act {
+        .Look(on) => { if on { s.pulls.looks = thread_id.clone() } else if s.pulls.looks == thread_id { s.pulls.looks = "" }; return if online { s.watch_pulls() } else { [] } }
+        .Seen => { if !(s.pulls.work is .Doing(_)) { s.pulls.work = .None }; return [] }
+        .Read(key) => {
+            s.pulls.page = .None
+            s.pulls.cursor = ""
+            let p = s.linked(thread_id, key) ?? return []
+            s.pulls.of = thread_id.clone()
+            s.pulls.page = .Some(t3desktop.model.PullPage { busy: true, talk_busy: true, pull: p })
+            s.pulls.asked = false
+            return if online { s.watch_pulls() } else { [] }
+        }
+        _ => ()
+    }
+    if !online { s.error = .Some("Not connected to the T3 server, so nothing was changed."); return [] }
+    match act {
+        .Refresh => {
+            let p = s.pulls.page.clone() ?? return []
+            let shell = s.shell(s.pulls.of) ?? return []
+            p.busy = true
+            s.pulls.page = .Some(p.clone())
+            // The server may answer from what it read a moment ago, so that goes first.
+            let first: Out = .Rpc { topic: .Command { key: "", what: "" }, tag: "pullRequests.invalidate", payload: "{${pull_members(shell.thread.project_id, p.pull)}}" }
+            s.pulls.asked = false
+            let out: Vec<Out> = [first]
+            for o in s.watch_pulls() { out.push(o.clone()) }
+            out
+        }
+        .Files => {
+            let p = s.pulls.page.clone() ?? return []
+            if p.patch_busy || (p.patch.len() > 0 && !p.patch_more) { return [] }
+            let shell = s.shell(s.pulls.of) ?? return []
+            p.patch_busy = true
+            p.patch_error = ""
+            s.pulls.page = .Some(p.clone())
+            let next = if s.pulls.cursor.len() > 0 { ",\"cursor\":${quoted(s.pulls.cursor)}" } else { "" }
+            [.PullFiles { key: p.pull.key(), ask: "{${pull_members(shell.thread.project_id, p.pull)}$next}" }]
+        }
+        .Make { step, branch, message } => s.make_pull(thread_id, step, branch, message)
+        .Link(url) => {
+            let .Some(p) = parse_pull_url(url) else { s.error = .Some("This is not the address of a pull request. It looks like https://github.com/owner/name/pull/12."); return [] }
+            if !s.pulls.can_link { return [] }
+            [.Rpc { topic: .Command { key: "", what: "Link the pull request" }, tag: DISPATCH, payload: command("thread.pull-request.link", new_id(), thread_id, ",\"host\":${quoted(p.host)},\"repository\":${quoted(p.repository)},\"number\":${p.number},\"url\":${quoted(p.url)},\"source\":\"manual\"") }]
+        }
+        .Unlink(key) => {
+            let p = s.linked(thread_id, key) ?? return []
+            [.Rpc { topic: .Command { key: "", what: "Unlink the pull request" }, tag: DISPATCH, payload: command("thread.pull-request.unlink", new_id(), thread_id, ",\"host\":${quoted(p.host)},\"repository\":${quoted(p.repository)},\"number\":${p.number}") }]
+        }
+        .Watch { key, on } => {
+            let p = s.linked(thread_id, key) ?? return []
+            if !s.pulls.can_watch { return [] }
+            let more = if p.checks is .Pending { ",\"checksPending\":true" } else { "" }
+            [.Rpc { topic: .Command { key: "", what: if on { "Watch the pull request" } else { "Stop watching the pull request" } }, tag: DISPATCH, payload: command("thread.pull-request.watch", new_id(), thread_id, ",\"host\":${quoted(p.host)},\"repository\":${quoted(p.repository)},\"number\":${p.number},\"watching\":$on${if on { more } else { "" }}") }]
+        }
+        _ => []
+    }
+}
+
+/// Keeps what the panel shows current: the folder, and the pull request that is open. It repeats
+/// nothing, so call it whenever something changed.
+fn Store.watch_pulls(mut s: Store) -> Vec<Out> {
+    let out: Vec<Out> = []
+    let open = if s.open is .Some(o) { o.id.clone() } else { "" }
+    let want = if s.pulls.can && open.len() > 0 && s.pulls.looks == open && s.draft(open) is .None { s.folder_of(open) } else { "" }
+    if want != s.pulls.repo.cwd {
+        if s.pulls.repo.cwd.len() > 0 { out.push(.End(.Repo(s.pulls.repo.cwd.clone()))) }
+        s.pulls.repo = RepoState { cwd: want.clone() }
+        if want.len() > 0 { out.push(.Rpc { topic: .Repo(want.clone()), tag: "subscribeVcsStatus", payload: "{\"cwd\":${quoted(want)}}" }) }
+    }
+    if s.pulls.page is .None { return out }
+    if s.pulls.of != open { s.pulls.page = .None; return out }
+    let p = s.pulls.page.clone() ?? return out
+    let now = s.linked(open, p.pull.key())
+    // The server keeps the link current, so news there is a reason to read it all again.
+    if s.pulls.asked && (now is .None || now == s.pulls.seen) { return out }
+    let project = (s.shell(open) ?? return out).thread.project_id.clone()
+    s.pulls.asked = true
+    s.pulls.seen = now
+    let ask = "{${pull_members(project, p.pull)}}"
+    out.push(.Rpc { topic: .Pull(p.pull.key()), tag: "pullRequests.detail", payload: ask.clone() })
+    out.push(.Rpc { topic: .PullTalk(p.pull.key()), tag: "pullRequests.activity", payload: ask })
+    out
+}
+
+fn Store.show_pulls(s: Store, mut data: t3desktop.model.Data) {
+    let .Some(o) = s.open else { return }
+    if !s.pulls.can { return }
+    data.pulls.can = true
+    data.pulls.thread_id = o.id.clone()
+    let shell = s.shell(o.id) ?? return
+    data.pulls.can_link = s.pulls.can_link
+    data.pulls.can_watch = s.pulls.can_watch && !shell.thread.archived && !shell.thread.settled && !(shell.thread.kind is .Agent)
+    data.pulls.list = shell.all_pulls()
+    if s.pulls.repo.cwd.len() > 0 { data.pulls.repo = s.pulls.repo.view() }
+    if s.pulls.work_thread == o.id { data.pulls.work = s.pulls.work.clone() }
+    if s.pulls.page is .Some(p) {
+        if s.pulls.of == o.id {
+            let page = p.clone()
+            for l in data.pulls.list { if l.key() == page.pull.key() { page.pull.watched = l.watched; page.pull.source = l.source.clone() } }
+            data.pulls.page = .Some(page)
+        }
+    }
+}

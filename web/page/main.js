@@ -93,7 +93,8 @@ async function start() {
       const method = text(m, mLen), path = text(p, pLen), lines = text(h, hLen).split("\n"), name = text(f, fLen)
       const headers = {}
       for (let i = 0; i + 1 < lines.length; i += 2) headers[lines[i]] = lines[i + 1]
-      const sent = !keep && name ? files.file(name) : undefined
+      // A body is a file the page holds, or the words after "text:".
+      const sent = keep || !name ? undefined : name.startsWith("text:") ? name.slice(5) : files.file(name)
       let status = 0, got = ""
       if (!keep && name && !sent) got = "The file is no longer there."
       else if (sent && sent.size > MAX_FILE) got = `${name.split("/").pop()} is over 50 MB.`
