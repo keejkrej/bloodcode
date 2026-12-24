@@ -51,6 +51,18 @@ On a new home, the local server imports selected preferences before writing its 
 The window reads them when that ID appears and shows the import notice once. A local project can
 be opened without signing in. The account connects other machines and lists those still offline.
 
+## Icons and logos
+
+- `desktop/src/icons` draws them as strokes and triangles, the same in the window, the headless renderer, the
+  browser and on the phone. Icons are Lucide's lines (0.564.0) at the original's stroke of 1.75 on a grid of 24.
+- `symbol` in `shell/widgets.blood` is the way in for the desktop. It takes Lucide's names and the older system names.
+  An unknown name is a circle, and `names_tests.blood` checks the names that are used.
+- `table.blood` is generated: `node tools/icons/make.mjs LUCIDE_PACKAGE`, with the unpacked `lucide-react` package.
+  New icons and names go to `tools/icons/names.json`. Logos go to `tools/icons/marks.json` as SVG path data with
+  `box`, `ink` and `layers`, and are drawn with `t3desktop.icons.mark`.
+- `shell/marks.blood` has `provider_mark`, `provider_badge` (the letters that tell accounts of one provider apart)
+  and `project_badge`. The states `icons` and `icons-light` show all of them.
+
 ## How it fits together
 
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends
