@@ -1,14 +1,17 @@
 // A real server behind the relay, with a stand-in for its provider: a long answer streams while
 // 50 MB go up and down, then the connector and the relay are cut in the middle of another answer.
-// usage: node relay/check/chat.mjs T3_RELAY T3
+// usage: node relay/check/chat.mjs T3_RELAY T3 [--embedded]
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { approve, Browser, check, finish, link, online, onward, pause, relay, root, rpc, server, signIn, signInService, start, stop, tokenOf, until } from "./stand.mjs";
+import { connect, machineEnv, prepare } from "./native.mjs";
+import { signInDevice } from "./notifications.mjs";
+import { approve, Browser, check, Device, finish, link, online, onward, pause, relay, root, rpc, server, signIn, signInService, start, stop, tokenOf, until } from "./stand.mjs";
 
-const [program, t3] = process.argv.slice(2).map((p) => path.resolve(p));
+const [program, t3] = process.argv.slice(2, 4).map((p) => path.resolve(p));
+const embedded = process.argv.includes("--embedded");
 const provider = path.join(root, "codex");
 fs.writeFileSync(provider, `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dirname, "provider.mjs")}' "$@"\n`, { mode: 0o755 });
 const nobody = { enabled: false, config: { binaryPath: "/nowhere/at-all" } };
@@ -17,16 +20,29 @@ const repo = path.join(root, "repo");
 execFileSync("git", ["init", "-q", "-b", "main", repo]);
 
 const app = await signInService();
-let [r, local] = await Promise.all([relay(program, app), server(t3, path.join(root, "t3"), { settings })]);
 const me = new Browser("198.51.100.7");
-await signIn(me, r);
-const box = await link(program, r, path.join(root, "link"), { base: local.home, name: "box", t3 });
-await approve(me, r, box.code);
-const origin = await online(box);
-await until(async () => (await me.open(`${r.origin}/`)).body.includes("Online</span>"));
-const to = onward(await me.open(`${r.origin}/machines/${new URL(origin).hostname.split(".")[0]}/open`, { form: {} }));
-const bearer = await tokenOf(origin, new URL(to).hash.replace("#token=", ""));
-let client = await rpc(origin, bearer);
+let r, box, origin, bearer, device;
+if (embedded) {
+  box = prepare(t3, "Workshop", settings);
+  r = await relay(program, app, { env: machineEnv([box]) });
+  await box.join(r);
+  device = await signInDevice(new Device(r, "Mobile"), me);
+  origin = box.origin;
+  const machine = await until(async () => (await device.ask("GET", "/machines")).json?.machines.find((m) => m.online && m.url === origin));
+  if (!machine) throw new Error("the embedded server did not arrive");
+  bearer = await connect(device, machine);
+} else {
+  const local = await server(t3, path.join(root, "t3"), { settings });
+  r = await relay(program, app);
+  await signIn(me, r);
+  box = await link(program, r, path.join(root, "link"), { base: local.home, name: "box", t3 });
+  await approve(me, r, box.code);
+  origin = await online(box);
+  await until(async () => (await me.open(`${r.origin}/`)).body.includes("Online</span>"));
+  const to = onward(await me.open(`${r.origin}/machines/${new URL(origin).hostname.split(".")[0]}/open`, { form: {} }));
+  bearer = await tokenOf(origin, new URL(to).hash.replace("#token=", ""));
+}
+let client = await rpc(origin, bearer, device);
 
 await until(async () => (await client.call("server.refreshProviders", {})).value?.providers?.some((p) => p.instanceId === "codex" && p.status === "ready"), 20000);
 const modelSelection = { instanceId: "codex", model: "stand-in", options: [{ id: "reasoningEffort", value: "low" }] };
@@ -70,26 +86,56 @@ check("the answer keeps streaming meanwhile", during.length > 3 && at(during, 1)
 
 // A client as patient as the web client: it tries again until it is back.
 async function back() {
-  client = await until(() => rpc(origin, bearer).catch(() => undefined), 40000);
+  client = await until(() => rpc(origin, bearer, device).catch(() => undefined), 40000);
+  if (!client) throw new Error("the session did not reconnect");
   watch(client);
   const n = seen.size;
   return until(() => seen.size > n, 10000);
 }
 began = Date.now();
-await stop(box.child, "SIGKILL");
-check("without its connector the client hears it at once", await until(() => client.closed, 3000), client.closed);
-const again = start(program, ["run", "--home", box.home]);
-const was = await back();
-check(`after a new connector the answer goes on (${Date.now() - began} ms)`, was);
+if (embedded) {
+  client.close();
+  check("a dropped mobile socket reconnects with the same credential", await back());
+} else {
+  await stop(box.child, "SIGKILL");
+  check("without its connector the client hears it at once", await until(() => client.closed, 3000), client.closed);
+  start(program, ["run", "--home", box.home]);
+  const was = await back();
+  check(`after a new connector the answer goes on (${Date.now() - began} ms)`, was);
+}
 await stop(r.child, "SIGKILL");
 await until(() => client.closed, 3000);
 await pause(1500);
 began = Date.now();
 r = await relay(program, app, { port: r.port, data: r.data });
-check("after a new relay it goes on as well, with the same sign-in", await back(), again.said);
+check("after a new relay it goes on as well, with the same sign-in", await back());
 console.log(`     back ${Date.now() - began} ms after the relay started`);
-check("the dashboard still knows its owner", (await me.open(`${r.origin}/`)).status === 200);
+if (embedded) check("the native login is still valid", (await device.ask("GET", "/machines")).status === 200 && app.tokens === 1);
+else check("the dashboard still knows its owner", (await me.open(`${r.origin}/`)).status === 200);
 const end = await until(async () => { const t = (await client.call("orchestration.getThreadProjection", { threadId: "t" })).value; return t?.runs?.[0]?.status === "completed" && t; }, 25000);
 const said = (end?.turnItems ?? []).filter((i) => i.type === "assistant_message").map((i) => i.text).join("");
 check("nothing of the answer is lost", said.trim().split(/\s+/).length === 300 && said.trim().split(/\s+/).every((p, i) => p.startsWith(`${i}@`)), said.slice(0, 200));
+
+if (embedded) {
+  // Stall a real 50 MB response. Revoke the device while it still has unread bytes in the tunnel.
+  const slow = (await client.call("assets.createUrl", { resource: { _tag: "attachment", attachmentId: slot.attachmentId, mimeType: "video/mp4" } })).value;
+  const pending = await new Promise((ok, no) => {
+    const req = http.get({ host: "127.0.0.1", port: r.port, path: slow.relativeUrl, headers: { host: new URL(origin).host } }, ok);
+    req.on("error", no);
+  });
+  const result = new Promise((ok) => {
+    let count = 0;
+    pending.pause();
+    pending.on("data", (chunk) => { count += chunk.length; });
+    pending.on("error", () => ok(count));
+    pending.on("end", () => ok(count));
+    pending.on("aborted", () => ok(count));
+  });
+  const reply = await device.ask("POST", "/sign-out");
+  pending.resume();
+  const bytes = await Promise.race([result, pause(3500).then(() => undefined)]);
+  check("sign-out cuts a live download and its RPC socket", pending.statusCode === 200 && reply.status === 204 &&
+    typeof bytes === "number" && bytes < big.length && !!await until(() => client.closed, 2500), [pending.statusCode, reply.status, bytes]);
+  pending.destroy();
+}
 await finish();
