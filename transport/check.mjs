@@ -52,19 +52,22 @@ basicConstraints = critical,CA:true
 keyUsage = critical,keyCertSign,cRLSign
 subjectKeyIdentifier = hash
 `)
-  writeFileSync(path('leaf.cnf'), `basicConstraints = critical,CA:false
+  const constraints = `basicConstraints = critical,CA:false
 keyUsage = critical,digitalSignature,keyEncipherment
 extendedKeyUsage = serverAuth
-subjectAltName = DNS:relay.test,IP:127.0.0.1,IP:::1
-`)
+`
+  writeFileSync(path('leaf.cnf'), constraints + 'subjectAltName = DNS:relay.test,IP:127.0.0.1,IP:::1\n')
+  writeFileSync(path('cn-only.cnf'), constraints)
   for (const name of ['root', 'other']) {
     openssl('req', '-newkey', 'rsa:2048', '-nodes', '-x509', '-days', '1', '-config', 'root.cnf',
       '-subj', '/CN=Loopback fixture ' + name, '-keyout', name + '.key', '-out', name + '.pem')
   }
   openssl('req', '-newkey', 'rsa:2048', '-nodes', '-subj', '/CN=relay.test',
     '-keyout', 'leaf.key', '-out', 'leaf.csr')
-  openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'root.pem', '-CAkey', 'root.key',
-    '-set_serial', '3', '-days', '1', '-extfile', 'leaf.cnf', '-out', 'leaf.pem')
+  for (const [name, serial] of [['leaf', '3'], ['cn-only', '4']]) {
+    openssl('x509', '-req', '-in', 'leaf.csr', '-CA', 'root.pem', '-CAkey', 'root.key',
+      '-set_serial', serial, '-days', '1', '-extfile', name + '.cnf', '-out', name + '.pem')
+  }
   for (const name of ['root', 'leaf']) {
     writeFileSync(path(name + '.der'), new X509Certificate(readFileSync(path(name + '.pem'))).raw)
   }
@@ -85,7 +88,7 @@ const responses = {
 
 // Exercise a coalesced upgrade, a fragmented text frame, a Ping in the middle,
 // further messages across TLS records and a normal two-way Close.
-function upgrade(socket, head, replies) {
+function upgrade(socket, head, replies, holdClose) {
   const key = /Sec-WebSocket-Key: ([^\r]+)/i.exec(head)[1]
   const accept = createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
   socket.write(Buffer.concat([
@@ -111,7 +114,7 @@ function upgrade(socket, head, replies) {
         frame.writeBigUInt64BE(70_000n, 2)
         socket.write(Buffer.concat([frame, Buffer.from('abc' + 'x'.repeat(69_994) + 'xyz'), Buffer.from('\x81\x04next', 'latin1')]))
       } else if (op === 1) socket.write(Buffer.from([0x88, 2, 3, 232]))
-      else if (op === 8) socket.end()
+      else if (op === 8 && !holdClose) socket.end()
     }
   })
 }
@@ -152,7 +155,7 @@ async function check(options, mode) {
       requests.push(text)
       assert.equal(socket.alpnProtocol, 'http/1.1')
       assert.equal(socket.servername || '', ['ip', 'ipv6'].includes(mode) ? '' : 'relay.test')
-      if (mode === 'ws') return upgrade(socket, text, replies)
+      if (mode === 'ws' || mode === 'ws-timeout') return upgrade(socket, text, replies, mode === 'ws-timeout')
       if (mode === 'stalled') return
       if (mode === 'abrupt') return socket.write(responses.until, () => socket.destroy())
       const response = responses[mode] || 'HTTP/1.1 100 Continue\r\n\r\n' + ok + 'Content-Length: 2\r\n\r\nok'
@@ -168,16 +171,18 @@ async function check(options, mode) {
   server.listen(0, '127.0.0.1')
   await once(server, 'listening')
   try {
-    const root = ['der', 'denied'].includes(mode) ? 'root.der' : mode === 'untrusted' ? 'other.pem' : 'root.pem'
+    const root = ['der', 'denied', 'denied-root'].includes(mode) ? 'root.der' : mode === 'untrusted' ? 'other.pem' : 'root.pem'
     await promisify(execFile)(probe, [mode, String(server.address().port), path(root), path('leaf.der')], { timeout: 9000 })
     assert.equal(connections, 1, 'one TLS attempt without retries or fallback')
-    assert.equal(requests.length, ['mismatch', 'untrusted', 'denied', 'tls12'].includes(mode) ? 0 : 1, mode)
+    const rejected = ['mismatch', 'wrong-ip', 'cn-only', 'untrusted', 'denied', 'denied-root', 'tls12']
+    assert.equal(requests.length, rejected.includes(mode) ? 0 : 1, mode)
     if (mode === 'post') {
       assert.match(requests[0], /^POST \/post HTTP\/1.1\r\n/i)
       assert.match(requests[0], /\r\nX-Check: yes\r\n/i)
       assert.match(requests[0], /\r\nContent-Type: application\/json\r\n/i)
     }
     if (mode === 'ws') assert.deepEqual(replies, [[10, 'p'], [1, 'hello'], [1, 'done'], [8, 1000]])
+    if (mode === 'ws-timeout') assert.deepEqual(replies, [[10, 'p'], [8, 1000]])
     console.log('passed', mode)
   } finally {
     for (const socket of sockets) socket.destroy()
@@ -188,8 +193,10 @@ async function check(options, mode) {
 try {
   if (!process.argv[3]) buildProbe()
   const options = certificates()
-  for (const mode of ['sized', 'post', 'upload', 'chunked', 'until', 'der', 'ip', 'ipv6', 'mismatch', 'untrusted',
-    'denied', 'tls12', 'short', 'oversize', 'chunksize', 'truncated', 'abrupt', 'stalled', 'redirect', 'refused', 'ws']) {
+  await check({ ...options, cert: readFileSync(path('cn-only.pem')) }, 'cn-only')
+  for (const mode of ['sized', 'post', 'upload', 'chunked', 'until', 'der', 'ip', 'ipv6', 'mismatch', 'wrong-ip',
+    'untrusted', 'denied', 'denied-root', 'tls12', 'short', 'oversize', 'chunksize', 'truncated', 'abrupt', 'stalled',
+    'redirect', 'refused', 'ws', 'ws-timeout']) {
     await check(options, mode)
   }
 } finally {
