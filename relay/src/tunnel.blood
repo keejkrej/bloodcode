@@ -15,15 +15,25 @@ const MAX_QUEUE_UNPROVEN: u64 = 65_536
 const PIPE_MIN: u64 = 65_536
 const PIPE_START: u64 = 262_144
 const PIPE_MAX: u64 = 8_388_608
-/// How much longer than the shortest time bytes may be on their way before the way counts as full, and
-/// up to where more may still go. Between the two nothing changes.
-const FULL_MS: i64 = 30
-const FREE_MS: i64 = 10
-/// Routes change, so the shortest time does not count for ever.
+/// How long bytes may queue somewhere on the way, besides the time that the way itself takes. With less,
+/// a line that is not quite even would run empty.
+const SPARE_MS: i64 = 40
+/// A queue that never got shorter than this for `RATE_MS` is one that these bytes made, and is taken back.
+const QUEUE_MS: i64 = 20
+/// The longest that a queue on the way back is made up for.
+const BACK_MS: i64 = 300
+/// Routes change, so the shortest times do not count for ever.
 const BEST_MS: i64 = 30_000
-/// After so many full times in a row, less on the way did not help: the shortest time must be wrong. It
-/// is measured again, but not all the time on a line that is slow by itself.
-const FULL_TIMES: u64 = 6
+/// The fastest of the last few seconds counts. So neither a lost packet nor a pause makes a line look slow.
+const RATE_MS: i64 = 2_000
+/// At first the room doubles, until this many rounds brought nothing. After that one round in so many
+/// tries a quarter more, and goes on when that helps.
+const FLAT_ROUNDS: u64 = 3
+const TRY_ROUNDS: u64 = 8
+/// After so many times in a row that were far longer than the shortest, that one must be wrong. It is
+/// measured again, but not all the time on a line that something else fills.
+const LATE_MS: i64 = 120
+const LATE_TIMES: u64 = 6
 const SURE_MS: i64 = 3_000
 
 /// Bytes on their way into a socket.
@@ -49,9 +59,10 @@ pub fn Out.took(mut o: Out, n: u64) {
     }
 }
 
-/// How many bulk bytes may be on their way at once. It grows while they arrive as fast as the fastest
-/// did, and shrinks once they queue somewhere. Only the way there counts: answers may come back over a
-/// line that something else fills. The two clocks need not agree, because only differences matter.
+/// How many bulk bytes may be on their way at once: as many as arrive, at the fastest that they lately
+/// did, in the shortest time there and back and a little more. So a line stays filled, also when it is
+/// uneven or loses something, and little queues in front of it. The two clocks need not agree, because
+/// only differences matter.
 struct Pipe {
     sent: u64 = 0
     acked: u64 = 0
@@ -59,17 +70,39 @@ struct Pipe {
     /// The total whose way is being timed, and when it left. 0 when none is.
     mark: u64 = 0
     since: i64 = 0
-    /// The shortest time, once `best_at` is set.
-    best: i64 = 0
+    /// What had arrived by then, and when on the other side's clock. Nothing when the way was empty.
+    from: u64 = 0
+    from_at: Option<i64> = .None
+    /// When the last bytes that are known to have arrived did.
+    at: i64 = 0
+    /// The shortest times there and back, once `best_at` is set.
+    there: i64 = 0
+    back: i64 = 0
     best_at: Option<i64> = .None
+    /// The most that arrived in a second, since `rate_at` and before.
+    rate: u64 = 0
+    rate_before: u64 = 0
+    rate_at: i64 = 0
+    /// The shortest times there and back since then.
+    low: i64 = 0
+    low_back: i64 = 0
+    /// By how much the queue before that was too long, and how much later answers always came. Only what
+    /// lasts counts: two sides that each made up for the other's queue of the moment would both grow.
+    over: i64 = 0
+    late: i64 = 0
     full: bool = false
-    /// Bytes queued once already, so about the right number is known and it changes in small steps.
-    near: bool = false
-    /// Full times in a row.
-    fulls: u64 = 0
+    /// The way's speed is not known yet.
+    fresh: bool = true
+    /// The speed that later rounds are compared with, and how many brought no more.
+    known: u64 = 0
+    flat: u64 = 0
+    /// Times in a row that were far longer than the shortest.
+    lates: u64 = 0
     /// Nothing more goes until all has arrived. What leaves then finds an empty way and shows how short
     /// it is.
     empties: bool = false
+    /// The last time there and back, for `Speed`.
+    took: i64 = 0
 }
 
 fn Pipe.left(p: Pipe) -> u64 {
@@ -78,34 +111,61 @@ fn Pipe.left(p: Pipe) -> u64 {
 }
 
 fn Pipe.add(mut p: Pipe, n: u64, now: i64) {
-    if p.empties && p.sent == p.acked { p.empties = false; p.best_at = .None }
+    let empty = p.sent == p.acked
+    if p.empties && empty { p.empties = false; p.best_at = .None }
     p.sent += n
-    if p.mark == 0 { p.mark = p.sent; p.since = now }
+    if p.mark == 0 { p.mark = p.sent; p.since = now; p.from = p.acked; p.from_at = if empty { .None } else { .Some(p.at) } }
     if p.left() < PIECE { p.full = true }
 }
 
 fn Pipe.answered(mut p: Pipe, total: u64, at: i64, now: i64) {
     if total <= p.acked || total > p.sent { return }
     p.acked = total
+    p.at = at
     if p.mark == 0 || total < p.mark || p.empties { return }
     // Each time counts once. The next bytes that leave are timed; those on their way already would look
     // faster than they are.
     p.mark = 0
-    let took = at - p.since
+    let (there, back) = (at - p.since, now - at)
+    p.took = now - p.since
     match p.best_at {
-        .Some(t) if now >= t && now - t <= BEST_MS => { if took <= p.best { p.best = took; p.best_at = .Some(now) } }
+        .Some(t) if now >= t && now - t <= BEST_MS => {
+            if there <= p.there { p.there = there; p.best_at = .Some(now) }
+            p.back = std.num.min(p.back, back)
+        }
         .Some(_) => { p.empties = true; p.full = false; return }
-        .None => { p.best = took; p.best_at = .Some(now) }
+        .None => { p.there = there; p.back = back; p.best_at = .Some(now) }
     }
-    if took > p.best + FULL_MS {
-        p.near = true
-        p.room = std.num.max(PIPE_MIN, p.room / 4 * 3)
-        p.fulls += 1
-        if p.fulls >= FULL_TIMES && now - (p.best_at ?? now) > SURE_MS { p.empties = true; p.near = false; p.fulls = 0 }
-    } else {
-        p.fulls = 0
-        if p.full && took <= p.best + FREE_MS { p.room = std.num.min(PIPE_MAX, p.room + p.room / (if p.near { 16 } else { 4 })) }
+    // Whatever else fills the way back does not make this one slower, but answers come later by it.
+    let round = std.num.max(there + p.back, 1)
+    let span = match p.from_at { .Some(f) => std.num.max(at - f, round), .None => round }
+    let rate = (total - p.from) * 1000 / span.to_u64()
+    // Either the room was used up, or bytes queued although it was not. Both show what the way takes.
+    let sure = p.full || there > p.there + SPARE_MS
+    if sure && (now - p.rate_at > RATE_MS || now < p.rate_at) {
+        p.over = if p.rate_before == 0 { 0 } else { std.num.max(p.low - p.there - QUEUE_MS, 0) }
+        p.late = if p.rate_before == 0 { 0 } else { std.num.max(std.num.min(p.low_back - p.back, BACK_MS), 0) }
+        p.rate_before = p.rate
+        p.rate = 0
+        p.rate_at = now
+        p.low = there
+        p.low_back = back
     }
+    p.low = std.num.min(p.low, there)
+    p.low_back = std.num.min(p.low_back, back)
+    // A way that had room to spare only shows that it is at least as fast.
+    if sure || rate > std.num.max(p.rate, p.rate_before) { p.rate = std.num.max(p.rate, rate) }
+    let top = std.num.max(p.rate, p.rate_before)
+    let need = top * std.num.max(p.there + p.back + p.late + SPARE_MS - p.over, 1).to_u64() / 1000
+    if sure {
+        let more = top > p.known / 8 * 9
+        p.flat = if more { 0 } else { p.flat + 1 }
+        if more || top < p.known { p.known = top }
+        if p.fresh { need = std.num.max(p.room, need * 2); p.fresh = p.flat < FLAT_ROUNDS } else if p.flat % TRY_ROUNDS == 0 { need = need / 4 * 5 }
+    }
+    if sure || need > p.room { p.room = std.num.max(PIPE_MIN, std.num.min(PIPE_MAX, need)) }
+    p.lates = if there > p.there + LATE_MS { p.lates + 1 } else { 0 }
+    if p.lates >= LATE_TIMES && now - (p.best_at ?? now) > SURE_MS { p.empties = true; p.lates = 0 }
     p.full = false
 }
 

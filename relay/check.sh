@@ -20,12 +20,13 @@ run attacks node relay/check/attacks.mjs "$relay"
 run key node relay/check/key.mjs "$relay"
 run service node relay/check/service.mjs "$relay"
 run programs node relay/check/programs.mjs "$relay"
+run crowd node relay/check/crowd.mjs "$relay"
 run shared node relay/check/shared.mjs "$relay"
 run path node relay/check/path.mjs "$relay" "$t3"
 run homes node relay/check/homes.mjs "$relay" "$t3" $official
 run chat node relay/check/chat.mjs "$relay" "$t3"
 if [ -n "$official" ]; then
-    run path-official node relay/check/path.mjs "$relay" "$official"
+    run path-official env OFFICIAL=1 node relay/check/path.mjs "$relay" "$official"
     run chat-official node relay/check/chat.mjs "$relay" "$official"
     if [ -x "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" ]; then run window node relay/check/window.mjs "$relay" "$official"; fi
 fi

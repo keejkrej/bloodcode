@@ -166,8 +166,8 @@ export async function signIn(browser, r) {
 }
 
 /** Starts a connector and returns it with the code it shows. */
-export async function link(program, r, home, { base, name, t3 } = {}) {
-  const child = start(program, ["link", r.origin, "--home", home, ...(base ? ["--base-dir", base] : []), ...(name ? ["--name", name] : []), ...(t3 ? ["--t3", t3] : [])]);
+export async function link(program, r, home, { base, name, t3, env = {} } = {}) {
+  const child = start(program, ["link", r.origin, "--home", home, ...(base ? ["--base-dir", base] : []), ...(name ? ["--name", name] : []), ...(t3 ? ["--t3", t3] : [])], env);
   const code = await until(() => child.said.match(/enter the code\s+(\S+)/)?.[1]);
   if (!code) throw new Error(`the connector showed no code: ${child.said}`);
   return { child, code, home };
@@ -235,10 +235,10 @@ export async function rpc(origin, bearer) {
 
 /** Stands in for the local `t3` server and its command: records what arrives, and answers on order. */
 export async function standInServer(home) {
-  const box = { home, asked: [], codes: [], paths: {}, t3: path.join(home, "t3") };
+  const box = { home, id: `e-${crypto.randomUUID()}`, asked: [], codes: [], paths: {}, t3: path.join(home, "t3") };
   const server = http.createServer(async (req, res) => {
     // The connector asks this before it serves anyone. It is not a visitor.
-    if (req.url === "/.well-known/t3/environment" && !req.headers["x-forwarded-for"]) return res.end('{"environmentId":"e-1"}');
+    if (req.url === "/.well-known/t3/environment" && !req.headers["x-forwarded-for"]) return res.end(JSON.stringify({ environmentId: box.id }));
     const seen = { method: req.method, url: req.url, headers: req.headers, raw: req.rawHeaders, bytes: 0, hash: crypto.createHash("sha256") };
     box.asked.push(seen);
     const act = box.paths[req.url.split("?")[0]];
@@ -259,6 +259,7 @@ export async function standInServer(home) {
   box.port = server.address().port;
   cleanups.push(() => { server.closeAllConnections(); server.close(); });
   fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
+  fs.writeFileSync(path.join(home, "userdata", "environment-id"), `${box.id}\n`);
   const runtime = path.join(home, "userdata", "server-runtime.json");
   box.up = () => fs.writeFileSync(runtime, JSON.stringify({ version: 1, serverVersion: "0.0.1-stand-in", pid: process.pid, port: box.port, origin: `http://127.0.0.1:${box.port}` }));
   box.up();

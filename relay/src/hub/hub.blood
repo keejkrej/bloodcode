@@ -28,6 +28,8 @@ pub enum Step { Hello, Proof, Linking, Ready }
 pub struct Peer {
     pub step: Step = .Hello
     pub key: str = ""
+    /// The linked machine's key that it named when it came. Nothing is proved by that.
+    pub named: str = ""
     pub nonce: str = ""
     pub about: str = ""
     pub wants: relay.Wants = .Attach
@@ -61,10 +63,13 @@ pub struct Conn {
     /// The machine's connection that serves this one.
     pub via: u32 = 0
     pub answered: bool = false
+    /// The machine opened a WebSocket for it, which it does only for someone it knows.
+    pub socket: bool = false
     pub gone: bool = false
     /// A program that it gets, and how much of that was read.
     pub sends: Option<(u64, u64)> = .None
     pub tunnel: relay.Tunnel = relay.Tunnel.accepted(0)
+    pub trace: relay.Trace = relay.Trace {}
     pub peer: Peer = Peer {}
     pub watched: std.sys.Interest = std.sys.Interest.empty()
     /// Nothing is left to tell the machine about this visitor.
@@ -92,7 +97,13 @@ pub struct Asked {
     pub session: str
     /// For `Join`: the machine whose window it is.
     pub window: str = ""
+    /// For a device that waited: its ticket. And whoever asks: the address.
+    pub ticket: str = ""
+    pub from: str = ""
 }
+
+/// A device that waits until someone at a machine allows it.
+pub struct Waiting { pub machine: str, pub session: str, pub from: str, pub ticket: str, pub until_ms: i64 }
 
 pub struct Hub {
     pub settings: Settings
@@ -102,6 +113,7 @@ pub struct Hub {
     /// Bytes that streams may still take for bigger windows, all together.
     pub spare: u64 = 25_165_824
     pub asks: Vec<Asked> = []
+    pub waiting: Vec<Waiting> = []
     pub logins: Vec<Login> = []
     /// Questions for the sign-in service, taken by the loop.
     pub jobs: Vec<SignInJob> = []
@@ -113,6 +125,8 @@ pub struct Hub {
     pub saved_ms: i64 = 0
     /// Until then the activity list keeps quiet about strangers' accounts.
     pub told_ms: i64 = 0
+    /// The latest lines about transfers, with `Settings.trace`.
+    pub traces: Vec<str> = []
 }
 
 /// With a few to spare below 1024, how many files a process may often have open.
@@ -120,6 +134,12 @@ pub const MAX_CONNS: u64 = 1000
 /// Machines that have not proved who they are yet.
 const MAX_STRANGERS: u64 = 40
 const PROOF_MS: i64 = 10_000
+/// Connections that name one linked machine's key but have not proved it yet. They have places of
+/// their own, so strangers who do not know a key cannot take these.
+const MAX_NAMED: u64 = 4
+const NAMED_MS: i64 = 5_000
+/// How long one of them keeps its place when another comes.
+const NAMED_KEEPS_MS: i64 = 1_000
 /// Machines whose code waits for the owner.
 const MAX_LINKING: u64 = 8
 const MAX_LINKING_FROM_ONE: u64 = 4
@@ -132,7 +152,10 @@ const MAX_VISITORS: u64 = 480
 const MAX_THROUGH: u64 = 800
 /// An upload that pauses for this long is over.
 const UPLOAD_MS: i64 = 60_000
+/// And one that pauses for this long goes first when there are too many visitors.
+const STALLED_MS: i64 = 5_000
 const LINK_MS: i64 = 600_000
+const MAX_TRACES: u64 = 600
 const HOLD_MS: i64 = 6_000
 const MAX_HELD: u64 = 64
 const ASK_MS: i64 = 20_000
@@ -257,7 +280,7 @@ fn Hub.route(mut h: Hub, mut b: Book, i: u64, r: relay.Request) needs { std.sys.
     if path == "$INSIDE/health" { h.answer(i, plain(200, "ok")); return }
     if h.crowded(i) || !h.may_try(i, r.method, path) { h.answer(i, too_many()); return }
     if path == INSIDE || path.starts_with("$INSIDE/") {
-        if path == "$INSIDE/attach" && r.upgrade && r.host == h.settings.domain { h.greet(i, r); return }
+        if path == "$INSIDE/attach" && r.upgrade && r.host == h.settings.domain { h.greet(b, i, r); return }
         if r.host == h.settings.domain { h.dashboard(mut b, i, r, path); return }
         h.answer(i, plain(404, "Nothing here."))
         return
@@ -301,24 +324,39 @@ fn full() -> Page {
 }
 
 /// Whether visitor `i` fits beside the others of a machine's connection, or of all with `via` 0. When
-/// they are too many, the address that has the most of them gives one up, unless it is `i`'s own. So
-/// a few addresses cannot keep everybody else out.
+/// they are too many, one goes: an upload that stalls, then one that is not done, then a request
+/// without an answer, then one that still gets its answer, each from the address that has the most of
+/// that kind. So neither a few addresses nor many keep everybody else out. A socket that a machine
+/// opened never goes.
 fn Hub.make_room(mut h: Hub, i: u64, via: u32, most: u64) -> bool {
     let here: Vec<u64> = []
     for k in 0..h.conns.len() { if h.conns[k].role == .Through && !h.conns[k].gone && (via == 0 || h.conns[k].via == via) { here.push(k) } }
     if here.len() < most { return true }
-    let count: Map<str, u64> = Map.new()
-    for k in here { count.insert(h.conns[k].from.clone(), (count.get(h.conns[k].from) ?? 0) + 1) }
-    let own = count.get(h.conns[i].from) ?? 0
-    let top = own
-    let who = ""
-    for k in here { let n = count.get(h.conns[k].from) ?? 0; if n > top + 1 { top = n; who = h.conns[k].from.clone() } }
-    if top == own { return false }
-    // The one that has been quiet the longest.
-    let quiet = here[0]
-    for k in here { if h.conns[k].from == who && (h.conns[quiet].from != who || h.conns[k].heard_ms < h.conns[quiet].heard_ms) { quiet = k } }
-    h.cut(quiet, relay.RESET_GONE)
+    let who: Option<u64> = .None
+    for k in here { if !h.conns[k].answered && h.now - h.conns[k].heard_ms > STALLED_MS && h.conns[k].heard_ms < (match who { .Some(o) => h.conns[o].heard_ms, .None => i64.MAX }) { who = .Some(k) } }
+    for kind in 0..3 { if who is .None { who = h.most_of(here, kind, h.conns[i].from) } }
+    let k = who ?? return false
+    h.cut(k, relay.RESET_GONE)
     true
+}
+
+/// 0 to 2 in the order in which visitors make room, 3 for one that never does.
+fn Hub.kind_of(h: Hub, k: u64) -> u64 { let c = h.conns[k]; if c.socket { 3 } else if c.answered { 2 } else if c.line.read_all { 1 } else { 0 } }
+
+/// Of these visitors, only those of this kind, the quietest of the address that has the most.
+/// Nothing when `from` would then have as many itself.
+fn Hub.most_of(h: Hub, here: Vec<u64>, kind: u64, from: str) -> Option<u64> {
+    let some = here.filter { k => h.kind_of(k) == kind }
+    let count: Map<str, u64> = Map.new()
+    for k in some { count.insert(h.conns[k].from.clone(), (count.get(h.conns[k].from) ?? 0) + 1) }
+    let top = (count.get(from) ?? 0) + 1
+    let who: Option<u64> = .None
+    for k in some {
+        let n = count.get(h.conns[k].from) ?? 0
+        let quieter = match who { .Some(o) => h.conns[k].heard_ms < h.conns[o].heard_ms, .None => false }
+        if n > top || (who is .Some(_) && n == top && quieter) { top = n; who = .Some(k) }
+    }
+    who
 }
 
 fn Hub.offline(mut h: Hub, b: Book, i: u64, m: u64, running: bool) {
@@ -417,6 +455,7 @@ fn Hub.stream_frame(mut h: Hub, mut b: Book, m: u64, f: relay.Frame) {
             let r = h.conns[i].request.clone() ?? return
             if h.conns[i].answered || (reply.upgrade && !r.upgrade) { h.cut(i, relay.RESET_BROKEN); return }
             h.conns[i].answered = true
+            h.conns[i].socket = reply.upgrade
             let answer = reply.clone()
             answer.fields = safe_fields(reply.fields)
             let body = relay.has_body(r.method, reply.status) || reply.upgrade
