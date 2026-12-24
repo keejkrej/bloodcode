@@ -198,6 +198,72 @@ export async function server(program, home, { client } = {}) {
   return { child, port, home };
 }
 
+/** Stands in for the local `t3` server and its command: records what arrives, and answers on order. */
+export async function standInServer(home) {
+  const box = { home, asked: [], codes: [], paths: {}, t3: path.join(home, "t3") };
+  const server = http.createServer(async (req, res) => {
+    const seen = { method: req.method, url: req.url, headers: req.headers, raw: req.rawHeaders, bytes: 0, hash: crypto.createHash("sha256") };
+    box.asked.push(seen);
+    const act = box.paths[req.url.split("?")[0]];
+    if (act?.early) return act(req, res, seen);
+    for await (const part of req) { seen.bytes += part.length; seen.hash.update(part); }
+    if (act) return act(req, res, seen);
+    res.writeHead(200, { "content-type": "text/plain" });
+    res.end("from the machine");
+  });
+  server.on("upgrade", (req, socket) => {
+    box.asked.push({ method: req.method, url: req.url, headers: req.headers });
+    const accept = crypto.createHash("sha1").update(`${req.headers["sec-websocket-key"]}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`).digest("base64");
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${accept}\r\n\r\n`);
+    socket.on("error", () => {});
+    (box.socket ?? (() => {}))(socket, req);
+  });
+  await new Promise((done) => server.listen(0, "127.0.0.1", done));
+  box.port = server.address().port;
+  cleanups.push(() => { server.closeAllConnections(); server.close(); });
+  fs.mkdirSync(path.join(home, "userdata"), { recursive: true });
+  const runtime = path.join(home, "userdata", "server-runtime.json");
+  box.up = () => fs.writeFileSync(runtime, JSON.stringify({ version: 1, serverVersion: "0.0.1-stand-in", pid: process.pid, port: box.port, origin: `http://127.0.0.1:${box.port}` }));
+  box.up();
+  fs.writeFileSync(box.t3, `#!/bin/sh\necho "$@" >> "${home}/commands"\necho '{"credential":"CODE'$$'"}'\n`, { mode: 0o755 });
+  return box;
+}
+
+/** One frame of a WebSocket as a server sends it, without a mask. */
+export function frame(payload, opcode = 2) {
+  const p = Buffer.from(payload);
+  const head = p.length < 126 ? Buffer.from([0x80 | opcode, p.length]) : p.length < 65536 ? Buffer.from([0x80 | opcode, 126, p.length >> 8, p.length & 255]) : (() => { const h = Buffer.alloc(10); h[0] = 0x80 | opcode; h[1] = 127; h.writeBigUInt64BE(BigInt(p.length), 2); return h; })();
+  return Buffer.concat([head, p]);
+}
+/** Calls `each` with every message a client sends into this socket. */
+export function messages(socket, each) {
+  let rest = Buffer.alloc(0);
+  socket.on("data", (d) => {
+    rest = Buffer.concat([rest, d]);
+    while (rest.length >= 6) {
+      let n = rest[1] & 127, at = 2;
+      if (n === 126) { if (rest.length < 8) return; n = rest.readUInt16BE(2); at = 4; } else if (n === 127) { if (rest.length < 14) return; n = Number(rest.readBigUInt64BE(2)); at = 10; }
+      if (rest.length < at + 4 + n) return;
+      const mask = rest.subarray(at, at + 4), body = Buffer.from(rest.subarray(at + 4, at + 4 + n));
+      for (let i = 0; i < n; i += 1) body[i] ^= mask[i & 3];
+      const opcode = rest[0] & 15;
+      rest = rest.subarray(at + 4 + n);
+      each(body, opcode);
+    }
+  });
+}
+
+/** An Ed25519 key, and the relay protocol's words and signatures, written a second time. */
+export function identity() {
+  const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+  const sign = (role, about, more = "") => crypto.sign(null, Buffer.from(`${role}\n${about}\n${more}\n`), privateKey).toString("hex");
+  return { key: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), sign };
+}
+export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 1", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
+export const word = (w) => Buffer.concat([Buffer.from([9, 0, 0, 0, 0]), Buffer.from(JSON.stringify(w))]);
+export const wordOf = (m) => (m[0] === 9 ? JSON.parse(Buffer.from(m).subarray(5).toString()) : undefined);
+export const nonce = () => crypto.randomBytes(32).toString("hex");
+
 /** A Chrome without a window, with its own profile, that can reach nothing but this machine. */
 export async function chrome() {
   const port = await freePort();
