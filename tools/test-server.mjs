@@ -106,6 +106,7 @@ export const running = (pattern) => table().filter((p) => pattern.test(p.command
  * has none of its own. `marks` are commands only this check would run.
  */
 export async function startServer(binary, port, { root, home, settings, marks = [] }) {
+  binary = path.resolve(binary);
   const file = path.join(home, "userdata", "settings.json");
   if (!settings && process.env.T3_CHECK_SETTINGS) settings = JSON.parse(fs.readFileSync(process.env.T3_CHECK_SETTINGS, "utf8"));
   if (settings && !fs.existsSync(file)) {
