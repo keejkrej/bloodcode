@@ -165,8 +165,12 @@ node relay/check/chat.mjs out/t3-relay out/bloodcode --embedded
   protocols and four simultaneous machine sessions. Pass `relay/dist` as its
   last argument to check a real release bundle instead of the small fixture.
 - `integrated` uses four real server processes with fresh homes and exercises
-  grant exchange, sign-out and offline recovery. The server's `--feed` check
-  exercises real notification transitions with a stand-in provider.
+  grant exchange, sign-out and offline recovery. Before removing an online
+  and a stopped machine, it records a real session and an unspent grant and
+  supplies an approval for the test key in each isolated database. It checks
+  the same rows after removal, including after a reconnect with a stale list.
+  The server's `--feed` check exercises real notification transitions with a
+  stand-in provider.
 - `chat --embedded` verifies 50 MB each way alongside a streamed answer,
   reconnect, process restart, payload integrity and revocation during a
   download. The additional `relay/check.sh` cases include the local compatibility

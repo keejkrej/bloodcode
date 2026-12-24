@@ -226,9 +226,12 @@ Never work around a rejected login by broadening the account policy.
   forget grants. A disconnected machine must acknowledge that work before
   it receives new traffic. Independent local sessions have their own controls.
 - `bloodcode relay leave` disconnects the local server and ends its relayed
-  sessions. Use **More → Remove** as well to retire its registration. A
-  disconnected machine learns about removal on its next authenticated
-  connection. Use **leave** locally to end its access immediately.
+  sessions. Use **More → Remove** as well to retire its registration. The
+  relay closes existing routes and rejects new traffic immediately. The
+  machine clears its pin, active relayed sessions, unused grants and their
+  saved approvals when it receives the removal. A disconnected machine learns
+  this on its next authenticated connection. Use **leave** locally to end
+  access on that machine immediately.
 - Rotating `RELAY_SESSION_SECRET`, changing the owner or client ID, or
   changing the relay origin invalidates previous app and browser sessions on
   restart. When replacing a leaked OAuth secret, rotate the session secret too.
