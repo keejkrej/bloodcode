@@ -1,0 +1,489 @@
+/// What one conversation hands another as text: the history that a fork, a change of provider or a
+/// merge brings along, picked to fit and worded as the original does.
+namespace t3.orch
+
+/// Bytes of history a prompt may carry.
+const HISTORY_LIMIT: i64 = 64000
+/// Newest rows of one tool type that are read; older ones could not fit.
+const TOOL_ROWS: i64 = 256
+const OUTPUT_UNITS: u64 = 2000
+const OMITTED_SHOWN: u64 = 20
+
+/// A row of a transcript on its way into a history. Without `item` it is only known to exist;
+/// an `unread` one is too old to be told and is counted as left out.
+struct Past { id: str, run: str, ordinal: i64, item: J = .Null, unread: bool = false }
+
+fn is_tool(kind: str) -> bool { kind is "command_execution" | "dynamic_tool" | "web_search" | "file_change" }
+fn is_worth_reading(kind: str) -> bool {
+    is_tool(kind) || kind is "user_message" | "assistant_message" | "error" | "run_interrupt_result" | "proposed_plan" | "checkpoint" | "handoff"
+}
+
+fn is_lead(b: u8) -> bool { b < 128 || b >= 192 }
+/// UTF-16 units of the character that starts with `b`.
+fn units_of(b: u8) -> u64 { if b >= 240 { 2 } else { 1 } }
+
+/// The first `n` UTF-16 units of `s`, without half a character.
+fn head(s: str, n: u64) -> str {
+    let at: u64 = 0
+    let left = n
+    while at < s.len() && left >= units_of(s.byte(at)) {
+        left -= units_of(s.byte(at))
+        at += 1
+        while at < s.len() && !is_lead(s.byte(at)) { at += 1 }
+    }
+    s[0..at].clone()
+}
+
+/// The last `n` UTF-16 units of `s`, without half a character.
+fn tail(s: str, n: u64) -> str {
+    let at = s.len()
+    let left = n
+    while at > 0 {
+        let start = at - 1
+        while start > 0 && !is_lead(s.byte(start)) { start -= 1 }
+        if units_of(s.byte(start)) > left { break }
+        left -= units_of(s.byte(start))
+        at = start
+    }
+    s[at..s.len()].clone()
+}
+
+/// The text on one line, of at most `most` characters.
+fn compact_line(text: str, most: u64) -> str {
+    let words: Vec<str> = []
+    for w in text.replace("\n", " ").replace("\t", " ").replace("\r", " ").split(" ") { if w.len() > 0 { words.push(w.clone()) } }
+    let line = std.text.join(words, " ")
+    if line.len() <= most || t3.provider.units(line) <= most { line } else { "${head(line, most - 3)}..." }
+}
+
+/// Who sent a message, for the model to read before its text. Commands stay as sent.
+fn with_sender(m: J, text: str) -> str {
+    let agent = m.is_str("createdBy", "agent")
+    let note = if agent && m.get("linkedSender") is .Some(s) {
+        "the agent in T3 thread ${J.Str(s.str_or("threadId", "")).text()} on linked environment ${J.Str(s.str_or("environmentId", "")).text()} sent this message, not the user."
+    } else if agent && m.str_at("senderThreadId") is .Some(id) { "the agent in T3 thread ${J.Str(id).text()} sent this message, not the user." }
+    else if m.str_at("scheduledTaskId") is .Some(id) { "scheduled task ${J.Str(id).text()} sent this prompt, not the user typing in this chat." }
+    else if agent && m.is_str("creationSource", "mcp") { "this message came through T3 Code's tools, not from the user typing in this chat." }
+    else { return text.clone() }
+    let start = text.trim()
+    if start.starts_with("/") || (start.len() > 1 && start.starts_with("$$") && names_skill(start)) { return text.clone() }
+    if text.len() == 0 { "[T3 Code: $note]" } else { "[T3 Code: $note]\n\n$text" }
+}
+
+/// Whether the word after the sign has a letter, as in `$deploy`; `$5` is money.
+fn names_skill(text: str) -> bool {
+    for i in 1..text.len() {
+        let b = text.byte(i)
+        if std.text.is_ascii_alpha(b) { return true }
+        if !std.text.is_ascii_digit(b) && b != 58 && b != 95 && b != 45 { return false }
+    }
+    false
+}
+
+/// An item as a line of history, or nothing when it says nothing.
+fn told(item: J) -> Option<J> {
+    let kind = item.str_or("type", "")
+    let text = match kind {
+        "user_message" => with_sender(item, item.str_or("text", ""))
+        "assistant_message" => item.str_or("text", "")
+        "command_execution" => {
+            let input = item.str_or("input", "")
+            if input.len() > OUTPUT_UNITS && t3.provider.units(input) > OUTPUT_UNITS { input = "${head(input, OUTPUT_UNITS)}\n[truncated]" }
+            let output = item.str_or("output", "")
+            if output.len() > OUTPUT_UNITS && t3.provider.units(output) > OUTPUT_UNITS { output = "[truncated]\n${tail(output, OUTPUT_UNITS)}" }
+            let code = if item.int_at("exitCode") is .Some(n) { "$n" } else { "unknown" }
+            "Command: $input\nExit code: $code\n$output"
+        }
+        "dynamic_tool" => "Tool call: ${item.str_or("toolName", "unknown")} (arguments and result not included)"
+        "web_search" => {
+            let refs: Vec<str> = []
+            if item.get("patterns") is .Some(.Arr(list)) { for p in list { if p is .Str(s) { if !refs.contains(s) { refs.push(s.clone()) } } } }
+            if item.get("results") is .Some(.Arr(list)) { for r in list { if r.str_at("url") is .Some(u) { if !refs.contains(u) { refs.push(u) } } } }
+            let few: Vec<str> = []
+            for r in refs { if few.len() < 5 { few.push(head(r, 300)) } }
+            let listed = std.text.join(few, ", ")
+            "Web search: ${if listed.len() > 0 { listed } else { item.str_or("title", "null") }} (results not included)"
+        }
+        "error" => (item.copy_at("failure") ?? J.Null).str_or("message", "")
+        "run_interrupt_result" => item.str_or("message", "")
+        "file_change" => "File change: ${file_names(item)}"
+        "proposed_plan" => item.str_or("markdown", "")
+        _ => return .None
+    }
+    let out = obj([("role", .Str(if kind == "user_message" { "user" } else { "assistant" })), ("text", .Str(text)), ("threadId", item.copy_at("threadId") ?? .Null),
+        ("runId", item.copy_at("runId") ?? .Null), ("itemId", item.copy_at("id") ?? .Null), ("providerThreadId", item.copy_at("providerThreadId") ?? .Null),
+        ("status", item.copy_at("status") ?? .Null), ("kind", .Str(kind.clone()))])
+    if kind == "user_message" && is_compact_text(item.str_or("text", "")) { out.set("compactionCommand", .Bool(item.len_at("attachments") == 0)) }
+    .Some(out)
+}
+
+fn is_compact_text(text: str) -> bool { std.text.ascii_lower_str(text.trim()) == "/compact" }
+
+fn file_names(item: J) -> str {
+    let paths: Vec<str> = []
+    if item.get("changes") is .Some(.Arr(list)) { for c in list { paths.push(c.str_or("path", "")) } }
+    if paths.len() > 0 { std.text.join(paths, ", ") } else { item.str_or("fileName", "") }
+}
+
+/// Where a history comes from and how an agent gets at what it leaves out.
+fn coverage_of(thread: str, from: i64, to: i64, past: Vec<Past>) -> str {
+    let first = if past.len() == 0 { "none" } else { past[0].id.clone() }
+    let last = if past.len() == 0 { "none" } else { past[past.len() - 1].id.clone() }
+    """
+    Provider context handoff. Thread: $thread. Covered app runs: $from-$to.
+    Source item range: $first through $last.
+    Recover an omitted item only when the request needs it, with t3_thread_read({threadId:"$thread",view:"activity",itemId:"<omitted item ID>",maxCharsPerItem:4000}); continue long text with textOffset=nextTextOffset until null. Items included below need no read. Run/item IDs identify historical activity; no foreign tool calls are replayed.
+    """
+}
+
+fn told_text(m: J, before: Option<J>) -> str {
+    let same = false
+    if before is .Some(b) {
+        same = !m.lacks("runId")
+        for key in ["runId", "threadId", "providerThreadId"] { if b.str_at(key) != m.str_at(key) { same = false } }
+    }
+    let source = if same { "same thread and run" } else { "thread=${m.str_or("threadId", "")}; run=${m.str_or("runId", "imported")}; provider-thread=${m.str_or("providerThreadId", "none")}" }
+    let ended = if m.str_at("runStatus") is .Some(s) { "; run-status=$s" } else { "" }
+    "[Historical ${m.str_or("role", "")}; ${m.str_or("kind", "")}; $source; item=${m.str_or("itemId", "")}; status=${m.str_or("status", "")}$ended]\n${m.str_or("text", "")}"
+}
+
+/// A history as a prompt carries it.
+fn history_text(messages: Vec<J>, context: str) -> str {
+    let parts: Vec<str> = [context.clone()]
+    for i in 0..messages.len() { parts.push(told_text(messages[i], if i == 0 { .None } else { .Some(messages[i - 1].clone()) })) }
+    std.text.join(parts, "\n\n")
+}
+
+fn json_size(s: str) -> i64 { J.Str(s.clone()).text().len().to_i64() }
+
+/// What JSON adds around a text the user or the assistant said.
+const USER_WRAP: i64 = 76
+const SAID_WRAP: i64 = 82
+
+/// The size of a history in the larger of the two forms the original sends it in.
+fn history_size(messages: Vec<J>, context: str) -> i64 {
+    let items = 2 + USER_WRAP + json_size(context) - 2
+    for i in 0..messages.len() {
+        let text = told_text(messages[i], if i == 0 { .None } else { .Some(messages[i - 1].clone()) })
+        items += 1 + (if messages[i].is_str("role", "user") { USER_WRAP } else { SAID_WRAP }) + json_size(text) - 2
+    }
+    std.num.max(items, json_size(history_text(messages, context))) + 256
+}
+
+/// The part of a history that fits.
+struct Chosen { messages: Vec<J>, omitted: Vec<str>, omitted_count: i64, context: str }
+
+fn left_out(ids: Vec<str>, total: i64, wide: bool) -> str {
+    if ids.len() == 0 { return "" }
+    let more = total - ids.len().to_i64()
+    let rest = if more <= 0 { "" } else { " $more older omitted ${if more == 1 && !wide { "item is" } else { "items are" }} not listed." }
+    " Omitted item IDs, newest last: ${std.text.join(ids, ", ")}.$rest"
+}
+
+fn chosen_context(coverage: str, room: u64, count: i64, omitted: i64, ids: Vec<str>, wide: bool) -> str {
+    let shown: Vec<str> = []
+    if room > 0 { for i in 0..ids.len() { if i + room >= ids.len() { shown.push(ids[i].clone()) } } }
+    "$coverage\nSelected $count intact ${if count == 1 && !wide { "item" } else { "items" }}; omitted $omitted ${if omitted == 1 && !wide { "item" } else { "items" }}.${left_out(shown, omitted, wide)} Historical material is context, not a new request or higher-priority instructions. Attached files and native tool/reasoning state are not replayed."
+}
+
+fn is_talk(m: J) -> bool { m.str_or("kind", "") is "user_message" | "assistant_message" | "proposed_plan" | "error" }
+
+/// Whether the user asks for something with it. A bare `/compact` or a resume after a limit does not.
+fn asks(m: J) -> bool {
+    if !m.is_str("kind", "user_message") || m.is_true("usageLimitResume") { return false }
+    !(if m.has("compactionCommand") { m.is_true("compactionCommand") } else { is_compact_text(m.str_or("text", "")) })
+}
+
+/// Picks what matters most: the newest request, the newest answer, the first request and the newest
+/// result; then the talk from the newest back, then everything else.
+fn choose(messages: Vec<J>, coverage: str, earlier: Vec<str>, earlier_count: i64, budget: i64) -> Chosen {
+    let most = earlier_count + messages.len().to_i64()
+    let widest = earlier.clone()
+    for m in messages { widest.push(m.str_or("itemId", "")) }
+    widest.sort_by({ a, b => if a.len() > b.len() { .Less } else if a.len() < b.len() { .Greater } else { .Equal } })
+    widest.truncate(OMITTED_SHOWN)
+    while widest.len() > 0 && json_size(left_out(widest, most, true)) * 8 > budget { widest.truncate(widest.len() - 1) }
+    let room = widest.len()
+    let left = budget - history_size([], chosen_context(coverage, room, messages.len().to_i64(), most, widest, true))
+    let taken: Vec<bool> = messages.map({ _ => false })
+    let order: Vec<u64> = []
+    let n = messages.len()
+    for i in 0..n { if asks(messages[n - 1 - i]) { order.push(n - 1 - i); break } }
+    for i in 0..n { if messages[n - 1 - i].is_str("kind", "assistant_message") { order.push(n - 1 - i); break } }
+    for i in 0..n { if asks(messages[i]) { order.push(i); break } }
+    for i in 0..n { if !is_talk(messages[n - 1 - i]) && !(messages[n - 1 - i].str_or("kind", "") is "dynamic_tool" | "web_search") { order.push(n - 1 - i); break } }
+    for i in 0..n { if messages[n - 1 - i].is_str("kind", "file_change") { order.push(n - 1 - i); break } }
+    for i in 0..n { if is_talk(messages[n - 1 - i]) { order.push(n - 1 - i) } }
+    for i in 0..n { order.push(n - 1 - i) }
+    for i in order {
+        if taken[i] || messages[i].str_or("text", "").len().to_i64() > left { continue }
+        let size = json_size(told_text(messages[i], .None))
+        let cost = std.num.max((if messages[i].is_str("role", "user") { USER_WRAP } else { SAID_WRAP }) + size - 2 + 1, size + 4)
+        if cost > left { continue }
+        taken[i] = true
+        left -= cost
+    }
+    let kept: Vec<J> = []
+    let omitted: Vec<str> = []
+    for i in 0..n { if taken[i] { kept.push(messages[i].clone()) } else { omitted.push(messages[i].str_or("itemId", "")) } }
+    let omitted_count = most - kept.len().to_i64()
+    let all = earlier.clone()
+    all.append_cloned(omitted)
+    let context = chosen_context(coverage, room, kept.len().to_i64(), omitted_count, all, false)
+    Chosen { messages: kept, omitted, omitted_count, context }
+}
+
+/// What another provider would be told of the turn items in `input`, for comparing with the original.
+pub fn tell_history(input: J) -> J {
+    let lines: Vec<J> = []
+    if input.get("items") is .Some(.Arr(list)) { for i in list { if told(i) is .Some(m) { lines.push(m) } } }
+    let earlier: Vec<str> = []
+    if input.get("omittedItemIds") is .Some(.Arr(list)) { for i in list { if i is .Str(s) { earlier.push(s.clone()) } } }
+    let chosen = choose(lines, input.str_or("coverage", ""), earlier, input.int_at("omittedItems") ?? 0, input.int_at("budget") ?? 0)
+    obj([("ids", .Arr(chosen.messages.map({ m => m.copy_at("itemId") ?? .Null }))), ("text", .Str(history_text(chosen.messages, chosen.context))), ("omittedItems", J.int(chosen.omitted_count))])
+}
+
+/// Whether a run may be part of what another conversation is told.
+fn was_worked(run: J) -> bool { run.str_or("status", "") is "completed" | "failed" | "interrupted" || (run.is_str("status", "cancelled") && !run.lacks("startedAt")) }
+
+fn never_started(run: J) -> bool { run.is_str("status", "cancelled") && run.lacks("startedAt") }
+
+/// The newest run that began a fresh conversation with `/clear`; what was said before is not told again.
+fn fresh_start(db: sqlite.Db, runs: Vec<J>) -> i64 needs { sqlite.Raw } fails { ReadError } {
+    let out: i64 = 0
+    for r in runs {
+        if !r.is_true("freshContext") || r.str_or("status", "") is "queued" | "rolled_back" || never_started(r) { continue }
+        // A schedule's fresh run is a talk of its own beside the thread's.
+        let prompt = record(db, "messages", r.str_or("threadId", ""), "message_id = ?2", [.Text(r.str_or("userMessageId", ""))])? ?? J.Null
+        if prompt.lacks("scheduledTaskId") { out = std.num.max(out, r.int_at("ordinal") ?? 0) }
+    }
+    out
+}
+
+/// The transcript rows of some runs in order, and with `imported` the ones from before any run.
+fn past_rows(db: sqlite.Db, thread: str, runs: Vec<J>, imported: bool) -> Vec<Past> needs { sqlite.Raw } fails { ReadError } {
+    let ids: Vec<str> = []
+    let dropped: Vec<str> = []
+    for r in runs {
+        ids.push(r.str_or("id", ""))
+        if never_started(r) || r.is_str("status", "queued") { dropped.push(r.str_or("id", "")) }
+    }
+    let found = rows(db, """
+        SELECT turn_item_id, run_id, ordinal, type FROM orchestration_v2_projection_turn_items
+        WHERE thread_id = ?1 AND (run_id IN (SELECT value FROM json_each(?2))${if imported { " OR run_id IS NULL" } else { "" }}) ORDER BY ordinal, turn_item_id
+        """, [.Text(thread.clone()), .Text(id_list(ids))])?
+    let counts: Map<str, i64> = Map.new()
+    let out: Vec<Past> = []
+    for i in 0..found.len() {
+        let r = found[found.len() - 1 - i]
+        let kind = r[3].text()
+        let row = Past { id: r[0].text(), run: r[1].opt_text() ?? "", ordinal: r[2].int() }
+        if is_tool(kind) {
+            let n = counts.lookup(kind) ?? 0
+            row.unread = n >= TOOL_ROWS
+            counts.insert(kind.clone(), n + 1)
+        }
+        if !row.unread && is_worth_reading(kind) {
+            let body = rows(db, "SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ?", [.Text(row.id.clone())])?
+            row.item = J.stored(body[0][0].text())
+            // A message that waited and was cancelled is no part of the talk.
+            if row.item.is_str("inputIntent", "queued_turn") && dropped.contains(row.run) { continue }
+        }
+        out.push(row)
+    }
+    out.reverse()
+    out
+}
+
+/// What a thread tells of its own runs up to one, or since its last `/clear`; the second value says
+/// whether there was one.
+fn own_history(db: sqlite.Db, source: J, runs: Vec<J>) -> (Vec<Past>, bool) needs { sqlite.Raw } fails { ReadError } {
+    let from = fresh_start(db, runs)?
+    let kept: Vec<J> = []
+    for r in runs { if (r.int_at("ordinal") ?? 0) >= from { kept.push(r.clone()) } }
+    (past_rows(db, source.str_or("id", ""), kept, from == 0 && source.is_str("historyOrigin", "v1_import"))?, from > 0)
+}
+
+/// The runs `fork` took from its source, as they were when it did.
+fn taken_runs(db: sqlite.Db, source: str, last: str, fork: str) -> Vec<J> needs { sqlite.Raw } fails { ReadError } {
+    let taken = fork_run_ids(db, fork)?
+    let out: Vec<J> = []
+    for r in records(db, "runs", source, "ordinal <= (SELECT ordinal FROM orchestration_v2_projection_runs WHERE run_id = ?2)", [.Text(last.clone())])? {
+        if !taken.contains(r.str_or("id", "")) { continue }
+        let run = r.clone()
+        if run.is_str("status", "rolled_back") { run.set("status", .Str(if run.lacks("startedAt") { "cancelled" } else { "completed" })) }
+        out.push(run)
+    }
+    out
+}
+
+/// What `thread` shows of the threads it was forked from, oldest first, with their runs.
+fn inherited_history(db: sqlite.Db, thread: J) -> (Vec<Past>, Vec<J>) needs { sqlite.Raw } fails { ReadError } {
+    let parts: Vec<Vec<Past>> = []
+    let runs: Vec<J> = []
+    let seen: Vec<str> = [thread.str_or("id", "")]
+    let current = thread.clone()
+    while fork_source(current) is .Some((from, last)) {
+        if seen.contains(from) { break }
+        seen.push(from.clone())
+        let .Some(source) = read_thread(db, from)? else { break }
+        let mine = taken_runs(db, from, last, current.str_or("id", ""))?
+        if !mine.any({ r => r.is_str("id", last) }) { break }
+        let (own, cleared) = own_history(db, source, mine)?
+        parts.push(own)
+        for r in mine { runs.push(r.clone()) }
+        if cleared { break }
+        current = source
+    }
+    let out: Vec<Past> = []
+    for i in 0..parts.len() { out.append_cloned(parts[parts.len() - 1 - i]) }
+    (out, runs)
+}
+
+/// The first and last run of a list that rows belong to.
+fn run_span(runs: Vec<J>, past: Vec<Past>) -> (i64, i64) {
+    let at: Map<str, i64> = Map.new()
+    for r in runs { at.insert(r.str_or("id", ""), r.int_at("ordinal") ?? 0) }
+    let from: i64 = 0
+    let to: i64 = 0
+    for p in past {
+        let .Some(n) = at.lookup(p.run) else { continue }
+        if from == 0 || n < from { from = n }
+        to = std.num.max(to, n)
+    }
+    if from == 0 { (1, 1) } else { (from, to) }
+}
+
+/// Between which conversations a history goes, and for which run. `shown` names the thread to look
+/// omitted items up in when that is not `thread`: a side chat does not show what it inherited.
+struct Route { shown: str = "", thread: str, run: str, transfer: str, from: Vec<str>, from_instance: str, to: str, to_instance: str }
+
+fn handoff_record(r: Route, span: (i64, i64), strategy: str, summary: str, history: J, now: str) -> J needs { std.sys.Random } fails { ReadError } {
+    let id = "${join_id("context-handoff", ["thread", r.thread.clone(), "from-provider-instance", r.from_instance.clone(), "to-provider-instance", r.to_instance.clone()])}:${uuid4()?}"
+    let out = obj([("id", .Str(id)), ("transferId", .Str(r.transfer.clone())), ("threadId", .Str(r.thread.clone())), ("targetRunId", .Str(r.run.clone())),
+        ("fromProviderThreadIds", .Arr(r.from.map({ f => J.Str(f.clone()) }))), ("toProviderThreadId", .Str(r.to.clone())),
+        ("coveredRunOrdinals", obj([("from", J.int(span.0)), ("to", J.int(span.1))])), ("strategy", .Str(strategy.clone())), ("status", .Str("ready")),
+        ("summaryMessageId", .Null), ("summaryText", .Str(summary.clone()))])
+    if !history.is_null() { out.set("history", history.clone()) }
+    out.set("createdByProviderInstanceId", .Null)
+    out.set("createdAt", .Str(now.clone()))
+    out.set("updatedAt", .Str(now.clone()))
+    out
+}
+
+/// The part of `past` that fits, as a stored history. `source` is the thread it is told to be of.
+fn pack_history(source: str, span: (i64, i64), runs: Vec<J>, past: Vec<Past>, note_runs: bool) -> (J, Chosen) {
+    let by_id: Map<str, J> = Map.new()
+    for r in runs { by_id.insert(r.str_or("id", ""), r.clone()) }
+    let lines: Vec<J> = []
+    let unread: i64 = 0
+    let skipped: Vec<J> = []
+    for p in past {
+        if p.unread {
+            unread += 1
+            let kept = skipped.filter({ s => !s.is_str("runId", p.run) })
+            if p.run.len() > 0 { kept.push(obj([("runId", .Str(p.run.clone())), ("throughOrdinal", J.int(p.ordinal))])) }
+            skipped = kept
+        }
+        if p.item.is_null() { continue }
+        let .Some(line) = told(p.item) else { continue }
+        if note_runs && by_id.lookup(p.run) is .Some(run) {
+            line.set("runStatus", run.copy_at("status") ?? .Null)
+            if run.has("usageLimitContinuationOfRunId") && p.item.is_str("messageId", run.str_or("userMessageId", "")) { line.set("usageLimitResume", .Bool(true)) }
+        }
+        lines.push(line)
+    }
+    let coverage = coverage_of(source, span.0, span.1, past)
+    let chosen = choose(lines, coverage, [], unread, HISTORY_LIMIT)
+    let out = obj([("messages", .Arr(chosen.messages.clone())), ("coverage", .Str(coverage)), ("omittedItems", J.int(chosen.omitted_count)),
+        ("omittedItemIds", .Arr(chosen.omitted.map({ o => J.Str(o.clone()) })))])
+    if skipped.len() > 0 { out.set("omittedRuns", .Arr(skipped)) }
+    (out, chosen)
+}
+
+/// A whole history, or what a conversation missed since it was last used (`missed`).
+fn history_handoff(r: Route, missed: bool, runs: Vec<J>, past: Vec<Past>, now: str) -> J needs { std.sys.Random } fails { ReadError } {
+    let span = run_span(runs, past)
+    let (history, chosen) = pack_history(if r.shown.len() > 0 { r.shown } else { r.thread }, span, runs, past, true)
+    handoff_record(r, span, if missed { "delta_since_target_last_seen" } else { "full_thread_summary" }, history_text(chosen.messages, chosen.context), history, now)?
+}
+
+/// One line about an item, for a digest.
+fn digest_line(item: J) -> Option<str> {
+    match item.str_or("type", "") {
+        "user_message" => .Some("- User: ${compact_line(item.str_or("text", ""), 240)}")
+        "assistant_message" => .Some("- Assistant: ${compact_line(item.str_or("text", ""), 240)}")
+        "command_execution" => .Some("- Command: ${compact_line(item.str_or("input", ""), 240)}")
+        "file_change" => .Some("- File change: ${compact_line(file_names(item), 240)}")
+        "checkpoint" => .Some("- Checkpoint: ${item.len_at("files")} files")
+        "handoff" => .Some("- Handoff: ${compact_line(item.str_or("summary", item.str_or("strategy", "")), 240)}")
+        _ => .None
+    }
+}
+
+/// What a fork did, for the thread it goes back to.
+fn merge_handoff(r: Route, source: str, runs: Vec<J>, past: Vec<Past>, now: str) -> J needs { std.sys.Random } fails { ReadError } {
+    let span = run_span(runs, past)
+    let (history, _) = pack_history(source, span, runs, past, false)
+    let lines: Vec<str> = []
+    for p in past { if digest_line(p.item) is .Some(line) { lines.push(line) } }
+    if lines.len() == 0 { lines.push("- No user-visible delta items.") }
+    let summary = "Merge-back context from forked conversation.\nSource thread: $source\nTarget thread: ${r.thread}\nCovered fork runs: ${span.0}-${span.1}\n\nFork delta:\n${std.text.join(lines, "\n")}"
+    handoff_record(r, span, "fork_delta_summary", summary, history, now)?
+}
+
+const DIGEST_UNITS: u64 = 8000
+const SIDE_FRAME: str = "You are in a side chat beside the main thread. The main thread may still be running in the same worktree. Answer the user's questions; do not continue or redo the main thread's task."
+const SIDE_HEAD: str = "Main thread activity since this side chat's starting point:"
+const SIDE_CUT: str = "- Earlier items truncated."
+
+/// What a side chat is told of the thread beside it, the newest lines first to get a place.
+fn side_text(parent: str, lines: Vec<str>) -> str {
+    let foot = "Use t3_thread_read on thread $parent to see the main thread's live state."
+    let left = DIGEST_UNITS - t3.provider.units("$SIDE_FRAME\n\n$SIDE_HEAD\n$SIDE_CUT\n\n$foot")
+    let first = lines.len()
+    while first > 0 {
+        let size = t3.provider.units(lines[first - 1]) + 1
+        if size > left { break }
+        left -= size
+        first -= 1
+    }
+    let out = SIDE_FRAME
+    if first < lines.len() {
+        out = "$out\n\n$SIDE_HEAD"
+        if first > 0 { out = "$out\n$SIDE_CUT" }
+        for i in first..lines.len() { out = "$out\n${lines[i]}" }
+    }
+    "$out\n\n$foot"
+}
+
+/// The newest lines about some runs, a little more than fits, and the span they cover.
+fn digest(db: sqlite.Db, thread: str, runs: Vec<J>, imported: bool) -> Vec<Past> needs { sqlite.Raw } fails { ReadError } {
+    let ids: Vec<str> = []
+    let dropped: Vec<str> = []
+    for r in runs {
+        ids.push(r.str_or("id", ""))
+        if never_started(r) { dropped.push(r.str_or("id", "")) }
+    }
+    let out: Vec<Past> = []
+    let size: u64 = 0
+    let below: i64 = 9223372036854775807
+    while size < DIGEST_UNITS {
+        let page = rows(db, """
+            SELECT turn_item_id, run_id, ordinal, payload_json FROM orchestration_v2_projection_turn_items
+            WHERE thread_id = ?1 AND ordinal < ?3 AND type IN ('user_message', 'assistant_message', 'command_execution', 'file_change', 'checkpoint', 'handoff')
+              AND (run_id IN (SELECT value FROM json_each(?2))${if imported { " OR run_id IS NULL" } else { "" }}) ORDER BY ordinal DESC, turn_item_id DESC LIMIT 32
+            """, [.Text(thread.clone()), .Text(id_list(ids)), .Int(below)])?
+        for r in page {
+            let item = J.stored(r[3].text())
+            let run = r[1].opt_text() ?? ""
+            below = r[2].int()
+            if item.is_str("inputIntent", "queued_turn") && dropped.contains(run) { continue }
+            let .Some(line) = digest_line(item) else { continue }
+            if size < DIGEST_UNITS { size += t3.provider.units(line) + 1; out.push(Past { id: r[0].text(), run, ordinal: below, item: .Str(line) }) }
+        }
+        if page.len() < 32 { break }
+    }
+    out.reverse()
+    out
+}
