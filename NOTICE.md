@@ -32,3 +32,6 @@ SOFTWARE.
 ```
 
 `vendor/httpd` is a changed copy of Blood's `http` package, under the licence in `vendor/httpd/LICENSE`.
+
+Native relay connections and sign-in use [OpenSSL](https://openssl-library.org/), copyright
+The OpenSSL Project Authors. See the [Apache License 2.0](docs/licenses/OpenSSL.txt).

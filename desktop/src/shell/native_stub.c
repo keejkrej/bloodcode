@@ -19,6 +19,7 @@ int32_t t3_shell_test_key(uint64_t host, uint32_t ch, uint32_t mods) { (void)hos
 int32_t t3_shell_test_menu(uint32_t tag) { (void)tag; return 0; }
 int32_t t3_shell_test_unseen(void) { return 0; }
 void t3_shell_quit_mode(uint32_t mode) { (void)mode; }
+void t3_shell_show_window(void) {}
 int32_t t3_shell_test_window(uint32_t what) { (void)what; return 0; }
 
 int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *url, uint64_t len) { (void)tab; (void)url; (void)len; return 0; }

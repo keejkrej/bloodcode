@@ -1,0 +1,105 @@
+namespace t3.orch
+
+priv fn long_turn(db: sqlite.Db) needs { sqlite.Raw } fails { sqlite.Error } {
+    db.script(r#"
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t','p','','','','','','','{"id":"t"}');
+        INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+          VALUES ('r','t',1,'','completed','','{"id":"r","ordinal":1,"status":"completed"}');
+        INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          VALUES ('i1','t','r',1,'user_message','completed','','{"id":"i1","type":"user_message","createdBy":"user","inputIntent":"turn_start","messageId":"m","text":"Go"}');
+        WITH RECURSIVE steps(n) AS (SELECT 2 UNION ALL SELECT n + 1 FROM steps WHERE n < 2200)
+          INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+          SELECT 'i' || n, 't', 'r', n, 'reasoning', 'completed', '', json_object('id','i' || n,'type','reasoning','text','work') FROM steps;
+    "#)?
+}
+
+test "a long turn opens with its prompt and pages past a missing cursor without gaps" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("long-turn")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        long_turn(db)?
+        let open = read_snapshot(db, "t", .Opening { prompt: true })?
+        assert !open.rest.more && open.rest.cursor.is_none() && open.rest.latest == .Some(2200)
+        let showing = members(open.projection, "visibleTurnItems")
+        assert showing.len() == 76 && showing[0].is_str("sourceItemId", "i1") && showing[1].is_str("sourceItemId", "i2126")
+        let .Some(place) = read_place(open.rest.gap ?? "") else { assert false; return }
+        assert place.ordinal == .Some(2126)
+        // The user message lies well before this range. Its presence still selects
+        // the 1,000-row limit and the flag that lets the client jump to it.
+        db.script("DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'i2126'")?
+        let older = read_history(db, "t", Wish { place: place.clone() })?
+        assert older.len_at("items") == 1000 && older.is_true("hasEarlierUserMessage")
+        let rows = members(older, "items")
+        for i in 0..rows.len() {
+            assert rows[i].is_str("sourceItemId", "i${1126 + i}")
+            assert !rows[i].lacks("item")
+        }
+        let .Some(next) = read_place(older.str_or("nextCursor", "")) else { assert false; return }
+        assert next.ordinal == .Some(1126)
+        let talk = read_history(db, "t", Wish { place: next.clone(), conversation: true })?
+        assert talk.len_at("items") == 0 && talk.is_true("hasMoreHistory") && talk.is_true("hasEarlierUserMessage")
+        let .Some(last) = read_place(talk.str_or("nextCursor", "")) else { assert false; return }
+        let first = read_history(db, "t", Wish { place: last, conversation: true })?
+        assert first.len_at("items") == 1 && !first.is_true("hasMoreHistory")
+        // A held input counts for the newest ordinal but never appears in history.
+        db.script(r#"
+            INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+              VALUES ('q','t',2,'','queued','','{"id":"q","ordinal":2,"status":"queued"}');
+            INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, ordinal, type, status, updated_at, payload_json)
+              VALUES ('queued','t','q',2201,'user_message','completed','','{"id":"queued","type":"user_message","inputIntent":"queued_turn","createdBy":"user"}');
+        "#)?
+        let again = read_snapshot(db, "t", .Opening { prompt: false })?
+        assert again.rest.latest == .Some(2201) && again.rest.more && again.rest.gap.is_none()
+        assert members(again.projection, "visibleTurnItems")[74].is_str("sourceItemId", "i2200")
+    }
+}
+
+test "indexed item visibility agrees with whole reads after rollbacks, cancelled inputs and superseded stops" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("item-visibility")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script(r#"
+            INSERT INTO orchestration_v2_projection_threads
+              (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+              VALUES ('t','p','','','','','','','{"id":"t"}');
+            INSERT INTO orchestration_v2_projection_runs (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+              VALUES ('old','t',1,'','rolled_back','','{}'), ('held','t',2,'','cancelled','','{}'),
+                ('started','t',3,'','cancelled','','{"startedAt":"then"}'), ('r','t',4,'','completed','','{}');
+            INSERT INTO orchestration_v2_projection_run_attempts
+              (attempt_id, thread_id, run_id, attempt_ordinal, root_node_id, provider, provider_thread_id, status, payload_json)
+              VALUES ('a','t','r',1,'n','','','superseded','{}');
+            INSERT INTO orchestration_v2_projection_turn_items (turn_item_id, thread_id, run_id, node_id, ordinal, type, status, updated_at, payload_json)
+              VALUES ('first','t',NULL,NULL,1,'reasoning','completed','','{}'), ('gone','t','old',NULL,2,'reasoning','completed','','{}'),
+                ('cancel','t','held',NULL,3,'user_message','completed','','{"inputIntent":"queued_turn"}'),
+                ('sent','t','started',NULL,4,'user_message','completed','','{"inputIntent":"queued_turn"}'),
+                ('stop','t','r','n',5,'run_interrupt_result','completed','','{}'),
+                ('a','t','r',NULL,6,'command_execution','completed','','{"id":"a","type":"command_execution","output":"detail"}'),
+                ('b','t','r',NULL,6,'reasoning','completed','','{}');
+        "#)?
+        let bounded = last_items(db, "t", 10, .None)?
+        assert bounded.map({ i => i.id.clone() }) == ["first", "sent", "a", "b"]
+        let whole = read_timeline(db, "t")?
+        assert whole.map({ i => i.item.clone() }) == bounded.map({ i => i.id.clone() })
+        let command = J.stored(whole[2].body.text())
+        assert command.is_true("outputOmitted") && command.lacks("output")
+        // The identity wins over a stale ordinal. Break equal ordinals by id.
+        let at = Place { thread: "t", item: "b", ordinal: .Some(3), position: 0 }
+        assert last_items(db, "t", 1, .Some(at.clone()))?[0].id == "a"
+        at.inclusive = true
+        assert last_items(db, "t", 1, .Some(at))?[0].id == "b"
+        db.script("INSERT INTO orchestration_v2_projection_turn_items (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json) VALUES ('asked','t','r',4,'run_interrupt_request','completed','','{}')")?
+        let shown = last_items(db, "t", 10, .None)?
+        assert shown.map({ i => i.id.clone() }) == ["first", "asked", "sent", "stop", "a", "b"]
+        assert read_timeline(db, "t")?.map({ i => i.item.clone() }) == shown.map({ i => i.id.clone() })
+    }
+}

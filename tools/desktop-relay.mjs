@@ -1,0 +1,103 @@
+// Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY
+// Real desktop client, hub and embedded connectors. Only the Railway issuer and OS
+// Keychain are stand-ins. All listeners and the test DNS provider stay on loopback.
+import fs from "node:fs";
+import net from "node:net";
+import path from "node:path";
+import { once } from "node:events";
+import { fleet } from "./fleet-machines.mjs";
+import { Browser, check, finish, freePort, press, relay, root, signInService, start, stop, until } from "../relay/check/stand.mjs";
+
+const [probe, server, hub] = process.argv.slice(2).map((name) => fs.realpathSync(name));
+if (!probe || !server || !hub) throw new Error("Usage: node tools/desktop-relay.mjs PROBE BLOODCODE RELAY");
+const { certificate, homeOf, proxy } = fleet(root);
+const ca = certificate("root");
+const leaf = certificate("relay", "DNS:connect.localhost,DNS:*.connect.localhost", ca);
+const front = await freePort();
+const domain = "connect.localhost:" + front;
+const origin = "https://" + domain;
+const envFor = (name) => ({
+  HOME: fs.mkdtempSync(path.join(root, "user-")), BLOODCODE_HOME: homeOf(name),
+  BLOODCODE_RELAY_CA: ca.pem, T3_RELAY_CA: ca.pem,
+});
+
+async function completed(child, label) {
+  const over = await until(() => child.exitCode !== null || child.signalCode, 60000);
+  if (!over || child.exitCode !== 0) {
+    const step = child.said.match(/gave up on ([a-z-]+)\b/)?.[1];
+    throw new Error(label + " failed" + (step ? " during " + step : ""));
+  }
+  return child.said;
+}
+async function control(env, ...args) {
+  const cmd = start(server, ["relay", ...args, "--json"], env);
+  return JSON.parse(await completed(cmd, "relay " + args[0]));
+}
+const machines = [];
+for (const name of ["Office", "Workshop"]) {
+  const env = envFor(name);
+  const { key } = await control(env, "prepare");
+  machines.push({ name, key, env });
+}
+const railway = await signInService();
+const registered = machines.map(({ key, name }) => ({ key, name }));
+const r = await relay(hub, railway, { env: {
+  RELAY_DOMAIN: domain, RELAY_TEST_TLS: "yes", RELAY_MACHINES: JSON.stringify(registered),
+} });
+const edge = await proxy("127.0.0.1", 0, r.port, leaf);
+// The browser fixture speaks HTTP to the listener. Both native clients use TLS.
+const door = net.createServer((a) => {
+  a.on("error", () => a.destroy());
+  a.once("data", (chunk) => {
+    const b = net.connect(chunk[0] === 22 ? edge.server.address().port : r.port, "127.0.0.1");
+    b.on("error", () => b.destroy());
+    a.on("close", () => b.destroy());
+    b.on("close", () => a.destroy());
+    b.write(chunk);
+    a.pipe(b).pipe(a);
+  });
+}).listen(front, "127.0.0.1");
+await once(door, "listening");
+
+for (const { env, name } of machines) {
+  const child = start(server, ["serve", "--port", "0", "--host", "127.0.0.1", "--no-browser"], env);
+  const runtime = path.join(env.BLOODCODE_HOME, "userdata/server-runtime.json");
+  if (!(await until(() => fs.existsSync(runtime) && JSON.parse(fs.readFileSync(runtime)).pid === child.pid, 30000))) {
+    throw new Error("Loopback server failed to start");
+  }
+  const link = await control(env, "join", origin, "--name", name);
+  if (!check(name + " joins its own HTTPS subdomain", link.state === "online" && new URL(link.url).host.endsWith("." + domain))) {
+    throw new Error("Could not register machine");
+  }
+}
+const desktop = envFor("desktop");
+const store = fs.mkdtempSync(path.join(root, "keychain-"));
+const data = path.join(desktop.BLOODCODE_HOME, "userdata");
+const vault = () => fs.readdirSync(store).filter((k) => k.startsWith("item-") && fs.statSync(path.join(store, k)).size);
+const launch = async (steps) => start(probe,
+  [server, desktop.BLOODCODE_HOME, String(await freePort()), "is:online", ...steps],
+  { ...desktop, RELAY: origin, RELAY_TEST_LOCAL: "yes", ROOT_PEM: ca.pem, KEYCHAIN: store });
+const online = ["signed-in", "count:3", "on:1", "is:online", "on:2", "is:online", "machines", "account"];
+const first = await launch(["count:1", "sign-in:", "page", ...online]);
+const url = await until(() => first.said.match(/  page (https:\/\/[^\s]+)/)?.[1], 30000);
+if (!url || new URL(url).origin !== origin) throw new Error("No authorization URL for this relay");
+const browser = new Browser();
+const { to } = await press(browser, await browser.open(url), { origin });
+const back = new URL(url).searchParams.get("redirect_uri");
+if (!/^http:\/\/127\.0\.0\.1:\d+\/back$/.test(back) || !to.startsWith(back + "?")) throw new Error("Unexpected callback address");
+const callback = await fetch(to, { redirect: "error", signal: AbortSignal.timeout(20000) });
+check("the app accepts the signed Railway sign-in", callback.ok && (await callback.text()).includes("You are signed in"));
+const output = await completed(first, "desktop login");
+const active = output.split("\n").filter((line) => /\.connect\.localhost:\d+ Reach\.Computer encrypted ACTIVE/.test(line));
+check("one login opens both remote machines under their registered names", railway.tokens === 1 && machines.every(({ name }) => active.some((line) => line.includes(" " + name + " ["))));
+check("only the Keychain holds all three remote sessions", vault().length === 3 && !fs.existsSync(path.join(data, "native-client-sessions")));
+const again = await launch([...online, "sign-out", "signed-out", "count:1", "wait:500", "error-free"]);
+await completed(again, "desktop restart");
+check("restart uses the same login and sign-out clears it", railway.tokens === 1 && vault().length === 0 && !JSON.parse(fs.readFileSync(path.join(data, "native-client-machines.json"))).machines.length);
+const last = await launch(["count:1", "signed-out", "error-free"]);
+await completed(last, "signed-out restart");
+check("the next start stays signed out", railway.tokens === 1 && vault().length === 0);
+await stop(r.child);
+door.close();
+edge.close();
+await finish();
