@@ -1,0 +1,286 @@
+/// Finds the pull request that a branch is the source of. What git knows is read once for a
+/// repository, not once for each of its branches, and GitHub is asked about 25 branches at a time.
+namespace t3.pulls
+
+/// A pull request as branches show it.
+@derive(Eq, Show)
+pub struct Found { pub number: i64, pub title: str, pub url: str, pub base: str, pub head: str, pub state: str, pub draft: bool, pub updated: str, pub ended: str }
+
+/// `VcsStatusChangeRequest`, or `null`.
+pub fn found_json(f: Option<Found>) -> str {
+    let x = f ?? return "null"
+    let o = t3.provider.js.Obj.new()
+    o.int("number", x.number)
+    o.text("title", x.title)
+    o.text("url", x.url)
+    o.text("baseRef", x.base)
+    o.text("headRef", x.head)
+    o.text("state", x.state)
+    if x.draft { o.flag("isDraft", true) }
+    o.raw("updatedAt", if x.updated.is_empty() { "null" } else { t3.provider.js.q(x.updated) })
+    o.done()
+}
+
+/// A branch as GitHub would know it.
+@derive(Eq, Show)
+pub struct Head {
+    /// The repository that a pull request would go to, as `owner/name`.
+    pub base: str
+    /// The branch's name there, and the repository it was pushed to. Empty when git does not say.
+    pub name: str
+    pub from: str
+    pub is_default: bool = false
+    /// False for a branch that exists only here.
+    pub published: bool = true
+    /// The pull request this branch was checked out for.
+    pub saved: str = ""
+}
+
+fn Head.key(h: Head) -> str { "${std.text.ascii_lower_str("${h.base}\n${h.from}")}\n${h.name}" }
+
+/// What git's configuration says about a repository and all its worktrees.
+struct Tree { common: str, stamp: str, at: i64, base: str, lines: Vec<(str, str)>, default: Option<str> }
+
+/// The last lookup of a branch. After a failure the pull request known before stays.
+struct Known { pull: Option<Found>, until: i64, failures: i64, sound: bool }
+
+struct Heads { trees: Vec<Tree> = [], folders: Map<str, str> = Map.new(), known: Map<str, Known> = Map.new(), states: Map<str, str> = Map.new() }
+
+const TREE_MS: i64 = 300_000
+const OPEN_MS: i64 = 60_000
+const NONE_MS: i64 = 300_000
+
+/// How long a failed lookup is left alone.
+fn failure_ms(n: i64) -> i64 {
+    let ms = 20_000i64
+    for _ in 1i64..std.num.min<i64>(n, 12) { ms *= 2 }
+    std.num.min<i64>(ms, 900_000)
+}
+
+/// The folder that all worktrees of a repository share, without running git where that is plain to see.
+fn Pulls.common_of(p: Pulls, cwd: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let at = std.path.join(cwd, ".git")
+    if (try std.sys.Fs.read_text(at)).ok() is .Some(text) {
+        if text.starts_with("gitdir: /") {
+            let dir = text["gitdir: ".len()..text.len()].trim().clone()
+            return if (try std.text.find(dir, "/.git/worktrees/")).ok() is .Some(i) { dir[0..i + 5].clone() } else { dir }
+        }
+    } else if (try std.sys.Fs.exists(std.path.join(at, "HEAD"))).ok() == .Some(true) { return at }
+    if p.heads.with_mutex({ mut h => h.folders.lookup(cwd) }) is .Some(known) { return known }
+    let common = if p.git.place(cwd) is .Some(x) { x.common_dir } else { "" }
+    p.heads.with_mutex({ mut h => if h.folders.len() > 1000 { h.folders = Map.new() }; h.folders.insert(cwd.clone(), common.clone()) })
+    common
+}
+
+fn Pulls.tree(p: Pulls, cwd: str, fresh: bool) -> Option<Tree> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let common = p.common_of(cwd)
+    if common.is_empty() { return .None }
+    let stamp = if (try std.sys.Fs.stat(std.path.join(common, "config"))).ok() is .Some(m) { "${m.modified.ns}:${m.len}" } else { "" }
+    let now = now_ms()
+    if !fresh {
+        let kept: Option<Tree> = p.heads.with_mutex({ mut h => match h.trees.find_index({ t => t.common == common && t.stamp == stamp && now - t.at < TREE_MS }) { .Some(i) => .Some(h.trees[i].clone()), .None => .None } })
+        if kept is .Some(t) { return .Some(t) }
+    }
+    let base = ""
+    if p.git.identity(cwd) is .Some(i) { if i.repository.host == "github.com" { base = i.repository.path.clone() } }
+    let lines: Vec<(str, str)> = []
+    let read = p.git.run(t3.vcs.Ask { op: "GitManager.branchPullRequest.config", cwd: cwd.clone(), args: ["config", "-z", "--get-regexp", r#"^(branch|remote)\."#], seconds: 5 })
+    for record in read.out.split("\0") {
+        let pair = std.text.splitn(record, "\n", 2)
+        if pair.len() == 2 { lines.push((pair[0].clone(), pair[1].clone())) }
+    }
+    let tree = Tree { common: common.clone(), stamp, at: now, base, lines, default: t3.vcs.default_branch(p.git, cwd, t3.vcs.remote_names(p.git, cwd)) }
+    p.heads.with_mutex({ mut h =>
+        h.trees.retain({ t => t.common != common })
+        if h.trees.len() >= 200 { let _ = (try h.trees.remove(0)).ok() }
+        h.trees.push(tree.clone())
+    })
+    .Some(tree)
+}
+
+/// The last value wins, as it does for git. Git writes the first and last part of a key in small letters.
+fn Tree.setting(t: Tree, key: str) -> str {
+    let out = ""
+    for (k, v) in t.lines { if k == key { out = v.clone() } }
+    out
+}
+
+/// The repository on GitHub behind a remote, which may also be an address itself.
+fn Tree.repository(t: Tree, remote: str) -> str {
+    if remote.is_empty() || remote == "." { return "" }
+    let url = t.setting("remote.$remote.url")
+    if t3.vcs.parse_remote(if url.is_empty() { remote } else { url }) is .Some(h) { if h.host == "github.com" { return h.path.clone() } }
+    ""
+}
+
+/// Looks up what each branch is called on GitHub. `None` where there is no repository on GitHub.
+pub fn Pulls.heads_of(p: Pulls, cwd: str, branches: Vec<str>, fresh: bool) -> Vec<Option<Head>> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let out: Vec<Option<Head>> = []
+    let tree = p.tree(cwd, fresh)
+    let base = if tree is .Some(t) { t.base.clone() } else { "" }
+    let t = tree ?? return branches.map({ b => nobody() })
+    if base.is_empty() { return branches.map({ b => nobody() }) }
+    // Only a branch without a place to push to needs a look at what was fetched.
+    let loose = branches.filter({ b => t.setting("branch.$b.merge").is_empty() || t.repository(t.setting("branch.$b.remote")).is_empty() })
+    let tracked: Vec<str> = []
+    let any = false
+    if !loose.is_empty() {
+        let start = 0u64
+        while start < loose.len() {
+            let some = loose[start..std.num.min(start + 200, loose.len())].to_vec()
+            start += 200
+            let args: Vec<str> = ["for-each-ref", "--format=%(refname)"]
+            for b in some { args.push("refs/remotes/*/$b") }
+            let r = p.git.run(t3.vcs.Ask { op: "GitManager.branchPullRequest.remoteTrackingRefs", cwd: cwd.clone(), args, seconds: 5 })
+            for line in r.out.split("\n") { if !line.is_empty() { tracked.push(line.clone()) } }
+        }
+        any = !tracked.is_empty() || !p.git.run(t3.vcs.Ask { op: "GitManager.branchPullRequest.anyRemoteRef", cwd: cwd.clone(), args: ["for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes"], seconds: 5 }).out.trim().is_empty()
+    }
+    for b in branches {
+        let h = Head { base: base.clone(), name: b.clone(), from: t.repository(t.setting("branch.$b.remote")), saved: t.setting("branch.$b.t3-pull-request") }
+        h.is_default = if t.default is .Some(d) { d == b } else { b is "main" | "master" }
+        let merge = t.setting("branch.$b.merge")
+        if merge.starts_with("refs/heads/") && !h.from.is_empty() { h.name = merge["refs/heads/".len()..merge.len()].clone() } else {
+            let at = tracked.filter({ r => std.text.ends_with(r, "/$b") }).map({ r => r["refs/remotes/".len()..r.len() - b.len() - 1].clone() })
+            if at.is_empty() { h.published = !any } else if h.from.is_empty() { h.from = t.repository(if at.contains("origin") { "origin" } else { at[0] }) }
+        }
+        out.push(.Some(h))
+    }
+    out
+}
+
+fn nobody() -> Option<Head> { .None }
+
+/// The time as clients get it everywhere else, with milliseconds.
+fn iso_time(s: str) -> str { if t3.orch.parse_iso(s) is .Some(ms) { t3.orch.iso(ms) } else { "" } }
+
+fn found_of(pr: std.json.Value) -> Found {
+    let state = state_of(pr)
+    Found {
+        number: number_at(pr), title: t3.provider.js.text(pr, "title").trim().clone(), url: t3.provider.js.text(pr, "url"), base: t3.provider.js.text(pr, "baseRefName"), head: t3.provider.js.text(pr, "headRefName")
+        state: state.clone(), draft: t3.provider.js.flag(pr, "isDraft"), updated: iso_time(t3.provider.js.text(pr, "updatedAt"))
+        ended: match state { "merged" => t3.provider.js.text(pr, "mergedAt"), "closed" => t3.provider.js.text(pr, "closedAt"), _ => "" }
+    }
+}
+
+/// Whether the pull request comes from this branch, and not from one of the same name in a fork.
+fn Head.fits(h: Head, pr: std.json.Value) -> bool {
+    if t3.provider.js.text(pr, "headRefName") != h.name { return false }
+    let foreign = t3.provider.js.flag(pr, "isCrossRepository")
+    let cross = !h.from.is_empty() && !same_word(h.from, h.base)
+    if !cross && !foreign { return true }
+    if cross != foreign { return false }
+    let from = t3.provider.js.text(t3.provider.js.sub(pr, "headRepository"), "nameWithOwner")
+    // The fork may be gone since.
+    if from.is_empty() { return same_word(t3.provider.js.text(t3.provider.js.sub(pr, "headRepositoryOwner"), "login"), std.text.split(h.from, "/")[0]) }
+    same_word(from, h.from)
+}
+
+/// The latest open one, or else the one that changed last. A default branch is only the source of open ones.
+fn Head.choose(h: Head, all: Vec<std.json.Value>) -> Option<Found> {
+    let mine = all.filter({ pr => h.fits(pr) }).map({ pr => found_of(pr) })
+    if h.is_default { mine.retain({ f => f.state == "open" }) }
+    mine.sort_by({ a, b => b.updated.cmp(a.updated) })
+    if mine.find_index({ f => f.state == "open" }) is .Some(i) { return .Some(mine[i].clone()) }
+    if mine.is_empty() { .None } else { .Some(mine[0].clone()) }
+}
+
+/// The pull request of each branch, and whether that is certain: not when GitHub could not be
+/// asked. `fresh` asks again whatever is known.
+pub fn Pulls.find(p: Pulls, heads: Vec<Head>, fresh: bool, eager: bool) -> Vec<(Option<Found>, bool)> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let due: Vec<Head> = []
+    for h in heads {
+        let key = h.key()
+        if !h.published || due.any({ d => d.key() == key }) { continue }
+        let good = p.heads.with_mutex({ mut x => if x.known.lookup(key) is .Some(k) { k.until > now && (!fresh || !k.sound) } else { false } })
+        if !good { due.push(h.clone()) }
+    }
+    let start = 0u64
+    while start < due.len() {
+        let some = due[start..std.num.min(start + 25, due.len())].to_vec()
+        start += 25
+        let parts: Vec<Part> = []
+        for h in some {
+            let pair = std.text.splitn(h.base, "/", 2)
+            parts.push(Part { variables: [("owner", "String!", t3.provider.js.q(pair[0])), ("name", "String!", t3.provider.js.q(pair[1])), ("head", "String!", t3.provider.js.q(h.name)), ("states", "[PullRequestState!]", "[\"OPEN\",\"CLOSED\",\"MERGED\"]"), ("first", "Int!", "20")] })
+        }
+        let answers = (try p.gh.query_each("PullRequestsByHead", parts, eager)).ok()
+        for i in 0..some.len() {
+            let list: std.json.Value = if answers is .Some(a) { t3.provider.js.sub(a[i], "pullRequests") } else { .Null }
+            p.keep_found(some[i], if list.is_null() { .None } else { .Some(some[i].choose(t3.provider.js.items(t3.provider.js.sub(list, "nodes")))) })
+        }
+    }
+    heads.map({ h => p.heads.with_mutex({ mut x => if !h.published { (.None, true) } else if x.known.lookup(h.key()) is .Some(k) { (k.pull.clone(), k.sound) } else { (.None, false) } }) })
+}
+
+/// Keeps the result of a lookup, `None` for one that failed.
+fn Pulls.keep_found(p: Pulls, h: Head, result: Option<Option<Found>>) needs { std.sys.Clock } {
+    let now = now_ms()
+    let news: Option<str> = p.heads.with_mutex({ mut x =>
+        if x.known.len() >= 2048 { x.known = Map.new() }
+        let before = x.known.lookup(h.key())
+        if result is .Some(pull) {
+            let is_open = if pull is .Some(f) { f.state == "open" } else { false }
+            x.known.insert(h.key(), Known { pull: pull.clone(), until: now + if is_open { OPEN_MS } else { NONE_MS }, failures: 0, sound: true })
+            if pull is .Some(f) {
+                let key = pull_name(h.base, f.number)
+                let state = "${f.state} ${f.draft}"
+                let old = x.states.lookup(key) ?? "open false"
+                if x.states.len() >= 2048 { x.states = Map.new() }
+                x.states.insert(key.clone(), state.clone())
+                if old != state { return .Some(key) }
+            }
+            return .None
+        }
+        let failures = 1 + if before is .Some(k) { k.failures } else { 0 }
+        let pull: Option<Found> = if before is .Some(k) { k.pull.clone() } else { .None }
+        x.known.insert(h.key(), Known { pull, until: now + failure_ms(failures), failures, sound: false })
+        .None
+    })
+    // Threads that carry a link to it show its state too.
+    if news is .Some(key) { p.wish(key) }
+}
+
+/// How links and wishes name a pull request of github.com.
+fn pull_name(repository: str, number: i64) -> str { "github.com/${std.text.ascii_lower_str(repository)}#$number" }
+
+/// The pull request of the branch that is checked out in a folder, for the folder's status.
+pub fn Pulls.pull_of(p: Pulls, cwd: str, branch: str) -> Option<Found> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if p.gh.program.is_empty() { return .None }
+    let head = p.heads_of(cwd, [branch.clone()], false)[0].clone() ?? return .None
+    p.find([head], false, true)[0].0.clone()
+}
+
+/// The same, as far as it is known without asking anybody.
+pub fn Pulls.known_pull(p: Pulls, cwd: str, branch: str) -> Option<Found> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let head = p.heads_of(cwd, [branch.clone()], false)[0].clone() ?? return .None
+    p.heads.with_mutex({ mut x => if x.known.lookup(head.key()) is .Some(k) { k.pull.clone() } else { .None } })
+}
+
+/// A push or a new pull request changed what is known of a folder's branches.
+pub fn Pulls.branch_changed(p: Pulls, cwd: str) needs { std.sys.Process, std.sys.Fs } {
+    let common = p.common_of(cwd)
+    p.heads.with_mutex({ mut x =>
+        let base = ""
+        for t in x.trees { if t.common == common { base = std.text.ascii_lower_str(t.base) } }
+        x.trees.retain({ t => t.common != common })
+        if !base.is_empty() { for k in x.known.keys() { if k.starts_with("$base\n") { if x.known.lookup(k) is .Some(old) { x.known.insert(k.clone(), Known { pull: old.pull.clone(), until: 0, failures: 0, sound: old.sound }) } } } }
+    })
+}
+
+fn chosen(h: Head, all: Vec<std.json.Value>) -> i64 { if h.choose(all) is .Some(f) { f.number } else { 0 } }
+
+test "a branch finds its own pull request, not a fork's of the same name" {
+    let all = t3.provider.js.items(t3.provider.js.parse(r#"[
+        {"number":1,"title":"a","url":"u1","headRefName":"fix","state":"CLOSED","closedAt":"2026-01-02T00:00:00Z","updatedAt":"2026-01-02T00:00:00Z","isCrossRepository":false,"headRepository":{"nameWithOwner":"o/n"}},
+        {"number":2,"title":"b","url":"u2","headRefName":"fix","state":"OPEN","updatedAt":"2026-01-01T00:00:00Z","isCrossRepository":true,"headRepository":{"nameWithOwner":"Me/n"}},
+        {"number":3,"title":"c","url":"u3","headRefName":"fix","state":"MERGED","mergedAt":"2026-01-03T00:00:00Z","updatedAt":"2026-01-03T00:00:00Z","isCrossRepository":true,"headRepository":null,"headRepositoryOwner":{"login":"other"}}]"#) ?? .Null)
+    assert chosen(Head { base: "o/n", name: "fix", from: "o/n" }, all) == 1
+    assert chosen(Head { base: "o/n", name: "fix", from: "" }, all) == 1
+    assert chosen(Head { base: "o/n", name: "fix", from: "me/n" }, all) == 2
+    assert chosen(Head { base: "o/n", name: "fix", from: "other/n" }, all) == 3
+    assert chosen(Head { base: "o/n", name: "fix", from: "o/n", is_default: true }, all) == 0
+    assert chosen(Head { base: "o/n", name: "other", from: "o/n" }, all) == 0
+    assert failure_ms(1) == 20_000 && failure_ms(3) == 80_000 && failure_ms(99) == 900_000
+}

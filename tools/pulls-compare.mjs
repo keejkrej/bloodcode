@@ -14,8 +14,11 @@ for (const [name, repository] of Object.entries(repositories)) {
   const folder = path.join(place.root, name);
   execFileSync("git", ["init", "-q", "-b", "main", folder]);
   execFileSync("git", ["-C", folder, "remote", "add", "origin", `https://github.com/${repository}.git`]);
+  // Only `gh` is to reach GitHub: fetching this repository would take minutes.
+  execFileSync("git", ["-C", folder, "config", "http.proxy", "http://127.0.0.1:1"]);
 }
 
+process.once("SIGTERM", () => process.exit(143));
 const servers = await Promise.all([ours, theirs].map((binary, i) => {
   const root = path.join(place.root, `server${i}`);
   fs.mkdirSync(root);
@@ -103,6 +106,46 @@ for (const [what, pull] of [["open", live], ["merged", merged]]) {
 const ref = { projectId: "t3", host: "github.com", repository: repositories.t3, number: merged?.number ?? 1 };
 await ask("stats", "listStats", { refs: pulls.slice(0, 5).map((p) => ({ ...ref, number: p.number })) });
 for (const [kind, query] of [["labels", "bug"], ["authors", "a"], ["references", "terminal"], ["references", "100"]]) await ask(`options ${kind} ${query}`, "filterOptions", { kind, query, projectId: "t3" });
+// Branches and threads. A thread learns of the pull request of its branch, and of one it links.
+const named = JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "open", "--limit", "60", "--json", "number,url,headRefName,isCrossRepository"], { encoding: "utf8" }));
+const branches = [named.findLast((p) => !p.isCrossRepository), JSON.parse(execFileSync("gh", ["pr", "list", "-R", repositories.t3, "--state", "merged", "--limit", "30", "--json", "number,url,headRefName,isCrossRepository"], { encoding: "utf8" })).find((p) => !p.isCrossRepository)].filter(Boolean);
+if (only.length === 0 || only.some((start) => "branch".startsWith(start) || start.startsWith("branch"))) {
+  const git = (...args) => execFileSync("git", ["-C", path.join(place.root, "t3"), "-c", "user.name=T", "-c", "user.email=t@example.com", ...args], { encoding: "utf8" });
+  git("commit", "-q", "--allow-empty", "-m", "Start");
+  git("update-ref", "refs/remotes/origin/main", "HEAD");
+  git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  for (const [i, pull] of branches.entries()) {
+    console.log(`--   branch ${pull.headRefName} of #${pull.number}`);
+    git("update-ref", `refs/remotes/origin/${pull.headRefName}`, "HEAD");
+    git("branch", "--track", pull.headRefName, `origin/${pull.headRefName}`);
+    git("worktree", "add", "-q", path.join(place.root, `tree${i}`), pull.headRefName);
+    const pr = await Promise.all(servers.map(async (server) => (await server.call("vcs.refreshStatus", { cwd: path.join(place.root, `tree${i}`) })).value?.pr));
+    check(`status of its folder names it`, pr[0]?.number === pull.number && differences(pr[0], pr[1]).length === 0, differences(pr[0], pr[1]));
+  }
+  const at = new Date().toISOString();
+  const thread = (server, threadId, branch, worktreePath) => server.call("orchestration.dispatchCommand", {
+    type: "thread.create", commandId: threadId, threadId, createdBy: "user", creationSource: "web", projectId: "t3", title: threadId,
+    modelSelection: { instanceId: "codex", model: "none" }, runtimeMode: "approval-required", interactionMode: "default", branch, worktreePath, createdAt: at,
+  });
+  const linked = settled[1];
+  const learned = await Promise.all(servers.map(async (server) => {
+    for (const [i, pull] of branches.entries()) await thread(server, `branch${i}`, pull.headRefName, path.join(place.root, `tree${i}`));
+    await thread(server, "linker", null, null);
+    const link = await server.call("orchestration.dispatchCommand", { type: "thread.pull-request.link", commandId: "link", threadId: "linker", host: "github.com", repository: repositories.t3, number: linked.number, url: `https://github.com/${repositories.t3}/pull/${linked.number}`, source: "manual" });
+    if (link._tag !== "Success") console.log(JSON.stringify(link).slice(0, 300));
+    const shown = async () => {
+      const got = server.stream("orchestration.subscribeShell", {});
+      await until(() => got.got.length > 0, 3000);
+      got.stop();
+      return Object.fromEntries((got.got[0]?.snapshot?.threads ?? []).map((t) => [t.id, { branch: t.branchPullRequest ?? null, links: (t.pullRequests ?? []).map(({ linkedAt, ...rest }) => ({ ...rest, snapshot: rest.snapshot && { ...rest.snapshot, syncedAt: "" } })) }]));
+    };
+    await until(async () => { const s = await shown(); return s.branch0?.branch && s.linker?.links[0]?.snapshot; }, 15000);
+    return shown();
+  }));
+  check("a thread learns the open pull request of its branch", learned[0].branch0?.branch?.number === branches[0]?.number, learned[0].branch0);
+  for (const name of ["branch0", "branch1", "linker"]) check(`thread ${name} as in the official server`, differences(learned[0][name], learned[1][name]).length === 0, [differences(learned[0][name], learned[1][name]), learned[1][name]]);
+  check("a link learns its state", learned[0].linker?.links[0]?.snapshot?.state === "merged", learned[0].linker);
+}
 await ask("linked threads", "linkedThreads", ref);
 await ask("routing identity", "routingIdentity", { host: "github.com" });
 await ask("missing pull request", "detail", { ...ref, number: 999999999 });

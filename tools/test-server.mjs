@@ -113,7 +113,9 @@ export async function startServer(binary, port, { root, home, settings, marks = 
     }, 15000);
     if (!issued) throw why;
     token = JSON.parse(issued).token;
-    const answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+    let answer;
+    // The official server says 503 until it has started whole.
+    await until(async () => (answer = await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${token}` } })).status !== 503 || pause(300).then(() => false), 15000);
     if (!answer.ok) throw new Error(`no ticket for the socket: ${answer.status}`);
     const { ticket } = await answer.json();
     const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
