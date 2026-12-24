@@ -1,0 +1,245 @@
+/// Has a small model name a thread after its messages. The engine notes the wish; a worker asks the
+/// model and sends the title back by command. Until then the thread says that a title is on its
+/// way. A wish outlives the server, and a name the user gives meanwhile wins.
+namespace t3.orch
+
+/// A title that is still to be made.
+pub struct Naming {
+    pub thread: str
+    /// The command that asked. The thread waits for its title only while it names this command.
+    pub request: str
+    /// The message that begins the thread. Empty when the whole thread gets a new title.
+    pub message: str = ""
+}
+
+fn title_effect(request: str) -> str { "effect:$request:thread-title.generate" }
+
+/// Notes that the command of `tx` wants a title. The caller stores that the thread waits.
+fn owe_title(db: sqlite.Db, mut tx: Tx, id: str, message: str) needs { sqlite.Raw } fails { ReadError } {
+    let kind = if message.len() > 0 { obj([("type", .Str("initial")), ("messageId", .Str(message.clone()))]) } else { obj([("type", .Str("regenerate"))]) }
+    if owe_effect(db, tx, id, tx.command, title_effect(tx.command), obj([("type", .Str("thread-title.generate")), ("kind", kind)]))? {
+        tx.titles.push(Naming { thread: id.clone(), request: tx.command.clone(), message: message.clone() })
+    }
+}
+
+fn awaited(tx: Tx) -> J { obj([("requestId", .Str(tx.command.clone())), ("startedAt", .Str(tx.now.clone()))]) }
+
+fn waits_for(thread: J, request: str) -> bool { thread.path("titleRegeneration", "requestId") is .Some(.Str(r)) && r == request }
+
+/// Titles an earlier server did not get to. Wishes that nobody waits for anymore end here.
+fn owed_titles(db: sqlite.Db) -> Vec<Naming> needs { sqlite.Raw, std.sys.Clock } fails { ReadError } {
+    let out: Vec<Naming> = []
+    for r in rows(db, """
+        SELECT command_id, thread_id, payload_json, effect_id FROM orchestration_v2_effect_outbox
+        WHERE status IN ('pending', 'running') AND effect_type = 'thread-title.generate' ORDER BY rowid
+        """, [])? {
+        let request = r[0].text()
+        if waits_for(read_thread(db, r[1].text())? ?? J.Null, request) {
+            out.push(Naming { thread: r[1].text(), request, message: if J.stored(r[2].text()).path("kind", "messageId") is .Some(.Str(m)) { m.clone() } else { "" } })
+        } else { settle_effect(db, Tx.new("", now_ms()), r[3].text(), "cancelled", "")? }
+    }
+    out
+}
+
+/// `/compact` and `/logout` say nothing about a thread.
+fn is_maintenance(message: J) -> bool { message.len_at("attachments") == 0 && std.text.ascii_lower_str(message.str_or("text", "").trim()) is "/compact" | "/logout" }
+
+fn all_digits(s: str) -> bool {
+    for c in s.chars() { if c < '0' || c > '9' { return false } }
+    true
+}
+
+/// "Claude thread 3" and the like, which clients give to threads without a name.
+fn is_placeholder(title: str) -> bool {
+    let words = title.split(" ")
+    let n = words.len()
+    n > 2 && words[n - 2] == "thread" && words[n - 1].len() > 0 && all_digits(words[n - 1])
+}
+
+/// Whether the thread had a name of its own before its first message.
+fn is_named(thread: J, seed: str) -> bool {
+    if thread.is_true("titleRenamed") { return true }
+    let title = thread.str_or("title", "").trim()
+    thread.lacks("forkedFrom") && !(thread.path("lineage", "sideChat") is .Some(.Bool(true))) && title.len() > 0 && title != "New thread" && !is_placeholder(title) && title != seed.trim()
+}
+
+/// Whether the message `c` gives its thread a title.
+fn begins_thread(db: sqlite.Db, thread: J, c: J, id: str) -> bool needs { sqlite.Raw } fails { ReadError } {
+    if is_maintenance(c) { return false }
+    if c.str_at("titleSeed") is .Some(seed) && !is_named(thread, seed) && !has_rows(db, "SELECT 1 FROM orchestration_v2_projection_messages WHERE thread_id = ? LIMIT 1", [.Text(id.clone())])? { return true }
+    if !c.is_str("createdBy", "user") || thread.is_true("titleRenamed") { return false }
+    // A thread opened by one of those commands is still without a subject.
+    let said = records(db, "messages", id, "role = 'user'", [])?
+    said.len() > 0 && said.all({ m => is_maintenance(m) })
+}
+
+/// Takes what came of a title. A thread that waits for another one, or for none, stays as it is.
+fn finish_title(db: sqlite.Db, mut tx: Tx, c: J, id: str) needs { sqlite.Raw, std.sys.Random } fails { ReadError } {
+    let request = c.str_or("requestId", "")
+    settle_effect(db, tx, title_effect(request), "succeeded", "")?
+    let thread = read_thread(db, id)? ?? J.Null
+    if !waits_for(thread, request) { return }
+    let next = thread.clone()
+    if c.copy_at("title") is .Some(title) {
+        next.set("title", title)
+        next.set("titleRenamed", .Bool(false))
+    } else if !thread.is_true("titleRenamed") { next.set("titleRenamed", .Bool(false)) }
+    if c.copy_at("outcome") is .Some(outcome) { next.set("lastTitleRegeneration", with(outcome, [("requestId", .Str(request)), ("completedAt", .Str(tx.now.clone()))])) }
+    next.set("titleRegeneration", .Null)
+    next.set("updatedAt", .Str(tx.now.clone()))
+    let title = next.str_or("title", "")
+    emit(db, mut tx, id, "thread.metadata-updated", instance_of(next), move next)?
+    if title != thread.str_or("title", "") {
+        record_effect(db, tx, id, "effect:${tx.command}:provider-session.apply-thread-title", obj([("type", .Str("provider-session.apply-thread-title")), ("title", .Str(title))]))?
+    }
+}
+
+/// How often and how long a first title is tried. A thread should not look unfinished for minutes.
+const TITLE_TRIES: u64 = 3
+const TITLE_PATIENCE_MS: i64 = 45_000
+
+/// What the model is to be asked about a thread.
+enum Subject { Gone, Mute(str), Ask(t3.provider.NameAsk) }
+
+/// Makes titles until the channel closes.
+fn run_titles(k: Bench, titles: std.sync.Channel<Naming>) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    while (try titles.recv()) is .Ok(n) { make_title(k, n) }
+}
+
+fn make_title(k: Bench, n: Naming) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } {
+    let first = n.message.len() > 0
+    let end = if first { now_ms() + TITLE_PATIENCE_MS } else { 9_000_000_000_000_000i64 }
+    let title: Option<str> = .None
+    let why = "Title generation failed."
+    let pause: i64 = 2000
+    let tries: u64 = if first { TITLE_TRIES } else { 1 }
+    while tries > 0 {
+        tries -= 1
+        // Left as it is, the wish is the next server's.
+        if k.door.board.is_closing() { return }
+        match (try subject_of(k, n)) {
+            .Err(e) => std.sys.Stdio.eprintln("orchestration: a thread to be named could not be read: $e")
+            .Ok(.Gone) => { tries = 0 }
+            .Ok(.Mute(reason)) => { why = reason.clone(); tries = 0 }
+            .Ok(.Ask(a)) => match (try k.w.namer().title_unless(a, || k.door.board.is_closing() || now_ms() >= end)) {
+                .Ok(made) => { title = .Some(made.text.clone()); tries = 0 }
+                .Err(e) => {
+                    why = last_line(e.detail)
+                    if is_refusal(e.detail) { tries = 0 }
+                }
+            }
+        }
+        let until = std.num.min(now_ms() + pause, end)
+        while tries > 0 && now_ms() < until && !k.door.board.is_closing() { nap(100) }
+        if now_ms() >= end { tries = 0 }
+        pause = pause * 2
+    }
+    if title.is_none() && k.door.board.is_closing() { return }
+    let c = obj([("type", .Str("thread.title.regeneration.complete")), ("commandId", .Str("${n.request}:title-complete")), ("threadId", .Str(n.thread.clone())), ("requestId", .Str(n.request.clone()))])
+    let status = "failed"
+    if title is .Some(t) {
+        let now = if first { "" } else { (try with_db(k.door, { db => try { (read_thread(db, n.thread)? ?? J.Null).str_or("title", "") } })).ok() ?? "" }
+        status = if t == "New thread" || t == now.trim() { "unchanged" } else { "renamed" }
+        if status == "renamed" { c.set("title", .Str(t.clone())) }
+    }
+    if !first {
+        let outcome = obj([("status", .Str(status.clone()))])
+        if status == "failed" { outcome.set("message", .Str(why)) }
+        c.set("outcome", outcome)
+    }
+    let _ = k.door.ask(INSIDER, c.text())
+}
+
+/// The last line of what a program said, short enough for a notice.
+fn last_line(detail: str) -> str {
+    let lines = detail.trim().split("\n")
+    let line = lines[lines.len() - 1].trim().clone()
+    if line.len() == 0 { return "Title generation failed." }
+    if t3.provider.units(line) <= 300 { line } else { "${t3.provider.cut_to(line, 299)}…" }
+}
+
+/// Whether the provider said no for a reason that does not pass by itself.
+fn is_refusal(detail: str) -> bool {
+    let low = std.text.ascii_lower_str(detail)
+    ["401", "403", "forbidden", "unauthorized", "unauthorised", "quota", "usage limit"].any({ word => has_word(low, word) })
+}
+
+fn in_word(c: u8) -> bool { (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || c == 95 }
+
+fn has_word(text: str, word: str) -> bool {
+    let from: u64 = 0
+    let bytes = std.bytes.of_str(text)
+    while (try std.text.find(text[from..text.len()], word)).ok() is .Some(n) {
+        let at = from + n
+        let end = at + word.len()
+        if (at == 0 || !in_word(bytes[at - 1])) && (end == bytes.len() || !in_word(bytes[end])) { return true }
+        from = end
+    }
+    false
+}
+
+fn subject_of(k: Bench, n: Naming) -> Subject needs { sqlite.Raw, std.sys.Fs } fails { ReadError } {
+    let (thread, project, said, fork) = with_db(k.door, { db => try {
+        let thread = read_thread(db, n.thread)? ?? J.Null
+        let filter = if n.message.len() > 0 { "message_id = ?2" } else { "role IN ('user', 'assistant') AND ?2 = ''" }
+        (thread, read_project(db, thread.str_or("projectId", ""))? ?? J.Null, records(db, "messages", n.thread, filter, [.Text(n.message.clone())])?, fork_subject(db, thread)?)
+    } })?
+    if !waits_for(thread, n.request) { return .Gone }
+    if project.is_null() || !project.lacks("deletedAt") { return .Mute("This thread's project no longer exists.") }
+    let root = project.str_or("workspaceRoot", "")
+    let folder = thread.str_or("worktreePath", "")
+    // A worktree may not be made yet, or may be cleaned up while the thread keeps its path.
+    if folder.len() == 0 || !((try std.sys.Fs.exists(folder)).ok() ?? false) { folder = root }
+    let done: Vec<J> = []
+    for m in said { if !m.is_true("streaming") { done.push(m.clone()) } }
+    let (text, files) = if n.message.len() == 0 { title_context(done) } else if done.len() == 0 { ("", J.Arr([])) } else {
+        let own = done[0].str_or("text", "")
+        (if is_only_files(own) { "" } else { own }, done[0].copy_at("attachments") ?? J.Arr([]))
+    }
+    if text.len() == 0 && files.text() == "[]" && fork.is_none() { return .Mute("This thread has no messages to title yet.") }
+    let ask = t3.provider.NameAsk { project_id: thread.str_or("projectId", ""), project_title: project.str_or("title", ""), cwd: folder, message: text, attachments: files.text() }
+    if n.message.len() == 0 { ask.previous = .Some(thread.str_or("title", "")) }
+    if fork is .Some(f) { ask.fork = .Some(f.clone()) }
+    .Ask(ask)
+}
+
+/// The title of the thread this one was forked from, and what was said there before. A fork has no
+/// messages of its own at first, so its subject is there.
+fn fork_subject(db: sqlite.Db, thread: J) -> Option<t3.provider.ForkSource> needs { sqlite.Raw } fails { ReadError } {
+    let title: Option<str> = .None
+    let parts: Vec<Vec<J>> = []
+    let seen: Vec<str> = [thread.str_or("id", "")]
+    let current = thread.clone()
+    loop {
+        let from = current.copy_at("forkedFrom") ?? J.Null
+        let source = from.str_or("threadId", "")
+        if !from.is_str("type", "run") || current.path("lineage", "sideChat") is .Some(.Bool(true)) || seen.contains(source) { break }
+        seen.push(source.clone())
+        let .Some(parent) = read_thread(db, source)? else { break }
+        // A run that was rewound before the fork is not part of it.
+        let kept = "(status <> 'rolled_back' OR completed_at IS NULL OR julianday(completed_at) >= julianday(?2))"
+        let .Some(last) = record(db, "runs", source, "run_id = ?3 AND $kept", [.Text(current.str_or("createdAt", "")), .Text(from.str_or("runId", ""))])? else { break }
+        parts.push(records(db, "messages", source, """
+            role IN ('user', 'assistant') AND NOT streaming AND ((run_id IS NULL AND ?4) OR run_id IN (
+              SELECT run_id FROM orchestration_v2_projection_runs WHERE thread_id = ?1 AND ordinal <= ?3 AND $kept))
+            """, [.Text(current.str_or("createdAt", "")), .Int(last.int_at("ordinal") ?? 0), .Int(if parent.is_str("historyOrigin", "v1_import") { 1 } else { 0 })])?)
+        if title.is_none() { title = .Some(parent.str_or("title", "")) }
+        current = parent.clone()
+    }
+    let all: Vec<J> = []
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        for m in parts[i] { all.push(m.clone()) }
+    }
+    let (history, _) = title_context(all)
+    if title is .Some(t) && history.len() > 0 { .Some(t3.provider.ForkSource { title: t.clone(), history }) } else { .None }
+}
+
+test "only a refusal ends the tries, and a thread's own name stays" {
+    assert is_refusal("unexpected status 401 Unauthorized") && is_refusal("You hit your usage limit.") && !is_refusal("took 4015 ms") && !is_refusal("quotation")
+    assert last_line("one\n two \n") == "two" && last_line(" ") == "Title generation failed."
+    assert is_placeholder("Claude thread 12") && !is_placeholder("Claude thread x") && !is_placeholder("Claude thread ")
+    let t = obj([("title", .Str("Mine")), ("forkedFrom", .Null)])
+    assert is_named(t, "Something") && !is_named(t, " Mine ") && !is_named(with(t, [("title", .Str("New thread"))]), "Something")
+}

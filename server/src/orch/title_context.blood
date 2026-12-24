@@ -1,0 +1,139 @@
+/// What a model reads of a whole thread to name it: the first request, as many later ones as fit, and
+/// answers with the room that is left.
+namespace t3.orch
+
+const CONTEXT_MOST: u64 = 8_000
+const MESSAGE_MOST: u64 = 2_000
+const LATER_LEAST: u64 = 160
+const EARLIER_CUT: str = "[Earlier content truncated]\n\n"
+const CUT_LEN: u64 = 21
+
+/// The words a provider gets for a message that has only files.
+const ONLY_FILES: str = "[User attached one or more files without additional text. Respond using the conversation context and the attached files.]"
+
+fn is_only_files(text: str) -> bool {
+    if text == ONLY_FILES { return true }
+    if !text.ends_with(ONLY_FILES) { return false }
+    let lead = std.text.ascii_lower_str(text[0..text.len() - ONLY_FILES.len()].clone())
+    lead.starts_with("ultrathink:") && lead.trim().len() == 11
+}
+
+struct Section { prefix: str, all: str, files: J, user: bool, shown: str = "", used: u64 = 0 }
+
+fn is_recording(file: J) -> bool {
+    let name = file.str_or("name", "")
+    (name.ends_with(".wav") && (name == "Voice.wav" || name.starts_with("Voice ") || name.starts_with("recording-"))) || (name.ends_with("ms.m4a") && name.starts_with("recording-"))
+}
+
+/// `text` within `budget`, without its middle if need be. Nothing when only the mark would fit.
+fn fitted(text: str, budget: u64) -> str {
+    if t3.provider.units(text) <= budget { text.clone() } else if budget <= CUT_LEN { "" } else { t3.provider.middle_cut(text, budget) }
+}
+
+fn sections_of(messages: Vec<J>) -> Vec<Section> {
+    let out: Vec<Section> = []
+    for m in messages {
+        let role = m.str_or("role", "")
+        let own = m.str_or("text", "")
+        let text = if is_only_files(own) { "" } else { own.trim().clone() }
+        let files = m.copy_at("attachments") ?? J.Arr([])
+        let bare = m.len_at("attachments") == 0
+        let user = role == "user"
+        if !(role is "user" | "assistant") || (text.len() == 0 && bare) { continue }
+        // Not what the user asked for: a compaction, or a notice of the server's own.
+        if user && ((bare && std.text.ascii_lower_str(text) == "/compact") || (m.is_str("createdBy", "agent") && m.is_str("creationSource", "server"))) { continue }
+        let names: Vec<str> = []
+        if files is .Arr(list) { for f in list {
+            // A model cannot hear a recording, so its file name would mislead.
+            names.push(if is_recording(f) { "voice message (not transcribed)" } else { f.str_or("name", "") })
+        } }
+        let all = text
+        if names.len() > 0 { all = "$all${if all.len() > 0 { "\n" } else { "" }}[Attachments: ${std.text.join(names, ", ")}]" }
+        out.push(Section { prefix: if user { "USER:\n" } else { "ASSISTANT:\n" }, all, files, user })
+    }
+    out
+}
+
+/// Takes the section in, within `budget` and what is left of the whole.
+fn take_in(mut s: Section, budget: u64, mut left: u64) {
+    if s.used > 0 { return }
+    let room = std.num.min(budget, left)
+    if room <= s.prefix.len() + 2 + CUT_LEN { return }
+    let part = fitted(s.all, room - s.prefix.len() - 2)
+    if part.len() == 0 { return }
+    s.shown = part
+    s.used = s.prefix.len() + t3.provider.units(s.shown)
+    left -= s.used + 2
+}
+
+/// The text to read, and the attachments that come with it as a JSON array.
+fn title_context(messages: Vec<J>) -> (str, J) {
+    let all = sections_of(messages)
+    let left = CONTEXT_MOST - EARLIER_CUT.len()
+    let n = all.len()
+    let first = n
+    let later: u64 = 0
+    for i in 0..n { if all[i].user { if first == n { first = i } else { later += 1 } } }
+    if first < n { take_in(mut all[first], MESSAGE_MOST, mut left) }
+    // Everyone gets the same share, so that many long requests do not push out the old ones.
+    let spare = left - 2000
+    let share = std.num.max(LATER_LEAST, spare / std.num.max(1u64, later))
+    let i = n
+    while i > 0 {
+        i -= 1
+        if all[i].user && i != first && left > 2000 { take_in(mut all[i], std.num.min(std.num.min(MESSAGE_MOST, share), left - 2000), mut left) }
+    }
+    i = n
+    while i > 0 {
+        i -= 1
+        if !all[i].user { take_in(mut all[i], MESSAGE_MOST, mut left) }
+    }
+    for user in [true, false] {
+        i = n
+        while i > 0 {
+            i -= 1
+            if all[i].user != user || all[i].used == 0 { continue }
+            let was = all[i].used
+            all[i].shown = fitted(all[i].all, was + left - all[i].prefix.len())
+            all[i].used = all[i].prefix.len() + t3.provider.units(all[i].shown)
+            left -= all[i].used - was
+        }
+    }
+    let parts: Vec<str> = []
+    let files: Vec<J> = []
+    let whole = true
+    for s in all {
+        if s.used == 0 || s.shown != s.all { whole = false }
+        if s.used == 0 { continue }
+        parts.push("${s.prefix}${s.shown}")
+        if s.files is .Arr(list) { for f in list { files.push(f.clone()) } }
+    }
+    // The first picture, and the newest few.
+    let kept: Vec<J> = []
+    if first < n { if all[first].files is .Arr(list) { if list.len() > 0 { kept.push(list[0].clone()) } } }
+    let lead = if kept.len() > 0 { kept[0].str_or("id", "") } else { "" }
+    let rest: Vec<J> = []
+    for f in files { if kept.len() == 0 || !f.is_str("id", lead) { rest.push(f.clone()) } }
+    let most: u64 = if kept.len() > 0 { 3 } else { 4 }
+    let skip = if rest.len() > most { rest.len() - most } else { 0 }
+    for f in rest[skip..rest.len()] { kept.push(f.clone()) }
+    ("${if whole { "" } else { EARLIER_CUT }}${std.text.join(parts, "\n\n")}", .Arr(kept))
+}
+
+test "a long thread is read from its first request and its newest words" {
+    let said: Vec<J> = []
+    for i in 0..60 {
+        said.push(obj([("role", .Str("user")), ("text", .Str("request $i ${std.text.repeat("x", 500)}"))]))
+        said.push(obj([("role", .Str("assistant")), ("text", .Str("answer $i"))]))
+    }
+    let (text, files) = title_context(said)
+    assert text.starts_with("${EARLIER_CUT}USER:\nrequest 0 ") && text.ends_with("ASSISTANT:\nanswer 59") && text.contains("request 59 ")
+    assert t3.provider.units(text) <= CONTEXT_MOST && files.text() == "[]"
+}
+
+test "a message that is only files names nothing" {
+    assert is_only_files(ONLY_FILES) && is_only_files("Ultrathink:\n$ONLY_FILES") && !is_only_files("See $ONLY_FILES")
+    let voice = J.Arr([obj([("id", .Str("a")), ("name", .Str("Voice 2.wav"))]), obj([("id", .Str("b")), ("name", .Str("cup.png"))])])
+    let (text, files) = title_context([obj([("role", .Str("user")), ("text", .Str(ONLY_FILES)), ("attachments", voice)])])
+    assert text == "USER:\n[Attachments: voice message (not transcribed), cup.png]" && files.text().contains("cup.png")
+}
