@@ -20,7 +20,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { check, finish, inconclusive, makeRoot, pause, running, startServer, twoColours, until } from "./test-server.mjs";
+import { check, finish, inconclusive, makeRoot, pause, running, startServer, twoColours, until, windows } from "./test-server.mjs";
 
 const [binary, port, who = "both", list = "command,decline,stop,resume"] = process.argv.slice(2);
 const steps = new Set(list.split(","));
@@ -29,6 +29,7 @@ const emptyHome = path.join(place.root, "empty-home");
 fs.mkdirSync(emptyHome);
 
 const off = ["apps", "plugins", "hooks", "computer_use", "browser_use", "browser_use_external", "in_app_browser", "memories"];
+// The other sandbox that Codex has on Windows can ask for an administrator while it is set up.
 const settings = {
   providerInstances: {
     codex: {
@@ -36,9 +37,10 @@ const settings = {
       enabled: true,
       environment: [
         { name: "HOME", value: emptyHome },
+        ...(windows ? [{ name: "USERPROFILE", value: emptyHome }] : []),
         { name: "CODEX_HOME", value: process.env.CODEX_HOME ?? path.join(os.homedir(), ".codex") },
       ],
-      config: { ...(process.env.CODEX_BINARY && { binaryPath: process.env.CODEX_BINARY }), launchArgs: `-c skills.include_instructions=false -c project_doc_max_bytes=0 ${off.map((name) => `--disable ${name}`).join(" ")}` },
+      config: { ...(process.env.CODEX_BINARY && { binaryPath: process.env.CODEX_BINARY }), launchArgs: `-c skills.include_instructions=false -c project_doc_max_bytes=0 ${windows ? "-c windows.sandbox=unelevated " : ""}${off.map((name) => `--disable ${name}`).join(" ")}` },
     },
     claudeAgent: {
       driver: "claudeAgent",
@@ -72,9 +74,12 @@ const thread = async (threadId, name, interactionMode = "default") => {
 
 await Promise.all(names.map((name) => thread(name, name)));
 
-/** The command without the login shell that Codex puts around it. */
+/** The command without the login shell, or on Windows the PowerShell, that Codex puts around it. */
+const around = windows
+  ? /^(?:"[a-z]:\\[^"']*\\|'[a-z]:\\[^"']*\\|[a-z]:\\[^\s"']*\\)?(?:pwsh|powershell)(?:\.exe)?["']?(?: -NoLogo| -NoProfile| -NonInteractive)* -Command (['"]?)([^]*)\1$/i
+  : /^(?:\/usr)?(?:\/bin\/)?(?:z|ba)?sh -l?c (['"]?)([^]*)\1$/;
 const bare = (command) => {
-  const [, quote, inner] = command.trim().match(/^(?:\/usr)?(?:\/bin\/)?(?:z|ba)?sh -l?c (['"]?)([^]*)\1$/) ?? [];
+  const [, quote, inner] = command.trim().match(around) ?? [];
   return inner === undefined || (quote && inner.includes(quote)) ? command.trim() : inner.trim();
 };
 /** Whether an approval is for exactly this command, in the repository. */
