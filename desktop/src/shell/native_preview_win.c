@@ -1775,3 +1775,30 @@ HRESULT STDAPICALLTYPE DCompositionCreateDevice(IUnknown *gpu, REFIID iid, void 
     *out = d;
     return S_OK;
 }
+
+#ifdef PAGES_CHECK
+static void got_any(Page *p, Ear *e, bool ok, const char *json) { (void)p; (void)e; printf("     inspector: %d %.300s\n", ok, json); }
+void t3_pages_inspector(uint64_t tab, const char *method, const char *params) {
+    wchar_t *name = wide(method, strlen(method));
+    printf("     %s %.200s\n", method, params);
+    if (page(tab)) cdp(page(tab), name, args(params), got_any, 0, NULL);
+    free(name);
+}
+static void heard_any(Ear *e, void *a, void *b) {
+    (void)e; (void)a;
+    LPWSTR said = NULL;
+    ICoreWebView2DevToolsProtocolEventReceivedEventArgs_get_ParameterObjectAsJson((ICoreWebView2DevToolsProtocolEventReceivedEventArgs *)b, &said);
+    printf("     heard %.900ls\n", said ? said : L"");
+    CoTaskMemFree(said);
+}
+void t3_pages_hear(uint64_t tab, const char *event) {
+    Page *p = page(tab);
+    wchar_t *name = wide(event, strlen(event));
+    ICoreWebView2DevToolsProtocolEventReceiver *said = NULL;
+    if (p && SUCCEEDED(ICoreWebView2_GetDevToolsProtocolEventReceiver(p->view, name, &said))) {
+        HEAR(said, DevToolsProtocolEventReceived, DevToolsProtocolEventReceivedEventHandler, heard_any);
+        ICoreWebView2DevToolsProtocolEventReceiver_Release(said);
+    }
+    free(name);
+}
+#endif
