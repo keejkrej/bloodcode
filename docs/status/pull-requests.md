@@ -31,7 +31,7 @@ account can be reached even when a stand-in is missing.
 | Linking by address; opening on the host, copying the address, unlinking, waking the agent on news | Linking live; the rest in tests |
 | Reading one: description, checks, reviewers, labels, commits, conversation with remarks on lines | Live, except the conversation, which has tests |
 | Its changes, in the diff panel, a page of files at a time | Live; pages in tests |
-| Discard old responses on refresh or reopen. Allow remarks on lines only for changes verified against the displayed commit. | Client and headless panel tests, local stand-in for the host. No live verification of the new diff fields. |
+| Discard old responses on refresh or reopen. Verify the head for every review and both revisions for remarks on lines. | Client and headless panel tests, local stand-in for the host. No live verification of the new diff fields. |
 | Making one: commits what is open, onto a new branch when on the default one, pushes and creates | Live: one order, on its own pushed branch, linked to the thread |
 | An open pull request is brought up to date with "Push" | Tests |
 | Nothing is sent twice: not after a double press, a lost socket or a reload. A lost answer is said to be unknown | Tests; the reload live |
@@ -61,17 +61,23 @@ what it knew before. After an order the panel offers no other one until the host
 order. It says "Reading it again…" meanwhile, and a menu that is open gets the new entries by itself. The live steps
 make the host slow at that point.
 
-A remark on a line belongs to the commit whose changes were on screen. After new commits it is not sent, because its line
-may be elsewhere; it stays in the list with its text, to copy or remove. A plain comment does not take remarks along, and
-the panel says so. What was begun is in the file of the drafts (`bloodcode-drafts.json`, in the browser its own storage),
-apart from the official client's.
+A remark on a line belongs to the base and head that were on screen together. A change to either revision
+can move its position. The panel keeps old remarks and those saved without a base for copying or removal.
+The review button remembers the pull request, verdict and both displayed revisions. It ignores delayed
+presses if any of them changed.
+Plain comments and replies stay independent of these revisions. The desktop saves drafts in `bloodcode-drafts.json`.
+The browser uses its own storage.
 
-The desktop asks for each page with `expectedHeadSha`. The server keys its cache by that revision,
-compares the two commit IDs for the whole diff, and replies with `headSha`. For large changes it reads
+The desktop asks for each page with `expectedHeadSha`. The server checks both revisions before looking
+in the cache, compares the two commit IDs for the whole diff, and replies with `headSha` and `baseSha`. For large changes it reads
 the numbered list of files instead. That endpoint takes no revision, so the server checks both commits
 before and after each read and includes the base in the next cursor. A change and immediate reversal
 during that one read could escape detection. Requests without `expectedHeadSha` keep the old response
-shape. Changes from servers that omit `headSha` remain readable, with line reviews disabled.
+shape. Changes from servers that omit either revision remain readable, with line reviews disabled.
+
+Every review requires `expectedHeadSha`. A review with inline remarks also carries `expectedBaseSha`.
+The server checks both against the host read immediately before submission. The host accepts a commit
+ID for the head only, so a change of base between that check and the write remains possible.
 
 ## Missing compared with the original
 
