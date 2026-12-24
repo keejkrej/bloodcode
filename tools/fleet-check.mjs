@@ -3,7 +3,7 @@
 // is on loopback, on fresh homes in a temporary folder, with a stand-in for `claude`; the proxy's
 // certificate is made here and only the probe trusts it. Each part takes about half a minute, and
 // they can run side by side on ports of their own.
-// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT home|add|tls|keychain|providers|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
+// usage: node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 FIRST_PORT home|add|tls|keychain|providers|accounts|away|connect|streams|links|renew|resume|moved|wake|account [ours|official-ours|official]
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -110,6 +110,45 @@ for await (const line of createInterface({ input: process.stdin })) {
       check("the selected remote server receives one fresh provider scan",
         wire.calls.filter((c) => c.tag === "server.refreshProviders" && c.payload.fresh).length === 1);
     } finally { wire.close(); await box.stop(); }
+  },
+  /** The client changes, makes and signs in accounts of a remote machine, with stand-in programs. */
+  async accounts() {
+    const box = machine("accounts", ours, base + 1);
+    const notes = path.join(root, "notes"), bin = {};
+    fs.mkdirSync(notes);
+    for (const kind of ["codex", "claude"]) {
+      bin[kind] = path.join(root, `${kind}-account`);
+      fs.writeFileSync(bin[kind], `#!/bin/sh\nexec '${process.execPath}' '${path.join(import.meta.dirname, "stand-in-account.mjs")}' ${kind} '${notes}' "$@"\n`, { mode: 0o700 });
+    }
+    const account = (dir, file, email) => { const home = path.join(root, dir); fs.mkdirSync(home); fs.writeFileSync(path.join(home, file), JSON.stringify({ email, plan: "pro" })); return home; };
+    const one = account("codex-one", "auth.json", "c1@example.com"), two = account("codex-two", "auth.json", "c2@example.com"), claude = account("claude-one", ".credentials.json", "a1@example.com");
+    const fresh = path.join(root, "claude-new");
+    fs.writeFileSync(path.join(box.home, "userdata/settings.json"), JSON.stringify({ providerInstances: {
+      codex: { driver: "codex", enabled: true, config: { binaryPath: bin.codex, homePath: one } },
+      codex_2: { driver: "codex", displayName: "Second", enabled: true, config: { binaryPath: bin.codex, homePath: two } },
+      claudeAgent: { driver: "claudeAgent", enabled: true, config: { binaryPath: bin.claude, homePath: claude } },
+    } }));
+    const stored = () => JSON.parse(fs.readFileSync(path.join(box.home, "userdata/settings.json"), "utf8")).providerInstances;
+    const approve = path.join(notes, "approve");
+    await box.start();
+    try {
+      const r = await drive(local, base, ["count:1", "is:online", `pair:${box.url} ${await box.code()}`, "job", "count:2", "on:1", "is:online", "look",
+        "account-is:codex_2 ready <c2@example.com>", "account-is:codex_2 model=gpt-codex-two", "account-is:codex ready <c1@example.com>",
+        "account-do:name codex_2 Work", "account-is:codex_2 'Work' [WO] ready", "account-do:enable codex_2 off", "account-is:codex_2 disabled", "account-do:enable codex_2 on", "account-is:codex_2 ready <c2@example.com>",
+        `account-do:create claudeAgent claudeAgent_2 ${fresh} ${bin.claude}`, "account-is:claudeAgent_2 made=", "account-is:claudeAgent_2 signed-out",
+        "account-do:watch claudeAgent_2", "account-is:claudeAgent_2 phase=SignPhase.Idle", "account-do:start claudeAgent_2", "account-is:claudeAgent_2 code=true", "account-do:paste claudeAgent_2 good-code", "account-is:claudeAgent_2 phase=SignPhase.Succeeded", "account-is:claudeAgent_2 ready <new-claude-new@example.com>",
+        "account-do:watch codex_2", "account-is:codex_2 phase=SignPhase.Idle", "account-do:start codex_2", "account-is:codex_2 ABCD-12345 at https://", "account-do:cancel codex_2", "account-is:codex_2 phase=SignPhase.Cancelled",
+        "account-do:start codex_2 apiKey", "account-is:codex_2 asks=OpenAI API key", "account-do:give codex_2 good-key", "account-is:codex_2 ready <key-codex-two@example.com>",
+        "account-do:out codex_2", "account-is:codex_2 signed-out", "account-is:codex ready <c1@example.com>", "account-is:claudeAgent ready <a1@example.com>",
+        "account-do:drop codex_2", "wait:800", "error-free"]).done;
+      show(r);
+      check("accounts of a remote machine are changed, made and signed in from the app", r.code === 0 && !fs.existsSync(approve));
+      check("each in its own home", !fs.existsSync(path.join(two, "auth.json")) && fs.existsSync(path.join(one, "auth.json")) && JSON.parse(fs.readFileSync(path.join(fresh, ".credentials.json"), "utf8")).email === "new-claude-new@example.com");
+      const now = stored();
+      check("and its settings hold what was asked", !now.codex_2 && now.claudeAgent_2?.config.homePath === fresh && now.codex.config.homePath === one, now);
+      const kept = ["good-key", "good-code"].filter((secret) => [local, box.home].some((home) => { try { execFileSync("grep", ["-rqa", secret, home]); return true; } catch { return false; } }));
+      check("no key and no code is left in a home of the app or the server", kept.length === 0 && !r.lines.some((l) => /good-(key|code)/.test(l)), kept);
+    } finally { await box.stop(); }
   },
   /** Adding machines, by every kind of address, and what is refused. */
   async add() {

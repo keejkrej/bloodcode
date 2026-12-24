@@ -17,7 +17,7 @@ blood build t3probe.main -o probe
 
 # Several machines, on loopback and fresh homes, no model. Each about half a minute; they can run side by side.
 . tools/dev-env.sh f1
-node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, home, keychain, providers, away, connect, streams, links, renew, resume, moved, account
+node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 add                    # or tls, home, keychain, providers, accounts, away, connect, streams, links, renew, resume, moved, account
 node tools/fleet-check.mjs PROBE OUR_T3 OFFICIAL_T3 48860 links ours-ours       # also connect and moved between two Bloodcode servers
 node tools/desktop-relay.mjs PROBE BLOODCODE RELAY                              # optionally append a synthetic long-thread fixture
 clang -fobjc-arc -Wall -Wextra -framework Foundation desktop/src/client/secrets_check.m -o check && ./check   # no Keychain involved
