@@ -53,7 +53,8 @@ key, registration file, service state and generated `service.env` use mode 0600.
 relies on the user profile's access controls. Service files contain no relay credential.
 
 On Linux, Bloodcode creates a missing `userdata/logs/boot-service.log` with mode 0600 before
-systemd opens it for append. The service and its temporary update job use `UMask=0077`.
+systemd opens it for append. The service uses `UMask=0022`, which the providers, terminals and git
+in it inherit. Its temporary update job uses `UMask=0077`.
 An existing log must be writable by its owner. Bloodcode leaves its permissions and contents
 in place when checking it.
 
