@@ -132,6 +132,7 @@ right if those must go too.
 
 ## Different on purpose
 
+- `connect unlink` and `logout` say so when T3 Connect has no record of the machine. The original says nothing.
 - The program says that it is unofficial in `--help`, at the start and when it asks for a sign-in.
 - Of twelve equal proofs at once exactly one is accepted. The original may accept none.
 - When a stopped server gives up a tunnel, ours ends the old cloudflared before it starts the next, so there is a short gap where the original overlaps them.
@@ -164,6 +165,8 @@ server/src/connect/check/run.sh DIR HOME BINARY ARGS…     # refuses to run wit
 server/src/connect/check/takeover.sh DIR RELAYSRC HOME PORT NAME=BINARY NAME=BINARY …
 node server/src/connect/check/attack.mjs 48812 NAME=PORT=ENVIRONMENT=USER …
 node server/src/connect/check/lies.mjs NAME=PORT=TOKEN …
+# WORK must not exist, and the rig's account must have no machine. About three minutes.
+server/src/connect/check/try.exp DIR RELAYSRC WORK OFFICIAL_BINARY OUR_BINARY
 # Needs Go, and HOME linked and signed in through run.sh. About 20 s.
 go run server/src/connect/check/tls/main.go DIR server/src/connect/check/run.sh HOME BINARY
 ```
@@ -173,33 +176,20 @@ go run server/src/connect/check/tls/main.go DIR server/src/connect/check/run.sh 
 
 ## Trying it against production
 
-For the user, in person. It uses one of the free plan's three machine slots, a new home and a new
-port, and leaves the T3 that runs now alone. In a new terminal that has not sourced `tools/dev-env.sh`:
+For the user, in person: `tools/try-connect.sh` in a terminal of your own, and `tools/try-connect.sh undo`
+afterwards. It asks before it begins and explains each step.
 
-```
-cd /path/to/this/checkout
-unset T3CODE_RELAY_URL T3CODE_CLERK_PUBLISHABLE_KEY T3CODE_HOSTED_APP_URL
-export T3CODE_HOME="$HOME/t3-blood-try" T3CODE_ENVIRONMENT_MACHINE_KIND=server
-mkdir -p "$T3CODE_HOME/userdata"
-echo '{"environmentName":"Blood try"}' > "$T3CODE_HOME/userdata/settings.json"
-~/.blood/bin/blood build server -o "$T3CODE_HOME/t3"
+- It uses its own folder `~/t3-blood-try`, port 3790 on this machine only, its own sign-in and its own machine,
+  "Blood try". It asks the T3 you use only whether it still answers (`--live PORT` if that is not on 3773).
+- **It needs a free place in the account.** A free account has 3, and a T3 that stops or restarts gives its
+  place up for that time. On a full account the script ends the trial at once, so that it cannot
+  take the place of a machine that restarts.
+- `undo` tells T3 Connect to forget the machine and asks a second time to be sure. Only when the answer is that it has no
+  record of it, or you say that you removed it in the app, is the folder deleted.
+- It refuses to run without a terminal, for an agent, for root, on a folder it did not make, on a port that is taken.
 
-"$T3CODE_HOME/t3" connect link          # say yes to cloudflared, then Enter, and approve in the browser
-"$T3CODE_HOME/t3" serve --port 3790 --host 127.0.0.1
-```
-
-Within a minute, `"$T3CODE_HOME/t3" connect status` in a second terminal (with the same `export`)
-should say that the machine is reachable. Then open "Blood try" on the phone. It has no projects yet.
-Agents started there are real and use the accounts of this Mac. For notifications, run
-`"$T3CODE_HOME/t3" connect publish`, and `connect publish --disable` to end them.
-
-To undo it, stop the server with Ctrl+C, then:
-
-```
-"$T3CODE_HOME/t3" connect logout        # must say "Revoked the relay-side environment record."
-rm -rf "$HOME/t3-blood-try"
-```
-
-If `logout` could not revoke it, remove "Blood try" on the T3 Connect page of the account before
-deleting the folder. Its slot is free after that. If the sign-in or the relay refuses this program
-as unofficial, stop there and report it.
+`server/src/connect/check/try.exp` plays the person on the rig, next to a linked official 6701 that was asked
+twice a second and never missed an answer: a sign-in that fails, Ctrl+C during the sign-in and later, a closed
+terminal, a killed script, a server left over, a relay that fails during `undo`, `undo` without the sign-in, while
+it runs, and twice, work in the folder, a full account. Not run by anybody: the build step and the browser
+sign-in inside the script, and the relay's real names (on the rig they are in no DNS).
