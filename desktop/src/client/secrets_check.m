@@ -73,7 +73,7 @@ int main(void) {
         restart();
         check("both are there after a restart", load("/a", "one", false) == 3 && !strcmp(got, "1st") && load("/a", "two", false) == 3 && !strcmp(got, "2nd"));
         check("and the Keychain was asked once for both", calls == 1);
-        check("another T3 home has its own", load("/b", "one", false) == 0 && save("/b", "one", "other", true) == 0 && items.count == 2);
+        check("another Bloodcode home has its own", load("/b", "one", false) == 0 && save("/b", "one", "other", true) == 0 && items.count == 2);
         check("and does not mix with the first", load("/a", "one", false) == 3 && !strcmp(got, "1st"));
 
         restart(); answer = errSecUserCanceled;
@@ -97,7 +97,13 @@ int main(void) {
         check("with the last one the item goes", save("/a", "two", "", false) == 0 && items.count == 1);
         items[@"/a"] = [@"not json" dataUsingEncoding:NSUTF8StringEncoding];
         restart();
-        check("an item that makes no sense counts as empty, and can be written over", load("/a", "one", false) == 0 && save("/a", "one", "1st", true) == 0 && load("/a", "one", false) == 3);
+        check("a damaged item cannot be overwritten", load("/a", "one", false) == errSecDecode && save("/a", "one", "1st", true) == errSecDecode);
+        [items removeObjectForKey:@"/a"];
+        check("after the damaged item is removed the next explicit try succeeds", save("/a", "one", "1st", true) == 0 && load("/a", "one", false) == 3);
+        check("the item is independent of T3", [item(@"/a")[(__bridge id)kSecAttrService] isEqualToString:@"Bloodcode machine sessions"]);
+        check("the account and a machine survive a restart", save("/a", "relay-account", "relay", true) == 0);
+        restart();
+        check("the relay and machine can be forgotten independently", load("/a", "relay-account", false) == 5 && !strcmp(got, "relay") && save("/a", "relay-account", "", false) == 0 && load("/a", "one", false) == 3);
         restart(); quiet = true;
         check("a window check never gets to the Keychain", load("/a", "one", true) == errSecNotAvailable && save("/a", "one", "x", true) == errSecNotAvailable && calls == 0);
         quiet = false;
