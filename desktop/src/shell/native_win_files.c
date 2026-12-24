@@ -239,3 +239,43 @@ void t3_shell_hint(HWND over, const wchar_t *text) {
     DeleteDC(dc);
     ReleaseDC(NULL, screen);
 }
+
+// ---- How many threads wait, on the app's button in the taskbar ----
+void t3_shell_badge(uint32_t n) {
+    static ITaskbarList3 *bar;
+    HWND win = t3_win_window();
+    if (!win || t3_shell_is_unseen()) return;
+    if (!bar && SUCCEEDED(CoCreateInstance(&CLSID_TaskbarList, NULL, CLSCTX_INPROC_SERVER, &IID_ITaskbarList3, (void **)&bar))) ITaskbarList3_HrInit(bar);
+    if (!bar) return;
+    if (n == 0) { ITaskbarList3_SetOverlayIcon(bar, win, NULL, NULL); return; }
+    enum { SIDE = 32 };
+    wchar_t text[3] = { n > 9 ? L'9' : (wchar_t)(L'0' + n), n > 9 ? L'+' : 0, 0 }, said[32];
+    HDC dc = CreateCompatibleDC(NULL);
+    BITMAPINFO about = { .bmiHeader = { .biSize = sizeof(BITMAPINFOHEADER), .biWidth = SIDE, .biHeight = -SIDE, .biPlanes = 1, .biBitCount = 32 } };
+    uint8_t *px = NULL;
+    HBITMAP map = CreateDIBSection(dc, &about, DIB_RGB_COLORS, (void **)&px, NULL, 0), none = CreateBitmap(SIDE, SIDE, 1, 1, NULL);
+    HFONT font = CreateFontW(n > 9 ? -17 : -22, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0, L"Segoe UI");
+    HGDIOBJ old_map = SelectObject(dc, map), old_font = SelectObject(dc, font);
+    RECT all = { 0, 0, SIDE, SIDE };
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    DrawTextW(dc, text, -1, &all, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    GdiFlush();
+    // White letters on the original's red.
+    for (uint32_t i = 0; px && i < SIDE * SIDE; i++) {
+        static const uint8_t RED[3] = { 0x4D, 0x48, 0xE5 };
+        uint8_t *p = px + i * 4;
+        uint32_t letter = p[1], a = inside(i % SIDE, i / SIDE, SIDE, SIDE, SIDE / 2.0f);
+        for (int c = 0; c < 3; c++) p[c] = (uint8_t)((RED[c] * (255 - letter) + 255 * letter) / 255);
+        p[3] = (uint8_t)a;
+    }
+    SelectObject(dc, old_map);
+    SelectObject(dc, old_font);
+    ICONINFO how = { .fIcon = TRUE, .hbmMask = none, .hbmColor = map };
+    HICON icon = CreateIconIndirect(&how);
+    wsprintfW(said, L"%u waiting", n);
+    ITaskbarList3_SetOverlayIcon(bar, win, icon, said);
+    if (icon) DestroyIcon(icon);
+    DeleteObject(font); DeleteObject(map); DeleteObject(none);
+    DeleteDC(dc);
+}

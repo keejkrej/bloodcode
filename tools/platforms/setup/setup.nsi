@@ -188,6 +188,8 @@ Section Uninstall
   ${If} $0 == '"${APP}" "%1"'
     DeleteRegKey HKCU "${LINKS}"
   ${EndIf}
+  ; The name under which the app's notifications were shown.
+  DeleteRegKey HKCU "Software\Classes\AppUserModelId\Bloodcode"
   Delete "$INSTDIR\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${KEY}"

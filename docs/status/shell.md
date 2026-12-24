@@ -51,6 +51,28 @@ On a new home, the local server imports selected preferences before writing its 
 The window reads them when that ID appears and shows the import notice once. A local project can
 be opened without signing in. The account connects other machines and lists those still offline.
 
+## The window on Windows
+
+`native_win.c` puts a window procedure of its own in front of the toolkit's while the window is made
+(`t3_shell_claim` or `t3_shell_place` prepare that, so they come before the window). The window has the
+system's frame, shadow, snapping and animations but no title bar: the app's top bar moves it, and
+`chrome.blood` draws the three buttons at the right end from what `t3_shell_caption` tells. Their
+place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 shows its snap layouts there.
+`App.lights_w`, `App.head_left` and `App.caption_w` are the only questions the views ask about either system.
+
+- Alt opens a menu with the Mac menu bar's commands. F11 is full screen. Ctrl+Q follows the quit setting;
+  the X and Alt+F4 end the app at once, as in the original.
+- One app runs per Bloodcode home. A second start hands its `bloodcode://` link over (`t3_shell_claim`), shows the
+  window and ends. Beside a link every other argument is ignored, because a web page may have written it.
+- `native_win_files.c` has dropped files, thumbnails (WIC) and the hint for Ctrl+Q; `native_win_toast.c` the
+  notifications, through WinRT. A click opens the thread's link, so the scheme has to be registered.
+- `notify.blood` decides what is worth a notification. The Mac has none yet.
+- `secrets_win.c` keeps sessions in `native-client-sessions.sealed`, sealed with the user's Data Protection key.
+  `secrets_win_check.c` checks it.
+- Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen.
+
+`tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
+
 ## How it fits together
 
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends

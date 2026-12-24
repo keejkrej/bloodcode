@@ -3,6 +3,8 @@
 param([Parameter(Mandatory)][string]$Package, [Parameter(Mandatory)][string]$Out)
 . "$PSScriptRoot\lib\app.ps1"
 Add-Type -Namespace BloodcodeTry -Name Shell -MemberDefinition @'
+public struct Edges { public int Left, Top, Right, Bottom; }
+public struct Spot { public int X, Y; }
 [DllImport("user32.dll")] public static extern IntPtr SendMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
 [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr w, string l, uint flags, uint wait, out IntPtr result);
 [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
@@ -12,11 +14,11 @@ Add-Type -Namespace BloodcodeTry -Name Shell -MemberDefinition @'
 [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr window);
 [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int how);
 [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
-[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out System.Drawing.Rectangle ltrb);
-[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref System.Drawing.Point at);
+[DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Edges edges);
+[DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr window, ref Spot at);
 [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr window);
 [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr window, uint what, out int value, int size);
-'@ -ReferencedAssemblies System.Drawing
+'@
 $user32 = [BloodcodeTry.Shell]
 $exe = Join-Path $Package 'app\Bloodcode.exe'
 
@@ -68,13 +70,13 @@ function Get-Main($Process) { Get-Windows $Process | Where-Object { $_.Class -eq
 # What the window says lies there, in points of its inside, as Windows itself asks.
 function Get-Part($Handle, [double]$X, [double]$Y) {
   $k = $user32::GetDpiForWindow($Handle) / 96.0
-  $at = [Drawing.Point]::new([int]($X * $k), [int]($Y * $k))
+  $at = [BloodcodeTry.Shell+Spot]@{ X = [int]($X * $k); Y = [int]($Y * $k) }
   $user32::ClientToScreen($Handle, [ref]$at) | Out-Null
   [int]$user32::SendMessageW($Handle, 0x0084, [IntPtr]::Zero, [IntPtr](($at.Y -shl 16) -bor ($at.X -band 0xFFFF)))
 }
 function Move-Mouse($Handle, [double]$X, [double]$Y) {
   $k = $user32::GetDpiForWindow($Handle) / 96.0
-  $at = [Drawing.Point]::new([int]($X * $k), [int]($Y * $k))
+  $at = [BloodcodeTry.Shell+Spot]@{ X = [int]($X * $k); Y = [int]($Y * $k) }
   $user32::ClientToScreen($Handle, [ref]$at) | Out-Null
   $user32::SetCursorPos($at.X, $at.Y) | Out-Null
   $user32::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); $user32::mouse_event(1, -1, 0, 0, [IntPtr]::Zero)
@@ -87,7 +89,7 @@ function Send-Key([byte[]]$Keys) {
   foreach ($k in $Keys) { $user32::keybd_event($k, 0, 2, [IntPtr]::Zero) }
   Start-Sleep -Milliseconds 900
 }
-function Get-Inside($Handle) { $r = [Drawing.Rectangle]::Empty; $user32::GetClientRect($Handle, [ref]$r) | Out-Null; $k = $user32::GetDpiForWindow($Handle) / 96.0; [pscustomobject]@{ W = $r.Width / $k; H = $r.Height / $k } }
+function Get-Inside($Handle) { $r = [BloodcodeTry.Shell+Edges]::new(); $user32::GetClientRect($Handle, [ref]$r) | Out-Null; $k = $user32::GetDpiForWindow($Handle) / 96.0; [pscustomobject]@{ W = $r.Right / $k; H = $r.Bottom / $k } }
 
 $app = $null
 try {
