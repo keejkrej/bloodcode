@@ -59,9 +59,23 @@ fn files_patch(files: Vec<std.json.Value>) -> (str, Vec<Omitted>) {
     (out, omitted)
 }
 
-fn slice_json(patch: str, cut: bool, next: Option<str>, omitted: Vec<Omitted>, readable: bool) -> str {
+/// The immutable pair used for the whole diff. Only the file listing needs the mutable PR number.
+struct DiffRef { base: str, head: str, large: bool }
+
+fn Gh.diff_ref(g: Gh, p: Place, number: i64, expected: str) -> DiffRef needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let pr = g.read_json("repos/${p.repository}/pulls/$number", true)?
+    let head = t3.provider.js.text(t3.provider.js.sub(pr, "head"), "sha")
+    let base = t3.provider.js.text(t3.provider.js.sub(pr, "base"), "sha")
+    if head != expected || !is_commit(head) || !is_commit(base) {
+        fail unreadable("The revisions for pull request #$number could not be confirmed. Refresh the pull request first.")
+    }
+    DiffRef { base, head, large: (t3.provider.js.int(pr, "changed_files") ?? 0) > 300 }
+}
+
+fn slice_json(patch: str, cut: bool, next: Option<str>, omitted: Vec<Omitted>, readable: bool, revision: Option<DiffRef>) -> str {
     let o = t3.provider.js.Obj.new()
     o.text("patch", patch)
+    if revision is .Some(r) { o.text("headSha", r.head) }
     o.flag("truncated", cut)
     o.raw("nextCursor", or_null_word(next))
     if !omitted.is_empty() { o.raw("omittedFileStats", t3.provider.js.array(omitted.map({ f => "{\"path\":${t3.provider.js.q(f.path)},\"additions\":${f.additions},\"deletions\":${f.deletions}}" }))) }
@@ -69,12 +83,21 @@ fn slice_json(patch: str, cut: bool, next: Option<str>, omitted: Vec<Omitted>, r
     o.done()
 }
 
-fn Gh.files_page(g: Gh, p: Place, number: i64, commit: Option<str>, page: i64, readable: bool) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+fn Gh.files_page(g: Gh, p: Place, number: i64, commit: Option<str>, page: i64, readable: bool, revision: Option<DiffRef>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let at = if commit is .Some(c) { "commits/$c" } else { "pulls/$number/files" }
     let v = g.read_json("repos/${p.repository}/$at?per_page=$FILES_PER_PAGE&page=$page", true)?
+    // The host has no revision parameter for this endpoint. Check before and after the read
+    // and carry the base in the opaque cursor in case the PR is retargeted between pages.
+    let suffix = ""
+    if revision is .Some(r) {
+        if !v.is_array() { fail unreadable("The pull request's file list could not be read.") }
+        let after = g.diff_ref(p, number, r.head)?
+        if after.base != r.base { fail unreadable("The base changed while reading files. Refresh the pull request first.") }
+        suffix = ":${r.base}"
+    }
     let files = if commit is .Some(_) { t3.provider.js.list(v, "files") } else { t3.provider.js.items(v) }
     let (patch, omitted) = files_patch(files)
-    slice_json(patch, !omitted.is_empty(), if files.len() >= FILES_PER_PAGE { .Some("${page + 1}") } else { .None }, omitted, readable)
+    slice_json(patch, !omitted.is_empty(), if files.len() >= FILES_PER_PAGE { .Some("${page + 1}$suffix") } else { .None }, omitted, readable, revision)
 }
 
 /// The path that a section's header names, without its `b/`: the new name, or the old one of a deleted file.
@@ -141,35 +164,52 @@ fn cut_long_lines(patch: str) -> str {
     std.text.join(out, "\n")
 }
 
+/// A caller that names a PR head wants all changes up to it, not just its last commit.
+fn Gh.request_diff(g: Gh, p: Place, number: i64, v: std.json.Value) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let cursor = t3.provider.js.word(v, "cursor")
+    let path = t3.provider.js.word(v, "path")
+    if t3.provider.js.word(v, "expectedHeadSha") is .Some(expected) {
+        let revision = g.diff_ref(p, number, expected)?
+        return g.patch_page(p, number, cursor, .None, path, .Some(revision))?
+    }
+    g.diff(p, number, cursor, t3.provider.js.word(v, "commit"), path)?
+}
+
 /// `PullRequestDiffResult`.
 pub fn Gh.diff(g: Gh, p: Place, number: i64, cursor: Option<str>, commit: Option<str>, path: Option<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    g.patch_page(p, number, cursor, commit, path, .None)?
+}
+
+fn Gh.patch_page(g: Gh, p: Place, number: i64, cursor: Option<str>, commit: Option<str>, path: Option<str>, revision: Option<DiffRef>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     if commit is .Some(c) { if !is_commit(c) { fail unreadable("The named commit was not a commit sha.") } }
-    let whole = if commit is .Some(c) { "repos/${p.repository}/commits/$c" } else { "repos/${p.repository}/pulls/$number" }
+    let whole = if revision is .Some(r) { "repos/${p.repository}/compare/${r.base}...${r.head}" } else if commit is .Some(c) { "repos/${p.repository}/commits/$c" } else { "repos/${p.repository}/pulls/$number" }
     if path is .Some(file) {
         let body = g.rest("GET", whole, .None, DIFF_FORM, true)?.body
         if body.len() > FILE_DIFF_BYTES { fail unreadable("The diff for $file is too large to load.") }
         let section = file_section(body, file) ?? fail unreadable("GitHub's diff does not include $file.")
-        return slice_json(cut_long_lines(section), false, .None, [], false)
+        return slice_json(cut_long_lines(section), false, .None, [], false, revision)
     }
     if cursor is .Some(at) {
-        let page = (try std.text.parse_i64(at)).ok() ?? 0
-        if page < 1 || "$page" != at { fail unreadable("The diff cursor was not one this pull request handed out.") }
-        return g.files_page(p, number, commit, page, false)?
+        let parts = std.text.splitn(at, ":", 2)
+        let page = (try std.text.parse_i64(parts[0])).ok() ?? 0
+        let suffix = if revision is .Some(r) { ":${r.base}" } else { "" }
+        if page < 1 || page == std.i64.MAX || "$page$suffix" != at { fail unreadable("The diff cursor is invalid or the base changed. Refresh the pull request first.") }
+        return g.files_page(p, number, commit, page, false, revision)?
     }
-    if commit is .Some(_) { return g.files_page(p, number, commit, 1, true)? }
+    if commit is .Some(_) || (revision is .Some(r) && r.large) { return g.files_page(p, number, commit, 1, true, revision)? }
     let refused: Option<Trouble> = .None
     try {
         let body = g.rest("GET", whole, .None, DIFF_FORM, true)?.body
-        if body.len() <= DIFF_BYTES { return slice_json(body, false, .None, [], false) }
+        if body.len() <= DIFF_BYTES { return slice_json(body, false, .None, [], false, revision) }
     } catch {
         // GitHub refuses the whole diff of a very large pull request but still lists its files.
         Trouble { why, message, retry_at } => {
-            if !(why is .Refused || why is .Forbidden) { fail Trouble { why, message, retry_at } }
+            if !(why is .Refused || why is .Forbidden || (revision is .Some(_) && why is .NotFound)) { fail Trouble { why, message, retry_at } }
             refused = .Some(Trouble { why, message, retry_at })
         }
     }
-    try { g.files_page(p, number, .None, 1, refused is .None)? } catch {
-        Trouble { why, message, retry_at } => { if refused is .Some(r) { fail Trouble { why: r.why, message: r.message.clone(), retry_at: r.retry_at } }; fail Trouble { why, message, retry_at } }
+    try { g.files_page(p, number, .None, 1, refused is .None, revision)? } catch {
+        Trouble { why, message, retry_at } => { if revision is .None && refused is .Some(r) { fail Trouble { why: r.why, message: r.message.clone(), retry_at: r.retry_at } }; fail Trouble { why, message, retry_at } }
     }
 }
 
