@@ -2,7 +2,7 @@
 # Runs the relay's checks side by side. Everything stays on this machine: a stand-in for the
 # sign-in service, fresh homes, generated keys, and no real provider.
 # usage: relay/check.sh [T3_RELAY [T3 [OFFICIAL_T3]]]
-#   T3_RELAY     default out/t3-relay  (blood build relay.main --dev -o out/t3-relay)
+#   T3_RELAY     default out/t3-relay  (blood build relayd.main --dev -o out/t3-relay)
 #   T3           default out/t3, with its web client in out/client (web/build out/client)
 #   OFFICIAL_T3  a downloaded official `t3`; without one, and without Chrome, those checks are left out
 set -eu

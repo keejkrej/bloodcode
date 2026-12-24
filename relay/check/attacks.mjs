@@ -79,7 +79,7 @@ const messagesOf = (s, each) => { let rest = Buffer.alloc(0); s.on("data", (d) =
 const publicKey = (seed) => { const k = crypto.createPrivateKey({ key: Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), Buffer.from(seed, "hex")]), format: "der", type: "pkcs8" }); return crypto.createPublicKey(k).export({ format: "der", type: "spki" }).subarray(-32).toString("hex"); };
 const victim = publicKey(A.key.seed);
 const liar = identity();
-const hello = (key, n, wants = "Attach") => word({ Hello: { version: "2", key, nonce: n, wants, name: "x", system: "x" } });
+const hello = (key, n, wants = "Attach") => word({ Hello: { version: "3", key, nonce: n, wants, name: "x", system: "x" } });
 const refusal = (heard) => heard.find((w) => w.Refused)?.Refused.why;
 const [imitated, unknown, early, old] = await Promise.all([
   (() => { const n = nonce(); return machine({ open: (ws) => ws.send(hello(victim, n)), word: (ws, w) => w.Challenge && ws.send(word({ Proof: { signature: liar.sign("machine", transcript(victim, n, w.Challenge.key, w.Challenge.nonce)) } })) }); })(),
@@ -260,7 +260,7 @@ async function fakeRelay(act, { first, origin } = {}) {
   });
   return { origin: `http://connect.localhost:${server.address().port}`, heard, close: () => { server.closeAllConnections(); server.close(); } };
 }
-const task = { Pair: { label: "x", ticket: "" } };
+const task = { Pair: { label: "x", ticket: "", device: "", jkt: "" } };
 const commands = async () => (await import("node:fs")).readFileSync(path.join(good.home, "commands"), "utf8").trim().split("\n").length;
 await me.open(`${target}/open`, { form: {} });
 const before = await commands();
