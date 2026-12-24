@@ -237,11 +237,13 @@ export async function rpc(origin, bearer) {
 export async function standInServer(home) {
   const box = { home, asked: [], codes: [], paths: {}, t3: path.join(home, "t3") };
   const server = http.createServer(async (req, res) => {
+    // The connector asks this before it serves anyone. It is not a visitor.
+    if (req.url === "/.well-known/t3/environment" && !req.headers["x-forwarded-for"]) return res.end('{"environmentId":"e-1"}');
     const seen = { method: req.method, url: req.url, headers: req.headers, raw: req.rawHeaders, bytes: 0, hash: crypto.createHash("sha256") };
     box.asked.push(seen);
     const act = box.paths[req.url.split("?")[0]];
     if (act?.early) return act(req, res, seen);
-    for await (const part of req) { seen.bytes += part.length; seen.hash.update(part); }
+    try { for await (const part of req) { seen.bytes += part.length; seen.hash.update(part); } } catch { return; }
     if (act) return act(req, res, seen);
     res.writeHead(200, { "content-type": "text/plain" });
     res.end("from the machine");
@@ -294,7 +296,7 @@ export function identity() {
   const sign = (role, about, more = "") => crypto.sign(null, Buffer.from(`${role}\n${about}\n${more}\n`), privateKey).toString("hex");
   return { key: publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), sign };
 }
-export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 1", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
+export const transcript = (...parts) => crypto.createHash("sha256").update(["t3 self-hosted relay 2", ...parts].map((p) => `${p}\n`).join("")).digest("hex");
 export const word = (w) => Buffer.concat([Buffer.from([9, 0, 0, 0, 0]), Buffer.from(JSON.stringify(w))]);
 export const wordOf = (m) => (m[0] === 9 ? JSON.parse(Buffer.from(m).subarray(5).toString()) : undefined);
 export const nonce = () => crypto.randomBytes(32).toString("hex");

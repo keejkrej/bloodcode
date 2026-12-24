@@ -30,6 +30,7 @@ struct Local {
     line: relay.Line
     method: str
     upgrade: bool
+    asked_upgrade: bool
     connecting: bool = true
     until_ms: i64
     rx: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -60,6 +61,9 @@ struct Session {
     spare: u64 = 25_165_824
     reported: Option<str> = .None
     server: Option<Server> = .None
+    /// The process and port that answered as a T3 server, and when to ask again if none did.
+    met: Option<(u64, u16)> = .None
+    knock_ms: i64 = 0
 }
 
 /// What a caller hears while it runs. It answers whether to go on.
@@ -101,7 +105,7 @@ fn host_part(origin: str) -> (str, str) { if origin.starts_with("https://") { (o
 
 /// Runs until told to stop or refused for good. `wants` is `Link` for the first time.
 pub fn run(home: Home, link: Link, wants: relay.Wants, name: str, system: str, mark: str, signals: std.sys.SignalWatcher, tell: |News| -> bool) -> End
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { relay.Trouble, std.sys.IoError }
+    needs { WinSys, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } fails { relay.Trouble, std.sys.IoError }
 {
     let poller = std.sys.Poll.open()?
     defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -238,7 +242,13 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, home: Home, mu
                 words = s.receive(bytes.view_of(), mark, woke)
             }
         }
-        while done.try_recv() is .Ok(f) { if f.session == s.nonce { s.tunnel.say(.Answer { number: f.number, value: f.value.clone(), problem: f.problem.clone() }) } }
+        while done.try_recv() is .Ok(f) {
+            if f.session != s.nonce { continue }
+            // The server hears of a sign-out by its command line only when a device returns. So every open
+            // socket ends here: the others come back by themselves, and the one that left does not.
+            if f.ended { for i in 0..s.locals.len() { if s.locals[i].upgrade && s.locals[i].over is .None { s.locals[i].over = .Some(.Some(relay.RESET_GONE)) } } }
+            s.tunnel.say(.Answer { number: f.number, value: f.value.clone(), problem: f.problem.clone(), wait: f.wait.clone() })
+        }
         if s.tunnel.broken is .Some(why) { s.problem = "The relay broke the protocol: $why."; break }
         if !alive {
             for word in words { s.hear(word, home, mut link, seed, errands, tell) }
@@ -255,8 +265,12 @@ fn carry(mut poller: std.sys.Poller, mut w: Wire, mut s: Session, home: Home, mu
 }
 
 /// Tells the relay when the local server started, stopped or changed its version.
-fn Session.report(mut s: Session, link: Link) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn Session.report(mut s: Session, link: Link) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     s.server = find_server(link.t3_home())
+    if s.server is .Some(x) && s.met != .Some((x.pid, x.port)) {
+        let now = relay.now_ms()
+        if now >= s.knock_ms && answers_as_t3(x.port) { s.met = .Some((x.pid, x.port)) } else { s.server = .None; if now >= s.knock_ms { s.knock_ms = now + 3 * KNOCK_MS } }
+    }
     let version = match s.server { .Some(x) => x.version.clone(), .None => "" }
     if s.reported is .None || (s.reported ?? "") != version { s.reported = .Some(version.clone()); s.tunnel.say(.Report { server: version }) }
 }
@@ -272,6 +286,8 @@ fn Session.receive(mut s: Session, bytes: [u8], mark: str, now: i64) -> Vec<rela
             .Say(word) => words.push(word.clone())
             .Open { stream, request, client } => s.start(stream, request, client, mark, now)
             .Data { stream, bytes: body, .. } => if s.local(stream) is .Some(i) {
+                // Behind an upgrade that the server has not agreed to, this could look like a request.
+                if s.locals[i].asked_upgrade && !(s.locals[i].answered && s.locals[i].upgrade) { s.locals[i].over = .Some(.Some(relay.RESET_BROKEN)); continue }
                 let put: Result<(), relay.Broken> = try s.locals[i].line.put(body.view_of())
                 if put is .Err(_) { s.locals[i].over = .Some(.Some(relay.RESET_BROKEN)) }
             }
@@ -295,7 +311,7 @@ fn Session.start(mut s: Session, stream: u32, r: relay.Request, client: str, mar
     line.writes(r.length == relay.UNKNOWN, r.length)
     if r.upgrade { line.writes(false, relay.UNKNOWN) }
     relay.write_request(mut line.out.bytes, for_server(r, client, host, scheme, mark))
-    s.locals.push(Local { id: s.next_id, from_ms: now, line: move line, method: r.method.clone(), upgrade: r.upgrade, until_ms: now + CONNECT_MS })
+    s.locals.push(Local { id: s.next_id, from_ms: now, line: move line, method: r.method.clone(), upgrade: r.upgrade, asked_upgrade: r.upgrade, until_ms: now + CONNECT_MS })
     s.next_id += 1
 }
 
@@ -440,8 +456,15 @@ fn Session.settle(mut s: Session, mut poller: std.sys.Poller) needs { std.sys.Ne
     }
 }
 
+/// Whether an address belongs to the relay at `relay_origin`: the same name or one below it.
+fn is_within(origin: str, relay_origin: str) -> bool {
+    let (host, scheme) = host_part(origin)
+    let (own, own_scheme) = host_part(relay_origin)
+    scheme == own_scheme && (host == own || host.ends_with(".$own"))
+}
+
 /// Answers what the relay says about itself.
-fn Session.hear(mut s: Session, word: relay.Word, home: Home, mut link: Link, seed: [u8; 32], errands: std.sync.Channel<Errand>, tell: |News| -> bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
+fn Session.hear(mut s: Session, word: relay.Word, home: Home, mut link: Link, seed: [u8; 32], errands: std.sync.Channel<Errand>, tell: |News| -> bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Random, std.sys.Clock } {
     match word {
         .Challenge { key, nonce, signature } if s.phase == .Challenge => {
             let about = relay.transcript(relay.public_of(seed), s.nonce, key, nonce)
@@ -455,10 +478,11 @@ fn Session.hear(mut s: Session, word: relay.Word, home: Home, mut link: Link, se
             s.phase = .Verdict
             s.tunnel.say(.Proof { signature: relay.sign(seed, relay.BY_MACHINE, about, "") })
         }
-        .Linking { code, page, .. } if s.phase == .Verdict => { let _ = tell(.Linking { code: code.clone(), page: page.clone() }) }
+        // Both are shown in a terminal, so nothing in them may be more than text.
+        .Linking { code, page, .. } if s.phase == .Verdict => { let _ = tell(.Linking { code: relay.tidy(code, 24), page: relay.tidy(page, 300) }) }
         .Welcome { origin } if s.phase == .Verdict => {
             let (host, _) = host_part(origin)
-            if !relay.is_host(host) { s.give_up("The relay gave this machine no usable address."); return }
+            if !relay.is_host(host) || !is_within(origin, link.relay) { s.give_up("The relay gave this machine an address that is not its own."); return }
             s.origin = origin.clone()
             s.phase = .Ready
             if link.origin != origin {
@@ -469,6 +493,8 @@ fn Session.hear(mut s: Session, word: relay.Word, home: Home, mut link: Link, se
             s.report(link)
             if !tell(.Online { origin: origin.clone() }) { s.leave = true; s.phase = .Over }
         }
+        // Whoever has not shown the relay's key cannot make this machine leave for good.
+        .Refused { why } if s.phase == .Challenge => s.give_up(if why == .Version { "The relay and this program have different versions. Update both." } else { "The relay did not take this machine and did not say who it is." })
         .Refused { why } => { s.refused = .Some(why); s.phase = .Over }
         .Ask { number, task, signature } if s.phase == .Ready => {
             // A question that is old, repeated or not from the linked relay gets no answer.
@@ -495,4 +521,10 @@ test "a visitor never looks like a local caller" {
         assert seen == .Some("203.0.113.1")
     }
     assert relay.field(for_server(r, "2001:db8::7", "box.example.com", "https", "").fields, "x-forwarded-for") == .Some("2001:db8::7")
+}
+
+test "a relay hands out only its own names" {
+    let r = "https://connect.example.com"
+    assert is_within("https://box-1.connect.example.com", r) && is_within(r, r) && is_within("http://a.connect.localhost:4870", "http://connect.localhost:4870")
+    for bad in ["https://example.com", "https://t3.example.net", "http://box.connect.example.com", "https://notconnect.example.com", "https://box.connect.example.com:8443", "https://connect.example.com.example.net"] { assert !is_within(bad, r) }
 }
