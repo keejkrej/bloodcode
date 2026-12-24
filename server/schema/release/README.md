@@ -52,21 +52,21 @@ older database (exit 76) and leave it alone; so does everything with a newer one
 
 ## What a started server deletes
 
-For someone who switches from 6627, whose own server already does the second and third:
+Five sentences for [the guide to switching](../../../docs/SWITCH.md). 6627 and 6701 already do the second and third.
 
-1. The first start changes the shape of the database and deletes none of its content; just before, it
-   writes a complete copy beside it, `userdata/statev2.migration-178.backup.sqlite`.
-2. As soon as it runs, and every hour after, it deletes the records of internal steps (such as "start
-   this turn" or "save a checkpoint") that were finished more than a week ago.
+1. The first start itself deletes nothing: at most it upgrades the database, and then it first keeps a
+   complete copy beside it, `userdata/statev2.migration-NUMBER.backup.sqlite`.
+2. As soon as bloodcode runs, and every hour after, it deletes the records of internal steps (such as
+   "start this turn" or "save a checkpoint") that were finished more than a week ago.
 3. For the first time between one minute and six hours after the start, and then every six hours, it
    deletes entries of the change log that are more than a day old, and what is left of threads you had
    already deleted; the messages, answers and tool calls of your other threads are stored apart from
    that log and stay.
-4. Old tool calls and reasoning (threads left alone for 30 days, delegated ones for 2, and output from
-   before a compaction) go only if you turn on "delete old tool calls", which is off at first, and only
-   while the database uses more than 1 GiB.
-5. To get everything back, stop the server, move `statev2.sqlite`, `statev2.sqlite-wal` and
-   `statev2.sqlite-shm` out of `userdata`, copy the backup to `statev2.sqlite` and start the old T3;
-   what you did since is not in it, and the backup stays until the second upgrade after this one.
+4. Old tool calls and reasoning (of threads left alone for 30 days, or 2 days for delegated ones, and
+   output from before a compaction) go only if you turn on "Delete old tool calls", which is off at
+   first, and only while the database uses more than 1 GiB.
+5. All of it is in the backup of step 3, made before bloodcode first ran, and comes back as described
+   under "Back to the official T3", but what you did since the backup is then gone.
 
-Nothing goes that 6701 would keep (`tidy.mjs`). The backups are ours alone: the original makes none.
+Nothing goes that 6701 would keep (`tidy.mjs`). Ours makes its copy only when it is the
+one that upgrades: after an official 6701 there is none, so step 3 matters.
