@@ -8,6 +8,20 @@ import path from "node:path";
 import tls from "node:tls";
 import { pause, until } from "./test-server.mjs";
 
+// A repeatable 60 MiB transfer in a fresh synthetic repository. Its byte pattern
+// makes missing, reordered or duplicated blocks visible even at the expected size.
+export function largeFile(repo) {
+  const file = path.join(repo, "large.dmg"), fd = fs.openSync(file, "wx", 0o600);
+  try {
+    const b = Buffer.alloc(1024 * 1024);
+    for (let i = 0; i < 60; i++) {
+      for (let k = 0; k < b.length; k += 4) b.writeUInt32LE(Math.imul(i * b.length + k, 2654435761) >>> 0, k);
+      fs.writeFileSync(fd, b);
+    }
+  } finally { fs.closeSync(fd); }
+  return file;
+}
+
 // Keep one-use credentials out of argv and the probe's progress log.
 export function startProbe(probe, program, home, port, steps, cwd, env) {
   const lines = [];
@@ -98,7 +112,12 @@ export function fleet(root) {
       });
       from.on("end", () => to.end());
       to.pipe(from);
-      for (const s of [from, to]) { s.on("error", () => {}); s.on("close", () => { p.sockets.delete(from); from.destroy(); to.destroy(); }); }
+      // On clean EOF pipe() is still flushing the last TLS records to the desktop.
+      // Destroying both sockets on the upstream close can truncate large downloads.
+      from.on("error", () => from.destroy());
+      to.on("error", () => to.destroy());
+      from.on("close", () => { p.sockets.delete(from); to.destroy(); });
+      to.on("close", () => { if (!to.readableEnded) from.destroy(); });
     });
     p.server.on("tlsClientError", () => {});
     await new Promise((done) => p.server.listen(listen, host, done));
