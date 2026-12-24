@@ -1,0 +1,80 @@
+namespace relay
+
+fn asked(text: str) -> Parsed<Request> { parse_request(std.bytes.of_str(text)) }
+
+fn status_of(text: str) -> u16 { match asked(text) { .Refused(s) => s, .More => 0, .Done { .. } => 200 } }
+
+test "a request keeps what is about the request and loses what is about the connection" {
+    let text = "POST /api/x?a=1 HTTP/1.1\r\nHost: Box.Example.com\r\nContent-Length: 3\r\nConnection: close, X-Secret\r\nX-Secret: 1\r\nKeep-Alive: 5\r\nAuthorization: Bearer abc\r\nTE: trailers\r\n\r\nabcGET"
+    let .Done { head, used } = asked(text) else { assert false; return }
+    assert head.method == "POST" && head.target == "/api/x?a=1" && head.host == "box.example.com" && head.length == 3
+    assert head.fields == [Field { name: "authorization", value: "Bearer abc" }]
+    assert used == text.len() - 6
+}
+
+test "a request two readers could split differently is refused" {
+    let line = "POST / HTTP/1.1\r\nHost: a\r\n"
+    assert status_of("${line}Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: 3\r\nContent-Length: 3\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: 3\r\nContent-Length: 4\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: +3\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: 3, 3\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: 0x3\r\n\r\n") == 400
+    assert status_of("${line}Content-Length: 99999999999999999999\r\n\r\n") == 400
+    assert status_of("${line}Transfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+    assert status_of("${line}Transfer-Encoding: gzip, chunked\r\n\r\n") == 501
+    assert status_of("${line}Transfer-Encoding: xchunked\r\n\r\n") == 501
+    assert status_of("${line}Transfer-Encoding : chunked\r\n\r\n") == 400
+    assert status_of("${line} Folded: x\r\n\r\n") == 400
+    assert status_of("${line}X: a\n b\r\n\r\n") == 400
+    assert status_of("${line}X: a\rb\r\n\r\n") == 400
+    assert status_of("${line}X: a\0b\r\n\r\n") == 400
+    assert status_of("${line}NoColon\r\n\r\n") == 400
+    assert status_of("POST / HTTP/1.0\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n") == 400
+}
+
+test "the relay is no open proxy" {
+    assert status_of("GET http://elsewhere/ HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+    assert status_of("GET //elsewhere HTTP/1.1\r\nHost: a\r\n\r\n") == 200
+    assert status_of("CONNECT elsewhere:443 HTTP/1.1\r\nHost: a\r\n\r\n") == 405
+    assert status_of("TRACE / HTTP/1.1\r\nHost: a\r\n\r\n") == 405
+    assert status_of("GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nHost: a/b\r\n\r\n") == 400
+    assert status_of("GET / HTTP/1.1\r\nHost: a@b\r\n\r\n") == 400
+    assert status_of("GET /a b HTTP/1.1\r\nHost: a\r\n\r\n") == 400
+    assert status_of("GET / HTTP/2.0\r\nHost: a\r\n\r\n") == 505
+}
+
+test "heads have limits" {
+    let long = std.bytes.Bytes.new()
+    long.resize(MAX_HEAD, 'a')
+    let fill = long.into_str_lossy()
+    assert status_of("GET /$fill HTTP/1.1\r\n") == 431
+    assert status_of("GET /${fill[0..MAX_TARGET]} HTTP/1.1\r\nHost: a\r\n\r\n") == 414
+    let many = std.bytes.Bytes.new()
+    for _ in 0..MAX_FIELDS + 1 { many.push_str("a: b\r\n") }
+    assert status_of("GET / HTTP/1.1\r\nHost: a\r\n${many.into_str_lossy()}\r\n") == 431
+    assert status_of("GET / HTTP/1.1\r\nHost: a\r\n") == 0
+}
+
+test "only a WebSocket upgrade is one" {
+    let .Done { head, .. } = asked("GET /ws HTTP/1.1\r\nHost: a\r\nConnection: keep-alive, Upgrade\r\nUpgrade: WebSocket\r\nSec-WebSocket-Key: k\r\n\r\n") else { assert false; return }
+    assert head.upgrade && head.fields == [Field { name: "sec-websocket-key", value: "k" }]
+    let .Done { head: plain, .. } = asked("GET / HTTP/1.1\r\nHost: a\r\nConnection: Upgrade, HTTP2-Settings\r\nUpgrade: h2c\r\n\r\n") else { assert false; return }
+    assert !plain.upgrade
+    assert status_of("POST /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nContent-Length: 1\r\n\r\n") == 400
+}
+
+test "a request is written with one framing and one host" {
+    let out = std.bytes.Bytes.new()
+    write_request(mut out, Request { method: "POST", target: "/x", host: "a", length: UNKNOWN, fields: [Field { name: "accept", value: "*/*" }] })
+    assert out.into_str_lossy() == "POST /x HTTP/1.1\r\nhost: a\r\naccept: */*\r\nconnection: close\r\ntransfer-encoding: chunked\r\n\r\n"
+}
+
+test "an answer from the local server" {
+    let .Done { head, .. } = parse_reply(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: a=b\r\nConnection: close\r\n\r\nhello")) else { assert false; return }
+    assert head.status == 200 && head.length == .Some(5) && head.fields == [Field { name: "set-cookie", value: "a=b" }]
+    assert parse_reply(std.bytes.of_str("HTTP/1.1 999999 x\r\n\r\n")) is .Refused(_)
+    assert parse_reply(std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n")) is .Refused(502)
+}

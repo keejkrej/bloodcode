@@ -1,0 +1,189 @@
+/// Finds the `t3` server on this machine, ours or the official one, and asks it for pairing codes
+/// and devices through its own command line. Nothing here reads or writes T3's data.
+namespace relay.connector
+
+/// `server-runtime.json`, which every `t3` server writes when it starts.
+@derive(Eq, Show)
+pub struct Server { pub port: u16, pub version: str, pub pid: u64 }
+
+/// Where to look for the server.
+pub fn Link.t3_home(l: Link) -> str needs { std.sys.Env } { wire.base_dir(if l.base_dir.is_empty() { .None } else { .Some(l.base_dir.clone()) }) }
+
+/// The server that runs now, if one does.
+pub fn find_server(base_dir: str) -> Option<Server> needs { std.sys.Fs, std.sys.Process } {
+    let paths = wire.Paths.under(base_dir)
+    let text: str = std.sys.Fs.read_text(paths.runtime_state) ?? return .None
+    let s = read_runtime(text) ?? return .None
+    if (try std.sys.Process.kill(s.pid, 0)) is .Ok(_) { .Some(s) } else { .None }
+}
+
+fn read_runtime(text: str) -> Option<Server> {
+    let v = std.json.decode<std.json.Value>(text) ?? return .None
+    let port = number(v, "port") ?? return .None
+    let pid = number(v, "pid") ?? return .None
+    if port == 0 || port > 65_535 || pid < 2 { return .None }
+    let version = words(v, "serverVersion")
+    .Some(Server { port: port.to_u16(), pid, version: if version.is_empty() { "of an unknown version" } else { version } })
+}
+
+fn number(v: std.json.Value, name: str) -> Option<u64> {
+    let x = v.get(name) ?? return .None
+    let n: i64 = x.as_i64() ?? return .None
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+fn words(v: std.json.Value, name: str) -> str {
+    let x = v.get(name) ?? return ""
+    let s: str = x.as_str() ?? ""
+    s
+}
+
+const COMMAND_NS: u64 = 15_000_000_000
+
+/// The command that runs the same `t3` as the server does.
+fn t3_command(t3: str, s: Server) -> Vec<str> needs { std.sys.Fs, std.sys.Process } {
+    if !t3.is_empty() { return [t3.clone()] }
+    if std.os.target() is .Linux {
+        // Small systems have no `ps`, and here the words are told apart exactly.
+        let words = std.sys.Fs.read_text("/proc/${s.pid}/cmdline") ?? ""
+        return command_of(std.text.split(words, "\0")).map { w => from_folder_of(s.pid, w) }
+    }
+    // Without a way to ask, the `t3` on the search path serves.
+    if std.os.target() is .Windows { return ["t3"] }
+    let ps = std.sys.command("ps")
+    ps.args = ["-ww", "-o", "args=", "-p", "${s.pid}"]
+    ps.timeout_ns = 3_000_000_000
+    let out: Option<std.sys.Output> = try std.sys.Process.run(ps)
+    let line = match out { .Some(o) => o.stdout.trim().clone(), .None => "" }
+    command_of(std.text.split(line, " "))
+}
+
+/// A path as the server's process means it: `./t3` counts from the folder that it was started in.
+fn from_folder_of(pid: u64, word: str) -> str needs { std.sys.Fs } {
+    if word.starts_with("/") || !word.contains("/") { return word.clone() }
+    std.sys.Fs.resolve("/proc/$pid/cwd/$word") ?? word.clone()
+}
+
+/// The program in a server's command line, with the script it runs. `ps` does not tell a space in
+/// a path from the next word, so then the `t3` on the search path serves.
+fn command_of(parts: Vec<str>) -> Vec<str> {
+    let name = std.path.file_name(parts[0]) ?? ""
+    if name == "t3" { return [parts[0].clone()] }
+    if (name == "node" || name == "bun") && parts.len() > 1 && !parts[1].starts_with("-") { return [parts[0].clone(), parts[1].clone()] }
+    ["t3"]
+}
+
+/// Runs the server's own `t3` with these arguments and returns what it printed.
+fn run_t3(base_dir: str, t3: str, args: Vec<str>, failed: str) -> str needs { std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
+    let s = find_server(base_dir) ?? fail relay.Trouble { message: "T3 Code does not run on this machine right now." }
+    let line = t3_command(t3, s)
+    let cmd = std.sys.command(line[0])
+    for i in 1..line.len() { cmd.args.push(line[i].clone()) }
+    for a in args { cmd.args.push(a.clone()) }
+    for a in ["--base-dir", base_dir.clone()] { cmd.args.push(a.clone()) }
+    cmd.timeout_ns = COMMAND_NS
+    let out = std.sys.Process.run(cmd) catch { _ => fail relay.Trouble { message: "$failed If it goes on, link the machine again with --t3 and the full path of `t3`." } }
+    out.stdout
+}
+
+/// The same for commands that answer in JSON.
+fn ask_t3(base_dir: str, t3: str, args: Vec<str>, failed: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
+    let all = args.clone()
+    all.push("--json")
+    std.json.decode<std.json.Value>(run_t3(base_dir, t3, all, failed)?) ?? fail relay.Trouble { message: failed.clone() }
+}
+
+/// Asks for a one-time pairing code. The code only exists in this answer.
+fn mint(base_dir: str, t3: str, label: str) -> str needs { std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
+    let failed = "The `t3` command on this machine gave no pairing code. Its version may be too old."
+    let code = words(ask_t3(base_dir, t3, ["auth", "pairing", "create", "--ttl", "5m", "--label", label.clone()], failed)?, "credential")
+    if code.is_empty() { fail relay.Trouble { message: failed } }
+    code
+}
+
+const MAX_DEVICES: u64 = 100
+
+/// Everyone signed in to the server, the latest first, as the relay may know them.
+fn devices(base_dir: str, t3: str) -> str needs { std.sys.Fs, std.sys.Process } fails { relay.Trouble } {
+    let failed = "The `t3` command on this machine gave no list of devices. Its version may be too old."
+    let v = ask_t3(base_dir, t3, ["auth", "session", "list"], failed)?
+    std.json.encode<Vec<relay.Device>>(devices_of(v) ?? fail relay.Trouble { message: failed })
+}
+
+fn devices_of(v: std.json.Value) -> Option<Vec<relay.Device>> {
+    let count = match v { .List { items } => items.len(), _ => return .None }
+    let out: Vec<relay.Device> = []
+    for i in 0..count {
+        let x = v.at(i) ?? break
+        let id = words(x, "sessionId")
+        if id.is_empty() || id.len() > 100 { continue }
+        let client = x.get("client") ?? std.json.Value.Null
+        let about: Vec<str> = []
+        for name in ["browser", "os", "deviceType"] { let w = words(client, name); if !w.is_empty() && w != "unknown" { about.push(relay.tidy(w, 40)) } }
+        let label = relay.tidy(words(client, "label"), 80)
+        let connected: bool = (x.get("connected") ?? std.json.Value.Null).as_bool() ?? false
+        let seen = words(x, "lastConnectedAt")
+        out.push(relay.Device { id, label: if label.is_empty() { "Unnamed device" } else { label }, about: std.text.join(about, ", "), connected, seen: relay.tidy(seen, 13) })
+    }
+    // The newest matter most when there are too many to send.
+    if out.len() > MAX_DEVICES { out = out.filter { d => d.connected || !d.seen.is_empty() } }
+    out.truncate(MAX_DEVICES)
+    .Some(out)
+}
+
+/// A question whose answer takes a moment, and the connection it came on.
+pub struct Errand { pub session: str, pub number: u64, pub task: relay.Task }
+pub struct Fetched { pub session: str, pub number: u64, pub value: str, pub problem: str }
+
+fn answer_of(home: Home, base_dir: str, t3: str, task: relay.Task) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } fails { relay.Trouble } {
+    match task {
+        .Pair { label } => {
+            let name = relay.tidy(label, 80)
+            if !home.may_enter(name, relay.now_ms()) { fail relay.Trouble { message: "New devices need someone at that machine. Run `t3-relay allow` there, then try again here within 10 minutes." } }
+            mint(base_dir, t3, name)?
+        }
+        .Devices => devices(base_dir, t3)?
+        .SignOut { id } => {
+            // The list decides what can be ended, so nothing else gets into the command.
+            let known = std.json.decode<Vec<relay.Device>>(devices(base_dir, t3)?) ?? []
+            if known.find_index(|d| d.id == id) is .None || id.starts_with("-") { fail relay.Trouble { message: "This device is not signed in any more." } }
+            let _ = run_t3(base_dir, t3, ["auth", "session", "revoke", id.clone()], "The device may still be signed in: the `t3` command did not confirm it.")?
+            devices(base_dir, t3)?
+        }
+    }
+}
+
+/// Answers questions away from the thread that carries traffic.
+pub fn run_errands(home: Home, base_dir: str, t3: str, errands: std.sync.Channel<Errand>, done: std.sync.Channel<Fetched>, waker: std.sys.Waker) needs { std.sys.Fs, std.sys.Process, std.sys.Random, std.sys.Clock } {
+    while (try errands.recv()) is .Ok(e) {
+        let made: Result<str, relay.Trouble> = try answer_of(home, base_dir, t3, e.task)
+        let _ = done.send(match made {
+            .Ok(value) => Fetched { session: e.session.clone(), number: e.number, value: value.clone(), problem: "" }
+            .Err(t) => Fetched { session: e.session.clone(), number: e.number, value: "", problem: t.message.clone() }
+        })
+        waker.wake()
+    }
+}
+
+test "devices are told briefly" {
+    let v = std.json.decode<std.json.Value>("[{\"sessionId\":\"s1\",\"client\":{\"label\":\"Phone\",\"deviceType\":\"mobile\",\"os\":\"iOS\",\"ipAddress\":\"198.51.100.7\"},\"connected\":true,\"lastConnectedAt\":\"2026-12-24T05:33:27.089Z\"},{\"client\":{}},{\"sessionId\":\"s2\",\"connected\":false,\"lastConnectedAt\":null}]") ?? std.json.Value.Null
+    assert devices_of(v) == .Some([
+        relay.Device { id: "s1", label: "Phone", about: "iOS, mobile", connected: true, seen: "2026-12-24" }
+        relay.Device { id: "s2", label: "Unnamed device" }
+    ])
+    assert devices_of(std.json.Value.Null) == .None
+}
+
+test "the official server's command line names its program" {
+    assert command_of(std.text.split("/opt/t3/t3 serve --port 3773", " ")) == ["/opt/t3/t3"]
+    assert command_of(std.text.split("/usr/bin/node /opt/t3/dist/bin.mjs serve", " ")) == ["/usr/bin/node", "/opt/t3/dist/bin.mjs"]
+    assert command_of(std.text.split("/Applications/T3 Code.app/x --y", " ")) == ["t3"]
+    assert command_of(std.text.split("", " ")) == ["t3"]
+    assert command_of(std.text.split("/opt/my t3/t3\0serve\0", "\0")) == ["/opt/my t3/t3"]
+}
+
+test "a server's own note is read strictly" {
+    assert read_runtime("{\"version\":1,\"serverVersion\":\"0.1\",\"pid\":77,\"port\":3773,\"origin\":\"http://127.0.0.1:3773\"}") == .Some(Server { port: 3773, version: "0.1", pid: 77 })
+    assert read_runtime("{\"pid\":0,\"port\":3773}") == .None
+    assert read_runtime("{\"pid\":77,\"port\":70000}") == .None
+    assert read_runtime("") == .None
+}

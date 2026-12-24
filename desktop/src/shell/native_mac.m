@@ -8,6 +8,8 @@
 #include <string.h>
 
 extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+bool t3_preview_takes(NSEvent *e);
+void t3_shell_preview_start(uint64_t host);
 
 enum { EV_MOVE = 3, EV_DOWN = 4, EV_UP = 5, EV_HOTKEY = 11, BUTTON_RIGHT = 1 << 16 };
 
@@ -198,6 +200,7 @@ void t3_shell_install(uint64_t host) {
         if (g_target || !NSApp.mainMenu) return;
         g_target = [[T3ShellMenu alloc] init];
         g_target.host = host;
+        t3_shell_preview_start(host);
         take_drops();
         NSMenu *bar = NSApp.mainMenu;
         NSMenu *app = bar.itemArray.firstObject.submenu;
@@ -226,9 +229,11 @@ void t3_shell_install(uint64_t host) {
             add(view, 6, @"Previous Thread", 7009, @"");
             [view insertItem:[NSMenuItem separatorItem] atIndex:7];
         }
-        g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown handler:^NSEvent *(NSEvent *e) {
+        g_monitor = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown | NSEventMaskKeyDown handler:^NSEvent *(NSEvent *e) {
             // Panels such as the folder picker keep their own clicks.
             if (!e.window.contentView || !e.window.toolbar || [e.window isKindOfClass:NSPanel.class]) return e;
+            if (e.type == NSEventTypeKeyDown) return t3_preview_takes(e) ? nil : e;
+            if (t3_preview_takes(e)) return e;
             NSPoint pt = content_point(e.window, e.locationInWindow);
             bool right = e.type == NSEventTypeRightMouseDown;
             if (!right && !in_strip_control(pt)) return e;

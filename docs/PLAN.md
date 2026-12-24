@@ -56,7 +56,8 @@ against the other side's assumptions.
    and the matching sign-in settings, and fail closed when those are missing. The one run against
    production is the user's, with the user present.
 11. `railway` here is signed in as the user. Never run it: no project, service, variable, domain or
-   deploy, and no listing of what is there. The user approves the first deployment.
+   deploy, and no listing of what is there. Only the lead may, and only for the throwaway project
+   `homeport-test`, which the user approved on 2026-12-24; anything else needs a new yes.
 
 ## Areas
 
