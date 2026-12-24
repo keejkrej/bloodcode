@@ -145,8 +145,23 @@ BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 # headers have three instructions of no use here in assembly too; their include guards leave those out.
 # Blood's Direct3D code draws 4096 triangles and as many strokes a frame and drops the rest in silence. Icons and round
 # corners are made of them, so a long sidebar needs more: this raises both (desktop/src/shell/frame_tests.blood counts).
+# It also fills whichever pixels have their middle in a rectangle: at 150 % a line of one point came out one pixel
+# wide here and two there, or both. So plain lines are put on whole pixels first, a point at 150 % on one, as browsers do.
 # For a windowed program BLOODCODE_WINDOWS_SUBSYSTEM is windows, and the compiled resource BLOODCODE_WINDOWS_RES
 # takes the place of the one that Blood makes, which has neither an icon nor our version.
+cat > "$work/root/include/bloodcode-lines.h" <<'H'
+#define BLOODCODE_LINES(quads, n, scale) \
+    for (uint32_t i_ = 0; i_ < (n); i_++) { \
+        QuadInst *q_ = &(quads)[i_]; \
+        if (q_->kind != 0u || q_->radii[0] != 0 || q_->radii[1] != 0 || q_->radii[2] != 0 || q_->radii[3] != 0) continue; \
+        for (int a_ = 0; a_ < 2; a_++) { \
+            float px_ = q_->rect[2 + a_] * (scale); \
+            if (px_ < 0.5f || px_ > 3.5f) continue; \
+            q_->rect[2 + a_] = (px_ < 1.0f ? 1.0f : floorf(px_ + 0.01f)) / (scale); \
+            q_->rect[a_] = floorf(q_->rect[a_] * (scale) + 0.5f) / (scale); \
+        } \
+    }
+H
 cat > "$work/root/bin/clang" <<W
 #!/bin/sh
 case " \$* " in
@@ -158,8 +173,9 @@ case " \$* " in
                 --target=*) a=--target=x86_64-w64-windows-gnu ;;
                 */win/d3d12_win.c)
                     own=\$(mktemp -d) || exit 1
-                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/' "\$a" > "\$own/d3d12_win.c" || exit 1
+                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/' "\$a" > "\$own/d3d12_win.c" || exit 1
                     [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
+                    grep -q BLOODCODE_LINES "\$own/d3d12_win.c" || { echo "clang: d3d12_win.c copies its rectangles otherwise" >&2; exit 1; }
                     # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
                     at=\$(cd "\${a%/*}" && pwd)/d3d12_win.c
                     printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml" ;;
@@ -167,7 +183,7 @@ case " \$* " in
             set -- "\$@" "\$a"
         done
         '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
-            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H \${own:+-ivfsoverlay "\$own/overlay.yaml"} "\$@"
+            -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H \${own:+-include bloodcode-lines.h -ivfsoverlay "\$own/overlay.yaml"} "\$@"
         code=\$?; [ -z "\$own" ] || rm -rf "\$own"; exit \$code ;;
     *" -fuse-ld=lld "*)
         if [ -n "\${BLOODCODE_WINDOWS_RES:-}" ]; then
