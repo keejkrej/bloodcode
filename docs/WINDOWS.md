@@ -203,7 +203,7 @@ is copied or kept in step. Only these names are ever linked or looked at:
 | Names | |
 | --- | --- |
 | `sessions`, `archived_sessions`, `thread-writer-locks` | Needed. Without them the account would not see the same threads, or two programs could write one thread. If the shared home lacks one, it is made there, empty. |
-| `skills`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. `config.toml` has one exception, below. |
+| `skills`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. `config.toml` has exceptions, below. |
 
 Everything else belongs to the home it is in, whatever a later Codex adds: `auth.json`, the sign-ins to MCP servers
 (`.credentials.json`, `secrets`), plugins, `rules`, caches, and the folders of Codex's own service. The databases are the shared ones,
@@ -222,9 +222,24 @@ its own, and to go on with a Bedrock thread there it needs Bedrock set up in tha
 setting is added to the shared file later. So before you add one, remove the link by hand, for a `forced_` setting from each account that
 does not match, for Bedrock from every account.
 
-Commands that you always allow (`rules/default.rules`) are kept for each account. Codex 0.180 cleans that file up once in every home,
-so in one folder each new account would take rules away that were allowed since. Where an older version or the original has linked
-`rules`, that link stays; to end it, remove the link by hand.
+On Windows it is not linked either while the shared one turns on Codex's elevated sandbox (`sandbox = "elevated"` under `[windows]`, or
+the older `elevated_windows_sandbox` under `[features]`). That sandbox runs commands as the users `CodexSandboxOffline` and
+`CodexSandboxOnline`. A computer has one pair of them, but each home keeps their passwords for itself, in `.sandbox-secrets`. A home
+that lacks them sets new ones, mostly after Windows has asked for an administrator, and those in the other home are wrong from then on.
+With the setting in two homes, they would do that to each other at every change between them. So use the elevated sandbox in one home
+of a computer only, also when the account has a `config.toml` of its own, and `sandbox = "unelevated"` in the others. That one needs no
+users. This is from the source of 0.180.0 (`windows-sandbox-rs/src/identity.rs`, `setup_provisioning/sandbox_users.rs`); it was not
+tried on a Windows machine. Here too, remove a link that is already there by hand.
+
+**Rules for commands are not shared, and that includes those that forbid a command.** A command that a file in `rules` of the shared home
+forbids, or lets run only after a question, is not stopped by it in the account: with full access it simply runs, and nothing says so.
+Before you use a new account, copy the `.rules` files from the shared home's `rules` folder into a `rules` folder in the account's, and
+again when you change them. Copy them: Codex passes over a `.rules` file that is a link.
+
+The folder is not linked because of the commands that you always allow, which are in it too (`rules/default.rules`). Codex 0.180 cleans
+that file up once in every home, so in one folder each new account would take rules away that were allowed since. In a copy it
+takes them from the copy only. Where an older version or the original has linked `rules`, that link stays; to end it, remove the link
+by hand and put a copy in its place.
 
 Codex reads a relative path in `config.toml`, such as `model_instructions_file = "instructions.md"`, from the home it runs in, also
 when `config.toml` is a link. If the file is not there, no thread starts in the account, and the error names the missing file. Write
@@ -266,7 +281,8 @@ version) or because of the account. This is what the source of 0.180.0 (`codex-r
 | `config.toml` | Written after a choice or an answer of the user, and to note what was shown (`core/src/config/edit.rs`, `config/src/plugin_edit.rs`, `config/src/marketplace_edit.rs`). No clean-up at the start. A sign-out takes Amazon Bedrock out of it (`app-server/src/request_processors/bedrock_auth.rs`, `cli/src/login.rs`), see above, as is what it can do to an account's sign-in. |
 | `history.jsonl` | Lines are added. The oldest go only if `history.max_bytes` is set, which it is not by itself (`message-history/src/lib.rs`). An account with a `config.toml` of its own goes by the limit in that. |
 | not `.env` | Only read, but only in the home that runs (`load_dotenv` in `arg0/src/lib.rs`), and it can hold an account's keys. |
-| not `rules` | `execpolicy/src/sandbox_migration.rs` deletes allow rules from `rules/default.rules` in each home that has no `.sandbox_migration` yet. |
+| not `rules` | `execpolicy/src/sandbox_migration.rs` deletes allow rules from `rules/default.rules` in each home that has no `.sandbox_migration` yet. Rules that forbid stay behind with it, as told above. |
+| not `.sandbox-secrets`, `.sandbox` | The passwords of the elevated Windows sandbox and the note that it is set up. They would have to be shared together, before either home has its own, and the setup through Codex's service takes no folder that is a link (`windows-sandbox-service/src/ipc/home.rs`). |
 | not `plugins` | `remove_stale_remote_plugin_caches` in `core-plugins/src/remote/remote_installed_plugin_sync.rs`, as told above. |
 
 On every system Bloodcode only makes what is not there. It never removes, renames, replaces or writes anything that exists in
