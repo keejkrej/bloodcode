@@ -101,7 +101,7 @@ export default async (t) => {
   await type(`${box.url}/pair#token=${codes[0]}`); await key("Enter")
   if (!say(await wait(/^Box, Online/, { ms: 15000 }), "a second machine is added")) return
   await key("k", 4); await sleep(250); await type("New thread on Box"); await sleep(250); await key("Enter")
-  if (!say(await t.pickFolder(there) && await wait(/^New thread, .*Box/, { role: "button" }), "and a project on it")) return
+  if (!say(await t.pickFolder(there) && await t.waitForDraft(there) && await reads(/ Box +Current checkout/), "and a project on it")) return
   await press("Settings", "button"); await press("Scheduled tasks")
   await press(/^Settings of/); await wait("Box"); await press("Box")
   await press("New task", "button"); await wait("Prompt"); await type("On the box")

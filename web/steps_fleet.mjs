@@ -48,7 +48,7 @@ export default async (t) => {
     if (!await t.pickFolder(dir)) return false
     await sleep(1200)
     await palette(`New thread on ${machine}`); await sleep(300)
-    return reads(new RegExp(` · ${machine}`))
+    return reads(new RegExp(` ${machine} +Current checkout`))
   }
   const send = async (text) => { await press("Message"); await type(text); await reads(new RegExp(text.slice(0, 8))); await key("Enter") }
   const kept = () => t.js(`(async () => {

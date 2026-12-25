@@ -89,6 +89,7 @@ export default async (t) => {
   say(await reads(/typed in the next draft/) && await openThread() === current, "a reload keeps the draft open, with its text")
   await t.js("history.back()")
   say(await reads(/Wrote back\.txt\./) && await openThread() === previous, "the browser's way back leads from there to the thread before")
+  // The side bar lists the draft by the same words once it was left, so wait for its page.
   await t.js("history.forward()")
-  say(await reads(/typed in the next draft/) && await openThread() === current, "and its way forward to the draft")
+  say(await t.waitForDraft() && await reads(/typed in the next draft/) && await openThread() === current, "and its way forward to the draft")
 }
