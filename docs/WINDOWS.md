@@ -219,9 +219,11 @@ On every system:
   name only while it is a link. If a program has saved a file in its place in that moment, the file goes back. If something newer is there
   by then, the file stays in the scratch folder and the card says where.
 - The scratch folder also holds links to the homes of before. When a change stops halfway, the next one knows by them which links are
-  ours. What a crash has left is removed by a later start.
+  ours. Another start leaves them alone for an hour, as the change may still be under way, and what a crash has left goes after that.
 - Versions up to 0.1.2 shared files on Windows as second names (hard links) when they might not link to them. The card lists those that
   are left. They can be deleted in the account's home; the shared files stay.
+- If the shared home itself only has something through a link into the account's home, as when the two paths were entered the other way
+  round, the card says so and to delete nothing, because the real files are in the account's home.
 - Removing a link, or the whole home of the account, leaves alone what the links lead to.
 
 The original leaves files out when it may not link to them.
