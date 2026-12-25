@@ -274,7 +274,7 @@ Reads:
 Projects:
 
 - Default settings and scripts of a project given with `projects.mutate` are not written to `settings.json`.
-- A clone's path checks for containers and WSL. A server that was started again forgets its clones: their projects stay, with an empty folder that can be cloned into again. When it was killed, which no program can prepare for, git may go on for a while, and what it fetched stays in `.cloning` in that folder. Nothing removes that but the user.
+- A clone's path checks for containers and WSL. A server that was started again forgets its clones: their projects stay, with an empty folder that can be cloned into again. When it was killed, which no program can prepare for, git may go on for a while, and what it fetched stays in `.cloning` in that folder. Nothing removes that but the user. The same holds for what could not be removed when a clone ended: neither a retry nor the removal of the project touches it, and the message about the clone says where it is. Files that somebody puts into the folder git itself clones into (`.cloning/repo`) while it still fetches are lost when the fetch fails, because git empties that folder.
 
 ## Not verified
 

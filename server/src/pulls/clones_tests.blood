@@ -265,18 +265,115 @@ test "a clone that fails leaves nothing of its own, and a folder that is a link 
         let stage = open_stage(empty)?
         std.sys.Fs.rename(stage.path, t3.platform.join(empty, "away"))?
         put(empty, ".cloning/work.txt")
-        assert stage.blocked(empty) == .Some("The clone is not there any more.") && stage.clear() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
-        // Nor is one that nobody can tell apart any more, but while it is there nothing else may go into it.
-        let unsure = Stage { path: stage_path(empty), id: .None }
-        assert !unsure.clear_later() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        assert stage.blocked(empty) == .Some("The clone is not there any more.") && stage.clear(g) is .Gone && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        // While something was left there, nothing else may go into it.
         let left = Clones { list: [Clone { phase: .Failed, left: .Some(Stage { path: "/x/.cloning-2", id: .None }), ..from_ssh("/", "x") }] }
         assert left.holds("/x/.cloning-2/a") && !left.holds("/x/a") && !left.holds("/x/.cloning-23")
         // Somebody was quicker by a moment.
         let half = t3.platform.join(home, "half")
         let last = open_stage(half)?
-        for path in ["a.txt", ".cloning/a.txt", ".cloning/b/c.txt", ".cloning/.git/HEAD"] { put(half, path) }
+        for path in ["a.txt", ".cloning/repo/a.txt", ".cloning/repo/b/c.txt", ".cloning/repo/.git/HEAD"] { put(half, path) }
         std.sys.Fs.write_atomic(t3.platform.join(half, "a.txt"), std.bytes.of_str("theirs"))?
         assert last.blocked(half) is .Some(why) && why.contains("\"a.txt\"") && !last.land(half)
-        assert words_in(t3.platform.join(half, "a.txt")) == "theirs" && words_in(t3.platform.join(last.path, "a.txt")) == "mine" && is_there(t3.platform.join(last.path, ".git"))
+        assert words_in(t3.platform.join(half, "a.txt")) == "theirs" && words_in(t3.platform.join(last.work(), "a.txt")) == "mine" && is_there(t3.platform.join(last.work(), ".git"))
+    }
+}
+
+fn is_mine(home: str, path: str) -> bool needs { std.sys.Fs } { words_in(t3.platform.join(home, path)) == "mine" }
+
+test "what somebody puts into git's own folder stays too, also when time has passed" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let work: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer work.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let p = Pulls.new(home, around, "", jobs, .None, .None)
+        defer p.release()
+        let kept = "Files that do not belong to the clone were kept in"
+
+        // One is ended while git waits, and with the other git gives up by itself.
+        scope {
+            let one = fork { run_clones(p, work, out) }
+            for name in ["ended", "broken"] {
+                let run = p.clones.with_mutex({ mut c => c.claim(from_ssh(home, name)) }) ?? 0
+                let _ = work.send(clone_job(name, run))
+                assert appears(t3.platform.join(home, "$name/.cloning/repo/.git/config"))
+                put(home, "$name/.cloning/mine/work.txt")
+                if name == "ended" {
+                    put(home, "ended/.cloning/repo/work.txt")
+                    assert p.cancel_clone(name, out) && reaches(p, name, "\"phase\":\"cancelled\"") && reaches(p, name, "\"error\":\"$kept")
+                    assert is_mine(home, "ended/.cloning/repo/work.txt") && !is_there(t3.platform.join(home, "ended/.cloning/repo/.git"))
+                }
+            }
+            assert (try std.sys.Fs.rename(t3.platform.join(home, "one"), t3.platform.join(home, "away"))) is .Ok(_)
+            assert (try std.sys.Fs.write_atomic(t3.platform.join(home, "gate"), [])) is .Ok(_)
+            assert reaches(p, "broken", "\"phase\":\"failed\"") && reaches(p, "broken", kept) && !is_there(t3.platform.join(home, "broken/.cloning/repo"))
+            work.close()
+            one.join_ok()
+        }
+        std.sys.Fs.rename(t3.platform.join(home, "away"), t3.platform.join(home, "one"))?
+
+        // It ends halfway through the files, and somebody has put one in between.
+        let g = p.git
+        let cwd = t3.platform.join(home, "one")
+        std.sys.Fs.write_atomic(t3.platform.join(cwd, ".gitattributes"), std.bytes.of_str("*.svg filter=broken\n"))?
+        std.sys.Fs.write_atomic(t3.platform.join(home, "smudge"), std.bytes.of_str("mkdir -p assets/own\nprintf mine > assets/own/work.txt\ncp README.md '$home/seen'\nexit 1\n"))?
+        for line in ["add .", "commit -qm Filter", "config --global filter.broken.required true"] { let _ = g.run(t3.vcs.Ask { op: "test", cwd: cwd.clone(), args: line.split(" ") }) }
+        let _ = g.run(t3.vcs.Ask { op: "test", cwd: cwd.clone(), args: ["config", "--global", "filter.broken.smudge", "sh '$home/smudge'"] })
+        assert cloned(p, from_folder(home, "half", "one"), out).contains(kept) && words_in(t3.platform.join(home, "seen")).contains("# One")
+        let half = t3.platform.join(home, "half/.cloning/repo")
+        assert is_mine(home, "half/.cloning/repo/assets/own/work.txt") && std.sys.Fs.list(half)?.len() == 1 && std.sys.Fs.list(t3.platform.join(half, "assets"))?.len() == 1
+
+        // Something of a clone could not be removed, and then the user worked there.
+        let stage = open_stage(t3.platform.join(home, "stuck"))?
+        for path in ["stuck/.cloning/repo/.git/HEAD", "stuck/.cloning/repo/work.txt", "stuck/.cloning/work.txt"] { put(home, path) }
+        assert p.clones.with_mutex({ mut c => c.claim(Clone { left: .Some(stage), ..from_ssh(home, "stuck") }) }) is .Some(_)
+        p.clones.with_mutex({ mut c => let i = c.of("stuck") ?? return; c.list[i].phase = .Failed })
+        for name in ["ended", "broken", "half", "stuck"] {
+            assert (try p.retry_clone(name, work, out)) is .Err(e) && e.why == "${stage_path(t3.platform.join(home, name))} is still there. Move or remove it, then retry."
+            p.drop_clone(name, out)
+        }
+        p.forget_clones(out)
+        assert p.clones.with_mutex({ mut c => c.list.is_empty() })
+        for path in ["ended/.cloning/mine/work.txt", "ended/.cloning/repo/work.txt", "broken/.cloning/mine/work.txt", "half/.cloning/repo/assets/own/work.txt", "stuck/.cloning/repo/.git/HEAD", "stuck/.cloning/repo/work.txt", "stuck/.cloning/work.txt"] { assert is_mine(home, path) }
+    }
+}
+
+fn asks_for(home: str, path: str) -> std.json.Value { t3.provider.js.parse("{\"remoteUrl\":\"git@example.invalid:one\",\"destinationPath\":${t3.provider.js.q(t3.platform.join(home, path))}}") ?? .Null }
+
+test "a clone that a client waits for has its folder to itself, as every other has" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let p = Pulls.new(home, around, "", jobs, .None, .None)
+        defer p.release()
+        scope {
+            let one = fork { (try p.bring(asks_for(home, "y"), || is_there(t3.platform.join(home, "leave")))) is .Err(_) }
+            assert appears(stage_path(t3.platform.join(home, "y")))
+            for path in ["y", "y/.cloning/inner"] {
+                assert p.clones.with_mutex({ mut c => c.claim(from_ssh(home, path)) }) is .None
+                if path != "y" { assert (try p.bring(asks_for(home, path), || true)) is .Err(e) && e.why == TAKEN }
+            }
+            assert !p.clones.with_mutex({ mut c => c.bring(t3.platform.join(home, "y")) })
+            put(home, "leave")
+            assert one.join_ok()
+        }
+        assert !is_there(t3.platform.join(home, "y")) && p.clones.with_mutex({ mut c => c.brought.is_empty() })
+        // And the other way round.
+        assert p.clones.with_mutex({ mut c => c.claim(from_ssh(home, "y")) is .Some(_) && !c.bring(t3.platform.join(home, "y")) && c.bring(t3.platform.join(home, "z")) })
     }
 }
