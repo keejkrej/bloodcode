@@ -1,5 +1,5 @@
 // Starts projects the ways the command palette does, over the socket of a real server without a
-// network or a model: by name, from a folder and by cloning, also side by side, cancelled and without the client. Then finds files, lines and messages.
+// network or a model: by name, from a folder and by cloning, also side by side, cancelled, failed and without the client. Then finds files, lines and messages.
 // usage: node tools/starts-check.mjs BINARY PORT
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -76,6 +76,17 @@ check("and go on without the client that asked", (await phase("one", "running"))
 check("a second clone into one folder is refused", (await call("projectClone.start", { projectId: "four", title: "x", createdAt: "x", remoteUrl, destinationPath: path.join(root, "clones/one") })).value === undefined);
 const early = await call("orchestration.launchThread", { commandId: "early", ...{ createdBy: "user", creationSource: "web" }, threadId: "early", projectId: "one", title: "x", modelSelection: { instanceId: "codex", model: "m" }, runtimeMode: "full-access", interactionMode: "default", workspaceStrategy: { type: "root" }, initialMessage: { messageId: "early", text: "x", attachments: [] } });
 check("no thread starts in a folder that is still empty", JSON.stringify(early).includes("still being cloned"), early);
+const tasks = server.stream("scheduledTasks.subscribe");
+await call("scheduledTasks.upsert", { id: "task", title: "Task", prompt: "x", enabled: true, schedule: { type: "interval", everyMs: 86400000 }, projectId: "one", threadId: null, workspaceStrategy: { type: "root" }, modelSelection: { instanceId: "codex", model: "m" }, runtimeMode: "full-access", interactionMode: "default", creationSource: "web" });
+await call("scheduledTasks.runNow", { id: "task", taskId: "task" });
+const task = () => tasks.got.at(-1)?.tasks.find((t) => t.id === "task");
+check("not by a schedule either", await until(() => task()?.lastRunError?.includes("still being cloned"), 10000), task());
+tasks.stop();
+const deleted = (projectId) => call("projects.mutate", { type: "project.delete", commandId: `delete-${projectId}`, projectId, force: true });
+await passing("gone");
+await until(() => fs.existsSync(path.join(root, "clones/gone/.cloning")), 15000);
+const removed = await deleted("gone");
+check("a clone ends with its project", removed._tag === "Success" && (await until(() => !seen("gone"), 1000)) && (await until(() => fs.readdirSync(path.join(root, "clones/gone")).length === 0, 15000)), removed);
 const cancelled = await call("projectClone.cancel", { projectId: "two" });
 check("one is cancelled and leaves nothing", cancelled.value?.applied === true && (await phase("two", "cancelled")) && fs.readdirSync(path.join(root, "clones/two")).length === 0 && seen("one").phase === "running", cancelled);
 const long = server.stream("sourceControl.cloneRepository", { remoteUrl, destinationPath: path.join(root, "clones/old") });
@@ -85,6 +96,19 @@ check("a clone that only its client waits for ends with it", await until(() => !
 fs.writeFileSync(gate, "");
 check("the others are done", (await phase("one", "done")) && (await phase("three", "done")) && fs.existsSync(path.join(root, "clones/one/src/lamp.ts")), clones.got.at(-1));
 check("a cancelled one is tried again", (await call("projectClone.retry", { projectId: "two" })).value?.applied === true && (await phase("two", "done")) && fs.existsSync(path.join(root, "clones/two/src/lamp.ts")), clones.got.at(-1));
+// A clone that failed, and what the user did in its folder then.
+const start = (projectId, url, destinationPath) => call("projectClone.start", { projectId, title: projectId, createdAt: new Date().toISOString(), remoteUrl: url, destinationPath });
+for (const id of ["own", "kept"]) {
+  await start(id, `file://${root}/nothing.git`, path.join(root, "clones", id));
+  check(`the clone "${id}" fails and leaves its folder empty`, (await phase(id, "failed")) && fs.readdirSync(path.join(root, "clones", id)).length === 0, seen(id));
+  git(root, "clone", "-q", bare, path.join(root, "clones", id));
+  fs.writeFileSync(path.join(root, "clones", id, "work.txt"), "mine\n");
+}
+check("trying again takes a repository that is there by now", (await call("projectClone.retry", { projectId: "own" })).value?.applied === true && (await phase("own", "done")), seen("own"));
+await deleted("kept");
+await until(() => !seen("kept"), 5000);
+await pause(1500);
+check("and nothing the user put there is removed", ["own", "kept"].every((id) => fs.existsSync(path.join(root, "clones", id, "work.txt")) && fs.existsSync(path.join(root, "clones", id, ".git"))));
 clones.stop();
 
 const files = await until(async () => { const r = await call("projects.searchEntries", { cwd: target, query: "lamp", limit: 60 }); return r.value?.entries.length ? r : pause(100); }, 5000);

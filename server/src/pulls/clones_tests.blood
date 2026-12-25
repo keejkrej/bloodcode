@@ -71,6 +71,8 @@ test "clones go on by themselves, side by side, and are ended and tried again on
             assert p.handle("subscribeProjectClones", "{}", t3.core.Target { conn: 7, request: "see" }, out) is .Streaming
             assert frames.recv_timeout(20_000_000_000) is .Ok(f) && f.to.request == "see" && f.text.contains("[[]]")
             for name in ["a", "b"] {
+                // Its project made the folder.
+                let _ = try std.sys.Fs.make_dir_all(t3.platform.join(home, name))
                 let run = p.clones.with_mutex({ mut c => c.claim(from_ssh(home, name)) }) ?? 0
                 assert run > 0
                 let _ = work.send(clone_job(name, run))
@@ -83,14 +85,10 @@ test "clones go on by themselves, side by side, and are ended and tried again on
             assert appears(t3.platform.join(home, "asked"))
             // The user's own ssh command runs, and has nobody to ask.
             assert words_in(t3.platform.join(home, "asked")).trim() == "false force"
-            // Nothing may start in a folder that is still empty.
-            assert p.refuses_thread("orchestration.launchThread", "{\"commandId\":\"c\",\"projectId\":\"a\"}") is .Some(why) && why.contains("still being cloned")
-            assert p.refuses_thread("orchestration.dispatchCommand", "{\"type\":\"thread.create\",\"projectId\":\"other\"}") is .None
             assert p.cancel_clone("a", out) && reaches(p, "a", "\"phase\":\"cancelled\"") && !p.cancel_clone("a", out)
             assert is_empty_folder(t3.platform.join(home, "a")) && reaches(p, "b", "\"phase\":\"running\"")
             assert (try std.sys.Fs.write_atomic(t3.platform.join(home, "gate"), [])) is .Ok(_)
             assert reaches(p, "b", "\"phase\":\"done\"") && words_in(t3.platform.join(home, "b/README.md")) != ""
-            assert p.refuses_thread("orchestration.dispatchCommand", "{\"type\":\"thread.create\",\"projectId\":\"b\"}") is .None
             assert (try p.retry_clone("a", work, out)) is .Ok(true)
             assert reaches(p, "a", "\"phase\":\"done\"") && words_in(t3.platform.join(home, "a/README.md")) != ""
             // The checkout of a deleted project is the user's.
@@ -133,5 +131,121 @@ test "a clone that a client waits for ends with it, and holds up nobody else" {
             jobs.close()
             pulling.join_ok()
         }
+    }
+}
+
+fn from_folder(home: str, name: str, url: str) -> Clone { Clone { from: Source { url: t3.platform.join(home, url), ..from_ssh(home, name).from }, ..from_ssh(home, name) } }
+
+/// Claims a clone and does it at once. Gives what the clients see of it.
+fn cloned(p: Pulls, c: Clone, out: std.sync.Sink<t3.core.Frame>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let run = p.clones.with_mutex({ mut all => all.claim(c) }) ?? return "taken"
+    p.run_clone(c.project, run, out)
+    p.clones.with_mutex({ mut all => match all.of(c.project) { .Some(i) => all.list[i].json(), .None => "" } })
+}
+
+fn put(home: str, path: str) needs { std.sys.Fs } {
+    let whole = t3.platform.join(home, path)
+    let _ = try std.sys.Fs.make_dir_all((try t3.platform.parent(whole)).ok() ?? home)
+    let _ = try std.sys.Fs.write_atomic(whole, std.bytes.of_str("mine"))
+}
+
+test "what somebody puts in the folder of a clone is never removed" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let work: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer work.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let p = Pulls.new(home, around, "", jobs, .None, .None)
+        defer p.release()
+
+        // It failed, and the user cloned by hand.
+        for name in ["own", "kept", "files"] { assert cloned(p, from_folder(home, name, "nothing"), out).contains("\"phase\":\"failed\"") && !is_there(t3.platform.join(home, name)) }
+        for path in ["own/.git/HEAD", "own/work.txt", "kept/.git/HEAD", "kept/work.txt", "files/work.txt"] { put(home, path) }
+        assert (try p.retry_clone("own", work, out)) is .Ok(true) && reaches(p, "own", "\"phase\":\"done\"")
+        assert (try p.retry_clone("files", work, out)) is .Err(e) && e.why == "The folder is not empty." && reaches(p, "files", "\"phase\":\"failed\"")
+        for name in ["own", "kept", "files"] { p.drop_clone(name, out) }
+        p.forget_clones(out)
+        assert p.clones.with_mutex({ mut c => c.list.is_empty() }) && work.try_recv() is .Err(_)
+        for path in ["own/.git/HEAD", "own/work.txt", "kept/.git/HEAD", "kept/work.txt", "files/work.txt"] { assert words_in(t3.platform.join(home, path)) == "mine" }
+
+        // The folder was filled while the clone waited for its turn.
+        put(home, "late/work.txt")
+        assert cloned(p, from_folder(home, "late", "one"), out).contains("already exists and is not empty") && words_in(t3.platform.join(home, "late/work.txt")) == "mine"
+
+        // While git works.
+        scope {
+            let one = fork { run_clones(p, work, out) }
+            let two = fork { run_clones(p, work, out) }
+            for name in ["ended", "clash", "beside"] {
+                let _ = try std.sys.Fs.make_dir_all(t3.platform.join(home, name))
+                let run = p.clones.with_mutex({ mut c => c.claim(from_ssh(home, name)) }) ?? 0
+                let _ = work.send(clone_job(name, run))
+                // The third waits for a place that the first gives back.
+                assert appears(stage_path(t3.platform.join(home, name)))
+                put(home, if name == "clash" { "clash/README.md" } else { "$name/work.txt" })
+                if name == "ended" { assert p.cancel_clone(name, out) && !is_there(stage_path(t3.platform.join(home, name))) }
+            }
+            assert (try std.sys.Fs.write_atomic(t3.platform.join(home, "gate"), [])) is .Ok(_)
+            assert reaches(p, "clash", "README.md") && reaches(p, "clash", "\"phase\":\"failed\"") && reaches(p, "beside", "\"phase\":\"done\"")
+            work.close()
+            one.join_ok()
+            two.join_ok()
+        }
+        assert words_in(t3.platform.join(home, "ended/work.txt")) == "mine" && words_in(t3.platform.join(home, "beside/work.txt")) == "mine"
+        assert words_in(t3.platform.join(home, "clash/README.md")) == "mine" && std.sys.Fs.list(t3.platform.join(home, "clash"))?.len() == 1
+        let beside = t3.platform.join(home, "beside")
+        assert p.git.word(beside, ["status", "--porcelain"]) == .Some("?? work.txt") && !is_there(stage_path(beside))
+    }
+}
+
+test "a clone that fails leaves nothing of its own, and a folder that is a link stays one" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let g = t3.vcs.new_git(home, around)
+        let far = t3.platform.join(home, "far")
+        let link = t3.platform.join(home, "link")
+        std.sys.Fs.make_dir_all(far)?
+        std.sys.Fs.symlink(far, link)?
+        let s = Source { url: t3.platform.join(home, "one"), folder: link.clone(), other: .None, known: .None }
+        // Git was stopped.
+        assert (try clone_into(g, Source { url: "git@example.invalid:one", ..s.clone() }, 0, || is_there(t3.platform.join(home, "asked")), |_line| {})) is .Err(e) && e.left.is_none()
+        assert is_empty_folder(far) && std.sys.Fs.lstat(link)?.kind is .Symlink
+        // The repository came, but its files could not be written.
+        let one = t3.platform.join(home, "one")
+        std.sys.Fs.write_atomic(t3.platform.join(one, ".gitattributes"), std.bytes.of_str("*.md filter=broken\n"))?
+        for line in ["add .", "commit -qm Filter", "config --global filter.broken.required true", "config --global filter.broken.smudge false"] {
+            let _ = g.run(t3.vcs.Ask { op: "test", cwd: one.clone(), args: line.split(" ") })
+        }
+        assert (try clone_into(g, s, 0, || false, |_line| {})) is .Err(_) && is_empty_folder(far)
+        let _ = g.run(t3.vcs.Ask { op: "test", cwd: one.clone(), args: ["config", "--global", "filter.broken.smudge", "cat"] })
+        assert (try clone_into(g, s, 0, || false, |_line| {})) is .Ok(_)
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink && words_in(t3.platform.join(far, "README.md")) != ""
+        assert g.word(far, ["log", "-1", "--format=%s"]) == .Some("Filter") && g.word(far, ["status", "--porcelain"]).is_none()
+        // Another folder under the name of git's is not ours.
+        let empty = t3.platform.join(home, "empty")
+        let stage = open_stage(empty)?
+        std.sys.Fs.rename(stage.path, t3.platform.join(empty, "away"))?
+        put(empty, ".cloning/work.txt")
+        assert stage.clear() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        // Somebody was quicker by a moment.
+        let half = t3.platform.join(home, "half")
+        let last = open_stage(half)?
+        for path in ["a.txt", ".cloning/a.txt", ".cloning/b/c.txt", ".cloning/.git/HEAD"] { put(half, path) }
+        std.sys.Fs.write_atomic(t3.platform.join(half, "a.txt"), std.bytes.of_str("theirs"))?
+        assert last.blocked(half) is .Some(why) && why.contains("\"a.txt\"") && !last.land(half)
+        assert words_in(t3.platform.join(half, "a.txt")) == "theirs" && words_in(t3.platform.join(last.path, "a.txt")) == "mine" && is_there(t3.platform.join(last.path, ".git"))
     }
 }
