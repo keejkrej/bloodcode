@@ -215,9 +215,12 @@ the accounts would delete each other's. Where an older version or the original h
 remove the link by hand.
 
 `config.toml` is not linked while the shared one sets `forced_login_method` or `forced_chatgpt_workspace_id` at its top level, or
-cannot be read: Codex deletes the sign-in of an account that does not match them. The account then uses a `config.toml` of its own. A
-link that is already there stays, also when such a setting is added to the shared file later. So before you add one, remove the link
-from each account that does not match, by hand.
+cannot be read: Codex deletes the sign-in of an account that does not match them. Nor is it while the shared one has Amazon Bedrock as
+its `model_provider` (`amazon-bedrock` or `amazon-bedrock-runtime`): when an account signs out, Codex takes the provider, the `model`
+and the AWS region and profile out of `config.toml`, and through a link out of the shared one. The account then uses a `config.toml` of
+its own, and to go on with a Bedrock thread there it needs Bedrock set up in that. A link that is already there stays, also when such a
+setting is added to the shared file later. So before you add one, remove the link by hand, for a `forced_` setting from each account that
+does not match, for Bedrock from every account.
 
 Commands that you always allow (`rules/default.rules`) are kept for each account. Codex 0.180 cleans that file up once in every home,
 so in one folder each new account would take rules away that were allowed since. Where an older version or the original has linked
@@ -227,6 +230,15 @@ Codex reads a relative path in `config.toml`, such as `model_instructions_file =
 when `config.toml` is a link. If the file is not there, no thread starts in the account, and the error names the missing file. Write
 the full path in `config.toml`, or put the file into the account's home too. `config.toml` is shared all the same: without it Codex
 does not open threads that use a model provider named there.
+
+Codex reads `.env` only from the home it runs in, and Bloodcode does not share it, since it can hold the keys of an account. If a model
+provider in `config.toml` takes its key from a variable (`env_key`) that is set in the shared home's `.env`, a message in the account
+fails and the error names the missing variable. Set it in a `.env` in the account's home too.
+
+An MCP server's sign-in may be in the system's keyring, by default on macOS and Linux, and is then the same in every home. The lock with
+which only one Codex at a time renews it is in `mcp-oauth-locks` of the home it runs in; Codex itself does not keep two homes apart there. The
+link does, but it is made only if the shared home has that folder before the account makes one. To be sure of it, make the folder
+`mcp-oauth-locks` in the shared home before you add the account.
 
 Trust the hooks in each account. Codex notes the trust in a hook under the path of the home it runs in, for `hooks.json` as for hooks
 in `config.toml`, also when these are links. A hook trusted in the shared home is therefore not trusted in the account and does not
@@ -251,8 +263,9 @@ version) or because of the account. This is what the source of 0.180.0 (`codex-r
 | `skills` | Only `skills/.system` is deleted and written anew, when its marker does not fit the version that runs (`skills/src/lib.rs`). It holds nothing but the skills that come with Codex; a change made in there is lost in a single home too. All else in `skills` is only read. |
 | `agents`, `AGENTS.md`, `hooks.json` | Only read (`agent-roles/src/loader.rs`, `codex-home/src/instructions`, `hooks/src/engine/discovery.rs`). An import from another agent, when asked for, writes only what is missing or empty (`external-agent-migration/src`). |
 | `mcp-oauth-locks` | Lock files, and random numbers that tell whether a company sign-in is still the same, under a name made from user and workspace (`rmcp-client/src/oauth`, `config/src/mcp_ema.rs`). No sign-in is in there. |
-| `config.toml` | Written after a choice or an answer of the user, and to note what was shown (`core/src/config/edit.rs`, `config/src/plugin_edit.rs`, `config/src/marketplace_edit.rs`). No clean-up at the start. What it can do to an account's sign-in is above. |
+| `config.toml` | Written after a choice or an answer of the user, and to note what was shown (`core/src/config/edit.rs`, `config/src/plugin_edit.rs`, `config/src/marketplace_edit.rs`). No clean-up at the start. A sign-out takes Amazon Bedrock out of it (`app-server/src/request_processors/bedrock_auth.rs`, `cli/src/login.rs`), see above, as is what it can do to an account's sign-in. |
 | `history.jsonl` | Lines are added. The oldest go only if `history.max_bytes` is set, which it is not by itself (`message-history/src/lib.rs`). An account with a `config.toml` of its own goes by the limit in that. |
+| not `.env` | Only read, but only in the home that runs (`load_dotenv` in `arg0/src/lib.rs`), and it can hold an account's keys. |
 | not `rules` | `execpolicy/src/sandbox_migration.rs` deletes allow rules from `rules/default.rules` in each home that has no `.sandbox_migration` yet. |
 | not `plugins` | `remove_stale_remote_plugin_caches` in `core-plugins/src/remote/remote_installed_plugin_sync.rs`, as told above. |
 
