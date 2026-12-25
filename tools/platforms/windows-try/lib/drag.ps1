@@ -1,14 +1,17 @@
-# A small window to drag a file out of with the mouse, in a process of its own as Explorer is. It writes what the
-# window under the pointer did with the file, Copy or None, to $Told and ends.
+# A small window to drag a file out of with the mouse, in a process of its own as Explorer is. $Told.began says
+# that Windows took up the drag, $Told.over that the window under the pointer would take the file, and $Told what
+# it did with it, Copy or None. Then this ends.
 param([string]$File, [string]$Told)
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $style = Add-Type -Namespace Drag -Name Style -PassThru -MemberDefinition '[DllImport("user32.dll")] public static extern IntPtr SetWindowLongPtrW(IntPtr window, int which, IntPtr value);'
 $form = [Windows.Forms.Form]::new()
 $form.FormBorderStyle = 'None'; $form.StartPosition = 'Manual'; $form.ShowInTaskbar = $false; $form.TopMost = $true
 $form.Location = [Drawing.Point]::new(0, 0); $form.ClientSize = [Drawing.Size]::new(60, 60); $form.BackColor = 'Magenta'
+$files = [Collections.Specialized.StringCollection]::new(); [void]$files.Add($File)
+$what = [Windows.Forms.DataObject]::new(); $what.SetFileDropList($files)
+$form.Add_QueryContinueDrag({ if (-not $script:began) { $script:began = $true; 'yes' | Set-Content -LiteralPath "$Told.began" } })
+$form.Add_GiveFeedback({ if (-not $script:over -and $_.Effect -eq 'Copy') { $script:over = $true; 'yes' | Set-Content -LiteralPath "$Told.over" } })
 $form.Add_MouseDown({
-  $files = [Collections.Specialized.StringCollection]::new(); [void]$files.Add($File)
-  $what = [Windows.Forms.DataObject]::new(); $what.SetFileDropList($files)
   "$($form.DoDragDrop($what, 'Copy'))" | Set-Content -LiteralPath $Told
   $form.Close()
 })

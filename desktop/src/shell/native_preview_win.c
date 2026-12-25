@@ -1329,10 +1329,10 @@ static void got_shot(Page *p, Ear *e, bool ok, const char *json) {
         UINT w = (UINT)fmax(1.0, ceil(wide / one)), h = (UINT)fmax(1.0, ceil(high / one));
         if (w != wide || h != high) {
             UINT was_w, was_h;
-            IWICBitmapSource *small = scaled(picture(png, n, &was_w, &was_h), w, h);
+            IWICBitmapSource *fitted = scaled(picture(png, n, &was_w, &was_h), w, h);
             size_t less = 0;
-            BYTE *made = small ? png_of(small, w, h, &less) : NULL;
-            if (small) IWICBitmapSource_Release(small);
+            BYTE *made = fitted ? png_of(fitted, w, h, &less) : NULL;
+            if (fitted) IWICBitmapSource_Release(fitted);
             free(png);
             png = made;
             n = less;
