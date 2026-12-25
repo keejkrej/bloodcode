@@ -1,0 +1,190 @@
+/// Which sign-in of GitHub a call uses, and what Settings show about them.
+///
+/// A token saved in Settings comes first, then `GH_TOKEN`, then a login of `gh`: the one chosen for
+/// the repository, for its owner or for the host, and else the one `gh` itself would use. A token
+/// reaches `gh` through the environment of that one process only.
+namespace t3.pulls
+
+const HOST: str = "github.com"
+/// How long the token of a login is remembered, and that there is none.
+const TOKEN_TTL: i64 = 600_000
+const MISSING_TTL: i64 = 60_000
+
+/// `who` tells sign-ins apart without telling the token.
+struct Pass { env: Vec<str>, who: str }
+
+fn Gh.host_choice(g: Gh) -> t3.config.HostAccess needs { std.sys.Fs } { t3.config.host_access(wire.Paths.under(g.git.home), "github", HOST) }
+
+/// The variable a token comes from that the server was started with, "" for none.
+fn Gh.token_variable(g: Gh) -> str {
+    for name in ["GH_TOKEN", "GITHUB_TOKEN"] { for e in g.git.env { if e.starts_with("$name=") && e.len() > name.len() + 1 { return name.clone() } } }
+    ""
+}
+
+/// The same `gh`, for calls about one repository that do not name it.
+fn Gh.about_repository(g: Gh, repository: str) -> Gh { Gh { repository: repository.clone(), ..g.share() } }
+
+fn Gh.sign_in(g: Gh, repository: str) -> Pass needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    let a = g.host_choice()
+    if !a.enabled { fail Trouble { why: .SignedOut, message: "GitHub host github.com is turned off in Settings → Source control & issues." } }
+    if a.token != "" { return Pass { env: ["GH_TOKEN=${a.token}", "GITHUB_TOKEN="], who: "token ${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(a.token)))[0..12]}" } }
+    if g.token_variable() != "" { return Pass { env: [], who: "" } }
+    for login in a.logins(repository) { if g.token_of(login) is .Some(token) { return Pass { env: ["GH_TOKEN=$token", "GITHUB_TOKEN="], who: login.clone() } } }
+    Pass { env: [], who: "" }
+}
+
+/// Who [[Gh.sign_in]] would use, without asking `gh`. For keys of remembered answers.
+fn Gh.login_key(g: Gh, repository: str) -> str needs { std.sys.Fs } {
+    let a = g.host_choice()
+    if a.token != "" { "token ${std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(a.token)))[0..12]}" } else { std.text.join(a.logins(repository), ",") }
+}
+
+priv fn Gh.token_of(g: Gh, login: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let held: Option<(str, i64)> = g.limits.with_mutex({ mut l => l.tokens.lookup(login) })
+    if held is .Some((token, until)) { if until > now { return if token.is_empty() { .None } else { .Some(token) } } }
+    let r = g.git.run(t3.vcs.Ask { op: "github", cwd: g.git.user_home.clone(), args: ["auth", "token", "--hostname", HOST, "--user", login.clone()], limit: 65_536, seconds: 10, plain: false })
+    let token = if r.ok() { r.out.trim().clone() } else { "" }
+    g.limits.with_mutex({ mut l => l.tokens.insert(login.clone(), (token.clone(), now + (if token.is_empty() { MISSING_TTL } else { TOKEN_TTL }))) })
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// `owner/name` out of a path of the REST API, "" when it names none.
+fn repository_in(path: str) -> str {
+    let parts = std.text.split(if path.starts_with("/") { path[1..path.len()].clone() } else { path.clone() }, "/")
+    if parts.len() >= 3 && parts[0] == "repos" { "${parts[1]}/${std.text.splitn(parts[2], "?", 2)[0]}" } else { "" }
+}
+
+/// The same out of the variables of a document: `owner` and `name`, or a search for one repository.
+fn asked_repository(variables: str) -> str {
+    let v = t3.provider.js.parse(variables) ?? return ""
+    let (owner, name) = (t3.provider.js.text(v, "owner"), t3.provider.js.text(v, "name"))
+    if owner != "" && name != "" { return "$owner/$name" }
+    searched_repository(t3.provider.js.text(v, "q"))
+}
+
+fn searched_repository(query: str) -> str {
+    let found: Vec<str> = []
+    for w in std.text.split(query, " ") { if w.starts_with("repo:") { found.push(std.text.replace(w[5..w.len()].clone(), "\"", "")) } }
+    if found.len() == 1 { found[0].clone() } else { "" }
+}
+
+fn Part.repository(p: Part) -> str {
+    let o = t3.provider.js.Obj.new()
+    for (key, _, value) in p.variables { o.raw(key, value) }
+    asked_repository(o.done())
+}
+
+// ---- what there is on this machine, for `server.discoverSourceControl`
+
+priv const INSTALL_GIT: str = "Install Git from https://git-scm.com/downloads or with your package manager."
+priv const INSTALL_GH: str = "Install the GitHub command-line tool (`gh`) via https://cli.github.com/ or your package manager (for example `brew install gh`)."
+
+fn option_json(text: str) -> str { if text.trim().is_empty() { "{\"_tag\":\"None\"}" } else { "{\"_tag\":\"Some\",\"value\":${t3.provider.js.q(text.trim())}}" } }
+
+fn first_line(text: str) -> str {
+    for l in std.text.split(text, "\n") { if !l.trim().is_empty() { return l.trim().clone() } }
+    ""
+}
+
+/// One login as `gh auth status --json hosts` lists it.
+struct Login { host: str, account: str, ok: bool, active: bool, error: str, variable: str }
+
+fn logins_in(text: str) -> Option<Vec<Login>> {
+    let hosts = t3.provider.js.sub(t3.provider.js.parse(text) ?? return .None, "hosts")
+    if !(hosts is .Object { .. }) { return .None }
+    let out: Vec<Login> = []
+    for host in t3.config.keys_of(hosts) {
+        for x in t3.provider.js.list(hosts, host) {
+            let (at, name) = (std.text.ascii_lower_str(t3.provider.js.text(x, "host").trim().clone()), t3.provider.js.text(x, "login").trim().clone())
+            // Other hosts are left out: no call here goes to them.
+            if at != HOST || name.is_empty() { continue }
+            let source = t3.provider.js.text(x, "tokenSource")
+            out.push(Login { host: at, account: name, ok: t3.provider.js.text(x, "state") == "success", active: t3.provider.js.flag(x, "active"), error: t3.provider.js.text(x, "error").trim().clone(), variable: if source is "GH_TOKEN" | "GITHUB_TOKEN" | "GH_ENTERPRISE_TOKEN" | "GITHUB_ENTERPRISE_TOKEN" { source } else { "" } })
+        }
+    }
+    .Some(out)
+}
+
+fn auth_json(status: str, account: str, host: str, detail: str, logins: Option<Vec<Login>>) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("status", status)
+    o.raw("account", option_json(account))
+    o.raw("host", option_json(host))
+    o.raw("detail", option_json(detail))
+    if logins is .Some(all) {
+        let rows: Vec<str> = []
+        for l in all {
+            let r = t3.provider.js.Obj.new()
+            r.text("host", l.host)
+            r.text("account", l.account)
+            r.flag("active", l.active)
+            r.flag("authenticated", l.ok)
+            if l.error != "" { r.text("error", l.error) }
+            if l.variable != "" { r.text("environmentVariable", l.variable) }
+            rows.push(r.done())
+        }
+        o.raw("accounts", "[${std.text.join(rows, ",")}]")
+    }
+    o.done()
+}
+
+/// The sign-in `gh` and Settings come to, from what `gh auth status` said.
+fn auth_of(r: t3.vcs.Ran, a: t3.config.HostAccess) -> str {
+    let all = logins_in(r.out) ?? {
+        let text = "${r.out}\n${r.err}"
+        return if text.contains("unknown flag: --json") { auth_json("unknown", "", "", "GitHub CLI is too old to report sign-in status. Update `gh` to 2.81.0 or newer (for example `brew upgrade gh`) and rescan.", .None) }
+            else if !r.ok() { auth_json("unauthenticated", "", "", "Run `gh auth login` to authenticate GitHub CLI.", .None) }
+            else { auth_json("unknown", "", "", "GitHub CLI auth status could not be parsed.", .None) }
+    }
+    let usable = all.filter({ l => l.ok && (l.host != HOST || a.enabled) })
+    let chosen = usable.find_index({ l => l.variable != "" }) ?? usable.find_index({ l => l.host == HOST && l.account == a.account }) ?? usable.find_index({ l => l.active }) ?? 0
+    if chosen < usable.len() {
+        let l = usable[chosen].clone()
+        return auth_json("authenticated", l.account, l.host, if l.variable == "" { "" } else { "Using ${l.variable} from the server environment; it overrides the account chosen in Settings." }, .Some(all))
+    }
+    if all.any({ l => l.ok }) { return auth_json("unauthenticated", "", HOST, "Every GitHub host gh is signed in to is turned off in Settings → Source control & issues.", .Some(all)) }
+    let bad = all.find_index({ l => l.active }) ?? 0
+    auth_json("unauthenticated", "", if bad < all.len() { all[bad].host.clone() } else { "" }, if bad < all.len() && all[bad].error != "" { all[bad].error.clone() } else { "Run `gh auth login` to authenticate GitHub CLI with an active account." }, .Some(all))
+}
+
+fn tool_json(kind: str, label: str, program: str, version: Option<str>, hint: str, extra: |mut t3.provider.js.Obj| -> ()) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("kind", kind)
+    extra(mut o)
+    o.text("label", label)
+    o.text("executable", program)
+    o.text("status", if version is .Some(_) { "available" } else { "missing" })
+    o.raw("version", option_json(version ?? ""))
+    o.text("installHint", hint)
+    o.raw("detail", option_json(""))
+    o.done()
+}
+
+fn Pulls.probe(p: Pulls, args: Vec<str>, seconds: u64) -> t3.vcs.Ask { t3.vcs.Ask { op: "SourceControlDiscovery.probe", cwd: p.git.user_home.clone(), args: args.clone(), limit: 262_144, seconds, plain: false } }
+
+/// `SourceControlDiscoveryResult` with what this server works with: Git, and GitHub through `gh`.
+fn Pulls.discover(p: Pulls) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let git = p.git.run(p.probe(["--version"], 5))
+    let vcs = tool_json("git", "Git", "git", if git.ok() { .Some(first_line(git.out)) } else { .None }, INSTALL_GIT, { mut o => o.flag("implemented", true) })
+    let g = p.gh
+    let version: Option<str> = if g.program.is_empty() { .None } else { let r = g.git.run(p.probe(["--version"], 5)); if r.ok() { .Some(first_line(r.out)) } else { .None } }
+    let auth = if version is .None { auth_json("unknown", "", "", INSTALL_GH, .None) } else {
+        let a = g.host_choice()
+        // Without the variables, so that the logins of `gh` are listed as they are.
+        let said = g.git.run(p.probe(["auth", "status", "--json", "hosts"], 10))
+        let variable = g.token_variable()
+        if !a.enabled || (a.token == "" && variable == "") { auth_of(said, a) } else {
+            let all = logins_in(said.out)
+            let source = if a.token != "" { "the token saved in Settings" } else { variable }
+            match (try p.gh.whoami(true)) {
+                .Ok(who) => auth_json("authenticated", t3.provider.js.text(t3.provider.js.parse(who) ?? .Null, "viewer"), HOST, if a.token != "" { "Using the token saved in Settings; it overrides GH_TOKEN and the gh login." } else { "Using $variable from the server environment; it overrides the account chosen in Settings." }, all)
+                .Err(t) => if !(t.why is .SignedOut) { auth_json("unknown", "", HOST, "Could not check ${if a.token != "" { source } else { "the token in $source" }}: ${t.message}", all) }
+                    else { auth_json("unauthenticated", "", HOST, if a.token != "" { "GitHub refused the token saved in Settings. Replace or remove it in Settings → Source control & issues." } else { "GitHub refused the token in $source. Replace it, or unset it to use `gh auth login`." }, all) }
+            }
+        }
+    }
+    let github = tool_json("github", "GitHub", "gh", version, INSTALL_GH, { mut o => o.raw("auth", auth) })
+    "{\"versionControlSystems\":[$vcs],\"sourceControlProviders\":[$github]}"
+}
+

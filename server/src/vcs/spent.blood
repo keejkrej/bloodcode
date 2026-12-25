@@ -1,0 +1,189 @@
+/// Looks closely at a worktree that nobody needs any more, and removes it when nothing in it would
+/// be lost. Whatever cannot be told for certain is a reason to keep it, and git is never forced.
+namespace t3.vcs
+
+/// What a person wants a worktree kept for.
+@derive(Eq, Show)
+pub enum KeepWhen { TrackedChanges, UncommittedChanges, AnyLocalFiles }
+
+/// A folder with more in it than this is left alone.
+const MOST_ENTRIES: u64 = 2_000_000
+/// Files git keeps while a rebase, merge or bisect is not finished, and while it writes.
+const UNFINISHED: [str; 6] = ["rebase-merge", "rebase-apply", "MERGE_HEAD", "MERGE_AUTOSTASH", "BISECT_LOG", "index.lock"]
+const UNCLEAR: str = "worktree could not be fully inspected"
+
+fn there(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.lstat(path)) { .Ok(_) => true, .Err(e) => e.kind != .NotFound }
+}
+
+/// The folders this server makes worktrees in, through links.
+pub fn Git.worktree_roots(g: Git) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for r in managed_roots(g) { if real_root(r, true) is .Some(real) { out.push(real) } }
+    out
+}
+
+/// Why `path` is no worktree that this server may remove, if it is none. `projects` are the folders
+/// that must survive.
+pub fn Git.not_ours(g: Git, path: str, projects: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if !t3.platform.is_whole(path) { return .Some("outside the managed worktree folder") }
+    let at = (try std.sys.Fs.lstat(path)).ok() ?? return .Some(UNCLEAR)
+    if !(at.kind is .Dir) { return .Some("worktree is a symbolic link") }
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? return .Some(UNCLEAR)
+    if !g.worktree_roots().any({ r => real != r && inside(real, r) }) { return .Some("outside the managed worktree folder") }
+    let mark = (try std.sys.Fs.lstat(t3.platform.join(real, ".git"))).ok() ?? return .Some("not a linked worktree")
+    if !(mark.kind is .File) { return .Some("not a linked worktree") }
+    for p in projects {
+        if p.is_empty() { continue }
+        let root = (try std.sys.Fs.resolve(t3.platform.normalize(p))).ok() ?? t3.platform.normalize(p)
+        if inside(root, real) { return .Some("contains a project checkout") }
+    }
+    let place = g.place(real) ?? return .Some("not a linked worktree")
+    let top = (try std.sys.Fs.resolve(place.root)).ok() ?? ""
+    if top != real || place.git_dir == place.common_dir { return .Some("not a linked worktree") }
+    if there(t3.platform.join(place.git_dir, "locked")) { return .Some("worktree is locked") }
+    .None
+}
+
+/// The commit in a worktree that rests on `branch`, or why it cannot be told.
+pub fn Git.resting_on(g: Git, path: str, branch: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let place = g.place(path) ?? return .Err("repository or branch changed")
+    for name in UNFINISHED { if there(t3.platform.join(place.git_dir, name)) { return .Err("repository or branch changed") } }
+    let head = g.word(path, ["symbolic-ref", "--quiet", "HEAD"]) ?? return .Err("repository or branch changed")
+    if head != "refs/heads/$branch" { return .Err("repository or branch changed") }
+    let commit = g.word(path, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) ?? return .Err("branch ref is missing")
+    .Ok(commit)
+}
+
+fn counted(n: u64, one: str, many: str) -> str { "$n ${if n == 1 { one } else { many }}" }
+
+/// What in the worktree is on no commit, if anything is.
+pub fn Git.local_changes(g: Git, path: str, keep: KeepWhen) -> Option<str> needs { std.sys.Process, std.sys.Fs } { changes_in(g, path, keep, []) }
+
+fn changes_in(g: Git, path: str, keep: KeepWhen, env: Vec<str>) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let untracked = if keep == .TrackedChanges { "no" } else { "normal" }
+    let r = g.run(Ask { op: "StorageCleanup.localChanges", cwd: path.clone(), args: ["status", "--porcelain=v1", "-z", "--ignore-submodules=none", "--untracked-files=$untracked"], env: env.clone(), seconds: 120 })
+    if r.cut { return .Some("local changes exceed the inspection limit") }
+    if !r.ok() { return .Some(UNCLEAR) }
+    let count: u64 = 0
+    let skip = false
+    for one in r.out.split("\0") {
+        if skip { skip = false; continue }
+        if one.is_empty() { continue }
+        count += 1
+        // The next record is the name a file had before.
+        skip = one.len() > 1 && (one.starts_with("R") || one.starts_with("C") || own(one[1..2]) is "R" | "C")
+    }
+    if count > 0 { return .Some("has uncommitted changes (${counted(count, "file", "files")})") }
+    // Git was told not to look at these, so their changes would not show above.
+    let sparse = g.run(Ask { op: "StorageCleanup.hiddenTrackedChanges", cwd: path.clone(), args: ["config", "--type=bool", "--get", "core.sparseCheckout"], env: env.clone() }).out.trim() == "true"
+    let marks = g.run(Ask { op: "StorageCleanup.hiddenTrackedChanges", cwd: path.clone(), args: ["ls-files", "-v", "-z"], env: env.clone(), seconds: 120 })
+    if !marks.ok() || marks.cut { return .Some(UNCLEAR) }
+    for one in marks.out.split("\0") {
+        if one.len() < 3 { continue }
+        let tag = own(one[0..1])
+        let name = own(one[2..one.len()])
+        let away = tag == "S" && sparse && !there(t3.platform.join(path, name))
+        if (tag == "S" || tag != std.text.upper(tag)) && !away { return .Some("has uncommitted changes hidden from git status ($name)") }
+    }
+    if keep != .AnyLocalFiles { return .None }
+    let ignored = g.run(Ask { op: "StorageCleanup.ignoredFiles", cwd: path.clone(), args: ["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], env: env.clone(), seconds: 120 })
+    if !ignored.ok() { return .Some(UNCLEAR) }
+    for one in ignored.out.split("\0") {
+        if !one.is_empty() && one != "node_modules/" && !one.ends_with("/node_modules/") { return .Some("has ignored files (${own(one)})") }
+    }
+    if ignored.cut { .Some(UNCLEAR) } else { .None }
+}
+
+/// What a walk through a worktree found: its size, or a reason to keep it.
+pub struct Measured { pub bytes: i64 = 0, pub reason: Option<str> = .None }
+
+fn unclear() -> Measured { Measured { reason: .Some(UNCLEAR) } }
+
+/// Looks at every folder in a worktree. Git's status does not tell of a repository in an ignored one.
+pub fn measure_worktree(path: str) -> Measured needs { std.sys.Fs } {
+    let out = Measured {}
+    let left: Vec<str> = [path.clone()]
+    let seen: u64 = 0
+    while (try left.pop()) is .Ok(dir) {
+        let found = (try std.sys.Fs.list(dir)).ok() ?? return unclear()
+        let bare: u64 = 0
+        for e in found {
+            seen += 1
+            if seen > MOST_ENTRIES { return unclear() }
+            let at = t3.platform.join(dir, e.name)
+            if std.text.lower(e.name) == ".git" && dir != path { return Measured { reason: .Some("contains a nested Git repository") } }
+            if e.name is "HEAD" | "objects" | "refs" { bare += 1 }
+            let about = (try std.sys.Fs.lstat(at)).ok() ?? return unclear()
+            if about.kind is .Dir { left.push(at) } else if about.kind is .File { out.bytes += about.len.to_i64() }
+        }
+        if bare == 3 { return Measured { reason: .Some("contains a nested Git repository") } }
+    }
+    out
+}
+
+/// Whether every commit of `head` is on `base`, as it is or as a copy with the same changes.
+pub fn Git.integrates(g: Git, cwd: str, base: str, head: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if g.run(Ask { op: "StorageCleanup.integratedBranch", cwd: cwd.clone(), args: ["merge-base", "--is-ancestor", head.clone(), base.clone()] }).ok() { return true }
+    let r = g.run(Ask { op: "StorageCleanup.integratedPatches", cwd: cwd.clone(), args: ["rev-list", "--cherry-pick", "--right-only", "$base...$head"], seconds: 60 })
+    r.ok() && !r.cut && r.out.trim().is_empty()
+}
+
+/// Brings one branch of a remote up to date and names its ref, or says why that failed.
+pub fn Git.refresh_branch(g: Git, cwd: str, remote: str, branch: str) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    if like_option(remote) || like_option(branch) { return .Err("default branch is unavailable") }
+    let to = "refs/remotes/$remote/$branch"
+    let r = g.run(Ask { op: "StorageCleanup.fetch", cwd: cwd.clone(), args: ["fetch", "--quiet", "--no-tags", "--no-auto-maintenance", "--", remote.clone(), "+refs/heads/$branch:$to"], seconds: 60 })
+    if r.ok() { return .Ok(to) }
+    let first = r.err.trim().split("\n")
+    .Err("git fetch: ${if first.is_empty() || first[0].is_empty() { "the remote did not answer" } else { first[0] }}")
+}
+
+/// Folders with this ending were worktrees until a clean-up put them aside.
+const ASIDE: str = ".bloodcode-removed"
+
+fn put_back(aside: str, real: str, why: str) -> std.Result<str, str> needs { std.sys.Fs } {
+    if (try std.sys.Fs.rename(aside, real)) is .Err(_) { .Err("$why, and the folder is now at $aside") } else { .Err(why.clone()) }
+}
+
+/// Takes a worktree away from git and puts its folder aside, whole or not at all: a server that
+/// stops in between leaves no worktree with half its files. Once it has its new name nobody finds
+/// the folder any more, so what a last look sees there is final. Gives the folder that is left to
+/// delete with [[drop_spent]].
+pub fn Git.detach_spent(g: Git, path: str, head: str, keep: KeepWhen) -> std.Result<str, str> needs { std.sys.Process, std.sys.Fs } {
+    let place = g.place(path) ?? return .Err("not a linked worktree")
+    let real = (try std.sys.Fs.resolve(path)).ok() ?? return .Err(UNCLEAR)
+    if there(t3.platform.join(place.git_dir, "modules")) { return .Err("contains a nested Git repository") }
+    let aside = "$real$ASIDE"
+    if there(aside) { return .Err("an earlier removal has not finished") }
+    if (try std.sys.Fs.rename(real, aside)) is .Err(e) { return .Err("the folder cannot be moved: ${e.kind}") }
+    // Named outright, because git would note the new place of the folder otherwise.
+    let bound: Vec<str> = ["GIT_DIR=${place.git_dir}", "GIT_WORK_TREE=$aside"]
+    let now = g.run(Ask { op: "StorageCleanup.cleanupGit", cwd: aside.clone(), args: ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], env: bound.clone() }).out.trim()
+    if now != head { return put_back(aside, real, "commit changed since check") }
+    if changes_in(g, aside, keep, bound) is .Some(why) { return put_back(aside, real, why) }
+    let said = forget(g, place.common_dir, real)
+    if there(place.git_dir) { return put_back(aside, real, "git worktree remove: ${if said.is_empty() { "the worktree is still registered" } else { own(said.trim().split("\n")[0]) }}") }
+    .Ok(aside)
+}
+
+/// Deletes what [[Git.detach_spent]] put aside.
+pub fn drop_spent(aside: str) needs { std.sys.Fs } { if aside.ends_with(ASIDE) { let _ = try std.sys.Fs.remove_tree(aside) } }
+
+/// Finishes removals that a stopped server left: a folder git has forgotten is deleted, and one it
+/// still knows gets its name back.
+pub fn Git.finish_spent(g: Git) needs { std.sys.Fs } {
+    for root in g.worktree_roots() { for project in (try std.sys.Fs.list(root)).ok() ?? [] {
+        if !(project.kind is .Dir) { continue }
+        let folder = t3.platform.join(root, project.name)
+        for e in (try std.sys.Fs.list(folder)).ok() ?? [] {
+            if !(e.kind is .Dir) || !e.name.ends_with(ASIDE) { continue }
+            let aside = t3.platform.join(folder, e.name)
+            let mark = (try std.sys.Fs.read_text(t3.platform.join(aside, ".git"))).ok() ?? ""
+            let admin = if mark.starts_with("gitdir: ") { own(mark["gitdir: ".len()..mark.len()].trim()) } else { "" }
+            if admin.is_empty() || !there(admin) { drop_spent(aside); continue }
+            let real = own(aside[0..aside.len() - ASIDE.len()])
+            if !there(real) { let _ = try std.sys.Fs.rename(aside, real) }
+        }
+    } }
+}

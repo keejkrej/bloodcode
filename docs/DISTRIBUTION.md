@@ -93,27 +93,54 @@ requests and by hand. Its run page offers three downloads:
 | Download | Contents | On first use |
 | --- | --- | --- |
 | `Bloodcode-mac` | The disk image for Apple silicon, signed ad hoc | Gatekeeper blocks it. Allow it in **System Settings → Privacy & Security**. |
-| `Bloodcode-windows` | The x64 installer, not signed | SmartScreen warns. Choose **More info → Run anyway**. |
+| `Bloodcode-windows` | The installer of the x64 desktop app and its server, not signed | SmartScreen warns. Choose **More info → Run anyway**. |
 | `Bloodcode-android-test` | The test app, for arm64 | It installs beside a release and has no relay address, so it cannot sign in. Each run signs with a new key: uninstall the previous test app first. |
 
 The downloads are public. The workflow has no signing keys and no relay address. Use the
 commands in this guide for signed builds or builds with a preset relay.
 
-The Windows installer wraps the package below. It needs no administrator rights, adds a
-Start menu entry and an uninstaller, and starts no background service. Uninstalling removes
-the program and a background service, and keeps `%USERPROFILE%\.bloodcode`. The workflow
-installs it, starts the server, updates and uninstalls it on a Windows machine before offering it as
-`Bloodcode-windows`. A run also shows `windows-unchecked` for a day, which hands the installer
-from one job to the next. Do not use that one. An update also refreshes a background service that
-is already there. A service for a custom home stays: remove it first with
-`bloodcode service uninstall --base-dir FOLDER`.
+The Windows installer wraps the package below. It needs no administrator rights and starts
+no background service. It adds a Start menu entry that opens the app, `bloodcode://` links
+for the current user and an uninstaller. An installation of the earlier version, which opened
+the browser, becomes the app by running the new installer.
+
+- The app and its server live in `%USERPROFILE%\.bloodcode\bin`: `app\Bloodcode.exe` is the
+  window, and `bloodcode.exe` is the server and the command line. They need two folders,
+  because Windows takes their names for the same.
+- As on the Mac, the app starts its own server and ends it with its window. If a background
+  service or a server started by hand already has the home, the app connects to that one.
+- An update or uninstall first closes the app, after asking. A silent one (`/S`) closes the
+  app too, but stops with exit code 2 if a server somebody started by hand still runs.
+- An update also refreshes a background service that is already there. If that fails, or the
+  service is for a custom home, the service stays as it is, and a silent installer ends with
+  exit code 3 after installing the rest. Before you uninstall, remove a service for a custom
+  home with `bloodcode service uninstall --base-dir FOLDER`.
+- Uninstalling removes the program, the links and a background service, and keeps
+  `%USERPROFILE%\.bloodcode`.
+
+Before offering the installer as `Bloodcode-windows`, the workflow runs
+[its check](../tools/platforms/setup/check.ps1) on a Windows Server machine: the silent
+installer and the one with its pages and questions, an update of a service from an older
+build, a service for a custom home, and the uninstaller. It does not cover a service update
+that fails halfway, a new sign-in to Windows, SmartScreen, or Windows 10 and 11. A run also shows `windows-unchecked` for a day, which hands the installer
+from one job to the next. Do not use that one.
 To make it locally, run `tools/platforms/package.sh windows-x64`, then
-`tools/platforms/setup/build.sh`. The second needs `makensis`.
+`tools/platforms/setup/build.sh`. The second needs `makensis`. For your own relay, add
+`--relay https://relay.example` to the first, as for the Mac app.
+
+### Trying the Windows app from a Mac
+
+`tools/platforms/build-desktop-windows.sh` builds only `out/windows-x64/app/Bloodcode.exe`. To run
+it on Windows, push the commit to a branch named `try/NAME`. The [Windows try
+workflow](../.github/workflows/windows-try.yml) builds it and runs each script of
+`tools/platforms/windows-try`. The run keeps pictures of the window and logs as
+`windows-try-results`. The runner has no graphics card, so Windows draws in software there.
 
 ## Linux and Windows server packages
 
 Each server archive contains an installer, a `payload` directory and a file manifest.
-The payload includes the server executable, browser client and license notices. Both
+The payload includes the server executable, browser client and license notices, and on
+Windows the desktop app. Both
 installers work in the current user's home. They check the hashes and executable
 architecture before switching versions, refuse a linked home or unrelated existing
 `bin` directory, and leave the
@@ -145,8 +172,11 @@ Get-FileHash -Algorithm SHA256 .\bloodcode-windows-x64.zip
 Get-Content .\bloodcode-windows-x64.zip.sha256
 Expand-Archive .\bloodcode-windows-x64.zip -DestinationPath .
 .\bloodcode-windows-x64\install.ps1
-& "$env:USERPROFILE\.bloodcode\bin\bloodcode.exe" serve
+& "$env:USERPROFILE\.bloodcode\bin\app\Bloodcode.exe"
 ```
+
+The last line opens the app. For a server without a window, run
+`& "$env:USERPROFILE\.bloodcode\bin\bloodcode.exe" serve` instead.
 
 On Windows the installer creates a private directory for the current account, Local
 System and local Administrators. It refuses existing Bloodcode directories owned by

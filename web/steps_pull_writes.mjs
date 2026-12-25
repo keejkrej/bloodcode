@@ -25,7 +25,7 @@ export default async (t) => {
 
   await page.size(1300, 2000, 1)
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
   await press("Message"); await type("Say hello"); await key("Enter")
   await pulls()
