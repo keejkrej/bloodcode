@@ -1,0 +1,258 @@
+/// What Claude Code and Codex wrote about the tokens each request used, read from the transcripts
+/// they keep. Follows the original's `claudeUsage.ts` and `codexUsage.ts`.
+namespace t3.usage
+
+
+@derive(Eq, Copy, Show)
+enum Speed { Standard, Fast, Ultra }
+
+/// `long` is the part of `stored` that was written to the cache for an hour, `thought` that of `said`.
+@derive(Eq, Copy, Show)
+struct Tokens { fresh: i64 = 0, cached: i64 = 0, stored: i64 = 0, long: i64 = 0, said: i64 = 0, thought: i64 = 0 }
+
+/// One request. Records with the same `key` are copies of each other.
+@derive(Eq, Show)
+struct Record { at: i64, model: str, session: str = "", key: str = "", tokens: Tokens, reported: Option<f64> = .None, speed: Speed = .Standard }
+
+fn top(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// Partial copies of a message share its key: each kind of token counts with the most any copy has.
+fn Record.join(mut r: Record, o: Record) {
+    let (a, b) = (r.tokens, o.tokens)
+    r.tokens = Tokens { fresh: top(a.fresh, b.fresh), cached: top(a.cached, b.cached), stored: top(a.stored, b.stored), long: top(a.long, b.long), said: top(a.said, b.said), thought: top(a.thought, b.thought) }
+    if o.reported is .Some(x) { r.reported = .Some(if r.reported is .Some(y) && y > x { y } else { x }) }
+}
+
+fn number(v: std.json.Value, key: str) -> i64 {
+    let .Some(x) = v.get_view(key) else { return 0 }
+    let n = x.as_i64() ?? (if x.as_f64() is .Some(f) && f > 0.0 && f < 9.0e15 { f.to_i64() } else { 0 })
+    if n > 0 { n } else { 0 }
+}
+
+fn at_of(v: std.json.Value) -> Option<i64> { if t3.provider.js.opt_text(v, "timestamp") is .Some(s) { t3.config.from_iso(s) } else { .None } }
+
+// ---- Claude Code
+
+priv fn claude_tokens(u: std.json.Value) -> Tokens {
+    let said = number(u, "output_tokens")
+    let thought = number(t3.provider.js.sub(u, "output_tokens_details"), "thinking_tokens")
+    let long = number(t3.provider.js.sub(u, "cache_creation"), "ephemeral_1h_input_tokens")
+    Tokens { fresh: number(u, "input_tokens"), cached: number(u, "cache_read_input_tokens"), stored: number(u, "cache_creation_input_tokens"), long, said, thought: if thought < said { thought } else { said } }
+}
+
+const PLACEHOLDER: str = "<synthetic>"
+
+/// A message is written once for each of its blocks, all with one key. An advisor runs on another
+/// model at its own price and is only in `iterations`.
+fn claude_records(line: std.json.Value, mut out: Vec<Record>) {
+    if t3.provider.js.text(line, "type") != "assistant" { return }
+    let message = t3.provider.js.sub(line, "message")
+    let used = t3.provider.js.sub(message, "usage")
+    let model = t3.provider.js.text(message, "model")
+    let .Some(at) = at_of(line) else { return }
+    if !used.is_object() || model == "" || model == PLACEHOLDER { return }
+    let (id, request) = (t3.provider.js.text(message, "id"), t3.provider.js.text(line, "requestId"))
+    let key = if id == "" && request == "" { "" } else { "$id:$request" }
+    let session = t3.provider.js.text(line, "sessionId")
+    let speed: Speed = if t3.provider.js.text(used, "speed") == "fast" { .Fast } else { .Standard }
+    let reported: Option<f64> = if line.get_view("costUSD") is .Some(x) { x.as_f64() } else { .None }
+    out.push(Record { at, model, session: session.clone(), key: key.clone(), tokens: claude_tokens(used), reported, speed })
+    let n = 0u64
+    for i in t3.provider.js.list(used, "iterations") {
+        let other = t3.provider.js.text(i, "model")
+        if t3.provider.js.text(i, "type") == "advisor_message" && other != "" && other != PLACEHOLDER {
+            out.push(Record { at, model: other, session: session.clone(), key: if key == "" { "" } else { "$key:advisor:$n" }, tokens: claude_tokens(i), speed })
+        }
+        n += 1
+    }
+}
+
+// ---- Codex
+
+@derive(Eq, Copy, Show)
+struct Count { input: i64 = 0, cached: i64 = 0, wrote: i64 = 0, output: i64 = 0, thought: i64 = 0, total: i64 = 0 }
+
+fn Count.fine(c: Count) -> bool {
+    c.input >= 0 && c.cached >= 0 && c.wrote >= 0 && c.output >= 0 && c.thought >= 0 && c.cached + c.wrote <= c.input && c.thought <= c.output && c.total >= c.input + c.output
+}
+fn Count.plus(a: Count, b: Count) -> Count { Count { input: a.input + b.input, cached: a.cached + b.cached, wrote: a.wrote + b.wrote, output: a.output + b.output, thought: a.thought + b.thought, total: a.total + b.total } }
+fn Count.less(a: Count, b: Count) -> Count { Count { input: a.input - b.input, cached: a.cached - b.cached, wrote: a.wrote - b.wrote, output: a.output - b.output, thought: a.thought - b.thought, total: a.total - b.total } }
+fn Count.lower(a: Count, b: Count) -> bool { a.input < b.input || a.cached < b.cached || a.wrote < b.wrote || a.output < b.output || a.thought < b.thought || a.total < b.total }
+
+priv fn part(v: std.json.Value, key: str, usual: i64) -> i64 { if v.get_view(key) is .Some(x) { x.as_i64() ?? -1 } else { usual } }
+
+priv fn count_in(v: std.json.Value) -> Option<Count> {
+    if !v.is_object() { return .None }
+    let input = t3.provider.js.int(v, "input_tokens")?
+    let output = t3.provider.js.int(v, "output_tokens")?
+    let c = Count { input, output, cached: part(v, "cached_input_tokens", 0), wrote: part(v, "cache_write_input_tokens", 0), thought: part(v, "reasoning_output_tokens", 0), total: part(v, "total_tokens", input + output) }
+    if c.fine() { .Some(c) } else { .None }
+}
+
+/// A request that no snapshot of the counters has reported yet.
+@derive(Eq, Show)
+struct Loose { at: i64, model: str, speed: Speed, used: Count }
+
+/// The lines of a session build on the ones before them: the model comes from the last turn, the
+/// speed from the last settings, and a snapshot of the counters counts against the one before.
+@derive(Eq, Show)
+struct Codex {
+    model: str = ""
+    speed: Speed = .Standard
+    session: str = ""
+    known: bool = false
+    last: Option<Count> = .None
+    sum: Option<Count> = .None
+    began: Option<(i64, Count)> = .None
+    sum_at: Option<i64> = .None
+    loose: Vec<Loose> = []
+    ledger: bool = false
+    bad: Vec<i64> = []
+    copies: bool = false
+    copied_at: i64 = 0
+}
+
+/// A fork copies its parent's history in one burst; what the child itself used comes later.
+const COPY_GAP_MS: i64 = 1000
+
+priv fn forked(meta: std.json.Value) -> bool {
+    let spawn = t3.provider.js.sub(t3.provider.js.sub(t3.provider.js.sub(meta, "source"), "subagent"), "thread_spawn")
+    t3.provider.js.opt_text(meta, "forked_from_id") is .Some(_) || t3.provider.js.opt_text(spawn, "parent_thread_id") is .Some(_)
+}
+
+priv fn Codex.copied(mut s: Codex, at: i64) -> bool {
+    if !s.copies { return false }
+    if at - s.copied_at < COPY_GAP_MS { s.copied_at = at; return true }
+    s.copies = false
+    s.last = .None
+    false
+}
+
+priv fn Codex.date(mut s: Codex, at: i64) { s.sum_at = .Some(top(s.sum_at ?? at, at)) }
+
+priv fn Codex.rebase(mut s: Codex, sum: Count, at: i64) {
+    s.sum = .Some(sum)
+    s.date(at)
+    s.loose = []
+    if sum.input + sum.output == 0 { s.began = .None }
+}
+
+priv fn Codex.record(s: Codex, at: i64, model: str, speed: Speed, c: Count) -> Record {
+    Record { at, model: model.clone(), session: s.session.clone(), speed, tokens: Tokens { fresh: c.input - c.cached - c.wrote, cached: c.cached, stored: c.wrote, said: c.output, thought: c.thought } }
+}
+
+/// The requests that explain the whole step between two snapshots, without what `last` reports.
+priv fn unreported(before: Option<Count>, sum: Count, last: Count, loose: Vec<Loose>) -> Option<Vec<Loose>> {
+    let from = before?
+    if loose.is_empty() { return .None }
+    let all = Count {}
+    for l in loose { all = all.plus(l.used) }
+    if sum.less(from) != all { return .None }
+    let out = loose.clone()
+    let i = out.len() - 1
+    out[i].used = out[i].used.less(last)
+    if !out[i].used.fine() { return .None }
+    out.retain(|l| l.used.input + l.used.output > 0)
+    .Some(out)
+}
+
+fn codex_records(mut s: Codex, line: std.json.Value, mut out: Vec<Record>) {
+    let p = t3.provider.js.sub(line, "payload")
+    if !p.is_object() { return }
+    let kind = t3.provider.js.text(line, "type")
+    if kind == "session_meta" {
+        // Copied ancestors have theirs, too; the first is this session's.
+        if s.known { return }
+        s.known = true
+        s.session = t3.provider.js.opt_text(p, "id") ?? t3.provider.js.text(p, "session_id")
+        if at_of(line) is .Some(at) && forked(p) { s.copies = true; s.copied_at = at }
+        return
+    }
+    if kind == "turn_context" {
+        s.ledger = false
+        if t3.provider.js.opt_text(p, "model") is .Some(m) { s.model = m }
+        return
+    }
+    if kind == "token_usage_record" { s.request(line, p, mut out); return }
+    match t3.provider.js.text(p, "type") {
+        "thread_settings_applied" => {
+            let set = t3.provider.js.sub(p, "thread_settings")
+            if set.is_object() { s.speed = match t3.provider.js.text(set, "service_tier") { "priority" | "fast" => .Fast, "ultrafast" => .Ultra, _ => .Standard } }
+        }
+        "token_count" => s.snapshot(line, t3.provider.js.sub(p, "info"), mut out)
+        _ => ()
+    }
+}
+
+/// One request on its own. With a response id it is what was billed, whatever the snapshots say.
+priv fn Codex.request(mut s: Codex, line: std.json.Value, p: std.json.Value, mut out: Vec<Record>) {
+    let .Some(at) = at_of(line) else { return }
+    let .Some(used) = count_in(t3.provider.js.sub(p, "usage")) else { return }
+    if s.model == "" || s.copied(at) { return }
+    let id = t3.provider.js.text(p, "response_id")
+    if id == "" { s.ledger = false; s.loose.push(Loose { at, model: s.model.clone(), speed: s.speed, used }); return }
+    s.ledger = true
+    let loose = std.mem.replace(mut s.loose, [])
+    let sum = s.sum ?? Count {}
+    for l in loose { sum = sum.plus(l.used); out.push(s.record(l.at, l.model, l.speed, l.used)) }
+    s.sum = .Some(sum.plus(used))
+    s.date(at)
+    let r = s.record(at, s.model, s.speed, used)
+    r.key = "codex:${s.session}:$id"
+    out.push(r)
+}
+
+priv fn Codex.snapshot(mut s: Codex, line: std.json.Value, info: std.json.Value, mut out: Vec<Record>) {
+    let .Some(at) = at_of(line) else { return }
+    if !info.is_object() || s.model == "" { return }
+    let last = count_in(t3.provider.js.sub(info, "last_token_usage"))
+    let told = !t3.provider.js.sub(info, "total_token_usage").is_null()
+    let sum = count_in(t3.provider.js.sub(info, "total_token_usage"))
+    if s.copied(at) {
+        // Billed in the parent; the child counts on from there.
+        if sum is .Some(c) { s.rebase(c, at) } else if !told && last is .Some(l) && last != s.last { s.sum = .Some((s.sum ?? Count {}).plus(l)); s.date(at) }
+        s.last = last
+        return
+    }
+    if s.ledger { if sum is .Some(c) { s.rebase(c, at) }; return }
+    let before = s.sum
+    let before_at = s.sum_at
+    let loose = s.loose.clone()
+    if sum is .Some(c) { s.rebase(c, at) }
+    let .Some(l) = last else { s.bad.push(at); return }
+    if told && sum is .None { s.bad.push(at); return }
+    // Counters without parts tell how full the context is, not what a request used.
+    if l.input + l.output == 0 { s.last = .None; return }
+    if sum is .Some(_) && sum == before { return }
+    if l.total != l.input + l.output { s.bad.push(at); return }
+    let extra: Vec<Loose> = []
+    if sum is .Some(c) {
+        let restarted = c == l
+        if restarted && s.began == .Some((at, l)) { s.sum = before; if before_at is .None { s.sum_at = .None }; return }
+        let lowered = if before is .Some(b) { c.lower(b) } else { false }
+        let rewound = lowered && before_at is .Some(t) && at > t
+        let fits = if before is .Some(b) && !rewound { c.less(b) == l } else { c.less(l).fine() }
+        if !restarted && !fits {
+            let .Some(more) = unreported(before, c, l, loose) else {
+                // An old snapshot told again is no new start.
+                let replay = if before_at is .Some(t) { at < t || (at == t && lowered && c.input + c.output > 0) } else { false }
+                if replay { s.sum = before; s.loose = loose }
+                s.bad.push(at)
+                return
+            }
+            extra = more
+        } else if !restarted && rewound {
+            let n = loose.len()
+            if n > 0 && loose[n - 1].used == l { n -= 1 }
+            for _ in 0..n { s.bad.push(at) }
+        }
+        if restarted { s.began = .Some((at, l)) }
+    } else {
+        if last == s.last { return }
+        s.sum = .Some((before ?? Count {}).plus(l))
+        s.date(at)
+    }
+    s.last = last
+    for x in extra { out.push(s.record(x.at, x.model, x.speed, x.used)) }
+    out.push(s.record(at, s.model, s.speed, l))
+}

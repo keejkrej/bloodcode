@@ -1,0 +1,103 @@
+/// What the user may want to say next, as the provider guesses it after a turn. Kept in memory only.
+namespace t3.orch
+
+struct Suggested { thread: str, run: str, text: str }
+/// A client that has the thread's composer open, and what it was told last.
+struct Hoping { to: t3.core.Target, thread: str, told: str }
+struct Suggestions { known: Vec<Suggested> = [], hoping: Vec<Hoping> = [] }
+
+const SUGGESTED_MAX: u64 = 256
+/// How the text begins that stands for a message of nothing but files.
+const FILES_ONLY: str = "[user attached one or more files without additional text"
+
+/// Whether to guess what follows this message: only where a person types.
+fn can_suggest(thread: J, message: J) -> bool {
+    from_user(message) && message.str_or("creationSource", "") is "web" | "mobile" && !is_delegated(thread) && !is_compact_text(message.str_or("text", ""))
+}
+
+/// The setting is on unless it says otherwise.
+fn suggests(settings: J) -> bool { !(settings.get("promptSuggestionsEnabled") is .Some(.Bool(false))) }
+
+/// The guess as it is offered, or nothing where it only repeats what machines write.
+fn offerable(message: J, raw: str) -> str {
+    let text = raw.trim().clone()
+    let low = std.text.lower(text)
+    if !has_words(text) || text.starts_with("Delegated task") || is_pull_note(low) { return "" }
+    let bare = if low.starts_with("ultrathink:") { low[11..].trim().clone() } else { low.clone() }
+    if bare.starts_with(FILES_ONLY) { return "" }
+    let files = if message.get("attachments") is .Some(.Arr(list)) { list.len() } else { 0 }
+    if files > 0 && std.text.lower(message.str_or("text", "").trim()) == low { return "" }
+    text
+}
+
+/// Whether there is a letter or a digit in it. A model asked to say nothing may send a dash or dots.
+fn has_words(text: str) -> bool {
+    for ch in text.chars() {
+        if (ch >= '0' && ch <= '9') || (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') { return true }
+        if ch >= 0xc0 && !(ch >= 0x2000 && ch <= 0x2bff) && !(ch >= 0x3000 && ch <= 0x303f) { return true }
+    }
+    false
+}
+
+/// Whether it begins as T3 Code tells of a pull request: `update on pull request #12 (`.
+fn is_pull_note(low: str) -> bool {
+    let head = "update on pull request #"
+    if !low.starts_with(head) { return false }
+    let at = head.len()
+    while at < low.len() && is_digit_byte(std.bytes.of_str(low)[at]) { at += 1 }
+    let rest = low[at..]
+    at > head.len() && (rest.starts_with(" (") || rest.starts_with(",") || rest.starts_with(":"))
+}
+
+fn Suggestions.frame(s: Suggestions, thread: str) -> str {
+    let found = "null"
+    for k in s.known { if k.thread == thread { found = obj([("runId", .Str(k.run.clone())), ("text", .Str(k.text.clone()))]).text() } }
+    found
+}
+
+/// Answers `orchestration.subscribePromptSuggestion`.
+fn hope(db: sqlite.Db, mut s: Suggestions, thread: str, to: t3.core.Target, ways: Ways) needs { sqlite.Raw } {
+    let lives = if (try read_thread(db, thread)) is .Ok(.Some(t)) { t.lacks("deletedAt") } else { false }
+    if !lives { s.known.retain({ k => k.thread != thread }) }
+    let told = s.frame(thread)
+    let _ = ways.clients.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[$told]") })
+    s.hoping.push(Hoping { to: to.clone(), thread: thread.clone(), told })
+}
+
+fn Suggestions.leave(mut s: Suggestions, to: t3.core.Target) {
+    s.hoping.retain({ h => h.to.conn != to.conn || (to.request.len() > 0 && h.to.request != to.request) })
+}
+
+/// Keeps a provider's guess and shows it to who has the thread open.
+fn suggest(db: sqlite.Db, mut s: Suggestions, thread: str, run: str, raw: str, ways: Ways) needs { sqlite.Raw } {
+    let message = (try opening_message(db, thread, run)).ok() ?? .None
+    let text = if message is .Some(m) { offerable(m, raw) } else { "" }
+    s.known.retain({ k => k.thread != thread })
+    if text.len() > 0 { s.known.push(Suggested { thread: thread.clone(), run: run.clone(), text }) }
+    if s.known.len() > SUGGESTED_MAX { let _ = try s.known.remove(0) }
+    let now = s.frame(thread)
+    for h in mut s.hoping {
+        if h.thread != thread || h.told == now { continue }
+        h.told = now.clone()
+        let _ = ways.clients.send(t3.core.Frame { to: h.to.clone(), text: wire.rpc.chunk(h.to.request, "[$now]") })
+    }
+}
+
+fn opening_message(db: sqlite.Db, thread: str, run: str) -> Option<J> needs { sqlite.Raw } fails { ReadError } {
+    let .Some(r) = record(db, "runs", thread, "run_id = ?2", [.Text(run.clone())])? else { return .None }
+    record(db, "messages", thread, "message_id = ?2", [.Text(r.str_or("userMessageId", ""))])?
+}
+
+test "only what a person could mean to say is offered" {
+    let plain = J.stored("{\"text\":\"look at this\",\"attachments\":[{\"type\":\"image\"}]}")
+    assert offerable(plain, "  run the tests \n") == "run the tests"
+    for t in ["", " - ", "…", "Delegated task finished.", "Update on pull request #12 (main): green", "update on pull request #3, merged",
+        "Ultrathink: [User attached one or more files without additional text", "[User attached one or more files without additional text. Respond", "Look at this"] {
+        assert offerable(plain, t) == ""
+    }
+    assert offerable(plain, "Update on pull request #x (a)") == "Update on pull request #x (a)"
+    let mine = J.stored("{\"createdBy\":\"user\",\"creationSource\":\"web\",\"text\":\"go\"}")
+    assert can_suggest(.Null, mine) && !can_suggest(J.stored("{\"delegatedFrom\":{}}"), mine)
+    assert !can_suggest(.Null, with(mine, [("text", .Str(" /compact "))])) && !can_suggest(.Null, with(mine, [("scheduledTaskId", .Str("t"))]))
+    assert suggests(.Null) && !suggests(J.stored("{\"promptSuggestionsEnabled\":false}"))
+}

@@ -10,7 +10,8 @@ $r = Invoke-App $app @('--headless-render', "$Out\none.png", '--state', 'no-such
 if ($r.ExitCode -ne 1 -or $r.Err -notmatch 'could not draw') { throw "An unknown state gave $($r.ExitCode): $($r.Err)" }
 Pass 'an unknown state is refused with a message'
 foreach ($state in @('home', 'home-light', 'changes', 'settings', 'appearance', 'terminal', 'fleet', 'palette', 'environments', 'narrow',
-    'menu', 'panel-editors', 'panel-details', 'set-voice', 'keybindings', 'typography-list', 'care-about', 'care-welcome', 'care-maintenance', 'chat-markdown', 'account-out', 'access', 'code-projects', 'code-action', 'work', 'browser-menu', 'code-worktrees')) {
+    'menu', 'panel-editors', 'panel-details', 'set-voice', 'keybindings', 'typography-list', 'care-about', 'care-welcome', 'care-maintenance', 'chat-markdown', 'account-out', 'access', 'code-projects', 'code-action', 'work', 'browser-menu', 'code-worktrees',
+    'hub-list', 'hub-pull', 'hub-issue', 'usage-limits', 'usage-cost', 'palette-folders', 'set-tools')) {
   if ($state -replace '-light$' -notin $states) { continue }
   $png = Join-Path $Out "$state.png"
   $r = Invoke-App $app @('--headless-render', $png, '--state', $state) $Out

@@ -126,6 +126,14 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   `pictures.blood` makes small pictures with ImageIO and hands dropped files to the composer.
 - `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
   the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
+- Behind the sidebar's foot (`sidebar_foot.blood`): `hub*.blood` are the pages for pull requests and issues of every machine, with
+  filters and saved views (kept in our preferences). `hub_choices.blood` searches authors, assignees, labels and projects in the
+  loaded rows and asks the hosts for more. `usage*.blood` is the usage window, with the limits of every account side
+  by side and the history that the servers count. `hiddenNavigationEntries` hides the links.
+- The command palette: `palette.blood` (state and keys), `palette_pages.blood` (projects, appearance, themes, files, text in
+  files, new projects and clones), `palette_search.blood` and `palette_view.blood`. `clones.blood` tells of clones that run or ended.
+- The sidebar: `side_scope.blood` filters by projects and machines, `side_picks.blood` has the selection of several threads with
+  its menu and the recent searches, `side_found.blood` shows messages that match a search.
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
 - `native_mac.m` adds what the `ui` host lacks: menu items, right clicks, clicks in the title bar's
   strip, `bloodcode://` links, which screens exist, dropped files and small pictures.
@@ -174,16 +182,24 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   `settings_kit.blood` the cards, rows and controls; `settings.blood` reading, storing and the actions;
   `settings_rows.blood` rows made from a table, and "Applying settings for …"; `settings_scope.blood` the settings of all
   machines at once. With several machines that is what a page starts with: a change goes to every connected one, and
-  where they differ the control says "Mixed". Providers, tasks and a project's own settings stay with one. Each page is a file `settings_NAME.blood`
-  with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
+  where they differ the control says "Mixed". Providers, tasks, tools and a project's own settings stay with one. The
+  default actions are a list for each machine: a change is made in every list, not copied from one.
+  Each page is a file `settings_NAME.blood` with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
   `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+  Pages about this device alone (General, Appearance, Chat, Diffs, Labs) do not follow it. On others, what is kept
+  on this device can only be read until all projects are chosen (`App.is_locked`).
 - Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
   (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
   `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
-  (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
+  (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`. `proactive.blood`
+  opens a panel by itself, once for each turn and never against the user. New browser tabs, a person's and an
+  agent's, get their size, zoom and look from `App.usual_tab` (`settings_browser.blood`).
+- Settings → Providers: `settings_provider_care.blood` has updates, installs and the check interval, `model_editor.blood`
+  own models with their options, `settings_models.blood` the model and effort buttons that other pages use too.
+  Settings → Tools: `settings_tools.blood` and the form in `tool_form.blood`; the page is absent without `mcpServers`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
@@ -205,6 +221,8 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   dictionary) and `voice_tidy.blood`, which has the server clean a transcript up; without an answer in 60 s the words stay as heard.
 - Keybindings: `keymap.blood` (names, conflicts, conditions as a tree), `keys_act.blood`, `settings_keybindings.blood` and
   `settings_when.blood`. The rules are the server's (`Data.keys`), so a change there or in the file holds at once.
+  With several machines the page lists and changes those of the chosen ones (`App.page_keys`), but the app follows the
+  first machine's. So the shortcut of an action goes to all of them, wherever the action is.
 - Fonts and sizes: `type.blood` and `settings_type.blood`. Glass menus and sliding panels: `glass.blood`.
 - SnapShots, Mac only: `snap.blood`, `snap_setup.blood`, `snap_io.blood`, `native_snap.m`.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
@@ -239,7 +257,9 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 | Right-click menu, title-bar buttons, menu bar and opening a `bloodcode://threads/ENV/THREAD` link over 4 KiB | Hidden window with AppKit events |
 | Legacy T3 Code thread links, new-thread prompts up to 8,000 Unicode characters and pairing invitations that need confirmation | Input and parsing tests |
 | Window place and size kept between runs | Real window |
-| Sidebar: pinned, active, working, settled, search, project scope, grouping, rename, keys | Tests and PNGs |
+| Sidebar: pinned, active, working, settled, search in titles and messages, filter by projects and machines, several threads at once, rename, keys | Tests and PNGs |
+| Pull requests and issues of every machine, usage window (`--state hub-*`, `usage-*`) | Tests, and PNGs beside the original |
+| The palette's pages: projects, appearance, files, new project, clone (`--state palette-*`) | Tests, PNGs beside the original, and `tools/starts-check.mjs SERVER PORT` against a real server |
 | Bar, details, right panel, hover card, letters for accounts, and "New thread in..." in the palette, laid out as in the original (`--state work` and `work-*`) | Tests, and PNGs beside the original |
 | Palette, settings, dialogs, empty, loading, offline and error screens | Tests and PNGs |
 | Settings window: closing in three ways, search with `/`, arrows, Tab stays inside, reset arrows, restoring defaults, a project's own settings, text fields, narrow windows | Tests; PNGs beside the original's; `web/steps_settings.mjs` in a real browser |
@@ -290,8 +310,14 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
 
 - "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
-- The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
+- The window's frame: no
   Device in the right panel; the blur behind dialogs.
+- Pull requests and issues: people's pictures, quick actions on a row, changing an issue's title, labels and assignees, linking an
+  issue to an existing thread, reactions, artifacts, stacks and guides on the page.
+- Usage: own prices for models, using a reset credit (the number shows), and external sources of quotas.
+- Workflows: the original has the page behind a lab switch; our server has nothing to fill it.
+- Palette: the file's own icon, a rank by use, sharing with a guest, port forwards.
+- Sidebar: a project on several machines is listed once for each; only the first word found in a message is marked.
 - Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
 - Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
   open the linked items. The running task is the first open one of the plan, because the plan does not say.
@@ -309,11 +335,12 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: Tools, Devices. Left out of the others: language, usage data,
-  the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview width, shared panel width, math, rich text composer, resizing images, navigation
-  entries, project grouping, side chat target, proactive panels, editing snooze times,
-  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
-  and importing projects and scripts.
+  dropped. Without a page: Devices. Left out of the others: language, usage data,
+  the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview
+  width, shared panel width, math, rich text composer, resizing images, side chat target, load balancing, usage
+  providers and text generators, browser profiles, the floating preview, key and mouse presses in recordings,
+  screen reader announcements and a thread's state in the window's title, hosts other than GitHub, issue trackers,
+  pull request routing, worktree layouts, own picture files as project icons, and importing projects and scripts. Panels do not open by themselves for subagents.
 - Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
   server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
   About and must be downloaded by hand. The sidebar's update button updates agents, never a server.

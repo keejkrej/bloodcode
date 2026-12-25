@@ -1,0 +1,129 @@
+/// Keeps the computer from sleeping while agents work. A program of the system holds that off for as
+/// long as it runs, and ends by itself when this server is gone.
+namespace t3.orch
+
+/// Held on this long after the last run, so that a computer does not fall asleep between two.
+const AWAKE_GRACE_MS: i64 = 60_000
+/// Work is looked for this often at most.
+const AWAKE_LOOK_MS: i64 = 2_000
+
+struct Vigil { on: bool = false, at: i64 = 0, worked: i64 = 0 }
+
+/// Whether anything runs that would stop with a sleeping computer. What waits for a person does not
+/// count, as it can stay open for days.
+fn has_work(db: sqlite.Db) -> bool needs { sqlite.Raw } fails { ReadError } {
+    has_rows(db, "SELECT 1 FROM orchestration_v2_projection_runs WHERE status IN ('queued', 'preparing', 'starting', 'running', 'waiting') AND status IN ('preparing', 'starting', 'running') LIMIT 1", [])? || has_rows(db, r#"
+        SELECT 1 FROM orchestration_v2_projection_provider_threads AS provider_thread
+        WHERE (CASE WHEN json_valid(provider_thread.payload_json) THEN json_array_length(provider_thread.payload_json, '$.pendingBackgroundTasks') > 0 ELSE 0 END)
+          AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS owner WHERE owner.thread_id = provider_thread.thread_id AND owner.deleted_at IS NOT NULL)
+          AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(provider_thread.payload_json) THEN provider_thread.payload_json ELSE '{}' END, '$.pendingBackgroundTasks') AS task
+            WHERE json_extract(task.value, '$.awaited') = 1 OR json_extract(task.value, '$.kind') IN ('subagent', 'background_task'))
+        LIMIT 1"#, [])?
+}
+
+/// What to do now: `Some` when it changes.
+fn Vigil.next(mut v: Vigil, busy: bool, allowed: bool, now: i64) -> Option<bool> {
+    if busy { v.worked = now }
+    let on = allowed && (busy || (v.on && now - v.worked < AWAKE_GRACE_MS))
+    if on == v.on { return .None }
+    v.on = on
+    .Some(on)
+}
+
+/// Looks for work and says when to stay awake and when no longer.
+fn keep_awake(db: sqlite.Db, mut s: State, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+    let now = now_ms()
+    if s.settling.settings.is_empty() || s.vigil.at > now { return }
+    s.vigil.at = now + AWAKE_LOOK_MS
+    let busy = has_work(db) catch { e => { std.sys.Stdio.eprintln("orchestration: running work could not be looked for: $e"); return } }
+    // The file is only read while there is something to decide.
+    let wish = if busy || s.vigil.on { J.stored(small_text(s.settling.settings)) } else { J.Null }
+    let allowed = !wish.has("keepAwakeWhileAgentsWork") || wish.is_true("keepAwakeWhileAgentsWork")
+    if s.vigil.next(busy, allowed, now) is .Some(on) { let _ = ways.errands.send(.Awake(on)) }
+}
+
+const WINDOWS_HOLD: str = "$$t = Add-Type -Name Power -Namespace Bloodcode -PassThru -MemberDefinition '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint f);'; [void]$$t::SetThreadExecutionState([uint32]2147483649)"
+
+/// The program that holds sleep off until this server ends or the program is stopped.
+fn awake_command(pid: u64, vars: Vec<(str, str)>) -> std.sys.Command {
+    let windows = "C:\\Windows"
+    for (name, value) in vars { if std.text.lower(name) == "systemroot" { windows = value.clone() } }
+    match std.os.target() {
+        .MacOs => { let c = std.sys.command("/usr/bin/caffeinate"); c.args = ["-i", "-w", "$pid"]; c }
+        .Windows => { let c = std.sys.command("$windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"); c.args = ["-NoProfile", "-NonInteractive", "-Command", "$WINDOWS_HOLD; Wait-Process -Id $pid"]; c }
+        _ => {
+            let c = std.sys.command("systemd-inhibit")
+            c.args = ["--what=sleep", "--who=Bloodcode", "--why=Agents are working", "--mode=block", "sh", "-c", "while kill -0 \"$$0\" 2>/dev/null; do sleep 5; done", "$pid"]
+            c
+        }
+    }
+}
+
+/// Runs `program` while the last word on `wants` is true. One that ends by itself is started again,
+/// each time later, as a system without such a program must not be asked all the time.
+fn hold_awake(program: std.sys.Command, wants: std.sync.Channel<bool>) needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let on = false
+    let pause: u64 = 5
+    loop {
+        if !on {
+            match wants.recv_timeout(3_600_000_000_000) { .Ok(x) => { on = x; pause = 5 }, .Err(.Timeout) => {}, .Err(.Closed) => return }
+            continue
+        }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+        match (try std.sys.spawn_io(program, options)) {
+            .Ok(child) => {
+                let ended = false
+                while on && !ended {
+                    match wants.recv_timeout(5_000_000_000) {
+                        .Ok(x) => { on = x }
+                        .Err(.Closed) => { child.abort(); return }
+                        .Err(.Timeout) => { match (try child.try_wait()) { .Ok(e) => { ended = e is .Some(_) }, .Err(_) => { ended = true } } }
+                    }
+                }
+                child.abort()
+            }
+            .Err(e) => std.sys.Stdio.eprintln("This computer may sleep while agents work: ${program.program} could not be started.")
+        }
+        if !on { continue }
+        match wants.recv_timeout(pause * 1_000_000_000) { .Ok(x) => { on = x }, .Err(.Timeout) => {}, .Err(.Closed) => return }
+        pause = std.num.min(pause * 2, 600)
+    }
+}
+
+test "a computer stays awake for a minute after the last run, and not at all when told so" {
+    let v = Vigil {}
+    assert v.next(false, false, 0) is .None
+    assert v.next(true, true, 1000) == .Some(true) && v.next(true, true, 2000) is .None
+    assert v.next(false, true, 50_000) is .None && v.next(true, true, 60_000) is .None
+    assert v.next(false, true, 119_000) is .None && v.next(false, true, 120_000) == .Some(false)
+    assert v.next(true, true, 130_000) == .Some(true) && v.next(true, false, 131_000) == .Some(false)
+}
+
+test "the program that holds sleep off runs as long as it is wanted" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let mark = "${dir.path()}/on"
+        // A stand-in: it leaves a mark while it runs and nothing else.
+        let program = std.sys.command("/bin/sh")
+        program.args = ["-c", "echo $$$$ > \"$$0\"; exec sleep 600", mark.clone()]
+        let wants: std.sync.Channel<bool> = std.sync.Channel.unbounded()
+        scope {
+            let work = fork { hold_awake(program, wants) }
+            let say = wants.sink()
+            let _ = say.send(true)
+            let pid: u64 = 0
+            for _ in 0..500 { if pid == 0 { std.sys.Clock.sleep(std.time.millis(10)); pid = (try std.num.parse_u64(small_text(mark).trim())).ok() ?? 0 } }
+            assert pid > 0 && (try std.sys.Process.kill(pid, 0)) is .Ok(_)
+            let _ = say.send(false)
+            let gone = false
+            for _ in 0..500 { if !gone { std.sys.Clock.sleep(std.time.millis(10)); gone = (try std.sys.Process.kill(pid, 0)) is .Err(_) } }
+            assert gone
+            say.release()
+            wants.close()
+            work.join_ok()
+        }
+        wants.release()
+    }
+}

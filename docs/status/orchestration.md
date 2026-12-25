@@ -25,7 +25,7 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Threads that settle by themselves: after some days, when a linked pull request is done, delegated threads, and silent scheduled runs | `settles.mjs` ages 19 threads while the server is off: the same 11 settled at the same times. Silent scheduled runs have no check of their own. |
 | A project's action for settled threads (`runOnSettle`, `settle_script.blood`): once per worktree, after its last open thread, also after a restart; terminals marked `stopOnSettle` and idle ones close | Tests with real shells |
 | Worktrees go by the clean-up rules (`server/src/cleanup`), all off at first. Never one with changes, untracked files, an unfinished merge, a lock, a nested repository, an open terminal or a session. The branch stays, and the thread gets its folder back | Tests with real repositories and a stand-in for `gh`; no real home was cleaned |
-| `worktreeSubmodules`, `defaultAutoPull` (fast-forward only, in a clean checkout of the default branch), `sourceControl.cloneRepository` | The same |
+| `worktreeSubmodules`, `defaultAutoPull` (fast-forward only, in a clean checkout of the default branch), `sourceControl.cloneRepository`, `projectClone.start/cancel/retry` and `subscribeProjectClones` | The same |
 | Thread groups: `thread.group.set`, new threads, forks | `settles.mjs groups`: 14 commands, the resulting threads and events are equal. |
 | Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Going back: the real 6627, started on the copy ours keeps after ours had changed a thread, said the same as before (three homes, 57 answers), and no other file had changed. Two servers starting at once: one upgrades, the other refuses. |
 | Following a release: `server/schema/release/follow.mjs` shows new migrations, tables, calls and fields, and records a new version | Used for 6627 to 6701. |
@@ -274,7 +274,7 @@ Reads:
 Projects:
 
 - Default settings and scripts of a project given with `projects.mutate` are not written to `settings.json`.
-- Clone progress, stopping a clone, short names such as `owner/repository`, and path checks for containers and WSL.
+- A clone's path checks for containers and WSL. A server that was started again forgets its clones: their projects stay, with an empty folder that can be cloned into again.
 
 ## Not verified
 

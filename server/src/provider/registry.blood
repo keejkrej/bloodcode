@@ -18,22 +18,23 @@ struct Known {
 pub struct Listed { pub id: str, pub enabled: bool, pub text: str }
 
 /// The way in, for any thread.
-pub struct Registry { home: str, around: Surroundings, known: std.sync.Shared<std.sync.Mutex<Known>>, asks: std.sync.Sink<Ask>, folders: std.sync.Shared<std.sync.Mutex<Folders>>, scans: std.sync.Sink<Scan>, servers: ServerBoard, signs: SignIns }
+pub struct Registry { home: str, around: Surroundings, known: std.sync.Shared<std.sync.Mutex<Known>>, asks: std.sync.Sink<Ask>, folders: std.sync.Shared<std.sync.Mutex<Folders>>, scans: std.sync.Sink<Scan>, servers: ServerBoard, signs: SignIns, care: Upkeep }
 
 /// An answer this young is good enough unless the client asks for a fresh one.
 const FRESH_MS: i64 = 30000
 
 /// Lists every configured instance at once, before any of them was checked.
-pub fn Registry.new(home: str, around: Surroundings, asks: std.sync.Channel<Ask>, scans: std.sync.Channel<Scan>, signs: std.sync.Channel<SignJob>) -> Registry needs { std.sys.Fs, std.sys.Clock } {
+pub fn Registry.new(home: str, around: Surroundings, asks: std.sync.Channel<Ask>, scans: std.sync.Channel<Scan>, signs: std.sync.Channel<SignJob>, cares: std.sync.Channel<CareJob>) -> Registry needs { std.sys.Fs, std.sys.Clock } {
     let first: Vec<Listed> = []
     for i in all_instances(home, around.user_home) { first.push(Listed { id: i.id.clone(), enabled: i.enabled, text: pending_snapshot(i, around) }) }
     let known = std.sync.Shared.new_mutex(Known { list: first, rescanned: Map.new() })
-    Registry { home: home.clone(), around: around.clone(), known, asks: asks.sink(), folders: std.sync.Shared.new_mutex(Folders { found: [], running: [] }), scans: scans.sink(), servers: ServerBoard.new(), signs: SignIns.new(signs) }
+    Registry { home: home.clone(), around: around.clone(), known, asks: asks.sink(), folders: std.sync.Shared.new_mutex(Folders { found: [], running: [] }), scans: scans.sink(), servers: ServerBoard.new(), signs: SignIns.new(signs), care: Upkeep.new(cares) }
 }
 
-pub fn Registry.share(r: Registry) -> Registry { Registry { home: r.home.clone(), around: r.around.clone(), known: r.known.share(), asks: r.asks.share(), folders: r.folders.share(), scans: r.scans.share(), servers: r.servers.share(), signs: r.signs.share() } }
+pub fn Registry.share(r: Registry) -> Registry { Registry { home: r.home.clone(), around: r.around.clone(), known: r.known.share(), asks: r.asks.share(), folders: r.folders.share(), scans: r.scans.share(), servers: r.servers.share(), signs: r.signs.share(), care: r.care.share() } }
 pub fn Registry.release(move r: Registry) {
-    let Registry { known, asks, folders, scans, servers, signs, .. } = move r
+    let Registry { known, asks, folders, scans, servers, signs, care, .. } = move r
+    care.release()
     signs.release()
     servers.release()
     known.release_mutex()
@@ -53,6 +54,7 @@ pub fn Registry.listed(r: Registry) -> Vec<Listed> {
             let text = p.text.clone()
             if k.rescanned.lookup(p.id) is .Some(at) { text = with_field(text, "workspaceRescannedAt", t3.provider.js.q(at)) }
             if r.servers.failures(p.id) is .Some(all) { text = with_field(text, "mcpStartupFailures", all) }
+            for (key, value) in r.care.fields(p.id) { text = with_field(text, key, value) }
             out.push(Listed { id: p.id.clone(), enabled: p.enabled, text })
         }
         out
@@ -67,7 +69,7 @@ pub fn Registry.rescan(r: Registry, instance_id: str, cwd: str) { let _ = r.scan
 fn Registry.tell_rescanned(r: Registry, instance: str, at: str) { r.known.with_mutex({ mut k => k.rescanned.insert(instance.clone(), at.clone()); k.revision += 1 }) }
 
 /// Differs from an earlier value once [[Registry.statuses]] changed.
-pub fn Registry.revision(r: Registry) -> u64 { r.known.with_mutex({ mut k => k.revision }) + r.servers.revision() }
+pub fn Registry.revision(r: Registry) -> u64 { r.known.with_mutex({ mut k => k.revision }) + r.servers.revision() + r.care.revision() }
 
 /// Checks every provider again soon, such as after a change of settings.
 pub fn Registry.refresh(r: Registry) { let _ = r.asks.send(Ask { to: .None, fresh: true }) }
@@ -87,6 +89,7 @@ pub fn run_registry(r: Registry, host: Host, asks: std.sync.Channel<Ask>, out: s
             let list = check_instances(host)
             r.known.with_mutex({ mut k => if k.list != list { k.list = list.clone(); k.revision += 1 } })
             r.signs.noticed(list, out)
+            r.care.look()
             checked = .Some(std.sys.Clock.wall().ns / 1_000_000)
         }
         for a in batch {
@@ -99,10 +102,9 @@ fn setup_error(instance: str, operation: str, detail: str) -> t3.core.Reply {
     .Fail("{\"_tag\":\"ProviderSetupError\",\"instanceId\":${t3.provider.js.q(instance)},\"operation\":${t3.provider.js.q(operation)},\"detail\":${t3.provider.js.q(detail)}}")
 }
 
-/// Answers what clients ask about providers. This server does not install them yet: it says so, and
-/// shows that as idle to a client that watches.
+/// Answers what clients ask about providers.
 pub fn Registry.handle(r: Registry, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    if tag == t3.core.CANCEL { r.signs.left(to); return .Unknown }
+    if tag == t3.core.CANCEL { r.signs.left(to); r.care.left(to); return .Unknown }
     let v = t3.provider.js.parse(payload) ?? .Null
     let id = t3.provider.js.text(v, "instanceId")
     if tag.starts_with("provider.auth.") { return r.sign(tag["provider.auth.".len()..tag.len()].clone(), v, id, to, out) }
@@ -119,17 +121,9 @@ pub fn Registry.handle(r: Registry, tag: str, payload: str, to: t3.core.Target, 
             .Streaming
         }
         "bloodcode.otherAccounts" => { let _ = r.signs.jobs.send(SignJob { instance: "", here: t3.provider.js.flag(v, "look"), to: .Some(to.clone()) }); .Streaming }
+        "tools.agentMcpServers" => .Value(found_servers(r.home, r.around))
         "server.getProviderRuntimeModeLimits" => .Value("{\"limits\":[]}")
-        "server.updateProvider" => .Fail("{\"_tag\":\"ServerProviderUpdateError\",\"provider\":${t3.provider.js.q(t3.provider.js.text(v, "provider"))},\"reason\":\"This server cannot update providers yet.\"}")
-        "provider.install.subscribe" => {
-            let found = load_instances(r.home, r.around.user_home).filter({ i => i.id == id && (i.driver == "codex" || i.driver == "claudeAgent") })
-            if found.is_empty() { return setup_error(id, "observe-install", "Installation is not available for this provider instance.") }
-            let state = "[{\"driver\":${t3.provider.js.q(found[0].driver)},\"operationId\":null,\"phase\":\"idle\",\"downloadedBytes\":0,\"totalBytes\":null,\"version\":null,\"installedVersion\":null,\"canRemove\":false,\"message\":null}]"
-            let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, state) })
-            .Streaming
-        }
-        "provider.install.start" | "provider.install.cancel" | "provider.install.remove" =>
-            setup_error(id, tag["provider.install.".len()..tag.len()], "This server cannot install providers yet.")
+        "server.updateProvider" | "provider.install.subscribe" | "provider.install.start" | "provider.install.cancel" | "provider.install.remove" => r.maintain(tag, v, id, to, out)
         "provider.consumeResetCredit" => setup_error(id, "consume-reset-credit", "This server cannot use reset credits yet.")
         "provider.uploadFeedback" => .Fail("{\"_tag\":\"ProviderUploadFeedbackError\",\"threadId\":${t3.provider.js.q(t3.provider.js.text(v, "threadId"))}}")
         _ => .Unknown

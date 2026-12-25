@@ -9,7 +9,7 @@ export default async (t) => {
   const writes = () => requests().filter((r) => r.writes)
   let before = 0
   // The palette waits for the server to tell about them; the bar itself has no button for it.
-  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); const open = (await seen(/^Hide linked items/, "button")).length > 0; if (!open && (await seen(/^Show linked items/, "button")).length) { await key("Enter"); return await sleep(300) } await key("Escape"); if (open) return await sleep(300); await sleep(500) } }
   /** Exactly one more write, called `name`, about number 5. */
   const wrote = async (name, fits, what) => {
     for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
@@ -19,6 +19,7 @@ export default async (t) => {
     say(now.length === 1 && now[0].name === name && fits(now[0].variables), what)
     if (now.length !== 1 || now[0].name !== name || !fits(now[0].variables)) console.log(`     written: ${JSON.stringify(now)}`)
   }
+  const refresh = async () => { await press("Pull request actions", "button"); await press("Refresh") }
   const still = async (what) => { await sleep(300); say(writes().length === before, what) }
   const edit = (more) => change((s) => Object.assign(s.pulls[0], more))
   const reviews = "POST repos/acme/app/pulls/5/reviews"
@@ -61,7 +62,9 @@ export default async (t) => {
   // A remark on a line waits for the review.
   const marked = async () => await wait("Finish review", { role: "button", ms: 20000 }) && await wait("Show the remarks on line 1 of five.txt")
   const submit = "Submit review of #5 with 1 remark"
-  await press("Show changes", "button")
+  // As in the original, the files of a pull request are folded at first.
+  const code = async () => await press("Code", "button") && await press("Expand diff of five.txt", "button")
+  await code()
   await press("Remark on line 1 of five.txt", "button"); await shot("line")
   await type("Count to `six`"); await sleep(100)
   say(await reads(/Count +to +`six`/), "the number of a line opens a box for a remark on it, ready to write")
@@ -75,7 +78,7 @@ export default async (t) => {
   if (!say(await reads(/Open +the +changes +to +verify +this +commit +first\./) && !(await seen(submit, "button")).length, "the restored remark cannot be sent before checking the changes again")) return
   // The comparison may be cached, but both revisions must be checked again.
   const from = requests().length
-  await press("Show changes", "button")
+  await code()
   if (!say(await marked() && requests().slice(from).some((r) => r.name === "GET repos/acme/app/pulls/5"), "reopening the changes checks both revisions and marks the saved line again")) return
   await press("Finish review", "button")
   if (!say(await wait(submit, { role: "button" }) && await reads(/Half +a +thought/) && await reads(/Count +to +`six`/), "the review has the saved text and one verified remark")) return
@@ -89,7 +92,7 @@ export default async (t) => {
   const person = { __typename: "User", login: "someone", avatarUrl: "https://example.com/a" }
   change((s) => { s.subjects.T_1 = { __typename: "PullRequestReviewThread", threadPullRequest: { id: "PR_5" } } })
   edit({ reviewThreads: [{ id: "T_1", isResolved: false, isOutdated: false, path: "five.txt", line: 1, diffSide: "RIGHT", comments: { totalCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "PullRequestReviewComment", id: "RC_1", author: person, body: "Since when?", createdAt: "2026-01-03T00:00:00Z", lastEditedAt: null, url: "https://github.com/acme/app/pull/5#r1", isMinimized: false, pullRequestReview: null, reactionGroups: [] }] } }] })
-  await press("Refresh", "button")
+  await refresh()
   await press("Reply", "button"); await sleep(200); await type("Since today"); await shot("reply")
   await still("a reply is not sent by writing it")
   await press("Reply on #5", "button")
@@ -107,7 +110,7 @@ export default async (t) => {
   await wrote(reviews, (v) => v.event === "APPROVE" && v.commit_id === t.head, "an approval needs no words")
   await shot("approved")
 
-  await press("Run failed checks again…", "button")
+  await press("Run failed checks again", "button")
   say(await wait("Run failed checks of acme/app #5 again?"), "running checks again asks first, by name")
   await still("and starts nothing yet")
   await press("Run again", "button")
@@ -118,7 +121,7 @@ export default async (t) => {
   say(await reads(/The +failed +checks +run +again/), "and it says so")
 
   // Its checks failed, so the host may only merge it later.
-  await press("Auto-merge (merge)…", "button")
+  await press("Auto-merge", "button")
   say(await wait("Auto-merge acme/app #5?"), "merging later asks first, by name")
   await shot("auto")
   await press("Cancel", "button")
@@ -126,44 +129,44 @@ export default async (t) => {
   await press("Choose how to merge", "button")
   say((await seen("Rebase and merge")).length === 0, "a way the repository does not allow is not there")
   await press("Squash and merge")
-  await press("Auto-merge (squash and merge)…", "button"); await wait("Auto-merge acme/app #5?")
+  await press("Auto-merge", "button"); await wait("Auto-merge acme/app #5?")
   // From here the host needs seconds for each answer, so the panel reads for a while after a write.
   change((s) => { s.slow = 1500 })
   await press("Auto-merge (squash and merge)", "button")
   await wrote("EnablePullRequestAutoMerge", (v) => JSON.stringify(v).includes("SQUASH") && JSON.stringify(v).includes("PR_5"), "a second press gives the host the order, with the chosen way")
   say(await reads(/The +Git +host +merges +it +once +its +rules +allow/), "and it says that the host will do it")
-  say((await seen(/^Auto-merge .*…$/, "button")).length === 0, "until it was read again, the same order is not offered twice")
+  say((await seen("Auto-merge", "button")).length === 0, "until it was read again, the same order is not offered twice")
   await press("Pull request actions", "button")
   say(await wait("Reading it again…"), "and a menu says that it is being read"); await shot("reading")
   say(await wait(/^Disable auto-merge…/, { ms: 30000 }), "the open menu gets the new entries by itself")
   await press(/^Disable auto-merge…/); await wait("Disable auto-merge of acme/app #5?")
   await press("Disable auto-merge", "button")
   await wrote("DisablePullRequestAutoMerge", () => true, "and it can be taken back")
-  say(await wait(/^Auto-merge .*…$/, { role: "button", ms: 30000 }), "then it is offered again")
+  say(await wait("Auto-merge", { role: "button", ms: 30000 }), "then it is offered again")
   change((s) => { s.slow = 0 })
 
   // Everything is fine now, and then someone pushes.
   const checks = (c) => rollup([["unit", 11, c], ["lint", 12, c], ["build", 13, "SUCCESS"]])
   edit({ mergeStateStatus: "CLEAN", behindBy: 0, commits: checks("SUCCESS") })
-  await press("Refresh", "button")
-  say(await wait("Squash and merge…", { role: "button", ms: 20000 }), "with green checks it can be merged, in the way chosen before")
+  await refresh()
+  say(await wait("Squash and merge", { role: "button", ms: 20000 }), "with green checks it can be merged, in the way chosen before")
   const newer = "c0ffee".padEnd(40, "0")
   edit({ headRefOid: newer })
-  await press("Squash and merge…", "button"); await wait("Squash and merge acme/app #5?")
+  await press("Squash and merge", "button"); await wait("Squash and merge acme/app #5?")
   await shot("merge")
   say((await seen(/checks failed/)).length === 0, "the question knows that the checks passed")
   await still("the first press merges nothing")
   await press("Squash and merge", "button")
   say(await reads(/It +could +not +be +merged/, 20000), "commits nobody here has seen are not merged")
   await still("and nothing was written")
-  say(await wait("Show them", { role: "button", ms: 20000 }) && (await seen("Squash and merge…", "button")).length === 0, "it says that new commits came, and offers no merge")
+  say(await wait("Load new commits", { role: "button", ms: 20000 }) && (await seen("Squash and merge", "button")).length === 0, "it says that new commits came, and offers no merge")
   await shot("moved")
-  await press("Show them", "button")
+  await press("Load new commits", "button")
   await sleep(1500)
-  await press("Squash and merge…", "button"); await wait("Squash and merge acme/app #5?")
+  await press("Squash and merge", "button"); await wait("Squash and merge acme/app #5?")
   await press("Squash and merge", "button")
   await wrote("MergePullRequest", (v) => JSON.stringify(v).includes("SQUASH") && JSON.stringify(v).includes(newer), "after a look at them it is merged, once, as that commit")
-  say(await reads(/Merged +into +main/, 20000) && (await seen(/merge…$/, "button")).length === 0, "it shows as merged, and there is nothing to merge any more")
+  say(await reads(/Merged +into +main/, 20000) && (await seen(/^(Merge|Squash and merge|Auto-merge|Choose how to merge)$/, "button")).length === 0, "it shows as merged, and there is nothing to merge any more")
   await shot("merged")
   await page.go(t.origin); await wait("Message"); await sleep(1500)
   await still("a reload repeats nothing")

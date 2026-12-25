@@ -1,7 +1,7 @@
 # Web client status
 
 Code: `web`. The desktop's own screens, store and connection, compiled to WebAssembly and served by `t3`
-from `client/`. Checked on 2026-12-24 against our own server in headless Chrome.
+from `client/`. Checked on 2026-12-25 against our own server in headless Chrome.
 
 ## Try it
 
@@ -48,9 +48,15 @@ which gives the server its folder, environment and settings, and
   text of the page. What "Add environment" refuses is refused with the same reason. A browser that this
   server does not know pairs with it first. A code in the query (`?token=`) is not used: it has been sent
   to this page's server already. When `host` is this page's own server, the link works like its own.
+- The browser's own Back and Forward lead through the threads, new threads and pages that were open, also after a
+  reload. The address stays as it is; the place is in the history entry. On a Mac, Cmd+[ and Cmd+] stay with the
+  browser and do the same. Settings is no such place, and the page of all machines has none.
+- A reload while a new thread is being written opens that one again, with its text.
 - Adding a project, a new thread, typing without a click, sending, the answer arriving.
 - An approval with the exact command (nothing runs before it), and a question with choices.
 - The model's options, down to what each turn got in the server's database (`web/steps_options.mjs`, 20 s).
+  A model chosen while an earlier message still waits stays chosen when that message starts and brings the thread
+  back to its own model.
 - The changes of a turn, a terminal, a dropped picture that reaches the agent.
 - The server going away and coming back; a message written meanwhile is still there and can be sent.
 - 760 by 620, and a phone's 390 by 844, where the threads slide in over the chat.
@@ -62,8 +68,8 @@ keybindings, palette, model menu, light look.
 
 | Size | Bytes | Compressed |
 | --- | --- | --- |
-| `app.wasm` | 6,784,356 | 2,438,288 |
-| Scripts | 75,382 | 27,641 |
+| `app.wasm` | 14,342,474 | 5,158,331 |
+| Scripts | 74,033 | 26,749 |
 
 ## Not checked
 
@@ -114,6 +120,10 @@ server, because without it there is no page.
 - `web/steps_fleet.mjs` checks this with one of our servers behind a TLS proxy and an official one.
 - `web/steps_connect.mjs` links two official ones from the page, removes the second, connects to it again through the
   link with one press, and then loads the page while it is off.
+- These two and `web/steps_offer.mjs` need the official server (`OFFICIAL_T3`). On 2026-12-25 none could be started, and
+  they ran with ours in its place. For that a door before ours had to allow a page from elsewhere to ask for link
+  codes, which ours refuses, and `steps_connect.mjs` needed a `.local` name for the machine, because ours does not
+  take an address of this computer for another machine. With the official server they are to be run again.
 
 Not checked: Safari and Firefox (keys in IndexedDB, `navigator.locks`).
 

@@ -40,7 +40,7 @@ export default async (t) => {
   if (!say(await wait("Scheduled tasks"), "the settings have a page for scheduled tasks")) { await t.dump(); return }
   await press("Scheduled tasks")
   say(await wait("No scheduled tasks yet"), "which has none yet"); await shot("none")
-  await press("Use template", "button"); await wait("Create task")
+  await press("Use template: Watch flaky tests", "button"); await wait("Create task")
   say((await seen(/^Watch flaky tests$/)).length > 0 && tasks().length === 0, "a template fills the form, and makes nothing by itself"); await shot("template")
   await press("Cancel", "button"); await wait("No scheduled tasks yet")
   await press("New task", "button"); await wait("Prompt")
@@ -78,7 +78,7 @@ export default async (t) => {
   say(tasks()[0].run_count === 1 && threads().length === 1, "it ran once")
 
   await act("Edit"); await wait("Edit task")
-  await choose(/^Destination: /, "One thread, continuing")
+  await choose(/^Destination: /, "One thread, continuing the conversation")
   await press("Save task"); await wait("Actions for Tidy up")
   await act("Run now"); say(await until(() => tasks()[0].run_count === 2 && tasks()[0].last_run_status === "succeeded"), "it can keep to one thread")
   await act("Run now"); say(await until(() => tasks()[0].run_count === 3 && tasks()[0].last_run_status === "succeeded"), "which the next run goes on in")
@@ -101,7 +101,7 @@ export default async (t) => {
   await type(`${box.url}/pair#token=${codes[0]}`); await key("Enter")
   if (!say(await wait(/^Box, Online/, { ms: 15000 }), "a second machine is added")) return
   await key("k", 4); await sleep(250); await type("New thread on Box"); await sleep(250); await key("Enter")
-  await wait("Project folder"); await type(there); await sleep(100); await key("Enter"); await sleep(1200)
+  if (!say(await t.pickFolder(there) && await wait(/^New thread, .*Box/, { role: "button" }), "and a project on it")) return
   await press("Settings", "button"); await press("Scheduled tasks")
   await press(/^Settings of/); await wait("Box"); await press("Box")
   await press("New task", "button"); await wait("Prompt"); await type("On the box")

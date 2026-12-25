@@ -46,6 +46,8 @@ export class Host {
     this.turn = () => false
     this.onstop = () => {}
     this.stopped = false
+    // Whether the browser's history leads through the app's places.
+    this.places = false
     this.fit()
     this.listen()
   }
@@ -202,6 +204,8 @@ export class Host {
       const letter = this.letter(e)
       if (mods & (CMD | CTRL)) {
         if (BROWSERS.has(letter) && !(mods & SHIFT) || e.key === "Tab") return
+        // A Mac's browser goes back and forward with these itself.
+        if (this.places && MAC && mods === CMD && (letter === "[" || letter === "]")) return
         // The browser gives the pasted text with an event of its own, right after this one.
         if (mods & CMD && letter === "v") { this.pasteMods = mods; return }
         // Windows and Linux type some characters with Ctrl and Alt together.

@@ -9,20 +9,23 @@ pub struct Wiring {
     asks: std.sync.Channel<Ask>
     scans: std.sync.Channel<Scan>
     signs: std.sync.Channel<SignJob>
+    cares: std.sync.Channel<CareJob>
     children: std.sync.Channel<str>
     /// The server itself when it supplies the native terminal guard.
     pub guard_program: Option<str> = .None
     pulls: std.sync.Channel<t3.pulls.Job>
+    usage: std.sync.Channel<t3.usage.Job>
 }
 
 pub fn Wiring.open() -> Wiring needs { std.sys.Poll } fails { std.sys.IoError } {
     let desk = t3.terminal.Desk.open()?
-    Wiring { desk, checkouts: std.sync.Channel.unbounded(), asks: std.sync.Channel.unbounded(), scans: std.sync.Channel.unbounded(), signs: std.sync.Channel.unbounded(), children: std.sync.Channel.unbounded(), pulls: std.sync.Channel.unbounded() }
+    Wiring { desk, checkouts: std.sync.Channel.unbounded(), asks: std.sync.Channel.unbounded(), scans: std.sync.Channel.unbounded(), signs: std.sync.Channel.unbounded(), cares: std.sync.Channel.unbounded(), children: std.sync.Channel.unbounded(), pulls: std.sync.Channel.unbounded(), usage: std.sync.Channel.unbounded() }
 }
 
 /// Call last, after every [[Workspace]] made from it was released.
 pub fn Wiring.release(move w: Wiring) {
-    let Wiring { desk, checkouts, asks, scans, signs, children, pulls, .. } = move w
+    let Wiring { desk, checkouts, asks, scans, signs, cares, children, pulls, usage, .. } = move w
+    cares.release()
     t3.terminal.Desk.release(move desk)
     checkouts.release()
     asks.release()
@@ -30,10 +33,11 @@ pub fn Wiring.release(move w: Wiring) {
     signs.release()
     children.release()
     pulls.release()
+    usage.release()
 }
 
 /// The area as a request handler sees it. Share it between threads.
-pub struct Workspace { pub registry: Registry, pub repos: t3.vcs.Repos, pub files: t3.files.Files, pub terminals: t3.terminal.Terminals, pub tools: t3.tools.Toolbox, pub pulls: t3.pulls.Pulls, pub viewers: Viewers }
+pub struct Workspace { pub registry: Registry, pub repos: t3.vcs.Repos, pub files: t3.files.Files, pub terminals: t3.terminal.Terminals, pub tools: t3.tools.Toolbox, pub pulls: t3.pulls.Pulls, pub viewers: Viewers, pub usage: t3.usage.Usage }
 
 /// `cwd` is the folder the server was started for, `db` its database file.
 /// Through `door`, projects and threads learn what GitHub says about them.
@@ -42,18 +46,18 @@ pub fn Workspace.new(w: Wiring, home: str, cwd: str, db: str, around: Surroundin
     let repos = t3.vcs.Repos.new(git, cwd, w.checkouts)
     let watched = repos.share()
     Workspace {
-        registry: Registry.new(home, around, w.asks, w.scans, w.signs), repos: move repos
+        registry: Registry.new(home, around, w.asks, w.scans, w.signs, w.cares), repos: move repos
         files: t3.files.Files.new(git), terminals: w.desk.terminals(), tools: t3.tools.Toolbox.new()
-        pulls: t3.pulls.Pulls.new(home, around, db, w.pulls, move Option.Some(watched), move door), viewers: Viewers.new()
+        pulls: t3.pulls.Pulls.new(home, around, db, w.pulls, move Option.Some(watched), move door), viewers: Viewers.new(), usage: t3.usage.Usage.new(home, around, w.usage)
     }
 }
 
 pub fn Workspace.share(w: Workspace) -> Workspace {
-    Workspace { registry: w.registry.share(), repos: w.repos.share(), files: w.files.share(), terminals: w.terminals.share(), tools: w.tools.share(), pulls: w.pulls.share(), viewers: w.viewers.share() }
+    Workspace { registry: w.registry.share(), repos: w.repos.share(), files: w.files.share(), terminals: w.terminals.share(), tools: w.tools.share(), pulls: w.pulls.share(), viewers: w.viewers.share(), usage: w.usage.share() }
 }
 
 pub fn Workspace.release(move w: Workspace) {
-    let Workspace { registry, repos, files, terminals, tools, pulls, viewers } = move w
+    let Workspace { registry, repos, files, terminals, tools, pulls, viewers, usage } = move w
     registry.release()
     repos.release()
     files.release()
@@ -61,6 +65,7 @@ pub fn Workspace.release(move w: Workspace) {
     tools.release()
     pulls.release()
     viewers.release()
+    usage.release()
 }
 
 /// Answers any method of this area. `Unknown` means the method belongs to somebody else.
@@ -71,12 +76,13 @@ pub fn Workspace.handle(w: Workspace, tag: str, payload: str, to: t3.core.Target
     let reply = t3.terminal.handle(w.terminals, tag, payload, to)
     if reply is .Unknown { reply = t3.vcs.handle(w.repos, w.pulls, if tag == "git.runStackedAction" { .Some(w.namer()) } else { .None }, tag, payload, to, out) }
     if reply is .Unknown { reply = w.pulls.handle(tag, payload, to, out) }
+    if reply is .Unknown { reply = w.usage.handle(tag, payload, to) }
     if reply is .Unknown { reply = t3.files.handle(w.files, tag, payload) }
     if reply is .Unknown { reply = w.registry.handle(tag, payload, to, out) }
     reply
 }
 
-/// How long work that is still going, such as a push, may take to finish once the server stops.
+/// How long work that is still going, such as a push or the update of an agent, may take to finish once the server stops.
 const LAST_WORK_NS: i64 = 2_000_000_000
 
 /// Ends the programs this server still runs, so that a git command waiting for a network cannot
@@ -129,21 +135,25 @@ pub fn run_workspace(w: Workspace, wiring: Wiring, around: Surroundings, version
         let watching = fork { t3.vcs.run_watch(w.repos.git, w.pulls, wiring.checkouts, out, host.guard) }
         let checking = fork { run_registry(w.registry, host, wiring.asks, out) }
         let signing = fork { run_sign_ins(w.registry, host, wiring.signs, out) }
+        let caring = fork { run_upkeep(w.registry, host, wiring.cares, out) }
         // A scan takes seconds, and each provider of a project may be asked at once.
         let looking = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..3 { looking.push_linear(fork { run_scans(w.registry, host, wiring.scans, out) }) }
         let pulling = fork { t3.pulls.run_pulls(w.pulls, wiring.pulls, out) }
+        let counting = fork { t3.usage.run_usage(w.usage, wiring.usage, out) }
         // A guide takes minutes.
         let guiding = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..4 { guiding.push_linear(fork { t3.pulls.write_guides(w) }) }
         run_sessions(host, commands)
         w.pulls.stop()
         wiring.pulls.close()
+        wiring.usage.close()
         w.terminals.stop()
         w.repos.stop()
         wiring.asks.close()
         wiring.scans.close()
         wiring.signs.close()
+        wiring.cares.close()
         // The guard owns its pipe until every producer has stopped. Keep its exact child
         // out of the pass that stops stalled fetches, even if shutdown raced its launch.
         end_stragglers(guard_pid.to_u64())
@@ -151,7 +161,9 @@ pub fn run_workspace(w: Workspace, wiring: Wiring, around: Surroundings, version
         watching.join_ok()
         checking.join_ok()
         signing.join_ok()
+        caring.join_ok()
         pulling.join_ok()
+        counting.join_ok()
         for t in move looking { t.join_ok() }
         for t in move guiding { t.join_ok() }
         // The guard goes last: until here it would end whatever a killed server left behind.

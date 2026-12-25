@@ -43,7 +43,7 @@ account can be reached even when a stand-in is missing.
 | Merging and auto-merge, in the ways the repository allows. The project's own setting comes first | Live |
 | Ready for review, back to draft, closing, reopening, leaving a merge queue | Tests |
 | Running the failed checks again, with the names of those that did not start. Only shown when the server says it can (`capabilities.rerunChecks`) | Live |
-| New commits came in: nothing is reviewed or merged until "Show them" was pressed | Live |
+| New commits came in: nothing is reviewed or merged until "Load new commits" was pressed | Live |
 
 It shows when the server announces `threadPullRequests`.
 
@@ -91,7 +91,7 @@ as `expectedBaseSha`. Reading later pages and locating comments both check the s
   branch from its base; deleting the branch afterwards. The server has them.
 - A pull request in a stack is not merged from here: the server would merge the ones below it too, so the panel says so.
 - The way to merge that was picked last is remembered until the app closes; the original keeps it.
-- The list of all pull requests, stacks, and issues.
+- Stacks. The list of all pull requests and the issues are pages of their own, see [shell.md](shell.md).
 - The sidebar's mark on threads with a pull request does not open the panel.
 - Text in the panel cannot be selected. Addresses in it can be opened.
 - Pictures in a description show as links.

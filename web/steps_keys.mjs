@@ -15,7 +15,7 @@ export default async (t) => {
   }
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }) && await t.addProject(), "the page is signed in and has a project")) return
+  if (!say(await wait("Add project", { role: "button" }) && await t.addProject(), "the page is signed in and has a project")) return
   await key("k", 4); await sleep(400); await shot("palette"); await key("Escape"); await sleep(300)
   await press("Settings", "button"); await press("Keybindings", "button")
   await press("Search keybindings"); await type("command palette"); await sleep(300)
