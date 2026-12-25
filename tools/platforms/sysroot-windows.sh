@@ -147,8 +147,10 @@ BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 # corners are made of them, so a long sidebar needs more: this raises both (desktop/src/shell/frame_tests.blood counts).
 # It also fills whichever pixels have their middle in a rectangle: at 150 % a line of one point came out one pixel
 # wide here and two there, or both. So plain lines are put on whole pixels first, a point at 150 % on one, as browsers do.
-# And it waits for the graphics card without end. On a runner, whose card is a program, that news got lost once in
-# twenty times, and a closed app stayed as an empty window. So it looks for itself too, and gives up after 5 s.
+# And on closing it takes the picture off the window before it waits for the last frames. With no graphics card, Windows
+# draws by a program that gives a frame to the window only once the window has let go of the one before. A window
+# without its picture never does, and the closed app stayed for ever. So the frames end first, as where a window fails
+# to open.
 # For a windowed program BLOODCODE_WINDOWS_SUBSYSTEM is windows, and the compiled resource BLOODCODE_WINDOWS_RES
 # takes the place of the one that Blood makes, which has neither an icon nor our version.
 cat > "$work/root/include/bloodcode-lines.h" <<'H'
@@ -163,8 +165,6 @@ cat > "$work/root/include/bloodcode-lines.h" <<'H'
             q_->rect[a_] = floorf(q_->rect[a_] * (scale) + 0.5f) / (scale); \
         } \
     }
-#define BLOODCODE_FENCE(g, val) \
-    for (int i_ = 0; i_ < 50 && ID3D12Fence_GetCompletedValue((g)->fence) < (val); i_++) (void)WaitForSingleObject((g)->fence_ev, 100u)
 H
 cat > "$work/root/bin/clang" <<W
 #!/bin/sh
@@ -176,17 +176,21 @@ case " \$* " in
             case "\$a" in
                 --target=*) a=--target=x86_64-w64-windows-gnu ;;
                 */win/d3d12_win.c)
-                    own=\$(mktemp -d) || exit 1
-                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/;s/^( +).void.WaitForSingleObject.g->fence_ev, INFINITE.;/\\1BLOODCODE_FENCE(g, val);/' "\$a" > "\$own/d3d12_win.c" || exit 1
+                    own=\$(mktemp -d) && at=\$(cd "\${a%/*}" && pwd) || exit 1
+                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/' "\$a" > "\$own/d3d12_win.c" || exit 1
                     [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
                     grep -q BLOODCODE_LINES "\$own/d3d12_win.c" || { echo "clang: d3d12_win.c copies its rectangles otherwise" >&2; exit 1; }
-                    grep -q BLOODCODE_FENCE "\$own/d3d12_win.c" || { echo "clang: d3d12_win.c waits otherwise" >&2; exit 1; }
-                    # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
-                    at=\$(cd "\${a%/*}" && pwd)/d3d12_win.c
-                    printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml" ;;
+                    file=d3d12_win.c ;;
+                */win/shell_win.c)
+                    own=\$(mktemp -d) && at=\$(cd "\${a%/*}" && pwd) || exit 1
+                    sed 's/^    release_dcomp(s);\$/    if (s->gpu) { ui_gpu_destroy(s->gpu); s->gpu = NULL; }&/' "\$a" > "\$own/shell_win.c" || exit 1
+                    [ "\$(grep -c 's->gpu = NULL; }    release_dcomp(s);\$' "\$own/shell_win.c")" = 1 ] || { echo "clang: shell_win.c closes a window otherwise" >&2; exit 1; }
+                    file=shell_win.c ;;
             esac
             set -- "\$@" "\$a"
         done
+        # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
+        [ -z "\$own" ] || printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at/\$file" "\$own/\$file" > "\$own/overlay.yaml"
         '$clang' -nostdlibinc -isystem '$root/include' -fms-extensions -DBLOODCODE_NO_ASM -D__SGXINTRIN_H \\
             -D__PCONFIGINTRIN_H -D__HRESETINTRIN_H \${own:+-include bloodcode-lines.h -ivfsoverlay "\$own/overlay.yaml"} "\$@"
         code=\$?; [ -z "\$own" ] || rm -rf "\$own"; exit \$code ;;
