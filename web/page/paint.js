@@ -3,10 +3,30 @@
 import { drawIcon } from "./icons.js"
 
 const NO_CLIP = 0xffffffff
-const SANS = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif'
+const USUAL = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans", sans-serif'
 const MONO = 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace'
-const FACES = { 0: ["400", SANS], 1: ["500", SANS], 2: ["600", SANS], 3: ["700", SANS], 4: ["400", MONO], 5: ["300", SANS], 6: ["400", MONO], 40: ["italic 400", SANS], 41: ["italic 700", SANS] }
+/** What a face with a hole for the interface's family stands for; see `setFace`. */
+let SANS = USUAL
+const FACES = { 0: ["400", ""], 1: ["500", ""], 2: ["600", ""], 3: ["700", ""], 4: ["400", MONO], 5: ["300", ""], 6: ["400", MONO], 40: ["italic 400", ""], 41: ["italic 700", ""] }
 const fontNames = new Map()
+
+/** Binds a slot to a family the user named, if there is one. Slot 46 is the interface's own family. */
+export function setFace(face, family, weight) {
+  // Those below are named in FACES already.
+  if (face < 42) return true
+  const name = `"${family.replaceAll('"', "").replaceAll("\\", "")}"`
+  // An unknown family leaves the letters of whatever stands behind it.
+  const here = !family || ["monospace", "serif"].some((other) => {
+    const wide = (font) => { measurer.font = font; return measurer.measureText("mmmmiiWWlli10O").width }
+    return wide(`32px ${name}, ${other}`) !== wide(`32px ${other}`)
+  })
+  measuring = ""
+  if (face === 46) SANS = family && here ? `${name}, ${USUAL}` : USUAL
+  else if (!family || !here) delete FACES[face]
+  else FACES[face] = [weight >= 3 ? "700" : "400", `${name}, ${MONO}`]
+  for (const kept of [fontNames, widths, metrics]) kept.clear()
+  return here
+}
 
 /** The CSS font for a face and a size in sixteenths of a point. */
 export function fontOf(face, sixteenths) {
@@ -14,7 +34,7 @@ export function fontOf(face, sixteenths) {
   let name = fontNames.get(key)
   if (!name) {
     const [style, family] = FACES[face] ?? FACES[0]
-    name = `${style} ${sixteenths / 16}px ${family}`
+    name = `${style} ${sixteenths / 16}px ${family || SANS}`
     fontNames.set(key, name)
   }
   return name

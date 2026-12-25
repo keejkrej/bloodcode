@@ -311,6 +311,9 @@ void t3_shell_preview_start(uint64_t host) {
     g_dirty = [NSMutableOrderedSet orderedSet];
 }
 
+// WebKit chooses its own place for what pages keep.
+void t3_shell_preview_home(const uint8_t *folder, uint64_t len) { (void)folder; (void)len; }
+
 int32_t t3_shell_preview_open(uint64_t tab, const uint8_t *address, uint64_t len) {
     @autoreleasepool {
         NSString *text = string(address, len);
@@ -356,7 +359,10 @@ static void fit(T3Page *p) {
     NSRect at = p.room;
     CGFloat zoom = p.zoom;
     if (p.wide >= 1.0 && p.high >= 1.0) {
-        CGFloat w = MAX(1.0, floor(p.wide * MIN(1.0, MIN(at.size.width / p.wide, at.size.height / p.high)))), h = MAX(1.0, floor(p.high * w / p.wide));
+        CGFloat most = MAX(1.0, floor(p.wide * MIN(1.0, MIN(at.size.width / p.wide, at.size.height / p.high)))), w = most, h = 0.0;
+        // The page counts whole points: a little narrower, until its height comes out as chosen.
+        for (; w > 1.0 && w > most - 16.0; w -= 1.0) { h = ceil(p.high * w / p.wide); if (h <= at.size.height && floor(h * p.wide / w) == p.high) break; }
+        if (floor(h * p.wide / w) != p.high) { w = most; h = MAX(1.0, floor(p.high * w / p.wide)); }
         zoom *= w / p.wide;
         at = NSMakeRect(floor(NSMidX(at) - w / 2.0), p.view.superview.isFlipped ? at.origin.y : NSMaxY(at) - h, w, h);
     }
