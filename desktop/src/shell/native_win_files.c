@@ -155,7 +155,7 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     IWICBitmapDecoder *file = NULL;
     IWICBitmapFrameDecode *frame = NULL;
     IWICFormatConverter *plain = NULL;
-    IWICBitmapScaler *small = NULL;
+    IWICBitmapScaler *fitted = NULL;
     IWICBitmapFlipRotator *up = NULL;
     UINT w = 0, h = 0;
     int32_t ok = 0;
@@ -165,7 +165,7 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     // A small file can claim a huge picture; 150 megapixels is more than any camera's.
     if (w == 0 || h == 0 || (double)w * h > 150e6) goto done;
     UINT turn = turn_of(frame);
-    if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &plain)) || FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &small)) || FAILED(IWICImagingFactory_CreateBitmapFlipRotator(wic, &up))) goto done;
+    if (FAILED(IWICImagingFactory_CreateFormatConverter(wic, &plain)) || FAILED(IWICImagingFactory_CreateBitmapScaler(wic, &fitted)) || FAILED(IWICImagingFactory_CreateBitmapFlipRotator(wic, &up))) goto done;
     // Premultiplied while it is scaled, or see-through parts would color the edges. Blue first, for the scaler gives
     // that whatever it takes.
     if (FAILED(IWICFormatConverter_Initialize(plain, (IWICBitmapSource *)frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, NULL, 0.0, WICBitmapPaletteTypeCustom))) goto done;
@@ -173,11 +173,11 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     double k = (double)side / (w < h ? w : h), longest = (w > h ? w : h) * k;
     UINT sw = (UINT)fmax(1.0, ceil(w * k)), sh = (UINT)fmax(1.0, ceil(h * k));
     if (longest > side * 64.0) goto done;
-    if (FAILED(IWICBitmapScaler_Initialize(small, (IWICBitmapSource *)plain, sw, sh, WICBitmapInterpolationModeFant))) goto done;
+    if (FAILED(IWICBitmapScaler_Initialize(fitted, (IWICBitmapSource *)plain, sw, sh, WICBitmapInterpolationModeFant))) goto done;
     static const WICBitmapTransformOptions UP[9] = {
         WICBitmapTransformRotate0, WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate180, WICBitmapTransformFlipVertical,
         WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate90, WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal, WICBitmapTransformRotate270 };
-    if (FAILED(IWICBitmapFlipRotator_Initialize(up, (IWICBitmapSource *)small, UP[turn <= 8 ? turn : 1]))) goto done;
+    if (FAILED(IWICBitmapFlipRotator_Initialize(up, (IWICBitmapSource *)fitted, UP[turn <= 8 ? turn : 1]))) goto done;
     IWICBitmapFlipRotator_GetSize(up, &sw, &sh);
     if (sw < side || sh < side) goto done;
     WICRect middle = { (INT)(sw - side) / 2, (INT)(sh - side) / 2, (INT)side, (INT)side };
@@ -194,7 +194,7 @@ int32_t t3_shell_thumbnail(const uint8_t *path, uint64_t len, uint32_t side, uin
     }
     ok = 1;
 done:
-    DROP(up); DROP(small); DROP(plain); DROP(frame); DROP(file); DROP(wic);
+    DROP(up); DROP(fitted); DROP(plain); DROP(frame); DROP(file); DROP(wic);
     free(wide);
     return ok;
 }
