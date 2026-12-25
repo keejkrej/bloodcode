@@ -3,7 +3,7 @@
 namespace t3desktop.client
 
 @derive(Eq, Show)
-enum StartAsk { Folders, Repo, Clone { url: str, folder: str }, Create, Add(str), Files, Lines, Said }
+enum StartAsk { Folders, Repo, Clone { url: str, folder: str }, Track, EndClone, AgainClone, Create, Add(str), Files, Lines, Said }
 
 pub struct StartDesk {
     root: str = ""
@@ -14,6 +14,8 @@ pub struct StartDesk {
     said_at: u64 = 0
     /// The id of the project that is being added.
     id: str = ""
+    /// The server clones by itself and says how far it is.
+    tracks: bool = false
     seen: t3desktop.model.Starts = t3desktop.model.Starts {}
 }
 
@@ -40,15 +42,24 @@ fn Store.start_work(mut s: Store, move ask: StartAsk, tag: str, payload: str) ->
     [start_rpc(move ask, s.starts.work_at, tag, payload)]
 }
 
+/// The server makes the project at once and clones into it, whether we stay or not.
+fn Store.start_clone(mut s: Store, url: str, folder: str) -> Vec<Out> needs { std.sys.Clock } {
+    let title = last_folder(folder)
+    s.start_work(.Track, "projectClone.start", "{\"projectId\":${quoted(s.starts.id)},\"title\":${quoted(if title == "" || title == "~" { "project" } else { title })},\"createdAt\":${quoted(iso_now())},\"remoteUrl\":${quoted(url)},\"destinationPath\":${quoted(folder)}}")
+}
+
+fn clone_order(move ask: StartAsk, tag: str, id: str) -> Vec<Out> { [start_rpc(move ask, 0, tag, "{\"projectId\":${quoted(id)}}")] }
+
 fn Store.start_add(mut s: Store, folder: str) -> Vec<Out> {
     let id = s.starts.id.clone()
     s.starts.seen.work = .None
     s.start_work(.Add(id.clone()), "projects.mutate", "{\"type\":\"project.create\",\"commandId\":${quoted("add-$id")},\"projectId\":${quoted(id)},\"title\":${quoted(last_folder(folder))},\"workspaceRoot\":${quoted(folder)},\"createWorkspaceRootIfMissing\":true,\"defaultModelSelection\":null}")
 }
 
-fn Store.start_act(mut s: Store, act: t3desktop.model.StartAct, online: bool) -> Vec<Out> needs { std.sys.Random } {
+fn Store.start_act(mut s: Store, act: t3desktop.model.StartAct, online: bool) -> Vec<Out> needs { std.sys.Random, std.sys.Clock } {
     if act is .Forget {
-        let d = StartDesk { root: s.starts.root.clone(), n: s.starts.n + 1 }
+        let d = StartDesk { root: s.starts.root.clone(), n: s.starts.n + 1, tracks: s.starts.tracks }
+        d.seen.clones = s.starts.seen.clones.clone()
         s.starts = move d
         return []
     }
@@ -64,7 +75,9 @@ fn Store.start_act(mut s: Store, act: t3desktop.model.StartAct, online: bool) ->
             [start_rpc(.Folders, s.starts.folders_at, "filesystem.browse", "{\"partialPath\":${quoted(path)}}")]
         }
         .Find { host, name } => { s.starts.seen.repo = .None; s.start_work(.Repo, "sourceControl.lookupRepository", "{\"provider\":${quoted(host)},\"repository\":${quoted(name)}}") }
-        .Clone { url, folder } => s.start_work(.Clone { url: url.clone(), folder: folder.clone() }, "sourceControl.cloneRepository", "{\"remoteUrl\":${quoted(url)},\"destinationPath\":${quoted(folder)}}")
+        .EndClone(id) => clone_order(.EndClone, "projectClone.cancel", id)
+        .AgainClone(id) => clone_order(.AgainClone, "projectClone.retry", id)
+        .Clone { url, folder } => if s.starts.tracks { s.start_clone(url, folder) } else { s.start_work(.Clone { url: url.clone(), folder: folder.clone() }, "sourceControl.cloneRepository", "{\"remoteUrl\":${quoted(url)},\"destinationPath\":${quoted(folder)}}") }
         .Create(name) => s.start_work(.Create, "projects.createNew", "{\"name\":${quoted(name)}}")
         .Add(folder) => if s.starts.seen.work is .Doing { [] } else { s.start_add(folder) }
         .Files { cwd, query } => s.start_find(cwd, query, .Files, "projects.searchEntries", "{\"cwd\":${quoted(cwd)},\"query\":${quoted(query)},\"limit\":$FILES_FOUND}")
@@ -131,6 +144,43 @@ fn read_matches(value: str) -> Vec<t3desktop.model.SaidIn> fails { std.json.Bad 
     out
 }
 
+/// `Receiving objects · 45% · 1.20 MiB | 3.00 MiB/s`, as the original puts it.
+fn clone_said(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    let said = match text(c, "stage")? { "connecting" => "Connecting", "counting" => "Counting objects", "receiving" => "Receiving objects", "resolving" => "Resolving deltas", _ => "Checking out files" }
+    if c.opt_field("percent")? is .Some(n) { said = "$said · ${n.as_i64()?}%" }
+    let detail = if c.bool_or("stalled", false)? { "Stalled" } else { text(c, "detail")? }
+    if detail == "" { said } else { "$said · $detail" }
+}
+
+fn read_clone(raw: str) -> t3desktop.model.CloneJob fails { std.json.Bad } {
+    let c = std.json.Cursor.new(std.bytes.of_str(raw))
+    let folder = text(c, "destinationPath")?
+    let name = if c.opt_field("repository")? is .Some(r) { text(r, "nameWithOwner")? } else { "" }
+    let phase: t3desktop.model.ClonePhase = match text(c, "phase")? { "running" => .Running, "done" => .Done, "cancelled" => .Cancelled, _ => .Failed }
+    t3desktop.model.CloneJob { project_id: text(c, "projectId")?, name: if name == "" { last_folder(folder) } else { name }, folder, phase, said: if phase is .Running { clone_said(c)? } else { "" }, error: text(c, "error")?, started: text(c, "startedAt")? }
+}
+
+/// Each value is every clone of the machine, so the last one counts.
+fn read_clones(values: str) -> Vec<t3desktop.model.CloneJob> fails { std.json.Bad } {
+    let out: Vec<t3desktop.model.CloneJob> = []
+    let c = std.json.Cursor.new(std.bytes.of_str(values))
+    while c.next_elem()? is .Some(value) {
+        out = []
+        let list = value
+        while list.next_elem()? is .Some(raw) { out.push(read_clone(raw_text(raw)?)?) }
+    }
+    out
+}
+
+fn StartDesk.clones_came(mut d: StartDesk, values: str) {
+    let all = try { read_clones(values)? } catch { std.json.Bad { .. } => return }
+    d.tracks = true
+    d.seen.clones = all
+}
+
+/// The server does not know this, or we may not ask: then a clone is one long request.
+fn StartDesk.clones_ended(mut d: StartDesk) { d.tracks = false; d.seen.clones = [] }
+
 fn Store.start_came(mut s: Store, ask: StartAsk, n: u64, value: str) -> Vec<Out> {
     let good = true
     match ask {
@@ -172,6 +222,11 @@ fn Store.start_came(mut s: Store, ask: StartAsk, n: u64, value: str) -> Vec<Out>
             let cwd = try { text(c, "cwd")? } catch { std.json.Bad { .. } => "" }
             return s.start_add(if cwd == "" { folder } else { cwd })
         }
+        .Track => {
+            let id = try { text(c, "projectId")? } catch { std.json.Bad { .. } => "" }
+            good = id != ""
+            s.starts.seen.work = .Made { project_id: id, note: "" }
+        }
         .Create => {
             let (id, note) = try { (text(c, "projectId")?, text(c, "commitError")?) } catch { std.json.Bad { .. } => ("", "") }
             good = id != ""
@@ -189,14 +244,17 @@ fn Store.start_failed(mut s: Store, ask: StartAsk, n: u64, why: str) {
         .Folders => { if n == s.starts.folders_at { let f = s.starts.seen.folders.clone(); f.busy = false; f.list = []; f.error = why.clone(); f.missing = true; s.starts.seen.folders = f }; return }
         .Files | .Lines => { if n == s.starts.finds_at { s.starts.seen.finds.busy = false; s.starts.seen.finds.files = []; s.starts.seen.finds.lines = []; s.starts.seen.finds.error = why.clone() }; return }
         .Said => { if n == s.starts.said_at { s.starts.seen.said.busy = false; s.starts.seen.said.failed = true; if why.contains("Unknown request") { s.starts.seen.said.able = false; s.starts.seen.said.failed = false } }; return }
+        .EndClone => { s.error = .Some("Failed to cancel clone. $why"); return }
+        .AgainClone => { s.error = .Some("Failed to retry clone. $why"); return }
         _ => {}
     }
     if n != s.starts.work_at { return }
-    s.starts.seen.work = .Failed { title: match ask { .Repo => "Repository lookup failed", .Clone { .. } => "Clone failed", .Create => "Failed to create project", _ => "Failed to add project" }, why: why.clone() }
+    s.starts.seen.work = .Failed { title: match ask { .Repo => "Repository lookup failed", .Clone { .. } | .Track => "Clone failed", .Create => "Failed to create project", _ => "Failed to add project" }, why: why.clone() }
 }
 
 /// What was asked before the line dropped is not asked again: a clone may go on without us.
 fn StartDesk.disconnected(mut d: StartDesk) {
+    d.clones_ended()
     d.seen.folders.busy = false
     d.seen.finds.busy = false
     d.seen.said = t3desktop.model.Said {}

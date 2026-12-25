@@ -1,0 +1,422 @@
+/// Clones that make a project. The server adds the project at once and brings the repository in by
+/// itself, so a clone goes on when whoever asked is gone. Every client sees how far each one is, and
+/// can end it or try it again. Shapes are those of the original's contracts/projectClone.ts.
+namespace t3.pulls
+
+/// Clones that run at once. More wait for a place.
+const CLONERS: i64 = 8
+/// Git says nothing while a transfer waits for the network. After this long the last word is old.
+const STALL_MS: i64 = 20_000
+/// How long clients still hear of a clone that is done.
+const DONE_MS: i64 = 30_000
+/// How often to see whether a large file still grows.
+const LARGE_MS: i64 = 2_000
+
+/// The job of a thread of [[run_clones]], beside a client's own call.
+const RUN_CLONE: str = "clone!"
+
+enum Phase { Running, Done, Failed, Cancelled }
+
+fn Phase.word(x: Phase) -> str { match x { .Running => "running", .Done => "done", .Failed => "failed", .Cancelled => "cancelled" } }
+
+/// What git says of its progress.
+@derive(Eq, Show)
+struct Progress { stage: str, percent: Option<i64> = .None, detail: str = "" }
+
+struct Clone {
+    project: str, from: Source, below: str
+    phase: Phase = .Running, now: Progress = Progress { stage: "connecting" }
+    stalled: bool = false, error: str = "", started: str = "", ended: str = "", ended_at: i64 = 0, sequence: i64 = 0
+    /// Which try this is. A job for an older one is not done any more.
+    run: i64 = 0
+    /// A thread is at its folder.
+    busy: bool = false
+    /// Somebody wants it to end, or its project is deleted.
+    stop: bool = false, gone: bool = false
+    /// When git last said something, and what of its large files was there at the last look.
+    heard: i64 = 0, looked: i64 = 0, large: u64 = 0, filtered: Option<i64> = .None
+}
+
+/// `calls` are the clients that wait for a clone of their own, and whether they still do.
+struct Clones { list: Vec<Clone> = [], watchers: Vec<t3.core.Target> = [], calls: Vec<(t3.core.Target, bool)> = [], sequence: i64 = 0, runs: i64 = 0 }
+
+fn tracks_clone(tag: str) -> bool { tag is "projectClone.start" | "projectClone.cancel" | "projectClone.retry" }
+fn waits_for_git(tag: str) -> bool { tag == "sourceControl.cloneRepository" }
+
+// What git says.
+
+/// A line of git's progress. Anything else it says is about what goes wrong.
+fn progress_of(line: str) -> Option<Progress> {
+    let s = line.trim().clone()
+    let (stage, rest) = ("", "")
+    for (start, name) in [("remote: Enumerating objects", "counting"), ("remote: Counting objects", "counting"), ("remote: Compressing objects", "counting"), ("Receiving objects", "receiving"), ("Resolving deltas", "resolving"), ("Updating files", "checkout"), ("Checking out files", "checkout"), ("Filtering content", "checkout")] {
+        if s.starts_with("$start:") { stage = name.clone(); rest = s[start.len() + 1..s.len()].trim().clone() }
+    }
+    if stage == "" { return .None }
+    let plain = Progress { stage }
+    // `Receiving objects:  45% (9/20), 1.20 MiB | 3.00 MiB/s, done.`
+    let sign = std.text.find(rest, "% (") ?? return .Some(plain)
+    let percent = (try std.num.parse_i64(rest[0..sign])).ok() ?? return .Some(plain)
+    let close = std.text.find(rest, ")") ?? return .Some(plain)
+    let tail = rest[close + 1..rest.len()].trim().clone()
+    if tail.ends_with(", done.") { tail = tail[0..tail.len() - 7].clone() }
+    if tail != "" && !tail.starts_with(",") { return .Some(plain) }
+    let detail = if tail == "" { "" } else { tail[1..tail.len()].trim().clone() }
+    plain.percent = .Some(std.num.clamp(percent, 0, 100))
+    plain.detail = if detail == "done." { "" } else { t3.vcs.own(detail[0..detail.floor_char_boundary(200)]) }
+    .Some(plain)
+}
+
+/// The size of the files that Git LFS is still loading. Neither says anything while it does.
+fn large_files(folder: str) -> u64 needs { std.sys.Fs } {
+    let dir = t3.platform.join(folder, ".git/lfs/incomplete")
+    let all: u64 = 0
+    for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if (try std.sys.Fs.stat(t3.platform.join(dir, e.name))) is .Ok(st) { all += st.len } }
+    all
+}
+
+fn large_words(bytes: u64) -> str {
+    let (unit, name): (u64, str) = if bytes >= 1_073_741_824 { (1_073_741_824, "GiB") } else { (1_048_576, "MiB") }
+    "Downloading Git LFS objects: ${bytes / unit}.${bytes % unit * 10 / unit} $name in progress"
+}
+
+// Who hears of it.
+
+/// `ProjectCloneSnapshot`.
+fn Clone.json(c: Clone) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("projectId", c.project)
+    o.text("remoteUrl", bare_address(c.from.url))
+    o.text("destinationPath", c.from.folder)
+    o.raw("repository", if c.from.known is .Some(r) { r.json() } else { "null" })
+    o.text("phase", c.phase.word())
+    o.text("stage", c.now.stage)
+    o.raw("percent", if c.now.percent is .Some(n) { "$n" } else { "null" })
+    o.raw("detail", if c.now.detail == "" { "null" } else { t3.provider.js.q(c.now.detail) })
+    o.flag("stalled", c.stalled)
+    o.raw("error", if c.error == "" { "null" } else { t3.provider.js.q(c.error[0..c.error.floor_char_boundary(1000)]) })
+    o.text("startedAt", c.started)
+    o.raw("endedAt", if c.ended == "" { "null" } else { t3.provider.js.q(c.ended) })
+    o.int("sequence", c.sequence)
+    o.done()
+}
+
+/// One value of the stream: every clone there is.
+fn Clones.frame(c: Clones, to: t3.core.Target) -> t3.core.Frame {
+    let all: Vec<str> = []
+    for x in c.list { if !x.gone { all.push(x.json()) } }
+    t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${t3.provider.js.array(all)}]") }
+}
+
+fn Clones.tell(c: Clones, out: std.sync.Sink<t3.core.Frame>) { for w in c.watchers { let _ = out.send(c.frame(w)) } }
+
+fn Clones.moved(mut c: Clones, i: u64, out: std.sync.Sink<t3.core.Frame>) {
+    c.sequence += 1
+    c.list[i].sequence = c.sequence
+    c.tell(out)
+}
+
+fn Clones.of(c: Clones, project: str) -> Option<u64> { c.list.find_index({ x => x.project == project && !x.gone }) }
+
+/// The clone that is at its try `run`.
+fn Clones.at(c: Clones, project: str, run: i64) -> Option<u64> { c.list.find_index({ x => x.project == project && x.run == run }) }
+
+fn Pulls.join_clones(p: Pulls, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) {
+    p.clones.with_mutex({ mut c => let _ = out.send(c.frame(to)); c.watchers.push(to.clone()) })
+}
+
+fn is_left(t: t3.core.Target, to: t3.core.Target) -> bool { t.conn == to.conn && (to.request.is_empty() || t.request == to.request) }
+
+/// A client left or dropped a request. A clone that only it waits for ends with it.
+fn Pulls.leave_clones(p: Pulls, to: t3.core.Target) {
+    p.clones.with_mutex({ mut c =>
+        c.watchers.retain({ w => !is_left(w, to) })
+        for i in 0..c.calls.len() { if is_left(c.calls[i].0, to) { c.calls[i].1 = false } }
+    })
+}
+
+fn Pulls.expect_call(p: Pulls, to: t3.core.Target) { p.clones.with_mutex({ mut c => c.calls.push((to.clone(), true)) }) }
+fn Pulls.call_dropped(p: Pulls, to: Option<t3.core.Target>) -> bool {
+    let me = to.clone() ?? return p.gh.is_stopped()
+    p.gh.is_stopped() || !p.clones.with_mutex({ mut c => c.calls.any({ x => x.0 == me && x.1 }) })
+}
+fn Pulls.end_call(p: Pulls, to: t3.core.Target) { p.clones.with_mutex({ mut c => c.calls.retain({ x => x.0 != to }) }) }
+
+// What clients ask for.
+
+fn Pulls.clone_call(p: Pulls, tag: str, v: std.json.Value, work: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let project = t3.provider.js.text(v, "projectId")
+    match tag {
+        "projectClone.start" => p.start_clone(v, work, out)
+        "projectClone.cancel" => .Ok("{\"applied\":${p.cancel_clone(project, out)}}")
+        _ => match (try p.retry_clone(project, work, out)) { .Ok(yes) => .Ok("{\"applied\":$yes}"), .Err(e) => .Err(repository_error("discardClone", "unknown", e.why)) }
+    }
+}
+
+fn clone_job(project: str, run: i64) -> Job { Job { tag: RUN_CLONE, v: t3.provider.js.parse("{\"projectId\":${t3.provider.js.q(project)},\"run\":$run}") ?? .Null, to: .None } }
+
+const TAKEN: str = "A clone into this destination is already in progress."
+
+/// Adds the project and starts its clone. The answer does not wait for git.
+fn Pulls.start_clone(p: Pulls, v: std.json.Value, work: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) -> Result<str, str> needs { std.sys.Process, std.sys.Fs, std.sys.Clock, sqlite.Raw } {
+    let provider = t3.provider.js.word(v, "provider") ?? "unknown"
+    let from = match (try p.clone_source(v)) { .Ok(s) => s, .Err(e) => return .Err(repository_error("cloneRepository", provider, e.why)) }
+    let project = t3.provider.js.text(v, "projectId")
+    let fresh = Clone { project: project.clone(), from: from.clone(), below: t3.provider.js.text(v, "subdirectory"), started: t3.provider.iso_now(), heard: now_ms() }
+    // It is there before its project, so that nobody works in a folder that is still empty.
+    let run = p.clones.with_mutex({ mut c => c.claim(fresh) }) ?? return .Err(repository_error("cloneRepository", provider, TAKEN))
+    match p.add_cloned(project, t3.provider.js.text(v, "title"), from.folder) {
+        .Ok(id) => {
+            let free = p.clones.with_mutex({ mut c =>
+                let i = c.at(project, run) ?? return false
+                if id != project && c.of(id) is .Some(_) { let _ = try c.list.remove(i); return false }
+                c.list[i].project = id.clone()
+                c.moved(i, out)
+                true
+            })
+            if !free { return .Err(repository_error("cloneRepository", provider, TAKEN)) }
+            let _ = work.send(clone_job(id, run))
+            let o = t3.provider.js.Obj.new()
+            o.text("projectId", id)
+            from.json(mut o)
+            .Ok(o.done())
+        }
+        .Err(e) => {
+            p.clones.with_mutex({ mut c => c.list.retain({ x => x.project != project || x.run != run }) })
+            .Err(e)
+        }
+    }
+}
+
+/// Takes the project and the folder for a clone. A clone that failed left nothing behind, so a new
+/// one may have its place.
+fn Clones.claim(mut c: Clones, fresh: Clone) -> Option<i64> {
+    for x in c.list { if (x.phase is .Running || x.busy) && (x.project == fresh.project || t3.platform.is_same_path(x.from.folder, fresh.from.folder)) { return .None } }
+    c.list.retain({ x => x.project != fresh.project && !t3.platform.is_same_path(x.from.folder, fresh.from.folder) })
+    c.runs += 1
+    c.sequence += 1
+    c.list.push(Clone { run: c.runs, sequence: c.sequence, ..fresh.clone() })
+    .Some(c.runs)
+}
+
+/// Adds the project of a clone, or gives the one that has the empty folder already: a server that
+/// was started again knows no clones.
+fn Pulls.add_cloned(p: Pulls, id: str, title: str, folder: str) -> Result<str, str> needs { sqlite.Raw } {
+    let failed = dispatch_error("Failed to create clone project.")
+    let .Some(door) = p.door else { return .Err(failed) }
+    let o = t3.provider.js.Obj.new()
+    o.text("type", "project.create")
+    o.text("commandId", "project-clone-create:$id")
+    o.text("projectId", id)
+    o.text("title", title)
+    o.text("workspaceRoot", folder)
+    o.flag("createWorkspaceRootIfMissing", true)
+    match door.ask("projects.mutate", o.done()) {
+        .Value(_) => return .Ok(id.clone())
+        .Fail(e) => if t3.provider.js.text(t3.provider.js.sub(t3.provider.js.parse(e) ?? .Null, "cause"), "name") != "ProjectConflictError" { return .Err(failed) }
+        _ => return .Err(failed)
+    }
+    let db = (try sqlite.Db.open(p.db, .ReadOnly)).ok() ?? return .Err(failed)
+    let all = projects_in(db)
+    sqlite.Db.close(move db)
+    for x in all { if t3.platform.is_same_path(x.root, folder) { return .Ok(x.id.clone()) } }
+    .Err(failed)
+}
+
+/// Ends a clone and removes what is there of it. Says so when that is done. False when none runs.
+fn Pulls.cancel_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Clock } {
+    let (now, iso) = (now_ms(), t3.provider.iso_now())
+    let run = p.clones.with_mutex({ mut c =>
+        let i = c.of(project) ?? return Option<i64>.None
+        if !(c.list[i].phase is .Running) { return Option<i64>.None }
+        c.list[i].stop = true
+        // Nobody has begun it yet.
+        if !c.list[i].busy { c.finish(i, .Cancelled, "", now, iso, out) }
+        .Some(c.list[i].run)
+    }) ?? return false
+    while !p.gh.is_stopped() {
+        if !p.clones.with_mutex({ mut c => match c.at(project, run) { .Some(i) => c.list[i].phase is .Running, .None => false } }) { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 50_000_000 })
+    }
+    true
+}
+
+fn Pulls.retry_clone(p: Pulls, project: str, work: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { NoStart } {
+    let found = p.clones.with_mutex({ mut c =>
+        let i = c.of(project) ?? return Option<(i64, str)>.None
+        if c.list[i].busy || !(c.list[i].phase is .Failed || c.list[i].phase is .Cancelled) { return Option<(i64, str)>.None }
+        c.list[i].busy = true
+        .Some((c.list[i].run, c.list[i].from.folder.clone()))
+    })
+    let (run, folder) = found ?? return false
+    let clean = discard_clone(folder)
+    let (now, iso) = (now_ms(), t3.provider.iso_now())
+    let next = p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return 0i64
+        c.list[i].busy = false
+        if !clean || c.list[i].gone { return 0i64 }
+        c.runs += 1
+        let was = c.list[i].clone()
+        c.list[i] = Clone { project: was.project, from: was.from, below: was.below, started: iso, heard: now, run: c.runs }
+        c.moved(i, out)
+        c.runs
+    })
+    if !clean { fail NoStart { why: "The partial clone could not be removed." } }
+    if next > 0 { let _ = work.send(clone_job(project, next)) }
+    next > 0
+}
+
+/// Why no thread may start in a project now: its folder is still empty.
+pub fn Pulls.refuses_thread(p: Pulls, tag: str, payload: str) -> Option<str> {
+    if p.clones.with_mutex({ mut c => c.list.is_empty() }) { return .None }
+    let v = t3.provider.js.parse(payload) ?? return .None
+    let launch = tag == "orchestration.launchThread"
+    if !launch && t3.provider.js.text(v, "type") != "thread.create" { return .None }
+    let project = t3.provider.js.text(v, "projectId")
+    let phase = p.clones.with_mutex({ mut c => match c.of(project) { .Some(i) => c.list[i].phase.clone(), .None => Phase.Done } })
+    let why = match phase { .Done => return .None, .Running => "The repository is still being cloned.", _ => "The repository was not cloned. Retry the clone first." }
+    if !launch { return .Some(dispatch_error(why)) }
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "OrchestrationV2ThreadLaunchError")
+    o.raw("commandId", t3.provider.js.raw(v, "commandId", "null"))
+    o.text("projectId", project)
+    o.text("message", why)
+    o.raw("cause", dispatch_error(why))
+    .Some(o.done())
+}
+
+// The work.
+
+/// Does one clone after the other until `work` closes. Several of these run side by side.
+fn run_clones(p: Pulls, work: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+    loop {
+        let job = (try work.recv()).ok() ?? return
+        if p.gh.is_stopped() { continue }
+        if job.tag == RUN_CLONE { p.run_clone(t3.provider.js.text(job.v, "projectId"), t3.provider.js.int(job.v, "run") ?? 0, out); continue }
+        let to = job.to.clone() ?? continue
+        if !p.call_dropped(job.to) {
+            let answer = p.start_call(job.tag, job.v, job.to)
+            if !p.call_dropped(job.to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: match answer { .Ok(json) => wire.rpc.success(to.request, json), .Err(e) => wire.rpc.failure(to.request, e) } }) }
+        }
+        p.end_call(to)
+    }
+}
+
+fn Pulls.run_clone(p: Pulls, project: str, run: i64, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let taken = p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return Option<Clone>.None
+        if !(c.list[i].phase is .Running) || c.list[i].stop { return Option<Clone>.None }
+        c.list[i].busy = true
+        .Some(c.list[i].clone())
+    })
+    let clone = taken ?? return
+    let folder = clone.from.folder.clone()
+    let done = try clone_into(p.git, clone.from, 0, || p.clone_idles(project, run, folder, out), |line| p.clone_said(project, run, line, out))
+    if done is .Ok(_) { p.settle_clone(clone) }
+    // Git tidies up after itself, but not when it was stopped.
+    else if done is .Err(e) && e.cut { let _ = discard_clone(folder) }
+    let (now, iso) = (now_ms(), t3.provider.iso_now())
+    p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return
+        c.list[i].busy = false
+        let stopped = c.list[i].stop
+        match done {
+            // Whoever wanted it to end too late keeps the checkout.
+            .Ok(_) => c.finish(i, .Done, "", now, iso, out)
+            .Err(e) => c.finish(i, if stopped { .Cancelled } else { .Failed }, if stopped { "" } else { e.why.clone() }, now, iso, out)
+        }
+    })
+}
+
+fn Clones.finish(mut c: Clones, i: u64, move phase: Phase, error: str, now: i64, iso: str, out: std.sync.Sink<t3.core.Frame>) {
+    if phase is .Done { c.list[i].now.percent = .Some(100) }
+    c.list[i].phase = move phase
+    c.list[i].error = error.clone()
+    c.list[i].stalled = false
+    c.list[i].ended = iso.clone()
+    c.list[i].ended_at = now
+    c.moved(i, out)
+}
+
+/// The project now has files: it opens at its folder below the repository's, and who shows its git
+/// state looks again.
+fn Pulls.settle_clone(p: Pulls, c: Clone) needs { std.sys.Fs } {
+    let below = t3.platform.normalize(t3.platform.join(c.from.folder, c.below))
+    let root = if c.below != "" && t3.platform.lies_in(below, c.from.folder) && t3.vcs.is_dir(below) { below } else { c.from.folder.clone() }
+    if p.door is .Some(door) {
+        let o = t3.provider.js.Obj.new()
+        o.text("type", "project.update")
+        o.text("commandId", "project-clone-done:${c.project}:${c.run}:${c.started}")
+        o.text("projectId", c.project)
+        o.text("workspaceRoot", root)
+        let _ = door.ask("projects.mutate", o.done())
+    }
+    if p.repos is .Some(r) { r.changed(root) }
+}
+
+fn Pulls.clone_said(p: Pulls, project: str, run: i64, line: str, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Clock } {
+    let said = progress_of(line) ?? return
+    let now = now_ms()
+    p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return
+        c.list[i].heard = now
+        if line.trim().starts_with("Filtering content") { c.list[i].filtered = said.percent }
+        if c.list[i].now == said && !c.list[i].stalled { return }
+        c.list[i].now = said.clone()
+        c.list[i].stalled = false
+        c.moved(i, out)
+    })
+}
+
+/// Called again and again while git runs: notes that nothing is heard of it, and says whether it is
+/// to stop.
+fn Pulls.clone_idles(p: Pulls, project: str, run: i64, folder: str, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if p.gh.is_stopped() { return true }
+    let now = now_ms()
+    let look = p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return false
+        if now - c.list[i].looked < LARGE_MS { return false }
+        c.list[i].looked = now
+        true
+    })
+    let large: u64 = if look { large_files(folder) } else { 0 }
+    p.clones.with_mutex({ mut c =>
+        let i = c.at(project, run) ?? return true
+        if look && large > 0 && large != c.list[i].large {
+            c.list[i].now = Progress { stage: "checkout", percent: c.list[i].filtered, detail: large_words(large) }
+            c.list[i].heard = now
+            c.list[i].stalled = false
+            c.moved(i, out)
+        }
+        if look { c.list[i].large = large }
+        if !c.list[i].stalled && now - c.list[i].heard >= STALL_MS { c.list[i].stalled = true; c.moved(i, out) }
+        c.list[i].stop
+    })
+}
+
+/// The project of a clone was deleted, so the clone ends too.
+fn Pulls.drop_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>) {
+    p.clones.with_mutex({ mut c =>
+        let i = c.of(project) ?? return
+        c.list[i].gone = true
+        c.list[i].stop = true
+        c.tell(out)
+    })
+}
+
+/// Forgets clones that are long done, and those of deleted projects with what is left of them. A
+/// finished checkout is the user's.
+fn Pulls.forget_clones(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let left = p.clones.with_mutex({ mut c =>
+        let had = c.list.len()
+        c.list.retain({ x => x.busy || !(x.phase is .Done) || !x.gone && now - x.ended_at < DONE_MS })
+        if c.list.len() != had { c.tell(out) }
+        let i = c.list.find_index({ x => x.gone && !x.busy }) ?? return Option<(str, i64, str)>.None
+        c.list[i].busy = true
+        .Some((c.list[i].project.clone(), c.list[i].run, c.list[i].from.folder.clone()))
+    })
+    let (project, run, folder) = left ?? return
+    let _ = discard_clone(folder)
+    p.clones.with_mutex({ mut c => c.list.retain({ x => x.project != project || x.run != run }) })
+}

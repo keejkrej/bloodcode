@@ -101,7 +101,7 @@ be opened without signing in. The account connects other machines and lists thos
   filters and saved views (kept in our preferences); `usage*.blood` is the usage window, with the limits of every account side
   by side and the history that the servers count. `hiddenNavigationEntries` hides the links.
 - The command palette: `palette.blood` (state and keys), `palette_pages.blood` (projects, appearance, themes, files, text in
-  files, new projects and clones), `palette_search.blood` and `palette_view.blood`.
+  files, new projects and clones), `palette_search.blood` and `palette_view.blood`. `clones.blood` tells of clones that run or ended.
 - The sidebar: `side_scope.blood` filters by projects and machines, `side_picks.blood` has the selection of several threads with
   its menu and the recent searches, `side_found.blood` shows messages that match a search.
 - `demo.blood` holds invented data for renders, tests and `--self-test` (through `client.Fake`).
@@ -273,7 +273,7 @@ be opened without signing in. The account connects other machines and lists thos
   issue to an existing thread, reactions, artifacts, stacks and guides on the page.
 - Usage: own prices for models, using a reset credit (the number shows), and external sources of quotas.
 - Workflows: the original has the page behind a lab switch; our server has nothing to fill it.
-- Palette: the file's own icon, a rank by use, sharing with a guest, port forwards. A clone shows no progress.
+- Palette: the file's own icon, a rank by use, sharing with a guest, port forwards.
 - Sidebar: a project on several machines is listed once for each; only the first word found in a message is marked.
 - Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
 - Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions

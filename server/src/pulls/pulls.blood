@@ -16,6 +16,7 @@ pub struct Pulls {
     heads: std.sync.Shared<std.sync.Mutex<Heads>>
     wishes: std.sync.Shared<std.sync.Mutex<Wishes>>
     guides: std.sync.Shared<std.sync.Mutex<Guides>>
+    clones: std.sync.Shared<std.sync.Mutex<Clones>>
     jobs: std.sync.Sink<Job>
     repos: Option<t3.vcs.Repos>
     door: Option<t3.orch.Orchestration>
@@ -37,18 +38,18 @@ pub fn Pulls.new(home: str, around: t3.provider.Surroundings, db: str, jobs: std
         gh: Gh.new(home, around), git: t3.vcs.new_git(home, around), db: db.clone(), jobs: jobs.sink(), repos: move repos, door: move door
         shelf: std.sync.Shared.new_mutex(Shelf {}), atlas: std.sync.Shared.new_mutex(Atlas {}), crowd: std.sync.Shared.new_mutex(crowd)
         heads: std.sync.Shared.new_mutex(Heads {}), wishes: std.sync.Shared.new_mutex(Wishes {})
-        guides: std.sync.Shared.new_mutex(Guides {})
+        guides: std.sync.Shared.new_mutex(Guides {}), clones: std.sync.Shared.new_mutex(Clones {})
     }
 }
 
 pub fn Pulls.share(p: Pulls) -> Pulls {
     let door: Option<t3.orch.Orchestration> = if p.door is .Some(d) { .Some(d.share()) } else { .None }
     let repos: Option<t3.vcs.Repos> = if p.repos is .Some(r) { .Some(r.share()) } else { .None }
-    Pulls { door: move door, repos: move repos, gh: p.gh.share(), git: p.git.clone(), db: p.db.clone(), shelf: p.shelf.share(), atlas: p.atlas.share(), crowd: p.crowd.share(), heads: p.heads.share(), wishes: p.wishes.share(), guides: p.guides.share(), jobs: p.jobs.share() }
+    Pulls { door: move door, repos: move repos, gh: p.gh.share(), git: p.git.clone(), db: p.db.clone(), shelf: p.shelf.share(), atlas: p.atlas.share(), crowd: p.crowd.share(), heads: p.heads.share(), wishes: p.wishes.share(), guides: p.guides.share(), clones: p.clones.share(), jobs: p.jobs.share() }
 }
 
 pub fn Pulls.release(move p: Pulls) {
-    let Pulls { gh, shelf, atlas, crowd, heads, wishes, guides, jobs, repos, door, .. } = move p
+    let Pulls { gh, shelf, atlas, crowd, heads, wishes, guides, clones, jobs, repos, door, .. } = move p
     match move door { .Some(d) => t3.orch.Orchestration.release(move d), .None => {} }
     match move repos { .Some(r) => t3.vcs.Repos.release(move r), .None => {} }
     gh.release()
@@ -58,6 +59,7 @@ pub fn Pulls.release(move p: Pulls) {
     heads.release_mutex()
     wishes.release_mutex()
     guides.release_mutex()
+    clones.release_mutex()
     jobs.release()
 }
 
@@ -540,6 +542,7 @@ fn Pulls.is_news(p: Pulls, place: Place, number: i64, what: str) -> bool needs {
 pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply {
     if tag == t3.core.CANCEL {
         p.leave(to)
+        p.leave_clones(to)
         if to.request.is_empty() { p.wishes.with_mutex({ mut w => w.conns.retain({ c => c != to.conn }) }) }
         return .Unknown
     }
@@ -548,10 +551,12 @@ pub fn Pulls.handle(p: Pulls, tag: str, payload: str, to: t3.core.Target, out: s
         if p.jobs.send(Job { tag: tag.clone(), v: .Null, to: .Some(to.clone()) }) is .Err(_) { return .Defect("The server is stopping.") }
         return .Streaming
     }
+    if tag == "subscribeProjectClones" { p.join_clones(to, out); return .Streaming }
     if !tag.starts_with("pullRequests.") && !tag.starts_with("issues.") && !starts_project(tag) { return .Unknown }
     let v = t3.provider.js.parse(payload) ?? .Null
     if starts_project(tag) {
         if wrong_start(tag, v) is .Some(why) { return .Defect(why) }
+        if waits_for_git(tag) { p.expect_call(to) }
         if p.jobs.send(Job { tag: tag.clone(), v, to: .Some(to.clone()) }) is .Err(_) { return .Fail(start_stopped(tag)) }
         return .Streaming
     }
@@ -597,9 +602,13 @@ const REFRESHERS: i64 = 2
 /// Answers clients until `jobs` closes, and keeps threads and projects up to date with GitHub.
 pub fn run_pulls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>)
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw, std.tasks.Tasks } {
+    let clones: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer clones.release()
     scope {
+        let cloners = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for _ in 0..CLONERS { cloners.push_linear(fork { run_clones(p, clones, out) }) }
         let readers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
-        for _ in 0..READERS { readers.push_linear(fork { answer_calls(p, jobs, out) }) }
+        for _ in 0..READERS { readers.push_linear(fork { answer_calls(p, jobs, clones, out) }) }
         for _ in 0..REFRESHERS { readers.push_linear(fork { refresh_answers(p, out) }) }
         if p.door is .Some(d) {
             let watcher = fork { p.watch(d) }
@@ -607,6 +616,8 @@ pub fn run_pulls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.co
             watcher.join_ok()
         }
         for t in move readers { t.join_ok() }
+        clones.close()
+        for t in move cloners { t.join_ok() }
     }
 }
 
@@ -617,11 +628,13 @@ fn refresh_answers(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.
     }
 }
 
-fn answer_calls(p: Pulls, jobs: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
+/// What waits for git to clone goes on to `clones`, so that nobody else waits for it.
+fn answer_calls(p: Pulls, jobs: std.sync.Channel<Job>, clones: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, sqlite.Raw } {
     loop {
         let job = (try jobs.recv()).ok() ?? return
         if p.gh.is_stopped() { continue }
-        let answer = if job.tag == DISCOVER { Result<str, str>.Ok(p.discover()) } else if starts_project(job.tag) { p.start_call(job.tag, job.v) } else if job.tag.starts_with("issues.") { p.issue_call(job.tag, job.v) } else { p.call(job.tag, job.v, out) }
+        if waits_for_git(job.tag) { let _ = clones.send(move job); continue }
+        let answer = if tracks_clone(job.tag) { p.clone_call(job.tag, job.v, clones, out) } else if job.tag == DISCOVER { Result<str, str>.Ok(p.discover()) } else if starts_project(job.tag) { p.start_call(job.tag, job.v, .None) } else if job.tag.starts_with("issues.") { p.issue_call(job.tag, job.v) } else { p.call(job.tag, job.v, out) }
         let to = job.to.clone() ?? continue
         let _ = out.send(t3.core.Frame { to: to.clone(), text: match answer { .Ok(json) => wire.rpc.success(to.request, json), .Err(e) => wire.rpc.failure(to.request, e) } })
     }

@@ -208,7 +208,7 @@ Each of these is refused with a message or an error, except where noted.
 
 - `server/src/rpc/areas.blood` offers RPC calls to each area's `handle`, and `server/src/http/areas.blood` does the same for `/api/…`.
 - A handler that streams also gets the tag `t3.core.CANCEL` when a client drops a request or leaves.
-- After load the client still asks for `subscribeProjectClones`, `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
+- After load the client still asks for `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
 - `t3-relay` runs beside the server and relies on: `pid`, `port` and `serverVersion` in
   `userdata/server-runtime.json`; `credential` in what `t3 auth pairing create --json --ttl 5m
   --label X --base-dir DIR` prints; and requests that arrive from 127.0.0.1 with the public name as

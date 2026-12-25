@@ -1,0 +1,137 @@
+/// Clones with a git that waits: `ssh` is a script here that goes on once a file is there.
+namespace t3.pulls
+
+test "git's progress is read" {
+    assert progress_of("Receiving objects:  45% (9/20), 1.20 MiB | 3.00 MiB/s") == .Some(Progress { stage: "receiving", percent: .Some(45), detail: "1.20 MiB | 3.00 MiB/s" })
+    assert progress_of("remote: Counting objects: 100% (20/20), done.") == .Some(Progress { stage: "counting", percent: .Some(100) })
+    assert progress_of("remote: Enumerating objects: 20, done.") == .Some(Progress { stage: "counting" })
+    assert progress_of("Updating files:   3% (1/30)") == .Some(Progress { stage: "checkout", percent: .Some(3) })
+    assert progress_of("fatal: early EOF") == .None && progress_of("Cloning into 'x'...") == .None
+    assert large_words(1_572_864) == "Downloading Git LFS objects: 1.5 MiB in progress"
+}
+
+/// A folder with a repository `one`, and surroundings whose ssh reaches it, once `gate` is there.
+fn slow_ssh(home: str) -> t3.provider.Surroundings needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let script = t3.platform.join(home, "slow-ssh")
+    let _ = try std.sys.Fs.write_atomic(script, std.bytes.of_str("#!/bin/sh\necho \"$$SSH_ASKPASS $$SSH_ASKPASS_REQUIRE\" > '$home/asked'\nwhile [ ! -e '$home/gate' ]; do sleep 0.05; done\nexec git-upload-pack '$home/one'\n"))
+    let vars: Vec<(str, str)> = [("HOME", home.clone()), ("GIT_AUTHOR_NAME", "A"), ("GIT_AUTHOR_EMAIL", "a@example.invalid"), ("GIT_COMMITTER_NAME", "A"), ("GIT_COMMITTER_EMAIL", "a@example.invalid")]
+    let around = t3.provider.Surroundings { vars, path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin", user_home: home.clone() }
+    let g = t3.vcs.new_git(home, around)
+    let one = t3.platform.join(home, "one")
+    let _ = try std.sys.Fs.make_dir_all(one)
+    let _ = try scaffold(g, one, "One")
+    // The way many set it for one key or one agent: in their own settings.
+    let _ = g.run(t3.vcs.Ask { op: "test", cwd: home.clone(), args: ["config", "--global", "core.sshCommand", "sh $script"] })
+    around
+}
+
+fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..400 {
+        if (try std.sys.Fs.exists(path)) is .Ok(true) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    false
+}
+
+/// What is in a file, or in a folder. Empty when it is not there.
+fn words_in(path: str) -> str needs { std.sys.Fs } { (try std.sys.Fs.read_text(path)).ok() ?? "" }
+fn is_empty_folder(path: str) -> bool needs { std.sys.Fs } { match (try std.sys.Fs.list(path)) { .Ok(all) => all.is_empty(), .Err(_) => false } }
+
+/// Waits until the clone of `project` is as `word` says.
+fn reaches(p: Pulls, project: str, word: str) -> bool needs { std.sys.Clock } {
+    for _ in 0..400 {
+        if p.clones.with_mutex({ mut c => match c.of(project) { .Some(i) => c.list[i].json().contains(word), .None => false } }) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    false
+}
+
+fn from_ssh(home: str, name: str) -> Clone { Clone { project: name.clone(), below: "", from: Source { url: "git@example.invalid:one", folder: t3.platform.join(home, name), other: .None, known: .None } } }
+
+test "clones go on by themselves, side by side, and are ended and tried again one by one" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let work: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer work.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let p = Pulls.new(home, around, "", jobs, .None, .None)
+        defer p.release()
+        scope {
+            let one = fork { run_clones(p, work, out) }
+            let two = fork { run_clones(p, work, out) }
+            assert p.handle("subscribeProjectClones", "{}", t3.core.Target { conn: 7, request: "see" }, out) is .Streaming
+            assert frames.recv_timeout(20_000_000_000) is .Ok(f) && f.to.request == "see" && f.text.contains("[[]]")
+            for name in ["a", "b"] {
+                let run = p.clones.with_mutex({ mut c => c.claim(from_ssh(home, name)) }) ?? 0
+                assert run > 0
+                let _ = work.send(clone_job(name, run))
+            }
+            // Every client that watches hears of each step, whoever asked.
+            assert frames.recv_timeout(20_000_000_000) is .Ok(next) && next.to.request == "see" && next.text.contains("\"projectId\":\"a\"")
+            // The folder and the project are taken.
+            assert p.clones.with_mutex({ mut c => c.claim(from_ssh(home, "a")) }) is .None
+            assert reaches(p, "a", "\"phase\":\"running\"") && reaches(p, "b", "\"phase\":\"running\"")
+            assert appears(t3.platform.join(home, "asked"))
+            // The user's own ssh command runs, and has nobody to ask.
+            assert words_in(t3.platform.join(home, "asked")).trim() == "false force"
+            // Nothing may start in a folder that is still empty.
+            assert p.refuses_thread("orchestration.launchThread", "{\"commandId\":\"c\",\"projectId\":\"a\"}") is .Some(why) && why.contains("still being cloned")
+            assert p.refuses_thread("orchestration.dispatchCommand", "{\"type\":\"thread.create\",\"projectId\":\"other\"}") is .None
+            assert p.cancel_clone("a", out) && reaches(p, "a", "\"phase\":\"cancelled\"") && !p.cancel_clone("a", out)
+            assert is_empty_folder(t3.platform.join(home, "a")) && reaches(p, "b", "\"phase\":\"running\"")
+            assert (try std.sys.Fs.write_atomic(t3.platform.join(home, "gate"), [])) is .Ok(_)
+            assert reaches(p, "b", "\"phase\":\"done\"") && words_in(t3.platform.join(home, "b/README.md")) != ""
+            assert p.refuses_thread("orchestration.dispatchCommand", "{\"type\":\"thread.create\",\"projectId\":\"b\"}") is .None
+            assert (try p.retry_clone("a", work, out)) is .Ok(true)
+            assert reaches(p, "a", "\"phase\":\"done\"") && words_in(t3.platform.join(home, "a/README.md")) != ""
+            // The checkout of a deleted project is the user's.
+            p.drop_clone("a", out)
+            p.forget_clones(out)
+            assert p.clones.with_mutex({ mut c => c.of("a") is .None && c.list.len() == 1 }) && words_in(t3.platform.join(home, "a/README.md")) != ""
+            work.close()
+            one.join_ok()
+            two.join_ok()
+        }
+    }
+}
+
+test "a clone that a client waits for ends with it, and holds up nobody else" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let home = dir.path().clone()
+        let around = slow_ssh(home)
+        let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+        defer jobs.release()
+        let frames: std.sync.Channel<t3.core.Frame> = std.sync.Channel.unbounded()
+        defer frames.release()
+        let out = frames.sink()
+        defer out.release()
+        let p = Pulls.new(home, around, "", jobs, .None, .None)
+        defer p.release()
+        scope {
+            let pulling = fork { run_pulls(p, jobs, out) }
+            // More than there are threads for everything else.
+            for i in 0..12 { assert p.handle("sourceControl.cloneRepository", "{\"remoteUrl\":\"git@example.invalid:one\",\"destinationPath\":${t3.provider.js.q(t3.platform.join(home, "c$i"))}}", t3.core.Target { conn: 1, request: "$i" }, out) is .Streaming }
+            assert p.handle("sourceControl.lookupRepository", "{\"provider\":\"unknown\",\"repository\":\"x/y\"}", t3.core.Target { conn: 2, request: "look" }, out) is .Streaming
+            assert frames.recv_timeout(20_000_000_000) is .Ok(f) && f.to.request == "look"
+            assert appears(t3.platform.join(home, "asked"))
+            let _ = p.handle(t3.core.CANCEL, "", t3.core.Target { conn: 1, request: "" }, out)
+            for _ in 0..400 { if p.clones.with_mutex({ mut c => c.calls.is_empty() }) { break }; std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 }) }
+            assert p.clones.with_mutex({ mut c => c.calls.is_empty() }) && (try std.sys.Fs.exists(t3.platform.join(home, "c0"))) is .Ok(false)
+            p.stop()
+            jobs.close()
+            pulling.join_ok()
+        }
+    }
+}
