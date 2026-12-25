@@ -205,7 +205,10 @@ Developer Mode on, or to an administrator. Nothing is copied or kept in step, so
   says what to do: turn on Developer Mode in the Windows settings, or leave the shadow home path empty and give the account a
   `CODEX_HOME` path of its own, which shares nothing.
 - A home that is linked already goes on when Developer Mode is turned off, until there is a new file to link.
-- Junctions need both homes on local NTFS drives. Elsewhere the card says so.
+- Junctions need both homes on local NTFS drives. Elsewhere the card says so, and for a path of the network, or a drive letter that
+  stands for one, before anything is made.
+- A junction gets its name only when it leads somewhere. If the server is ended just before that, a link such as
+  `skills.bloodcode-new-4711-1` is left. It does no harm, no later check minds it, and it may be removed by hand.
 
 On every system Bloodcode only makes what is not there yet. It never removes, renames, replaces or writes anything that exists in
 either home. It looks at both homes first, and refuses the account before it makes anything when
@@ -215,11 +218,14 @@ either home. It looks at both homes first, and refuses the account before it mak
 - the account's home has a file or a folder where a link to the shared home belongs, or any link that leads elsewhere, also
   under a name that the shared home does not have. The card names all of them and where the links lead. Use an empty folder for
   the account, or move them away by hand. The same goes for links to another home after the shared home of an account was
-  changed, and for files that a program saved in place of a link.
+  changed, and for files that a program saved in place of a link. Links named `log`, `memories` and `tmp` are the account's own
+  affair, for those are never shared.
+- something new in the shared home is a link that leads to nothing at the moment, as to a drive that is not connected. Windows has
+  different links for files and folders, and nobody can tell then which one is needed.
 - `auth.json`, a list of models or a database in the account's home is a link.
 
-Then it makes the missing links, and those folders that both homes need and the shared one lacks, empty. A link whose shared file was
-deleted stays. Removing a link, or the whole home of the account, leaves alone what the links lead to.
+Then it makes those folders that both homes need and the shared one lacks, empty, and after them the missing links. A link whose
+shared file was deleted stays. Removing a link, or the whole home of the account, leaves alone what the links lead to.
 
 Codex makes some entries by itself in whichever home it runs: `.tmp`, `.sandbox_migration`, `installation_id`, its lock files and
 `session_index.jsonl`, the names of threads. If the shared home has them first they are linked, and if the account made its own
