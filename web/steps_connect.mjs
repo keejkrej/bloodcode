@@ -70,7 +70,7 @@ export default async (t) => {
   await press("Close settings", "button")
 
   await palette("New thread on Two"); await t.pickFolder(more.dir); await sleep(1200)
-  await palette("New thread on Two"); await sleep(300); await reads(/ · Two/)
+  await palette("New thread on Two"); await sleep(300); await reads(/ Two +Current checkout/)
   await press("Message"); await type("WRITE where.txt two"); await key("Enter")
   say(await reads(/Worked for/, 15000), "a thread is worked on there")
   await more.drop()

@@ -9,7 +9,7 @@ export default async (t) => {
   const writes = () => requests().filter((r) => r.writes)
   let before = 0
   // The palette waits for the server to tell about them; the bar itself has no button for it.
-  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); const open = (await seen(/^Hide linked items/, "button")).length > 0; if (!open && (await seen(/^Show linked items/, "button")).length) { await key("Enter"); return await sleep(300) } await key("Escape"); if (open) return await sleep(300); await sleep(500) } }
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("linked items"); await sleep(250); const open = (await seen(/^Hide linked items/, "button")).length > 0; if (!open && (await seen(/^Show linked items/, "button")).length) { await press(/^Show linked items/, "button"); return await sleep(300) } await key("Escape"); if (open) return await sleep(300); await sleep(500) } }
   /** Exactly one more write, called `name`, about number 5. */
   const wrote = async (name, fits, what) => {
     for (let i = 0; i < 100 && writes().length === before; i++) await sleep(100)
@@ -48,7 +48,8 @@ export default async (t) => {
   await shot("comment")
 
   // A text that was begun outlives the panel and the page.
-  const open = async () => { await pulls(); await press(/^Teach it five, #5/); await wait(/#5( with 1 remark)?$/, { role: "button", ms: 20000 }) }
+  // The panel comes back as it was left: on this pull request, or on another tab beside the list.
+  const open = async () => { await pulls(); if (await wait(/^Teach it five, #5/, { ms: 1500 })) await press(/^Teach it five, #5/); await wait(/#5( with 1 remark)?$/, { role: "button", ms: 20000 }) }
   await press(box); await type("Half a thought"); await sleep(600)
   await press("Close pull requests", "button")
   say(!/Half +a/.test(await t.words()), "closing the panel puts a begun comment away")
@@ -93,6 +94,8 @@ export default async (t) => {
   change((s) => { s.subjects.T_1 = { __typename: "PullRequestReviewThread", threadPullRequest: { id: "PR_5" } } })
   edit({ reviewThreads: [{ id: "T_1", isResolved: false, isOutdated: false, path: "five.txt", line: 1, diffSide: "RIGHT", comments: { totalCount: 1, pageInfo: { hasNextPage: false, endCursor: null }, nodes: [{ __typename: "PullRequestReviewComment", id: "RC_1", author: person, body: "Since when?", createdAt: "2026-01-03T00:00:00Z", lastEditedAt: null, url: "https://github.com/acme/app/pull/5#r1", isMinimized: false, pullRequestReview: null, reactionGroups: [] }] } }] })
   await refresh()
+  // What came is read once more, and a line about that moves the button for a moment.
+  for (let since = Date.now(), y = -1, end = since + 10000; Date.now() < end && Date.now() - since < 700; await sleep(50)) { const n = (await seen("Reply", "button"))[0]?.y ?? -1; if (n !== y || n < 0) { y = n; since = Date.now() } }
   await press("Reply", "button"); await sleep(200); await type("Since today"); await shot("reply")
   await still("a reply is not sent by writing it")
   await press("Reply on #5", "button")

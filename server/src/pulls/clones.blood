@@ -33,12 +33,15 @@ struct Clone {
     busy: bool = false
     /// Somebody wants it to end, or its project is deleted.
     stop: bool = false, gone: bool = false
+    /// Git's folder when it was still there after it failed.
+    left: Option<Stage> = .None
     /// When git last said something, and what of its large files was there at the last look.
     heard: i64 = 0, looked: i64 = 0, large: u64 = 0, filtered: Option<i64> = .None
 }
 
-/// `calls` are the clients that wait for a clone of their own, and whether they still do.
-struct Clones { list: Vec<Clone> = [], watchers: Vec<t3.core.Target> = [], calls: Vec<(t3.core.Target, bool)> = [], sequence: i64 = 0, runs: i64 = 0 }
+/// `calls` are the clients that wait for a clone of their own, and whether they still do. `brought` are
+/// the folders that those clones go to.
+struct Clones { list: Vec<Clone> = [], brought: Vec<str> = [], watchers: Vec<t3.core.Target> = [], calls: Vec<(t3.core.Target, bool)> = [], sequence: i64 = 0, runs: i64 = 0 }
 
 fn tracks_clone(tag: str) -> bool { tag is "projectClone.start" | "projectClone.cancel" | "projectClone.retry" }
 fn waits_for_git(tag: str) -> bool { tag == "sourceControl.cloneRepository" }
@@ -69,7 +72,7 @@ fn progress_of(line: str) -> Option<Progress> {
 
 /// The size of the files that Git LFS is still loading. Neither says anything while it does.
 fn large_files(folder: str) -> u64 needs { std.sys.Fs } {
-    let dir = t3.platform.join(folder, ".git/lfs/incomplete")
+    let dir = t3.platform.join(work_path(stage_path(folder)), ".git/lfs/incomplete")
     let all: u64 = 0
     for e in (try std.sys.Fs.list(dir)).ok() ?? [] { if (try std.sys.Fs.stat(t3.platform.join(dir, e.name))) is .Ok(st) { all += st.len } }
     all
@@ -114,6 +117,13 @@ fn Clones.moved(mut c: Clones, i: u64, out: std.sync.Sink<t3.core.Frame>) {
     c.sequence += 1
     c.list[i].sequence = c.sequence
     c.tell(out)
+}
+
+/// Tells the engine which projects have no repository yet, so that no thread starts there. It hears of
+/// it before the clients do.
+fn Pulls.note_clones(p: Pulls, c: Clones) {
+    let .Some(door) = p.door else { return }
+    door.board.expect_repositories(c.list.filter({ x => !x.gone && !(x.phase is .Done) }).map({ x => (x.project.clone(), x.phase is .Running) }))
 }
 
 fn Clones.of(c: Clones, project: str) -> Option<u64> { c.list.find_index({ x => x.project == project && !x.gone }) }
@@ -164,13 +174,14 @@ fn Pulls.start_clone(p: Pulls, v: std.json.Value, work: std.sync.Channel<Job>, o
     let project = t3.provider.js.text(v, "projectId")
     let fresh = Clone { project: project.clone(), from: from.clone(), below: t3.provider.js.text(v, "subdirectory"), started: t3.provider.iso_now(), heard: now_ms() }
     // It is there before its project, so that nobody works in a folder that is still empty.
-    let run = p.clones.with_mutex({ mut c => c.claim(fresh) }) ?? return .Err(repository_error("cloneRepository", provider, TAKEN))
+    let run = p.clones.with_mutex({ mut c => let run = c.claim(fresh); p.note_clones(c); run }) ?? return .Err(repository_error("cloneRepository", provider, TAKEN))
     match p.add_cloned(project, t3.provider.js.text(v, "title"), from.folder) {
         .Ok(id) => {
             let free = p.clones.with_mutex({ mut c =>
                 let i = c.at(project, run) ?? return false
-                if id != project && c.of(id) is .Some(_) { let _ = try c.list.remove(i); return false }
+                if id != project && c.of(id) is .Some(_) { let _ = try c.list.remove(i); p.note_clones(c); return false }
                 c.list[i].project = id.clone()
+                p.note_clones(c)
                 c.moved(i, out)
                 true
             })
@@ -182,16 +193,32 @@ fn Pulls.start_clone(p: Pulls, v: std.json.Value, work: std.sync.Channel<Job>, o
             .Ok(o.done())
         }
         .Err(e) => {
-            p.clones.with_mutex({ mut c => c.list.retain({ x => x.project != project || x.run != run }) })
+            p.clones.with_mutex({ mut c => c.list.retain({ x => x.project != project || x.run != run }); p.note_clones(c) })
             .Err(e)
         }
     }
 }
 
-/// Takes the project and the folder for a clone. A clone that failed left nothing behind, so a new
-/// one may have its place.
+/// Whether a folder lies where git works or left something, whoever asked for that.
+fn Clones.holds(c: Clones, folder: str) -> bool {
+    c.brought.any({ x => t3.platform.lies_in(folder, stage_path(x)) }) || c.list.any({ x => (x.phase is .Running || x.busy) && t3.platform.lies_in(folder, stage_path(x.from.folder)) || x.left is .Some(s) && t3.platform.lies_in(folder, s.path) })
+}
+
+/// Whether a clone may not go to a folder: another one is on its way there, or the folder lies in its.
+fn Clones.is_taken(c: Clones, folder: str) -> bool {
+    c.holds(folder) || c.brought.any({ x => t3.platform.is_same_path(x, folder) }) || c.list.any({ x => (x.phase is .Running || x.busy) && t3.platform.is_same_path(x.from.folder, folder) })
+}
+
+/// Takes a folder for the clone of a client that waits for it. False when it is taken.
+fn Clones.bring(mut c: Clones, folder: str) -> bool {
+    if c.is_taken(folder) { return false }
+    c.brought.push(folder.clone())
+    true
+}
+
+/// Takes the project and the folder for a clone. A new one may have the place of one that failed.
 fn Clones.claim(mut c: Clones, fresh: Clone) -> Option<i64> {
-    for x in c.list { if (x.phase is .Running || x.busy) && (x.project == fresh.project || t3.platform.is_same_path(x.from.folder, fresh.from.folder)) { return .None } }
+    if c.is_taken(fresh.from.folder) || c.list.any({ x => (x.phase is .Running || x.busy) && x.project == fresh.project }) { return .None }
     c.list.retain({ x => x.project != fresh.project && !t3.platform.is_same_path(x.from.folder, fresh.from.folder) })
     c.runs += 1
     c.sequence += 1
@@ -223,7 +250,7 @@ fn Pulls.add_cloned(p: Pulls, id: str, title: str, folder: str) -> Result<str, s
     .Err(failed)
 }
 
-/// Ends a clone and removes what is there of it. Says so when that is done. False when none runs.
+/// Ends a clone and removes what git made of it. Says so when that is done. False when none runs.
 fn Pulls.cancel_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Clock } {
     let (now, iso) = (now_ms(), t3.provider.iso_now())
     let run = p.clones.with_mutex({ mut c =>
@@ -231,7 +258,7 @@ fn Pulls.cancel_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>)
         if !(c.list[i].phase is .Running) { return Option<i64>.None }
         c.list[i].stop = true
         // Nobody has begun it yet.
-        if !c.list[i].busy { c.finish(i, .Cancelled, "", now, iso, out) }
+        if !c.list[i].busy { p.finish_clone(mut c, i, .Cancelled, "", now, iso, out) }
         .Some(c.list[i].run)
     }) ?? return false
     while !p.gh.is_stopped() {
@@ -241,48 +268,40 @@ fn Pulls.cancel_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>)
     true
 }
 
+/// Tries a clone again that failed or was ended. Whoever brought the repository in by hand meanwhile has
+/// what it was for, and other files are left alone, also in git's folder: time has passed, and nobody can
+/// tell any more what the user did there.
 fn Pulls.retry_clone(p: Pulls, project: str, work: std.sync.Channel<Job>, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { NoStart } {
+    p.drop_deleted(out)
     let found = p.clones.with_mutex({ mut c =>
-        let i = c.of(project) ?? return Option<(i64, str)>.None
-        if c.list[i].busy || !(c.list[i].phase is .Failed || c.list[i].phase is .Cancelled) { return Option<(i64, str)>.None }
+        let i = c.of(project) ?? return Option<Clone>.None
+        if c.list[i].busy || !(c.list[i].phase is .Failed || c.list[i].phase is .Cancelled) { return Option<Clone>.None }
         c.list[i].busy = true
-        .Some((c.list[i].run, c.list[i].from.folder.clone()))
+        .Some(c.list[i].clone())
     })
-    let (run, folder) = found ?? return false
-    let clean = discard_clone(folder)
+    let was = found ?? return false
+    let left = if was.left is .Some(s) && is_there(s.path) { s.path.clone() } else { "" }
+    let own = (try std.sys.Fs.exists(t3.platform.join(was.from.folder, ".git"))) is .Ok(true)
+    let free = !own && (!is_there(was.from.folder) || holds_nothing(was.from.folder) == .Some(true))
+    if own { p.settle_clone(was) }
     let (now, iso) = (now_ms(), t3.provider.iso_now())
     let next = p.clones.with_mutex({ mut c =>
-        let i = c.at(project, run) ?? return 0i64
+        let i = c.at(project, was.run) ?? return Option<i64>.None
         c.list[i].busy = false
-        if !clean || c.list[i].gone { return 0i64 }
+        if left == "" { c.list[i].left = .None }
+        if c.list[i].gone { return Option<i64>.None }
+        if own { p.finish_clone(mut c, i, .Done, "", now, iso, out) }
+        if !free { return .Some(0) }
         c.runs += 1
-        let was = c.list[i].clone()
         c.list[i] = Clone { project: was.project, from: was.from, below: was.below, started: iso, heard: now, run: c.runs }
+        p.note_clones(c)
         c.moved(i, out)
-        c.runs
-    })
-    if !clean { fail NoStart { why: "The partial clone could not be removed." } }
-    if next > 0 { let _ = work.send(clone_job(project, next)) }
-    next > 0
-}
-
-/// Why no thread may start in a project now: its folder is still empty.
-pub fn Pulls.refuses_thread(p: Pulls, tag: str, payload: str) -> Option<str> {
-    if p.clones.with_mutex({ mut c => c.list.is_empty() }) { return .None }
-    let v = t3.provider.js.parse(payload) ?? return .None
-    let launch = tag == "orchestration.launchThread"
-    if !launch && t3.provider.js.text(v, "type") != "thread.create" { return .None }
-    let project = t3.provider.js.text(v, "projectId")
-    let phase = p.clones.with_mutex({ mut c => match c.of(project) { .Some(i) => c.list[i].phase.clone(), .None => Phase.Done } })
-    let why = match phase { .Done => return .None, .Running => "The repository is still being cloned.", _ => "The repository was not cloned. Retry the clone first." }
-    if !launch { return .Some(dispatch_error(why)) }
-    let o = t3.provider.js.Obj.new()
-    o.text("_tag", "OrchestrationV2ThreadLaunchError")
-    o.raw("commandId", t3.provider.js.raw(v, "commandId", "null"))
-    o.text("projectId", project)
-    o.text("message", why)
-    o.raw("cause", dispatch_error(why))
-    .Some(o.done())
+        .Some(c.runs)
+    }) ?? return false
+    if !own && !free && left != "" { fail NoStart { why: "$left is still there. Move or remove it, then retry." } }
+    if !own && !free { fail NoStart { why: "The folder is not empty." } }
+    if free { let _ = work.send(clone_job(project, next)) }
+    true
 }
 
 // The work.
@@ -313,28 +332,27 @@ fn Pulls.run_clone(p: Pulls, project: str, run: i64, out: std.sync.Sink<t3.core.
     let folder = clone.from.folder.clone()
     let done = try clone_into(p.git, clone.from, 0, || p.clone_idles(project, run, folder, out), |line| p.clone_said(project, run, line, out))
     if done is .Ok(_) { p.settle_clone(clone) }
-    // Git tidies up after itself, but not when it was stopped.
-    else if done is .Err(e) && e.cut { let _ = discard_clone(folder) }
     let (now, iso) = (now_ms(), t3.provider.iso_now())
     p.clones.with_mutex({ mut c =>
         let i = c.at(project, run) ?? return
         c.list[i].busy = false
-        let stopped = c.list[i].stop
+        let stopped = c.list[i].stop && !(done is .Err(e) && e.halfway)
         match done {
             // Whoever wanted it to end too late keeps the checkout.
-            .Ok(_) => c.finish(i, .Done, "", now, iso, out)
-            .Err(e) => c.finish(i, if stopped { .Cancelled } else { .Failed }, if stopped { "" } else { e.why.clone() }, now, iso, out)
+            .Ok(_) => p.finish_clone(mut c, i, .Done, "", now, iso, out)
+            .Err(e) => { c.list[i].left = e.left.clone(); p.finish_clone(mut c, i, if stopped { .Cancelled } else { .Failed }, e.words(stopped), now, iso, out) }
         }
     })
 }
 
-fn Clones.finish(mut c: Clones, i: u64, move phase: Phase, error: str, now: i64, iso: str, out: std.sync.Sink<t3.core.Frame>) {
+fn Pulls.finish_clone(p: Pulls, mut c: Clones, i: u64, move phase: Phase, error: str, now: i64, iso: str, out: std.sync.Sink<t3.core.Frame>) {
     if phase is .Done { c.list[i].now.percent = .Some(100) }
     c.list[i].phase = move phase
     c.list[i].error = error.clone()
     c.list[i].stalled = false
     c.list[i].ended = iso.clone()
     c.list[i].ended_at = now
+    p.note_clones(c)
     c.moved(i, out)
 }
 
@@ -400,23 +418,32 @@ fn Pulls.drop_clone(p: Pulls, project: str, out: std.sync.Sink<t3.core.Frame>) {
         let i = c.of(project) ?? return
         c.list[i].gone = true
         c.list[i].stop = true
+        p.note_clones(c)
         c.tell(out)
     })
 }
 
-/// Forgets clones that are long done, and those of deleted projects with what is left of them. A
-/// finished checkout is the user's.
-fn Pulls.forget_clones(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Fs, std.sys.Clock } {
+/// Ends the clones of projects that the engine deleted since the last look.
+fn Pulls.drop_deleted(p: Pulls, out: std.sync.Sink<t3.core.Frame>) {
+    if p.door is .Some(door) { for project in door.board.take_deleted() { p.drop_clone(project, out) } }
+}
+
+/// Follows deleted projects and forgets clones. Nothing here waits for GitHub.
+fn Pulls.tend_clones(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Clock } {
+    while !p.gh.is_stopped() {
+        p.drop_deleted(out)
+        p.forget_clones(out)
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+}
+
+/// Forgets clones that are long done, and those of deleted projects. Their folders are the user's, with
+/// everything in them.
+fn Pulls.forget_clones(p: Pulls, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Clock } {
     let now = now_ms()
-    let left = p.clones.with_mutex({ mut c =>
+    p.clones.with_mutex({ mut c =>
         let had = c.list.len()
-        c.list.retain({ x => x.busy || !(x.phase is .Done) || !x.gone && now - x.ended_at < DONE_MS })
+        c.list.retain({ x => x.busy || !x.gone && (!(x.phase is .Done) || now - x.ended_at < DONE_MS) })
         if c.list.len() != had { c.tell(out) }
-        let i = c.list.find_index({ x => x.gone && !x.busy }) ?? return Option<(str, i64, str)>.None
-        c.list[i].busy = true
-        .Some((c.list[i].project.clone(), c.list[i].run, c.list[i].from.folder.clone()))
     })
-    let (project, run, folder) = left ?? return
-    let _ = discard_clone(folder)
-    p.clones.with_mutex({ mut c => c.list.retain({ x => x.project != project || x.run != run }) })
 }

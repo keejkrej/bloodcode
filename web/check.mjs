@@ -90,14 +90,9 @@ try {
     await sleep(150)
     return true
   }
-  const waitForDraft = async () => {
-    const prefix = `New thread, ${basename(repo)},`
-    for (const end = Date.now() + 8000; Date.now() < end; await sleep(80)) {
-      const all = await nodes()
-      if (all.some((n) => n.role === "button" && n.selected && n.label.startsWith(prefix)) && all.some((n) => n.label === "Message")) return true
-    }
-    return false
-  }
+  // The side bar lists a new thread only once something is written in it and it was left, so its
+  // page tells it: only there does the question above the composer name the project to change it.
+  const waitForDraft = async (dir = repo) => await wait(`Change project: ${basename(dir)}`, { role: "button" }) !== null && await wait("Message") !== null
   // The palette asks where a project comes from; its folder is typed in place of the one it begins with.
   const pickFolder = async (dir) => {
     if (!await press(/^Local folder/, "button") || !await wait(/^Enter path/, { role: "textbox" })) return false
