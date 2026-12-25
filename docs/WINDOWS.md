@@ -209,12 +209,19 @@ Developer Mode on, or to an administrator. Nothing is copied or kept in step, so
 
 On every system:
 
-- Nothing in the shared home is made, changed or removed, and the account's home may not lie in it. If it lacks one of the folders that both homes need, the account does not
-  run, and its card names them. In PowerShell this makes the missing ones, for the usual home:
-  `'archived_sessions','sqlite','shell_snapshots','worktrees','skills','plugins','cache','logs','mcp-oauth-locks','thread-writer-locks','sessions' | % { mkdir -Force "$HOME\.codex\$_" }`
-- In the account's home only links that lead to the shared home, or to the one that was set before, are replaced or removed. A file or
-  folder that is there itself, or a link that leads elsewhere, stays as it is. The account then does not run, and its card says what
-  to move away. That also happens when a program saves a file by putting a new one in place of the link.
+- Nothing in the shared home is made, changed or removed, and the account's home may not lie in it, also not by way of a link or in
+  other letters. If the shared home lacks one of the folders that both homes need, also one that was deleted later, the account does not
+  run, because Codex would make a folder of its own there. The card names the missing ones and gives a command that makes them.
+- In the account's home only links that lead to a shared home that was set before are replaced or removed. A file or folder that
+  is there itself, or a link that leads elsewhere, stays as it is. The account then does not run, and its card names everything that is
+  to be moved away. That also happens when a program saves a file by putting a new one in place of the link.
+- A link that has to go is first moved into a scratch folder, `.bloodcode-links-N`, and looked at there, because no system removes a
+  name only while it is a link. If a program has saved a file in its place in that moment, the file goes back. If something newer is there
+  by then, the file stays in the scratch folder and the card says where.
+- The scratch folder also holds links to the homes of before. When a change stops halfway, the next one knows by them which links are
+  ours. What a crash has left is removed by a later start.
+- Versions up to 0.1.2 shared files on Windows as second names (hard links) when they might not link to them. The card lists those that
+  are left. They can be deleted in the account's home; the shared files stay.
 - Removing a link, or the whole home of the account, leaves alone what the links lead to.
 
 The original leaves files out when it may not link to them.
