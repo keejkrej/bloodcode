@@ -33,8 +33,8 @@ export default async (t) => {
   const palette = async (what) => { await key("k", 4); await sleep(250); await type(what); await sleep(250); await key("Enter"); await sleep(300) }
   const environments = async () => { await press("Settings", "button"); await press("Environments"); await wait("Add environment", { role: "button" }) }
   const add = async (address, code = "") => {
-    await press("Add environment", "button"); await press("Pairing link or address"); await type(address)
-    if (code) { await press("Code (not needed with a link)"); await type(code) }
+    await press("Add environment", "button"); await press("backend.example.com"); await type(address)
+    if (code) { await press("PAIRCODE"); await type(code) }
     await key("Enter")
   }
   const online = (name) => wait(new RegExp(`^${name}, Online`), { ms: 15000 })
@@ -53,7 +53,7 @@ export default async (t) => {
   })()`)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the page opens with the server it came from")) return
+  if (!say(await wait("Add project", { role: "button" }), "the page opens with the server it came from")) return
   await t.words()
 
   await environments()
@@ -72,7 +72,7 @@ export default async (t) => {
   const k = await kept()
   say(k.bound.length === 2 && k.bound.every((b) => b.join() === "false,private,kty,crv,x,y") && k.tab === 0, `both sessions are tied to keys that cannot be read, and none is the tab's (${JSON.stringify(k.bound)}, ${k.tab})`)
   say(!/token|Bearer|eyJ/i.test(k.lists.replace(/t3code:[a-z]+/g, "")) && !more.codes.some((c) => k.lists.includes(c)), "nothing else that is kept holds a code or token")
-  await press(/^Back/)
+  await press("Close settings", "button")
 
   const [boxDir, hubDir] = more.repos
   await project("Hub", hubDir); await send("WRITE where.txt hub")
@@ -105,10 +105,10 @@ export default async (t) => {
   const ended = more.box.endSessions(); more.ended = more.tls
   await page.go(t.origin); await wait(/^(Message|New thread)/); await t.words(); await environments()
   say(ended === 1 && await wait(/^Box, Sign in again/, { ms: 9000 }) && await online("Hub"), `a machine that ended the session asks for a new code, the other one stays (${ended} ended)`); await shot("sign-in")
-  await press("Sign in again", "button"); await press("Code (not needed with a link)"); await type(boxAgain); await key("Enter")
+  await press(/^Box, Sign in again/); await press("Sign in again", "button"); await press("PAIRCODE"); await type(boxAgain); await key("Enter")
   say(await online("Box"), "which signs it in again")
 
-  await page.wheel(800, 600, 600); await sleep(400); await press("Actions for Hub", "button"); await press(/^Remove from this app/); await press("Remove", "button"); await sleep(600)
+  await press(/^Hub, /); await press("More actions for Hub", "button"); await press(/^Remove from this device/); await press("Remove", "button"); await sleep(600)
   say((await seen(/^Hub, /)).length === 0 && (await kept()).bound.length === 1, "a removed machine is gone, and its session with it")
   await page.size(390, 844, 3, true); await sleep(600); await shot("phone")
   await t.dump()

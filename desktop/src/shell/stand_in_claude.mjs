@@ -13,7 +13,8 @@ const args = process.argv.slice(2);
 const after = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
 const say = (line) => process.stdout.write(`${JSON.stringify(line)}\n`);
 if (args.includes("--version")) {
-  console.log("2.1.300 (Claude Code)");
+  // With --stand-in a version no real program has, for a check that must not reach one by mistake.
+  console.log(`${args.includes("--stand-in") ? "2.1.99999" : "2.1.300"} (Claude Code)`);
   process.exit(0);
 }
 if (args.includes("-p")) {

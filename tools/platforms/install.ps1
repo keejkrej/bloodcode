@@ -1,4 +1,4 @@
-# Install or update this server for the current Windows user, without starting it or changing PATH.
+# Install or update this server and the desktop app for the current Windows user, without starting it or changing PATH.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ([string]::IsNullOrWhiteSpace($env:USERPROFILE) -or -not [IO.Path]::IsPathRooted($env:USERPROFILE)) {
@@ -162,7 +162,7 @@ try {
   [IO.Directory]::CreateDirectory($staged) | Out-Null
   $count = 0
   foreach ($line in Get-Content -LiteralPath $manifest -Encoding ASCII) {
-    if ($line -cnotmatch '^([0-9a-f]{64})  (bloodcode\.exe|NOTICE\.md|docs/licenses/OpenSSL\.txt|vendor/httpd/LICENSE|client/(\.t3-web-client|\.vite/manifest\.json|index\.html|icon\.svg|assets/[a-z]+-[0-9a-f]{8}\.(css|js|wasm)))$') {
+    if ($line -cnotmatch '^([0-9a-f]{64})  (bloodcode\.exe|app/Bloodcode\.exe|app/(?:relay|source)\.json|NOTICE\.md|docs/licenses/OpenSSL\.txt|vendor/httpd/LICENSE|client/(\.t3-web-client|\.vite/manifest\.json|index\.html|icon\.svg|assets/[a-z]+-[0-9a-f]{8}\.(css|js|wasm)))$') {
       throw 'Unexpected package entry.'
     }
     $expected = $Matches[1]
@@ -178,21 +178,23 @@ try {
     if ((Get-FileHash -LiteralPath $output -Algorithm SHA256).Hash -ne $expected) { throw "Wrong checksum for $relative." }
     $count++
   }
-  if ($count -ne 17 -or -not (Test-Path -LiteralPath (Join-Path $staged 'bloodcode.exe') -PathType Leaf) -or
-      -not (Test-Path -LiteralPath (Join-Path $staged 'client/index.html') -PathType Leaf)) { throw 'Incomplete installation.' }
-  # Validate the DOS and PE signatures, AMD64 machine field and PE32+ optional header.
-  $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $staged 'bloodcode.exe')))
-  try {
-    if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Expected a Windows executable.' }
-    $reader.BaseStream.Position = 0x3c
-    $pe = $reader.ReadUInt32()
-    $reader.BaseStream.Position = $pe
-    if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
-      throw 'Wrong architecture for this Windows x64 package.'
-    }
-    $reader.BaseStream.Position = $pe + 24
-    if ($reader.ReadUInt16() -ne 0x020b) { throw 'Expected a PE32+ executable.' }
-  } finally { $reader.Dispose() }
+  foreach ($extra in @('app/relay.json', 'app/source.json')) { if (Test-Path -LiteralPath (Join-Path $staged $extra)) { $count-- } }
+  if ($count -ne 18 -or -not (Test-Path -LiteralPath (Join-Path $staged 'client/index.html') -PathType Leaf)) { throw 'Incomplete installation.' }
+  # Validate the DOS and PE signatures, AMD64 machine field and PE32+ optional header of both programs.
+  foreach ($program in @('bloodcode.exe', 'app/Bloodcode.exe')) {
+    $reader = [IO.BinaryReader]::new([IO.File]::OpenRead((Join-Path $staged $program)))
+    try {
+      if ($reader.ReadUInt16() -ne 0x5a4d) { throw 'Expected a Windows executable.' }
+      $reader.BaseStream.Position = 0x3c
+      $pe = $reader.ReadUInt32()
+      $reader.BaseStream.Position = $pe
+      if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne 0x8664) {
+        throw 'Wrong architecture for this Windows x64 package.'
+      }
+      $reader.BaseStream.Position = $pe + 24
+      if ($reader.ReadUInt16() -ne 0x020b) { throw 'Expected a PE32+ executable.' }
+    } finally { $reader.Dispose() }
+  }
   [IO.File]::WriteAllText((Join-Path $staged $marker), 'Bloodcode server')
   if (Test-Path -LiteralPath $dest) {
     Assert-BloodcodeDirectory $dest
@@ -202,7 +204,7 @@ try {
     [IO.Directory]::Move($dest, $previous)
   }
   [IO.Directory]::Move($staged, $dest)
-  Write-Output "Installed $dest\bloodcode.exe"
+  Write-Output "Installed $dest\bloodcode.exe and $dest\app\Bloodcode.exe"
   if (Test-Path -LiteralPath $previous) { Write-Output "Previous installation saved at $previous" }
 } finally {
   if ((Test-Path -LiteralPath $previous) -and -not (Test-Path -LiteralPath $dest)) { [IO.Directory]::Move($previous, $dest) }
