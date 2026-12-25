@@ -98,19 +98,24 @@ try {
     }
     return false
   }
+  // The palette asks where a project comes from; its folder is typed in place of the one it begins with.
+  const pickFolder = async (dir) => {
+    if (!await press(/^Local folder/, "button") || !await wait(/^Enter path/, { role: "textbox" })) return false
+    await key("a", 4); await type(dir)
+    // The machine has said that this folder is there, and Enter takes what is typed.
+    if (!await wait("Add (Enter)", { role: "button" })) return false
+    await key("Enter")
+    return true
+  }
   // Adding a project already opens its draft. A second New thread press reuses it
   // and moves focus off the composer before the first keystroke.
-  const addProject = async () => {
-    if (!await press("Add project", "button") || !await wait("Project folder")) return false
-    await type(repo); await sleep(100); await key("Enter")
-    return waitForDraft()
-  }
+  const addProject = async () => await press("Add project", "button") && await pickFolder(repo) && await waitForDraft()
   let shots = 0
   const shot = async (name) => { await sleep(120); await page.shot(join(out, `${++shots}-${name}.png`)) }
   const dump = async () => writeFileSync(join(out, "screen.json"), JSON.stringify(await nodes(), null, 1))
   const file = (name) => { const p = join(repo, name); return existsSync(p) ? readFileSync(p, "utf8").trim() : "" }
   const fileComes = async (name, word) => { for (let i = 0; i < 100; i++) { if (file(name) === word) return true; await sleep(100) } return false }
-  const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, addProject, waitForDraft, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
+  const tools = { page, more, js, mouse, key, type, nodes, seen, wait, press, pickFolder, addProject, waitForDraft, words, reads, lost, shot, dump, say, file, fileComes, start, stop, code, origin, repo, home, sleep }
 
   await plan.default({ ...tools, ...own.more })
 

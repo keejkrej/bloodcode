@@ -65,6 +65,8 @@ export default async (t) => {
   say(await until(() => log().some((l) => l.permissions?.[3] === "high")), "which the agent was given")
 
   // Waiting messages keep what was chosen when they were written.
+  // A turn has not ended yet when its words are there, and a message to one that is ending joins it.
+  await idle()
   await send("HOLD one", "SAY The second one")
   await turn(2)
   await menu(); await press("Reasoning: Low"); await wait(/^Model: gpt-6-luna, Low$/); await key("Escape")
@@ -79,6 +81,7 @@ export default async (t) => {
   await model("haiku", /^Model: Claude Haiku/); await key("Escape"); await type("SAY The fourth one"); await key("Enter")
   say(got(await turn(4), "claudeAgent", /haiku/, (await turn(4)).options?.map((o) => [o.id, o.value]) ?? []) && !(await turn(4)).options?.some((o) => o.id === "reasoningEffort"), `right after a change to Claude the turn has none of the old options: ${JSON.stringify((await turn(4)).options ?? [])}`)
   say(await reads(/The +fourth +one/, 20000), "and is answered"); await shot("changed")
+  await idle()
   await model("opus 5.6", /^Model: Claude Opus 5\.6/); await shot("opus"); await t.dump()
   await press(/^Reasoning: Max/); await sleep(200); await key("Escape")
   await send("SAY The fifth one")
@@ -96,7 +99,7 @@ export default async (t) => {
   await send("SAY The sixth one")
   const sixth = await turn(6)
   say(sixth.thread !== fifth.thread && sixth.model === "claude-opus-5-6" && sixth.options?.some((o) => o.id === "effort" && o.value === "max"), "and so does its turn")
-  await reads(/The +sixth +one/, 20000)
+  await reads(/The +sixth +one/, 20000); await idle()
 
   // The server changes no provider while a turn runs: the choice waits for the next message.
   await send("HOLD two", "SAY The seventh one")
@@ -107,7 +110,7 @@ export default async (t) => {
   await sleep(500); go("two")
   say(got(await turn(8), "codex", "gpt-6-luna", [["reasoningEffort", "low"]]), "and the next message goes to it")
   say(await reads(/SAY +The +eighth +one.*The +eighth +one/, 20000), "which answers")
-  await send("SAY The ninth one"); await turn(9); await idle()
+  await idle(); await send("SAY The ninth one"); await turn(9); await idle()
   await model("opus 5.6", /^Model: Claude Opus 5\.6, Max/); await key("Escape")
   say(await until(() => JSON.parse(rows(`SELECT payload_json FROM orchestration_v2_projection_threads WHERE thread_id = '${sixth.thread}'`)[0].payload_json).modelSelection.model === "claude-opus-5-6"), "a change after a turn reaches the server at once")
 
