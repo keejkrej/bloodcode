@@ -1,0 +1,239 @@
+/// The processes of this server and the app that started it, what they use now, and what they used
+/// in the last hour. Read every two seconds while somebody looks, else once a minute.
+namespace t3.care
+
+const WINDOW_MS: i64 = 3_600_000
+const LOOKED_AT_MS: i64 = 2_000
+const ALONE_MS: i64 = 60_000
+
+/// A process at one moment. `cat` is one of the original's categories.
+struct Seen { row: Row, depth: u64, cat: str, percent: f64 = 0.0, spent: u64 = 0, read: u64 = 0, written: u64 = 0, span_ms: u64 = 0 }
+
+struct Sample { at: i64, took_us: u64 = 0, scanned: u64 = 0, list: Vec<Seen> }
+
+struct Watch {
+    samples: Vec<Sample> = []
+    viewers: Vec<t3.core.Target> = []
+    /// Processes that began and ended since the first sample.
+    begun: u64 = 0
+    ended: u64 = 0
+    next: i64 = 0
+}
+
+fn is_backend(s: Seen) -> bool { s.cat != "electron-main" }
+fn same(a: Row, b: Row) -> bool { a.pid == b.pid && a.start_ms == b.start_ms }
+
+/// `root` and everything below it, parents before children. The `ps` that made the table is no news.
+fn tree_of(rows: Vec<Row>, server: u64, launcher: u64) -> Vec<Seen> {
+    let out: Vec<Seen> = []
+    if rows.find_index(|r| r.pid == launcher) is .Some(i) && launcher != 0 { out.push(Seen { row: rows[i].clone(), depth: 0, cat: "electron-main" }) }
+    let root = rows.find_index(|r| r.pid == server) ?? return out
+    let todo: Vec<Seen> = [Seen { row: rows[root].clone(), depth: 0, cat: "server" }]
+    while (try todo.pop()) is .Ok(s) {
+        out.push(s.clone())
+        for i in 0..rows.len() {
+            let r = rows[rows.len() - 1 - i]
+            if r.parent != s.row.pid || r.pid == s.row.pid || r.state == "Zombie" || (s.row.pid == server && (r.name == "ps" || r.name == "env")) { continue }
+            if out.len() < 2000 && out.find_index(|o| o.row.pid == r.pid) is .None { todo.push(Seen { row: r.clone(), depth: s.depth + 1, cat: "server-child" }) }
+        }
+    }
+    out
+}
+
+/// Adds a sample: use is counted from the one before it.
+fn Watch.take(mut w: Watch, now: i64, move list: Vec<Seen>, scanned: u64, took_us: u64) {
+    let last: Option<Sample> = .None
+    if w.samples.len() > 0 { last = .Some(w.samples[w.samples.len() - 1].clone()) }
+    if last is .Some(l) {
+        let span = if now > l.at { (now - l.at).to_u64() } else { 1 }
+        for i in 0..list.len() {
+            let at = l.list.find_index(|o| same(o.row, list[i].row)) ?? { w.begun += 1; continue }
+            let was = l.list[at].row.clone()
+            list[i].span_ms = span
+            list[i].spent = list[i].row.cpu_ms.saturating_sub(was.cpu_ms)
+            list[i].read = list[i].row.read.saturating_sub(was.read)
+            list[i].written = list[i].row.written.saturating_sub(was.written)
+            list[i].percent = list[i].spent.to_f64() * 100.0 / span.to_f64()
+        }
+        for o in l.list { if list.find_index(|s| same(s.row, o.row)) is .None { w.ended += 1 } }
+    }
+    w.samples.push(Sample { at: now, took_us, scanned, list: move list })
+    w.samples.retain(|s| now - s.at <= WINDOW_MS)
+}
+
+fn Watch.gap(w: Watch) -> i64 { if w.viewers.len() > 0 { LOOKED_AT_MS } else { ALONE_MS } }
+
+// ---- as the original's clients read it
+
+fn q(s: str) -> str { t3.provider.js.q(s) }
+fn when(ms: i64) -> str { "\"${t3.config.iso(ms)}\"" }
+fn some(raw: str) -> str { "{\"_tag\":\"Some\",\"value\":$raw}" }
+const NONE: str = "{\"_tag\":\"None\"}"
+/// One digit behind the point, which is all that two readings can tell.
+fn tenth(x: f64) -> str { let n = (x * 10.0 + 0.5).to_u64(); "${n / 10}.${n % 10}" }
+fn a_second(n: u64, span_ms: u64) -> str { if span_ms == 0 { "0" } else { "${n * 1000 / span_ms}" } }
+fn io_kind() -> str { if std.os.target() is .Linux { "storage" } else { "unavailable" } }
+
+/// Sums over the retained hour: time, reads, writes, highest memory, first and last sight.
+struct Sum { spent: u64 = 0, read: u64 = 0, written: u64 = 0, peak: u64 = 0, first: i64 = 0, last: i64 = 0, count: u64 = 0, max: f64 = 0.0, all: f64 = 0.0 }
+
+fn Watch.sum_of(w: Watch, r: Row, from: i64) -> Sum {
+    let t = Sum {}
+    for s in w.samples {
+        if s.at < from { continue }
+        let i = s.list.find_index(|x| same(x.row, r)) ?? continue
+        let x = s.list[i]
+        if t.count == 0 { t.first = s.at }
+        t.last = s.at
+        t.count += 1
+        t.spent += x.spent
+        t.read += x.read
+        t.written += x.written
+        t.all += x.percent
+        if x.percent > t.max { t.max = x.percent }
+        if x.row.rss > t.peak { t.peak = x.row.rss }
+    }
+    t
+}
+
+fn children(list: Vec<Seen>, pid: u64) -> str {
+    let out: Vec<str> = []
+    for s in list { if s.row.parent == pid && s.row.pid != pid { out.push("${s.row.pid}") } }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn Watch.process(w: Watch, now: Sample, s: Seen) -> str {
+    let r = s.row
+    let t = w.sum_of(r, 0)
+    "{\"identity\":{\"pid\":${r.pid},\"startTimeMs\":${r.start_ms}},\"ppid\":${r.parent},\"childPids\":${children(now.list, r.pid)},\"depth\":${s.depth},\"name\":${q(r.name)},\"command\":${q(r.name)},\"status\":${q(r.state)},\"category\":\"${s.cat}\",\"cpuPercent\":${tenth(s.percent)},\"cpuTimeMs\":${r.cpu_ms},\"residentBytes\":${r.rss},\"peakResidentBytes\":${t.peak},\"virtualBytes\":${r.vsz},\"ioReadBytes\":${r.read},\"ioWriteBytes\":${r.written},\"ioReadBytesPerSecond\":${a_second(s.read, s.span_ms)},\"ioWriteBytesPerSecond\":${a_second(s.written, s.span_ms)},\"ioSemantics\":\"${io_kind()}\",\"runTimeMs\":${now.at.to_u64().saturating_sub(r.start_ms)},\"firstSeenAt\":${when(t.first)},\"lastSeenAt\":${when(t.last)}}"
+}
+
+fn Watch.group(w: Watch, now: Sample, wanted: |Seen| -> bool, counts: bool) -> str {
+    let (n, cpu, rss, reads, writes, span): (u64, f64, u64, u64, u64, u64) = (0, 0.0, 0, 0, 0, 0)
+    for s in now.list { if wanted(s) { n += 1; cpu += s.percent; rss += s.row.rss; reads += s.read; writes += s.written; if s.span_ms > span { span = s.span_ms } } }
+    let (peak, spent, read, written): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for x in w.samples {
+        let all: u64 = 0
+        for s in x.list { if wanted(s) { all += s.row.rss; spent += s.spent; read += s.read; written += s.written } }
+        if all > peak { peak = all }
+    }
+    "{\"processCount\":$n,\"currentCpuPercent\":${tenth(cpu)},\"cpuTimeMs\":$spent,\"currentRssBytes\":$rss,\"peakRssBytes\":$peak,\"ioReadBytes\":$read,\"ioWriteBytes\":$written,\"ioReadBytesPerSecond\":${a_second(reads, span)},\"ioWriteBytesPerSecond\":${a_second(writes, span)},\"processStarts\":${if counts { w.begun } else { 0 }},\"processExits\":${if counts { w.ended } else { 0 }}}"
+}
+
+fn Watch.health(w: Watch, launched: bool) -> str {
+    if w.samples.len() == 0 { return "{\"native\":{\"status\":\"starting\",\"lastSampleAt\":$NONE,\"lastError\":$NONE},\"desktop\":{\"status\":\"unavailable\",\"lastSampleAt\":$NONE,\"lastError\":$NONE},\"sidecarVersion\":$NONE,\"sidecarPid\":$NONE,\"restartCount\":0,\"collectionDurationMicros\":0,\"scannedProcessCount\":0,\"retainedProcessCount\":0,\"inaccessibleProcessCount\":0}" }
+    let s = w.samples[w.samples.len() - 1]
+    let at = some(when(s.at))
+    "{\"native\":{\"status\":\"healthy\",\"lastSampleAt\":$at,\"lastError\":$NONE},\"desktop\":{\"status\":\"${if launched { "healthy" } else { "unavailable" }}\",\"lastSampleAt\":${if launched { at } else { NONE }},\"lastError\":$NONE},\"sidecarVersion\":$NONE,\"sidecarPid\":$NONE,\"restartCount\":0,\"collectionDurationMicros\":${s.took_us},\"scannedProcessCount\":${s.scanned},\"retainedProcessCount\":${s.list.len()},\"inaccessibleProcessCount\":0}"
+}
+
+/// Nothing here asks the system about its battery or lock, so all of that is unknown.
+fn Watch.snapshot(w: Watch, launched: bool, now: i64) -> str {
+    let s = if w.samples.len() > 0 { w.samples[w.samples.len() - 1].clone() } else { Sample { at: now, list: [] } }
+    let procs: Vec<str> = []
+    for x in s.list { procs.push(w.process(s, x)) }
+    let power = "{\"source\":\"unknown\",\"idle\":\"unknown\",\"idleSeconds\":null,\"locked\":\"unknown\",\"suspended\":false,\"onBattery\":\"unknown\",\"lowPowerMode\":\"unknown\",\"thermalState\":\"unknown\",\"stale\":true,\"updatedAt\":${when(s.at)}}"
+    let groups = "{\"backend\":${w.group(s, |x| is_backend(x), true)},\"electron\":${w.group(s, |x| !is_backend(x), false)},\"monitor\":${w.group(s, |_| false, false)},\"allT3\":${w.group(s, |_| true, true)}}"
+    "{\"readAt\":${when(s.at)},\"sampleIntervalMs\":${w.gap()},\"processes\":[${std.text.join(procs, ",")}],\"groups\":$groups,\"power\":$power,\"speedLimitPercent\":$NONE,\"attribution\":{\"readAt\":${when(s.at)},\"entries\":[]},\"health\":${w.health(launched)}}"
+}
+
+/// Both histories. `old` is the form with only the server's own processes.
+fn Watch.history(w: Watch, input: std.json.Value, old: bool, launched: bool, now: i64) -> str {
+    let window = std.num.clamp(t3.provider.js.int(input, "windowMs") ?? 900_000, 1_000i64, WINDOW_MS)
+    let step = std.num.clamp(t3.provider.js.int(input, "bucketMs") ?? 60_000, 1_000i64, window)
+    let from = now - window
+    let first = from
+    for s in w.samples { if s.at >= from { first = std.num.max(from, s.at / step * step); break } }
+    let buckets: Vec<str> = []
+    let retained: u64 = 0
+    for s in w.samples { if s.at >= from { retained += 1 } }
+    let start = first
+    while start < now && retained > 0 {
+        let end = std.num.min(now, start / step * step + step)
+        let (n, all, max, rss, count, read, written): (u64, f64, f64, u64, u64, u64, u64) = (0, 0.0, 0.0, 0, 0, 0, 0)
+        for s in w.samples {
+            if s.at < start || s.at > end || (s.at == end && end != now) { continue }
+            let (cpu, mem, k): (f64, u64, u64) = (0.0, 0, 0)
+            for x in s.list { if !old || is_backend(x) { cpu += x.percent; mem += x.row.rss; k += 1; read += x.read; written += x.written } }
+            n += 1
+            all += cpu
+            if cpu > max { max = cpu }
+            if mem > rss { rss = mem }
+            if k > count { count = k }
+        }
+        let io = if old { "" } else { "\"ioReadBytes\":$read,\"ioWriteBytes\":$written," }
+        buckets.push("{\"startedAt\":${when(start)},\"endedAt\":${when(end)},\"avgCpuPercent\":${tenth(if n == 0 { 0.0 } else { all / n.to_f64() })},\"maxCpuPercent\":${tenth(max)},\"maxRssBytes\":$rss,$io\"maxProcessCount\":$count}")
+        start = end
+    }
+    let known: Vec<(Seen, Sum)> = []
+    for i in 0..w.samples.len() {
+        let s = w.samples[w.samples.len() - 1 - i]
+        if s.at < from { break }
+        for x in s.list { if (!old || is_backend(x)) && known.find_index(|k| same(k.0.row, x.row)) is .None { known.push((x.clone(), w.sum_of(x.row, from))) } }
+    }
+    known.sort_by(|a, b| b.1.spent.cmp(a.1.spent))
+    let total: u64 = 0
+    let top: Vec<str> = []
+    for k in known {
+        total += k.1.spent
+        if top.len() < 200 { top.push(if old { old_line(k.0, k.1) } else { new_line(k.0, k.1) }) }
+    }
+    let head = "\"readAt\":${when(now)},\"windowMs\":$window,\"bucketMs\":$step,\"sampleIntervalMs\":${w.gap()},\"retainedSampleCount\":$retained"
+    let body = "\"buckets\":[${std.text.join(buckets, ",")}],\"topProcesses\":[${std.text.join(top, ",")}]"
+    if old { "{$head,\"totalCpuSecondsApprox\":${seconds(total)},$body,\"error\":$NONE}" } else { "{$head,$body,\"health\":${w.health(launched)}}" }
+}
+
+fn seconds(ms: u64) -> str { "${ms / 1000}.${ms % 1000 / 100}" }
+fn mean(t: Sum) -> str { tenth(if t.count == 0 { 0.0 } else { t.all / t.count.to_f64() }) }
+
+fn old_line(s: Seen, t: Sum) -> str {
+    let r = s.row
+    "{\"processKey\":\"${r.pid}:${r.start_ms}\",\"pid\":${r.pid},\"ppid\":${r.parent},\"command\":${q(r.name)},\"name\":${q(r.name)},\"depth\":${s.depth},\"isServerRoot\":${s.cat == "server"},\"firstSeenAt\":${when(t.first)},\"lastSeenAt\":${when(t.last)},\"currentCpuPercent\":${tenth(s.percent)},\"avgCpuPercent\":${mean(t)},\"maxCpuPercent\":${tenth(t.max)},\"cpuSecondsApprox\":${seconds(t.spent)},\"currentRssBytes\":${r.rss},\"maxRssBytes\":${t.peak},\"sampleCount\":${t.count}}"
+}
+
+fn new_line(s: Seen, t: Sum) -> str {
+    let r = s.row
+    "{\"identity\":{\"pid\":${r.pid},\"startTimeMs\":${r.start_ms}},\"ppid\":${r.parent},\"depth\":${s.depth},\"name\":${q(r.name)},\"command\":${q(r.name)},\"category\":\"${s.cat}\",\"firstSeenAt\":${when(t.first)},\"lastSeenAt\":${when(t.last)},\"currentCpuPercent\":${tenth(s.percent)},\"avgCpuPercent\":${mean(t)},\"maxCpuPercent\":${tenth(t.max)},\"cpuTimeMs\":${t.spent},\"currentRssBytes\":${r.rss},\"peakRssBytes\":${t.peak},\"ioReadBytes\":${t.read},\"ioWriteBytes\":${t.written},\"ioSemantics\":\"${io_kind()}\",\"sampleCount\":${t.count}}"
+}
+
+/// What the server started, without the server itself: these can be ended from here.
+fn Watch.descendants(w: Watch, server: u64, now: i64) -> str {
+    let s = if w.samples.len() > 0 { w.samples[w.samples.len() - 1].clone() } else { Sample { at: now, list: [] } }
+    let (out, rss, cpu): (Vec<str>, u64, f64) = ([], 0, 0.0)
+    for x in s.list {
+        if x.cat != "server-child" { continue }
+        rss += x.row.rss
+        cpu += x.percent
+        let r = x.row
+        out.push("{\"pid\":${r.pid},\"startTimeMs\":${r.start_ms},\"ppid\":${r.parent},\"pgid\":$NONE,\"status\":${q(r.state)},\"cpuPercent\":${tenth(x.percent)},\"rssBytes\":${r.rss},\"elapsed\":\"${ran_for(s.at.to_u64().saturating_sub(r.start_ms) / 1000)}\",\"command\":${q(r.name)},\"name\":${q(r.name)},\"depth\":${x.depth - 1},\"childPids\":${children(s.list, r.pid)}}")
+    }
+    "{\"serverPid\":$server,\"readAt\":${when(s.at)},\"processCount\":${out.len()},\"totalRssBytes\":$rss,\"totalCpuPercent\":${tenth(cpu)},\"processes\":[${std.text.join(out, ",")}],\"error\":$NONE}"
+}
+
+fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+fn ran_for(s: u64) -> str { if s >= 3600 { "${s / 3600}:${two(s / 60 % 60)}:${two(s % 60)}" } else { "${s / 60}:${two(s % 60)}" } }
+
+fn row(pid: u64, parent: u64, cpu_ms: u64) -> Row { Row { pid, parent, cpu_ms, rss: 100, start_ms: 5, name: "p$pid", state: "Running" } }
+
+test "a tree is in order, and use is counted between two readings" {
+    let rows: Vec<Row> = [row(1, 0, 0), row(10, 1, 0), row(20, 10, 0), row(31, 20, 50), row(40, 20, 0), row(41, 31, 0), row(99, 1, 0)]
+    let list = tree_of(rows, 20, 10)
+    let ids: Vec<u64> = []
+    for s in list { ids.push(s.row.pid) }
+    assert ids == [10, 20, 31, 41, 40] && list[0].cat == "electron-main" && list[3].depth == 2
+    let w = Watch {}
+    w.take(10_000, move list, 7, 5)
+    rows[3].cpu_ms = 1050
+    let _ = try rows.pop()
+    let _ = try rows.pop()
+    rows.push(row(77, 20, 0))
+    w.take(12_000, tree_of(rows, 20, 10), 6, 5)
+    assert w.begun == 1 && w.ended == 1 && w.samples[1].list[2].percent == 50.0
+    let v = t3.provider.js.parse(w.history(t3.provider.js.parse("{\"windowMs\":60000,\"bucketMs\":30000}") ?? .Null, true, true, 12_000)) ?? return assert false
+    assert t3.provider.js.list(v, "buckets").len() == 1 && t3.provider.js.int(t3.provider.js.list(v, "topProcesses")[0], "pid") == .Some(31)
+    let d = t3.provider.js.parse(w.descendants(20, 12_000)) ?? return assert false
+    assert t3.provider.js.int(d, "processCount") == .Some(3) && t3.provider.js.text(t3.provider.js.list(d, "processes")[0], "elapsed") == "0:11"
+    assert t3.provider.js.parse(w.snapshot(true, 12_000)) is .Some(_) && t3.provider.js.parse(Watch {}.snapshot(false, 1)) is .Some(_)
+    w.take(12_000 + WINDOW_MS + 1, [], 0, 0)
+    assert w.samples.len() == 1 && ran_for(3_725) == "1:02:05"
+}

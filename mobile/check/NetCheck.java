@@ -156,10 +156,10 @@ final class NetCheck {
     }
 
     private static void noticeQueue() {
-        String command = "Run a command\ntouch approved.txt";
+        String command = "Command approval\ntouch approved.txt";
         check("only a complete, verified and displayable command offers approval",
             NoticeQueue.approval(true, "q", command) && !NoticeQueue.approval(false, "q", command)
-            && !NoticeQueue.approval(true, "", command) && !NoticeQueue.approval(true, "q", "Run a command")
+            && !NoticeQueue.approval(true, "", command) && !NoticeQueue.approval(true, "q", "Command approval")
             && !NoticeQueue.approval(true, "q", command + "\nsecond") && !NoticeQueue.approval(true, "q", command + "\u202e")
             && !NoticeQueue.approval(true, "q", command + "...") && !NoticeQueue.approval(true, "q", command + "x".repeat(80)));
         NoticeQueue queue = new NoticeQueue();

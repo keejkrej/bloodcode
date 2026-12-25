@@ -12,7 +12,7 @@ export default async (t) => {
   const task = () => rows("SELECT * FROM scheduled_tasks")[0]
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
   await page.size(1200, 1500)
   await press("Settings", "button"); await press("Scheduled tasks"); await wait("No scheduled tasks yet")

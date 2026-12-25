@@ -190,14 +190,14 @@ try {
   requireThat("one sign-in opens four sets of threads with identical ids", issuer.tokens === 1 && new Set(machines.flatMap(keys)).size === 4)
   requireThat("the account page never offers pairing or exposes a test host", await js('!document.querySelector("#notice form") && !globalThis.t3page'))
   await environments()
-  const map = await wait(/^This app, 4 machines$/)
+  const map = await wait(/^This browser, 4 machines$/)
   const list = await nodes()
   requireThat("the Environments map lists four online machines and no pairing action", map && machines.every((m) => find(list, new RegExp("^" + m.name + ", Online"))) && !find(list, /Add environment|Pairing link/))
-  await press(/^Back/)
+  await key("Escape")
   await press(/^Review Studio, Example, on Studio,/)
   phase = "rename the selected thread"
   await key("k", 4); await pause(250); await type("Rename thread"); await pause(250); await key("Enter")
-  if (!await wait(/^Thread name$/)) throw new Error(phase)
+  if (!await wait(/^Thread title$/)) throw new Error(phase)
   await key("a", 4); await type("Studio edited"); await key("Enter")
   requireThat("a write reaches only the selected machine", await until(() => machines.every((m) => title(m) === (m.name === "Studio" ? "Studio edited" : "Review " + m.name))))
   const remembered = () => js('sessionStorage.getItem("bloodcode:fleet:open")')
@@ -222,7 +222,7 @@ try {
   requireThat("an offline machine keeps its threads beside the live ones", await wait(/^Review Lab, Example, on Lab, which is offline/) && await sidebar())
   await reload()
   await environments()
-  requireThat("after a cold reload the offline machine stays on the map", await wait(/^Lab, Offline/) && await wait(/^This app, 4 machines$/))
+  requireThat("after a cold reload the offline machine stays on the map", await wait(/^Lab, Offline/) && await wait(/^This browser, 4 machines$/))
   phase = "restart Lab"
   await lab.boot()
   requireThat("Lab automatically reconnects with no pairing or extra login", await wait(/^Lab, Online/) && issuer.tokens === 1)
@@ -249,6 +249,7 @@ try {
   await lab.boot()
   requireThat("a real pending token exchange shows approval without pairing", await wait(/^Lab, Waiting for approval/) &&
     pending(lab) === 1 && await wait(/^Office, Online/) && issuer.tokens === 1)
+  await press(/^List$/) // The account stands below the map.
   await press(/^Sign out…$/)
   await press(/^Sign out$/)
   phase = "wait for the dashboard to sign out"

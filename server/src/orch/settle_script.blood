@@ -1,0 +1,162 @@
+/// Runs the action a project has for threads that settle, such as one that tears down what its
+/// setup script made. A settlement is queued in its own write, so a server that stops before the
+/// script was typed runs it when it starts again. The scripts run one after another.
+namespace t3.orch
+
+/// How long a script may hold back the next one. It goes on running after that.
+const SLOT_MS: i64 = 300000
+/// How often a script looks again that waits for the last open thread of its worktree.
+const HELD_NS: u64 = 5_000_000_000
+
+/// Keeps the queue with an event of a thread, before the thread's own row changes.
+fn queue_settle_script(db: sqlite.Db, thread_id: str, kind: str, payload: J) needs { sqlite.Raw } fails { ReadError } {
+    if kind == "thread.settled" && payload.is_str("settledOverride", "settled") && payload.str_at("worktreePath") is .Some(_) && payload.str_at("settledAt") is .Some(at) {
+        // A settlement that is told again keeps its time.
+        let _ = rows(db, """
+            INSERT INTO pending_settle_scripts (thread_id, settled_at) SELECT ?1, ?2
+            WHERE NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND json_extract(payload_json, '$$.settledAt') = ?2)
+            ON CONFLICT (thread_id) DO UPDATE SET settled_at = excluded.settled_at
+            """, [.Text(thread_id.clone()), .Text(at.clone())])?
+    }
+    // The script tears down the worktree its thread settled in, never the one it moved to.
+    if kind == "thread.metadata-updated" {
+        let _ = rows(db, """
+            DELETE FROM pending_settle_scripts WHERE thread_id = ?1 AND EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads WHERE thread_id = ?1 AND json_extract(payload_json, '$$.worktreePath') IS NOT ?2)
+            """, [.Text(thread_id.clone()), json_val(payload, "worktreePath")])?
+    }
+}
+
+/// A script that is due, with the settlements it covers.
+struct Due { script: Script, thread: str, root: str, folder: str, covers: Vec<(str, str)> }
+enum Verdict { Run(Due), Wait, Drop(str) }
+
+/// Whether the settlement still stands, and where the thread works.
+fn still_settled(thread: J, at: str) -> Option<str> {
+    if !thread.lacks("deletedAt") || !thread.is_str("settledOverride", "settled") || !thread.is_str("settledAt", at) { return .None }
+    thread.str_at("worktreePath")
+}
+
+/// Whether a thread that is not settled works in the worktree. Children of its threads do not count.
+fn used_by_other(id: str, members: Vec<J>) -> bool {
+    let ids = members.map({ t => t.str_or("id", "") })
+    members.any({ t =>
+        let parent = if t.path("lineage", "parentThreadId") is .Some(.Str(p)) { p.clone() } else { "" }
+        !t.is_str("id", id) && t.lacks("archivedAt") && !t.is_str("settledOverride", "settled") && (parent.is_empty() || !ids.contains(parent))
+    })
+}
+
+fn judge(k: Bench, id: str, at: str) -> Verdict needs { sqlite.Raw, std.sys.Fs } fails { ReadError } {
+    let (thread, parent, members, project) = with_db(k.door, { db => try {
+        let thread = read_thread(db, id)? ?? J.Null
+        let folder = thread.str_or("worktreePath", "")
+        let parent = if thread.path("lineage", "parentThreadId") is .Some(.Str(p)) { read_thread(db, p)? ?? J.Null } else { J.Null }
+        let members = parsed_rows(db, "SELECT payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL AND json_extract(payload_json, '$$.worktreePath') = ?", [.Text(folder)])?
+        (thread, parent, members, read_project(db, thread.str_or("projectId", ""))? ?? J.Null)
+    } })?
+    let .Some(folder) = still_settled(thread, at) else { return .Drop("") }
+    let .Some(script) = script_for(J.stored(small_text(k.door.settings)), project, "runOnSettle") else { return .Drop("") }
+    if !((try std.sys.Fs.exists(folder)).ok() ?? false) { return .Drop("the thread's worktree no longer exists") }
+    if parent.is_str("worktreePath", folder) { return .Drop("") }
+    if used_by_other(id, members) { return .Wait }
+    if !may_run_for(k, thread, .Null) { return .Drop("") }
+    if t3.terminal.kind_of(k.shell) == "cmd" { return .Drop("its end cannot be seen in cmd.exe; install PowerShell") }
+    let covers: Vec<(str, str)> = []
+    for t in members { if t.str_at("settledAt") is .Some(when) { covers.push((t.str_or("id", ""), when.clone())) } }
+    .Run(Due { script, thread: id.clone(), root: project.str_or("workspaceRoot", ""), folder, covers })
+}
+
+fn dequeue(k: Bench, done: Vec<(str, str)>) needs { sqlite.Raw } {
+    let r = try with_db(k.door, { db => try { for d in done { let _ = rows(db, "DELETE FROM pending_settle_scripts WHERE thread_id = ? AND settled_at = ?", [.Text(d.0.clone()), .Text(d.1.clone())])? } } })
+    if r is .Err(_) {}
+}
+
+fn queued_scripts(k: Bench) -> Vec<(str, str)> needs { sqlite.Raw } {
+    let found = try with_db(k.door, { db => try { rows(db, "SELECT thread_id, settled_at FROM pending_settle_scripts ORDER BY settled_at, thread_id", [])? } })
+    let out: Vec<(str, str)> = []
+    if found is .Ok(list) { for r in list { out.push((r[0].text(), r[1].text())) } }
+    out
+}
+
+/// Types the script and waits for its end. Returns whether it stays queued.
+fn run_settle_script(k: Bench, d: Due, at: str) -> bool needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let b = k.door.board
+    let mine = [(d.thread.clone(), at.clone())]
+    let word = std.text.replace(uuid4() catch { _ => "00000000" }, "-", "")
+    // A shell of its own: an earlier one may still run something.
+    let w = open_script_in(b, k.w.terminals, k.shell, d.script, d.thread, d.root, d.folder, "settle-${d.script.id}-${word[0..8]}", now_ms()) catch { e => {
+        std.sys.Stdio.eprintln("the settle script of ${d.thread} was not started: $e")
+        dequeue(k, mine.to_vec())
+        return false
+    } }
+    defer end_watch(b, k.w.terminals, w)
+    w.asks = true
+    let begun = now_ms()
+    let told = false
+    loop {
+        if b.is_closing() { return !w.typed }
+        let _ = w.look(b, k.w.terminals, now_ms())
+        if w.asks && w.ready {
+            // The thread may have been taken up again while its shell started.
+            let now = try judge(k, d.thread, at)
+            if !(now is .Ok(.Run(_))) || !queued_scripts(k).contains((d.thread.clone(), at.clone())) {
+                close_script(b, k.w.terminals, w)
+                return true
+            }
+            w.asks = false
+            continue
+        }
+        if w.typed && !told {
+            dequeue(k, d.covers)
+            told = true
+        }
+        if w.gone || w.code is .Some(_) {
+            if !w.typed { std.sys.Stdio.eprintln("the settle script of ${d.thread} was not started: its terminal ended") }
+            dequeue(k, mine.to_vec())
+            // A failed one stays to be read.
+            if w.code == .Some(0) { close_script(b, k.w.terminals, w) }
+            return false
+        }
+        if now_ms() - begun > SLOT_MS {
+            std.sys.Stdio.eprintln("the settle script of ${d.thread} still runs; the next one may start")
+            dequeue(k, mine.to_vec())
+            return false
+        }
+        nap(40)
+    }
+}
+
+/// Goes through the queue once. Returns whether something in it has to wait.
+fn run_queued(k: Bench) -> bool needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let held = false
+    for (id, at) in queued_scripts(k) {
+        if k.door.board.is_closing() { return true }
+        // Another thread's script in the same worktree may have covered it.
+        if !queued_scripts(k).contains((id.clone(), at.clone())) { continue }
+        match (try judge(k, id, at)) {
+            .Ok(.Run(due)) => { if run_settle_script(k, due, at) { held = true } }
+            .Ok(.Wait) => { held = true }
+            .Ok(.Drop(why)) => {
+                if !why.is_empty() { std.sys.Stdio.eprintln("the settle script of $id was skipped: $why") }
+                dequeue(k, [(id.clone(), at.clone())])
+            }
+            // A database that is busy now can be read later.
+            .Err(_) => { held = true }
+        }
+    }
+    held
+}
+
+/// Runs until `settled` closes. It carries every thread that settles.
+fn run_settled(k: Bench, settled: std.sync.Channel<str>) needs { sqlite.Raw, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let held = run_queued(k)
+    loop {
+        match settled.recv_timeout(HELD_NS) {
+            .Ok(_) => { held = true }
+            .Err(.Closed) => return
+            .Err(_) => {}
+        }
+        if k.door.board.is_closing() { return }
+        if held { held = run_queued(k) }
+    }
+}
