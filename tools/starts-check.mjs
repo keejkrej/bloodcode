@@ -1,5 +1,5 @@
 // Starts projects the ways the command palette does, over the socket of a real server without a
-// network or a model: by name, from a folder and by cloning. Then finds files, lines and messages.
+// network or a model: by name, from a folder and by cloning, also side by side, cancelled and without the client. Then finds files, lines and messages.
 // usage: node tools/starts-check.mjs BINARY PORT
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -47,6 +47,45 @@ const added = await project("project.create", { title: "lamp", workspaceRoot: ta
 check("and added", added._tag === "Success", added);
 const pinned = await project("project.meta.update", { pinned: true });
 check("a project is pinned", pinned._tag === "Success", pinned);
+
+// The user's own ssh command, which reaches a server that answers once `gate` is there.
+const gate = path.join(root, "gate"), ssh = path.join(bin, "slow-ssh");
+fs.writeFileSync(ssh, `#!/bin/sh\nwhile [ ! -e '${gate}' ]; do sleep 0.1; done\nfor last; do :; done\nexec sh -c "$last"\n`, { mode: 0o755 });
+git(root, "config", "--global", "core.sshCommand", ssh);
+const remoteUrl = `ssh://git@example.invalid${bare}`;
+/** A client of its own that starts a clone and is gone once that is answered. */
+async function passing(projectId) {
+  const origin = `http://127.0.0.1:${port}`;
+  const { ticket } = await (await fetch(`${origin}/api/auth/websocket-ticket/rpc`, { method: "POST", headers: { authorization: `Bearer ${server.token}` } })).json();
+  const socket = new WebSocket(`${origin.replace("http", "ws")}/ws?orchestrationProtocol=2&wsTicket=${encodeURIComponent(ticket)}`);
+  await new Promise((done) => { socket.onopen = done; });
+  const exit = new Promise((done) => { socket.onmessage = ({ data }) => { for (const m of [JSON.parse(data)].flat()) if (m._tag === "Exit") done(m.exit); }; });
+  const payload = { projectId, title: projectId, createdAt: new Date().toISOString(), remoteUrl, destinationPath: path.join(root, "clones", projectId) };
+  socket.send(JSON.stringify({ _tag: "Request", id: "1", tag: "projectClone.start", payload, headers: [] }));
+  const answer = await exit;
+  socket.close();
+  return answer;
+}
+const clones = server.stream("subscribeProjectClones");
+const seen = (id) => clones.got.at(-1)?.find((c) => c.projectId === id);
+const phase = (id, word) => until(() => seen(id)?.phase === word, 15000);
+const started = [];
+for (const id of ["one", "two", "three"]) started.push(await passing(id));
+check("clones are answered before git is done", started.every((a) => a.value?.projectId) && started[0].value.cwd === path.join(root, "clones/one"), started);
+check("and go on without the client that asked", (await phase("one", "running")) && seen("two") && seen("three"), clones.got.at(-1));
+check("a second clone into one folder is refused", (await call("projectClone.start", { projectId: "four", title: "x", createdAt: "x", remoteUrl, destinationPath: path.join(root, "clones/one") })).value === undefined);
+const early = await call("orchestration.launchThread", { commandId: "early", ...{ createdBy: "user", creationSource: "web" }, threadId: "early", projectId: "one", title: "x", modelSelection: { instanceId: "codex", model: "m" }, runtimeMode: "full-access", interactionMode: "default", workspaceStrategy: { type: "root" }, initialMessage: { messageId: "early", text: "x", attachments: [] } });
+check("no thread starts in a folder that is still empty", JSON.stringify(early).includes("still being cloned"), early);
+const cancelled = await call("projectClone.cancel", { projectId: "two" });
+check("one is cancelled and leaves nothing", cancelled.value?.applied === true && (await phase("two", "cancelled")) && fs.readdirSync(path.join(root, "clones/two")).length === 0 && seen("one").phase === "running", cancelled);
+const long = server.stream("sourceControl.cloneRepository", { remoteUrl, destinationPath: path.join(root, "clones/old") });
+await until(() => fs.existsSync(path.join(root, "clones/old")), 15000);
+long.stop();
+check("a clone that only its client waits for ends with it", await until(() => !fs.existsSync(path.join(root, "clones/old")), 15000));
+fs.writeFileSync(gate, "");
+check("the others are done", (await phase("one", "done")) && (await phase("three", "done")) && fs.existsSync(path.join(root, "clones/one/src/lamp.ts")), clones.got.at(-1));
+check("a cancelled one is tried again", (await call("projectClone.retry", { projectId: "two" })).value?.applied === true && (await phase("two", "done")) && fs.existsSync(path.join(root, "clones/two/src/lamp.ts")), clones.got.at(-1));
+clones.stop();
 
 const files = await until(async () => { const r = await call("projects.searchEntries", { cwd: target, query: "lamp", limit: 60 }); return r.value?.entries.length ? r : pause(100); }, 5000);
 check("files are found", files?.value.entries.some((e) => e.path === "src/lamp.ts"), files);
