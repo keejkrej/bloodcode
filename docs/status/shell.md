@@ -98,7 +98,8 @@ be opened without signing in. The account connects other machines and lists thos
 - `pulls.blood` and `tasks.blood` have the panel for pull requests ([pull-requests.md](pull-requests.md)) and
   the page for scheduled tasks ([scheduled-tasks.md](scheduled-tasks.md)).
 - Behind the sidebar's foot (`sidebar_foot.blood`): `hub*.blood` are the pages for pull requests and issues of every machine, with
-  filters and saved views (kept in our preferences); `usage*.blood` is the usage window, with the limits of every account side
+  filters and saved views (kept in our preferences). `hub_choices.blood` searches authors, assignees, labels and projects in the
+  loaded rows and asks the hosts for more. `usage*.blood` is the usage window, with the limits of every account side
   by side and the history that the servers count. `hiddenNavigationEntries` hides the links.
 - The command palette: `palette.blood` (state and keys), `palette_pages.blood` (projects, appearance, themes, files, text in
   files, new projects and clones), `palette_search.blood` and `palette_view.blood`.
