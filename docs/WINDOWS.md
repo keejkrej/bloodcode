@@ -197,18 +197,25 @@ signals, `launchd` or `systemd`. What covers the same on Windows, with the built
 
 ## Codex accounts beside a shared home
 
-An additional Codex account has a home of its own that shares all but the sign-in with the usual one (`shadow.blood`). That needs no
-administrator: folders are linked by junctions, and files by symbolic links where Windows lets the user make them (Developer
-Mode), else by hard links. Removing any of them leaves alone what it leads to.
+An additional Codex account has a home of its own that shares all but the sign-in with the usual one (`shadow.blood`):
+folders are linked by junctions, which everybody may make, and files by symbolic links. Windows permits those only with
+Developer Mode on, or to an administrator. Nothing is copied or kept in step, so there is only ever one of each file.
 
-- With hard links, a file that one of the two homes saves by replacing it, as Codex does with `config.toml`, is only that home's
-  until the next look at the account, which comes at its start and every few minutes. `.bloodcode-shared` in the account's home
-  says of each shared file how it was at the last one. If one of the two has changed since, it counts for both, and the other is
-  kept as `config.toml.older` in the account's home. If both have, neither is touched: the account does not run, and its card says
-  what to do.
-- A file removed from the shared home becomes `NAME.older` in the account's home at the next look.
-- A folder or file that the account's home had before stays as it is. The account then does not run, and its card says what to move away.
-- Junctions need a local NTFS drive, and hard links both homes on the same one. Elsewhere the card says so.
+- Before anything is changed, a link of each kind is tried in a scratch folder in the account's home. If Windows does not permit
+  them, the account does not run, and its card says what to do: turn on Developer Mode in the Windows settings, or leave the
+  shadow home path empty and give the account a `CODEX_HOME` path of its own, which shares nothing.
+- A home that is linked already goes on when Developer Mode is turned off, until there is something new to link.
+- Junctions need both homes on local NTFS drives. Elsewhere the card says so.
+
+On every system:
+
+- Nothing in the shared home is made, changed or removed, and the account's home may not lie in it. If it lacks one of the folders that both homes need, the account does not
+  run, and its card names them. In PowerShell this makes the missing ones, for the usual home:
+  `'archived_sessions','sqlite','shell_snapshots','worktrees','skills','plugins','cache','logs','mcp-oauth-locks','thread-writer-locks','sessions' | % { mkdir -Force "$HOME\.codex\$_" }`
+- In the account's home only links that lead to the shared home, or to the one that was set before, are replaced or removed. A file or
+  folder that is there itself, or a link that leads elsewhere, stays as it is. The account then does not run, and its card says what
+  to move away. That also happens when a program saves a file by putting a new one in place of the link.
+- Removing a link, or the whole home of the account, leaves alone what the links lead to.
 
 The original leaves files out when it may not link to them.
 
