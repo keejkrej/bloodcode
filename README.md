@@ -1,7 +1,7 @@
 # Bloodcode
 
 Bloodcode is an unofficial rewrite of T3 Code's server, CLI and desktop app in Blood.
-Use the Mac app to work locally or control a Bloodcode server on another computer. Install
+Use the Mac or Windows app to work locally or control a Bloodcode server on another computer. Install
 Git and the Codex or Claude Code CLI separately on each machine that runs agents. Sign in
 to the provider there.
 
@@ -17,7 +17,7 @@ homes. It never imports threads, projects, secrets, scripts, permissions or mach
 
 ## Choose where to work
 
-**On this Mac**, the app starts its own server or connects to one already running for that home.
+**On this computer**, the app starts its own server or connects to one already running for that home.
 Choose **Add project** or **Add local project** and select a folder you trust. A new thread opens
 with supervised access by default. Local work needs no Railway account.
 
@@ -101,6 +101,10 @@ desktop/bundle --dev
 For a local trial, run `out/Bloodcode.app/Contents/MacOS/Bloodcode` from that shell to use the
 temporary home. Finder may open the app with your regular home. See the
 [Mac packaging guide](docs/DISTRIBUTION.md) for local verification and builds with a preset relay.
+
+The Windows app is built on a Mac too, with `tools/platforms/package.sh windows-x64` and
+`tools/platforms/setup/build.sh`, which makes the installer. The
+[distribution guide](docs/DISTRIBUTION.md#builds-on-github) describes the finished downloads and what the installer does.
 
 ### Linux and Windows servers
 

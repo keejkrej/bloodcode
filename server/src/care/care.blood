@@ -1,0 +1,117 @@
+/// What a server tells about itself to the pages Maintenance and Diagnostics: its processes, and the
+/// clean-up of its files. This server writes no traces, so it does not answer for those.
+namespace t3.care
+
+struct Held {
+    watch: Watch = Watch {}
+    /// The last clean-up as JSON, or `null`.
+    report: str = "null"
+    readers: Vec<t3.core.Target> = []
+    /// Its settings as they were at the last clean-up.
+    rules: str = ""
+    next_sweep: i64 = 0
+}
+
+pub struct Care { priv paths: wire.Paths, priv launcher: u64, priv held: std.sync.Shared<std.sync.Mutex<Held>> }
+
+/// `launcher` is the process of the desktop app that started this server, if one did.
+pub fn Care.new(paths: wire.Paths, launcher: Option<u64>) -> Care { Care { paths: paths.clone(), launcher: launcher ?? 0, held: std.sync.Shared.new_mutex(Held {}) } }
+pub fn Care.share(c: Care) -> Care { Care { paths: c.paths.clone(), launcher: c.launcher, held: c.held.share() } }
+pub fn Care.release(move c: Care) {
+    let Care { paths: _, launcher: _, held } = move c
+    held.release_mutex()
+}
+
+/// A changed rule acts at once, not only in the next hour.
+pub fn Care.settings_changed(c: Care, settings: std.json.Value) {
+    let rules = t3.config.text_of(cleanup_of(settings))
+    c.held.with_mutex({ mut h => if h.rules != rules { h.rules = rules.clone(); h.next_sweep = 0 } })
+}
+
+fn me() -> u64 needs { std.sys.Process } { std.sys.Process.pid().to_u64() }
+
+/// Reads the processes now.
+fn Care.look(c: Care) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    let rows = all_rows()
+    let took = (std.sys.Clock.now() - begun) / 1000
+    let list = tree_of(rows, me(), c.launcher)
+    let now = t3.config.now_ms()
+    if list.len() == 0 { return }
+    c.held.with_mutex({ mut h => h.watch.take(now, list.clone(), rows.len(), took); h.watch.next = now + h.watch.gap() })
+}
+
+fn send(out: std.sync.Sink<t3.core.Frame>, to: Vec<t3.core.Target>, json: str) { for t in to { let _ = out.send(t3.core.Frame { to: t.clone(), text: wire.rpc.chunk(t.request, "[$json]") }) } }
+
+fn Care.clean(c: Care, manual: bool, out: std.sync.Sink<t3.core.Frame>) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let report = sweep(c.paths, manual)
+    send(out, c.held.with_mutex({ mut h => h.report = report.clone(); h.readers.clone() }), report)
+    report
+}
+
+/// Until `quit` closes: a sample when one is due, and the clean-up every hour.
+pub fn Care.keep(c: Care, quit: std.sync.Channel<()>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    c.settings_changed(t3.config.load_settings(c.paths).value)
+    while quit.recv_timeout(SECOND_NS) is .Err(.Timeout) {
+        let now = t3.config.now_ms()
+        let (look, sweep) = c.held.with_mutex({ mut h => (can_read_processes() && now >= h.watch.next, now >= h.next_sweep) })
+        if look {
+            c.look()
+            let (to, json) = c.held.with_mutex({ mut h => (h.watch.viewers.clone(), if h.watch.viewers.len() > 0 { h.watch.snapshot(c.launcher != 0, now) } else { "" }) })
+            send(out, to, json)
+        }
+        if sweep {
+            c.held.with_mutex({ mut h => h.next_sweep = now + 3_600_000 })
+            let _ = c.clean(false, out)
+        }
+    }
+}
+
+fn leave(mut list: Vec<t3.core.Target>, to: t3.core.Target) { list.retain({ t => t.conn != to.conn || (!to.request.is_empty() && t.request != to.request) }) }
+
+fn said(pid: i64, signal: str, why: str) -> t3.core.Reply { .Value("{\"pid\":$pid,\"signal\":\"$signal\",\"signaled\":${why == ""},\"message\":${if why == "" { NONE } else { some(q(why)) }}}") }
+
+/// Ends a process that this server started. The page may be old, so all is read again first.
+fn Care.signal(c: Care, input: std.json.Value) -> t3.core.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pid = t3.provider.js.int(input, "pid") ?? return .Defect("Missing key\n  at [\"pid\"]")
+    let started = t3.provider.js.int(input, "startTimeMs") ?? return .Defect("Missing key\n  at [\"startTimeMs\"]")
+    let name = t3.provider.js.text(input, "signal")
+    let number = match name { "SIGINT" => 2i32, "SIGKILL" => 9i32, _ => return .Defect("Expected \"SIGINT\" | \"SIGKILL\"\n  at [\"signal\"]") }
+    if pid <= 1 { return .Defect("Expected a positive number\n  at [\"pid\"]") }
+    let id = pid.to_u64()
+    if id == me() { return said(pid, name, "Refusing to signal the T3 server process.") }
+    let list = tree_of(all_rows(), me(), c.launcher)
+    let at = list.find_index(|s| s.row.pid == id) ?? return said(pid, name, "Process $pid is not a signalable T3 backend descendant.")
+    if list[at].cat != "server-child" { return said(pid, name, "Process $pid is not a signalable T3 backend descendant.") }
+    if list[at].row.start_ms.to_i64() != started { return said(pid, name, "Process $pid no longer matches the selected process identity.") }
+    if (try std.sys.Process.kill(id, number)) is .Err(_) { return said(pid, name, "Failed to signal process $pid.") }
+    said(pid, name, "")
+}
+
+/// Answers this area's methods. On Windows processes are not read, so those are unknown there.
+pub fn Care.handle(c: Care, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if tag == t3.core.CANCEL { c.held.with_mutex({ mut h => leave(mut h.watch.viewers, to); leave(mut h.readers, to) }); return .Unknown }
+    match tag {
+        "server.runStorageCleanup" => { c.held.with_mutex({ mut h => h.next_sweep = t3.config.now_ms() + 3_600_000 }); return .Value(c.clean(true, out)) }
+        "server.getStorageCleanupReport" => {
+            c.held.with_mutex({ mut h => h.readers.push(to.clone()); send(out, [to.clone()], h.report) })
+            return .Streaming
+        }
+        "subscribeResourceTelemetry" | "server.getResourceTelemetryHistory" | "server.getProcessResourceHistory" | "server.getProcessDiagnostics" | "server.signalProcess" => { if !can_read_processes() { return .Unknown } }
+        _ => return .Unknown
+    }
+    let input = t3.provider.js.parse(payload) ?? .Null
+    if tag == "server.signalProcess" { return c.signal(input) }
+    let old = tag == "server.getProcessResourceHistory"
+    if tag == "server.getProcessDiagnostics" || c.held.with_mutex({ mut h => h.watch.samples.len() == 0 }) { c.look() }
+    let now = t3.config.now_ms()
+    if tag == "server.getProcessDiagnostics" { return .Value(c.held.with_mutex({ mut h => h.watch.descendants(me(), now) })) }
+    if tag != "subscribeResourceTelemetry" { return .Value(c.held.with_mutex({ mut h => h.watch.history(input, old, c.launcher != 0, now) })) }
+    c.held.with_mutex({ mut h =>
+        h.watch.viewers.push(to.clone())
+        // The next sample comes soon, so that use is known.
+        h.watch.next = 0
+        send(out, [to.clone()], h.watch.snapshot(c.launcher != 0, now))
+    })
+    .Streaming
+}

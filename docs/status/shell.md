@@ -63,6 +63,35 @@ be opened without signing in. The account connects other machines and lists thos
 - `shell/marks.blood` has `provider_mark`, `provider_badge` (the letters that tell accounts of one provider apart)
   and `project_badge`. The states `icons` and `icons-light` show all of them.
 
+## The window on Windows
+
+`native_win.c` puts a window procedure of its own in front of the toolkit's while the window is made
+(`t3_shell_claim` or `t3_shell_place` prepare that, so they come before the window). The window has the
+system's frame, shadow, snapping and animations but no title bar: the app's top bar moves it, and
+`chrome.blood` draws the three buttons at the right end from what `t3_shell_caption` tells. Their
+place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 shows its snap layouts there.
+`App.has_lights` and `App.caption_w` are the only questions the views ask about either system.
+
+- Alt alone opens a menu with the Mac menu bar's commands; F10 stays a key for programs in a terminal. F11 is
+  full screen. Ctrl+Q follows the quit setting, also from a page of the browser panel; the X and Alt+F4 end the
+  app at once, as in the original.
+- `strip_controls` in `host.blood` lists what can be pressed in the title bar's strip. The rest of it moves the window.
+- A place counts in points of its screen, so `desktop-settings.json` keeps that screen's scale beside it
+  (`scalePercent`). `native_win_place.h` finds the screen again; `native_win_place_check.c` tries it with several.
+- One app runs per Bloodcode home. A second start hands its `bloodcode://` link over (`t3_shell_claim`), shows the
+  window and ends. Beside a link every other argument is ignored, also by the C
+  side's own look at the command line, because a web page may have written it.
+- `native_win_files.c` has dropped files, thumbnails (WIC) and the hint for Ctrl+Q; `native_win_toast.c` the
+  notifications, through WinRT. A click opens the thread's link, so the scheme has to be registered.
+- `notify.blood` decides what is worth a notification there; `notices.blood` does for the Mac, and has the toasts for both.
+- `secrets_win.c` keeps sessions in `native-client-sessions.sealed`, sealed with the user's Data Protection key.
+  `secrets_win_check.c` checks it.
+- Window checks keep the window cloaked. `BLOODCODE_TEST_SEEN=1` shows it, for pictures of the screen: the
+  toolkit's own `screenshot` writes nothing for a real window on Windows, only for a render without one.
+- The toolkit blurs nothing there: menus are solid (`App.blurs`), and the settings window covers what lies behind it more.
+
+`tools/platforms/windows-try/30-shell.ps1` checks all this on a real Windows, on a branch `try/NAME`.
+
 ## How it fits together
 
 - `host.blood` is the only loop that does I/O. It reads `client.data()` when `wake_fd` says so, sends
@@ -71,9 +100,21 @@ be opened without signing in. The account connects other machines and lists thos
   and `App.is_slim()` are the only questions the screens ask about it.
 - `update.blood` turns messages into state, `frame.blood` draws it. Views do no I/O.
 - `side.blood` is the bar above a thread (project, "/", title with its menu, and the buttons for details, terminal
-  and right panel), the head and the empty list of the right panel, and the details card. `hover.blood` is the card
+  and right panel) and the head of the right panel. `hover.blood` is the card
   beside a thread's row. `brand.blood` draws the app's name; `BRAND_W` there is its width, which the sidebar's
   least width follows. `marks.blood` draws a provider's mark with the letters of its account.
+- The right panel keeps its tabs for each thread (`App.panels`, saved as `rightPanels`): `tabs.blood` has the strip,
+  its menu and the list of what can be opened, `files.blood` the tree and search, `file_bar.blood` the path above a
+  file, `panel_terms.blood` terminals that live in a tab, `agents.blood` the subagents. Linked items are the pull
+  requests of `pulls.blood`.
+- `details.blood` is the details card: which rows there are, their order and their menu. `meters.blood` draws its
+  tasks, context and machine load, `scripts.blood` the project's actions, `editors.blood` "Open in", `refs.blood`
+  the branch picker. Which rows are off is in the server's settings, whether the card is closed in ours.
+- `thread_menus.blood` has a thread's menu for the title and the row, with inner menus (`MenuItem.sub`).
+  `thread_groups.blood` groups threads and edits a group's name, colour and icon, `row_drag.blood` sorts pinned and
+  active rows by dragging.
+- `App.order` and `Action.Ask` send a request a view words itself; the answer is in `Data.answer(of, key)`.
+  `Data.can(id, ability)` asks what a server can do. Without the ability the control is not there.
 - `pane.blood` joins the chat pane (`desktop/src/chat`, see [chat.md](chat.md)) to the window: where it
   sits, which keys are its own, and its actions and effects. `turn` there is the window's update.
 - `drafts.blood` keeps drafts in `userdata/bloodcode-drafts.json`: readable only by its owner, replaced in
@@ -123,21 +164,49 @@ be opened without signing in. The account connects other machines and lists thos
   chat (`fileLinkOpenTarget`), `client/file.blood` reads them. "Copy file" puts the file itself on the
   clipboard, but nothing of T3's own state.
 - Several machines: `machines.blood` (state), `machines_act.blood` (what is pressed), `machines_view.blood`
-  (Settings > Environments and its dialogs) and `machines_map.blood`. Every id names its machine, see [client.md](client.md).
+  (their dialogs). Every id names its machine, see [client.md](client.md). Settings > Environments is `env_act.blood`
+  (what is on the map, chosen and dragged), `env_plan.blood` (where the map puts it: arithmetic after the original's
+  `fleetMap` layout, tested for overlaps), `env_map.blood` (drawing), `env_details.blood` (what is chosen, under the map),
+  `env_rows.blood` (the list, a machine's row and routes) and `env_several.blood` (the link dialogs; several links are
+  a queue of one job each). Below 768 points only the list shows.
 - Settings are a window over the dimmed app. `settings_pages.blood` has the order, groups and icons of the pages and
   which of them show; `settings_frame.blood` the window, its list and header; `settings_search.blood` the search;
   `settings_kit.blood` the cards, rows and controls; `settings.blood` reading, storing and the actions;
-  `settings_rows.blood` rows made from a table, and "Applying settings for …". Each page is a file `settings_NAME.blood`
+  `settings_rows.blood` rows made from a table, and "Applying settings for …"; `settings_scope.blood` the settings of all
+  machines at once. With several machines that is what a page starts with: a change goes to every connected one, and
+  where they differ the control says "Mixed". Providers, tasks and a project's own settings stay with one. Each page is a file `settings_NAME.blood`
   with `NAME_rows()` for what is a plain setting and `draw_NAME(a, p, mut v)`; Environments and Scheduled tasks are in
-  `machines_view.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
+  `env_rows.blood` and `tasks_view.blood`. A new page adds one line to each `match` in `settings_pages.blood`, and
   an action enum of its own under `PageAct`. A page without anything that works stays out of `has_page`.
 - A chosen project's settings go to `projectSettingsOverrides`, always as the whole entry; an empty one goes away.
+- Code pages: `settings_projects.blood` and `projects_view.blood` (name, icon, folders, archive, removal), `action_editor.blood`
+  (actions: `App.actions_of(project)` says which count), `settings_hosts.blood` (tools and logins), `settings_worktrees.blood`,
+  `clone.blood`. What they are typing and asking is in `code.blood`; a value counts as saved when the server says so.
 - What the settings of this device do: `tastes.blood` (chat, times, colors, order of projects) and `notices.blood`
   (toasts, notifications, sound). The chat gets its part as `Env.taste`, see `chat/taste.blood`.
 - Voice: `voice.blood` (state), `voice_io.blood`, `native_voice.m`. Speech is recognised with
   `requiresOnDeviceRecognition`; a language this Mac cannot do alone is refused before anything asks for
   the microphone. In a check the microphone is a generated tone, the recogniser follows a script, and
   the system voice writes into memory.
+- On Windows the panel is `native_preview_win.c`, with a page of Microsoft Edge WebView2 for each tab in a
+  child window over the drawing. The runtime is found through Edge's updater, as Microsoft's loader does;
+  only the SDK's header is needed to build, pinned in `sysroot-windows.sh`. Pages keep their data in
+  `browser` in the state folder, have no web messages or host objects, and the rules of the Mac. The
+  toolkit wants its drawing above all child windows; our `DCompositionCreateDevice` puts it beneath them.
+  Agents work through DevTools calls inside the process, no port is opened. Without the runtime the panel
+  says so and links to Microsoft's page.
+- Voice on Windows is `native_voice_win.c`: SAPI, whose recogniser and voices work without a network. The
+  newer recogniser of Windows sends free dictation to Microsoft and is not used, so dictation is there only
+  for languages whose older recogniser is installed, and is less exact than on the Mac. Without one the
+  microphone's button stays away. `native_mic_win.c` lists microphones and runs the ten second test.
+- `pages_win_check.sh OUT_EXE` builds both without Blood into a program that tries them on Windows with a real
+  mouse and keys; `windows-try/40-preview.ps1` and `50-voice.ps1` run the app's own checks there.
+- Voice settings: `voice_set.blood`, `voice_mics.blood`, `mic_trial.blood` (the ten second test), `voice_words.blood` (the
+  dictionary) and `voice_tidy.blood`, which has the server clean a transcript up; without an answer in 60 s the words stay as heard.
+- Keybindings: `keymap.blood` (names, conflicts, conditions as a tree), `keys_act.blood`, `settings_keybindings.blood` and
+  `settings_when.blood`. The rules are the server's (`Data.keys`), so a change there or in the file holds at once.
+- Fonts and sizes: `type.blood` and `settings_type.blood`. Glass menus and sliding panels: `glass.blood`.
+- SnapShots, Mac only: `snap.blood`, `snap_setup.blood`, `snap_io.blood`, `native_snap.m`.
 - In a browser (`App.in_browser`) the panel and voice have no buttons; their effects answer with a message.
 
 ## Works
@@ -177,6 +246,10 @@ be opened without signing in. The account connects other machines and lists thos
 | Chat width, visible steps, 24 hours, the send shortcut, opening at the last message, diffs, contrast, blue and orange, project order, toasts | Tests and PNGs |
 | Default keybindings | All 102 equal the file the official server writes, in the same order |
 | `keybindings.json`, `client-settings.json` read again when the window gets focus or connects | Tests |
+| Settings > Keybindings: search, recording, conflicts, conditions, add, unassign, remove, reset; an edit of `keybindings.json` holds as well | Tests; PNGs beside the original's; `web/steps_keys.mjs` with a real server and browser |
+| Settings > Appearance: font families and sizes with samples, glass opacity, panel animations | Tests; PNGs beside the original's |
+| Settings > Voice: microphone order and test, dictionary, clean-up by a model, voice, speed | Tests with stand-ins; PNGs; clean-up over HTTP with a stand-in `claude` |
+| Settings > SnapShots: setup, shortcut, sound, flash, the picture in the draft | Tests with the system's answers typed in; PNGs beside the original's |
 | Themes: five pairs and the app's own, light and dark apart, the server's `environment.json` theme once, own colors with a live editor, VS Code import | Tests; PNGs; one switched in the real window |
 | Contrast in every shipped theme, on every surface: 4.5 to 1 for text, code and terminal, 3 to 1 for faint text and line numbers | Tests, also with odd canvas and accent pairs |
 | Browser panel: typed address, clicks and typing in the page, Cmd+R, Cmd+L, Escape, tabs, new windows as tabs, reload, failure page | Real window, test page |
@@ -202,10 +275,11 @@ be opened without signing in. The account connects other machines and lists thos
 
 - Opening the installed bundle from Finder and launching it by a link, which would register the scheme.
 - A production Railway login and access to a user's Keychain. Tests use synthetic sessions.
-- System notifications, their sound and what a click on one opens, on a screen. Linux and Windows show none yet.
+- System notifications, their sound and what a click on one opens, on a screen. Linux shows none yet.
 - Dragging the window by its title bar, VoiceOver, and full-screen by hand.
 
-- Voice by hand: the first press of the microphone (macOS asks for speech recognition, then for the
+- SnapShots with the real system: both permissions, capturing another app's window, its text, and the shortcut from another app.
+- Voice by hand: the microphone test, the first press of the microphone (macOS asks for speech recognition, then for the
   microphone), real speech, a denied permission, a missing dictation language, and how reading sounds.
 - The browser panel on a screen: how the page sits in its place, the menu and palette over it, dialogs
   of a page as the user sees them, trackpad gestures, and cookies after a restart. The inspector: a check only
@@ -214,12 +288,15 @@ be opened without signing in. The account connects other machines and lists thos
 
 ## Missing compared with the original
 
-- Terminals in the right panel, "add selection to composer" and the size of a grid shared with another client. A
+- "Add selection to composer" in a terminal and the size of a grid shared with another client. A
   hidden terminal is detached and loads its history again when shown.
 - The window's frame: no pages for pull requests, issues and usage, so the sidebar's foot has only Settings; no
-  Files, Linked items, Device or Subagents in the right panel; no project scripts in the details; no tooltips;
-  threads without a project; the blur behind dialogs.
-- Thread groups, moving a thread to another project: not in the model.
+  Device in the right panel; the blur behind dialogs.
+- Right panel: a side chat opens in the main area, not in a tab; several tabs cannot be selected at once; no "Mute".
+- Details card: no usage limits or repositories, rows cannot be reordered, issues open in the browser, git actions
+  open the linked items. The running task is the first open one of the plan, because the plan does not say.
+- A group's icon is one of 60, without search, emoji or letters.
+- Moving a thread to another project: not in the model.
 - Themes: a theme's own `css`, sidebar pictures and background images. The choice, the light or dark mode
   and own themes are kept in our own files, because the original keeps them in the browser's storage.
 - Agents in the browser: only the left button. Sign-in questions of a server (HTTP authentication) cannot
@@ -228,14 +305,19 @@ be opened without signing in. The account connects other machines and lists thos
   own keys do (menus, some shortcuts) does not happen. Snapshots carry no console or network entries.
 - The browser panel lacks the device toolbar (the menu has the panel's size, a phone's and a tablet's), picking elements and notes for the agent, picture in picture,
   profiles, downloads, and tabs after a restart.
-- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, choosing a microphone or a
-  voice, own words, clean-up by a model, pause, and marking the word being read are not there. Enter ends a
+- Voice: only this Mac's recogniser and voices. Downloaded and cloud models, a dictionary shared through the server,
+  pause, and marking the word being read are not there. Enter ends a
   recording without sending it.
 - Settings: a page shows only what has an effect here. What else is stored is listed under Maintenance and never
-  dropped. Without a page: SnapShots, Tools, Devices, Sharing & access. Left out of the others: language, usage data,
-  font sizes and families, sidebar opacity, HTML preview width, math, rich text composer, resizing images, navigation
-  entries, project grouping, thread details, side chat target, proactive panels, editing snooze times and keybindings,
-  hosts and issue trackers, storage clean-up, default actions, and one change for all environments at once.
+  dropped. Without a page: Tools, Devices. Left out of the others: language, usage data,
+  the family of the interface's font (the toolkit draws that in the system's; a browser can choose), HTML preview width, shared panel width, math, rich text composer, resizing images, navigation
+  entries, project grouping, side chat target, proactive panels, editing snooze times,
+  hosts other than GitHub, issue trackers, pull request routing, worktree layouts, own picture files as project icons,
+  and importing projects and scripts.
+- Labs offers only the boring sidebar: the original's other experiments do nothing here. Diagnostics shows what the
+  server sends: Bloodcode's own sends processes and use, but no traces. A newer app version is looked for only from
+  About and must be downloaded by hand. The sidebar's update button updates agents, never a server.
+- The right panel does not slide, and the composer is not glass: the toolkit blurs only under menus and dialogs.
 - Word wrap applies to changes and files; code in messages always wraps.
 - Commands for missing features have no effect, and their keys stay free.
 - The window remembers its size and position. Maximized state is still missing.
