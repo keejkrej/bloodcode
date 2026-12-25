@@ -147,6 +147,8 @@ BLOOD_CC="$clang" "$openssl" windows-x64 "$work/root/include" "$lib"
 # corners are made of them, so a long sidebar needs more: this raises both (desktop/src/shell/frame_tests.blood counts).
 # It also fills whichever pixels have their middle in a rectangle: at 150 % a line of one point came out one pixel
 # wide here and two there, or both. So plain lines are put on whole pixels first, a point at 150 % on one, as browsers do.
+# And it waits for the graphics card without end. On a runner, whose card is a program, that news got lost once in
+# twenty times, and a closed app stayed as an empty window. So it looks for itself too, and gives up after 5 s.
 # For a windowed program BLOODCODE_WINDOWS_SUBSYSTEM is windows, and the compiled resource BLOODCODE_WINDOWS_RES
 # takes the place of the one that Blood makes, which has neither an icon nor our version.
 cat > "$work/root/include/bloodcode-lines.h" <<'H'
@@ -161,6 +163,8 @@ cat > "$work/root/include/bloodcode-lines.h" <<'H'
             q_->rect[a_] = floorf(q_->rect[a_] * (scale) + 0.5f) / (scale); \
         } \
     }
+#define BLOODCODE_FENCE(g, val) \
+    for (int i_ = 0; i_ < 50 && ID3D12Fence_GetCompletedValue((g)->fence) < (val); i_++) (void)WaitForSingleObject((g)->fence_ev, 100u)
 H
 cat > "$work/root/bin/clang" <<W
 #!/bin/sh
@@ -173,9 +177,10 @@ case " \$* " in
                 --target=*) a=--target=x86_64-w64-windows-gnu ;;
                 */win/d3d12_win.c)
                     own=\$(mktemp -d) || exit 1
-                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/' "\$a" > "\$own/d3d12_win.c" || exit 1
+                    sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/;s/^( +).void.WaitForSingleObject.g->fence_ev, INFINITE.;/\\1BLOODCODE_FENCE(g, val);/' "\$a" > "\$own/d3d12_win.c" || exit 1
                     [ "\$(grep -c '^#define MAX_[TS].* 32768u\$' "\$own/d3d12_win.c")" = 2 ] || { echo "clang: d3d12_win.c names its limits otherwise" >&2; exit 1; }
                     grep -q BLOODCODE_LINES "\$own/d3d12_win.c" || { echo "clang: d3d12_win.c copies its rectangles otherwise" >&2; exit 1; }
+                    grep -q BLOODCODE_FENCE "\$own/d3d12_win.c" || { echo "clang: d3d12_win.c waits otherwise" >&2; exit 1; }
                     # In place of the real one, for Blood wants to read in clang's list of files that they are the package's.
                     at=\$(cd "\${a%/*}" && pwd)/d3d12_win.c
                     printf '{"version":0,"use-external-names":false,"roots":[{"type":"file","name":"%s","external-contents":"%s"}]}' "\$at" "\$own/d3d12_win.c" > "\$own/overlay.yaml" ;;
