@@ -43,7 +43,7 @@ account can be reached even when a stand-in is missing.
 | Merging and auto-merge, in the ways the repository allows. The project's own setting comes first | Live |
 | Ready for review, back to draft, closing, reopening, leaving a merge queue | Tests |
 | Running the failed checks again, with the names of those that did not start. Only shown when the server says it can (`capabilities.rerunChecks`) | Live |
-| New commits came in: nothing is reviewed or merged until "Show them" was pressed | Live |
+| New commits came in: nothing is reviewed or merged until "Load new commits" was pressed | Live |
 
 It shows when the server announces `threadPullRequests`.
 

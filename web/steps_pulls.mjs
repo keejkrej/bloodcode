@@ -51,11 +51,14 @@ export default async (t) => {
   const { page, say, wait, seen, reads, press, shot, key, type, sleep, requests, git } = t
   const writes = () => requests().filter((r) => r.writes)
   // The palette waits for the server to tell about them; the bar itself has no button for it.
-  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); if (await seen(/^Show linked items/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
+  const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show linked items"); await sleep(250); const open = (await seen(/^Hide linked items/, "button")).length > 0; if (!open && (await seen(/^Show linked items/, "button")).length) { await key("Enter"); return await sleep(300) } await key("Escape"); if (open) return await sleep(300); await sleep(500) } }
   await page.go(`${t.origin}/pair#token=${t.code}`)
   if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
-  say((await seen("Pull requests", "button")).length === 0, "a thread that is not there yet has no pull requests")
+  // The button of that name in the sidebar's foot is for the page of all of them.
+  await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(600)
+  say(await wait(/^Search commands, projects/) && (await seen(/^Show pull requests/, "button")).length === 0, "a thread that is not there yet has no pull requests")
+  await key("Escape"); await sleep(300)
   await press("Message"); await type("WRITE one.txt first"); await key("Enter")
   say(await reads(/Wrote +one\.txt\./), "a turn changes a file")
 
@@ -72,15 +75,18 @@ export default async (t) => {
 
   await press(/^Teach it five, #5/)
   say(await reads(/It +counts +to +five +now\./) && !(await reads(/a note to the author/, 200)), "it can be read")
-  say(await wait("2 failed, 1 passed"), "its checks are summed up")
+  say(await wait("Checks: 2 of 3 failing", { role: "button" }), "its checks are summed up")
   await shot("page")
-  await press("Show changes", "button")
-  say(await reads(/five\.txt/, 20000), "its changes show in the diff panel")
+  await press("Code", "button")
+  say(await reads(/five\.txt/, 20000), "its changes show in the same panel")
+  await press("Expand diff of five.txt", "button")
+  say(await wait("Collapse diff of five.txt", { role: "button" }) && await wait("Remark on line 1 of five.txt"), "with the lines of a file that is opened")
   const calls = requests().map((r) => r.name)
   const read = calls.indexOf("GET repos/acme/app/pulls/5")
   say(read >= 0 && calls.indexOf(`GET repos/acme/app/compare/${t.baseRefOid}...${t.head}`, read + 1) > read && requests().every((r) => !r.unknown), "the diff compares the exact base and head after checking both revisions")
   await shot("changes")
-  await press("Close diff"); await wait("Back to the list")
+  await press("Summary", "button")
+  say(await reads(/It +counts +to +five +now\./), "and its summary again")
   await press("Back to the list", "button")
 
   say(writes().length === 0, "looking around wrote nothing")

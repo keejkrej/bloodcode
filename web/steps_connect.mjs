@@ -11,7 +11,9 @@ export async function machines({ port }) {
   const official = process.env.OFFICIAL_T3
   if (!official) throw new Error("OFFICIAL_T3 is not set")
   const root = realpathSync(mkdtempSync(join(tmpdir(), "t3-web-connect-"))), f = fleet(root), ca = f.certificate("ca")
-  const one = f.machine("one", official, port + 1, { environmentName: "One" }, { NODE_EXTRA_CA_CERTS: ca.pem }), two = f.machine("two", official, port + 2, { environmentName: "Two" })
+  // One of ours, in the place of an official one, takes a page from elsewhere only when told.
+  const page = { BLOODCODE_WEB_ORIGIN: "http://127.0.0.1:" + port }
+  const one = f.machine("one", official, port + 1, { environmentName: "One" }, { NODE_EXTRA_CA_CERTS: ca.pem, ...page }), two = f.machine("two", official, port + 2, { environmentName: "Two" }, page)
   await Promise.all([one.start(), two.start()])
   // It links to no plain loopback address, but takes one that is written like this.
   const host = `[::ffff:7f00:1]:${port + 3}`, cert = f.certificate("leaf", "IP:127.0.0.1,IP:::ffff:127.0.0.1", ca), door = await f.proxy("127.0.0.1", port + 3, two.port, cert)
@@ -67,7 +69,7 @@ export default async (t) => {
   say((await store("t3code-machines", "sessions")).some(([k]) => k === id) && (await seen(/known only through a link/)).length === 0, "with a session of its own")
   await press("Close settings", "button")
 
-  await palette("New thread on Two"); await wait("Project folder"); await type(more.dir); await sleep(100); await key("Enter"); await sleep(1200)
+  await palette("New thread on Two"); await t.pickFolder(more.dir); await sleep(1200)
   await palette("New thread on Two"); await sleep(300); await reads(/ · Two/)
   await press("Message"); await type("WRITE where.txt two"); await key("Enter")
   say(await reads(/Worked for/, 15000), "a thread is worked on there")
@@ -85,7 +87,7 @@ export default async (t) => {
   const named = new RegExp(title.slice(0, 12).replace(/[^\w ]/g, ".")), row = await wait(named, { ms: 9000 }) && (await seen(named))[0] // The last one is the header's.
   say(row, `loaded again without it, the page still lists its thread (${title})`)
   if (row) { await t.mouse(row.x + row.w / 2, row.y + row.h / 2); await sleep(400) }
-  say(await reads(/Two is away\. Only the list of its threads is kept here/, 12000) && (await seen("Message")).length === 0, "which says why its messages are not there, and takes no new one"); await shot("away")
+  say(await reads(/This thread is on Two, which does not answer\. Its messages appear once it does/, 12000) && (await seen("Message")).length === 0, "which says why its messages are not there, and takes no new one"); await shot("away")
   await environments()
   say(await wait(/^Two, Offline/, { ms: 9000 }) && await press(/^Two, Offline/) && await reads(/as of (just now|.* ago)/), "the machine's row says how old the list is"); await shot("old")
   await more.two.start()
