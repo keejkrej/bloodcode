@@ -197,42 +197,41 @@ signals, `launchd` or `systemd`. What covers the same on Windows, with the built
 
 ## Codex accounts beside a shared home
 
-An additional Codex account has a home of its own that shares all but the sign-in with the usual one (`shadow.blood`):
-folders are linked by junctions, which everybody may make, and files by symbolic links. Windows permits those only with
-Developer Mode on, or to an administrator. Nothing is copied or kept in step, so there is only ever one of each file.
+An additional Codex account has a home of its own beside the usual one, which it shares through links (`shadow.blood`). Nothing
+is copied or kept in step. Only these names are ever linked or looked at:
 
-- Links to files are made first. If Windows does not permit them, there is no link at all, the account does not run, and its card
-  says what to do: turn on Developer Mode in the Windows settings, or leave the shadow home path empty and give the account a
-  `CODEX_HOME` path of its own, which shares nothing.
-- A home that is linked already goes on when Developer Mode is turned off, until there is a new file to link.
-- Junctions need both homes on local NTFS drives. Elsewhere the card says so, and for a path of the network, or a drive letter that
-  stands for one, before anything is made.
+| Names | |
+| --- | --- |
+| `sessions`, `archived_sessions`, `thread-writer-locks` | Needed. Without them the account would not see the same threads, or two programs could write one thread. If the shared home lacks one, it is made there, empty. |
+| `skills`, `plugins`, `rules`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. |
+
+Everything else belongs to the home it is in, whatever a later Codex adds: `auth.json`, the sign-ins to MCP servers
+(`.credentials.json`, `secrets`), caches, and the folders of Codex's own service. The databases are the shared ones, through
+`CODEX_SQLITE_HOME` and not by links. An account folder that the original laid out, with links to other names too, works as it is.
+Of the plugins that come with the Codex app the account has those that are installed in the shared home; it does not list the others.
+
+Codex makes a `skills` folder in a home the first time it runs there, and with the first thread `sessions` and `thread-writer-locks`.
+So give the account a folder in which no thread was started yet, best an empty one.
+
+On every system Bloodcode only makes what is not there. It never removes, renames, replaces or writes anything that exists in
+either home. It refuses the account, says why on its card and changes nothing when
+
+- the two homes are the same folder, or one lies in the other. Links are followed, so another spelling makes no difference.
+- the account's home has something else under one of the three needed names. The card names it and where it leads. Use an empty
+  folder for the account, or move these away by hand. The same goes for the links to the former home after the shared home of an
+  account was changed.
+- one of the three in the shared home is a file, or a link to nothing that is there now.
+- `auth.json` in the account's home is a link.
+
+On Windows:
+
+- Folders are linked by junctions, which everybody may make. Both homes must be on NTFS drives of this computer, or the account is
+  refused with that reason.
+- Links to files need Developer Mode, in the Windows settings, or an administrator. Without them the account works all the same,
+  with a `config.toml`, `AGENTS.md`, `hooks.json` and `history.jsonl` of its own. To share these four too, turn on Developer Mode.
+  Files that the account has made for itself by then stay its own until they are moved away by hand.
 - A junction gets its name only when it leads somewhere. If the server is ended just before that, a link such as
-  `skills.bloodcode-new-4711-1` is left. It does no harm, no later check minds it, and it may be removed by hand.
-
-On every system Bloodcode only makes what is not there yet. It never removes, renames, replaces or writes anything that exists in
-either home. It looks at both homes first, and refuses the account before it makes anything when
-
-- the two homes are the same folder, one lies in the other, or something in the shared home leads into the account's, as when the
-  two paths were entered the other way round. Links are followed, so another spelling makes no difference.
-- the account's home has a file or a folder where a link to the shared home belongs, or any link that leads elsewhere, also
-  under a name that the shared home does not have. The card names all of them and where the links lead. Use an empty folder for
-  the account, or move them away by hand. The same goes for links to another home after the shared home of an account was
-  changed, and for files that a program saved in place of a link. Links named `log`, `memories` and `tmp` are the account's own
-  affair, for those are never shared.
-- something new in the shared home is a link that leads to nothing at the moment, as to a drive that is not connected. Windows has
-  different links for files and folders, and nobody can tell then which one is needed.
-- `auth.json`, a list of models or a database in the account's home is a link.
-
-Then it makes those folders that both homes need and the shared one lacks, empty, and after them the missing links. A link whose
-shared file was deleted stays. Removing a link, or the whole home of the account, leaves alone what the links lead to.
-
-Codex makes some entries by itself in whichever home it runs: `.tmp`, `.sandbox_migration`, `installation_id`, its lock files and
-`session_index.jsonl`, the names of threads. If the shared home has them first they are linked, and if the account made its own
-first, those stay and the account goes on. Settings are different: if the shared home has no `config.toml` yet and the account
-saves one, the account is refused once the shared home gets its own, until one of the two is moved away by hand.
-
-The original leaves files out when it may not link to them.
+  `skills.bloodcode-new-4711-1` is left. It does no harm and may be removed by hand.
 
 ## Known gaps
 
