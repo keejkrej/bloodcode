@@ -219,6 +219,11 @@ when `config.toml` is a link. If the file is not there, no thread starts in the 
 the full path in `config.toml`, or put the file into the account's home too. `config.toml` is shared all the same: without it Codex
 does not open threads that use a model provider named there.
 
+Trust the hooks in each account. Codex notes the trust in a hook under the path of the home it runs in, for `hooks.json` as for hooks
+in `config.toml`, also when these are links. A hook trusted in the shared home is therefore not trusted in the account and does not
+run there, and nothing in the thread says so. Start `codex` in a terminal once with `CODEX_HOME` set to the account's folder and trust
+it with `/hooks`. With a shared `config.toml` it stays trusted in both homes.
+
 Keep the folder of an account that you no longer use. The threads that were started in it are files of the shared home, but Codex
 notes their place in the shared database as one below the account's folder. Once that folder is gone, no home can open or archive a
 thread that no other home has opened before. To get such threads back, add an account with the same path again: that makes the links
