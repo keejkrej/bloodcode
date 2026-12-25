@@ -203,12 +203,26 @@ is copied or kept in step. Only these names are ever linked or looked at:
 | Names | |
 | --- | --- |
 | `sessions`, `archived_sessions`, `thread-writer-locks` | Needed. Without them the account would not see the same threads, or two programs could write one thread. If the shared home lacks one, it is made there, empty. |
-| `skills`, `plugins`, `rules`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. |
+| `skills`, `rules`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. |
 
 Everything else belongs to the home it is in, whatever a later Codex adds: `auth.json`, the sign-ins to MCP servers
-(`.credentials.json`, `secrets`), caches, and the folders of Codex's own service. The databases are the shared ones, through
-`CODEX_SQLITE_HOME` and not by links. An account folder that the original laid out, with links to other names too, works as it is.
-Of the plugins that come with the Codex app the account has those that are installed in the shared home; it does not list the others.
+(`.credentials.json`, `secrets`), plugins, caches, and the folders of Codex's own service. The databases are the shared ones,
+through `CODEX_SQLITE_HOME` and not by links. An account folder that the original laid out, with links to other names too, works as it is.
+
+Plugins have to be installed for each account, also those that a shared `config.toml` names and those that come with the Codex app.
+At each start Codex deletes the plugins from `plugins/cache` that the signed-in ChatGPT account has not installed, so in one folder
+the accounts would delete each other's. Where an older version or the original has linked `plugins`, that link stays; to end it,
+remove the link by hand.
+
+Codex reads a relative path in `config.toml`, such as `model_instructions_file = "instructions.md"`, from the home it runs in, also
+when `config.toml` is a link. If the file is not there, no thread starts in the account, and the error names the missing file. Write
+the full path in `config.toml`, or put the file into the account's home too. `config.toml` is shared all the same: without it Codex
+does not open threads that use a model provider named there.
+
+Keep the folder of an account that you no longer use. The threads that were started in it are files of the shared home, but Codex
+notes their place in the shared database as one below the account's folder. Once that folder is gone, no home can open or archive a
+thread that no other home has opened before. To get such threads back, add an account with the same path again: that makes the links
+anew.
 
 Codex makes a `skills` folder in a home the first time it runs there, and with the first thread `sessions` and `thread-writer-locks`.
 So give the account a folder in which no thread was started yet, best an empty one.
@@ -218,8 +232,8 @@ either home. It refuses the account, says why on its card and changes nothing wh
 
 - the two homes are the same folder, or one lies in the other. Links are followed, so another spelling makes no difference.
 - the account's home has something else under one of the three needed names. The card names it and where it leads. Use an empty
-  folder for the account, or move these away by hand. The same goes for the links to the former home after the shared home of an
-  account was changed.
+  folder for the account and keep this one. The same goes for the links to the former home after the shared home of an account
+  was changed.
 - one of the three in the shared home is a file, or a link to nothing that is there now.
 - `auth.json` in the account's home is a link.
 
