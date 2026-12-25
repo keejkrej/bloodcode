@@ -201,30 +201,24 @@ An additional Codex account has a home of its own that shares all but the sign-i
 folders are linked by junctions, which everybody may make, and files by symbolic links. Windows permits those only with
 Developer Mode on, or to an administrator. Nothing is copied or kept in step, so there is only ever one of each file.
 
-- Before anything is changed, a link of each kind is tried in a scratch folder in the account's home. If Windows does not permit
-  them, the account does not run, and its card says what to do: turn on Developer Mode in the Windows settings, or leave the
-  shadow home path empty and give the account a `CODEX_HOME` path of its own, which shares nothing.
-- A home that is linked already goes on when Developer Mode is turned off, until there is something new to link.
+- Links to files are made first. If Windows does not permit them, there is no link at all, the account does not run, and its card
+  says what to do: turn on Developer Mode in the Windows settings, or leave the shadow home path empty and give the account a
+  `CODEX_HOME` path of its own, which shares nothing.
+- A home that is linked already goes on when Developer Mode is turned off, until there is a new file to link.
 - Junctions need both homes on local NTFS drives. Elsewhere the card says so.
 
-On every system:
+On every system Bloodcode only makes what is not there yet. It never removes, renames, replaces or writes anything that exists in
+either home. It looks at both homes first, and refuses the account before it makes anything when
 
-- Nothing in the shared home is made, changed or removed, and the account's home may not lie in it, also not by way of a link or in
-  other letters. If the shared home lacks one of the folders that both homes need, also one that was deleted later, the account does not
-  run, because Codex would make a folder of its own there. The card names the missing ones and gives a command that makes them.
-- In the account's home only links that lead to a shared home that was set before are replaced or removed. A file or folder that
-  is there itself, or a link that leads elsewhere, stays as it is. The account then does not run, and its card names everything that is
-  to be moved away. That also happens when a program saves a file by putting a new one in place of the link.
-- A link that has to go is first moved into a scratch folder, `.bloodcode-links-N`, and looked at there, because no system removes a
-  name only while it is a link. If a program has saved a file in its place in that moment, the file goes back. If something newer is there
-  by then, the file stays in the scratch folder and the card says where.
-- The scratch folder also holds links to the homes of before. When a change stops halfway, the next one knows by them which links are
-  ours. Another start leaves them alone for an hour, as the change may still be under way, and what a crash has left goes after that.
-- Versions up to 0.1.2 shared files on Windows as second names (hard links) when they might not link to them. The card lists those that
-  are left. They can be deleted in the account's home; the shared files stay.
-- If the shared home itself only has something through a link into the account's home, as when the two paths were entered the other way
-  round, the card says so and to delete nothing, because the real files are in the account's home.
-- Removing a link, or the whole home of the account, leaves alone what the links lead to.
+- the two homes are the same folder, one lies in the other, or something in the shared home leads into the account's, as when the
+  two paths were entered the other way round. Links are followed, so another spelling makes no difference.
+- the account's home has a file, a folder or a link that leads elsewhere where a link to the shared home belongs. The card names all of
+  them and where the links lead. Use an empty folder for the account, or move them away by hand. The same goes for links to
+  another home after the shared home of an account was changed, and for files that a program saved in place of a link.
+- `auth.json`, a list of models or a database in the account's home is a link.
+
+Then it makes the missing links, and those folders that both homes need and the shared one lacks, empty. A link whose shared file was
+deleted stays. Removing a link, or the whole home of the account, leaves alone what the links lead to.
 
 The original leaves files out when it may not link to them.
 
