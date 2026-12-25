@@ -217,6 +217,8 @@ Each of the first two is refused with a message.
   many environments takes 10,331, so the clang of `sysroot-windows.sh` builds that one file with 32,768 of each.
   `desktop/src/shell/frame_tests.blood` holds every demo screen under it.
 - The same build puts thin plain lines on whole pixels. At 150 % a border was otherwise one pixel wide in one place and two in another.
+- Closing the window waits for the graphics card, and Blood waits there without an end; about one run in fifteen of the checks hung in it. The same
+  build looks again every 100 ms and stops waiting after five seconds.
 - That Direct3D code does not blur, so menus stay solid and Settings has no "Glass opacity". The window's own three buttons lie over the
   welcome page too.
 - `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
