@@ -203,16 +203,25 @@ is copied or kept in step. Only these names are ever linked or looked at:
 | Names | |
 | --- | --- |
 | `sessions`, `archived_sessions`, `thread-writer-locks` | Needed. Without them the account would not see the same threads, or two programs could write one thread. If the shared home lacks one, it is made there, empty. |
-| `skills`, `rules`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. |
+| `skills`, `agents`, `mcp-oauth-locks`, `config.toml`, `AGENTS.md`, `hooks.json`, `history.jsonl` | Linked if the shared home has them and the account has nothing under the name. What the account has there is its own and stays. `config.toml` has one exception, below. |
 
 Everything else belongs to the home it is in, whatever a later Codex adds: `auth.json`, the sign-ins to MCP servers
-(`.credentials.json`, `secrets`), plugins, caches, and the folders of Codex's own service. The databases are the shared ones,
+(`.credentials.json`, `secrets`), plugins, `rules`, caches, and the folders of Codex's own service. The databases are the shared ones,
 through `CODEX_SQLITE_HOME` and not by links. An account folder that the original laid out, with links to other names too, works as it is.
 
 Plugins have to be installed for each account, also those that a shared `config.toml` names and those that come with the Codex app.
 At each start Codex deletes the plugins from `plugins/cache` that the signed-in ChatGPT account has not installed, so in one folder
 the accounts would delete each other's. Where an older version or the original has linked `plugins`, that link stays; to end it,
 remove the link by hand.
+
+`config.toml` is not linked while the shared one sets `forced_login_method` or `forced_chatgpt_workspace_id` at its top level, or
+cannot be read: Codex deletes the sign-in of an account that does not match them. The account then uses a `config.toml` of its own. A
+link that is already there stays, also when such a setting is added to the shared file later. So before you add one, remove the link
+from each account that does not match, by hand.
+
+Commands that you always allow (`rules/default.rules`) are kept for each account. Codex 0.180 cleans that file up once in every home,
+so in one folder each new account would take rules away that were allowed since. Where an older version or the original has linked
+`rules`, that link stays; to end it, remove the link by hand.
 
 Codex reads a relative path in `config.toml`, such as `model_instructions_file = "instructions.md"`, from the home it runs in, also
 when `config.toml` is a link. If the file is not there, no thread starts in the account, and the error names the missing file. Write
@@ -231,6 +240,21 @@ anew.
 
 Codex makes a `skills` folder in a home the first time it runs there, and with the first thread `sessions` and `thread-writer-locks`.
 So give the account a folder in which no thread was started yet, best an empty one.
+
+A name is on the list only if Codex takes nothing of the user's away below it because of what a single home notes (markers, caches,
+version) or because of the account. This is what the source of 0.180.0 (`codex-rs`) does there by itself. Look again before adding a name:
+
+| Name | |
+| --- | --- |
+| `sessions`, `archived_sessions` | Thread files are deleted only when somebody deletes a thread. Two jobs replace old ones by the same thread in another form: `rollout/src/compression.rs` and `thread-store/src/local/rollout_migration.rs`. Both run only if their feature is turned on, which it is not by itself, or when a client asks. The lock that lets only one of them run (`.tmp/rollout-maintenance.lock`) is one for each home, so two accounts can run them at once. Each file is replaced under the thread's lock in `thread-writer-locks`, which is shared. A compression checks once more under it that the file is unchanged; the migration reads which form a file has before it takes the lock. |
+| `thread-writer-locks` | Empty lock files. One is deleted only if nobody holds it (`rollout/src/writer_lock.rs`). |
+| `skills` | Only `skills/.system` is deleted and written anew, when its marker does not fit the version that runs (`skills/src/lib.rs`). It holds nothing but the skills that come with Codex; a change made in there is lost in a single home too. All else in `skills` is only read. |
+| `agents`, `AGENTS.md`, `hooks.json` | Only read (`agent-roles/src/loader.rs`, `codex-home/src/instructions`, `hooks/src/engine/discovery.rs`). An import from another agent, when asked for, writes only what is missing or empty (`external-agent-migration/src`). |
+| `mcp-oauth-locks` | Lock files, and random numbers that tell whether a company sign-in is still the same, under a name made from user and workspace (`rmcp-client/src/oauth`, `config/src/mcp_ema.rs`). No sign-in is in there. |
+| `config.toml` | Written after a choice or an answer of the user, and to note what was shown (`core/src/config/edit.rs`, `config/src/plugin_edit.rs`, `config/src/marketplace_edit.rs`). No clean-up at the start. What it can do to an account's sign-in is above. |
+| `history.jsonl` | Lines are added. The oldest go only if `history.max_bytes` is set, which it is not by itself (`message-history/src/lib.rs`). An account with a `config.toml` of its own goes by the limit in that. |
+| not `rules` | `execpolicy/src/sandbox_migration.rs` deletes allow rules from `rules/default.rules` in each home that has no `.sandbox_migration` yet. |
+| not `plugins` | `remove_stale_remote_plugin_caches` in `core-plugins/src/remote/remote_installed_plugin_sync.rs`, as told above. |
 
 On every system Bloodcode only makes what is not there. It never removes, renames, replaces or writes anything that exists in
 either home. It refuses the account, says why on its card and changes nothing when
