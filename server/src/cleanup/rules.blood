@@ -1,0 +1,149 @@
+/// When a worktree may go: what the settings say, and what the threads in it tell. Nothing here
+/// touches a file.
+namespace t3.cleanup
+
+const DAY_MS: i64 = 86400000
+/// A thread that settled or was deleted this recently may still have work under way.
+const GRACE_MS: i64 = 60000
+
+/// The clean-up rules of one project. None of them is on unless a person turned it on.
+@derive(Eq, Show)
+struct Rules { keep: t3.vcs.KeepWhen = .UncommittedChanges, after: Option<i64> = .None, settled_after: Option<i64> = .None, on_merge: bool = false, on_delete: bool = false, unchanged: bool = false }
+
+fn Rules.any(r: Rules) -> bool { r.after is .Some(_) || r.settled_after is .Some(_) || r.on_merge || r.on_delete || r.unchanged }
+
+fn days_at(j: t3.orch.J, key: str, least: i64) -> Option<i64> { if j.int_at(key) is .Some(n) && n >= least { .Some(n) } else { .None } }
+
+fn rules_in(j: t3.orch.J) -> Rules {
+    Rules {
+        // A word that is not known here asks for more care, not for less.
+        keep: match j.str_or("worktreeKeepWhen", "uncommitted-changes") { "uncommitted-changes" => .UncommittedChanges, "tracked-changes" => .TrackedChanges, _ => .AnyLocalFiles }
+        after: days_at(j, "worktreeAfterDays", 1), settled_after: days_at(j, "worktreeSettledAfterDays", 0)
+        on_merge: j.is_true("worktreeOnMerge"), on_delete: j.is_true("worktreeOnDelete"), unchanged: j.is_true("worktreeUnchanged")
+    }
+}
+
+/// A project's own policy comes before the server's.
+fn rules_of(settings: t3.orch.J, project: str) -> Rules {
+    let shared = settings.copy_at("storageCleanup") ?? .Null
+    let policy = settings.copy_at("worktreeCleanup") ?? .Null
+    if settings.path("projectSettingsOverrides", project) is .Some(own) { if own.has("worktreeCleanup") { policy = own.copy_at("worktreeCleanup") ?? .Null } }
+    match policy.str_or("mode", "") {
+        "" => rules_in(shared)
+        "custom" => rules_in(policy.copy_at("rules") ?? .Null)
+        // Off, and whatever a later version may add.
+        _ => Rules {}
+    }
+}
+
+/// What decides about clean-ups, to tell whether a change of the settings matters.
+fn policies(settings: t3.orch.J) -> str {
+    let out = "${(settings.copy_at("storageCleanup") ?? .Null).text()} ${(settings.copy_at("worktreeCleanup") ?? .Null).text()}"
+    if settings.get("projectSettingsOverrides") is .Some(.Obj(all)) { for m in all { if m.value.get("worktreeCleanup") is .Some(p) { out.push(" ${m.key} ${p.text()}") } } }
+    out
+}
+
+fn any_rule(settings: t3.orch.J) -> bool {
+    if rules_of(settings, "").any() { return true }
+    if settings.get("projectSettingsOverrides") is .Some(.Obj(all)) { return all.any({ m => rules_of(settings, m.key).any() }) }
+    false
+}
+
+fn when(t: t3.orch.J, key: str) -> Option<i64> { if t.str_at(key) is .Some(s) { t3.orch.parse_iso(s) } else { .None } }
+
+/// When somebody last did something in the thread. News of its pull request do not count.
+fn active_at(t: t3.orch.J) -> i64 {
+    let out: i64 = 0
+    for key in ["createdAt", "latestUserMessageAt", "latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt"] { if when(t, key) is .Some(at) { out = std.num.max(out, at) } }
+    out
+}
+
+/// A run that ended at a usage limit may go on by itself once the limit is over.
+fn is_held(t: t3.orch.J, now: i64) -> bool {
+    if !t.is_str("status", "failed") || !t.is_str("lastErrorClass", "usage_limit") || !t.lacks("archivedAt") || t.is_str("settledOverride", "settled") { return false }
+    if t.path("limitRecovery", "autoResume") is .Some(.Bool(true)) { return true }
+    if when(t, "usageLimitResetAt") is .Some(at) { at > now - DAY_MS } else { false }
+}
+
+/// Whether nothing runs, waits or is asked in the thread.
+fn is_idle(t: t3.orch.J, now: i64) -> bool {
+    if !t.lacks("activeRunId") || !t.lacks("activityRunStatus") || !t.lacks("pendingRuntimeRequest") || t.len_at("pendingBackgroundTasks") > 0 { return false }
+    if !(t.str_or("status", "") is "idle" | "completed" | "interrupted" | "failed" | "cancelled" | "rolled_back") { return false }
+    // A message whose run is still to come.
+    if when(t, "latestUserMessageAt") is .Some(said) && now - said < 2 * GRACE_MS {
+        let answered = false
+        for key in ["latestRunRequestedAt", "latestRunStartedAt", "latestRunCompletedAt"] { if when(t, key) is .Some(at) { if at >= said { answered = true } } }
+        if !answered { return false }
+    }
+    !is_held(t, now)
+}
+
+fn lineage(t: t3.orch.J, key: str) -> str { if t.path("lineage", key) is .Some(.Str(s)) { s.clone() } else { "" } }
+fn is_part(t: t3.orch.J) -> bool { lineage(t, "relationshipToParent") == "subagent" || (t.path("lineage", "sideChat") is .Some(.Bool(true))) }
+
+fn thread_at(all: Vec<t3.orch.J>, id: str) -> Option<t3.orch.J> { if all.find_index({ t => t.is_str("id", id) }) is .Some(i) { .Some(all[i].clone()) } else { .None } }
+
+/// The thread that all others in the folder work for, if there is one.
+fn owner_of(members: Vec<t3.orch.J>) -> Option<t3.orch.J> {
+    if members.len() == 1 { return .Some(members[0].clone()) }
+    let tops = members.filter({ t => thread_at(members, lineage(t, "parentThreadId")) is .None })
+    if tops.len() != 1 { return .None }
+    let top = tops[0].clone()
+    let name = top.str_or("id", "")
+    for t in members {
+        let at = t.clone()
+        let steps: u64 = 0
+        while !at.is_str("id", name) {
+            steps += 1
+            if steps > members.len() || !is_part(at) || lineage(at, "rootThreadId") != lineage(top, "rootThreadId") { return .None }
+            at = thread_at(members, lineage(at, "parentThreadId")) ?? return .None
+        }
+    }
+    .Some(top)
+}
+
+/// The settled thread that ends this one's work: itself, or for a finished subagent the first
+/// settled thread above it. None while anything above still goes on.
+fn settled_by(t: t3.orch.J, all: Vec<t3.orch.J>, now: i64) -> Option<t3.orch.J> {
+    let at = t.clone()
+    for _ in 0..64 {
+        if !at.lacks("settledAt") { return .Some(at) }
+        if lineage(at, "relationshipToParent") != "subagent" || at.is_str("settledOverride", "active") || !at.lacks("pinnedAt") { return .None }
+        let up = thread_at(all, lineage(at, "parentThreadId")) ?? return .None
+        if up.str_or("projectId", "") != t.str_or("projectId", "") || lineage(up, "rootThreadId") != lineage(t, "rootThreadId") || !is_idle(up, now) { return .None }
+        at = up
+    }
+    .None
+}
+
+fn days(n: i64) -> str { "$n ${if n == 1 { "day" } else { "days" }}" }
+
+priv fn j(s: str) -> t3.orch.J { t3.orch.J.stored(s) }
+
+test "the rules of a project, and none by default" {
+    assert !any_rule(j("{}")) && !any_rule(j("not json")) && rules_of(j("{}"), "p") == Rules {}
+    let s = j(r#"{"storageCleanup":{"worktreeAfterDays":30,"worktreeOnDelete":true,"worktreeKeepWhen":"tracked-changes"},"projectSettingsOverrides":{"off":{"worktreeCleanup":{"mode":"off"}},"own":{"worktreeCleanup":{"mode":"custom","rules":{"worktreeSettledAfterDays":0,"worktreeKeepWhen":"something new"}}},"back":{"worktreeCleanup":null}}}"#)
+    assert rules_of(s, "p") == Rules { after: .Some(30), on_delete: true, keep: .TrackedChanges } && rules_of(s, "back") == rules_of(s, "p")
+    assert !rules_of(s, "off").any() && rules_of(s, "own") == Rules { settled_after: .Some(0), keep: .AnyLocalFiles }
+    // Numbers that make no sense turn nothing on.
+    assert !any_rule(j(r#"{"storageCleanup":{"worktreeAfterDays":0,"worktreeSettledAfterDays":-1,"worktreeOnMerge":"yes"}}"#))
+    assert any_rule(j(r#"{"projectSettingsOverrides":{"own":{"worktreeCleanup":{"mode":"custom","rules":{"worktreeUnchanged":true}}}}}"#))
+}
+
+test "a thread with anything left to do is not idle" {
+    let now = t3.orch.parse_iso("2026-07-20T12:00:00.000Z") ?? 0
+    assert is_idle(j(r#"{"status":"completed","latestUserMessageAt":"2026-07-20T11:59:30.000Z","latestRunCompletedAt":"2026-07-20T11:59:50.000Z"}"#), now)
+    for busy in [r#"{"status":"running"}"#, r#"{"status":"completed","activeRunId":"r"}"#, r#"{"status":"completed","activityRunStatus":"running"}"#, r#"{"status":"idle","pendingRuntimeRequest":{"id":"q"}}"#,
+        r#"{"status":"idle","pendingBackgroundTasks":[{"taskId":"x"}]}"#, r#"{"status":"idle","latestUserMessageAt":"2026-07-20T11:59:30.000Z"}"#, r#"{"status":"new word"}"#,
+        r#"{"status":"failed","lastErrorClass":"usage_limit","limitRecovery":{"autoResume":true}}"#, r#"{"status":"failed","lastErrorClass":"usage_limit","usageLimitResetAt":"2026-07-20T15:00:00.000Z"}"#] { assert !is_idle(j(busy), now) }
+}
+
+test "only a thread's own helpers share its folder" {
+    let top = j(r#"{"id":"a","projectId":"p","status":"completed","settledAt":"2026-07-01T00:00:00.000Z","lineage":{"rootThreadId":"a"}}"#)
+    let helper = j(r#"{"id":"b","projectId":"p","status":"completed","lineage":{"parentThreadId":"a","rootThreadId":"a","relationshipToParent":"subagent"}}"#)
+    let stranger = j(r#"{"id":"c","projectId":"p","status":"completed","lineage":{"rootThreadId":"c"}}"#)
+    let fork = j(r#"{"id":"d","projectId":"p","status":"completed","lineage":{"parentThreadId":"a","rootThreadId":"a","relationshipToParent":"fork"}}"#)
+    assert (owner_of([helper.clone(), top.clone()]) ?? .Null).is_str("id", "a") && owner_of([top.clone(), stranger.clone()]) is .None && owner_of([top.clone(), fork]) is .None
+    let all: Vec<t3.orch.J> = [top, helper.clone(), stranger.clone()]
+    assert (settled_by(helper, all, 0) ?? .Null).is_str("id", "a") && settled_by(stranger, all, 0) is .None
+}
