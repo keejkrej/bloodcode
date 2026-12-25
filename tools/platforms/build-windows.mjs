@@ -230,7 +230,8 @@ if (!hash || fs.readFileSync(sourcePath(copy, dest), "utf8").includes("BLOODCODE
 const source = fs.readFileSync(sourcePath(env.BLOOD_PKG_CACHE, hash + "/" + stream), "utf8");
 replaceSource(copy, dest, source.replace(/\bhttp\.(?=[A-Za-z_*])/g, "httpd.").replace(/^namespace http\b/gm, "namespace httpd"));
 // What a tag calls "unix" needs a Unix shell, its signals or its services.
-if (tests.length) run(["--db", store, "test", ...tests, ...(process.platform === "win32" ? ["--skip-tag", "unix"] : [])], "");
+// The first tests of a new machine wait while Windows looks through the fresh programs.
+if (tests.length) run(["--db", store, "test", ...tests, ...(process.platform === "win32" ? ["--skip-tag", "unix", "--timeout", "120"] : [])], "");
 else {
   run(["--db", store, "build", "server", "-o", out], "It needs LLVM 16 or newer (clang, lld-link) and Visual Studio's C++ build tools; see docs/WINDOWS.md.");
   console.log(out);
