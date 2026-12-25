@@ -50,6 +50,12 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
   and the card that shows the worktree being made ready.
 - `turns.blood` is "Edit from here" and what a turn changed. `pictures.blood` shows attached pictures.
 - `family.blood` is forks, side chats and agents: see [forks-and-agents.md](forks-and-agents.md).
+- `asks.blood` goes through the questions of one request, `notes.blood` draws what happened to a conversation and lists
+  an approval's answers, `now.blood` says at the end of the timeline what goes on beside it.
+- `meta.blood` is the line below a message, `sent.blood` one's own message with its files, `plan_card.blood` a plan,
+  `code_block.blood` and `table_block.blood` those blocks, `shine.blood` the light over words of work in progress.
+- `find.blood` finds words in the open thread, `rail.blood` is the rail with the thread's own messages.
+- `refs.blood` is the menu of branches, `notice.blood` the update an account needs, `tip.blood` the tooltip on a view.
 - `diffs.blood` is the diff panel, `terminal.blood` the terminal pane.
 - The shell holds one `State` for all threads; drafts, open rows and scroll places are kept per thread in it.
   `shell/drafts.blood` writes the drafts to disk.
@@ -86,7 +92,13 @@ fails the check. The guard has stopped a run for real: Claude reached for a T3 t
 | Attached pictures small in the composer and in messages; files dropped on the window | Real window, our server, dropped through the app's own drop code; not by hand |
 | Markdown: lists, tasks, tables, quotes, links, highlighted code, copy | Tests and PNGs |
 | Composer: wrapping, selection, undo, input methods, paste, attachments | Tests and PNGs |
-| Questions: one choice, several, own text | Tests and PNGs |
+| Questions: one choice, several, own text; back and forth through a request, whose answers go together after the last one; one that nothing waits for can be dismissed | Tests and PNGs |
+| Approvals with the provider's own answers and warnings, and why it asks in spite of full access | Tests and PNGs |
+| An empty composer goes on after a stopped turn, or one at a usage limit (`manualContinuationOfRunId`) | Tests on both sides; PNG |
+| Work beside the turns: what runs or waits, since when, details and Stop; an agent or side chat that needs an answer | Tests and PNGs |
+| Find in the thread; the rail with one's own messages; what the context holds, and compacting a long rest first | Tests and PNGs |
+| A new thread without a project; its branch, worktree and machine below the composer, also a new branch | Tests and PNGs |
+| Every button that is only an icon has a tooltip with its keys after 600 ms, none on touch | Tests and PNGs |
 | Diff panel: unified, split, wrapped, folded; opens from a file or with its key | Tests and PNGs |
 | Terminal pane: colors, wide characters, keys, paste, scrolling | Real shells (see [shell.md](shell.md)); tests and PNGs |
 | Light and dark equal the shell's palette; narrow window; sidebar collapsed | Tests and PNGs |
@@ -109,26 +121,24 @@ Opening it takes 3.6 ms of layout and a first frame of 42.7 ms.
 - A drag from Finder by hand.
 - Dictation and input methods by hand, VoiceOver.
 
-## Needed from other areas
-
-- Model: an approval's own options. The card offers the standard four decisions.
-
 ## Missing compared with the original
 
 - Menus: `#` pull requests; threads, machines, models and projects under `@`; `:` to insert a skill's
   text; the original's own `/secret` and `/clear`. Skills stay plain text
   instead of chips. Models that only one folder has are ignored.
-- Queue: no Cmd+click on the send button; editing a waiting message changes neither its model nor its files.
+- Queue: editing a waiting message changes neither its model nor its files.
 - Model options: other lists are shown whole, not as
   menus beside it. The descriptions of choices are not shown. What was picked for a model comes back when that model
   is picked again, until the app closes; the original remembers it for good.
 - Another provider picked during a turn: the server changes none then, so the choice waits and the next message takes
   it along, as in the original. If the app closes before that message, the thread keeps its old provider; the original
   keeps the choice. Between turns the change goes to the server at once, which the original leaves to the message.
-- Composer: no meter for the context, because our data does not tell how full it is. The order and the hidden models
-  set in the provider settings are not applied to the menu. "Thinking" does not shimmer, and there is no rail with
-  the thread's messages at the left.
-- A new thread cannot be without a project, and with "Current checkout" its branch is only shown.
+- A usage limit says when it ends if the server knows; there is no "Resume at reset", because our server schedules none.
+- No notice when the checkout left the branch a thread worked on, and no line for a provider's goal.
+- Messages of guests, schedules and other agents look like one's own. No Mermaid drawings, no citations, and no cards
+  for tools of MCP apps, secrets, links and handoffs. Tables copy as Markdown, CSV and HTML, not as a picture.
+- Files have one icon for all types. A code block has no button that runs it in the terminal.
+- A plan can be copied and downloaded, not saved into the workspace.
 - Launches: no "Work locally" on the card, no percentage from our server, and `defaultThreadEnvMode` in a
   project's own `t3.json` is not read.
 - Changes cover one repository. A thread cannot go back to the start of a change of provider, because

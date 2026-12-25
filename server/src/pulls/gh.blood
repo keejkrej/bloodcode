@@ -1,5 +1,6 @@
-/// Talks to GitHub through the user's own `gh`, which holds the sign-in: no token passes through
-/// this process, its arguments or its errors. Documents and bodies go in on standard input.
+/// Talks to GitHub through the user's own `gh`, which usually holds the sign-in. A token from Settings
+/// or of another login goes into its environment only, see `signins.blood`: none is in an argument or
+/// an error. Documents and bodies go in on standard input.
 namespace t3.pulls
 
 pub enum Why { NoCli, SignedOut, NotFound, Forbidden, Limited, Refused, Unreachable }
@@ -10,9 +11,9 @@ pub struct Trouble { pub why: Why, pub message: str, pub retry_at: i64 = 0 }
 /// How much of an hourly allowance is left, as GitHub said last.
 struct Quota { limit: i64, left: i64, reset: i64 }
 
-struct Limits { quotas: Map<str, Quota>, paused_until: i64, strikes: i64, stopped: bool = false }
+struct Limits { quotas: Map<str, Quota>, paused_until: i64, strikes: i64, stopped: bool = false, tokens: Map<str, (str, i64)> = Map.new() }
 
-pub struct Gh { program: str, git: t3.vcs.Git, git_program: str, limits: std.sync.Shared<std.sync.Mutex<Limits>> }
+pub struct Gh { program: str, git: t3.vcs.Git, git_program: str, limits: std.sync.Shared<std.sync.Mutex<Limits>>, repository: str = "" }
 
 const MISSING: str = "No GitHub credential on the server. Set GH_TOKEN, or install the GitHub CLI (https://cli.github.com/) and run `gh auth login`."
 const SIGNED_OUT: str = "GitHub refused the credential for github.com. Run `gh auth login --hostname github.com` and retry."
@@ -28,7 +29,7 @@ pub fn Gh.new(home: str, around: t3.provider.Surroundings) -> Gh needs { std.sys
     Gh { program, git, git_program, limits: std.sync.Shared.new_mutex(Limits { quotas: Map.new(), paused_until: 0, strikes: 0 }) }
 }
 
-pub fn Gh.share(g: Gh) -> Gh { Gh { program: g.program.clone(), git: g.git.clone(), git_program: g.git_program.clone(), limits: g.limits.share() } }
+pub fn Gh.share(g: Gh) -> Gh { Gh { program: g.program.clone(), git: g.git.clone(), git_program: g.git_program.clone(), limits: g.limits.share(), repository: g.repository.clone() } }
 pub fn Gh.release(move g: Gh) {
     let Gh { limits, .. } = move g
     limits.release_mutex()
@@ -37,7 +38,7 @@ pub fn Gh.release(move g: Gh) {
 pub fn now_ms() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000 }
 
 /// One answer of GitHub: status, headers in small letters, and the body.
-struct Heard { status: i64, headers: Vec<(str, str)>, body: str }
+struct Heard { status: i64, headers: Vec<(str, str)>, body: str, who: str = "" }
 
 fn Heard.header(h: Heard, name: str) -> str {
     for (k, v) in h.headers { if k == name { return v.clone() } }
@@ -101,7 +102,7 @@ fn Gh.observe(g: Gh, h: Heard, resource: str, limited: bool) -> i64 needs { std.
     let reset = h.number("x-ratelimit-reset") * 1000
     let after = h.number("retry-after")
     let named = h.header("x-ratelimit-resource")
-    let of = if named.is_empty() { resource.clone() } else { named }
+    let of = allowance(if named.is_empty() { resource.clone() } else { named }, h.who)
     std.sync.Shared.with_mutex(g.limits, |mut l| -> i64 {
         if limit > 0 && left >= 0 && reset > 0 { l.quotas.insert(of.clone(), Quota { limit, left, reset }) }
         if !limited { l.strikes = 0; return 0 }
@@ -136,28 +137,33 @@ fn trouble_of(h: Heard, body: std.json.Value) -> Trouble {
 }
 
 /// Runs one `gh api` call. A body of a mutation or question goes in on standard input.
-fn Gh.call(g: Gh, args: Vec<str>, input: Option<str>, resource: str, eager: bool, seconds: u64) -> Heard
+fn Gh.call(g: Gh, repository: str, args: Vec<str>, input: Option<str>, resource: str, eager: bool, seconds: u64) -> Heard
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     if g.program.is_empty() { fail Trouble { why: .NoCli, message: MISSING } }
-    g.admit(resource, eager)?
+    let pass = g.sign_in(if repository.is_empty() { g.repository.clone() } else { repository.clone() })?
+    // Each sign-in has an allowance of its own.
+    g.admit(allowance(resource, pass.who), eager)?
     let all: Vec<str> = ["api", "--hostname", "github.com", "--include"]
     for a in args { all.push(a.clone()) }
     if input is .Some(_) { all.push("--input"); all.push("-") }
-    let r = g.git.run(t3.vcs.Ask { op: "github", cwd: g.git.user_home.clone(), args: all, input: input.clone(), limit: 67_174_400, seconds, plain: false })
+    let r = g.git.run(t3.vcs.Ask { op: "github", cwd: g.git.user_home.clone(), args: all, input: input.clone(), env: pass.env.clone(), limit: 67_174_400, seconds, plain: false })
     let .Some(h) = split_answer(r.out) else {
         let err = std.text.ascii_lower_str(r.err)
         if r.code == 4 || std.text.contains(err, "gh auth login") { fail Trouble { why: .SignedOut, message: "GitHub has no working credential for this host. Run `gh auth login`, or check the account and hosts in Settings → Source control & issues." } }
         fail Trouble { why: .Unreachable, message: "Could not reach GitHub at github.com." }
     }
+    h.who = pass.who
     h
 }
+
+fn allowance(resource: str, who: str) -> str { if who.is_empty() { resource.clone() } else { "$resource of $who" } }
 
 /// A REST read or order. `accept` picks the form of the answer.
 pub fn Gh.rest(g: Gh, method: str, path: str, body: Option<str>, accept: str, eager: bool) -> Heard
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
     let args: Vec<str> = ["--method", method.clone(), path.clone(), "-H", "X-GitHub-Api-Version: 2022-11-28"]
     if !accept.is_empty() { args.push("-H"); args.push("Accept: $accept") }
-    let h = g.call(args, body, "core", eager, 60)?
+    let h = g.call(repository_in(path), args, body, "core", eager, 60)?
     let limited = h.status == 429 || (h.status == 403 && (h.header("x-ratelimit-remaining") == "0" || names_limit(h.body)))
     let at = g.observe(h, "core", limited)
     if limited { fail Trouble { why: .Limited, message: "GitHub API rate limit exceeded.", retry_at: at } }
@@ -175,7 +181,7 @@ pub struct Told { pub data: std.json.Value, pub errors: Vec<std.json.Value> }
 
 /// Asks a document, and answers even when GitHub left parts out.
 pub fn Gh.ask(g: Gh, text: str, variables: str, eager: bool) -> Told needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
-    let h = g.call(["graphql"], .Some("{\"query\":${t3.provider.js.q(text)},\"variables\":$variables}"), "graphql", eager, 45)?
+    let h = g.call(asked_repository(variables), ["graphql"], .Some("{\"query\":${t3.provider.js.q(text)},\"variables\":$variables}"), "graphql", eager, 45)?
     let v = t3.provider.js.parse(h.body) ?? .Null
     let errors = t3.provider.js.list(v, "errors")
     let limited = h.status == 429 || (h.status == 403 && (h.header("x-ratelimit-remaining") == "0" || names_limit(h.body)))
@@ -236,6 +242,23 @@ pub struct Part { pub variables: Vec<(str, str, str)> }
 /// Asks the same of many repositories or pull requests in one request. Each part answers for itself:
 /// `null` where GitHub told nothing.
 pub fn Gh.query_each(g: Gh, name: str, parts: Vec<Part>, eager: bool) -> Vec<std.json.Value> needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Trouble } {
+    if parts.len() > 1 {
+        // One request has one sign-in, so repositories of different ones are asked apart.
+        let keys = parts.map({ x => g.login_key(x.repository()) })
+        if keys.any({ k => k != keys[0] }) {
+            let out = parts.map({ _x => std.json.Value.Null })
+            for i in 0..parts.len() {
+                if keys.find_index({ k => k == keys[i] }) != .Some(i) { continue }
+                let some: Vec<u64> = []
+                for j in i..parts.len() { if keys[j] == keys[i] { some.push(j) } }
+                let answers = g.query_each(name, some.map({ j => parts[j].clone() }), eager)?
+                for n in 0..some.len() { out[some[n]] = answers[n].clone() }
+            }
+            return out
+        }
+    }
+    let own = if parts.is_empty() { Part { variables: [] } } else { parts[0].clone() }
+    let one = own.repository()
     let (body, fragments) = batch(name)
     let heads: Vec<str> = []
     let fields: Vec<str> = []
@@ -250,7 +273,9 @@ pub fn Gh.query_each(g: Gh, name: str, parts: Vec<Part>, eager: bool) -> Vec<std
         }
         fields.push(text)
     }
-    let told = g.ask("query Many(${std.text.join(heads, " ")}){${std.text.join(fields, " ")}} $fragments", vars.done(), eager)?
+    let mine = g.about_repository(one)
+    defer Gh.release(move mine)
+    let told = mine.ask("query Many(${std.text.join(heads, " ")}){${std.text.join(fields, " ")}} $fragments", vars.done(), eager)?
     let out: Vec<std.json.Value> = []
     for i in 0..parts.len() { out.push(t3.provider.js.sub(told.data, "a$i")) }
     out

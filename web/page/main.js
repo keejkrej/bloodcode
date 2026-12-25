@@ -1,6 +1,6 @@
 // Starts the app: pairs this browser when needed, loads the program, and passes things between it
 // and the page. `web/src/page.blood` says what each call means.
-import { Host } from "./host.js"
+import { Host, MAC } from "./host.js"
 import { missing } from "./icons.js"
 import * as files from "./files.js"
 import * as machines from "./machines.js"
@@ -160,6 +160,7 @@ async function start(Fleet) {
     t3_web_host_random: (at, len) => { crypto.getRandomValues(host.bytes(at, len)) },
     t3_web_host_dark: () => (dark.matches ? 1 : 0),
     t3_web_host_day24: () => (new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12 === false ? 1 : 0),
+    t3_web_host_mac: () => (MAC ? 1 : 0),
     t3_web_host_next: () => { now = inbox.shift() ?? null; body = now?.[2] ?? new Uint8Array(); return now ? now[0] : 0 },
     t3_web_host_number: (i) => BigInt(now?.[1][i] ?? 0),
     t3_web_host_size: () => BigInt(body.length),
