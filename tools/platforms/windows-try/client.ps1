@@ -20,11 +20,13 @@ $agent = ConvertTo-Json "$tools\claude.cmd"
 $family = @{}
 function Add-Family($Root) {
   $all = @(Get-CimInstance Win32_Process -Property ProcessId, ParentProcessId, Name, CreationDate)
-  $ids = @{ [uint32]$Root.Id = $true }
+  # The number of a parent that has ended can belong to a new process, and then its children are older than that.
+  $born = @{}
+  foreach ($p in $all) { if ($p.ProcessId -eq $Root.Id) { $born[$p.ProcessId] = $p.CreationDate } }
   do {
     $more = $false
     foreach ($p in $all) {
-      if (-not $ids[$p.ProcessId] -and $ids[$p.ParentProcessId]) { $ids[$p.ProcessId] = $true; $more = $true; $family["$($p.ProcessId)/$($p.CreationDate.Ticks)"] = $p.Name }
+      if (-not $born[$p.ProcessId] -and $born[$p.ParentProcessId] -and $p.CreationDate -ge $born[$p.ParentProcessId]) { $born[$p.ProcessId] = $p.CreationDate; $more = $true; $family["$($p.ProcessId)/$($p.CreationDate.Ticks)"] = $p.Name }
     }
   } while ($more)
 }
