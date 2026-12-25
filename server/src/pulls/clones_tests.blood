@@ -11,9 +11,10 @@ test "git's progress is read" {
 }
 
 /// A folder with a repository `one`, and surroundings whose ssh reaches it, once `gate` is there.
+/// `pid` says which process waits.
 fn slow_ssh(home: str) -> t3.provider.Surroundings needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let script = t3.platform.join(home, "slow-ssh")
-    let _ = try std.sys.Fs.write_atomic(script, std.bytes.of_str("#!/bin/sh\necho \"$$SSH_ASKPASS $$SSH_ASKPASS_REQUIRE\" > '$home/asked'\nwhile [ ! -e '$home/gate' ]; do sleep 0.05; done\nexec git-upload-pack '$home/one'\n"))
+    let _ = try std.sys.Fs.write_atomic(script, std.bytes.of_str("#!/bin/sh\necho $$$$ > '$home/pid'\necho \"$$SSH_ASKPASS $$SSH_ASKPASS_REQUIRE\" > '$home/asked'\nwhile [ ! -e '$home/gate' ]; do sleep 0.05; done\nexec git-upload-pack '$home/one'\n"))
     let vars: Vec<(str, str)> = [("HOME", home.clone()), ("GIT_AUTHOR_NAME", "A"), ("GIT_AUTHOR_EMAIL", "a@example.invalid"), ("GIT_COMMITTER_NAME", "A"), ("GIT_COMMITTER_EMAIL", "a@example.invalid")]
     let around = t3.provider.Surroundings { vars, path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin", user_home: home.clone() }
     let g = t3.vcs.new_git(home, around)
@@ -28,6 +29,16 @@ fn slow_ssh(home: str) -> t3.provider.Surroundings needs { std.sys.Process, std.
 fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
     for _ in 0..400 {
         if (try std.sys.Fs.exists(path)) is .Ok(true) { return true }
+        std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
+    }
+    false
+}
+
+/// Whether the ssh that wrote `pid` is gone. Whoever takes it in may need a moment.
+fn is_ssh_gone(home: str) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pid = (try std.num.parse_u64(words_in(t3.platform.join(home, "pid")).trim())).ok() ?? return false
+    for _ in 0..200 {
+        if (try std.sys.Process.kill(pid, 0)) is .Err(_) { return true }
         std.sys.Clock.sleep(std.time.Duration { ns: 25_000_000 })
     }
     false
@@ -79,8 +90,11 @@ test "clones go on by themselves, side by side, and are ended and tried again on
             }
             // Every client that watches hears of each step, whoever asked.
             assert frames.recv_timeout(20_000_000_000) is .Ok(next) && next.to.request == "see" && next.text.contains("\"projectId\":\"a\"")
-            // The folder and the project are taken.
+            // The folder and the project are taken, and nothing else may be put where git works.
             assert p.clones.with_mutex({ mut c => c.claim(from_ssh(home, "a")) }) is .None
+            assert p.clones.with_mutex({ mut c => c.claim(from_ssh(home, "a/.cloning/inner")) }) is .None
+            let inner = t3.provider.js.parse("{\"remoteUrl\":\"git@example.invalid:one\",\"destinationPath\":${t3.provider.js.q(t3.platform.join(home, "a/.cloning/deep/inner"))}}") ?? .Null
+            assert (try p.bring(inner, || true)) is .Err(e) && e.why == TAKEN && !is_there(t3.platform.join(home, "a/.cloning/deep"))
             assert reaches(p, "a", "\"phase\":\"running\"") && reaches(p, "b", "\"phase\":\"running\"")
             assert appears(t3.platform.join(home, "asked"))
             // The user's own ssh command runs, and has nobody to ask.
@@ -207,6 +221,9 @@ test "what somebody puts in the folder of a clone is never removed" {
     }
 }
 
+/// Whether git finds nothing changed. That it answers at all is part of it.
+fn is_clean(g: t3.vcs.Git, cwd: str) -> bool needs { std.sys.Process, std.sys.Fs } { let r = g.run(t3.vcs.Ask { op: "test", cwd: cwd.clone(), args: ["status", "--porcelain"] }); r.ok() && r.out == "" }
+
 test "a clone that fails leaves nothing of its own, and a folder that is a link stays one" {
     if t3.platform.is_windows() { return }
     provide { std.sys.Host, sqlite.Raw } {
@@ -222,24 +239,38 @@ test "a clone that fails leaves nothing of its own, and a folder that is a link 
         let s = Source { url: t3.platform.join(home, "one"), folder: link.clone(), other: .None, known: .None }
         // Git was stopped.
         assert (try clone_into(g, Source { url: "git@example.invalid:one", ..s.clone() }, 0, || is_there(t3.platform.join(home, "asked")), |_line| {})) is .Err(e) && e.left.is_none()
-        assert is_empty_folder(far) && std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert is_empty_folder(far) && std.sys.Fs.lstat(link)?.kind is .Symlink && is_ssh_gone(home)
         // The repository came, but its files could not be written.
         let one = t3.platform.join(home, "one")
         std.sys.Fs.write_atomic(t3.platform.join(one, ".gitattributes"), std.bytes.of_str("*.md filter=broken\n"))?
-        for line in ["add .", "commit -qm Filter", "config --global filter.broken.required true", "config --global filter.broken.smudge false"] {
+        for line in ["add .", "commit -qm Filter", "config --global filter.broken.required true", "config --global filter.broken.clean cat", "config --global filter.broken.smudge false"] {
             let _ = g.run(t3.vcs.Ask { op: "test", cwd: one.clone(), args: line.split(" ") })
         }
         assert (try clone_into(g, s, 0, || false, |_line| {})) is .Err(_) && is_empty_folder(far)
         let _ = g.run(t3.vcs.Ask { op: "test", cwd: one.clone(), args: ["config", "--global", "filter.broken.smudge", "cat"] })
         assert (try clone_into(g, s, 0, || false, |_line| {})) is .Ok(_)
         assert std.sys.Fs.lstat(link)?.kind is .Symlink && words_in(t3.platform.join(far, "README.md")) != ""
-        assert g.word(far, ["log", "-1", "--format=%s"]) == .Some("Filter") && g.word(far, ["status", "--porcelain"]).is_none()
+        assert g.word(far, ["log", "-1", "--format=%s"]) == .Some("Filter") && is_clean(g, far)
+        // Links stay links, and the repository may have something under the name of git's folder.
+        std.sys.Fs.symlink("nowhere", t3.platform.join(one, "to-nothing"))?
+        std.sys.Fs.symlink("README.md", t3.platform.join(one, "to-file"))?
+        for path in ["one/.cloning/work.txt", "one/.cloning-2"] { put(home, path) }
+        for line in ["add .", "commit -qm Names"] { let _ = g.run(t3.vcs.Ask { op: "test", cwd: one.clone(), args: line.split(" ") }) }
+        let same = t3.platform.join(home, "same")
+        assert (try clone_into(g, Source { folder: same.clone(), ..s.clone() }, 0, || false, |_line| {})) is .Ok(_)
+        assert g.word(same, ["log", "-1", "--format=%s"]) == .Some("Names") && is_clean(g, same)
+        assert words_in(t3.platform.join(same, ".cloning/work.txt")) == "mine" && !is_there(t3.platform.join(same, ".cloning-3"))
         // Another folder under the name of git's is not ours.
         let empty = t3.platform.join(home, "empty")
         let stage = open_stage(empty)?
         std.sys.Fs.rename(stage.path, t3.platform.join(empty, "away"))?
         put(empty, ".cloning/work.txt")
-        assert stage.clear() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        assert stage.blocked(empty) == .Some("The clone is not there any more.") && stage.clear() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        // Nor is one that nobody can tell apart any more, but while it is there nothing else may go into it.
+        let unsure = Stage { path: stage_path(empty), id: .None }
+        assert !unsure.clear_later() && words_in(t3.platform.join(empty, ".cloning/work.txt")) == "mine"
+        let left = Clones { list: [Clone { phase: .Failed, left: .Some(Stage { path: "/x/.cloning-2", id: .None }), ..from_ssh("/", "x") }] }
+        assert left.holds("/x/.cloning-2/a") && !left.holds("/x/a") && !left.holds("/x/.cloning-23")
         // Somebody was quicker by a moment.
         let half = t3.platform.join(home, "half")
         let last = open_stage(half)?
