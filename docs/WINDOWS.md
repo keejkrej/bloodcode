@@ -212,13 +212,19 @@ either home. It looks at both homes first, and refuses the account before it mak
 
 - the two homes are the same folder, one lies in the other, or something in the shared home leads into the account's, as when the
   two paths were entered the other way round. Links are followed, so another spelling makes no difference.
-- the account's home has a file, a folder or a link that leads elsewhere where a link to the shared home belongs. The card names all of
-  them and where the links lead. Use an empty folder for the account, or move them away by hand. The same goes for links to
-  another home after the shared home of an account was changed, and for files that a program saved in place of a link.
+- the account's home has a file or a folder where a link to the shared home belongs, or any link that leads elsewhere, also
+  under a name that the shared home does not have. The card names all of them and where the links lead. Use an empty folder for
+  the account, or move them away by hand. The same goes for links to another home after the shared home of an account was
+  changed, and for files that a program saved in place of a link.
 - `auth.json`, a list of models or a database in the account's home is a link.
 
 Then it makes the missing links, and those folders that both homes need and the shared one lacks, empty. A link whose shared file was
 deleted stays. Removing a link, or the whole home of the account, leaves alone what the links lead to.
+
+Codex makes some entries by itself in whichever home it runs: `.tmp`, `.sandbox_migration`, `installation_id`, its lock files and
+`session_index.jsonl`, the names of threads. If the shared home has them first they are linked, and if the account made its own
+first, those stay and the account goes on. Settings are different: if the shared home has no `config.toml` yet and the account
+saves one, the account is refused once the shared home gets its own, until one of the two is moved away by hand.
 
 The original leaves files out when it may not link to them.
 
