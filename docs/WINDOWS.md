@@ -185,7 +185,7 @@ What makes links there, `server/src/platform/links.blood`, is tested on every sy
 `server/src/platform/ground.blood`. All of them pass on that Windows machine, in about two minutes with four jobs. As
 `PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
 
-31 tests are marked `@tag("unix")` and left out on Windows, because they need a Unix shell for stand-in programs, Unix
+The tests marked `@tag("unix")` are left out on Windows, because they need a Unix shell for stand-in programs, Unix
 signals, `launchd` or `systemd`. What covers the same on Windows, with the built `bloodcode.exe`:
 
 | Left out | On Windows |
