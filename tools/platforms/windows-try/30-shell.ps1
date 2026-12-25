@@ -57,10 +57,19 @@ for ($i = 1; $i -le 300 -and -not $p.HasExited; $i++) {
   if (-not $dragged -and (Read-Log) -match 'orange, as it is') {
     $dragged = $true
     $to = Get-Windows $p | Where-Object { $_.Class -eq 'BloodUiWindowClass' } | Select-Object -First 1
+    # The button goes up only when the window has said that it takes the file: how soon the other program takes up
+    # the drag, and this one answers it, depends on how busy the computer is.
+    # Until then the pointer goes to and fro, for the drag is only looked at when it has moved.
+    function Wait-Told([string]$File, [int]$X, [int]$Y) {
+      for ($n = 1; $n -le 200 -and -not (Test-Path -LiteralPath $File); $n++) { $user32::SetCursorPos($X + 8 * ($n % 2), $Y) | Out-Null; $user32::mouse_event(1, 1, 0, 0, [IntPtr]::Zero); Start-Sleep -Milliseconds 40 }
+      Test-Path -LiteralPath $File
+    }
     $user32::SetCursorPos(30, 30) | Out-Null
     $user32::mouse_event(2, 0, 0, 0, [IntPtr]::Zero)
+    Say 'the other program takes up the drag' (Wait-Told "$Out\drag.txt.began" 30 30)
     # Each step is a real move, or Windows would not ask the windows on the way.
     for ($s = 1; $s -le 10; $s++) { Start-Sleep -Milliseconds 40; $user32::SetCursorPos(30 + [int](($to.X + $to.W / 2 - 30) * $s / 10), 30 + [int](($to.Y + $to.H / 2 - 30) * $s / 10)) | Out-Null; $user32::mouse_event(1, 1, 0, 0, [IntPtr]::Zero) }
+    Say 'the window says that it takes the file' (Wait-Told "$Out\drag.txt.over" ($to.X + $to.W / 2) ($to.Y + $to.H / 2))
     Start-Sleep -Milliseconds 80
     Save-Screen "$shots\drag.png"
     $user32::mouse_event(4, 0, 0, 0, [IntPtr]::Zero)
