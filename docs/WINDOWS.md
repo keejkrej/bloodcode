@@ -202,8 +202,11 @@ administrator: folders are linked by junctions, and files by symbolic links wher
 Mode), else by hard links. Removing any of them leaves alone what it leads to.
 
 - With hard links, a file that one of the two homes saves by replacing it, as Codex does with `config.toml`, is only that home's
-  until the account starts again. Then the newer file counts for both, and the older one is kept as `config.toml.older` in the
-  account's home. `.bloodcode-shared` there names the files that are shared.
+  until the next look at the account, which comes at its start and every few minutes. `.bloodcode-shared` in the account's home
+  says of each shared file how it was at the last one. If one of the two has changed since, it counts for both, and the other is
+  kept as `config.toml.older` in the account's home. If both have, neither is touched: the account does not run, and its card says
+  what to do.
+- A file removed from the shared home becomes `NAME.older` in the account's home at the next look.
 - A folder or file that the account's home had before stays as it is. The account then does not run, and its card says what to move away.
 - Junctions need a local NTFS drive, and hard links both homes on the same one. Elsewhere the card says so.
 
