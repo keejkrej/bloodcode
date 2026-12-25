@@ -7,7 +7,7 @@ export default async (t) => {
   const inside = async (w, h) => (await t.js("[innerWidth, innerHeight, document.querySelector('canvas').clientWidth].join()")) === `${w},${h},${w}` && (await t.seen("Message")).some((n) => n.x >= 0 && n.x + n.w <= w && n.y + n.h <= h)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
   await words()
 
@@ -34,7 +34,7 @@ export default async (t) => {
   await press("Blue", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
-  await press(/^Show the changes of this turn/, "button")
+  await press(/^Show changes: /, "button")
   say(await reads(/(Latest turn|Turn 2) .*\+1.*asked\.txt/), "the changes of a turn open beside the chat")
   await shot("changes")
   await key("j", 4); await wait("Terminal"); await sleep(1200)

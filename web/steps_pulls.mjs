@@ -53,7 +53,7 @@ export default async (t) => {
   // The palette waits for the server to tell about them; the bar itself has no button for it.
   const pulls = async () => { for (let i = 0; i < 40; i++) { await key("k", 4); await sleep(250); await type("Show pull requests"); await sleep(250); if (await seen(/^Show pull requests/, "button").then((l) => l.length)) { await key("Enter"); return await sleep(300) } await key("Escape"); await sleep(500) } }
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
   say((await seen("Pull requests", "button")).length === 0, "a thread that is not there yet has no pull requests")
   await press("Message"); await type("WRITE one.txt first"); await key("Enter")

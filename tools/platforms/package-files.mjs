@@ -1,7 +1,7 @@
 // Reject unexpected files (including links) before packaging, signing or reusing a build.
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
-import { constants, copyFileSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -106,6 +106,11 @@ function checkOrigin(value) {
   requireOk(new URL(value).hostname === match[1], "invalid relay hostname");
 }
 
+function checkRelay(dir, relay) {
+  checkOrigin(relay);
+  requireOk(text(regular(dir, "relay.json")) === JSON.stringify({ version: 1, url: relay }) + "\n", "unexpected relay configuration");
+}
+
 function checkMacProgram(path) {
   requireOk(command("lipo", ["-archs", path]) === "arm64", "expected a macOS arm64 binary");
   const build = command("xcrun", ["vtool", "-show-build", path]);
@@ -133,32 +138,37 @@ function checkApp(app, relay) {
   checkMacProgram(regular(join(c, "MacOS"), "Bloodcode"));
   checkMacProgram(regular(join(c, "Helpers"), "bloodcode"));
   const resources = join(c, "Resources");
-  entries(resources, ["icon.icns", "NOTICE.md", "docs", "vendor", "client", ...(relay ? ["relay.json"] : [])]);
+  entries(resources, ["icon.icns", "NOTICE.md", "docs", "vendor", "client", ...(relay ? ["relay.json"] : []), ...(existsSync(join(resources, "source.json")) ? ["source.json"] : [])]);
+  if (existsSync(join(resources, "source.json"))) requireOk(/^\{"version":1,"url":"https:\/\/github\.com\/[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+"\}\n$/.test(text(regular(resources, "source.json"))), "unexpected source of updates");
   regular(resources, "icon.icns");
   checkNotices(resources);
-  if (relay) {
-    checkOrigin(relay);
-    const raw = text(regular(resources, "relay.json"));
-    requireOk(raw === JSON.stringify({ version: 1, url: relay }) + "\n", "unexpected relay configuration");
-  }
+  if (relay) checkRelay(resources, relay);
   checkClient(join(resources, "client"));
 }
 
-function serverPackage(dir, target) {
-  const name = target === "windows-x64" ? "bloodcode.exe" : "bloodcode";
+function serverPackage(dir, target, relay) {
+  requireOk(!relay || target === "windows-x64", "only the Mac and Windows apps carry a relay");
+  const windows = target === "windows-x64", sourced = windows && existsSync(join(dir, "app", "source.json"));
+  const name = windows ? "bloodcode.exe" : "bloodcode";
   const expected = {
     "linux-x64": /ELF 64-bit .*x86-64.*statically linked/,
     "linux-arm64": /ELF 64-bit .*aarch64.*statically linked/,
     "windows-x64": /PE32\+ executable .*x86-64/,
   }[target];
-  entries(dir, [name, "client", "docs", "vendor", "NOTICE.md"]);
+  entries(dir, [name, "client", "docs", "vendor", "NOTICE.md", ...(windows ? ["app"] : [])]);
   const binary = regular(dir, name);
   requireOk(expected && expected.test(command("file", ["-b", binary])), "wrong executable for " + target);
+  if (windows) {
+    const app = join(dir, "app");
+    entries(app, ["Bloodcode.exe", ...(relay ? ["relay.json"] : []), ...(sourced ? ["source.json"] : [])]);
+    requireOk(/PE32\+ executable .*\(GUI\).*x86-64/.test(command("file", ["-b", regular(app, "Bloodcode.exe")])), "expected a windowed x64 app");
+    if (relay) checkRelay(app, relay);
+  }
   checkNotices(dir);
   checkClient(join(dir, "client"));
   scan(dir);
   const files = readdirSync(dir, { recursive: true }).filter((file) => lstatSync(join(dir, file)).isFile());
-  requireOk(files.length === 17, "review the installer inventory");
+  requireOk(files.length === (windows ? 18 : 17) + (relay ? 1 : 0) + (sourced ? 1 : 0), "review the installer inventory");
   const sums = files.sort().map((file) => createHash("sha256").update(readFileSync(join(dir, file))).digest("hex") + "  " + file);
   writeFileSync(join(dirname(dir), "SHA256SUMS"), sums.join("\n") + "\n", { flag: "wx" });
 }
@@ -200,11 +210,11 @@ function scan(dir) {
 }
 
 try {
-  const [kind, path, option] = process.argv.slice(2);
+  const [kind, path, option, relay] = process.argv.slice(2);
   if (kind === "notices") copyNotices(path);
   else if (kind === "origin") checkOrigin(path);
   else if (kind === "app") { checkApp(path, option); scan(path); }
-  else if (kind === "server") serverPackage(path, option);
+  else if (kind === "server") serverPackage(path, option, relay);
   else if (kind === "stage-installer" || kind === "installer") installer(path, option, kind === "stage-installer");
   else if (kind === "client") { checkClient(path); scan(path); }
   else if (kind === "client-digest") console.log(clientIdentity(path).digest);

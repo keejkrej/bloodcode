@@ -101,7 +101,7 @@ try {
   // Adding a project already opens its draft. A second New thread press reuses it
   // and moves focus off the composer before the first keystroke.
   const addProject = async () => {
-    if (!await press("Add project…", "button") || !await wait("Project folder")) return false
+    if (!await press("Add project", "button") || !await wait("Project folder")) return false
     await type(repo); await sleep(100); await key("Enter")
     return waitForDraft()
   }

@@ -24,7 +24,7 @@ final class NoticeQueue {
     /** The shared client checks the request against the live command. The notification
      * must also be able to display all of it without clipping or hidden instructions. */
     static boolean approval(boolean complete, String request, String text) {
-        String title = "Run a command\n";
+        String title = "Command approval\n";
         if (!complete || request.isEmpty() || !text.startsWith(title)) return false;
         String command = text.substring(title.length());
         if (command.isEmpty() || !command.equals(command.trim()) || command.length() > 80 || command.endsWith("...")) return false;
