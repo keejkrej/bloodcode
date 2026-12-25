@@ -180,7 +180,8 @@ does the same from any prompt, and the workflow "Windows try" runs it on each br
 
 These tests were ported so that a failure on Windows means something: paths come in the system's own form, also inside
 JSON, file modes are only compared where there are any, Git is found through `PATH` and does not see the user's own
-settings, and the parts about links are left out for a user who may not make links. The helpers are in
+settings, and the parts about links are left out where `can_link` says that none could be made, as Blood makes none on Windows.
+What makes links there, `server/src/platform/links.blood`, is tested on every system. The other helpers are in
 `server/src/platform/ground.blood`. All of them pass on that Windows machine, in about two minutes with four jobs. As
 `PATH` is the real one there, run them with one that holds Git but no `gh`, `codex` or `claude`.
 
@@ -193,6 +194,20 @@ signals, `launchd` or `systemd`. What covers the same on Windows, with the built
 | A terminal: open, input, what runs in it | `check.mjs` |
 | The service on launchd and systemd | `cli/tasks_tests.blood` with a made-up Task Scheduler, `service-check.mjs` |
 | Interrupts, a rewind, a changed option, a crash; `up` and `status`; names, skills and commands from the CLIs; pull requests through `gh`; the desktop app's bootstrap line | not covered by a check |
+
+## Codex accounts beside a shared home
+
+An additional Codex account has a home of its own that shares all but the sign-in with the usual one (`shadow.blood`). That needs no
+administrator: folders are linked by junctions, and files by symbolic links where Windows lets the user make them (Developer
+Mode), else by hard links. Removing any of them leaves alone what it leads to.
+
+- With hard links, a file that one of the two homes saves by replacing it, as Codex does with `config.toml`, is only that home's
+  until the account starts again. Then the newer file counts for both, and the older one is kept as `config.toml.older` in the
+  account's home. `.bloodcode-shared` there names the files that are shared.
+- A folder or file that the account's home had before stays as it is. The account then does not run, and its card says what to move away.
+- Junctions need a local NTFS drive, and hard links both homes on the same one. Elsewhere the card says so.
+
+The original leaves files out when it may not link to them.
 
 ## Known gaps
 
