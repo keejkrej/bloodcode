@@ -1,0 +1,83 @@
+/// What a server tells about its processes to the page Diagnostics. This server writes no traces, so
+/// it does not answer for those.
+namespace t3.care
+
+pub struct Care { priv launcher: u64, priv held: std.sync.Shared<std.sync.Mutex<Watch>> }
+
+/// `launcher` is the process of the desktop app that started this server, if one did.
+pub fn Care.new(launcher: Option<u64>) -> Care { Care { launcher: launcher ?? 0, held: std.sync.Shared.new_mutex(Watch {}) } }
+pub fn Care.share(c: Care) -> Care { Care { launcher: c.launcher, held: c.held.share() } }
+pub fn Care.release(move c: Care) {
+    let Care { launcher: _, held } = move c
+    held.release_mutex()
+}
+
+fn me() -> u64 needs { std.sys.Process } { std.sys.Process.pid().to_u64() }
+
+/// Reads the processes now.
+fn Care.look(c: Care) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    let rows = all_rows()
+    let took = (std.sys.Clock.now() - begun) / 1000
+    let list = tree_of(rows, me(), c.launcher)
+    let now = t3.config.now_ms()
+    if list.len() == 0 { return }
+    c.held.with_mutex({ mut w => w.take(now, list.clone(), rows.len(), took); w.next = now + w.gap() })
+}
+
+fn send(out: std.sync.Sink<t3.core.Frame>, to: Vec<t3.core.Target>, json: str) { for t in to { let _ = out.send(t3.core.Frame { to: t.clone(), text: wire.rpc.chunk(t.request, "[$json]") }) } }
+
+/// Until `quit` closes: a sample when one is due.
+pub fn Care.keep(c: Care, quit: std.sync.Channel<()>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    while quit.recv_timeout(SECOND_NS) is .Err(.Timeout) {
+        let now = t3.config.now_ms()
+        if !can_read_processes() || c.held.with_mutex({ mut w => now < w.next }) { continue }
+        c.look()
+        let (to, json) = c.held.with_mutex({ mut w => (w.viewers.clone(), if w.viewers.len() > 0 { w.snapshot(c.launcher != 0, now) } else { "" }) })
+        send(out, to, json)
+    }
+}
+
+fn leave(mut list: Vec<t3.core.Target>, to: t3.core.Target) { list.retain({ t => t.conn != to.conn || (!to.request.is_empty() && t.request != to.request) }) }
+
+fn said(pid: i64, signal: str, why: str) -> t3.core.Reply { .Value("{\"pid\":$pid,\"signal\":\"$signal\",\"signaled\":${why == ""},\"message\":${if why == "" { NONE } else { some(q(why)) }}}") }
+
+/// Ends a process that this server started. The page may be old, so all is read again first.
+fn Care.signal(c: Care, input: std.json.Value) -> t3.core.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let pid = t3.provider.js.int(input, "pid") ?? return .Defect("Missing key\n  at [\"pid\"]")
+    let started = t3.provider.js.int(input, "startTimeMs") ?? return .Defect("Missing key\n  at [\"startTimeMs\"]")
+    let name = t3.provider.js.text(input, "signal")
+    let number = match name { "SIGINT" => 2i32, "SIGKILL" => 9i32, _ => return .Defect("Expected \"SIGINT\" | \"SIGKILL\"\n  at [\"signal\"]") }
+    if pid <= 1 { return .Defect("Expected a positive number\n  at [\"pid\"]") }
+    let id = pid.to_u64()
+    if id == me() { return said(pid, name, "Refusing to signal the T3 server process.") }
+    let list = tree_of(all_rows(), me(), c.launcher)
+    let at = list.find_index(|s| s.row.pid == id) ?? return said(pid, name, "Process $pid is not a signalable T3 backend descendant.")
+    if list[at].cat != "server-child" { return said(pid, name, "Process $pid is not a signalable T3 backend descendant.") }
+    if list[at].row.start_ms.to_i64() != started { return said(pid, name, "Process $pid no longer matches the selected process identity.") }
+    if (try std.sys.Process.kill(id, number)) is .Err(_) { return said(pid, name, "Failed to signal process $pid.") }
+    said(pid, name, "")
+}
+
+/// Answers this area's methods. On Windows processes are not read, so those are unknown there.
+pub fn Care.handle(c: Care, tag: str, payload: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if tag == t3.core.CANCEL { c.held.with_mutex({ mut w => leave(mut w.viewers, to) }); return .Unknown }
+    match tag {
+        "subscribeResourceTelemetry" | "server.getResourceTelemetryHistory" | "server.getProcessResourceHistory" | "server.getProcessDiagnostics" | "server.signalProcess" => { if !can_read_processes() { return .Unknown } }
+        _ => return .Unknown
+    }
+    let input = t3.provider.js.parse(payload) ?? .Null
+    if tag == "server.signalProcess" { return c.signal(input) }
+    let old = tag == "server.getProcessResourceHistory"
+    if tag == "server.getProcessDiagnostics" || c.held.with_mutex({ mut w => w.samples.len() == 0 }) { c.look() }
+    let now = t3.config.now_ms()
+    if tag == "server.getProcessDiagnostics" { return .Value(c.held.with_mutex({ mut w => w.descendants(me(), now) })) }
+    if tag != "subscribeResourceTelemetry" { return .Value(c.held.with_mutex({ mut w => w.history(input, old, c.launcher != 0, now) })) }
+    c.held.with_mutex({ mut w =>
+        w.viewers.push(to.clone())
+        // The next sample comes soon, so that use is known.
+        w.next = 0
+        send(out, [to.clone()], w.snapshot(c.launcher != 0, now))
+    })
+    .Streaming
+}

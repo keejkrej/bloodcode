@@ -1,0 +1,101 @@
+/// The clean-up beside the server: every hour, soon after its rules change or a thread is deleted,
+/// and when a person asks.
+namespace t3.cleanup
+
+const HOUR_MS: i64 = 3600000
+/// How often the thread looks for deleted threads, and the rest a server has after its start.
+const LOOK_MS: i64 = 30000
+
+pub enum Ask { Now(t3.core.Target), Settings }
+
+/// The way in, for any thread.
+pub struct Door { asks: std.sync.Sink<Ask>, told: std.sync.Shared<std.sync.Mutex<Told>> }
+
+/// The last report, and the requests that follow it.
+struct Told { last: str = "null", viewers: Vec<t3.core.Target> = [] }
+
+pub fn Door.open(asks: std.sync.Channel<Ask>) -> Door { Door { asks: asks.sink(), told: std.sync.Shared.new_mutex(Told {}) } }
+pub fn Door.share(d: Door) -> Door { Door { asks: d.asks.share(), told: d.told.share() } }
+pub fn Door.release(move d: Door) {
+    let Door { asks, told } = move d
+    asks.release()
+    told.release_mutex()
+}
+
+/// Tells that the settings may have changed.
+pub fn Door.settings(d: Door) { let _ = d.asks.send(.Settings) }
+
+pub fn Door.handle(d: Door, tag: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply {
+    match tag {
+        x if x == t3.core.CANCEL => {
+            d.told.with_mutex({ mut t => t.viewers.retain({ v => v.conn != to.conn || (!to.request.is_empty() && v.request != to.request) }) })
+            .Unknown
+        }
+        "server.runStorageCleanup" => {
+            let _ = d.asks.send(.Now(to.clone()))
+            .Streaming
+        }
+        "server.getStorageCleanupReport" => {
+            d.told.with_mutex({ mut t =>
+                t.viewers.push(to.clone())
+                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${t.last}]") })
+            })
+            .Streaming
+        }
+        _ => .Unknown
+    }
+}
+
+fn newest_deletion(y: Yard) -> str needs { sqlite.Raw } {
+    let db = (try sqlite.Db.open(y.paths.db, .ReadOnly)).ok() ?? return ""
+    let found = try db.query("SELECT MAX(deleted_at) FROM orchestration_v2_projection_threads WHERE deleted_at IS NOT NULL", [])
+    sqlite.Db.close(move db)
+    if found is .Ok(rows) { if rows.get_view(0) is .Some(r) { if r[0] is .Text(at) { return at.clone() } } }
+    ""
+}
+
+fn Door.tell(d: Door, report: str, out: std.sync.Sink<t3.core.Frame>) {
+    d.told.with_mutex({ mut t =>
+        t.last = report.clone()
+        for v in t.viewers { let _ = out.send(t3.core.Frame { to: v.clone(), text: wire.rpc.chunk(v.request, "[$report]") }) }
+    })
+}
+
+/// Runs until `asks` closes.
+pub fn keep_clean(y: Yard, door: Door, asks: std.sync.Channel<Ask>, quit: std.sync.Channel<()>, out: std.sync.Sink<t3.core.Frame>) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let due = t3.config.now_ms() + 2 * LOOK_MS
+    let rules = policies(y.read_settings())
+    let deleted = newest_deletion(y)
+    // A deleted thread whose agent still ends is asked for again, less and less often.
+    let again: i64 = 0
+    let pause = LOOK_MS
+    loop {
+        let wanted: Option<t3.core.Target> = .None
+        match asks.recv_timeout((LOOK_MS * 1000000).to_u64()) {
+            .Ok(.Now(to)) => { wanted = .Some(to.clone()) }
+            .Ok(.Settings) => {}
+            .Err(.Closed) => return
+            .Err(_) => {}
+        }
+        if y.door.board.is_closing() { return }
+        let settings = y.read_settings()
+        let now = t3.config.now_ms()
+        let policy = policies(settings)
+        let gone = newest_deletion(y)
+        // The clock may have been set back.
+        let whole = wanted is .Some(_) || now >= due || due > now + HOUR_MS || policy != rules
+        let part = gone != deleted || (again > 0 && now >= again)
+        if gone != deleted { pause = LOOK_MS }
+        rules = policy
+        deleted = gone
+        if wanted is .None && (!(any_rule(settings) || any_file_rule(settings)) || !(whole || part)) { continue }
+        let report = sweep(y, wanted is .None, !whole, quit)
+        let ended = t3.config.now_ms()
+        if whole { due = ended + HOUR_MS }
+        again = if report.waits { ended + pause } else { 0 }
+        pause = if report.waits { std.num.min(pause * 2, HOUR_MS / 6) } else { LOOK_MS }
+        let text = report.json()
+        if whole || report.count("removed") + report.count("failed") > 0 { door.tell(text, out) }
+        if wanted is .Some(to) { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, text) }) }
+    }
+}

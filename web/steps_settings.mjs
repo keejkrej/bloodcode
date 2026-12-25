@@ -6,7 +6,7 @@ import { join } from "node:path"
 export default async (t) => {
   const { page, say, wait, press, shot, key, type, sleep, mouse } = t
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }) && await t.addProject(), "the page is signed in and has a project")) return
+  if (!say(await wait("Add project", { role: "button" }) && await t.addProject(), "the page is signed in and has a project")) return
   const stored = () => JSON.parse(readFileSync(join(t.home, "userdata/settings.json"), "utf8"))
   const until = async (f) => { for (let i = 0; i < 60; i++) { try { if (f()) return true } catch {} await sleep(100) } return false }
   const gone = async () => { for (let i = 0; i < 40; i++) { if (!(await t.seen("Close settings", "button")).length) return true; await sleep(80) } return false }

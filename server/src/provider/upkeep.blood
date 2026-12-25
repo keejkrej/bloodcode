@@ -1,0 +1,670 @@
+/// Keeps the provider programs up to date: what the newest version is, who installed the program,
+/// updating it the way it was installed, and installing it with its maker's own script. One thread
+/// does all of it, as two package managers at once would spoil each other's work.
+namespace t3.provider
+
+const HOUR_MS: i64 = 3_600_000
+const SWEEP_MS: i64 = 1_800_000
+const DRAIN_MS: i64 = 5_000
+const OUTPUT_LIMIT: u64 = 10_000
+/// The code of an installer that took too long.
+const LATE: i64 = -2
+const UPDATE_BUSY: str = "Active turns or a running server are using this provider. Finish or stop them, then try updating again."
+const NOT_VERIFIED: str = "Could not verify the latest provider version. Check the network connection and try again."
+const MOVED: str = "Provider installation changed. Refresh and try again."
+
+/// How to ask for the newest version.
+@derive(Eq, Show)
+enum Newest { Page { url: str, tag: bool = false }, Npm { prefix: str }, Brew { name: str, cask: bool } }
+
+/// Who installed a program, and so who can update it. Without `program` only the person can.
+@derive(Eq, Show)
+struct Owner {
+    package: str
+    /// The file behind every link.
+    file: str
+    /// Two updates under one lock may not overlap.
+    lock: str = ""
+    program: str = ""
+    args: Vec<str> = []
+    env: Vec<str> = []
+    newest: Newest
+    /// Whether another version than the newest can be asked for.
+    exact: bool = false
+}
+
+/// What an update or install came to, or where it is.
+@derive(Eq, Show)
+struct Progress { status: str, started: str = "", finished: str = "", message: str = "", output: str = "" }
+
+@derive(Eq, Show)
+struct Setup { driver: str, id: str = "", phase: str = "idle", version: str = "", path: str = "", message: str = "", stopped: bool = false }
+
+@derive(Eq, Show)
+enum CareJob {
+    Look
+    Update { instance: str, exact: str = "", to: t3.core.Target }
+    Install { instance: str, driver: str }
+}
+
+struct Care {
+    /// The newest version by where it was asked for, and until when that answer counts.
+    newest: Map<str, (str, i64)>
+    advice: Map<str, str>
+    progress: Map<str, Progress>
+    setups: Vec<Setup> = []
+    watchers: Vec<(t3.core.Target, str)> = []
+    updating: Vec<str> = []
+    revision: u64 = 0
+}
+
+/// The way in, for any thread.
+pub struct Upkeep { care: std.sync.Shared<std.sync.Mutex<Care>>, jobs: std.sync.Sink<CareJob> }
+
+fn Upkeep.new(jobs: std.sync.Channel<CareJob>) -> Upkeep {
+    Upkeep { care: std.sync.Shared.new_mutex(Care { newest: Map.new(), advice: Map.new(), progress: Map.new() }), jobs: jobs.sink() }
+}
+fn Upkeep.share(u: Upkeep) -> Upkeep { Upkeep { care: u.care.share(), jobs: u.jobs.share() } }
+fn Upkeep.release(move u: Upkeep) {
+    let Upkeep { care, jobs } = move u
+    care.release_mutex()
+    jobs.release()
+}
+
+fn Upkeep.revision(u: Upkeep) -> u64 { u.care.with_mutex({ mut c => c.revision }) }
+/// Looks again soon whether programs are out of date.
+fn Upkeep.look(u: Upkeep) { let _ = u.jobs.send(.Look) }
+
+/// What it knows of an instance, as the fields of its snapshot.
+fn Upkeep.fields(u: Upkeep, instance: str) -> Vec<(str, str)> {
+    u.care.with_mutex({ mut c =>
+        let out: Vec<(str, str)> = []
+        if c.advice.lookup(instance) is .Some(a) { out.push(("versionAdvisory", a)) }
+        if c.progress.lookup(instance) is .Some(p) { out.push(("updateState", p.json())) }
+        out
+    })
+}
+
+fn or_null(s: str) -> str { if s.is_empty() { "null" } else { t3.provider.js.q(s) } }
+
+fn Progress.json(p: Progress) -> str {
+    "{\"status\":${t3.provider.js.q(p.status)},\"startedAt\":${or_null(p.started)},\"finishedAt\":${or_null(p.finished)},\"message\":${or_null(p.message)},\"output\":${or_null(p.output)}}"
+}
+
+fn Setup.json(s: Setup) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("driver", s.driver)
+    o.raw("operationId", or_null(s.id))
+    o.text("phase", s.phase)
+    o.int("downloadedBytes", 0)
+    o.raw("totalBytes", "null")
+    o.raw("version", or_null(s.version))
+    o.raw("installedVersion", or_null(s.version))
+    if !s.path.is_empty() { o.text("executablePath", s.path); o.text("source", "local") }
+    o.flag("canRemove", false)
+    o.raw("message", or_null(s.message))
+    o.done()
+}
+
+fn joined(first: Vec<str>, second: Vec<str>) -> Vec<str> {
+    let out = first.clone()
+    out.append_cloned(second)
+    out
+}
+
+/// The instance of that id, when this server can run its driver.
+fn own_instance(list: Vec<Instance>, id: str) -> Option<Instance> {
+    for i in list { if i.id == id && (i.driver == "codex" || i.driver == "claudeAgent") { return .Some(i.clone()) } }
+    .None
+}
+
+fn slashed(path: str) -> str { std.text.replace(path, "\\", "/") }
+fn package_of(driver: str) -> str { if driver == "codex" { "@openai/codex" } else { "@anthropic-ai/claude-code" } }
+fn registry_page(package: str) -> Newest { .Page { url: "https://registry.npmjs.org/${std.text.replace(package, "/", "%2F")}/latest" } }
+
+/// The part of `path` before `mark`, whatever the case of either.
+fn before(path: str, mark: str) -> Option<str> {
+    let at = std.text.find(std.text.ascii_lower_str(path), mark) ?? return .None
+    .Some(t3.vcs.own(path[0..at]))
+}
+
+fn has_any(text: str, marks: Vec<str>) -> bool { marks.any({ m => text.contains(m) }) }
+
+/// The prefix under which npm installed the program at `found`. Its packages are in `lib` there, but on Windows beside
+/// the batch file that npm makes for the program. A project's own batch files are in `node_modules/.bin` instead.
+fn npm_prefix(found: str, file: str, package: str) -> Option<str> {
+    let at = before(file, "/lib/node_modules/$package/")
+    if at is .None && std.text.ascii_lower_str(found).ends_with(".cmd") {
+        let dir = t3.vcs.own(found[0..(try found.rfind("/")).ok() ?? 0])
+        if std.text.ascii_lower_str(file).starts_with("${std.text.ascii_lower_str(dir)}/node_modules/$package/") { at = .Some(dir) }
+    }
+    let prefix = at ?? return .None
+    // The top of a system or of a drive.
+    .Some(if prefix.is_empty() || prefix.ends_with(":") { "$prefix/" } else { prefix })
+}
+
+/// Who installed the program found at `found`, whose file is `file`.
+fn owner_of(driver: str, found: str, file: str, home: str) -> Owner {
+    let package = package_of(driver)
+    let paths: Vec<str> = [slashed(found), slashed(file)]
+    let low = "${std.text.ascii_lower_str(paths[0])}\n${std.text.ascii_lower_str(paths[1])}"
+    let none = Owner { package: package.clone(), file: file.clone(), newest: registry_page(package) }
+    if has_any(low, ["/nix/store/", "/chocolatey/", "/winget/"]) || (has_any(low, ["/mise/installs/", "/mise/shims/"]) && !has_any(low, ["/mise/installs/node/"])) { return none }
+    let npm = npm_prefix(paths[0], paths[1], package)
+    if npm is .None {
+        if driver == "claudeAgent" && has_any(low, ["/.local/share/claude/", "/claude/versions/", "/.local/bin/claude.exe"]) {
+            return Owner { lock: "claudeAgent-native", program: found.clone(), args: ["update"], newest: .Page { url: "https://downloads.claude.ai/claude-code-releases/latest" }, ..none }
+        }
+        for p in [file.clone(), found.clone()] {
+            if driver == "codex" && before(slashed(p), "/packages/standalone/") is .Some(own) {
+                return Owner { lock: "codex-native", program: found.clone(), args: ["update"], env: ["CODEX_HOME=$own"], newest: .Page { url: "https://releases.openai.com/codex/channels/latest", tag: true }, ..none }
+            }
+        }
+    }
+    let spec = "$package@latest"
+    if has_any(low, ["/.bun/bin/"]) {
+        let own = before(slashed(found), "/bin/") ?? before(slashed(file), "/bin/") ?? t3.platform.join(home, ".bun")
+        return Owner { lock: "bun-global", program: "bun", args: ["i", "-g", spec], env: ["BUN_INSTALL=$own"], exact: true, ..none }
+    }
+    if has_any(low, ["/.local/share/pnpm/", "/library/pnpm/", "/local/share/pnpm/", "/appdata/local/pnpm/", "/pnpm/global/"]) { return Owner { lock: "pnpm-global", program: "pnpm", args: ["add", "-g", spec], exact: true, ..none } }
+    if has_any(low, ["/yarn/global/node_modules/", "/yarn/data/global/node_modules/"]) { return Owner { lock: "yarn-global", program: "yarn", args: ["global", "add", spec], exact: true, ..none } }
+    if npm is .Some(prefix) {
+        // npm 12 runs a package's scripts only with leave, and they fetch the program itself.
+        return Owner { lock: "npm-global:$prefix", program: "npm", args: ["install", "-g", "--prefix", prefix.clone(), "--allow-scripts=$package", spec], newest: .Npm { prefix }, exact: true, ..none }
+    }
+    for (mark, cask) in [("/cellar/", false), ("/caskroom/", true)] {
+        let prefix = before(slashed(file), mark) ?? continue
+        let rest = slashed(file)
+        let name = std.text.split(t3.vcs.own(rest[prefix.len() + mark.len()..rest.len()]), "/")[0].clone()
+        return Owner { lock: "homebrew", program: "$prefix/bin/brew", args: if cask { ["upgrade", "--cask", name.clone()] } else { ["upgrade", name.clone()] }, newest: .Brew { name, cask }, ..none }
+    }
+    // A `node_modules` folder that nobody here installed belongs to a project.
+    if driver == "claudeAgent" && !has_any(low, ["/node_modules/"]) {
+        return Owner { lock: "claudeAgent-native", program: found.clone(), args: ["update"], newest: .Page { url: "https://downloads.claude.ai/claude-code-releases/latest" }, ..none }
+    }
+    none
+}
+
+fn shell_word(s: str) -> str {
+    let quote = "'"
+    for c in s.chars() {
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == ':' || c == '@' || c == '=' || c == '-'
+        if !plain { return "$quote${std.text.replace(s, quote, "'\\''")}$quote" }
+    }
+    s.clone()
+}
+
+/// The arguments for one version, or for the newest.
+fn Owner.args_for(o: Owner, version: str) -> Vec<str> { if version.is_empty() { o.args.clone() } else { o.args.map({ a => if a == "${o.package}@latest" { "${o.package}@$version" } else { a.clone() } }) } }
+/// The command as a person would type it.
+fn Owner.command(o: Owner, version: str = "") -> str {
+    if o.program.is_empty() { return "" }
+    std.text.join(joined([if o.lock == "homebrew" { "brew" } else { shell_word(o.program) }], o.args_for(version).map({ a => shell_word(a) })), " ")
+}
+
+/// The numbers of a version, and what follows its dash.
+fn semver_parts(v: str) -> (Vec<str>, str) {
+    let bare = std.text.split(if v.starts_with("v") { t3.vcs.own(v[1..v.len()]) } else { v.clone() }, "+")[0].clone()
+    let dash = bare.find("-") ?? bare.len()
+    (std.text.split(t3.vcs.own(bare[0..dash]), "."), t3.vcs.own(bare[std.num.min(dash + 1, bare.len())..bare.len()]))
+}
+
+/// Compares `1.2.3` and `1.2.3-beta.4` by precedence: negative when `a` is older.
+fn compare_versions(a: str, b: str) -> i64 {
+    let (left, left_pre) = semver_parts(a)
+    let (right, right_pre) = semver_parts(b)
+    for i in 0u64..3 {
+        let x = if i < left.len() { std.text.parse_i64(left[i]) ?? 0 } else { 0 }
+        let y = if i < right.len() { std.text.parse_i64(right[i]) ?? 0 } else { 0 }
+        if x != y { return x - y }
+    }
+    if left_pre == right_pre { return 0 }
+    if left_pre.is_empty() { return 1 }
+    if right_pre.is_empty() { return -1 }
+    let (xs, ys) = (std.text.split(left_pre, "."), std.text.split(right_pre, "."))
+    for i in 0..std.num.min(xs.len(), ys.len()) {
+        if xs[i] == ys[i] { continue }
+        let x: Option<i64> = try std.text.parse_i64(xs[i])
+        let y: Option<i64> = try std.text.parse_i64(ys[i])
+        if x is .Some(m) && y is .Some(n) { return m - n }
+        if x is .Some(_) { return -1 }
+        if y is .Some(_) { return 1 }
+        return if xs[i] < ys[i] { -1 } else { 1 }
+    }
+    xs.len().to_i64() - ys.len().to_i64()
+}
+
+/// `versionAdvisory` of a program that says it is `version`.
+fn advisory(o: Owner, version: str, newest: str, now: str) -> str {
+    let behind = !version.is_empty() && !newest.is_empty() && compare_versions(version, newest) < 0
+    let v = t3.provider.js.Obj.new()
+    v.text("status", if version.is_empty() || newest.is_empty() { "unknown" } else if behind { "behind_latest" } else { "current" })
+    v.raw("currentVersion", or_null(version))
+    v.raw("latestVersion", or_null(newest))
+    // pnpm holds the newest back for a while unless it is named.
+    v.raw("updateCommand", or_null(o.command(if o.lock == "pnpm-global" { newest } else { "" })))
+    v.flag("canUpdate", !o.program.is_empty())
+    v.flag("canInstallVersion", o.exact)
+    v.text("checkedAt", now)
+    v.raw("message", if !behind { "null" } else if o.program.is_empty() { t3.provider.js.q("Version $newest is out. Bloodcode runs ${o.file}; update it with the app or tool that installed it.") } else { "\"Install the update now or review provider settings.\"" })
+    v.done()
+}
+
+/// What a program printed, when it ended with one of `codes` in time.
+fn probe(program: str, args: Vec<str>, env: Vec<str>, codes: Vec<i64> = [0], within_ns: u64 = 10_000_000_000) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let cmd = t3.platform.command_of(program, args, env)
+    cmd.stderr = .Null
+    cmd.timeout_ns = within_ns
+    let ran: Option<std.sys.Output> = try std.sys.Process.run_status(cmd)
+    let o = ran ?? return .None
+    let code: i64 = if o.status is .Code { code } { code.to_i64() } else { -1 }
+    if codes.contains(code) { .Some(o.stdout.clone()) } else { .None }
+}
+
+fn first_of(list: Vec<std.json.Value>) -> std.json.Value { if list.is_empty() { .Null } else { list[0].clone() } }
+
+/// The version in what a vendor's page, npm or brew answered.
+fn newest_in(kind: Newest, package: str, text: str, installed: str) -> str {
+    let v = t3.provider.js.parse(text) ?? .Null
+    let said = match kind {
+        .Page { tag: true, .. } => {
+            let name = t3.provider.js.text(v, "tag_name")
+            if name.starts_with("rust-v") { t3.vcs.own(name[6..name.len()]) } else { name }
+        }
+        .Page { .. } => if v.is_null() || v.as_str() is .Some(_) { v.as_str() ?? text.trim().clone() } else { t3.provider.js.text(v, "version") }
+        .Npm { .. } => {
+            // Failures come as an `error` too. A package it does not name is as new as npm would install.
+            if v.is_null() && !text.trim().is_empty() || t3.provider.js.has(v, "error") { return "" }
+            let row = t3.provider.js.sub(v, package)
+            let one = if row.is_array() { first_of(t3.provider.js.items(row)) } else { row }
+            if one.is_null() { installed.clone() } else { t3.provider.js.text(one, "latest") }
+        }
+        .Brew { cask, .. } => {
+            let one = first_of(t3.provider.js.list(v, if cask { "casks" } else { "formulae" }))
+            if cask { std.text.split(t3.provider.js.text(one, "version"), ",")[0].clone() } else { t3.provider.js.text(t3.provider.js.sub(one, "versions"), "stable") }
+        }
+    }
+    let word = said.trim().clone()
+    if word.is_empty() || word.contains(" ") || word.len() > 60 || !(word.starts_with("v") || "0123456789".contains(t3.vcs.own(word[0..1]))) { "" } else { word }
+}
+
+fn ask_newest(o: Owner, installed: str, path: str, env: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let said: Option<str> = match o.newest {
+        .Page { url, .. } => {
+            let curl = find_binary("curl", path) ?? return ""
+            probe(curl, ["-q", "-fsSL", "--proto", "=https", "--max-time", "4", url.clone()], env)
+        }
+        .Npm { prefix } => probe(find_binary("npm", path) ?? return "", ["outdated", "-g", "--prefix", prefix.clone(), "--json", o.package.clone()], env, [0, 1], 60_000_000_000)
+        .Brew { name, .. } => probe(find_binary(o.program, path) ?? return "", ["info", "--json=v2", name.clone()], env)
+    }
+    newest_in(o.newest, o.package, said ?? return "", installed)
+}
+
+/// The file behind the name a program is found by: behind every link, or what npm's batch file on Windows starts.
+fn program_file(found: str) -> str needs { std.sys.Fs } {
+    let file = t3.platform.behind_batch(found)
+    if file == found { (try std.sys.Fs.resolve(found)).ok() ?? file } else { file }
+}
+
+/// Where `i` finds its program, and who put it there.
+fn installation(host: Host, i: Instance) -> Option<Owner> needs { std.sys.Fs } {
+    let found = find_binary(i.binary, host.around.path) ?? return .None
+    let o = owner_of(i.driver, found, program_file(found), host.around.user_home)
+    // Nobody can run it, so there is no button for it.
+    if !o.program.is_empty() && find_binary(o.program, host.around.path) is .None { .Some(Owner { program: "", args: [], exact: false, ..o }) } else { .Some(o) }
+}
+
+/// The channel the person chose for Claude Code itself.
+fn follow_channel(o: Owner, i: Instance, host: Host) -> Owner needs { std.sys.Fs } {
+    if o.lock != "claudeAgent-native" { return o.clone() }
+    let text = (try std.sys.Fs.read_text(t3.platform.join(default_home(i, host.around), "settings.json"))).ok() ?? ""
+    if t3.provider.js.text(t3.provider.js.parse(text) ?? .Null, "autoUpdatesChannel") != "stable" { return o.clone() }
+    Owner { newest: .Page { url: "https://downloads.claude.ai/claude-code-releases/stable" }, ..o.clone() }
+}
+
+fn install_key(driver: str, o: Owner) -> str { "$driver ${o.lock} ${o.command()} ${if o.program.is_empty() { o.file.clone() } else { "" }} ${o.newest}" }
+
+fn own_instances(host: Host) -> Vec<Instance> needs { std.sys.Fs } { load_instances(host.home, host.around.user_home).filter({ i => i.enabled && (i.driver == "codex" || i.driver == "claudeAgent") && i.credential_error() is .None }) }
+
+/// The newest version for an owner, asked for once an hour.
+fn Registry.newest(r: Registry, host: Host, i: Instance, o: Owner, installed: str, fresh: bool = false) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let key = install_key(i.driver, o)
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let known = r.care.care.with_mutex({ mut c => c.newest.lookup(key) })
+    if !fresh && known is .Some(k) && k.1 > now { return k.0.clone() }
+    let found = ask_newest(o, installed, host.around.path, instance_env(i, host.around, host.home))
+    // A blip must not hide an update that was already known.
+    let kept = if found.is_empty() && !fresh && known is .Some(k) { k.0.clone() } else { found }
+    r.care.care.with_mutex({ mut c => c.newest.insert(key, (kept.clone(), now + if found.is_empty() { 60_000 } else { HOUR_MS })) })
+    kept
+}
+
+fn installed_version(r: Registry, id: str) -> str {
+    for p in r.known.with_mutex({ mut k => k.list.clone() }) { if p.id == id { return t3.provider.js.text(t3.provider.js.parse(p.text) ?? .Null, "version") } }
+    ""
+}
+
+fn checks_updates(home: str) -> (bool, bool) needs { std.sys.Fs } {
+    let s = t3.config.load_settings(wire.Paths.under(home))
+    if s.problem is .Some(_) { return (false, false) }
+    let on = t3.provider.js.opt_flag(s.value, "enableProviderUpdateChecks") ?? true
+    (on, on && t3.provider.js.flag(s.value, "autoUpdateProviders"))
+}
+
+fn Registry.look_for_updates(r: Registry, host: Host) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let (on, _) = checks_updates(host.home)
+    let fresh: Map<str, str> = Map.new()
+    for i in own_instances(host) {
+        if host.is_closing() { return }
+        let o = follow_channel(installation(host, i) ?? continue, i, host)
+        let version = installed_version(r, i.id)
+        fresh.insert(i.id.clone(), advisory(o, version, if on && !version.is_empty() { r.newest(host, i, o, version) } else { "" }, iso_now()))
+    }
+    r.care.care.with_mutex({ mut c =>
+        let same = fresh.len() == c.advice.len()
+        fresh.for_each({ id, text => if without_time(c.advice.lookup(id) ?? "") != without_time(text) { same = false } })
+        if !same { c.advice = fresh.clone(); c.revision += 1 }
+    })
+}
+
+fn without_time(advice: str) -> str { t3.vcs.own(advice[0..advice.find(",\"checkedAt\"") ?? advice.len()]) }
+
+/// Shows where an update is, on everything that runs the same program.
+fn Registry.shows(r: Registry, ids: Vec<str>, p: Progress) {
+    r.care.care.with_mutex({ mut c =>
+        for id in ids { c.progress.insert(id.clone(), p.clone()) }
+        c.revision += 1
+    })
+}
+
+/// The last line of an installer that says something, without colours.
+fn progress_line(text: str) -> str {
+    let last = ""
+    for line in std.text.split(std.text.replace(text, "\r", "\n"), "\n") {
+        let plain = ""
+        let code = false
+        for c in line.chars() {
+            if c == '\u{1b}' { code = true } else if code { if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { code = false } } else if c >= ' ' { plain.push_scalar(c) }
+        }
+        if !plain.trim().is_empty() { last = plain.trim().clone() }
+    }
+    if last.len() > 200 { "${last_bytes(last, 197)}" } else { last }
+}
+
+/// The line that says why, when there is one. npm puts its reason after its code and paths.
+fn failure_line(output: str) -> str {
+    let lines = std.text.split(output, "\n").map({ l => progress_line(l) }).filter({ l => !l.is_empty() })
+    let npm = false
+    for l in lines {
+        if l.starts_with("npm error code E") || l.starts_with("npm ERR! code E") { npm = true; continue }
+        if npm && (l.starts_with("npm error ") || l.starts_with("npm ERR! ")) && !["code ", "syscall ", "path ", "dest ", "errno ", "file ", "A complete log"].any({ w => l.contains(" $w") }) { return l.clone() }
+    }
+    let found = ""
+    for l in lines { let low = std.text.ascii_lower_str(l); if (low.contains("error") || low.contains("fail")) && !low.contains("a complete log of this run") { found = l.clone() } }
+    if found.is_empty() && !lines.is_empty() { lines[lines.len() - 1].clone() } else { found }
+}
+
+/// Runs an installer to its end, since one that is stopped half way can leave the provider broken.
+/// Only false from `tell`, which gets a line now and then, `within_ns` or the end of the server stop
+/// it. A server that ends still waits `grace_ns` for it.
+fn run_installer(host: Host, program: str, args: Vec<str>, env: Vec<str>, tell: |str| -> bool, within_ns: u64 = 0, grace_ns: u64 = 0) -> (i64, str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let cmd = t3.platform.command_of(program, args, env)
+    cmd.cwd = host.around.user_home.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Null
+    let child = std.sys.spawn_io(cmd, opts) catch { e => return (-1, "Failed to run update command $program: ${e.kind}") }
+    let pid = child.pid()
+    guard_add(host.guard, pid)
+    let said = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    let next = std.sys.Clock.now()
+    let stopped = false
+    let until = std.sys.Clock.now() + within_ns
+    let late = false
+    let closing: u64 = 0
+    loop {
+        let open = match (try child.read_stdout_within(mut said, 100_000_000)) { .Ok(n) => n > 0, .Err(e) => e.kind == .TimedOut || e.kind == .WouldBlock }
+        let _ = try child.read_stderr_within(mut errors, 0)
+        if said.len() > 1_000_000 { drop_front(mut said, said.len() - OUTPUT_LIMIT) }
+        if errors.len() > 1_000_000 { drop_front(mut errors, errors.len() - OUTPUT_LIMIT) }
+        if !open { break }
+        if closing == 0 && host.is_closing() { closing = std.sys.Clock.now() }
+        if closing > 0 && std.sys.Clock.now() >= closing + grace_ns { stopped = true; break }
+        if std.sys.Clock.now() > next {
+            next = std.sys.Clock.now() + 1_000_000_000
+            let line = progress_line("${last_bytes(std.text.from_utf8_lossy(errors.view_of()), 4096)}\n${last_bytes(std.text.from_utf8_lossy(said.view_of()), 4096)}")
+            late = within_ns > 0 && std.sys.Clock.now() > until
+            if !tell(line) || late { stopped = true; break }
+        }
+    }
+    let ended: Option<std.sys.Exit> = if stopped { .None } else { (try child.wait_within(600_000_000_000)).ok() ?? .None }
+    let _ = try child.read_stderr_within(mut errors, 0)
+    child.abort()
+    guard_drop(host.guard, pid)
+    let text = "${std.text.from_utf8_lossy(errors.view_of())}\n\n${std.text.from_utf8_lossy(said.view_of())}".trim().clone()
+    (if late { LATE } else { match ended { .Some(.Code { code }) => code.to_i64(), _ => -1 } }, last_bytes(text, OUTPUT_LIMIT))
+}
+
+/// The version a program says it is now.
+fn version_now(host: Host, i: Instance) -> str needs { std.sys.Process, std.sys.Fs } {
+    let program = find_binary(i.binary, host.around.path) ?? return ""
+    version_in(probe(program, ["--version"], instance_env(i, host.around, host.home)) ?? "") ?? ""
+}
+
+fn Registry.says(r: Registry, ids: Vec<str>, started: str, message: str) { r.shows(ids, Progress { status: "running", started: started.clone(), message: message.clone() }) }
+fn Registry.ends(r: Registry, ids: Vec<str>, started: str, status: str, message: str, output: str) needs { std.sys.Clock } { r.shows(ids, Progress { status: status.clone(), started: started.clone(), finished: iso_now(), message: message.clone(), output: output.clone() }) }
+
+/// Updates the program of `instance`. `expected` is the only version an unattended update may install.
+fn Registry.update(r: Registry, host: Host, instance: str, exact: str, expected: str = "") needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let all = own_instances(host)
+    let i = own_instance(all, instance) ?? return
+    let o = installation(host, i) ?? return
+    let key = install_key(i.driver, o)
+    let mates: Vec<str> = []
+    for x in all { if x.driver == i.driver && installation(host, x) is .Some(other) && install_key(x.driver, other) == key { mates.push(x.id.clone()) } }
+    let started = iso_now()
+    let before = r.care.care.with_mutex({ mut c => c.progress.lookup(instance) })
+    if !exact.is_empty() { r.ends(mates, started, "failed", "This version is no longer recommended or this installer cannot install a specific version. Refresh provider settings.", ""); return }
+    r.says(mates, started, "Checking for the latest version")
+    let had = version_now(host, i)
+    let newest = r.newest(host, i, follow_channel(o, i, host), had, true)
+    if newest.is_empty() && !(o.lock == "bun-global" || o.lock == "yarn-global") { r.ends(mates, started, "failed", NOT_VERIFIED, ""); return }
+    if !had.is_empty() && !newest.is_empty() && compare_versions(had, newest) >= 0 { r.ends(mates, started, "succeeded", "Already up to date.", ""); r.refresh(); return }
+    if !expected.is_empty() && !newest.is_empty() && newest != expected { r.puts_back(mates, before); return }
+    r.says(mates, started, "Waiting for running provider work to finish.")
+    host.hold(mates)
+    defer host.unhold(mates)
+    let until = std.sys.Clock.wall().ns / 1_000_000 + DRAIN_MS
+    while host.is_working(mates) {
+        if std.sys.Clock.wall().ns / 1_000_000 > until || host.is_closing() {
+            if expected.is_empty() { r.ends(mates, started, "failed", UPDATE_BUSY, "") } else { r.puts_back(mates, before) }
+            return
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    }
+    host.stop_instances(mates)
+    let again = installation(host, i)
+    if again is .None || install_key(i.driver, again ?? o) != key { r.ends(mates, started, "failed", MOVED, ""); return }
+    let args = o.args_for(if o.lock == "pnpm-global" { newest } else { "" })
+    r.says(mates, started, "Running ${std.text.join(joined([t3.platform.file_name(o.program) ?? o.program.clone()], args), " ")}")
+    let env = joined(instance_env(i, host.around, host.home).filter({ kv => !o.env.any({ x => kv.starts_with("${std.text.split(x, "=")[0]}=") }) }), o.env)
+    let (code, output) = run_installer(host, find_binary(o.program, host.around.path) ?? o.program, args, env, { line => if !line.is_empty() { r.says(mates, started, line) }; true }, 0, LAST_WORK_NS.to_u64())
+    if code != 0 {
+        let why = failure_line(output)
+        r.ends(mates, started, "failed", if code > 0 { "Update command exited with code $code${if why.is_empty() { "." } else { ": $why" }}" } else if why.is_empty() { "Update command failed." } else { "Update command failed: $why" }, output)
+        return
+    }
+    r.says(mates, started, "Verifying the installed version")
+    let have = version_now(host, i)
+    if have.is_empty() { r.ends(mates, started, "unchanged", "Update command completed, but Bloodcode could not verify the provider version.", output) }
+    else if !newest.is_empty() && compare_versions(have, newest) < 0 { r.ends(mates, started, "unchanged", "Update command completed, but Bloodcode still detects an outdated provider version.", output) }
+    else { r.ends(mates, started, "succeeded", "Provider updated.", output) }
+    r.refresh()
+}
+
+fn Registry.puts_back(r: Registry, ids: Vec<str>, old: Option<Progress>) {
+    r.care.care.with_mutex({ mut c =>
+        for id in ids { if old is .Some(p) { c.progress.insert(id.clone(), p.clone()) } else { let _ = c.progress.remove(id) } }
+        c.revision += 1
+    })
+}
+
+/// The makers' own scripts. None needs Node or an administrator.
+fn install_script(driver: str, windows: bool) -> str {
+    if driver == "codex" { if windows { "$$env:CODEX_NON_INTERACTIVE='1'; irm https://chatgpt.com/codex/install.ps1 | iex" } else { "curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh" } }
+    else if windows { "irm https://claude.ai/install.ps1 | iex" } else { "curl -fsSL https://claude.ai/install.sh | bash" }
+}
+
+fn Upkeep.is_stopped(u: Upkeep, driver: str) -> bool { u.care.with_mutex({ mut c => c.setup(driver).stopped }) }
+
+fn Upkeep.set_up(u: Upkeep, s: Setup, out: std.sync.Sink<t3.core.Frame>) -> bool {
+    u.care.with_mutex({ mut c =>
+        for k in 0..c.setups.len() { if c.setups[k].driver == s.driver { if c.setups[k].stopped && c.setups[k].id == s.id { return false }; c.setups[k] = s.clone(); c.tell(s, out); return true } }
+        c.setups.push(s.clone())
+        c.tell(s, out)
+        true
+    })
+}
+
+fn Care.tell(c: Care, s: Setup, out: std.sync.Sink<t3.core.Frame>) {
+    for (to, driver) in c.watchers { if driver == s.driver { let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${s.json()}]") }) } }
+}
+
+fn Care.setup(c: Care, driver: str) -> Setup {
+    for s in c.setups { if s.driver == driver { return s.clone() } }
+    Setup { driver: driver.clone() }
+}
+
+fn Registry.is_there(r: Registry, host: Host, i: Instance, s: Setup, out: std.sync.Sink<t3.core.Frame>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let version = version_now(host, i)
+    if version.is_empty() { return false }
+    r.care.set_up(Setup { phase: "succeeded", version, path: find_binary(i.binary, host.around.path) ?? "", message: "", ..s.clone() }, out)
+}
+
+/// Installs the program of a driver for the user of this server, unless it is there.
+fn Registry.install(r: Registry, host: Host, instance: str, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let i = own_instance(load_instances(host.home, host.around.user_home), instance) ?? return
+    let name = if i.driver == "codex" { "Codex" } else { "Claude Code" }
+    let s = r.care.care.with_mutex({ mut c => c.setup(i.driver) })
+    if r.is_there(host, i, s, out) { r.refresh(); return }
+    if !r.care.set_up(Setup { phase: "downloading", message: "Running the $name installer.", ..s.clone() }, out) { return }
+    let windows = t3.platform.is_windows()
+    let (program, args): (str, Vec<str>) = if windows { ("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", install_script(i.driver, true)]) } else { ("/bin/sh", ["-c", install_script(i.driver, false)]) }
+    let (code, _) = run_installer(host, program, args, instance_env(i, host.around, host.home), { _ => !r.care.is_stopped(i.driver) }, 900_000_000_000)
+    if r.care.is_stopped(i.driver) { return }
+    if code != 0 { r.care.set_up(Setup { phase: "failed", message: if code == LATE { "The $name installer took too long and was stopped." } else { "The $name installer failed (exit code $code)." }, ..s.clone() }, out); return }
+    if !r.care.set_up(Setup { phase: "verifying", message: "Checking the new $name CLI.", ..s.clone() }, out) { return }
+    if !r.is_there(host, i, s, out) { r.care.set_up(Setup { phase: "failed", message: "The $name installer finished, but Bloodcode cannot find the CLI.", ..s.clone() }, out) }
+    r.refresh()
+}
+
+fn no_update(driver: str, why: str) -> t3.core.Reply { .Fail("{\"_tag\":\"ServerProviderUpdateError\",\"provider\":${t3.provider.js.q(driver)},\"reason\":${t3.provider.js.q(why)}}") }
+
+/// Answers `server.updateProvider` and `provider.install.*`.
+fn Registry.maintain(r: Registry, tag: str, v: std.json.Value, id: str, to: t3.core.Target, out: std.sync.Sink<t3.core.Frame>) -> t3.core.Reply needs { std.sys.Fs, std.sys.Random } {
+    let driver = t3.provider.js.text(v, "provider")
+    let instance = if id.is_empty() { driver.clone() } else { id.clone() }
+    let i = own_instance(load_instances(r.home, r.around.user_home), instance)
+    if tag == "server.updateProvider" {
+        if i is .None || !r.care.fields(instance).any({ f => f.0 == "versionAdvisory" && f.1.contains("\"canUpdate\":true") }) { return no_update(driver, "This provider does not support one-click updates.") }
+        let first = r.care.care.with_mutex({ mut c =>
+            if c.updating.contains(instance) { return false }
+            c.updating.push(instance.clone())
+            if c.updating.len() > 1 { c.progress.insert(instance.clone(), Progress { status: "queued", message: "Waiting for another provider update to finish." }); c.revision += 1 }
+            true
+        })
+        if !first { return no_update(driver, "An update is already running for this provider.") }
+        let _ = r.care.jobs.send(.Update { instance, exact: t3.provider.js.text(v, "targetVersion"), to: to.clone() })
+        return .Streaming
+    }
+    let call = t3.vcs.own(tag["provider.install.".len()..tag.len()])
+    let .Some(own) = i else { return setup_error(id, if call == "subscribe" { "observe-install" } else { call }, "Installation is not available for this provider instance.") }
+    if call != "subscribe" && own.binary != default_binary(own.driver) { return setup_error(id, call, "This provider instance has a binary path of its own. Clear it to install the provider here.") }
+    let fresh = t3.config.uuid()
+    r.care.care.with_mutex({ mut c =>
+        let s = c.setup(own.driver)
+        let active = s.phase is "verifying" | "downloading"
+        match call {
+            "subscribe" => {
+                c.watchers.push((to.clone(), own.driver.clone()))
+                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.chunk(to.request, "[${s.json()}]") })
+                .Streaming
+            }
+            "start" => {
+                if active { return .Value(s.json()) }
+                let next = Setup { driver: own.driver.clone(), id: fresh, phase: "verifying", message: "Checking for ${if own.driver == "codex" { "Codex" } else { "Claude Code" }}." }
+                c.setups.retain({ x => x.driver != own.driver })
+                c.setups.push(next.clone())
+                c.tell(next, out)
+                let _ = r.care.jobs.send(.Install { instance: id.clone(), driver: own.driver.clone() })
+                .Value(next.json())
+            }
+            "cancel" => {
+                if s.id.is_empty() || s.id != t3.provider.js.text(v, "operationId") { return setup_error(id, call, "This installation is no longer current. Refresh its status before cancelling.") }
+                if !active { return .Value(s.json()) }
+                let next = Setup { phase: "cancelled", message: "Installation cancelled.", stopped: true, ..s }
+                c.setups.retain({ x => x.driver != own.driver })
+                c.setups.push(next.clone())
+                c.tell(next, out)
+                .Value(next.json())
+            }
+            _ => setup_error(id, call, "There is no managed installation to remove.")
+        }
+    })
+}
+
+fn Upkeep.left(u: Upkeep, to: t3.core.Target) {
+    u.care.with_mutex({ mut c => c.watchers.retain({ w => w.0.conn != to.conn || (!to.request.is_empty() && w.0.request != to.request) }) })
+}
+
+/// Installs updates by itself: a release must have been the newest for a day, so that one which was
+/// withdrawn is never installed, and is tried twice at most.
+fn Registry.sweep(r: Registry, host: Host) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let file = t3.platform.join(wire.Paths.under(host.home).state_dir, "provider-releases.json")
+    let seen = t3.provider.js.parse((try std.sys.Fs.read_text(file)).ok() ?? "") ?? .Null
+    let done: Vec<str> = []
+    for i in own_instances(host) {
+        if !checks_updates(host.home).1 || host.is_working([]) || host.is_closing() { return }
+        let o = installation(host, i) ?? continue
+        let key = install_key(i.driver, o)
+        if o.program.is_empty() || done.contains(key) { continue }
+        done.push(key.clone())
+        let had = installed_version(r, i.id)
+        let newest = r.newest(host, i, follow_channel(o, i, host), had)
+        if had.is_empty() || newest.is_empty() || compare_versions(had, newest) >= 0 { continue }
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        let last = t3.provider.js.sub(seen, key)
+        let same = t3.provider.js.text(last, "version") == newest
+        let at = if same { t3.provider.js.int(last, "installAt") ?? now + 24 * HOUR_MS } else { now + 24 * HOUR_MS }
+        let tries = if same { t3.provider.js.int(last, "attempts") ?? 0 } else { 0 }
+        if now >= at && tries < 2 {
+            tries += 1
+            at = now + 24 * HOUR_MS
+            r.update(host, i.id, "", newest)
+        }
+        seen = t3.config.with(seen, key, t3.provider.js.parse("{\"version\":${t3.provider.js.q(newest)},\"installAt\":$at,\"attempts\":$tries}") ?? .Null)
+        let _ = try std.sys.Fs.write_atomic(file, seen.encode())
+    }
+}
+
+/// Does what is asked until `jobs` closes, and looks for updates to install every half hour.
+fn run_upkeep(r: Registry, host: Host, jobs: std.sync.Channel<CareJob>, out: std.sync.Sink<t3.core.Frame>) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let next = std.sys.Clock.wall().ns / 1_000_000 + 300_000
+    let looked = next - 300_000
+    loop {
+        match jobs.recv_timeout(30_000_000_000) {
+            .Ok(.Look) => r.look_for_updates(host)
+            .Ok(.Install { instance, .. }) => r.install(host, instance, out)
+            .Ok(.Update { instance, exact, to }) => {
+                r.update(host, instance, exact)
+                r.care.care.with_mutex({ mut c => c.updating.retain({ x => x != instance }) })
+                let _ = out.send(t3.core.Frame { to: to.clone(), text: wire.rpc.success(to.request, "{\"providers\":${r.statuses()}}") })
+            }
+            .Err(.Timeout) => {}
+            .Err(_) => return
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000
+        if now >= next { next = now + SWEEP_MS; r.sweep(host) }
+        if health_due(looked, now, health_ms(t3.config.load_settings(wire.Paths.under(host.home)).value)) { looked = now; r.refresh() }
+    }
+}

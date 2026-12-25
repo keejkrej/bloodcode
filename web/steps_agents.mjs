@@ -35,7 +35,7 @@ export default async (t) => {
   const give = (title, task) => `CALL delegate_task ${JSON.stringify({ title, task })}`
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   if (!say(await t.addProject(), "a project is added")) return
 
   await send(give("Paint", "ASK Blue or red?"), "HOLD one", "SAY The painter is busy")
@@ -62,9 +62,15 @@ export default async (t) => {
   await quiet()
   await send(`CALL create_threads ${JSON.stringify({ threads: [{ title: "Errand", prompt: "SAY The errand is done" }] })}`, "SAY Sent")
   say(await wait(/^Open chat: Created thread/, { ms: 20000 }), "a thread that an agent made is told"); await shot("made")
+  const openThread = () => t.js('sessionStorage.getItem("t3code:open")'), first = await openThread()
   await press(/^Open chat: Created thread/)
   say(await reads(/The +errand +is +done/), "and opens")
-  await press("Back", "button")
+  // A browser has no arrows of the app's own: its own way back leads through the threads.
+  await t.js("history.back()")
+  say(await reads(/Sent/) && await wait(/^Open chat: Created thread/) && await openThread() === first, "the browser's way back leads to the first thread")
+  await t.js("history.forward()")
+  say(await lost(/Sent/) && await reads(/The +errand +is +done/) && await openThread() !== first, "and its way forward to the other one again")
+  await t.js("history.back()"); await wait(/^Open chat: Created thread/)
 
   await quiet()
   await send(`CALL t3_thread_launch ${JSON.stringify({ title: "Trip", message: "SAY Back from the trip", notifyOnCompletion: true })}`, "SAY Off")

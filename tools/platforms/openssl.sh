@@ -43,7 +43,7 @@ build() {
     file=$cache/downloads/$archive
     if [ ! -f "$file" ]; then
         url=https://github.com/openssl/openssl/releases/download/openssl-$version/$archive
-        curl -fsSL --retry 3 --max-time 300 "$url" -o "$work/$archive"
+        curl -fsSL --retry 5 --retry-all-errors --max-time 300 "$url" -o "$work/$archive"
         file=$work/$archive
     fi
     [ "$(shasum -a 256 "$file" | cut -d' ' -f1)" = "$sum" ] || { echo "openssl: wrong checksum for $file" >&2; exit 1; }

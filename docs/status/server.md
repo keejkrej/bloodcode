@@ -141,12 +141,37 @@ All of the program's names are in `wire/src/identity.blood`. `pair` without
 - Unknown `/api/…` paths answer 404. The original serves the web client's page.
 - Telemetry is reported as locked off. Browser traces are accepted and dropped.
 
+## What the settings for threads do
+
+- `autoResumeLimitedThreads`, `snoozeLimitedThreads`: `orch/limits.blood`. `keepAwakeWhileAgentsWork`: `orch/awake.blood`
+  runs `caffeinate` or `systemd-inhibit`, and on Windows a PowerShell that asks for it (not run there). `responseStreamingMode`: `orch/streaming.blood`.
+- `promptSuggestionsEnabled`: `orch/suggestions.blood`. `providerHealthRefreshInterval`: `provider/health.blood`.
+- Kept without an effect: `idleCompaction`, `usageLimitSources`, `textGenerators`, `enableAgentDeviceAccess`.
+
+## Clean-up
+
+`server/src/cleanup` does all of it, and its one report covers worktrees, browser captures and rotated logs. It runs
+a minute after the start, every hour, when a rule changes, and for "Delete now". The worktree of a deleted thread goes about
+a minute after the deletion is done. Every rule is off until somebody turns it on.
+
+A worktree goes only by a rule of its project and only when all of this holds, looked at twice: it lies in the folder for
+worktrees or an earlier one, nobody but its thread and that thread's helpers uses it, nothing runs or waits in
+it, no terminal or session is open, git knows it and it is not locked, it is on its thread's branch, and nothing in it would be
+lost that the setting "Keep worktrees with local changes" protects. Whatever cannot be told for certain keeps it. The branch
+stays, and the thread's next message makes the worktree again, also in an earlier location.
+
 ## Missing
 
 Each of these is refused with a message or an error, except where noted.
 
+- The clean-up's report does not list folders in the worktree location that no thread uses. They stay, as in the original.
+  It also leaves alone some of what the original clears: the folders of threads without a project, worktrees with
+  submodules, and worktrees without a branch.
+- Diagnostics: no traces, no battery or lock state, read and write figures only on Linux, and no processes on Windows.
+  Only program names are sent, as arguments can hold secrets.
 - MCP sign-in, and pairing codes for agents or linked environments. For T3 Connect see `connect.md`.
 - `--tailscale`, `--tailscale-serve`, `--dev-url`, `--log-websocket-events`, `--auto-bootstrap-project-from-cwd`. `BLOODCODE_TAILSCALE_SERVE` only prints a warning.
+- `usageLimitContinuationOfRunId`, and answers in a given shape (`outputSchema`).
 - IPv6 listeners.
 - `project` commands without a running server. `project add` does not look for nested repositories by itself, and says nothing about it.
 - New in 0.1.18-nightly.20261223.6701 and not here: `policy sign`, `thread settle` and `unsettle`, `thread send --fresh`,
@@ -162,6 +187,7 @@ Each of these is refused with a message or an error, except where noted.
   providers: `parse_instances` in `server/src/provider/instance.blood` reads the file by itself.
 - `doctor --fix`. The repair also prunes the event log and rebuilds the message search, whose rules belong to `server/src/orch`.
 - `t3 thread`, which the original runs over its MCP orchestrator. Other commands that `t3 --help` lists and this page does not are refused too.
+- Machine load (`server.getHostResources`) on Windows: the method answers with a failure, so clients show no load.
 - `service protect` on Linux (`docs/WINDOWS.md` lists what is missing on Windows, where the service has not run yet). Updating a service from a client.
 - zstd and br. Clients that prefer them get gzip, about 7% larger than zstd for the main script.
 - New credentials other than those of provider instances and MCP servers are refused.
@@ -182,7 +208,7 @@ Each of these is refused with a message or an error, except where noted.
 
 - `server/src/rpc/areas.blood` offers RPC calls to each area's `handle`, and `server/src/http/areas.blood` does the same for `/api/…`.
 - A handler that streams also gets the tag `t3.core.CANCEL` when a client drops a request or leaves.
-- After load the client still asks for `subscribeProjectClones`, `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
+- After load the client still asks for `server.refreshProviders`, `provider.install.subscribe`, `provider.auth.subscribe` and `preview.reportProfiles`.
 - `t3-relay` runs beside the server and relies on: `pid`, `port` and `serverVersion` in
   `userdata/server-runtime.json`; `credential` in what `t3 auth pairing create --json --ttl 5m
   --label X --base-dir DIR` prints; and requests that arrive from 127.0.0.1 with the public name as
@@ -194,4 +220,5 @@ Each of these is refused with a message or an error, except where noted.
 blood test server && blood test wire     # no test calls the real launchctl or systemctl
 T3=/path/to/t3 node tools/auth-probe.mjs ORIGIN HOME     # diff the output of two servers
 node server/src/cli/help.gen.mjs /path/to/official/t3    # after an update of the official CLI
+node tools/starts-check.mjs PATH/TO/bloodcode-server PORT    # new projects, clones, pins, message search
 ```

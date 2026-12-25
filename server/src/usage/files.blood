@@ -1,0 +1,131 @@
+/// Reads the transcripts and remembers what it found in each, so that a file is read once and a
+/// longer one only from where it ended before.
+namespace t3.usage
+
+@derive(Copy, Eq, Show)
+enum Writer { Claude, Codex }
+fn Writer.name(w: Writer) -> str { match w { .Claude => "claude", .Codex => "codex" } }
+
+/// A file as it was when it was read last. `at` is behind its last whole line, `guard` the bytes
+/// before that, and `tail` what the unfinished line has so far.
+struct Read { id: str = "", len: u64 = 0, changed: i64 = 0, at: u64 = 0, guard: Vec<u8> = [], records: Vec<Record> = [], tail: Vec<Record> = [], codex: Codex = Codex {} }
+
+const GUARD: u64 = 64
+const PIECE: u64 = 2_097_152
+/// The longest line that is looked at. Pictures make lines long, and those have no usage.
+const LONGEST_LINE: u64 = 268_435_456
+
+priv fn has(b: [u8], from: u64, to: u64, word: str) -> bool { std.bytes.find(b, from, to, std.bytes.of_str(word)) < to }
+
+priv fn speaks(w: Writer, b: [u8], from: u64, to: u64) -> bool {
+    match w {
+        .Claude => has(b, from, to, "\"usage\"")
+        .Codex => has(b, from, to, "\"token_count\"") || has(b, from, to, "\"turn_context\"") || has(b, from, to, "\"token_usage_record\"") || has(b, from, to, "\"thread_settings_applied\"") || has(b, from, to, "\"session_meta\"")
+    }
+}
+
+priv fn take_line(w: Writer, b: [u8], from: u64, to: u64, mut codex: Codex, mut out: Vec<Record>) {
+    if from >= to || to - from > LONGEST_LINE || !speaks(w, b, from, to) { return }
+    let line: Option<std.json.Value> = try std.json.Value.parse_bytes(b[from..to])
+    let .Some(v) = line else { return }
+    match w { .Claude => claude_records(v, mut out), .Codex => codex_records(mut codex, v, mut out) }
+}
+
+priv fn drop_bytes(mut b: std.bytes.Bytes, n: u64) {
+    if n == 0 { return }
+    let rest = b.len() - n
+    b.copy_within(0, n, rest)
+    b.truncate(rest)
+}
+
+/// Reads what is new in a file. False when it could not be read.
+fn Read.refresh(mut r: Read, path: str, w: Writer) -> bool needs { std.sys.Fs } {
+    if path.ends_with(".zst") { return r.unpack(path, w) }
+    let fd = (try std.sys.Fs.open(path, .ReadNonBlockNoFollow)).ok() ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return false
+    if !(st.kind is .File) { return false }
+    let id = "${st.dev}:${st.inode}"
+    if r.id == id && r.len == st.len && r.changed == st.modified.ns { return true }
+    if r.id != id || st.len < r.at || r.at == 0 || !guarded(fd, r) { r = Read { id } }
+    r.len = st.len
+    r.changed = st.modified.ns
+    r.tail = []
+    let rest = std.bytes.Bytes.new()
+    let at = r.at
+    let seen = 0u64
+    loop {
+        let n = (try std.sys.Fs.read_at(fd, at, PIECE, mut rest)).ok() ?? return false
+        if n == 0 { break }
+        at += n
+        let from = 0u64
+        loop {
+            let end = std.bytes.find_byte(rest.view_of(), std.num.max(from, seen), rest.len(), '\n')
+            if end >= rest.len() { break }
+            take_line(w, rest.view_of(), from, end, mut r.codex, mut r.records)
+            from = end + 1
+        }
+        r.at += from
+        if from > 0 { r.guard = rest.view_of()[from - std.num.min(from, GUARD)..from].to_vec() }
+        drop_bytes(mut rest, from)
+        seen = rest.len()
+    }
+    if rest.len() > 0 {
+        let after = r.codex.clone()
+        take_line(w, rest.view_of(), 0, rest.len(), mut after, mut r.tail)
+    }
+    true
+}
+
+priv fn guarded(fd: std.os.Fd, r: Read) -> bool needs { std.sys.Fs } {
+    let n = r.guard.len()
+    if n == 0 || n > r.at { return false }
+    let b = std.bytes.Bytes.new()
+    let got = (try std.sys.Fs.read_at(fd, r.at - n, n, mut b)).ok() ?? 0
+    got == n && b.view_of().to_vec() == r.guard
+}
+
+/// Codex packs the sessions it archived.
+priv fn Read.unpack(mut r: Read, path: str, w: Writer) -> bool needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(path)).ok() ?? return false
+    let id = "${st.dev}:${st.inode}"
+    if r.id == id && r.len == st.len && r.changed == st.modified.ns { return true }
+    let packed: Vec<u8> = (try std.sys.Fs.read(path)).ok() ?? return false
+    let plain = (try std.compress.zstd.decompress(packed[0..packed.len()], 1_073_741_824)).ok() ?? return false
+    r = Read { id, len: st.len, changed: st.modified.ns }
+    let b = plain[0..plain.len()]
+    let from = 0u64
+    while from < b.len {
+        let end = std.bytes.find_byte(b, from, b.len, '\n')
+        take_line(w, b, from, end, mut r.codex, mut r.records)
+        from = end + 1
+    }
+    true
+}
+
+/// The transcripts under `roots` that were written to since `since_ms`, each folder once however it
+/// is linked, and how many places could not be looked into.
+fn transcripts(roots: Vec<str>, since_ms: i64) -> (Vec<str>, u64) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let failed = 0u64
+    let seen: Map<str, bool> = Map.new()
+    let todo: Vec<str> = []
+    for r in roots { if (try std.sys.Fs.exists(r)).ok() ?? false { todo.push(r.clone()) } }
+    let i = 0u64
+    while i < todo.len() {
+        let dir = (try std.sys.Fs.resolve(todo[i])).ok() ?? todo[i].clone()
+        i += 1
+        if seen.contains(dir) { continue }
+        seen.insert(dir.clone(), true)
+        let inside = (try std.sys.Fs.list(dir)).ok() ?? { failed += 1; continue }
+        for e in inside {
+            let path = t3.platform.join(dir, e.name)
+            if e.kind is .Dir { todo.push(path); continue }
+            let named = e.name.ends_with(".jsonl") || e.name.ends_with(".jsonl.zst")
+            if !named && !(e.kind is .Symlink) { continue }
+            let st = (try std.sys.Fs.stat(path)).ok() ?? continue
+            if st.kind is .Dir { todo.push(path) } else if named && st.kind is .File && st.modified.ns / 1_000_000 >= since_ms { out.push(path) }
+        }
+    }
+    (out, failed)
+}

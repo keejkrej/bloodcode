@@ -1,7 +1,7 @@
 // The browser's side of the app's window: what a native window does on the desktop, on a canvas.
 // `blood_ui_*` are the calls Blood's `ui.WindowHost` makes (`pkg/ui/ui_host_abi.h`); a slice comes
 // as an address and a length, 64 bit numbers as BigInt.
-import { Painter, widthOf, metricsOf } from "./paint.js"
+import { Painter, widthOf, setFace, metricsOf } from "./paint.js"
 
 const EV = { resize: 2, move: 3, down: 4, up: 5, scroll: 6, key: 7, text: 8, blur: 12, focus: 13, mods: 14, preedit: 15, commit: 16, press: 17, keyUp: 18 }
 const CMD = 1, SHIFT = 2, OPT = 4, CTRL = 8, REPEAT = 16, PRECISE = 1 << 22
@@ -12,7 +12,7 @@ const NAMED = {
 for (let i = 1; i <= 12; i++) NAMED["F" + i] = 0xf703 + i
 // Shortcuts that stay with the browser.
 const BROWSERS = new Set(["r", "t", "w", "q", "l", "0", "-", "=", "+", "p", "tab"])
-const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform)
+export const MAC = /mac|iphone|ipad/i.test(navigator.userAgentData?.platform ?? navigator.platform)
 const TOUCH = matchMedia("(hover: none) and (pointer: coarse)").matches
 const CAPS = 1 | 2 | 512 | 8192 | 16384
 const ROLES = ["group", "grid", "group", "list", "listitem", "heading", "", "button", "textbox", "switch", "dialog", "group"]
@@ -46,6 +46,8 @@ export class Host {
     this.turn = () => false
     this.onstop = () => {}
     this.stopped = false
+    // Whether the browser's history leads through the app's places.
+    this.places = false
     this.fit()
     this.listen()
   }
@@ -202,6 +204,8 @@ export class Host {
       const letter = this.letter(e)
       if (mods & (CMD | CTRL)) {
         if (BROWSERS.has(letter) && !(mods & SHIFT) || e.key === "Tab") return
+        // A Mac's browser goes back and forward with these itself.
+        if (this.places && MAC && mods === CMD && (letter === "[" || letter === "]")) return
         // The browser gives the pasted text with an event of its own, right after this one.
         if (mods & CMD && letter === "v") { this.pasteMods = mods; return }
         // Windows and Linux type some characters with Ctrl and Alt together.
@@ -401,7 +405,8 @@ export class Host {
       blood_ui_wait: (ms) => { this.waited = Number(ms > 60000n ? 60000n : ms) },
       blood_ui_gpu_fence: one, blood_ui_set_min_size: one, blood_ui_set_overlay_hits: one, blood_ui_toggle_fullscreen: none,
       blood_ui_watch_fd: none, blood_ui_rearm_fd: none, blood_ui_unwatch_fd: none, blood_ui_set_visible: one, blood_ui_set_logical_size: () => {},
-      blood_ui_set_panel_origin: none, blood_ui_set_screen_share_private: none, blood_ui_set_window_level: none, blood_ui_font: one,
+      blood_ui_set_panel_origin: none, blood_ui_set_screen_share_private: none, blood_ui_set_window_level: none,
+      blood_ui_font: (_h, face, at, len, weight) => setFace(Number(face), this.string(at, len), Number(weight)) ? 1n : 0n,
       blood_ui_set_title: (_h, at, len) => { document.title = this.string(at, len) || "Bloodcode"; return 1n },
       blood_ui_set_theme: (_h, light) => { document.documentElement.style.colorScheme = light ? "light" : "dark"; return 1n },
       blood_ui_window_display: (_h, at, len) => {

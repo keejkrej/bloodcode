@@ -1,0 +1,481 @@
+/// Removes real worktrees of a real repository, with a running engine and a `gh` that is a script.
+namespace t3.cleanup
+
+const STAND_IN: str = r#"#!/bin/sh
+cd "$(dirname "$0")"
+cat > /dev/null
+echo asked >> asked
+printf 'HTTP/2.0 200 OK\r\n\r\n%s' "$(cat pulls)"
+"#
+
+const NO_PULLS: str = r#"{"data":{"a0":{"pullRequests":{"nodes":[]}}}}"#
+
+/// A home with a project, whose worktrees are in the usual place.
+struct Lot { paths: wire.Paths, repo: str, git: t3.vcs.Git, around: t3.provider.Surroundings, now: i64 }
+
+fn put(path: str, text: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str(text)) }
+fn sh(g: t3.vcs.Git, cwd: str, args: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs } {
+    let r = g.run(t3.vcs.Ask { op: "test", cwd: cwd.clone(), args: args.clone() })
+    if r.ok() { r.out.trim().clone() } else { "failed: ${r.err}" }
+}
+
+fn Lot.open(remote: bool) -> Lot needs { sqlite.Raw, std.sys.Host } fails { std.sys.IoError } {
+    let paths = wire.Paths.under(std.sys.Fs.resolve(t3.config.test_home("sweep")?)?)
+    let _ = try t3.config.prepare_home(paths)
+    let _ = try t3.store.use_database(paths)
+    let home = paths.base_dir.clone()
+    let repo = "$home/work"
+    for d in ["bin", "work", "worktrees/work"] { std.sys.Fs.make_dir_all("$home/$d")? }
+    put("$home/bin/gh", STAND_IN)
+    put("$home/bin/pulls", NO_PULLS)
+    put("$home/.gitconfig", "[user]\n\tname = T\n\temail = t@example.com\n[url \"file://$home/up.git\"]\n\tinsteadOf = https://github.com/acme/app.git\n")
+    let around = t3.provider.Surroundings { vars: [("HOME", home.clone()), ("GIT_CONFIG_NOSYSTEM", "1"), ("PATH", "$home/bin:/usr/bin:/bin")], user_home: home.clone(), path: "$home/bin:/usr/bin:/bin" }
+    let git = t3.vcs.new_git(home, around)
+    let _ = sh(git, "/", ["-c", "alias.x=!/bin/chmod 755", "x", "$home/bin/gh"])
+    let _ = sh(git, repo, ["init", "-q", "-b", "main"])
+    put("$repo/a.txt", "one\n")
+    put("$repo/.gitignore", "node_modules\ncache\n")
+    let _ = sh(git, repo, ["add", "."])
+    let _ = sh(git, repo, ["commit", "-qm", "First"])
+    if remote {
+        let _ = sh(git, home, ["init", "-q", "--bare", "-b", "main", "$home/up.git"])
+        let _ = sh(git, repo, ["remote", "add", "origin", "https://github.com/acme/app.git"])
+        let _ = sh(git, repo, ["push", "-q", "-u", "origin", "main"])
+        let _ = sh(git, repo, ["remote", "set-head", "origin", "main"])
+    }
+    let l = Lot { paths, repo: repo.clone(), git, around, now: t3.config.now_ms() }
+    l.order(t3.orch.obj([("type", .Str("project.create")), ("projectId", .Str("p")), ("title", .Str("p")), ("workspaceRoot", .Str(repo))]), l.now)
+    l
+}
+
+/// Stores a command as if it had been given at `ms`.
+fn Lot.order(l: Lot, c: t3.orch.J, ms: i64) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } {
+    let db = (try sqlite.Db.open(l.paths.db, .ReadWrite)).ok() ?? { assert false; return }
+    let full = c.clone()
+    full.set("commandId", .Str(t3.config.uuid()))
+    let done = if c.str_or("type", "") == "project.create" { t3.orch.mutate_project(db, t3.orch.Setup {}, full, ms) } else { t3.orch.dispatch_command(db, t3.orch.Setup {}, full, ms) }
+    // The engine that runs scripts for settled threads is not here.
+    let _ = try db.query("DELETE FROM pending_settle_scripts", [])
+    sqlite.Db.close(move db)
+    let why = match done.reply { .Fail(e) | .Defect(e) => e.clone(), _ => "" }
+    assert why == ""
+}
+
+fn Lot.path(l: Lot, id: str) -> str { "${l.paths.base_dir}/worktrees/work/$id" }
+
+/// A thread with a worktree of its own, on a branch named after it, that rested for `days`.
+fn Lot.thread(l: Lot, id: str, days: i64) -> str needs { sqlite.Raw, std.sys.Process, std.sys.Random, std.sys.Fs } {
+    let path = l.path(id)
+    let _ = sh(l.git, l.repo, ["worktree", "add", "-q", "-b", "wt/$id", path.clone(), "main"])
+    l.order(t3.orch.obj([("type", .Str("thread.create")), ("threadId", .Str(id.clone())), ("projectId", .Str("p")), ("title", .Str("Thread $id")), ("runtimeMode", .Str("approval-required")),
+        ("modelSelection", t3.orch.J.stored(r#"{"instanceId":"codex","model":"m"}"#)), ("interactionMode", .Str("default")), ("branch", .Str("wt/$id")), ("worktreePath", .Str(path.clone()))]), l.now - days * DAY_MS)
+    path
+}
+
+fn Lot.act(l: Lot, kind: str, id: str, days: i64) needs { sqlite.Raw, std.sys.Random, std.sys.Fs } { l.order(t3.orch.obj([("type", .Str(kind.clone())), ("threadId", .Str(id.clone()))]), l.now - days * DAY_MS) }
+fn Lot.rules(l: Lot, rules: str) needs { std.sys.Fs } { put(l.paths.settings, "{\"storageCleanup\":$rules}") }
+
+fn Lot.commit(l: Lot, path: str, name: str) needs { std.sys.Process, std.sys.Fs } {
+    put("$path/$name", "mine\n")
+    let _ = sh(l.git, path, ["add", "."])
+    let _ = sh(l.git, path, ["commit", "-qm", name.clone()])
+}
+
+/// Sweeps once with everything a server has, and says what became of each thread's worktree.
+fn Lot.look(l: Lot, busy: str = "", shells: Vec<str> = []) -> Map<str, str> needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } { l.run(true, busy, shells)? }
+
+/// Lets the project's own checkout follow its remote.
+fn Lot.follow(l: Lot, busy: str = "") -> str needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } { l.run(false, busy, [])?.lookup("pull") ?? "nothing" }
+
+fn Lot.run(l: Lot, cleaning: bool, busy: str, shells: Vec<str>) -> Map<str, str> needs { sqlite.Raw, std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, sqlite.Error } {
+    let mail = std.sync.Channel.unbounded<t3.orch.Mail>()
+    defer std.sync.Channel.release(move mail)
+    let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+    defer std.sync.Channel.release(move frames)
+    let commands = std.sync.Channel.unbounded<t3.core.ProviderCommand>()
+    defer std.sync.Channel.release(move commands)
+    let chores = std.sync.Channel.unbounded<t3.orch.Job>()
+    defer std.sync.Channel.release(move chores)
+    let errands = std.sync.Channel.unbounded<t3.orch.Errand>()
+    defer std.sync.Channel.release(move errands)
+    let quit = std.sync.Channel.unbounded<()>()
+    defer std.sync.Channel.release(move quit)
+    let wiring = t3.provider.Wiring.open()?
+    defer t3.provider.Wiring.release(move wiring)
+    let w = t3.provider.Workspace.new(wiring, l.paths.base_dir, l.repo, l.paths.db, l.around, .None)
+    defer t3.provider.Workspace.release(move w)
+    let door = t3.orch.Orchestration.open(l.paths.db, l.paths.settings, mail, frames)?
+    defer t3.orch.Orchestration.release(move door)
+    let ways = t3.orch.Ways { clients: frames.sink(), providers: commands.sink(), chores: chores.sink(), errands: errands.sink(), board: door.board.share() }
+    defer t3.orch.Ways.release(move ways)
+    let y = Yard { door: door.share(), git: l.git.clone(), pulls: w.pulls.share(), terminals: w.terminals.share(), paths: l.paths.clone() }
+    defer Yard.release(move y)
+    let out: Map<str, str> = Map.new()
+    scope {
+        let engine = fork { (try t3.orch.run_orchestration(door, t3.orch.Setup {}, mail, ways)) is .Ok(_) }
+        y.terminals.pretend(shells)
+        let lent = busy.is_empty() || y.door.borrow_folder(busy) is .Some(_)
+        if cleaning {
+            for e in sweep(y, true, false, quit).entries { out.insert(e.thread.clone() ?? e.kind.clone(), "${e.outcome}: ${e.reason}") }
+        } else { out.insert("pull", match pull_forward(y, l.repo) { .Forward => "forward", .Nothing(why) | .Failed(why) => why.clone() }) }
+        door.stop()
+        let ok = engine.join_ok()
+        if !ok || !lent { out = Map.new() }
+    }
+    out
+}
+
+/// What GitHub says about the branch `wt/one`.
+fn Lot.pull(l: Lot, state: str, base: str, sha: str) needs { std.sys.Fs } { put("${l.paths.base_dir}/bin/pulls", "{\"data\":{\"a0\":{\"pullRequests\":{\"nodes\":[{\"number\":1,\"title\":\"t\",\"url\":\"u\",\"headRefName\":\"wt/one\",\"baseRefName\":\"$base\",\"headRefOid\":\"$sha\",\"state\":\"$state\",\"isCrossRepository\":false,\"updatedAt\":\"2026-01-01T00:00:00Z\",\"headRepository\":{\"nameWithOwner\":\"acme/app\"}}]}}}}") }
+
+fn said(m: Map<str, str>, id: str) -> str { m.lookup(id) ?? "nothing" }
+
+test "nothing goes while no rule is on, and an old clean worktree goes without its branch" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let old = l.thread("old", 40)
+        l.commit(old, "kept.txt")
+        let fresh = l.thread("fresh", 2)
+        assert l.look()?.len() == 0 && t3.vcs.is_dir(old)
+        l.rules("{\"worktreeAfterDays\":30}")
+        let r = l.look()?
+        assert said(r, "old") == "removed: Inactive for 40 days" && said(r, "fresh") == "kept: Inactive for 2 of 30 days"
+        assert !t3.vcs.is_dir(old) && t3.vcs.is_dir(fresh) && !((try std.sys.Fs.exists("$old.bloodcode-removed")).ok() ?? true)
+        // The work is safe on its branch, and the thread gets its folder back.
+        assert !sh(l.git, l.repo, ["worktree", "list"]).contains("/old") && sh(l.git, l.repo, ["log", "--format=%s", "-1", "wt/old"]) == "kept.txt"
+        assert l.git.restore_worktree(l.repo, old, "wt/old", .Person) ?? false
+        assert std.sys.Fs.read_text("$old/kept.txt")? == "mine\n"
+    }
+}
+
+test "a worktree with anything of its own stays" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let names = ["edited", "staged", "new", "deleted", "hidden", "skipped", "nested", "buried", "merging", "moved", "elsewhere", "lost", "locked", "plain"]
+        for n in names { let _ = l.thread(n, 40) }
+        put("${l.path("edited")}/a.txt", "two\n")
+        put("${l.path("staged")}/b.txt", "b\n")
+        let _ = sh(l.git, l.path("staged"), ["add", "b.txt"])
+        put("${l.path("new")}/b.txt", "b\n")
+        std.sys.Fs.remove("${l.path("deleted")}/a.txt")?
+        let _ = sh(l.git, l.path("hidden"), ["update-index", "--assume-unchanged", "a.txt"])
+        put("${l.path("hidden")}/a.txt", "two\n")
+        let _ = sh(l.git, l.path("skipped"), ["update-index", "--skip-worktree", "a.txt"])
+        for at in ["nested/inner", "buried/node_modules/x"] {
+            std.sys.Fs.make_dir_all("${l.paths.base_dir}/worktrees/work/$at")?
+            let _ = sh(l.git, "${l.paths.base_dir}/worktrees/work/$at", ["init", "-q"])
+        }
+        put("${l.paths.base_dir}/up.git/worktrees-note", "")
+        put("${sh(l.git, l.path("merging"), ["rev-parse", "--absolute-git-dir"])}/MERGE_HEAD", "")
+        let _ = sh(l.git, l.path("moved"), ["checkout", "-q", "--detach"])
+        let _ = sh(l.git, l.path("elsewhere"), ["checkout", "-q", "-b", "other"])
+        // A plain folder, and a link to one: neither is a worktree.
+        std.sys.Fs.remove_tree(l.path("lost"))?
+        std.sys.Fs.make_dir_all(l.path("lost"))?
+        put("${l.path("lost")}/notes.txt", "mine\n")
+        let _ = sh(l.git, l.repo, ["worktree", "lock", l.path("locked")])
+        // Whoever hides untracked files from their own eyes keeps them all the same.
+        let _ = sh(l.git, l.repo, ["config", "status.showUntrackedFiles", "no"])
+        l.rules("{\"worktreeAfterDays\":30}")
+        let r = l.look()?
+        for (id, why) in [("edited", "Has uncommitted changes (1 file)"), ("staged", "Has uncommitted changes (1 file)"), ("new", "Has uncommitted changes (1 file)"), ("deleted", "Has uncommitted changes (1 file)"),
+            ("hidden", "Has uncommitted changes hidden from git status (a.txt)"), ("skipped", "Has uncommitted changes hidden from git status (a.txt)"), ("buried", "Contains a nested Git repository"),
+            ("merging", "Repository or branch changed"), ("moved", "Repository or branch changed"), ("elsewhere", "Repository or branch changed"), ("lost", "Not a linked worktree"), ("locked", "Worktree is locked")] {
+            assert "$id ${said(r, id)}" == "$id kept: $why"
+            assert t3.vcs.is_dir(l.path(id))
+        }
+        assert said(r, "nested").starts_with("kept: ") && said(r, "plain") == "removed: Inactive for 40 days"
+        assert std.sys.Fs.read_text("${l.path("edited")}/a.txt")? == "two\n" && std.sys.Fs.read_text("${l.path("lost")}/notes.txt")? == "mine\n"
+    }
+}
+
+test "how much is kept is the user's choice" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        for n in ["cached", "modules", "loose", "changed"] { let _ = l.thread(n, 40) }
+        for (n, at) in [("cached", "cache"), ("modules", "node_modules/x")] { std.sys.Fs.make_dir_all("${l.path(n)}/$at")?; put("${l.path(n)}/$at/f", "x") }
+        put("${l.path("loose")}/new.txt", "x")
+        put("${l.path("changed")}/a.txt", "x")
+        l.rules("{\"worktreeAfterDays\":30,\"worktreeKeepWhen\":\"any-local-files\"}")
+        let strict = l.look()?
+        assert said(strict, "cached") == "kept: Has ignored files (cache/)" && said(strict, "modules").starts_with("removed") && said(strict, "loose").starts_with("kept")
+        l.rules("{\"worktreeAfterDays\":30,\"worktreeKeepWhen\":\"tracked-changes\"}")
+        let loose = l.look()?
+        assert said(loose, "loose").starts_with("removed") && said(loose, "cached").starts_with("removed") && said(loose, "changed") == "kept: Has uncommitted changes (1 file)"
+    }
+}
+
+test "threads that settled, or changed nothing" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        for n in ["done", "recent", "open", "same", "ahead", "now"] { let _ = l.thread(n, 20) }
+        l.commit(l.path("done"), "x.txt")
+        l.commit(l.path("ahead"), "x.txt")
+        for (n, days) in [("done", 9i64), ("recent", 1i64), ("same", 1i64), ("ahead", 1i64), ("now", 0i64)] { l.act("thread.settle", n, days) }
+        l.rules("{\"worktreeSettledAfterDays\":7}")
+        let r = l.look()?
+        assert said(r, "done") == "removed: Settled for 9 days" && said(r, "recent") == "kept: Settled for 1 of 7 days" && said(r, "open") == "kept: Not settled"
+        l.rules("{\"worktreeUnchanged\":true}")
+        // What others added to the default branch meanwhile does not count against a worktree.
+        l.commit(l.repo, "later.txt")
+        let _ = sh(l.git, l.repo, ["push", "-q", "origin", "main"])
+        let u = l.look()?
+        assert said(u, "same") == "removed: No commits beyond the default branch" && said(u, "ahead") == "kept: Has commits beyond the default branch"
+        assert said(u, "open") == "kept: Not settled" && said(u, "now") == "kept: Settled moments ago"
+        // Without an answer from the remote nothing can be told.
+        l.act("thread.settle", "open", 1)
+        std.sys.Fs.rename("${l.paths.base_dir}/up.git", "${l.paths.base_dir}/away.git")?
+        assert said(l.look()?, "open").starts_with("failed: Git fetch: ") && t3.vcs.is_dir(l.path("open"))
+    }
+}
+
+test "a helper goes with the thread above it, and a side chat speaks for itself" {
+    provide { std.sys.Host } {
+        let now = t3.orch.parse_iso("2026-07-20T12:00:00.000Z") ?? 0
+        let top = t3.orch.J.stored(r#"{"id":"a","projectId":"p","status":"completed","settledAt":"2026-07-20T11:59:30.000Z","updatedAt":"2026-07-20T11:59:30.000Z","worktreePath":"/w/a","lineage":{"rootThreadId":"a"}}"#)
+        let helper = t3.orch.J.stored(r#"{"id":"b","projectId":"p","status":"completed","worktreePath":"/w/b","lineage":{"parentThreadId":"a","rootThreadId":"a","relationshipToParent":"subagent"}}"#)
+        let side = t3.orch.J.stored(r#"{"id":"c","projectId":"p","status":"completed","settledAt":"2026-07-01T00:00:00.000Z","updatedAt":"2026-07-01T00:00:00.000Z","worktreePath":"/w/c","lineage":{"parentThreadId":"a","rootThreadId":"a","sideChat":true}}"#)
+        let all = cases(Facts { live: [top, helper, side], gone: [], projects: [], sessions: [], owed: [], now }, .Null)
+        // The thread above settled moments ago, so its helper's folder waits as well.
+        assert all.len() == 3 && all[1].helper && all[1].settled is .Some((by, _)) && by == "a" && all[1].stirred == now - 30000
+        // Work of a side chat ships with a pull request of its own.
+        assert !all[2].helper && all[2].settled is .Some(_) && now - all[2].stirred > GRACE_MS
+    }
+}
+
+test "a worktree waits for the script of its settled thread" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let path = l.thread("one", 40)
+        l.rules("{\"worktreeAfterDays\":30}")
+        let db = sqlite.Db.open(l.paths.db, .ReadWrite)?
+        let _ = try db.query("INSERT INTO pending_settle_scripts (thread_id, settled_at) VALUES ('one', 'x')", [])
+        sqlite.Db.close(move db)
+        let said_first = said(l.look()?, "one")
+        assert said_first == "kept: The script for settled threads has not run yet" && t3.vcs.is_dir(path)
+    }
+}
+
+test "a merged pull request counts only for the commit it merged" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let at = l.thread("one", 1)
+        l.commit(at, "x.txt")
+        let _ = sh(l.git, at, ["push", "-q", "-u", "origin", "wt/one"])
+        l.rules("{\"worktreeOnMerge\":true}")
+        assert said(l.look()?, "one") == "kept: Not merged"
+        let head = sh(l.git, at, ["rev-parse", "HEAD"])
+        for (state, base, sha) in [("OPEN", "main", head.clone()), ("CLOSED", "main", head.clone()), ("MERGED", "develop", head.clone()), ("MERGED", "main", "0123456789")] {
+            l.pull(state, base, sha)
+            assert said(l.look()?, "one") == "kept: Not merged"
+        }
+        // GitHub does not answer.
+        put("${l.paths.base_dir}/bin/pulls", "")
+        assert said(l.look()?, "one").starts_with("failed: ") && t3.vcs.is_dir(at)
+        l.pull("MERGED", "main", head)
+        assert said(l.look()?, "one") == "removed: Pull request was merged"
+    }
+}
+
+test "a deleted thread takes its worktree along only when asked to" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        for n in ["gone", "dirty", "just"] { let _ = l.thread(n, 3) }
+        put("${l.path("dirty")}/a.txt", "mine\n")
+        l.act("thread.delete", "gone", 1)
+        l.act("thread.delete", "dirty", 1)
+        l.act("thread.delete", "just", 0)
+        l.rules("{\"worktreeAfterDays\":1}")
+        assert said(l.look()?, "gone") == "kept: No rules apply"
+        l.rules("{\"worktreeOnDelete\":true}")
+        let r = l.look()?
+        assert said(r, "gone") == "removed: Thread was deleted" && said(r, "dirty") == "kept: Has uncommitted changes (1 file)" && said(r, "just") == "kept: Thread deletion is still pending"
+    }
+}
+
+test "a folder in use, shared, or outside the managed ones stays" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        for n in ["agent", "shell", "shared", "queued", "busy", "root"] { let _ = l.thread(n, 40) }
+        // Another thread that has nothing to do with this one works in a folder of it.
+        l.order(t3.orch.J.stored("{\"type\":\"thread.create\",\"threadId\":\"guest\",\"projectId\":\"p\",\"title\":\"g\",\"runtimeMode\":\"approval-required\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"interactionMode\":\"default\",\"branch\":\"wt/shared\",\"worktreePath\":\"${l.path("shared")}/src\"}"), l.now - 40 * DAY_MS)
+        l.order(t3.orch.obj([("type", .Str("project.create")), ("projectId", .Str("q")), ("title", .Str("q")), ("workspaceRoot", .Str(l.path("root")))]), l.now)
+        // Made by hand, somewhere else.
+        let own = "${l.paths.base_dir}/mine"
+        let _ = sh(l.git, l.repo, ["worktree", "add", "-q", "-b", "wt/mine", own.clone(), "main"])
+        l.order(t3.orch.J.stored("{\"type\":\"thread.create\",\"threadId\":\"mine\",\"projectId\":\"p\",\"title\":\"m\",\"runtimeMode\":\"approval-required\",\"modelSelection\":{\"instanceId\":\"codex\",\"model\":\"m\"},\"interactionMode\":\"default\",\"branch\":\"wt/mine\",\"worktreePath\":\"$own\"}"), l.now - 40 * DAY_MS)
+        l.rules("{\"worktreeAfterDays\":30}")
+        let db = sqlite.Db.open(l.paths.db, .ReadWrite)?
+        let session = t3.orch.obj([("id", .Str("s")), ("status", .Str("ready")), ("cwd", .Str("${l.path("agent")}/src"))]).text()
+        let noted = try db.run("INSERT INTO orchestration_v2_projection_provider_sessions (provider_session_id, thread_id, provider, status, payload_json, updated_at) VALUES ('s', 'agent', 'codex', 'ready', ?, '')", [.Text(session)])
+        sqlite.Db.close(move db)
+        assert noted is .Ok(_)
+        let r = l.look(l.path("busy"), [l.path("shell")])?
+        for (id, why) in [("agent", "Provider session is still open"), ("shell", "Open terminal"), ("shared", "Shared by 2 threads"), ("root", "Contains a project checkout"), ("mine", "Outside the managed worktree folder"), ("busy", "Thread is running or has pending work")] {
+            assert "$id ${said(r, id)}" == "$id kept: $why"
+        }
+        assert said(r, "queued").starts_with("removed") && t3.vcs.is_dir(own) && t3.vcs.is_dir(l.path("busy"))
+    }
+}
+
+test "what a stopped server left aside is finished" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(false)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        for n in ["half", "forgotten", "late", "away"] { let _ = l.thread(n, 1) }
+        std.sys.Fs.rename(l.path("half"), "${l.path("half")}.bloodcode-removed")?
+        let head = sh(l.git, l.path("forgotten"), ["rev-parse", "HEAD"])
+        let .Ok(aside) = l.git.detach_spent(l.path("forgotten"), head, .UncommittedChanges) else { assert false; return }
+        assert t3.vcs.is_dir(aside) && !t3.vcs.is_dir(l.path("forgotten"))
+        l.git.finish_spent()
+        assert t3.vcs.is_dir(l.path("half")) && !t3.vcs.is_dir(aside) && sh(l.git, l.path("half"), ["status", "--porcelain"]) == ""
+        // While the project is on a disk that is away, nobody can tell whether git has forgotten a folder
+        // that was not marked for it.
+        let .Ok(dropped) = l.git.detach_spent(l.path("away"), head, .UncommittedChanges) else { assert false; return }
+        let kept = "${l.path("away")}.bloodcode-removed"
+        std.sys.Fs.rename(dropped, kept)?
+        std.sys.Fs.rename(l.repo, "${l.repo}-away")?
+        l.git.finish_spent()
+        assert std.sys.Fs.read_text("$kept/a.txt")? == "one\n"
+        std.sys.Fs.rename("${l.repo}-away", l.repo)?
+        l.git.finish_spent()
+        assert !t3.vcs.is_dir(kept)
+        // Something written at the last moment brings the folder back whole.
+        put("${l.path("late")}/new.txt", "x")
+        assert l.git.detach_spent(l.path("late"), head, .UncommittedChanges) is .Err(why) && why == "has uncommitted changes (1 file)"
+        assert t3.vcs.is_dir(l.path("late")) && std.sys.Fs.read_text("${l.path("late")}/new.txt")? == "x" && sh(l.git, l.path("late"), ["rev-parse", "HEAD"]) == head
+        assert l.git.detach_spent(l.path("late"), "0123", .UncommittedChanges) is .Err(_)
+        // Without a remote the project's own branch is what counts.
+        l.rules("{\"worktreeUnchanged\":true}")
+        l.act("thread.settle", "half", 1)
+        assert said(l.look()?, "half") == "removed: No commits beyond the project branch"
+    }
+}
+
+test "a half deleted folder neither returns nor blocks the worktree that was made again" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(false)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let at = l.thread("back", 1)
+        let head = sh(l.git, at, ["rev-parse", "HEAD"])
+        let .Ok(first) = l.git.detach_spent(at, head, .UncommittedChanges) else { assert false; return }
+        std.sys.Fs.remove("$first/a.txt")?
+        assert l.git.restore_worktree(l.repo, at, "wt/back", .Person) ?? false
+        // Another clean-up does not wait for the first.
+        let .Ok(second) = l.git.detach_spent(at, head, .UncommittedChanges) else { assert false; return }
+        assert second != first && t3.vcs.is_dir(first) && t3.vcs.is_dir(second)
+        std.sys.Fs.remove("$second/a.txt")?
+        assert l.git.restore_worktree(l.repo, at, "wt/back", .Person) ?? false
+        l.git.finish_spent()
+        assert !t3.vcs.is_dir(first) && !t3.vcs.is_dir(second)
+        assert std.sys.Fs.read_text("$at/a.txt")? == "one\n" && sh(l.git, at, ["status", "--porcelain"]) == ""
+        // A person who deletes the folder does not get the half one in its place.
+        let .Ok(third) = l.git.detach_spent(at, head, .UncommittedChanges) else { assert false; return }
+        assert l.git.restore_worktree(l.repo, at, "wt/back", .Person) ?? false
+        std.sys.Fs.remove_tree(at)?
+        l.git.finish_spent()
+        assert !t3.vcs.is_dir(at) && !t3.vcs.is_dir(third)
+    }
+}
+
+test "a run in a thread whose worktree went finds it again" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let at = l.thread("back", 40)
+        l.commit(at, "x.txt")
+        let head = sh(l.git, at, ["rev-parse", "HEAD"])
+        let .Ok(aside) = l.git.detach_spent(at, head, .UncommittedChanges) else { assert false; return }
+        t3.vcs.drop_spent(aside)
+        // New worktrees go somewhere else by now.
+        put(l.paths.settings, "{\"worktreesDirectory\":\"${l.paths.base_dir}/elsewhere\"}")
+        let mail = std.sync.Channel.unbounded<t3.orch.Mail>()
+        defer std.sync.Channel.release(move mail)
+        let frames = std.sync.Channel.unbounded<t3.core.Frame>()
+        defer std.sync.Channel.release(move frames)
+        let jobs = std.sync.Channel.unbounded<t3.orch.Job>()
+        defer std.sync.Channel.release(move jobs)
+        let door = t3.orch.Orchestration.open(l.paths.db, l.paths.settings, mail, frames)?
+        defer t3.orch.Orchestration.release(move door)
+        // Twice: the second time the folder is there, with what the run did.
+        for ticket in 1u64..3 { let _ = jobs.send(t3.orch.Job { ticket, folder: at.clone(), chore: .Baseline { thread: "back", run: "r", cwd: at.clone(), name: "" } }) }
+        jobs.close()
+        t3.orch.run_chores(door, l.git, l.paths.base_dir, l.around, jobs)
+        assert std.sys.Fs.read_text("$at/x.txt")? == "mine\n" && sh(l.git, at, ["branch", "--show-current"]) == "wt/back" && sh(l.git, at, ["status", "--porcelain"]) == ""
+    }
+}
+
+test "a clean default branch follows its remote, and nothing else moves" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, std.tasks.PoolTasks, sqlite.Raw } {
+        let l = Lot.open(true)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let other = "${l.paths.base_dir}/other"
+        let _ = sh(l.git, l.paths.base_dir, ["clone", "-q", "https://github.com/acme/app.git", other.clone()])
+        l.commit(other, "news.txt")
+        let _ = sh(l.git, other, ["push", "-q", "origin", "main"])
+        put("${l.repo}/mine.txt", "x")
+        assert l.follow()? == "working-tree-changes"
+        std.sys.Fs.remove("${l.repo}/mine.txt")?
+        assert l.follow(l.repo)? == "in use"
+        let _ = sh(l.git, l.repo, ["checkout", "-q", "-b", "topic"])
+        assert l.follow()? == "not-on-default-branch"
+        let _ = sh(l.git, l.repo, ["checkout", "-q", "main"])
+        assert !((try std.sys.Fs.exists("${l.repo}/news.txt")).ok() ?? true)
+        assert l.follow()? == "forward" && std.sys.Fs.read_text("${l.repo}/news.txt")? == "mine\n" && l.follow()? == "up-to-date"
+        l.commit(l.repo, "own.txt")
+        assert l.follow()? == "local-commits"
+    }
+}
+
+test "submodules come as deep as asked for" {
+    if t3.platform.is_windows() { return }
+    provide { std.sys.Host, sqlite.Raw } {
+        let l = Lot.open(false)?
+        defer { let _ = try std.sys.Fs.remove_tree(l.paths.base_dir) }
+        let home = l.paths.base_dir.clone()
+        put("$home/.gitconfig", "[user]\n\tname = T\n\temail = t@example.com\n[protocol \"file\"]\n\tallow = always\n")
+        for (n, inner) in [("deep", ""), ("sub", "deep")] {
+            std.sys.Fs.make_dir_all("$home/$n")?
+            let _ = sh(l.git, "$home/$n", ["init", "-q", "-b", "main"])
+            put("$home/$n/$n.txt", "x")
+            if !inner.is_empty() { let _ = sh(l.git, "$home/$n", ["submodule", "add", "-q", "$home/$inner", inner.clone()]) }
+            let _ = sh(l.git, "$home/$n", ["add", "."])
+            let _ = sh(l.git, "$home/$n", ["commit", "-qm", "x"])
+        }
+        let _ = sh(l.git, l.repo, ["submodule", "add", "-q", "$home/sub", "sub"])
+        let _ = sh(l.git, l.repo, ["commit", "-qam", "sub"])
+        let count: i64 = 0
+        for (settings, chosen, file, want) in [("{}", "", "", "both"), ("{\"worktreeSubmodules\":\"top-level\"}", "", "", "one"), ("{\"worktreeSubmodules\":\"top-level\"}", "none", "", "none"), ("{}", "", "{\"worktreeSubmodules\":\"none\"}", "none"), ("{\"worktreeSubmodules\":\"recursive\"}", "", "{\"worktreeSubmodules\":\"none\"}", "both")] {
+            put(l.paths.settings, settings)
+            put("${l.repo}/t3.json", file)
+            let _ = sh(l.git, l.repo, ["add", "."])
+            let _ = sh(l.git, l.repo, ["commit", "-qm", "t3", "--allow-empty"])
+            count += 1
+            let at = l.path("s$count")
+            let _ = l.git.create_worktree(l.repo, "main", .Some("s$count"), .None, .Some(at.clone()), .Person, if chosen.is_empty() { .None } else { .Some(chosen.clone()) }) catch { _ => { assert false; return } }
+            let outer = (try std.sys.Fs.exists("$at/sub/sub.txt")).ok() ?? false
+            let deep = (try std.sys.Fs.exists("$at/sub/deep/deep.txt")).ok() ?? false
+            assert (if deep { "both" } else if outer { "one" } else { "none" }) == want
+        }
+    }
+}

@@ -1,13 +1,13 @@
 // Starts the app: pairs this browser when needed, loads the program, and passes things between it
 // and the page. `web/src/page.blood` says what each call means.
-import { Host } from "./host.js"
+import { Host, MAC } from "./host.js"
 import { missing } from "./icons.js"
 import * as files from "./files.js"
 import * as machines from "./machines.js"
 import { Sockets, pair, request, signedIn, takeCode } from "./server.js"
 
 const MAX_FILE = 52428800
-const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8, answered: 9, roster: 10 }
+const CAME = { open: 1, frame: 2, closed: 3, answer: 4, file: 5, filesEnd: 6, thumbnail: 7, back: 8, answered: 9, roster: 10, place: 11 }
 const utf8 = new TextEncoder()
 const notice = document.querySelector("#notice")
 const dashboard = document.documentElement.hasAttribute("data-fleet")
@@ -137,6 +137,18 @@ async function start(Fleet) {
     addEventListener("pageshow", (e) => { if (e.persisted) location.reload() })
   }
 
+  // The browser's way back leads through the threads and pages. Its entries hold their names, not
+  // in the address, so that they still lead there after a reload.
+  let placed = false
+  host.places = !fleet
+  if (!fleet) addEventListener("popstate", (e) => { if (e.state?.place) put(CAME.place, [], utf8.encode(e.state.place)) })
+  function place(id) {
+    if (fleet || history.state?.place === id) { placed = true; return }
+    // The first one is where the page was opened.
+    history[placed ? "pushState" : "replaceState"]({ place: id }, "")
+    placed = true
+  }
+
   // Keep the dashboard separate from every manually paired client on this origin.
   // The only navigation state that survives a reload is a scoped, public thread id.
   function load(key) {
@@ -160,6 +172,7 @@ async function start(Fleet) {
     t3_web_host_random: (at, len) => { crypto.getRandomValues(host.bytes(at, len)) },
     t3_web_host_dark: () => (dark.matches ? 1 : 0),
     t3_web_host_day24: () => (new Intl.DateTimeFormat(undefined, { hour: "numeric" }).resolvedOptions().hour12 === false ? 1 : 0),
+    t3_web_host_mac: () => (MAC ? 1 : 0),
     t3_web_host_next: () => { now = inbox.shift() ?? null; body = now?.[2] ?? new Uint8Array(); return now ? now[0] : 0 },
     t3_web_host_number: (i) => BigInt(now?.[1][i] ?? 0),
     t3_web_host_size: () => BigInt(body.length),
@@ -195,6 +208,7 @@ async function start(Fleet) {
     },
     t3_web_host_load: (at, len) => { let had = ""; try { had = load(text(at, len)) ?? "" } catch {} body = utf8.encode(had) },
     t3_web_host_save: (at, len, t, tLen) => { try { save(text(at, len), text(t, tLen)) } catch {} },
+    t3_web_host_place: (at, len) => place(text(at, len)),
     t3_web_host_pick_files: () => files.pick(attach),
     t3_web_host_keep_text: (at, len) => attach([new File([text(at, len)], `pasted-text-${Date.now()}.txt`, { type: "text/plain" })]),
     t3_web_host_thumbnail: async (at, len, side) => {

@@ -1,0 +1,134 @@
+/// Threads that stopped at a usage limit: they can wait out of the way until the limit resets, and
+/// go on by themselves then. The rules are the original's (`usageLimitRecovery.ts`).
+namespace t3.orch
+
+/// A limit that reset longer ago than this is not waited for any more.
+const OVERDUE_MS: i64 = 86400000
+
+/// The run that ended last in each thread that failed at a usage limit, with its times and when the
+/// limit resets. `?1` names one thread, or none for all of them.
+const LIMITED: str = r#"
+    SELECT t.thread_id, r.run_id, r.completed_at, r.requested_at, json_extract(item.payload_json, '$.failure.resetAt') FROM orchestration_v2_projection_threads t
+    JOIN orchestration_v2_projection_runs r ON r.run_id = (
+      SELECT latest.run_id FROM orchestration_v2_projection_runs latest
+      WHERE latest.thread_id = t.thread_id AND latest.status <> 'queued'
+        AND NOT (latest.status = 'cancelled' AND json_extract(latest.payload_json, '$.startedAt') IS NULL)
+      ORDER BY latest.completed_at IS NULL DESC, latest.completed_at DESC, latest.ordinal DESC, latest.run_id DESC LIMIT 1) AND r.status = 'failed'
+    JOIN orchestration_v2_projection_turn_items item ON item.turn_item_id = (
+      SELECT error.turn_item_id FROM orchestration_v2_projection_turn_items error
+      WHERE error.thread_id = t.thread_id AND error.run_id = r.run_id AND error.type = 'error' AND error.status = 'failed'
+      ORDER BY error.updated_at DESC, error.ordinal DESC, error.turn_item_id DESC LIMIT 1)
+    WHERE t.deleted_at IS NULL AND t.archived_at IS NULL AND (?1 IS NULL OR t.thread_id = ?1)
+      AND json_extract(t.payload_json, '$.settledOverride') IS NOT 'settled' AND t.provider_instance_id = r.provider_instance_id
+      AND t.thread_id IN (
+        SELECT failure.thread_id FROM orchestration_v2_projection_turn_items failure
+        WHERE failure.type = 'error' AND failure.status = 'failed'
+          AND CASE WHEN json_valid(failure.payload_json) THEN json_extract(failure.payload_json, '$.failure.class') = 'usage_limit' ELSE 0 END)
+      AND json_valid(item.payload_json) AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+      AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests request WHERE request.thread_id = t.thread_id AND request.status = 'pending')
+"#
+
+/// A thread whose last run met a limit that resets at `resets`.
+struct Limited { thread: str, run: str, ended: i64, reset_at: str, resets: i64 }
+
+fn limited_threads(db: sqlite.Db, one: Option<str>) -> Vec<Limited> needs { sqlite.Raw } fails { ReadError } {
+    let out: Vec<Limited> = []
+    for r in rows(db, LIMITED, [val_of(one)])? {
+        if !(r[4] is .Text(_)) { continue }
+        let .Some(resets) = parse_iso(r[4].text()) else { continue }
+        let ended = parse_iso(if r[2] is .Text(_) { r[2].text() } else { r[3].text() }) ?? 0
+        // A limit that was over before the run failed says nothing about when the next one can start.
+        if resets > ended { out.push(Limited { thread: r[0].text(), run: r[1].text(), ended, reset_at: r[4].text(), resets }) }
+    }
+    out
+}
+
+/// What is to happen now with a thread whose record is `t`, or nothing.
+fn limit_command(l: Limited, t: J, resume: bool, snooze: bool, now: i64) -> Option<J> {
+    let was = t.copy_at("limitRecovery") ?? J.Null
+    let same = "${l.thread}:${l.run}:${l.resets}"
+    if !was.is_str("runId", l.run) || !was.is_str("resetAt", l.reset_at) {
+        if now - l.resets > OVERDUE_MS || (!resume && (!snooze || l.resets <= now)) { return .None }
+        return .Some(obj([("type", .Str("thread.metadata.update")), ("commandId", .Str("limit-arm:$same")), ("threadId", .Str(l.thread.clone())),
+            ("limitRecovery", obj([("runId", .Str(l.run.clone())), ("resetAt", .Str(l.reset_at.clone())), ("autoResume", .Bool(resume)), ("snooze", .Bool(snooze && l.resets > now))]))]))
+    }
+    if !was.is_true("autoResume") || l.resets > now || (time_of(t, "snoozedUntil") ?? 0) > now { return .None }
+    let id = "limit-resume:$same:${was.str_or("requestId", "legacy")}"
+    .Some(obj([("type", .Str("message.dispatch")), ("commandId", .Str(id.clone())), ("messageId", .Str(id)), ("threadId", .Str(l.thread.clone())), ("text", .Str("Continue where you left off.")),
+        ("attachments", .Arr([])), ("dispatchMode", obj([("type", .Str("start_immediately"))])), ("createdBy", .Str("agent")), ("creationSource", .Str("server"))]))
+}
+
+/// Looks after the threads that wait for a limit, as often as threads are looked at for settling.
+fn keep_limits(db: sqlite.Db, mut s: State, ways: Ways) needs { sqlite.Raw, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.Stdio } {
+    let now = now_ms()
+    if s.settling.settings.len() == 0 || ways.board.is_closing() || (s.settling.rested.len() == 0 && s.settling.at > now) { return }
+    let settings = J.stored(small_text(s.settling.settings))
+    let todo: Vec<J> = []
+    let looked = try {
+        for l in limited_threads(db, .None)? {
+            if limit_command(l, read_thread(db, l.thread)? ?? J.Null, settings.is_true("autoResumeLimitedThreads"), settings.is_true("snoozeLimitedThreads"), now) is .Some(c) { todo.push(c) }
+        }
+    }
+    if looked is .Err(e) { std.sys.Stdio.eprintln("orchestration: threads at a usage limit could not be looked at: $e") }
+    for c in todo { let _ = take_command(db, mut s, INSIDER, c, ways) }
+}
+
+/// Refuses to wait for a limit that is not the thread's last word any more.
+fn check_limit(db: sqlite.Db, thread: J, c: J, id: str, ms: i64) needs { sqlite.Raw } fails { ReadError, Refusal } {
+    if c.lacks("limitRecovery") { return }
+    let ask = c.copy_at("limitRecovery") ?? J.Null
+    let resets = parse_iso(ask.str_or("resetAt", ""))
+    if ask.is_true("snooze") && (resets ?? 0) <= ms { refuse("The reset time has passed. Retry the thread manually.")? }
+    if thread.is_str("settledOverride", "settled") { refuse("The thread is settled. Un-settle it to resume at the reset.")? }
+    let found = limited_threads(db, .Some(id.clone()))?
+    if resets.is_none() || found.is_empty() || !ask.is_str("runId", found[0].run) || !ask.is_str("resetAt", found[0].reset_at) { refuse("The provider limit changed before recovery could be configured.")? }
+}
+
+/// Stores how the thread waits, and puts it to sleep until then or wakes it.
+fn set_recovery(mut t: J, c: J, ms: i64) {
+    let was = t.copy_at("limitRecovery") ?? J.Null
+    let next = c.copy_at("limitRecovery") ?? J.Null
+    if !next.is_null() {
+        let same = !was.is_null() && was.is_str("runId", next.str_or("runId", "")) && was.is_str("resetAt", next.str_or("resetAt", ""))
+        for key in ["autoResume", "snooze"] { if !next.has(key) { next.set(key, .Bool(same && was.is_true(key))) } }
+        next.set("requestId", c.copy_at("commandId") ?? .Null)
+    }
+    t.set("limitRecovery", next.clone())
+    let resets = time_of(next, "resetAt") ?? 0
+    if next.is_true("snooze") && resets > ms {
+        // A longer sleep that a person asked for stays.
+        if (time_of(t, "snoozedUntil") ?? 0) > resets { next.set("snooze", .Bool(false)); t.set("limitRecovery", next); return }
+        t.set("snoozedUntil", next.copy_at("resetAt") ?? .Null)
+        t.set("snoozedAt", .Str(iso(ms)))
+    } else if was.is_true("snooze") && time_of(t, "snoozedUntil").is_some() && time_of(t, "snoozedUntil") == time_of(was, "resetAt") {
+        clear(mut t, ["snoozedUntil", "snoozedAt"])
+        t.set("lastSnoozeWakeAt", .Str(iso(ms)))
+    }
+}
+
+priv const RESET: i64 = 1784548800000
+
+priv fn stopped() -> Limited { Limited { thread: "t", run: "r", ended: RESET - 3600000, reset_at: iso(RESET), resets: RESET } }
+
+test "a thread at a limit is armed once, sleeps until the reset and goes on after it" {
+    let l = stopped()
+    let t = J.stored("{\"id\":\"t\"}")
+    let early = RESET - 60000
+    assert limit_command(l, t, false, false, early) is .None
+    assert limit_command(l, t, false, true, RESET + 1) is .None && limit_command(l, t, true, true, RESET + OVERDUE_MS + 1) is .None
+    let arm = limit_command(l, t, true, true, early) ?? J.Null
+    assert arm.str_or("commandId", "") == "limit-arm:t:r:$RESET" && arm.path("limitRecovery", "snooze") is .Some(.Bool(true))
+    set_recovery(mut t, arm, early)
+    assert time_of(t, "snoozedUntil") == .Some(RESET) && limit_command(l, t, true, true, early) is .None
+    let go = limit_command(l, t, false, false, RESET + 1) ?? J.Null
+    assert go.is_str("type", "message.dispatch") && go.str_or("commandId", "") == "limit-resume:t:r:$RESET:limit-arm:t:r:$RESET" && go.is_str("text", "Continue where you left off.")
+    // Taking it back wakes the thread, and nothing starts.
+    set_recovery(mut t, J.stored("{\"commandId\":\"c\",\"limitRecovery\":{\"runId\":\"r\",\"resetAt\":\"${iso(RESET)}\",\"autoResume\":false,\"snooze\":false}}"), early)
+    assert t.lacks("snoozedUntil") && limit_command(l, t, true, true, RESET + 1) is .None
+}
+
+test "a sleep of a person's own is not made shorter" {
+    let t = J.stored("{\"id\":\"t\",\"snoozedUntil\":\"${iso(RESET + 5000)}\",\"snoozedAt\":\"${iso(RESET - 9000)}\"}")
+    set_recovery(mut t, limit_command(stopped(), t, false, true, RESET - 60000) ?? J.Null, RESET - 60000)
+    assert time_of(t, "snoozedUntil") == .Some(RESET + 5000) && t.path("limitRecovery", "snooze") is .Some(.Bool(false))
+}

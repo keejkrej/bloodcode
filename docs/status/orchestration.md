@@ -23,6 +23,9 @@ Real Claude and Codex turns run through this server. The providers themselves ar
 | Forks, side chats, `thread.merge_back`, another provider in a thread, `getThreadFamily`, `getThreadLinkMetadata`, a message with `freshContext` | `forks.mjs` against both servers with the real Codex 0.180 program and a stand-in model. The model was asked the same: 12, 9 and 11 of its prompts, also after `/compact`; where the history goes to a new session (2 of the first 12) the content is the same but its form differs, see Missing. Families, links and transfers are equal. 2,000 made-up histories came out as the same handoff text. The official web client in headless Chrome showed the same on both. |
 | Tasks that run by themselves: all `scheduledTasks.*` calls, time zones and daylight saving, "run now", new thread, same thread or fresh session, queueing or joining a turn, gate commands, runs missed or cut short while the server was off | `schedules.mjs`: 120,000 questions about the next run in 15 time zones, 0 differ. `tasks.mjs` against both servers with a stand-in model: the same runs, prompts, threads, rows and receipts, also after a restart with 16 tasks that were due, late, missed or cut short. Differences are listed below. In the official web client's settings page I made a task from a template, ran it and changed it, on both servers. |
 | Threads that settle by themselves: after some days, when a linked pull request is done, delegated threads, and silent scheduled runs | `settles.mjs` ages 19 threads while the server is off: the same 11 settled at the same times. Silent scheduled runs have no check of their own. |
+| A project's action for settled threads (`runOnSettle`, `settle_script.blood`): once per worktree, after its last open thread, also after a restart; terminals marked `stopOnSettle` and idle ones close | Tests with real shells |
+| Worktrees go by the clean-up rules (`server/src/cleanup`), all off at first. Never one with changes, untracked files, an unfinished merge, a lock, a nested repository, an open terminal or a session. The branch stays, and the thread gets its folder back | Tests with real repositories and a stand-in for `gh`; no real home was cleaned |
+| `worktreeSubmodules`, `defaultAutoPull` (fast-forward only, in a clean checkout of the default branch), `sourceControl.cloneRepository`, `projectClone.start/cancel/retry` and `subscribeProjectClones` | The same |
 | Thread groups: `thread.group.set`, new threads, forks | `settles.mjs groups`: 14 commands, the resulting threads and events are equal. |
 | Older databases: a home from migration 134 on is brought to 181 when the server starts, with a copy beside it and in one transaction. How, and how to go back: `server/schema/release/README.md` | `upgrades.mjs`, with made-up databases from 134, 162 and 180 and from the code of two releases (147 and 178): schema, rows and migration list equal the official ones. Kills at 120 random moments left the old or the new database, and the next start finished. `upgrade-homes.mjs`: six test homes of the official 6627, brought up by both servers and then swapped, gave the same 177 answers. Going back: the real 6627, started on the copy ours keeps after ours had changed a thread, said the same as before (three homes, 57 answers), and no other file had changed. Two servers starting at once: one upgrades, the other refuses. |
 | Following a release: `server/schema/release/follow.mjs` shows new migrations, tables, calls and fields, and records a new version | Used for 6627 to 6701. |
@@ -193,7 +196,7 @@ Rewind and checkpoints:
 
 - Threads that changed provider: their checkpoints in between are refused as targets. Other drivers
   than Claude and Codex cannot go back, nor can a turn from before this was recorded.
-- A missing worktree is not made again. Submodules, tracked repositories and task folders are not restored.
+- A run makes a missing worktree again on its branch, a rewind does not. Tracked repositories and task folders are not restored.
 - Files that a pull brought in count as the turn's own.
 - After several baselines that took too long, the original skips them. Ours keeps trying.
 
@@ -207,7 +210,7 @@ Waiting messages:
 Launches:
 
 - Several repositories, task folders, sparse checkouts and links to an origin.
-- The percentage of a checkout and the progress of submodules.
+- The percentage of a checkout and the progress of submodules, and the commands of a worktree layout.
 - Setup scripts under Nushell and PowerShell. A Scratch folder per thread.
 - Closing a thread's terminals when it is archived.
 - A server that is killed can leave a worktree without its thread, as the original can.
@@ -238,7 +241,7 @@ Schedules:
 
 Settling:
 
-- Settle scripts, and closing a thread's terminals. A running terminal does not hold a thread open.
+- A running terminal does not hold a thread open.
 - The pull request of a branch that no link names is not looked up. With "keep threads with pull
   requests" on, a thread with a branch therefore never settles by age.
 - In a stack of pull requests only the thread's own ones count.
@@ -270,8 +273,8 @@ Reads:
 
 Projects:
 
-- Default settings and scripts of a project are not written to `settings.json`.
-- Clone progress, and path checks for containers and WSL.
+- Default settings and scripts of a project given with `projects.mutate` are not written to `settings.json`.
+- A clone's path checks for containers and WSL. A server that was started again forgets its clones: their projects stay, with an empty folder that can be cloned into again. When it was killed, which no program can prepare for, git may go on for a while, and what it fetched stays in `.cloning` in that folder. Nothing removes that but the user. The same holds for what could not be removed when a clone ended: neither a retry nor the removal of the project touches it, and the message about the clone says where it is. Files that somebody puts into the folder git itself clones into (`.cloning/repo`) while it still fetches are lost when the fetch fails, because git empties that folder.
 
 ## Not verified
 

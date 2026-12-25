@@ -7,7 +7,7 @@ export default async (t) => {
   const inside = async (w, h) => (await t.js("[innerWidth, innerHeight, document.querySelector('canvas').clientWidth].join()")) === `${w},${h},${w}` && (await t.seen("Message")).some((n) => n.x >= 0 && n.x + n.w <= w && n.y + n.h <= h)
 
   await page.go(`${t.origin}/pair#token=${t.code}`)
-  if (!say(await wait("Add project…", { role: "button" }), "the pairing link signs in and shows the app")) return
+  if (!say(await wait("Add project", { role: "button" }), "the pairing link signs in and shows the app")) return
   say(!(await kept()).includes(t.code), "the code has left the address and is kept nowhere")
   await words()
 
@@ -34,7 +34,7 @@ export default async (t) => {
   await press("Blue", "button")
   say(await reads(/You chose Blue\./), "the chosen answer reaches the agent")
 
-  await press(/^Show the changes of this turn/, "button")
+  await press(/^Show changes: /, "button")
   say(await reads(/(Latest turn|Turn 2) .*\+1.*asked\.txt/), "the changes of a turn open beside the chat")
   await shot("changes")
   await key("j", 4); await wait("Terminal"); await sleep(1200)
@@ -85,4 +85,11 @@ export default async (t) => {
   if (!say(ready && previous && current && previous !== current, "New thread opens a different draft")) return
   await type("typed in the next draft")
   say(await reads(/typed in the next draft/), "typing goes into the next draft without a click")
+  await sleep(700); await page.cdp("Page.reload"); await wait("Message"); await words()
+  say(await reads(/typed in the next draft/) && await openThread() === current, "a reload keeps the draft open, with its text")
+  await t.js("history.back()")
+  say(await reads(/Wrote back\.txt\./) && await openThread() === previous, "the browser's way back leads from there to the thread before")
+  // The side bar lists the draft by the same words once it was left, so wait for its page.
+  await t.js("history.forward()")
+  say(await t.waitForDraft() && await reads(/typed in the next draft/) && await openThread() === current, "and its way forward to the draft")
 }

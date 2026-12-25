@@ -1,0 +1,90 @@
+/// Keeps the default branch of a project current while nobody works on it. Only ever forwards: a
+/// checkout with local changes or commits, or on another branch, is left alone.
+namespace t3.cleanup
+
+const PULL_MS: i64 = 30000
+const PULL_REST_MS: i64 = 900000
+
+/// Whether a project follows its remote by itself.
+fn pulls_itself(settings: t3.orch.J, project: str, stored: bool) -> bool {
+    if settings.path("projectSettingsOverrides", project) is .Some(own) { if own.get("defaultAutoPull") is .Some(.Bool(on)) { return on } }
+    if settings.path("projectAutoPullOverrides", project) is .Some(.Bool(on)) { return on }
+    (stored && !settings.is_true("projectSettingsFolded")) || settings.is_true("defaultAutoPull")
+}
+
+enum Pulled { Forward, Nothing(str), Failed(str) }
+
+fn standing(g: t3.vcs.Git, cwd: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let branch = g.word(cwd, ["symbolic-ref", "--quiet", "--short", "HEAD"]) ?? return .Some("not-on-default-branch")
+    let main = t3.vcs.default_branch(g, cwd, t3.vcs.remote_names(g, cwd))
+    if !(if main is .Some(m) { m == branch } else { branch is "main" | "master" }) { return .Some("not-on-default-branch") }
+    let counts = g.word(cwd, ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]) ?? return .Some("no-upstream")
+    let parts = std.text.split_whitespace(counts)
+    if parts.len() != 2 { return .Some("no-upstream") }
+    if parts[0] != "0" { return .Some("local-commits") }
+    if parts[1] == "0" { .Some("up-to-date") } else { .None }
+}
+
+/// Brings one checkout forward, if it only lags behind.
+fn pull_forward(y: Yard, cwd: str) -> Pulled needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    if y.git.place(cwd) is .None { return .Failed("not-a-repository") }
+    if standing(y.git, cwd) is .Some(why) && why != "up-to-date" { return .Nothing(why) }
+    if y.git.fetch_is_due(cwd) { y.git.fetch_slowly(cwd) }
+    if standing(y.git, cwd) is .Some(why) { return .Nothing(why) }
+    let loan = y.door.borrow_folder(cwd) ?? return .Nothing("in use")
+    defer y.door.return_folder(loan)
+    if standing(y.git, cwd) is .Some(why) { return .Nothing(why) }
+    if y.git.local_changes(cwd, .UncommittedChanges) is .Some(_) { return .Nothing("working-tree-changes") }
+    let r = y.git.run(t3.vcs.Ask { op: "GitVcsDriver.pullCurrentBranch.autoPull", cwd: cwd.clone(), args: ["merge", "--ff-only", "@{upstream}"], seconds: 0 })
+    if r.ok() { .Forward } else { .Failed(r.err.trim().split("\n")[0].clone()) }
+}
+
+struct Pacing { cwd: str, failures: i64 = 0, at: i64 = 0 }
+
+fn followed(y: Yard) -> Vec<str> needs { sqlite.Raw, std.sys.Fs } {
+    let settings = y.read_settings()
+    let db = (try sqlite.Db.open(y.paths.db, .ReadOnly)).ok() ?? return []
+    let found = try db.query("SELECT project_id, workspace_root, auto_pull FROM projection_projects WHERE deleted_at IS NULL", [])
+    sqlite.Db.close(move db)
+    let out: Vec<str> = []
+    if found is .Ok(rows) { for r in rows { if pulls_itself(settings, r[0].text(), r[2] is .Int(n) && n == 1) && !out.contains(r[1].text()) { out.push(r[1].text()) } } }
+    out
+}
+
+/// Runs until `quit` closes. A folder that fails, or takes long, is asked less often.
+pub fn keep_pulled(y: Yard, repos: t3.vcs.Repos, quit: std.sync.Channel<()>) needs { sqlite.Raw, std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let known: Vec<Pacing> = []
+    loop {
+        let every = t3.vcs.fetch_interval(y.git)
+        if quit.recv_timeout((std.num.max(if every > 0 { every } else { PULL_MS }, 5000i64) * 1000000).to_u64()) is .Err(.Closed) || y.door.board.is_closing() { return }
+        if every <= 0 { continue }
+        for name in followed(y) {
+            let cwd = name.clone()
+            let before = if known.find_index({ k => k.cwd == cwd }) is .Some(i) { known[i].clone() } else { Pacing { cwd: cwd.clone() } }
+            let started = t3.config.now_ms()
+            if before.at > started && before.at < started + 2 * PULL_REST_MS { continue }
+            let failures: i64 = 0
+            match pull_forward(y, cwd) {
+                .Forward => repos.changed(cwd)
+                .Nothing(_) => {}
+                .Failed(why) => {
+                    failures = before.failures + 1
+                    if failures == 1 { std.sys.Stdio.eprintln("automatic pull of $cwd failed: $why") }
+                }
+            }
+            let ended = t3.config.now_ms()
+            let wait = std.num.min((ended - started) * 4, PULL_REST_MS)
+            if failures > 0 { wait = std.num.max(wait, std.num.min(every * t3.vcs.doubled(failures), PULL_REST_MS)) }
+            known.retain({ k => k.cwd != cwd })
+            known.push(Pacing { cwd, failures, at: ended + wait })
+            if y.door.board.is_closing() { return }
+        }
+    }
+}
+
+test "a project pulls by itself when it or the server says so" {
+    assert !pulls_itself(.Null, "p", false) && pulls_itself(.Null, "p", true)
+    for (text, on) in [(r#"{"defaultAutoPull":true}"#, true), (r#"{"defaultAutoPull":true,"projectSettingsOverrides":{"p":{"defaultAutoPull":false}}}"#, false),
+        (r#"{"projectSettingsOverrides":{"p":{"defaultAutoPull":true}}}"#, true), (r#"{"projectAutoPullOverrides":{"p":true}}"#, true)] { assert pulls_itself(t3.orch.J.stored(text), "p", false) == on }
+    assert !pulls_itself(t3.orch.J.stored(r#"{"projectSettingsFolded":true}"#), "p", true)
+}
