@@ -20,6 +20,24 @@ and `tools/platforms/windows-try/`. The background service has only run there, s
 - `bloodcode service install` and `bloodcode up` register a scheduled task of our own, `bloodcode-DOMAIN-USER`. Run them only after the user's yes, or under a check's name (see "The background service").
 - The other rules in `docs/PLAN.md` hold too.
 
+## Who can read the home
+
+The installer, the app and the server keep `userdata`, `runtime`, `caches` and `service.env` to the user, Local System and
+the administrators, whatever the folder around them allows. What the installer repairs, refuses and leaves alone is in
+[Distribution](DISTRIBUTION.md#windows-x64). The reason, from the source of Codex 0.180.0 (`windows-sandbox-rs/src/setup.rs`,
+`setup_provisioning.rs`), not tried with the real Codex: its elevated sandbox runs commands under accounts of its own. It lets
+their group `CodexSandboxUsers` read every folder directly in the user's, except a few such as `.ssh`, with all that is in it.
+
+- An agent in that sandbox reads attached files and saved browser pictures by their path. So its group, and nobody else, is let
+  into `userdata\attachments` and `userdata\browser-artifacts`: by the installer, and by the server when it starts and then once
+  a second, because the sandbox can be set up at any time and the installer does not know a custom home. A command that such an
+  agent runs within the first second after the setup can still be refused.
+- The list is set by `platform/access_win.blood` for what the server has just made, by `t3_shell_private_folder` for what the app
+  makes before its server runs, and by `tools/platforms/install.ps1`.
+- When a sandboxed agent works directly in the user's folder, Codex lets two accounts change every folder in it: its group, and
+  a mark for its programs that has only a number. The installer then stops and names both.
+- A `service.env` made by hand can be read by whoever may read `.bloodcode`, until the server changes it or an update repairs it.
+
 ## Server package
 
 See [Distribution](DISTRIBUTION.md) for a normal user installation and update.

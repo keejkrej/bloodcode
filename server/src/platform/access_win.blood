@@ -1,0 +1,252 @@
+/// Access lists of Windows, where a file has no mode. A new folder takes over who may read the one around it, and
+/// Codex's sandbox lets accounts of its own read almost everything in the user's folder. So a folder with secrets
+/// gets a list of its own. Only what this server has just made itself is given one, and only that sandbox is let into
+/// the folders whose files agents are told to read.
+namespace t3.platform
+
+const THIS_PROCESS: u64 = 0xFFFF_FFFF_FFFF_FFFF
+const MAY_QUERY: u32 = 8
+const TOKEN_USER: u32 = 1
+const ACCESS_LIST: u32 = 4
+/// The ids of Local System and of the local Administrators, whom the installer trusts too.
+const SYSTEM: [u8; 12] = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0]
+const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0]
+
+/// The accounts under which Codex's elevated sandbox runs commands are in this group of the computer.
+const SANDBOX: str = "CodexSandboxUsers"
+const LOCAL_GROUP: u32 = 4
+const A_FILE: u32 = 1
+/// To read a file, or to list a folder and go through it.
+const READ: u64 = 0x12_00A9
+/// Flags of an entry: also for files and folders below, only for those, and taken over from the folder around it.
+const ALL_BELOW: u8 = 3
+const ONLY_BELOW: u8 = 8
+const TAKEN_OVER: u8 = 16
+
+/// The user's id in what Windows says of a token: a pointer and flags, 16 bytes in all, and then the id itself.
+fn user_in(said: Vec<u8>, size: u64) -> Option<Vec<u8>> {
+    if size < 24 || size > said.len() || said[16] != 1 || 24 + said[17].to_u64() * 4 != size { return .None }
+    .Some(said[16..size].to_vec())
+}
+
+fn push_number(mut out: Vec<u8>, n: u64, bytes: u64) { for i in 0..bytes { out.push(((n >> (i * 8)) & 255).to_u8()) } }
+
+/// A security descriptor that holds only a list: everything for these, also in what is made in a folder later, and
+/// nothing taken over from the folder around it.
+fn list_for(ids: Vec<Vec<u8>>, dir: bool) -> Vec<u8> {
+    let entries: Vec<u8> = []
+    for id in ids {
+        entries.append_cloned([0u8, if dir { 3u8 } else { 0u8 }])
+        push_number(mut entries, 8 + id.len(), 2)
+        push_number(mut entries, 0x1F_01FF, 4)
+        entries.append_cloned(id)
+    }
+    // In one piece, has a list, takes nothing over, and what is made below marks its entries as taken over. No owner,
+    // no group, no audit, and the list at byte 20.
+    let out: Vec<u8> = [1, 0, 0x04, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0]
+    push_number(mut out, 8 + entries.len(), 2)
+    push_number(mut out, ids.len(), 4)
+    out.append_cloned(entries)
+    out
+}
+
+/// Leaves a new, empty file or folder to this user, the system and administrators. Some disks have no access lists;
+/// there, and on other systems, nothing happens.
+pub fn keep_to_user(path: str, dir: bool) -> bool needs { WinSys } {
+    if std.os.target() is .Windows {
+        let token: u64 = 0
+        if WinSys.open_token(THIS_PROCESS, MAY_QUERY, mut token) == 0 { return false }
+        let said: Vec<u8> = Vec.filled(128, 0)
+        let size: u32 = 0
+        let ok = WinSys.token_says(token, TOKEN_USER, mut said, 128, mut size)
+        let _ = WinSys.close(token)
+        if ok == 0 { return false }
+        let user = user_in(said, size.to_u64()) ?? return false
+        return WinSys.set_access(std.sys.utf8_to_utf16_nul(path), ACCESS_LIST, list_for([user, SYSTEM.to_vec(), ADMINISTRATORS.to_vec()], dir)) != 0
+    }
+    false
+}
+
+fn number_at(from: Vec<u8>, at: u64, bytes: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..bytes { n |= from[at + i].to_u64() << (i * 8) }
+    n
+}
+
+/// The list in a security descriptor, or `None` when it has none.
+fn list_in(said: Vec<u8>) -> Option<Vec<u8>> {
+    if said.len() < 20 || (said[2] & 4) == 0 { return .None }
+    let at = number_at(said, 16, 4)
+    if at < 20 || at + 8 > said.len() { return .None }
+    let size = number_at(said, at + 2, 2)
+    if size < 8 || at + size > said.len() { return .None }
+    .Some(said[at..at + size].to_vec())
+}
+
+/// Where each entry of a list begins, and where the last one ends.
+fn entries_in(list: Vec<u8>) -> Option<Vec<u64>> {
+    let out: Vec<u64> = [8]
+    let at: u64 = 8
+    for _ in 0..number_at(list, 4, 2) {
+        if at + 8 > list.len() { return .None }
+        let size = number_at(list, at + 2, 2)
+        if size < 8 || at + size > list.len() { return .None }
+        at += size
+        out.push(at)
+    }
+    .Some(out)
+}
+
+/// The list with an entry of the folder's own that lets `id` read it and all below. The same list when it has one,
+/// `None` for a list that makes no sense.
+fn with_reader(list: Vec<u8>, id: Vec<u8>) -> Option<Vec<u8>> {
+    let starts = entries_in(list)?
+    // The folder's own entries come before those taken over.
+    let own = starts.len() - 1
+    for i in 0..starts.len() - 1 {
+        let (at, end) = (starts[i], starts[i + 1])
+        let flags = list[at + 1]
+        if (flags & TAKEN_OVER) != 0 { if own > i { own = i }; continue }
+        if list[at] == 0 && (flags & (ALL_BELOW | ONLY_BELOW)) == ALL_BELOW && (number_at(list, at + 4, 4) & READ) == READ && list[at + 8..end].to_vec() == id { return .Some(list.clone()) }
+    }
+    let size = 8 + id.len()
+    if list.len() + size > 0xFFFF { return .None }
+    let out: Vec<u8> = list[0..2].to_vec()
+    push_number(mut out, starts[starts.len() - 1] + size, 2)
+    push_number(mut out, starts.len(), 2)
+    out.append_cloned(list[6..starts[own]].to_vec())
+    out.append_cloned([0u8, ALL_BELOW])
+    push_number(mut out, size, 2)
+    push_number(mut out, READ, 4)
+    out.append_cloned(id)
+    out.append_cloned(list[starts[own]..starts[starts.len() - 1]].to_vec())
+    .Some(out)
+}
+
+/// The id of a group of this computer, or `None` when it has no such group.
+fn local_group(name: str) -> Option<Vec<u8>> needs { WinSys } {
+    if std.os.target() is .Windows {
+        let computer: Vec<u16> = Vec.filled(256, 0)
+        let len: u32 = 256
+        if WinSys.computer_name(mut computer, mut len) == 0 { return .None }
+        // With the computer's name before it, Windows asks no other computer.
+        let whole = "${std.sys.utf16_to_utf8(computer[0..len.to_u64()].to_vec()) ?? return .None}\\$name"
+        let id: Vec<u8> = Vec.filled(68, 0)
+        let domain: Vec<u16> = Vec.filled(256, 0)
+        let (size, room, kind): (u32, u32, u32) = (68, 256, 0)
+        if WinSys.account_id(0, std.sys.utf8_to_utf16_nul(whole), mut id, mut size, mut domain, mut room, mut kind) == 0 || kind != LOCAL_GROUP { return .None }
+        return .Some(id[0..8 + id[1].to_u64() * 4].to_vec())
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum LetIn { NoSandbox, Already, Now, Refused }
+
+/// Lets `id` read a folder and all in it, and leaves every other entry as it is.
+fn let_read(dir: str, id: Vec<u8>) -> LetIn needs { WinSys } {
+    if std.os.target() is .Windows {
+        let path = std.sys.utf8_to_utf16_nul(dir)
+        let said: Vec<u8> = Vec.filled(1024, 0)
+        let size: u32 = 0
+        if WinSys.access_of(path, ACCESS_LIST, mut said, 1024, mut size) == 0 {
+            if size <= 1024 || size > 0x2_0000 { return .Refused }
+            said = Vec.filled(size.to_u64(), 0)
+            let room = size
+            if WinSys.access_of(path, ACCESS_LIST, mut said, room, mut size) == 0 { return .Refused }
+        }
+        let list = list_in(said) ?? return .Refused
+        let next = with_reader(list, id) ?? return .Refused
+        if next == list { return .Already }
+        return if WinSys.spread_access(path, A_FILE, ACCESS_LIST, 0, 0, next, 0) == 0 { .Now } else { .Refused }
+    }
+    .NoSandbox
+}
+
+/// Lets agents in Codex's elevated sandbox read a folder and all in it. That sandbox runs them under accounts of its
+/// own and can be set up at any time, so this is asked again and again.
+pub fn let_sandbox_read(dir: str) -> LetIn needs { WinSys } {
+    let id = local_group(SANDBOX) ?? return .NoSandbox
+    let_read(dir, id)
+}
+
+test "an access list gets one more reader, before what it took over" {
+    let (user, group): (Vec<u8>, Vec<u8>) = ([1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0], ADMINISTRATORS.to_vec())
+    let said = list_for([user.clone(), SYSTEM.to_vec()], true)
+    let list = list_in(said) ?? []
+    assert list.len() == 48 && entries_in(list) == .Some([8, 28, 48])
+    let more = with_reader(list, group) ?? []
+    let added: Vec<u8> = [0, 3, 24, 0, 0xA9, 0, 0x12, 0]
+    assert more.len() == 72 && number_at(more, 2, 2) == 72 && number_at(more, 4, 2) == 3
+    assert more[8..48].to_vec() == list[8..48].to_vec() && more[48..56].to_vec() == added && more[56..72].to_vec() == group
+    assert with_reader(more, group) == .Some(more.clone())
+    // One taken over ends when the folder around it changes, and one that may only list is not enough.
+    let taken = more.clone()
+    taken[49] = 19
+    let own = with_reader(taken, group) ?? []
+    assert own.len() == 96 && own[48..56].to_vec() == added && own[72..96].to_vec() == taken[48..72].to_vec()
+    let less = more.clone()
+    less[52] = 1
+    assert (with_reader(less, group) ?? []).len() == 96
+    // Neither text nor a list that ends too early.
+    assert list_in([1, 0, 0, 0]) is .None && list_in(said[0..60].to_vec()) is .None && with_reader(list[0..40].to_vec(), group) is .None
+}
+
+test "an access list names the user, the system and administrators, and nobody else" {
+    let user: Vec<u8> = [1, 1, 0, 0, 0, 0, 0, 5, 21, 0, 0, 0]
+    let said: Vec<u8> = Vec.filled(16, 9)
+    said.append_cloned(user)
+    assert user_in(said, 28) == .Some(user.clone())
+    assert user_in(said, 27) is .None && user_in(said, 32) is .None && user_in(said, 16) is .None
+    let list = list_for([user.clone(), SYSTEM.to_vec()], true)
+    let head: Vec<u8> = [1, 0, 4, 0x95, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 2, 0, 48, 0, 2, 0, 0, 0]
+    let entry: Vec<u8> = [0, 3, 20, 0, 0xFF, 1, 0x1F, 0]
+    assert list.len() == 68 && list[0..28].to_vec() == head
+    assert list[28..36].to_vec() == entry && list[36..48].to_vec() == user && list[56..68].to_vec() == SYSTEM.to_vec()
+    assert list_for([user], false)[29] == 0
+}
+
+test "Windows takes the access list, and this user can still write there" {
+    if !is_windows() { return }
+    provide { std.sys.Host, WinSys } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (kept, file) = (join(dir.path(), "kept"), join(join(dir.path(), "kept"), "file"))
+        std.sys.Fs.create_dir_mode(kept, 0o700)?
+        assert keep_to_user(kept, true) && !keep_to_user(join(dir.path(), "gone"), true)
+        std.sys.Fs.write_atomic(file, "x")?
+        assert std.sys.Fs.read_text(file)? == "x"
+        // `icacls` marks what was taken over with (I): nothing on the folder, and its three entries on the file.
+        for (path, entry) in [(kept.clone(), ":(OI)(CI)(F)"), (file.clone(), ":(I)(F)")] {
+            let cmd = std.sys.command("${windows_dir()}\\System32\\icacls.exe")
+            cmd.args = [path.clone()]
+            let said = std.sys.Process.run(cmd)?.stdout
+            let entries = (said.split(entry).len(), said.split(":(").len())
+            assert (path.clone(), entries) == (path.clone(), (4, 4))
+        }
+    }
+}
+
+test "Windows lets one more group read a folder that has files in it already" {
+    if !is_windows() { return }
+    provide { std.sys.Host, WinSys } {
+        assert local_group("No such group of Bloodcode") is .None
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (kept, file) = (join(dir.path(), "kept"), join(join(dir.path(), "kept"), "file"))
+        std.sys.Fs.create_dir_mode(kept, 0o700)?
+        assert keep_to_user(kept, true)
+        std.sys.Fs.write_atomic(file, "x")?
+        // The group of all users of the computer.
+        let users: Vec<u8> = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0]
+        assert let_read(kept, users) == .Now && let_read(kept, users) == .Already
+        assert let_read(join(dir.path(), "gone"), users) == .Refused
+        for (path, entry) in [(kept.clone(), ":(OI)(CI)(RX)"), (file.clone(), ":(I)(RX)")] {
+            let cmd = std.sys.command("${windows_dir()}\\System32\\icacls.exe")
+            cmd.args = [path.clone()]
+            let said = std.sys.Process.run(cmd)?.stdout
+            let entries = (said.split(entry).len(), said.split(":(").len())
+            assert (path.clone(), entries) == (path.clone(), (2, 5))
+        }
+    }
+}
