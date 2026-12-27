@@ -120,8 +120,9 @@ the browser, becomes the app by running the new installer.
 
 Before offering the installer as `Bloodcode-windows`, the workflow runs
 [its check](../tools/platforms/setup/check.ps1) on a Windows Server machine: the silent
-installer and the one with its pages and questions, an update of a service from an older
-build, a service for a custom home, and the uninstaller. It does not cover a service update
+installer and the one with its pages and questions, an update of what the last build of `main`
+installed, an update of a service from an older build, a service for a custom home, the access
+of other accounts, and the uninstaller. It does not cover a service update
 that fails halfway, a new sign-in to Windows, SmartScreen, or Windows 10 and 11. A run also shows `windows-unchecked` for a day, which hands the installer
 from one job to the next. Do not use that one.
 To make it locally, run `tools/platforms/package.sh windows-x64`, then
@@ -179,18 +180,32 @@ The last line opens the app. For a server without a window, run
 `& "$env:USERPROFILE\.bloodcode\bin\bloodcode.exe" serve` instead.
 
 On Windows the installer creates a private directory for the current account, Local
-System and local Administrators. It refuses existing Bloodcode directories owned by
-any other account or granting others write access. It also checks for shared read access
-to the home, runtime, user data and secrets, including rights inherited by new files.
-The installer leaves existing permissions alone.
-The portable executable rejects linked state files and directories at startup. It does
-not audit Windows access control lists. Use a private, user-owned folder for portable
-or custom homes.
+System and local Administrators. It stops, with nothing changed, if a Bloodcode directory
+or file is a link, belongs to another account or can be changed by one, and names that
+account and what to do.
+
+Other accounts may read `.bloodcode` itself. Codex's elevated sandbox, for one, gives its
+group `CodexSandboxUsers` that right on nearly every folder in the user's, and adds it again
+when it is gone. The installer names such accounts and goes on. What holds keys, sign-ins,
+conversations or settings is kept from them: `userdata`, `runtime`, `caches` and `service.env`.
+If another account can read one of these, or something in it, the installer takes that access
+away and says so. It follows no link, and can be stopped and run again.
+Two folders in `userdata` stay readable for the accounts that can read `.bloodcode` and for
+Codex's sandbox: `attachments` and `browser-artifacts`. Agents get paths into them and read the
+files themselves. Everything else in `.bloodcode`, such as `worktrees`, stays as it is, and so
+does every other folder.
+
+The server makes the same private folders when it creates a home on Windows, and does not
+change the access to ones that exist. The app does not make them private, so a custom home that
+the app is the first to open takes over who may read the folder around it. The portable
+executable rejects linked state files and directories at startup. It does not audit Windows
+access control lists. Use a private, user-owned folder for portable or custom homes.
 
 To verify a release on Windows from its source checkout, extract the checked archive
 into a new folder. Run `tools\platforms\check-install-windows.ps1 PATH_TO_EXTRACTED_PACKAGE`
-with the folder containing `install.ps1`. This checks ownership, an upgrade, and refusal
-of an unsafe access rule in a temporary profile. It never starts the server.
+with the folder containing `install.ps1`. In a temporary profile this checks ownership, an
+upgrade, the repair of folders that others can read, and the refusal of write access. It checks
+the refusal of another owner only as an administrator. It never starts the server.
 
 ### Running and updating
 

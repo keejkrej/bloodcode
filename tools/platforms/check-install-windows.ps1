@@ -36,59 +36,122 @@ try {
   if ((Get-FileHash -LiteralPath $binary).Hash -ne (Get-FileHash -LiteralPath (Join-Path $PackageDir 'payload/bloodcode.exe')).Hash) {
     throw 'Installed binary differs from the checked package.'
   }
-  # Only this disposable, empty directory gets rules for a fictitious SID.
-  $state = Join-Path $base 'userdata'
-  New-Item -ItemType Directory -Path $state | Out-Null
-  $clean = Get-Acl -LiteralPath $state
+  # Only this disposable installation gets rules for a fictitious account, which Windows shows by its number.
   $stranger = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-4444')
-  foreach ($kind in @('write', 'read')) {
-    $unsafe = Get-Acl -LiteralPath $state
-    $rule = if ($kind -eq 'write') {
-      [Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Write', 'Allow')
-    } else {
-      [Security.AccessControl.FileSystemAccessRule]::new(
-        $stranger, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'InheritOnly', 'Allow')
-    }
-    $unsafe.AddAccessRule($rule)
-    Set-Acl -LiteralPath $state -AclObject $unsafe
-    $initial = (Get-Acl -LiteralPath $state).Sddl
-    $refused = $false
-    try { & $installer | Out-Null } catch {
-      if ($_.Exception.Message -notmatch "$kind access to another account") { throw }
-      $refused = $true
-    }
-    if (-not $refused -or (Get-Acl -LiteralPath $state).Sddl -ne $initial) { throw 'Unsafe existing ACL was accepted or modified.' }
-    Set-Acl -LiteralPath $state -AclObject $clean
+  $state = Join-Path $base 'userdata'
+  # Set-Acl can require audit privileges, because it writes back more than the rules.
+  function Set-Rules([string]$Path, $Acl) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($PSVersionTable.PSEdition -eq 'Desktop') { $item.SetAccessControl($Acl) } else { [IO.FileSystemAclExtensions]::SetAccessControl($item, $Acl) }
   }
-  # Protected legacy files can have access rules independent of a safe parent.
-  $secrets = Join-Path $state 'secrets'
-  New-Item -ItemType Directory -Path $secrets | Out-Null
-  foreach ($file in @((Join-Path $state 'statev2.sqlite'), (Join-Path $secrets 'synthetic-key.BIN'))) {
-    $stream = [IO.File]::Open($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-    try {
-      $bytes = [Text.Encoding]::ASCII.GetBytes('unchanged')
-      $stream.Write($bytes, 0, $bytes.Length)
-    } finally { $stream.Dispose() }
-    $legacy = Get-Acl -LiteralPath $file
-    $legacy.SetAccessRuleProtection($true, $true)
-    $legacy.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($stranger, 'Read', 'Allow'))
-    Set-Acl -LiteralPath $file -AclObject $legacy
-    $initial = (Get-Acl -LiteralPath $file).Sddl
-    $refused = $false
-    try { & $installer | Out-Null } catch {
-      if ($_.Exception.Message -notmatch 'read access to another account' -or
-          -not $_.Exception.Message.Contains($file)) { throw }
-      $refused = $true
-    }
-    if (-not $refused -or (Get-Acl -LiteralPath $file).Sddl -ne $initial -or
-        [IO.File]::ReadAllText($file) -ne 'unchanged') { throw 'Unsafe legacy file was accepted or modified.' }
-    # Discard this fixture after checking it. Restoring a full descriptor can require audit privileges.
-    $fixture = Get-Item -LiteralPath $file -Force
-    if ($fixture -isnot [IO.FileInfo] -or $fixture.LinkType -or ($fixture.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-      throw 'Expected an unlinked, disposable test file.'
-    }
-    [IO.File]::Delete($file)
+  function Add-Rule([string]$Path, [string]$Rights, [string]$Below = 'None', [string]$Spread = 'None') {
+    $acl = Get-Acl -LiteralPath $Path
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($stranger, $Rights, $Below, $Spread, 'Allow'))
+    Set-Rules $Path $acl
   }
+  function Test-Rule([string]$Path) { @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, $sid) | Where-Object { $_.IdentityReference -eq $stranger }).Count -gt 0 }
+  # Each path with its access rules and, for a file, what is in it.
+  function Get-Picture([string]$Folder) {
+    @(Get-Item -LiteralPath $Folder -Force; Get-ChildItem -LiteralPath $Folder -Recurse -Force) | ForEach-Object {
+      "$($_.FullName) $((Get-Acl -LiteralPath $_.FullName).Sddl) $(if (-not $_.PSIsContainer) { (Get-FileHash -LiteralPath $_.FullName).Hash })"
+    }
+  }
+  function Assert-Refused([string]$Words, [string]$Account) {
+    $was = Get-Picture $base
+    $why = ''
+    try { & $installer | Out-Null } catch { $why = $_.Exception.Message }
+    if ($why -notmatch $Words -or -not $why.Contains($Account) -or $why -notmatch 'Nothing was changed') { throw "Expected a refusal with '$Words' and '$Account', got: $why" }
+    if (Compare-Object $was (Get-Picture $base)) { throw "A refused installation changed something: $Words" }
+  }
+  foreach ($folder in $state, (Join-Path $base 'runtime'), (Join-Path $base 'caches')) {
+    if (-not (Get-Acl -LiteralPath $folder).AreAccessRulesProtected) { throw "A new installation left $folder open to who may read the home." }
+  }
+
+  # Folders and files as an earlier version left them: they take over who may read the home.
+  # Where a junction in it leads, the stranger's rule comes from the folder around that place, so that it shows if the
+  # installer or Windows itself goes there.
+  $outside = Join-Path $root 'around\outside'
+  New-Item -ItemType Directory -Path $outside | Out-Null
+  Add-Rule (Split-Path $outside) 'ReadAndExecute' 'ContainerInherit, ObjectInherit'
+  foreach ($folder in 'runtime', 'caches', 'userdata') { Remove-Item -LiteralPath (Join-Path $base $folder) -Recurse -Force }
+  foreach ($folder in 'runtime\versions', 'caches\ask', 'userdata\secrets', 'userdata\attachments', 'userdata\logs\provider', 'worktrees\project') {
+    New-Item -ItemType Directory -Path (Join-Path $base $folder) | Out-Null
+  }
+  $files = 'service.env', 'runtime\service-state.json', 'caches\ask\settings.json', 'userdata\statev2.sqlite', 'userdata\secrets\synthetic-key.BIN',
+    'userdata\logs\provider\talk.log', 'userdata\attachments\note.txt', 'worktrees\project\code.txt' | ForEach-Object { Join-Path $base $_ }
+  foreach ($file in $files + (Join-Path $outside 'kept.txt')) { [IO.File]::WriteAllText($file, 'unchanged') }
+  New-Item -ItemType Junction -Path (Join-Path $state 'elsewhere') -Target $outside | Out-Null
+  $beside = Get-Picture $outside
+  if (-not (Test-Rule (Join-Path $outside 'kept.txt'))) { throw 'The rule does not reach the folder outside.' }
+  $private = @($files | Where-Object { $_ -notmatch 'attachments|worktrees' }) + @('runtime', 'caches', 'userdata', 'userdata\secrets', 'userdata\logs' | ForEach-Object { Join-Path $base $_ })
+  function Assert-Repaired([string]$Said, [string]$Named) {
+    if (-not $Said.Contains($stranger.Value) -or $Said -match 'WARNING|still open' -or $Said -notmatch $Named) { throw "Unexpected words of the installer: $Said" }
+    foreach ($path in $private) {
+      if (Test-Rule $path) { throw "Another account can still read $path." }
+      if (-not (Test-Path -LiteralPath $path -PathType Container) -and [IO.File]::ReadAllText($path) -ne 'unchanged') { throw "The installer changed $path." }
+    }
+    if (Compare-Object $beside (Get-Picture $outside)) { throw 'The installer followed a junction out of the home.' }
+  }
+  # As Codex's sandbox does it: on the home, for everything below. The second time around it is there again.
+  foreach ($time in 1, 2) {
+    if ($time -eq 2) {
+      $acl = Get-Acl -LiteralPath $base
+      $acl.PurgeAccessRules($stranger)
+      Set-Rules $base $acl
+      if (Test-Rule $base) { throw 'The rule was not taken away.' }
+    }
+    Add-Rule $base 'ReadAndExecute' 'ContainerInherit, ObjectInherit'
+    if ($time -eq 1 -and @($private | Where-Object { -not (Test-Rule $_) })) { throw 'The rule on the home does not reach what an earlier version made.' }
+    $said = & $installer 3>&1 | Out-String -Width 1000
+    Write-Output $said.Trim()
+    Assert-Repaired $said $(if ($time -eq 1) { 'Made .*userdata private' } else { 'may look into' })
+    foreach ($path in $base, (Join-Path $base 'worktrees\project\code.txt'), (Join-Path $state 'attachments\note.txt')) {
+      if (-not (Test-Rule $path)) { throw "The installer took a sandboxed agent's access from $path." }
+    }
+    $new = Join-Path $state "new-$time.txt"
+    [IO.File]::WriteAllText($new, 'x')
+    if (Test-Rule $new) { throw 'Another account can read a new file in userdata.' }
+  }
+  $was = Get-Picture $state
+  $said = & $installer 3>&1 | Out-String -Width 1000
+  if ($said -match 'Made ' -or (Compare-Object $was (Get-Picture $state))) { throw "A repeated installation changed something: $said" }
+
+  # Rules of its own on a folder and on files, which a private folder around them does not end.
+  Add-Rule $state 'ReadAndExecute' 'ContainerInherit, ObjectInherit' 'InheritOnly'
+  foreach ($file in @((Join-Path $state 'statev2.sqlite'), (Join-Path $state 'secrets\synthetic-key.BIN'), (Join-Path $state 'logs\provider\talk.log'))) {
+    $acl = Get-Acl -LiteralPath $file
+    $acl.SetAccessRuleProtection($true, $true)
+    Set-Rules $file $acl
+    Add-Rule $file 'Read'
+  }
+  Assert-Repaired (& $installer 3>&1 | Out-String -Width 1000) 'Made .*userdata private'
+
+  # Stopped after the folder itself was done: what is in it still has the old rules, and the next run ends the work.
+  Add-Rule (Join-Path $state 'logs') 'ReadAndExecute' 'ContainerInherit, ObjectInherit'
+  if (-not (Test-Rule (Join-Path $state 'logs\provider\talk.log'))) { throw 'The rule does not reach the log.' }
+  Assert-Repaired (& $installer 3>&1 | Out-String -Width 1000) 'Made .*userdata private'
+
+  # Who may write, or owns it, could change what runs or is trusted here. That stays a reason to stop.
+  foreach ($path in $base, $state, (Join-Path $state 'statev2.sqlite')) {
+    $clean = (Get-Acl -LiteralPath $path).Sddl
+    Add-Rule $path 'Write'
+    Assert-Refused 'write access to another account' $stranger.Value
+    $acl = Get-Acl -LiteralPath $path
+    $acl.SetSecurityDescriptorSddlForm($clean, 'Access')
+    Set-Rules $path $acl
+  }
+  $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545').Translate([Security.Principal.NTAccount]).Value
+  if ([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    foreach ($path in $base, $state) {
+      $holder = (Get-Acl -LiteralPath $path).GetOwner($sid).Value
+      & "$env:WINDIR\System32\icacls.exe" $path /setowner '*S-1-5-32-545' /q | Out-Null
+      if ((Get-Acl -LiteralPath $path).GetOwner($sid).Value -ne 'S-1-5-32-545') { throw 'Could not give the folder another owner.' }
+      Assert-Refused 'belongs to another account' $users
+      & "$env:WINDIR\System32\icacls.exe" $path /setowner "*$holder" /q | Out-Null
+    }
+  } else { Write-Output 'not checked: another owner, which only an administrator can set' }
+  & $installer | Out-Null
+  [IO.Directory]::Delete((Join-Path $state 'elsewhere'))
   if (Get-ChildItem -LiteralPath $env:T3CODE_HOME -Force) { throw 'Installer wrote into the T3 test directory.' }
   [IO.Directory]::Delete($env:T3CODE_HOME)
   New-Item -ItemType Junction -Path $env:T3CODE_HOME -Target $base | Out-Null
@@ -98,8 +161,7 @@ try {
     $refused = $true
   } finally { [IO.Directory]::Delete($env:T3CODE_HOME) }
   if (-not $refused -or -not (Test-Path -LiteralPath $binary)) { throw 'Unsafe reverse junction was accepted.' }
-  Write-Output 'ok  private install and upgrade, unsafe directory and file ACLs refused, reverse junction refused'
-
+  Write-Output 'ok  private install and upgrade, read access of others taken from secrets and nothing else, write access and another owner refused, reverse junction refused'
 } finally {
   $env:USERPROFILE = $previousProfile
   $env:HOME = $previousHome

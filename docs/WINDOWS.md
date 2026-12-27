@@ -20,6 +20,21 @@ and `tools/platforms/windows-try/`. The background service has only run there, s
 - `bloodcode service install` and `bloodcode up` register a scheduled task of our own, `bloodcode-DOMAIN-USER`. Run them only after the user's yes, or under a check's name (see "The background service").
 - The other rules in `docs/PLAN.md` hold too.
 
+## Who can read the home
+
+The installer and the server keep `userdata`, `runtime`, `caches` and `service.env` to the user, Local System and the
+administrators, whatever the folder around them allows. What the installer repairs, refuses and leaves alone is in
+[Distribution](DISTRIBUTION.md#windows-x64). The reason, from the source of Codex 0.180.0 (`windows-sandbox-rs/src/setup.rs`,
+`setup_provisioning.rs`), not tried with the real Codex: its elevated sandbox runs commands under accounts of its own. It lets
+their group `CodexSandboxUsers` read every folder directly in the user's, except a few such as `.ssh`, with all that is in it.
+
+- An agent in that sandbox reads attached files and saved browser pictures by their path. The installer therefore gives
+  `userdata\attachments` and `userdata\browser-artifacts` the readers of `.bloodcode`, and the group if it exists. If Codex's
+  sandbox is set up only after Bloodcode was installed, such an agent cannot read them until Bloodcode's installer runs again.
+  The same goes for a custom home, which the installer does not know: there these two folders are private.
+- The list is set by `platform/access_win.blood` for what the server has just made, and by `tools/platforms/install.ps1`.
+- A `service.env` made by hand can be read by whoever may read `.bloodcode`, until the server changes it or an update repairs it.
+
 ## Server package
 
 See [Distribution](DISTRIBUTION.md) for a normal user installation and update.
