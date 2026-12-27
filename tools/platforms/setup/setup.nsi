@@ -2,7 +2,7 @@
 ; install.ps1 put the server and the app into %USERPROFILE%\.bloodcode\bin, then adds a Start menu entry for the app,
 ; the bloodcode:// links and an uninstaller. An installation that opened the browser becomes the app this way too.
 ; The data in %USERPROFILE%\.bloodcode stays when Bloodcode is uninstalled. Made by build.sh. /S runs it silently.
-; Exit code 2: nothing was changed. 3: installed, but the background service was not updated.
+; Exit code 2: not installed, and the programs are as they were. 3: installed, but the background service was not updated.
 Unicode true
 !include MUI2.nsh
 !include LogicLib.nsh

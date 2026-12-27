@@ -3,6 +3,7 @@
 #include "native_win.h"
 #include <dwmapi.h>
 #include <math.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <stdio.h>
@@ -288,4 +289,25 @@ void t3_shell_badge(uint32_t n) {
     if (icon) DestroyIcon(icon);
     DeleteObject(font); DeleteObject(map); DeleteObject(none);
     DeleteDC(dc);
+}
+
+// ---- A folder for this user alone ----
+int32_t t3_shell_private_folder(const uint8_t *path, uint64_t len) {
+    HANDLE token = NULL;
+    union { TOKEN_USER user; uint8_t room[128]; } who;
+    DWORD size = 0;
+    wchar_t *id = NULL, *wide = t3_wide(path, len), rules[256];
+    SECURITY_ATTRIBUTES how = { sizeof how, NULL, FALSE };
+    BOOL made = FALSE;
+    // Full access for the user, the system and administrators, also below, and nothing taken over from around it.
+    if (wide && OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) && GetTokenInformation(token, TokenUser, &who, sizeof who, &size)
+        && ConvertSidToStringSidW(who.user.User.Sid, &id)
+        && swprintf(rules, 256, L"D:PAI(A;OICI;FA;;;%ls)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", id) > 0
+        && ConvertStringSecurityDescriptorToSecurityDescriptorW(rules, SDDL_REVISION_1, &how.lpSecurityDescriptor, NULL))
+        made = CreateDirectoryW(wide, &how);
+    if (how.lpSecurityDescriptor) LocalFree(how.lpSecurityDescriptor);
+    if (id) LocalFree(id);
+    if (token) CloseHandle(token);
+    free(wide);
+    return made ? 1 : 0;
 }

@@ -181,23 +181,26 @@ The last line opens the app. For a server without a window, run
 
 On Windows the installer creates a private directory for the current account, Local
 System and local Administrators. It stops, with nothing changed, if a Bloodcode directory
-or file is a link, belongs to another account or can be changed by one, and names that
-account and what to do.
+or file is a link, belongs to another account or can be changed by one. It names every account
+that may change something at once, and what to do.
 
 Other accounts may read `.bloodcode` itself. Codex's elevated sandbox, for one, gives its
 group `CodexSandboxUsers` that right on nearly every folder in the user's, and adds it again
 when it is gone. The installer names such accounts and goes on. What holds keys, sign-ins,
 conversations or settings is kept from them: `userdata`, `runtime`, `caches` and `service.env`.
 If another account can read one of these, or something in it, the installer takes that access
-away and says so. It follows no link, and can be stopped and run again.
-Two folders in `userdata` stay readable for the accounts that can read `.bloodcode` and for
-Codex's sandbox: `attachments` and `browser-artifacts`. Agents get paths into them and read the
-files themselves. Everything else in `.bloodcode`, such as `worktrees`, stays as it is, and so
-does every other folder.
+away and says so. It follows no link, and can be stopped and run again. A file whose access this
+user may not change, such as one that a backup tool restored as an administrator, does not stop
+it: a warning names the file, who can read it and what to do.
+Two folders in `userdata` stay readable for Codex's sandbox, and for nobody else: `attachments`
+and `browser-artifacts`. Agents get paths into them and read the files themselves. Everything
+else in `.bloodcode`, such as `worktrees`, stays as it is, and so does every other folder.
 
-The server makes the same private folders when it creates a home on Windows, and does not
-change the access to ones that exist. The app does not make them private, so a custom home that
-the app is the first to open takes over who may read the folder around it. The portable
+The app and the server make the same private folders when they create a home on Windows, also a
+custom one, and do not take access to existing ones away. So a custom home that a version before
+0.1.3 made keeps its readers: close Bloodcode, turn inheritance off for its `userdata` under
+Properties > Security > Advanced and remove the others there. While it runs, the server lets
+Codex's sandbox into the two folders above as soon as that sandbox is set up. The portable
 executable rejects linked state files and directories at startup. It does not audit Windows
 access control lists. Use a private, user-owned folder for portable or custom homes.
 
@@ -205,7 +208,9 @@ To verify a release on Windows from its source checkout, extract the checked arc
 into a new folder. Run `tools\platforms\check-install-windows.ps1 PATH_TO_EXTRACTED_PACKAGE`
 with the folder containing `install.ps1`. In a temporary profile this checks ownership, an
 upgrade, the repair of folders that others can read, and the refusal of write access. It checks
-the refusal of another owner only as an administrator. It never starts the server.
+the refusal of another owner only as an administrator. With `-Accounts`, only on a machine to
+throw away, it also makes a group named as the one of Codex's sandbox and a user who is no
+administrator, installs as that user, and removes both. It never starts the server.
 
 ### Running and updating
 

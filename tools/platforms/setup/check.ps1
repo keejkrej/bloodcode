@@ -1,7 +1,7 @@
 # Installs, opens, updates and uninstalls Bloodcode with the real installer, under the current account.
 # usage: check.ps1 SETUP_EXE [OUT_DIR] [-Previous OLDER_SETUP_EXE]
 # Only on a machine to throw away, such as a CI runner without Bloodcode. With -Previous it begins with an update of
-# what that one installed. It makes a local group, which needs an administrator.
+# what that one installed, else with what SETUP_EXE installed. It makes a local group, which needs an administrator.
 param([Parameter(Mandatory)][string]$Setup, [string]$Out = (Join-Path ([IO.Path]::GetTempPath()) 'bloodcode-setup-check'), [string]$Previous = '')
 . "$PSScriptRoot\..\windows-try\lib\app.ps1"
 $Out = (New-Item -ItemType Directory -Force -Path $Out).FullName
@@ -88,15 +88,18 @@ function Open-Installed([string]$How, [string]$Picture) {
 # As the elevated sandbox of Codex 0.180 does it for nearly every folder in the user's: a local group of its own may
 # read it and all below. It adds the rule again whenever it is not there.
 $group = 'CodexSandboxUsers'
-function Add-CodexRule {
-  $item = Get-Item -LiteralPath $base -Force
+# Somebody else who may read the home, such as a second person on the computer. This one has only a number.
+$second = [Security.Principal.SecurityIdentifier]::new('S-1-5-21-111111111-222222222-333333333-4444')
+function Add-Readers([string]$Path = $base) {
+  $item = Get-Item -LiteralPath $Path -Force
   $acl = $item.GetAccessControl('Access')
-  $acl.PurgeAccessRules([Security.Principal.NTAccount]::new($env:COMPUTERNAME, $group))
+  foreach ($rule in Get-Strangers $Path) { $acl.PurgeAccessRules($rule.IdentityReference) }
   $item.SetAccessControl($acl)
-  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.NTAccount]::new($env:COMPUTERNAME, $group),
-    'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+  foreach ($account in [Security.Principal.NTAccount]::new($env:COMPUTERNAME, $group), $second) {
+    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new($account, 'ReadAndExecute', 'ContainerInherit, ObjectInherit', 'None', 'Allow'))
+  }
   $item.SetAccessControl($acl)
-  if (-not (Get-Strangers $base)) { throw 'The rule did not get onto the home.' }
+  if (@(Get-Strangers $Path).Count -ne 2) { throw "The rules did not get onto $Path." }
 }
 # Accounts other than the user, the system and administrators that a path lets in. S-1-15 is a kind of program.
 function Get-Strangers([string]$Path) {
@@ -105,17 +108,42 @@ function Get-Strangers([string]$Path) {
   @((Get-Acl -LiteralPath $Path).GetAccessRules($true, $true, $sid) | Where-Object {
     $_.AccessControlType -eq 'Allow' -and $_.IdentityReference.Value -notin $own -and $_.IdentityReference.Value -notlike 'S-1-15-*' })
 }
+# What is in here, and only that, may be read by agents in Codex's sandbox.
+$agentFolders = "$base\userdata\attachments", "$base\userdata\browser-artifacts"
 function Get-Secrets {
   $all = @('userdata', 'runtime', 'caches' | ForEach-Object { "$base\$_" } | Where-Object { Test-Path -LiteralPath $_ } | ForEach-Object {
     Get-Item -LiteralPath $_ -Force; Get-ChildItem -LiteralPath $_ -Recurse -Force -ErrorAction SilentlyContinue }) | ForEach-Object { $_.FullName }
-  @($all | Where-Object { $_ -notlike "$base\userdata\attachments*" -and $_ -notlike "$base\userdata\browser-artifacts*" }) + @("$base\service.env" | Where-Object { Test-Path -LiteralPath $_ })
+  $secrets = @($all) + @("$base\service.env" | Where-Object { Test-Path -LiteralPath $_ })
+  foreach ($path in "$base\userdata\statev2.sqlite", "$base\userdata\secrets\server-signing-key.bin", "$base\service.env", "$($agentFolders[0])\note.txt") { if ($path -notin $secrets) { throw "$path is not there to be checked." } }
+  $secrets
+}
+# As 0.1.2 and older left it: what they made takes over who may read the home. Whatever version was there before this
+# one, the repair starts from there.
+function Set-OldAccess {
+  foreach ($path in Get-Secrets) {
+    $item = Get-Item -LiteralPath $path -Force
+    $acl = $item.GetAccessControl('Access')
+    $acl.SetAccessRuleProtection($false, $false)
+    foreach ($rule in @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]))) { $acl.PurgeAccessRules($rule.IdentityReference) }
+    $item.SetAccessControl($acl)
+  }
+}
+function Assert-Open {
+  $secrets = @(Get-Secrets)
+  $closed = @($secrets | Where-Object { (Test-Path -LiteralPath $_) -and @(Get-Strangers $_).Count -ne 2 })
+  if ($closed) { throw "Not open to others, so their repair would not be checked: $($closed -join ', ')" }
+  Write-Output "    all $($secrets.Count) files and folders with secrets are open to others before the update"
 }
 function Assert-Private([string]$When) {
+  $agents = [Security.Principal.NTAccount]::new($env:COMPUTERNAME, $group).Translate([Security.Principal.SecurityIdentifier]).Value
   $secrets = @(Get-Secrets)
-  foreach ($path in "$base\userdata\statev2.sqlite", "$base\userdata\secrets\server-signing-key.bin", "$base\service.env") { if ($path -notin $secrets) { throw "$path is not there to be checked." } }
-  $shared = @($secrets | Where-Object { (Test-Path -LiteralPath $_) -and (Get-Strangers $_) })
+  $shared = @($secrets | Where-Object {
+    $inside = $_ -in $agentFolders -or $_ -like "$($agentFolders[0])\*" -or $_ -like "$($agentFolders[1])\*"
+    (Test-Path -LiteralPath $_) -and @(Get-Strangers $_ | Where-Object { -not $inside -or $_.IdentityReference.Value -ne $agents -or "$($_.FileSystemRights)" -ne 'ReadAndExecute, Synchronize' }) })
   if ($shared) { throw "Others can read this ${When}: $($shared -join ', ')" }
-  foreach ($path in $base, "$base\worktrees", "$base\userdata\attachments") { if (-not (Get-Strangers $path)) { throw "Agents in a sandbox lost their access to $path." } }
+  foreach ($path in $base, "$base\worktrees", $agentFolders[0], "$($agentFolders[0])\note.txt") {
+    if ($agents -notin @(Get-Strangers $path | ForEach-Object { $_.IdentityReference.Value })) { throw "Agents in a sandbox lost their access to $path." }
+  }
   Pass "$When nobody else can read any of $($secrets.Count) files and folders with secrets, and sandboxed agents keep the worktrees and attached files"
 }
 function Assert-Uninstalled {
@@ -127,26 +155,66 @@ function Assert-Uninstalled {
 
 try {
   New-LocalGroup -Name $group -Description 'Made by a check of Bloodcode' | Out-Null
-  if ($Previous) {
-    Run $Previous @('/S')
-    $app = Open-Installed $link '0-previous'
-    Stop-App $app
-    Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
-    Set-Content -LiteralPath "$base\service.env" -Value 'MY_KEY=made-up' -Encoding ASCII
-    Add-CodexRule
-    Write-Output "    $(@(Get-Secrets | Where-Object { Get-Strangers $_ }).Count) files and folders with secrets are open to $group with $((Get-Item -LiteralPath $Previous).VersionInfo.ProductVersion)"
-    $p = Start-Process -FilePath $Previous -ArgumentList '/S' -PassThru -Wait
-    Write-Output "    the previous installer now ends with exit code $($p.ExitCode)"
-    Run $Setup @('/S')
-    Assert-Private 'after an update of the previous version'
-    Add-CodexRule
-    Run $Setup @('/S')
-    Assert-Private 'after the next update, with the rule there again,'
-    $app = Open-Installed $link '0-updated'
-    Stop-App $app
-    Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
-    Assert-Private 'after the updated app has run'
-  } else { Write-Output 'not checked: an update of an earlier version, which needs -Previous' }
+  if (-not $Previous) { Write-Output 'not checked: an update of an earlier version, which needs -Previous'; $Previous = $Setup }
+  Run $Previous @('/S')
+  $app = Open-Installed $link '0-previous'
+  Stop-App $app
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  Set-Content -LiteralPath "$base\service.env" -Value 'MY_KEY=made-up' -Encoding ASCII
+  Set-Content -LiteralPath "$($agentFolders[0])\note.txt" -Value 'attached' -Encoding ASCII
+  $older = [version](Get-Item -LiteralPath $Previous).VersionInfo.ProductVersion
+  Add-Readers
+  # Only a version from before the repair leaves this by itself. After a newer one it is made here.
+  if ($older -ge [version]'0.1.3') { Set-OldAccess }
+  Assert-Open
+  if ($older -lt [version]'0.1.3') { Run $Previous @('/S') 2; Write-Output "    the installer of $older refuses that" }
+  Run $Setup @('/S')
+  Assert-Private "after an update of $older"
+  Add-Readers
+  Run $Setup @('/S')
+  Assert-Private 'after the next update, with the rules there again,'
+  $app = Open-Installed $link '0-updated'
+  Stop-App $app
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  Assert-Private 'after the updated app has run'
+
+  # Codex's sandbox set up only after Bloodcode, while it runs: its group is new, and nothing of it is in the home.
+  Remove-LocalGroup -Name $group
+  Run $Setup @('/S')
+  if (Get-Strangers "$($agentFolders[0])\note.txt") { throw 'Others can read an attached file without a sandbox.' }
+  $app = Open-Installed $link '0-before-sandbox'
+  if (Get-Strangers "$($agentFolders[0])\note.txt") { throw 'The app let others read an attached file.' }
+  New-LocalGroup -Name $group -Description 'Made by a check of Bloodcode' | Out-Null
+  Wait-For "access of the new group to attached files" { Get-Strangers "$($agentFolders[0])\note.txt" } 30 $app | Out-Null
+  Stop-App $app
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  Add-Readers
+  Assert-Private "after Codex's sandbox was set up with the app open"
+
+  # Somebody starts afresh: the app is the first to make the folders again, before its server runs.
+  Remove-Item -LiteralPath "$base\userdata" -Recurse -Force
+  $app = Open-Installed $link '0-afresh'
+  Stop-App $app
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  Set-Content -LiteralPath "$($agentFolders[0])\note.txt" -Value 'attached' -Encoding ASCII
+  foreach ($path in "$base\userdata", "$base\userdata\secrets") { if (-not (Get-Acl -LiteralPath $path).AreAccessRulesProtected) { throw "The app made $path open to who may read the home." } }
+  Assert-Private 'after the app made its data folder anew'
+  # The same in a folder of the user's choice, which no installer looks after.
+  $around = (New-Item -ItemType Directory -Path (Join-Path $env:LOCALAPPDATA 'bloodcode-setup-check-around')).FullName
+  Add-Readers $around
+  $p = Start-Process -FilePath $appPath -ArgumentList '--base-dir', "`"$around\home`"" -PassThru
+  $null = $p.Handle
+  Wait-For 'answer of the server for another home' { Test-Page } 90 $p | Out-Null
+  Wait-For 'its folder for attached files' { Get-Strangers "$around\home\userdata\attachments" } 30 $p | Out-Null
+  Stop-App $p
+  Wait-For 'end of its server' { -not (Get-Leftovers $bin) } 15 | Out-Null
+  if (@(Get-Strangers "$around\home").Count -ne 2) { throw 'The home does not take over who may read the folder around it.' }
+  $shared = @(Get-ChildItem -LiteralPath "$around\home\userdata", "$around\home\caches" -Recurse -Force | ForEach-Object { $_.FullName }) + "$around\home\userdata", "$around\home\caches" |
+    Where-Object { $_ -notlike "$around\home\userdata\attachments*" -and $_ -notlike "$around\home\userdata\browser-artifacts*" -and (Get-Strangers $_) }
+  if ($shared) { throw "Others can read this in a home that the app made: $($shared -join ', ')" }
+  if (Get-Strangers "$around\home\userdata\attachments" | Where-Object { $_.IdentityReference -eq $second }) { throw 'A second person can read attached files.' }
+  Remove-Item -LiteralPath $around -Recurse -Force
+  Pass 'folders with secrets that the app makes itself are private too, in the usual home and in another'
 
   Run $Setup @('/S')
   foreach ($path in @($program, $appPath, "$support\uninstall.exe", $link, $key)) {
@@ -165,8 +233,7 @@ try {
   if (@(Get-Leftovers $bin).Count -ne 2) { throw "Expected the app and one server, found: $((Get-Leftovers $bin).Name -join ', ')" }
   Pass 'the Start menu entry opens the app with its own server'
 
-  if (-not (Test-Path -LiteralPath "$base\service.env")) { Set-Content -LiteralPath "$base\service.env" -Value 'MY_KEY=made-up' -Encoding ASCII }
-  Add-CodexRule
+  Add-Readers
   Run $Setup @('/S')
   if (-not $app.HasExited -or (Get-Leftovers $bin)) { throw 'The update left the old app running.' }
   Assert-Private 'after an update with the app open'
