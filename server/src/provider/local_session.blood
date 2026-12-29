@@ -1,0 +1,229 @@
+/// A local RPC process for an optional provider. The session worker owns the
+/// pipes, timeouts and process tree. Each protocol only consumes complete lines.
+namespace t3.provider
+
+struct LocalSession {
+    driver: str
+    run: Option<t3.core.StartTurn> = .None
+    session: str = ""
+    turn_id: str = ""
+    seq: u64 = 0
+    started_ms: u64 = 0
+    ready: bool = false
+    stopping: bool = false
+    sent: bool = false
+    taken: bool = false
+    dead: bool = false
+    retry: bool = false
+    calls: Map<str, str>
+    answers: Map<str, LocalAsk>
+    open: Map<str, OpenItem>
+    blocks: Vec<str> = []
+    text: str = ""
+    message: str = ""
+    messages: u64 = 0
+    model: str = ""
+    access: Option<t3.tools.Access> = .None
+    servers: Vec<t3.config.AgentServer> = []
+    models: Vec<str> = []
+    pi_default: str = ""
+    pi_error: bool = false
+    acp: AcpState = AcpState {}
+    muse: MuseState = MuseState {}
+}
+
+struct LocalAsk {
+    rpc: str, allow: str = "", session: str = "", deny: str = "", extra: str = ""
+}
+
+fn LocalSession.new(driver: str) -> LocalSession {
+    LocalSession { driver: if wire.optional_agent(driver) { driver.clone() } else { "" }, calls: Map.new(), answers: Map.new(), open: Map.new() }
+}
+
+fn LocalSession.id(s: LocalSession) -> str { if s.run is .Some(t) { t.run_id.clone() } else { "" } }
+fn LocalSession.full(s: LocalSession) -> bool { s.run is .Some(t) && t.runtime_mode == "full-access" && t.interaction_mode != "plan" }
+
+fn LocalSession.next(mut s: LocalSession) -> str { s.seq += 1; "${s.seq}" }
+
+fn LocalSession.call(mut s: LocalSession, method: str, params: str, mut out: Out) {
+    let n = s.next()
+    s.calls.insert(n.clone(), method.clone())
+    out.send.push("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"$method\",\"params\":$params}")
+}
+
+fn local_notify(method: str, params: str, mut out: Out) {
+    out.send.push("{\"jsonrpc\":\"2.0\",\"method\":\"$method\",\"params\":$params}")
+}
+
+fn local_reply(id: str, result: str, mut out: Out) {
+    out.send.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+fn LocalSession.start(mut s: LocalSession, t: t3.core.StartTurn, blocks: Vec<str>, mut out: Out) {
+    if s.run.is_some() || !t.steer.is_empty() { return out.decline(t.steer) }
+    s.started_ms = out.ms
+    s.sent = false
+    s.taken = false
+    s.stopping = false
+    s.turn_id = ""
+    s.messages = 0
+    s.run = .Some(t.clone())
+    s.blocks = blocks.clone()
+    if s.blocks.len() != t.images.len() { return s.fail_local("An attached image could not be read. Remove it or attach it again.", mut out) }
+    if s.ready { out.emit(.SessionStarted { native_id: s.session.clone() }) }
+    if s.driver == "pi" { return s.pi_start(mut out) }
+    if s.ready {
+        if s.driver == "muse" { s.muse_prepare(mut out) } else { s.acp_prepare(mut out) }
+    } else { s.call("initialize", if s.driver == "muse" { MUSE_HELLO } else { ACP_HELLO }, mut out) }
+}
+
+fn LocalSession.opened(mut s: LocalSession, native: str, mut out: Out) {
+    s.session = native.clone()
+    s.ready = true
+    out.emit(.SessionStarted { native_id: native.clone() })
+}
+
+fn LocalSession.read_prompt(mut s: LocalSession, mut out: Out) {
+    if !s.sent || s.taken { return }
+    s.taken = true
+    if s.run is .Some(t) { out.read(prompt_id(t)) }
+}
+
+fn LocalSession.delta(mut s: LocalSession, chunk: str, mut out: Out) {
+    if chunk.is_empty() || !s.sent || s.run.is_none() { return }
+    s.read_prompt(mut out)
+    if s.message.is_empty() {
+        s.messages += 1
+        s.message = "${s.id()}:reply:${s.messages}"
+    }
+    s.text.push(chunk)
+    out.text(s.message, chunk)
+}
+
+fn LocalSession.flush_text(mut s: LocalSession, status: str, mut out: Out) {
+    if s.message.is_empty() { return }
+    out.item(s.message, "assistant_message", status, "", "{\"text\":${t3.provider.js.q(s.text)}}")
+    s.message = ""
+    s.text = ""
+}
+
+fn LocalSession.tool(mut s: LocalSession, id: str, title: str, status: str, input: str, output: str, mut out: Out) {
+    if id.is_empty() || !s.sent || s.run.is_none() { return }
+    s.read_prompt(mut out)
+    s.flush_text("completed", mut out)
+    let key = "${s.id()}:tool:$id"
+    let previous = s.open.remove(key)
+    let name = if !title.is_empty() { title.clone() } else if previous is .Some(p) { p.title.clone() } else { "Tool" }
+    let body = if input.is_empty() && previous is .Some(p) { t3.provider.js.text(t3.provider.js.parse(p.data) ?? .Null, "input") } else { clip(input, 4096) }
+    let data = t3.provider.js.Obj.new()
+    data.text("toolName", name)
+    data.text("input", body)
+    data.text("output", last_bytes(output, 16384))
+    let encoded = data.done()
+    if status == "in_progress" { s.open.insert(key.clone(), OpenItem { id: key.clone(), kind: "dynamic_tool", title: name.clone(), data: encoded.clone() }) }
+    out.item(key, "dynamic_tool", status, name, encoded)
+}
+
+fn LocalSession.ask_user(mut s: LocalSession, ask: LocalAsk, title: str, kind: str, mut out: Out) {
+    let id = "${s.id()}:ask:${s.next()}"
+    s.read_prompt(mut out)
+    s.answers.insert(id.clone(), ask.clone())
+    let data = t3.provider.js.Obj.new()
+    data.text("requestKind", kind)
+    data.text("prompt", if title.trim().is_empty() { "Allow this action?" } else { clip(title, 2048) })
+    out.emit(.Request { request_id: id, kind: "approval_request", data: data.done() })
+}
+
+fn LocalSession.answer(mut s: LocalSession, id: str, raw: str, mut out: Out) {
+    let ask = s.answers.remove(id) ?? return
+    let choice = approval_decision(raw)
+    if s.driver == "pi" { pi_answer(ask, choice, mut out) }
+    else if s.driver == "muse" { s.muse_answer(ask, choice, mut out) }
+    else { acp_answer(ask, choice, mut out) }
+    out.emit(.RequestResolved { request_id: id.clone() })
+}
+
+fn LocalSession.finish(mut s: LocalSession, move how: t3.core.ProviderEventKind, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    let status = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
+    if how is .TurnCompleted { s.read_prompt(mut out) }
+    if !s.taken && s.sent && !s.stopping { out.uncertain(prompt_id(t)) }
+    s.flush_text(status, mut out)
+    for k in s.open.keys() { if s.open.lookup(k) is .Some(item) { out.item(k, item.kind, status, item.title, item.data) } }
+    s.open.clear()
+    for k in s.answers.keys() { out.emit(.RequestResolved { request_id: k.clone() }) }
+    s.answers.clear()
+    s.calls.clear()
+    s.run = .None
+    s.stopping = false
+    s.blocks.clear()
+    out.emit(move how)
+}
+
+fn LocalSession.fail_local(mut s: LocalSession, reason: str, mut out: Out) {
+    if s.run.is_none() { return }
+    s.dead = true
+    if s.stopping { return s.finish(.TurnInterrupted, mut out) }
+    out.item("${s.id()}:error", "error", "failed", "", failure_data("provider_error", reason, .None, .None))
+    s.finish(.TurnFailed { message: reason.clone() }, mut out)
+}
+
+/// A missing or non-loadable session is only recoverable before offering
+/// this prompt. The orchestrator owns the history and the one retry.
+fn LocalSession.missing(mut s: LocalSession, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    if !s.sent && !s.stopping && !t.fork && t.resume_at.is_none() && !t.prompt.trim().starts_with("/") && t.resume is .Some(id) && !id.is_empty() {
+        s.dead = true
+        s.retry = true
+        return s.finish(.ResumeMissing { native_id: id.clone() }, mut out)
+    }
+    s.fail_local("This agent cannot reopen the saved session. Start a new conversation.", mut out)
+}
+
+fn LocalSession.failed_call(mut s: LocalSession, method: str, error: std.json.Value, mut out: Out) {
+    if method == "model/list" { return }
+    let name = driver_name(s.driver)
+    let msg = std.text.ascii_lower_str(t3.provider.js.text(error, "message"))
+    let reason = t3.provider.js.text(t3.provider.js.sub(error, "data"), "kind")
+    if (method == "session/load" || method == "session/resume") && (reason == "sessionNotFound" || reason == "notFound" || msg.contains("session not found") || msg.contains("unknown session") || msg.contains("no such session") || t3.provider.js.int(error, "code") == .Some(-32601)) {
+        return s.missing(mut out)
+    }
+    if cli_auth_error(error) && !s.acp.auth.is_empty() && (method == "session/new" || method == "session/load" || method == "session/resume") {
+        let auth = s.acp.auth.clone()
+        s.acp.auth = ""
+        return s.call("authenticate", "{\"methodId\":\"$auth\"}", mut out)
+    }
+    if cli_auth_error(error) { return s.fail_local("Sign in through the $name CLI on this machine, then rescan in Providers.", mut out) }
+    if method.contains("model") || method == "session/set_config_option" { return s.fail_local("$name rejected a session setting. Check the selected model and access mode.", mut out) }
+    s.fail_local("$name rejected $method. Check the CLI version, workspace and account settings.", mut out)
+}
+
+fn LocalSession.line(mut s: LocalSession, line: str, mut out: Out) {
+    if s.run.is_none() || s.dead { return }
+    let v = t3.provider.js.parse(line) ?? return
+    if s.driver == "pi" { return s.pi_line(v, mut out) }
+    let id = t3.provider.js.raw(v, "id", "")
+    let method = t3.provider.js.text(v, "method")
+    if !method.is_empty() {
+        let p = t3.provider.js.sub(v, "params")
+        if !id.is_empty() {
+            if s.driver != "muse" && method == "session/request_permission" { return s.acp_permission(id, p, mut out) }
+            out.send.push("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}")
+        } else if s.driver == "muse" { s.muse_event(method, p, mut out) }
+        else if method == "session/update" { s.acp_event(p, mut out) }
+        return
+    }
+    let call = s.calls.remove(id) ?? return
+    if t3.provider.js.has(v, "error") { return s.failed_call(call, t3.provider.js.sub(v, "error"), mut out) }
+    let result = t3.provider.js.sub(v, "result")
+    if s.driver == "muse" { s.muse_reply(call, result, mut out) } else { s.acp_reply(call, result, mut out) }
+}
+
+fn LocalSession.interrupt(mut s: LocalSession, mut out: Out) {
+    if s.stopping || s.run.is_none() { return }
+    s.stopping = true
+    if !s.sent { s.dead = true; return s.finish(.TurnInterrupted, mut out) }
+    if s.driver == "pi" { s.pi_call("abort", "", mut out) }
+    else if s.driver == "muse" { s.muse_call("turn/interrupt", ",\"turnId\":${t3.provider.js.q(s.turn_id)}", mut out) }
+    else { local_notify("session/cancel", "{\"sessionId\":${t3.provider.js.q(s.session)}}", mut out) }
+}

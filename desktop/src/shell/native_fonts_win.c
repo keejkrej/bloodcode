@@ -5,6 +5,57 @@
 #include <stdlib.h>
 #include <string.h>
 
+// The desktop build uses mingw-w64's C DirectWrite bindings. Native Windows unit
+// tests use the C++-only SDK header and have neither the renderer overlay nor app.rc.
+#ifdef __MINGW32__
+#include <dwrite_3.h>
+
+// Keep one private collection for the lifetime of the shared DirectWrite factory. The
+// loader copies the resource once. No temporary file or system font registration.
+static BOOL CALLBACK load_inter(INIT_ONCE *once, void *factory, void **context) {
+    (void)once;
+    HRSRC res = FindResourceW(NULL, MAKEINTRESOURCEW(101), RT_RCDATA);
+    if (!res) return FALSE;
+    const void *bytes = LockResource(LoadResource(NULL, res));
+    DWORD size = SizeofResource(NULL, res);
+    if (!bytes || !size) return FALSE;
+
+    static const GUID factory5 = {0x958db99a, 0xbe2a, 0x4f09, {0xaf,0x7d,0x65,0x18,0x98,0x03,0xd1,0xd3}};
+    IDWriteFactory5 *dw = NULL;
+    IDWriteInMemoryFontFileLoader *loader = NULL;
+    IDWriteFontFile *file = NULL;
+    IDWriteFontSetBuilder1 *builder = NULL;
+    IDWriteFontSet *set = NULL;
+    IDWriteFontCollection1 *fonts = NULL;
+    BOOL registered = FALSE;
+    if (FAILED(IDWriteFactory_QueryInterface((IDWriteFactory *)factory, &factory5, (void **)&dw))) return FALSE;
+    if (FAILED(IDWriteFactory5_CreateInMemoryFontFileLoader(dw, &loader))) goto done;
+    if (FAILED(IDWriteFactory5_RegisterFontFileLoader(dw, (IDWriteFontFileLoader *)loader))) goto done;
+    registered = TRUE;
+    if (FAILED(IDWriteInMemoryFontFileLoader_CreateInMemoryFontFileReference(loader, (IDWriteFactory *)dw, bytes, size, NULL, &file))) goto done;
+    if (FAILED(IDWriteFactory5_CreateFontSetBuilder(dw, &builder))) goto done;
+    if (FAILED(IDWriteFontSetBuilder1_AddFontFile(builder, file))) goto done;
+    if (FAILED(IDWriteFontSetBuilder1_CreateFontSet(builder, &set))) goto done;
+    if (FAILED(IDWriteFactory5_CreateFontCollectionFromFontSet(dw, set, &fonts))) goto done;
+    *context = fonts;
+done:
+    if (set) IDWriteFontSet_Release(set);
+    if (builder) IDWriteFontSetBuilder1_Release(builder);
+    if (file) IDWriteFontFile_Release(file);
+    if (!fonts && registered) IDWriteFactory5_UnregisterFontFileLoader(dw, (IDWriteFontFileLoader *)loader);
+    if (loader) IDWriteInMemoryFontFileLoader_Release(loader);
+    IDWriteFactory5_Release(dw);
+    return fonts != NULL;
+}
+
+// Borrowed by the Windows text host in tools/platforms/windows-fonts.h.
+IDWriteFontCollection *t3_shell_inter(IDWriteFactory3 *factory) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    void *fonts = NULL;
+    return InitOnceExecuteOnce(&once, load_inter, factory, &fonts) ? fonts : NULL;
+}
+#endif
+
 typedef struct Names { wchar_t (*at)[LF_FACESIZE]; size_t n, room; } Names;
 
 static int CALLBACK each(const LOGFONTW *font, const TEXTMETRICW *metric, DWORD kind, LPARAM to) {

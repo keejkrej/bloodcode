@@ -1,0 +1,166 @@
+namespace t3.provider
+
+priv fn local_turn(driver: str) -> t3.core.StartTurn {
+    t3.core.StartTurn { thread_id: "th", instance_id: driver.clone(), run_id: "r", model: "default", prompt: "only this", cwd: "/w", queued_message: "queued" }
+}
+
+priv fn local_sent(out: Out) -> std.json.Value { t3.provider.js.parse(out.send[out.send.len() - 1]) ?? .Null }
+
+priv fn acp_connect(mut s: LocalSession, t: t3.core.StartTurn, mut out: Out) {
+    s.start(t, [], mut out)
+    assert out.send.len() == 1 && out.send[0].contains("initialize")
+    s.line(r#"{"id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"mcpCapabilities":{"http":true},"promptCapabilities":{"image":true}}}}"#, mut out)
+}
+
+test "ACP agents load history without duplicating text and send a prompt only after setting the model" {
+    let s = LocalSession.new("opencode")
+    let t = local_turn("opencode")
+    t.resume = .Some("saved")
+    t.model = "other"
+    s.access = .Some(t3.tools.Access { url: "http://localhost:9000", token: "test-key" })
+    let out = Out.new()
+    acp_connect(mut s, t, mut out)
+    assert out.send[1].contains("session/load") && out.send[1].contains("Bearer test-key")
+    s.line(r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}}}"#, mut out)
+    assert out.events.is_empty()
+    s.line(r#"{"id":2,"result":{"models":{"currentModelId":"first","availableModels":[{"modelId":"other"}]}}}"#, mut out)
+    assert out.send.len() == 3 && out.send[2].contains("session/set_model") && out.send[2].contains("other")
+    assert s.models.len() == 1 && out.events[0] is .SessionStarted { native_id } && native_id == "saved"
+    s.line(r#"{"id":3,"result":{}}"#, mut out)
+    assert out.send[3].contains("session/prompt") && out.send[3].contains("only this")
+    s.line(r#"{"method":"session/update","params":{"sessionId":"ignored","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"foreign"}}}}"#, mut out)
+    s.line(r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thought"}}}}"#, mut out)
+    assert out.events.len() == 1
+    s.line(r#"{"method":"session/update","params":{"sessionId":"saved","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"answer"}}}}"#, mut out)
+    assert out.events[1] is .MessageRead { message_id } && message_id == "queued"
+    assert out.events[2] is .TextDelta { text, .. } && text == "answer"
+    s.line(r#"{"id":4,"result":{"stopReason":"end_turn"}}"#, mut out)
+    assert out.events.len() == 5 && out.events[3] is .Item { kind, status, .. } && kind == "assistant_message" && status == "completed"
+    assert out.events[4] is .TurnCompleted && s.run.is_none()
+    t.run_id = "next"
+    s.start(t, [], mut out)
+    assert out.send.len() == 5 && out.send[4].contains("session/prompt")
+    assert out.events[5] is .SessionStarted { .. }
+    s.interrupt(mut out)
+    assert out.send[5].contains("session/cancel")
+    s.line(r#"{"id":5,"result":{"stopReason":"cancelled"}}"#, mut out)
+    assert out.events[6] is .TurnInterrupted
+}
+
+test "ACP Kiro and fx apply supervised settings before a prompt" {
+    for driver in ["kiro", "fx"] {
+        let s = LocalSession.new(driver)
+        let t = local_turn(driver)
+        let out = Out.new()
+        acp_connect(mut s, t, mut out)
+        assert out.send[1].contains("session/new")
+        s.line(r#"{"id":2,"result":{"sessionId":"s","configOptions":[{"id":"mode","currentValue":"full-access"}]}}"#, mut out)
+        let params = t3.provider.js.sub(local_sent(out), "params")
+        assert t3.provider.js.text(params, "configId") == if driver == "kiro" { "autopilot" } else { "mode" }
+        assert t3.provider.js.text(params, "value") == if driver == "kiro" { "off" } else { "ask" }
+        assert !s.sent
+        s.line(r#"{"id":3,"result":{}}"#, mut out)
+        assert s.sent && out.send[3].contains("session/prompt")
+    }
+}
+
+test "ACP permissions preserve request IDs and do not escalate a single approval" {
+    let s = LocalSession.new("cursor")
+    let out = Out.new()
+    acp_connect(mut s, local_turn("cursor"), mut out)
+    s.line(r#"{"id":2,"result":{"sessionId":"s"}}"#, mut out)
+    let request = r#"{"id":"p","method":"session/request_permission","params":{"sessionId":"s","toolCall":{"title":"List files","kind":"execute"},"options":[{"optionId":"forever","kind":"allow_always"},{"optionId":"one","kind":"allow_once"},{"optionId":"no","kind":"reject_once"}]}}"#
+    s.line(request, mut out)
+    assert out.send.len() == 3 && s.answers.len() == 1
+    let ids = s.answers.keys()
+    for id in ids { s.answer(id, "acceptForSession", mut out) }
+    assert out.send.len() == 4 && out.send[3].contains("\"optionId\":\"one\"") && out.send[3].contains("\"id\":\"p\"")
+    s.line(request, mut out)
+    for id in s.answers.keys() { s.answer(id, "decline", mut out) }
+    assert out.send[4].contains("\"optionId\":\"no\"")
+    s.line(r#"{"id":43,"method":"session/request_permission","params":{"sessionId":"other"}}"#, mut out)
+    assert out.send[5].contains("cancelled") && s.answers.is_empty()
+    s.line(r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","title":"List files","toolCallId":"tool","status":"in_progress"}}}"#, mut out)
+    s.line(r#"{"method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool","status":"completed","content":[{"type":"content","content":{"type":"text","text":"Makefile"}}]}}}"#, mut out)
+    assert out.events[out.events.len() - 1] is .Item { title, data, status, .. } && title == "List files" && data.contains("Makefile") && status == "completed"
+}
+
+test "ACP missing sessions retry before dispatch only and errors keep credentials private" {
+    let t = local_turn("antigravity")
+    t.resume = .Some("saved")
+    let s = LocalSession.new("antigravity")
+    let out = Out.new()
+    s.start(t, [], mut out)
+    s.line(r#"{"id":1,"result":{"protocolVersion":1}}"#, mut out)
+    assert out.send.len() == 1 && s.retry && out.events[0] is .ResumeMissing { .. }
+    let fresh = LocalSession.new("opencode")
+    let again = Out.new()
+    acp_connect(mut fresh, t, mut again)
+    fresh.line(r#"{"id":2,"result":{}}"#, mut again)
+    fresh.line(r#"{"id":3,"error":{"message":"Session not found bearer-SECRET"}}"#, mut again)
+    assert !fresh.retry && fresh.dead && again.events[again.events.len()-1] is .TurnFailed { message } && !message.contains("SECRET")
+}
+
+test "Pi RPC retains model provider and image data, streams once, and waits for agent_end" {
+    let s = LocalSession.new("pi")
+    let t = local_turn("pi")
+    t.model = "gateway/org/model"
+    t.images = ["/one.png"]
+    let out = Out.new()
+    s.start(t, [r#"{"type":"image","source":{"media_type":"image/png","data":"MTIz"}}"#], mut out)
+    assert out.send[0].contains("get_state")
+    s.line(r#"{"type":"response","id":"1","success":true,"data":{"sessionId":"s","sessionFile":"/tmp/s.jsonl","model":{"provider":"gateway","id":"old"}}}"#, mut out)
+    assert s.session == "/tmp/s.jsonl" && out.send[1].contains("set_model") && t3.provider.js.text(local_sent(out), "modelId") == "org/model"
+    s.line(r#"{"type":"response","id":"2","success":true}"#, mut out)
+    assert out.send[2].contains("image/png") && out.send[2].contains("MTIz")
+    s.line(r#"{"type":"response","id":"3","success":true}"#, mut out)
+    assert s.run.is_some() && s.taken
+    s.line(r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"hi"}}"#, mut out)
+    s.line(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}"#, mut out)
+    assert out.events.len() == 4 && out.events[3] is .Item { data, .. } && t3.provider.js.text(t3.provider.js.parse(data) ?? .Null, "text") == "hi"
+    s.line(r#"{"type":"agent_end","willRetry":true}"#, mut out)
+    assert s.run.is_some()
+    s.line(r#"{"type":"agent_end"}"#, mut out)
+    assert s.run.is_none() && out.events[4] is .TurnCompleted
+}
+
+test "Muse Code uses command and turn IDs and streams assistant text without replay or reasoning" {
+    let s = LocalSession.new("muse")
+    let t = local_turn("muse")
+    t.resume = .Some("saved")
+    let out = Out.new()
+    s.start(t, [], mut out)
+    s.line(r#"{"id":1,"result":{"schema":{"version":1}}}"#, mut out)
+    assert out.send[1].contains("initialized") && out.send[2].contains("model/list") && out.send[3].contains("session/resume")
+    let n = t3.provider.js.raw(local_sent(out), "id", "")
+    s.line("{\"id\":$n,\"result\":{\"session\":{\"sessionId\":\"saved\"}}}", mut out)
+    assert out.send[4].contains("session/setApprovalMode") && out.send[4].contains("promptUnmatched")
+    let mode = t3.provider.js.raw(local_sent(out), "id", "")
+    s.line("{\"id\":$mode,\"result\":{}}", mut out)
+    assert out.send[5].contains("turn/start") && out.send[5].contains("only this")
+    let start = t3.provider.js.raw(local_sent(out), "id", "")
+    s.line("{\"id\":$start,\"result\":{\"turnId\":\"turn\"}}", mut out)
+    s.line(r#"{"method":"item/started","params":{"sessionId":"saved","item":{"kind":"agentMessage","itemId":"i","turnId":"turn","status":"inProgress"}}}"#, mut out)
+    s.line(r#"{"method":"item/delta","params":{"sessionId":"saved","itemId":"reasoning","delta":"hidden"}}"#, mut out)
+    s.line(r#"{"method":"item/delta","params":{"sessionId":"saved","itemId":"i","delta":"answer"}}"#, mut out)
+    s.line(r#"{"method":"item/completed","params":{"sessionId":"saved","item":{"kind":"agentMessage","itemId":"i","text":"answer","status":"completed"}}}"#, mut out)
+    s.line(r#"{"method":"turn/completed","params":{"sessionId":"saved","turnId":"turn","terminal":"completed"}}"#, mut out)
+    assert out.events.len() == 5 && out.events[2] is .TextDelta { text, .. } && text == "answer"
+    assert out.events[4] is .TurnCompleted
+}
+
+test "local CLI models update only the enabled account that reported them" {
+    let k = Known { rescanned: Map.new() }
+    let old = Listed { id: "agent", enabled: true, text: r#"{"driver":"opencode","status":"ready","models":[{"slug":"manual","isCustom":true}]}"# }
+    k.list.push(old.clone())
+    k.learn_models("agent", "muse", [cli_model("wrong","Wrong",false)])
+    assert k.revision == 0
+    k.learn_models("agent", "opencode", [cli_model("fast","Fast",false)])
+    assert k.revision == 1 && k.list[0].text.contains("manual") && k.list[0].text.contains("fast")
+    k.checked([old.clone()])
+    assert k.list[0].text.contains("fast")
+    old.enabled = false
+    k.checked([old.clone()])
+    k.learn_models("agent", "opencode", [cli_model("stale","Stale",false)])
+    assert !k.list[0].text.contains("stale")
+}

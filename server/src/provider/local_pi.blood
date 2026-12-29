@@ -1,0 +1,102 @@
+/// Pi has a line-delimited RPC interface, with responses identified by the
+/// caller's id. A prompt response acknowledges receipt; agent_end settles it.
+namespace t3.provider
+
+fn LocalSession.pi_call(mut s: LocalSession, method: str, extra: str, mut out: Out) {
+    let n = s.next()
+    s.calls.insert(n.clone(), method.clone())
+    out.send.push("{\"id\":\"$n\",\"type\":\"$method\"$extra}")
+}
+
+fn LocalSession.pi_start(mut s: LocalSession, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    if !s.ready { return s.pi_call("get_state", "", mut out) }
+    if s.sent || s.stopping { return }
+    let target = chosen_model(t.model) ?? s.pi_default.clone()
+    if !target.is_empty() && target != s.model {
+        let slash = target.find("/") ?? 0
+        if slash == 0 || slash + 1 >= target.len() { return s.fail_local("Use a Pi model ID in the form provider/model.", mut out) }
+        let provider = t3.provider.js.q(target[0..slash])
+        let model = t3.provider.js.q(target[slash + 1..target.len()])
+        s.model = target.clone()
+        return s.pi_call("set_model", ",\"provider\":$provider,\"modelId\":$model", mut out)
+    }
+    s.pi_error = false
+    s.sent = true
+    let extra = ",\"message\":${t3.provider.js.q(t.prompt)}"
+    if !s.blocks.is_empty() { extra.push(",\"images\":${t3.provider.js.array(local_images(s.blocks))}") }
+    s.pi_call("prompt", extra, mut out)
+}
+
+fn LocalSession.pi_reply(mut s: LocalSession, v: std.json.Value, mut out: Out) {
+    let call = s.calls.remove(t3.provider.js.text(v, "id")) ?? return
+    if !t3.provider.js.flag(v, "success") { return s.failed_call(call, .Null, mut out) }
+    let data = t3.provider.js.sub(v, "data")
+    if call == "get_state" {
+        let native = t3.provider.js.text(data, "sessionFile")
+        let id = t3.provider.js.text(data, "sessionId")
+        if native.is_empty() && id.is_empty() { return s.fail_local("Pi did not report a session.", mut out) }
+        if s.run is .Some(t) && t.resume is .Some(old) && !old.is_empty() && old != native { return s.missing(mut out) }
+        let model = t3.provider.js.sub(data, "model")
+        let provider = t3.provider.js.text(model, "provider")
+        let name = t3.provider.js.text(model, "id")
+        if !provider.is_empty() && !name.is_empty() { s.pi_default = "$provider/$name" }
+        s.model = s.pi_default.clone()
+        s.opened(if native.is_empty() { "pi-memory:$id" } else { native }, mut out)
+        s.pi_start(mut out)
+    } else if call == "set_model" { s.pi_start(mut out) }
+    else if call == "prompt" { s.read_prompt(mut out) }
+}
+
+fn LocalSession.pi_line(mut s: LocalSession, v: std.json.Value, mut out: Out) {
+    let kind = t3.provider.js.text(v, "type")
+    if kind == "response" { return s.pi_reply(v, mut out) }
+    if kind == "extension_ui_request" {
+        let id = t3.provider.js.raw(v, "id", "")
+        if id.is_empty() { return }
+        let method = t3.provider.js.text(v, "method")
+        let ask = LocalAsk { rpc: id.clone(), extra: method.clone() }
+        if s.sent && !s.stopping && method == "confirm" {
+            let title = t3.provider.js.text(v, "title")
+            let msg = t3.provider.js.text(v, "message")
+            s.ask_user(ask, "$title\n$msg", "command", mut out)
+        } else if method == "confirm" || method == "select" || method == "input" || method == "editor" { pi_answer(ask, "cancel", mut out) }
+        return
+    }
+    if !s.sent { return }
+    match kind {
+        "agent_start" => s.read_prompt(mut out)
+        "message_update" => {
+            let event = t3.provider.js.sub(v, "assistantMessageEvent")
+            if t3.provider.js.text(event, "type") == "text_delta" { s.delta(t3.provider.js.text(event, "delta"), mut out) }
+        }
+        "message_end" => {
+            let message = t3.provider.js.sub(v, "message")
+            if t3.provider.js.text(message, "role") != "assistant" { return }
+            if s.message.is_empty() { s.delta(local_text(t3.provider.js.list(message, "content")), mut out) }
+            let reason = t3.provider.js.text(message, "stopReason")
+            if reason == "aborted" { s.stopping = true }
+            s.pi_error = reason == "error"
+            s.flush_text(if s.pi_error { "failed" } else if s.stopping { "interrupted" } else { "completed" }, mut out)
+        }
+        "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
+            let result = if kind == "tool_execution_update" { "partialResult" } else { "result" }
+            let status = if kind != "tool_execution_end" { "in_progress" } else if t3.provider.js.flag(v, "isError") { "failed" } else { "completed" }
+            let output = local_text(t3.provider.js.list(t3.provider.js.sub(v, result), "content"))
+            s.tool(t3.provider.js.text(v, "toolCallId"), t3.provider.js.text(v, "toolName"), status, "", output, mut out)
+        }
+        "agent_end" | "agent_settled" => {
+            if s.stopping || t3.provider.js.flag(v, "aborted") { return s.finish(.TurnInterrupted, mut out) }
+            if t3.provider.js.flag(v, "willRetry") { return }
+            if s.pi_error { return s.fail_local("Pi could not complete this turn. Check the model and sign-in in the Pi CLI.", mut out) }
+            s.finish(.TurnCompleted, mut out)
+        }
+        _ => {}
+    }
+}
+
+fn pi_answer(ask: LocalAsk, choice: str, mut out: Out) {
+    let ok = choice == "accept" || choice == "acceptForSession" || choice == "acceptAlways"
+    let extra = if ask.extra == "confirm" { "\"confirmed\":$ok" } else { "\"cancelled\":true" }
+    out.send.push("{\"type\":\"extension_ui_response\",\"id\":${ask.rpc},$extra}")
+}

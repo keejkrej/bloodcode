@@ -11,11 +11,11 @@
 #include <string.h>
 #include <sys/stat.h>
 
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+#include "native_wake.h"
 bool t3_shell_is_quiet(void);
 bool t3_preview_takes(NSEvent *e);
 
-enum { EV_HOTKEY = 11, EV_WAKE_PREVIEW = 7013, MAX_NEWS = 256, REFUSED = -9001, NOT_SHOWN = -9002, CRASHED = -9003 };
+enum { EV_WAKE_PREVIEW = 7013, MAX_NEWS = 256, REFUSED = -9001, NOT_SHOWN = -9002, CRASHED = -9003 };
 // How long after an agent's work a dialog waits for its answer, how long after its click a file
 // picker is taken for its own, and when either is given up.
 enum { HELPED_S = 60, PRESSED_S = 2, WAITING_S = 300, FILM_S = 600 };
@@ -34,7 +34,7 @@ static bool g_lent, g_waking;
 static void wake(void) {
     if (g_waking || !g_host) return;
     g_waking = true;
-    dispatch_async(dispatch_get_main_queue(), ^{ g_waking = false; blood_ui_post_event(g_host, EV_HOTKEY, 0, EV_WAKE_PREVIEW, 0); });
+    dispatch_async(dispatch_get_main_queue(), ^{ g_waking = false; t3_wake_loop(g_host, EV_WAKE_PREVIEW); });
 }
 
 static void tell(NSDictionary *what) {

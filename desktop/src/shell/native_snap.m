@@ -9,12 +9,12 @@
 #include <stdint.h>
 #include <string.h>
 
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+#include "native_wake.h"
 bool t3_shell_is_quiet(void);
 uint64_t t3_shell_host(void);
 void t3_shell_show_window(void);
 
-enum { WAKE = 11, WAKE_SNAP = 7015, MOST_NEWS = 32, WIDEST = 2560, HIGHEST = 1600, MOST_TEXT = 32000, MOST_ELEMENTS = 10000, DEEPEST = 60 };
+enum { WAKE_SNAP = 7015, MOST_NEWS = 32, WIDEST = 2560, HIGHEST = 1600, MOST_TEXT = 32000, MOST_ELEMENTS = 10000, DEEPEST = 60 };
 enum { SOUND = 1, CLICK = 2, FLASH = 4, FLY = 8, TEXT = 16, TEST = 32 };
 
 static NSMutableArray<NSData *> *g_told;
@@ -25,7 +25,7 @@ static void tell(NSDictionary *what) {
         if (!g_told) g_told = [NSMutableArray array];
         if (!json || g_told.count >= MOST_NEWS) return;
         [g_told addObject:json];
-        blood_ui_post_event(t3_shell_host(), WAKE, 0, WAKE_SNAP, 0);
+        t3_wake_loop(t3_shell_host(), WAKE_SNAP);
     });
 }
 

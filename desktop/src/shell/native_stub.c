@@ -25,4 +25,3 @@ void t3_shell_quit_mode(uint32_t mode) { (void)mode; }
 void t3_shell_show_window(void) {}
 int32_t t3_shell_test_window(uint32_t what) { (void)what; return 0; }
 void t3_shell_close_key(uint32_t ours) { (void)ours; }
-uint64_t t3_shell_font_names(uint8_t *out, uint64_t cap) { (void)out; (void)cap; return 0; }

@@ -12,11 +12,11 @@
 #include <stdint.h>
 #include <string.h>
 
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+#include "native_wake.h"
 bool t3_shell_is_quiet(void);
 uint64_t t3_shell_host(void);
 
-enum { EV_HOTKEY = 11, EV_WAKE_VOICE = 7014, MAX_NEWS = 256, LONGEST_S = 600, LAST_WORDS_S = 6 };
+enum { EV_WAKE_VOICE = 7014, MAX_NEWS = 256, LONGEST_S = 600, LAST_WORDS_S = 6 };
 
 static NSMutableArray<NSData *> *g_news;
 
@@ -25,7 +25,7 @@ static void tell(NSDictionary *what) {
     if (!g_news) g_news = [NSMutableArray array];
     if (!json || g_news.count >= MAX_NEWS) return;
     [g_news addObject:json];
-    blood_ui_post_event(t3_shell_host(), EV_HOTKEY, 0, EV_WAKE_VOICE, 0);
+    t3_wake_loop(t3_shell_host(), EV_WAKE_VOICE);
 }
 
 // Loudness of a buffer, of 100. Speech at a desk is between -50 and -10 dB.

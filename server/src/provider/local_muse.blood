@@ -1,0 +1,188 @@
+/// Muse Server Protocol. Request ids identify replies on the pipe. Command
+/// ids identify actions in a session, including its running turn.
+namespace t3.provider
+
+struct MuseState {
+    assistant: str = "", default_model: str = ""
+}
+
+fn LocalSession.muse_uuid(mut s: LocalSession, out: Out) -> str {
+    s.seq += 1
+    std.Uuid.v7_from(out.ms & 0xffffffffffff, out.seed & 0xfff, s.seq).text()
+}
+
+fn LocalSession.muse_call(mut s: LocalSession, method: str, extra: str, mut out: Out) {
+    let command = s.muse_uuid(out)
+    if method == "turn/start" { s.turn_id = command.clone() }
+    s.call(method, "{\"sessionId\":${t3.provider.js.q(s.session)},\"commandId\":\"$command\"$extra}", mut out)
+}
+
+fn LocalSession.muse_config(s: LocalSession, thread: str) -> str {
+    let servers = t3.provider.js.Obj.new()
+    if s.access is .Some(access) {
+        let header = t3.provider.js.q("Bearer ${access.token}")
+        servers.raw("t3-code", "{\"transport\":\"streamableHttp\",\"mode\":\"optional\",\"url\":${t3.provider.js.q(access.url)},\"headers\":{\"Authorization\":$header}}")
+    }
+    for server in s.servers {
+        let config = t3.provider.js.Obj.new()
+        config.text("mode", "optional")
+        if is_command(server) {
+            config.text("transport", "stdio")
+            config.text("command", t3.provider.js.text(server.transport, "command"))
+            config.raw("args", t3.provider.js.raw(server.transport, "args", "[]"))
+            config.raw("env", command_env(server, thread))
+        } else {
+            if t3.provider.js.has(server.transport, "oauth") { continue }
+            config.text("transport", "streamableHttp")
+            config.text("url", t3.provider.js.text(server.transport, "url"))
+            config.raw("headers", named_values(t3.provider.js.list(server.transport, "headers")))
+        }
+        servers.raw(server.name, config.done())
+    }
+    ",\"config\":{\"mcpServers\":${servers.done()}}"
+}
+
+fn LocalSession.muse_reply(mut s: LocalSession, call: str, result: std.json.Value, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    let mode = if s.full() { "allowAll" } else { "promptUnmatched" }
+    if call == "initialize" {
+        if t3.provider.js.int(t3.provider.js.sub(result, "schema"), "version") != .Some(1) { return s.fail_local("Unsupported Muse Code protocol. Check the installed CLI version.", mut out) }
+        local_notify("initialized", "{}", mut out)
+        s.call("model/list", "{}", mut out)
+        let profile = if s.full() { ":unrestricted" } else { ":ask-me" }
+        let extra = ",\"permissionProfile\":\"$profile\""
+        if t3.provider.js.texts(result, "grantedCapabilities").contains("sessionMcp") { extra.push(s.muse_config(t.thread_id)) }
+        if t.resume is .Some(native) && !native.is_empty() {
+            s.session = native.clone()
+            extra.push(",\"excludeItems\":true")
+            return s.muse_call("session/resume", extra, mut out)
+        }
+        s.session = s.muse_uuid(out)
+        extra.push(",\"workspaceRoot\":${t3.provider.js.q(t.cwd)},\"approvalMode\":\"$mode\",\"providerId\":\"meta\"")
+        if chosen_model(t.model) is .Some(id) { extra.push(",\"modelId\":${t3.provider.js.q(id)}") }
+        return s.muse_call("session/start", extra, mut out)
+    }
+    if call == "model/list" { s.models = muse_catalog(result); return }
+    if call == "session/start" || call == "session/resume" {
+        let session = t3.provider.js.sub(result, "session")
+        let native = t3.provider.js.text(session, "sessionId")
+        if native != s.session || t3.provider.js.text(t3.provider.js.sub(result, "history"), "noneReason") == "projectionUnavailable" {
+            return s.fail_local("Muse Code could not open the requested session.", mut out)
+        }
+        s.opened(native, mut out)
+        s.model = t3.provider.js.text(session, "modelId")
+        s.muse.default_model = s.model.clone()
+        if call == "session/resume" { return s.muse_call("session/setApprovalMode", ",\"mode\":\"$mode\"", mut out) }
+        return s.muse_prepare(mut out)
+    }
+    if call == "session/setModel" || call == "session/setApprovalMode" { return s.muse_prepare(mut out) }
+    if call == "turn/start" {
+        let native = t3.provider.js.text(result, "turnId")
+        if !native.is_empty() { s.turn_id = native }
+        s.read_prompt(mut out)
+    }
+}
+
+fn LocalSession.muse_prepare(mut s: LocalSession, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    if s.sent || s.stopping { return }
+    let target = chosen_model(t.model) ?? s.muse.default_model.clone()
+    if !target.is_empty() && target != s.model {
+        s.model = target.clone()
+        return s.muse_call("session/setModel", ",\"model\":{\"providerId\":\"meta\",\"modelId\":${t3.provider.js.q(target)}}", mut out)
+    }
+    let text = t3.provider.js.q(t.prompt)
+    let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":$text}"]
+    for block in s.blocks {
+        let source = t3.provider.js.sub(t3.provider.js.parse(block) ?? .Null, "source")
+        let image = t3.provider.js.Obj.new()
+        image.text("type", "image")
+        image.text("mediaType", t3.provider.js.text(source, "media_type"))
+        image.text("base64Data", t3.provider.js.text(source, "data"))
+        blocks.push(image.done())
+    }
+    s.muse.assistant = ""
+    s.sent = true
+    s.muse_call("turn/start", ",\"input\":${t3.provider.js.array(blocks)},\"displayText\":$text,\"workspaceRoots\":[${t3.provider.js.q(t.cwd)}],\"ifBusy\":\"queue\"", mut out)
+}
+
+fn LocalSession.muse_event(mut s: LocalSession, method: str, p: std.json.Value, mut out: Out) {
+    if !s.sent || t3.provider.js.text(p, "sessionId") != s.session { return }
+    let turn = t3.provider.js.text(p, "turnId")
+    if !turn.is_empty() && turn != s.turn_id { return }
+    if method == "turn/completed" {
+        let terminal = t3.provider.js.text(p, "terminal")
+        if s.stopping || terminal == "cancelled" { return s.finish(.TurnInterrupted, mut out) }
+        if terminal != "completed" { return s.fail_local("Muse Code could not complete this turn.", mut out) }
+        return s.finish(.TurnCompleted, mut out)
+    }
+    if method == "item/delta" {
+        if !s.muse.assistant.is_empty() && t3.provider.js.text(p, "itemId") == s.muse.assistant && (t3.provider.js.word(p, "field") ?? "text") == "text" {
+            s.delta(t3.provider.js.text(p, "delta"), mut out)
+        }
+        return
+    }
+    if method.starts_with("approval/") { return s.muse_approval(method, p, mut out) }
+    if method != "item/started" && method != "item/updated" && method != "item/completed" { return }
+    let item = t3.provider.js.sub(p, "item")
+    let id = t3.provider.js.word(item, "itemId") ?? return
+    if t3.provider.js.word(item, "turnId") is .Some(t) && t != s.turn_id { return }
+    let status = match t3.provider.js.text(item, "status") {
+        "failed" | "rejected" | "timedOut" => "failed"
+        "cancelled" => "interrupted"
+        "completed" => "completed"
+        _ => if method == "item/completed" { "completed" } else { "in_progress" }
+    }
+    match t3.provider.js.text(item, "kind") {
+        "agentMessage" => {
+            if s.muse.assistant != id {
+                s.flush_text("completed", mut out)
+                s.muse.assistant = id.clone()
+            }
+            let text = t3.provider.js.text(item, "text")
+            if text.starts_with(s.text) && text.len() > s.text.len() {
+                let part = text[s.text.len()..text.len()].clone()
+                s.delta(part, mut out)
+            }
+            if status != "in_progress" { s.flush_text(status, mut out); s.muse.assistant = "" }
+        }
+        "toolCall" | "userShell" | "webSearch" | "subagent" | "workflow" => {
+            let name = t3.provider.js.word(item, "tool") ?? t3.provider.js.word(item, "label") ?? t3.provider.js.text(item, "kind")
+            s.tool(id, name, status, t3.provider.js.text(item, "commandText"), t3.provider.js.text(item, "visibleOutput"), mut out)
+        }
+        _ => {}
+    }
+}
+
+fn LocalSession.muse_approval(mut s: LocalSession, method: str, p: std.json.Value, mut out: Out) {
+    let id = t3.provider.js.word(p, "approvalId") ?? return
+    for key in s.answers.keys() {
+        if s.answers.lookup(key) is .Some(old) && old.rpc == id {
+            let _ = s.answers.remove(key)
+            out.emit(.RequestResolved { request_id: key.clone() })
+        }
+    }
+    if method != "approval/requested" && method != "approval/updated" { return }
+    let ask = LocalAsk { rpc: id, extra: t3.provider.js.raw(p, "currentRequirementId", "null") }
+    for option in t3.provider.js.list(p, "availableChoices") {
+        let choice = t3.provider.js.text(option, "choiceId")
+        match t3.provider.js.text(option, "decision") {
+            "approved" => if t3.provider.js.text(option, "scope") == "once" { ask.allow = choice }
+            "approvedForSession" => ask.session = choice
+            "denied" => ask.deny = choice
+            _ => {}
+        }
+    }
+    if s.full() && !ask.allow.is_empty() { return s.muse_answer(ask, "accept", mut out) }
+    let subject = t3.provider.js.sub(p, "subject")
+    let title = t3.provider.js.word(subject, "command") ?? t3.provider.js.word(subject, "path") ?? t3.provider.js.text(p, "toolName")
+    s.ask_user(ask, title, if t3.provider.js.has(subject, "path") { "file-change" } else { "command" }, mut out)
+}
+
+fn LocalSession.muse_answer(mut s: LocalSession, ask: LocalAsk, choice: str, mut out: Out) {
+    let action = if (choice == "acceptForSession" || choice == "acceptAlways") && !ask.session.is_empty() { ask.session.clone() }
+        else if choice == "accept" || choice == "acceptForSession" || choice == "acceptAlways" { ask.allow.clone() }
+        else { ask.deny.clone() }
+    if action.is_empty() { return s.interrupt(mut out) }
+    s.muse_call("approval/decide", ",\"approvalId\":${t3.provider.js.q(ask.rpc)},\"requirementId\":${ask.extra},\"choiceId\":${t3.provider.js.q(action)}", mut out)
+}
