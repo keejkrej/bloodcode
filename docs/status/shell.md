@@ -66,7 +66,7 @@ be opened without signing in. The account connects other machines and lists thos
 ## The window on Windows
 
 `native_win.c` puts a window procedure of its own in front of the toolkit's while the window is made
-(`t3_shell_claim` or `t3_shell_place` prepare that, so they come before the window). The window has the
+(`t3_shell_claim` and `t3_shell_frame` prepare that, so they come before the window). The window has the
 system's frame, shadow, snapping and animations but no title bar: the app's top bar moves it, and
 `chrome.blood` draws the three buttons at the right end from what `t3_shell_caption` tells. Their
 place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 shows its snap layouts there.
@@ -76,8 +76,12 @@ place answers `WM_NCHITTEST` as the system's own buttons would, so Windows 11 sh
   full screen. Ctrl+Q follows the quit setting, also from a page of the browser panel; the X and Alt+F4 end the
   app at once, as in the original.
 - `strip_controls` in `host.blood` lists what can be pressed in the title bar's strip. The rest of it moves the window.
-- A place counts in points of its screen, so `desktop-settings.json` keeps that screen's scale beside it
-  (`scalePercent`). `native_win_place.h` finds the screen again; `native_win_place_check.c` tries it with several.
+- A place counts in points of its screen. `desktop-settings.json` keeps the frame origin, client size,
+  screen scale (`scalePercent`) and a separate maximized flag. `native_win_place.h` finds the screen and
+  fits the restored frame inside its work area. `native_win_place_check.c` tries several screen layouts.
+- Interface zoom changes how much fits inside the window. Windows enforces the minimum size in screen
+  points. `t3_shell_zooming` keeps the frame in place and sends the toolkit the current client size
+  at the new zoom. The Windows startup test checks that the rendered view fits the client area.
 - One app runs per Bloodcode home. A second start hands its `bloodcode://` link over (`t3_shell_claim`), shows the
   window and ends. Beside a link every other argument is ignored, also by the C
   side's own look at the command line, because a web page may have written it.

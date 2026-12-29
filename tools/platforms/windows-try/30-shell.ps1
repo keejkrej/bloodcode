@@ -102,6 +102,21 @@ Say 'nobody sees the self-test unless asked' ([bool]($told -match '^ok +the wind
 # ---- The real window with its server
 $env:BLOODCODE_HOME = "$Out\home\real"
 $env:USERPROFILE = (New-Item -ItemType Directory -Force -Path "$Out\user").FullName
+# The outside can fit even when the rendered close button and composer are off the right and bottom.
+$zoomHome = "$Out\home\zoom"
+$null = New-Item -ItemType Directory -Force -Path "$zoomHome\userdata", "$zoomHome\shots"
+foreach ($zoom in @(
+  @{ Level = 0.5; State = '{"mainWindowMaximized":true}'; Maximized = $true }
+  @{ Level = 2.5; State = '{"mainWindowBounds":{"x":40,"y":40,"width":400,"height":360},"mainWindowMaximized":false}'; Maximized = $false }
+)) {
+  [IO.File]::WriteAllText("$zoomHome\userdata\client-settings.json", (ConvertTo-Json @{ interfaceZoomLevel = $zoom.Level }))
+  [IO.File]::WriteAllText("$zoomHome\userdata\desktop-settings.json", $zoom.State)
+  $result = Invoke-App $exe @('--base-dir', $zoomHome, '--startup-test', "$zoomHome\shots", '--port', '48732') $Out
+  $result.Err | Write-Output
+  $saved = Get-Content -Raw -LiteralPath "$zoomHome\userdata\desktop-settings.json" | ConvertFrom-Json
+  Say "the view fits at zoom level $($zoom.Level)" ($result.ExitCode -eq 0 -and $result.Err -match 'ok +the zoomed view fits' -and $saved.mainWindowMaximized -eq $zoom.Maximized)
+}
+
 $themes = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
 function Set-Light([int]$Light) {
   if (-not (Test-Path $themes)) { New-Item -Path $themes -Force | Out-Null }
@@ -229,11 +244,17 @@ try {
 
   # Its place and size after a restart.
   $before = Get-Main $app
+  # The earlier drag can leave part of the window off a small display.
+  $work = [System.Windows.Forms.Screen]::FromHandle($h).WorkingArea
+  $before.X = [Math]::Max($work.Left, [Math]::Min($before.X, $work.Right - $before.W))
+  $before.Y = [Math]::Max($work.Top, [Math]::Min($before.Y, $work.Bottom - $before.H))
   $user32::ShowWindow($h, 5) | Out-Null
   [BloodcodeTry.Win]::SetForegroundWindow($h) | Out-Null
   Move-Mouse $h ((Get-Inside $h).W - 23) 26
   Send-Click
   Say 'a click on its X ends the app' ($app.WaitForExit(30000) -and $app.ExitCode -eq 0)
+  # Zoom changes the number of logical points in the view, never the saved window or the maximized frame.
+  [IO.File]::WriteAllText("$Out\home\real\userdata\client-settings.json", '{"interfaceZoomLevel":0.5}')
   $app = Start-Real '--port', '48731'
   $again = Wait-For 'window' { Get-Main $app } 60 $app
   Start-Sleep -Seconds 3
@@ -241,11 +262,15 @@ try {
   Say "it opens where it was: $($before.X), $($before.Y), $($before.W) x $($before.H), now $($again.X), $($again.Y), $($again.W) x $($again.H)" ([Math]::Abs($again.X - $before.X) -le 1 -and [Math]::Abs($again.Y - $before.Y) -le 1 -and [Math]::Abs($again.W - $before.W) -le 1 -and [Math]::Abs($again.H - $before.H) -le 1)
   $user32::ShowWindow($again.Handle, 3) | Out-Null
   Start-Sleep -Seconds 1
+  $maximized = Get-Inside $again.Handle
   Stop-App $app
   $app = Start-Real '--port', '48731'
   Wait-For 'window' { Get-Main $app } 60 $app | Out-Null
   Start-Sleep -Seconds 3
-  Say 'maximized, it opens maximized' $user32::IsZoomed((Get-Main $app).Handle)
+  $h = (Get-Main $app).Handle
+  Say 'maximized, it opens maximized' $user32::IsZoomed($h)
+  $opened = Get-Inside $h
+  Say 'startup zoom keeps the maximized client inside the work area' ($opened.W -eq $maximized.W -and $opened.H -eq $maximized.H)
   Stop-App $app
 
   # A link whose writer got options in beside it. The port is then the usual one too.

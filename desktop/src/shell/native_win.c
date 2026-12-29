@@ -69,14 +69,27 @@ static UINT dpi_of(HWND win) { UINT d = GetDpiForWindow(win); return d < 48 ? 96
 static float scale_of(HWND win) { return (float)dpi_of(win) / 96.0f; }
 // The same with the user's zoom, which the views do not know of.
 static float view_scale(void) { return scale_of(g_win) * (g_host ? blood_ui_ui_scale(g_host) : 1.0f); }
+
+// set_ui_scale tries to resize the HWND to keep the old logical viewport. That grows
+// the saved frame on each launch and even resizes maximized windows. Keep the frame,
+// then let the toolkit measure the same client pixels at the new scale. It suppresses
+// resize events inside set_ui_scale, so send WM_SIZE only after that call returns.
+static bool g_zooming;
+void t3_shell_zooming(uint32_t active) {
+    g_zooming = active != 0;
+    RECT r;
+    if (g_zooming || !g_win || IsIconic(g_win) || !GetClientRect(g_win, &r)) return;
+    SendMessageW(g_win, WM_SIZE, IsZoomed(g_win) ? SIZE_MAXIMIZED : SIZE_RESTORED, MAKELPARAM(r.right, r.bottom));
+}
+
 // The toolkit's full screen takes the frame's style away.
 static bool framed(HWND win) { return (GetWindowLongPtrW(win, GWL_STYLE) & WS_CAPTION) == WS_CAPTION; }
 static int edge_of(HWND win) { UINT d = dpi_of(win); return GetSystemMetricsForDpi(SM_CYSIZEFRAME, d) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, d); }
-// The height the toolkit counts for a title bar that is not there.
-static int phantom(HWND win) {
+// The toolkit counts all four edges. Our title bar replaces the top one.
+static RECT frame_edges(HWND win) {
     RECT r = { 0 };
     AdjustWindowRectExForDpi(&r, (DWORD)GetWindowLongPtrW(win, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(win, GWL_EXSTYLE), dpi_of(win));
-    return -r.top;
+    return r;
 }
 
 static struct { float height, x0[MAX_SPANS], x1[MAX_SPANS]; uint32_t n; } g_strip;
@@ -175,7 +188,7 @@ void t3_shell_show_window(void) {
 int32_t t3_shell_full_screen(void) { return !g_win ? 0 : !framed(g_win) || IsIconic(g_win) ? 1 : IsZoomed(g_win) ? 2 : 0; }
 
 // ---- Where it opens ----
-static struct { bool set, full; float x, y, w, h, scale; } g_want;
+static struct { bool set, full; float x, y, w, h, scale, min_w, min_h; } g_want;
 
 static float monitor_scale(HMONITOR on) {
     static HRESULT (WINAPI *ask)(HMONITOR, int, UINT *, UINT *);
@@ -207,13 +220,32 @@ float t3_shell_scale(void) { return g_win ? scale_of(g_win) : 0.0f; }
 // Windows counts from the top, so nothing has to be turned over.
 float t3_shell_screen_height(void) { return 0.0f; }
 
-void t3_shell_prepare(void);
-int32_t t3_shell_place(float x, float y, float w, float h, float scale, uint32_t full) {
-    t3_shell_prepare();
-    g_want.set = true;
-    g_want.full = full != 0;
-    g_want.x = x; g_want.y = y; g_want.w = w; g_want.h = h; g_want.scale = scale;
+// Save the actual client area. The view is rounded to logical points and may still
+// be handling a resize or zoom when the window's place is saved.
+int32_t t3_shell_window_bounds(float *out, uint64_t cap) {
+    RECT frame, client;
+    if (!g_win || cap < 5 || !GetWindowRect(g_win, &frame) || !GetClientRect(g_win, &client)) return 0;
+    if (client.right <= 0 || client.bottom <= 0) return 0;
+    float k = scale_of(g_win);
+    out[0] = frame.left / k;
+    out[1] = frame.top / k;
+    out[2] = client.right / k;
+    out[3] = client.bottom / k;
+    out[4] = k;
     return 1;
+}
+
+void t3_shell_prepare(void);
+void t3_shell_frame(float min_w, float min_h, uint32_t full) {
+    t3_shell_prepare();
+    g_want.min_w = min_w;
+    g_want.min_h = min_h;
+    g_want.full = full != 0;
+}
+
+void t3_shell_place(float x, float y, float w, float h, float scale) {
+    g_want.set = true;
+    g_want.x = x; g_want.y = y; g_want.w = w; g_want.h = h; g_want.scale = scale;
 }
 
 static void open_there(HWND win) {
@@ -229,12 +261,11 @@ static void open_there(HWND win) {
     GetClientRect(win, &in);
     float k = scale_of(win);
     LONG w = now.right - now.left, h = now.bottom - now.top;
-    if (g_want.set) { w += lroundf(g_want.w * k) - in.right; h += lroundf(g_want.h * k) - in.bottom; } else h -= phantom(win);
-    LONG room_w = mi.rcWork.right - mi.rcWork.left, room_h = mi.rcWork.bottom - mi.rcWork.top;
-    if (w > room_w) w = room_w;
-    if (h > room_h) h = room_h;
-    LONG x = known ? now.left : mi.rcWork.left + (room_w - w) / 2, y = known ? now.top : mi.rcWork.top + (room_h - h) / 2;
-    SetWindowPos(win, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    if (g_want.set) { w += lroundf(g_want.w * k) - in.right; h += lroundf(g_want.h * k) - in.bottom; }
+    else h += frame_edges(win).top;
+    struct t3_screen screen = { mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom, k };
+    struct t3_frame f = t3_fit_frame(&screen, now.left, now.top, w, h, known);
+    SetWindowPos(win, NULL, f.x, f.y, f.w, f.h, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 // ---- Light and dark ----
@@ -387,12 +418,23 @@ static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
     watch_alt(msg, wp, lp);
     if (t3_win_key(g_host, msg, wp, lp)) return 0;
     switch (msg) {
+        case WM_WINDOWPOSCHANGING:
+            if (g_zooming) {
+                ((WINDOWPOS *)lp)->flags |= SWP_NOSIZE | SWP_NOMOVE;
+                return 0;
+            }
+            break;
         case WM_NCCALCSIZE: return inner_size(win, wp, lp);
         case WM_NCHITTEST: return part_at(win, lp);
         case WM_GETMINMAXINFO: {
             LRESULT out = CallWindowProcW(g_next, win, msg, wp, lp);
             MINMAXINFO *m = (MINMAXINFO *)lp;
-            if (opened && framed(win) && m->ptMinTrackSize.y > phantom(win)) m->ptMinTrackSize.y -= phantom(win);
+            if (opened && framed(win)) {
+                RECT edges = frame_edges(win);
+                float k = scale_of(win);
+                m->ptMinTrackSize.x = lroundf(g_want.min_w * k) + edges.right - edges.left;
+                m->ptMinTrackSize.y = lroundf(g_want.min_h * k) + edges.bottom;
+            }
             return out;
         }
         case WM_SHOWWINDOW:
