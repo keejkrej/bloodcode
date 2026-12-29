@@ -5,7 +5,7 @@ namespace t3.provider
 /// Only the machine of the thread's driver is used; a pattern could not lend it out for changes.
 /// `instance` is the account it talks as: only that one can go on in its session.
 struct Machine {
-    instance: str, conversation: str, is_codex: bool, codex: Codex, claude: Claude
+    instance: str, conversation: str, is_codex: bool, codex: Codex, claude: Claude, local: LocalSession
     /// What the running process was given: as the settings said, the servers with their variables
     /// filled in, and what to tell about those that were left out.
     tools: t3.config.AgentTools = t3.config.AgentTools {}
@@ -15,7 +15,7 @@ struct Machine {
 
 /// What a process was started with. A turn that needs something else needs another process.
 @derive(Eq, Show)
-struct Launch { instance: str, program: str, args: Vec<str>, env: Vec<str>, cwd: str }
+struct Launch { instance: str, driver: str, full: bool, program: str, args: Vec<str>, env: Vec<str>, cwd: str }
 
 /// Handles shared by everything that runs provider processes.
 pub struct Host {
@@ -217,13 +217,18 @@ fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> n
     let .Some(i) = found else { return .Err("There is no provider instance named ${t.instance_id}.") }
     if (t.resume_at.is_some() || t.fork) && t.resume.is_none() { return .Err("There is no earlier conversation to go back in.") }
     if !i.enabled { return .Err("The provider instance ${i.id} is turned off in settings.") }
-    if i.driver != "codex" && i.driver != "claudeAgent" { return .Err("This server cannot run the ${i.driver} provider yet.") }
+    if !wire.known_agent(i.driver) { return .Err("This server cannot run the ${i.driver} provider yet.") }
     if i.refused() is .Some(reason) { return .Err(reason) }
     let .Some(program) = find_binary(i.binary, host.around.path) else { return .Err("Could not find `${i.binary}`. Install it or set its path in settings.") }
     if !((try std.sys.Fs.exists(t.cwd)).ok() ?? false) { return .Err("The working directory ${t.cwd} does not exist.") }
     let args: Vec<str> = []
     let sent = is_from_link(t)
-    if i.driver == "codex" {
+    let full = wire.optional_agent(i.driver) && t.runtime_mode == "full-access" && t.interaction_mode != "plan"
+    if wire.optional_agent(i.driver) {
+        if sent { return .Err("This agent cannot disable project startup commands for a folder received from a linked machine. Use a provider with restricted folder support.") }
+        if t.resume_at.is_some() || t.fork { return .Err("This agent does not support native rewind or fork.") }
+        args = local_args(i, full)
+    } else if i.driver == "codex" {
         args = ["app-server", "-c", "thread_unload_delay_secs=0"]
         for a in i.launch_args { args.push(a.clone()) }
         if sent {
@@ -242,7 +247,8 @@ fn plan_launch(host: Host, t: t3.core.StartTurn) -> Result<(str, Launch), str> n
         }
     }
     let env = instance_env(i, host.around, host.home)
-    .Ok((i.driver, Launch { instance: i.id.clone(), program, args, env, cwd: t.cwd.clone() }))
+    if i.driver == "opencode" && !full { opencode_supervised(mut env) }
+    .Ok((i.driver, Launch { instance: i.id.clone(), driver: i.driver.clone(), full, program, args, env, cwd: t.cwd.clone() }))
 }
 
 /// One thread's worker: a chain of processes serving one conversation.
@@ -278,7 +284,7 @@ fn work(host: Host, thread: str) needs { t3.platform.WinSys, authcrypto.Native, 
             .Err(why) => refuse(host, turn, why)
             .Ok((driver, launch)) => {
                 let m = match std.mem.replace(mut machine, .None) {
-                    .Some(old) => if old.instance == turn.instance_id && old.is_codex == (driver == "codex") && old.holds(turn) { old } else { new_machine(driver, thread, turn) }
+                    .Some(old) => if old.instance == turn.instance_id && old.is_codex == (driver == "codex") && old.local.driver == "" && wire.default_agent(driver) && old.holds(turn) { old } else { new_machine(driver, thread, turn) }
                     .None => new_machine(driver, thread, turn)
                 }
                 host.boxes.with_mutex({ mut b => b.using.insert(thread.clone(), launch.instance.clone()) })
@@ -329,33 +335,34 @@ fn cancel(host: Host, t: t3.core.StartTurn) {
 fn new_machine(driver: str, thread: str, turn: t3.core.StartTurn) -> Machine {
     // The session of a fork's source is another thread's.
     let own: Option<str> = if turn.fork { .None } else { turn.resume.clone() }
-    Machine { instance: turn.instance_id.clone(), conversation: turn.conversation.clone(), is_codex: driver == "codex", codex: Codex.new(thread, own), claude: Claude.new(own) }
+    Machine { instance: turn.instance_id.clone(), conversation: turn.conversation.clone(), is_codex: driver == "codex", codex: Codex.new(thread, own), claude: Claude.new(own), local: LocalSession.new(driver) }
 }
 
 /// Whether the turn belongs to the conversation this has. One without a name goes on with any.
 fn Machine.holds(m: Machine, turn: t3.core.StartTurn) -> bool { m.conversation.is_empty() || turn.conversation.is_empty() || m.conversation == turn.conversation }
 
-fn m_busy(m: Machine) -> bool { if m.is_codex { m.codex.busy() } else { m.claude.busy() } }
+fn m_busy(m: Machine) -> bool { if m.local.driver != "" { m.local.run.is_some() } else if m.is_codex { m.codex.busy() } else { m.claude.busy() } }
 /// Whether the provider has work that ends with its process, although no run is active.
-fn m_has_work(m: Machine, ms: u64) -> bool { if m.is_codex { m.codex.has_work() } else { m.claude.has_work(ms) } }
+fn m_has_work(m: Machine, ms: u64) -> bool { if m.local.driver != "" { false } else if m.is_codex { m.codex.has_work() } else { m.claude.has_work(ms) } }
 /// Whether another process can go on with the conversation.
-fn m_resumable(m: Machine) -> bool { if m.is_codex { m.codex.is_known() } else { m.claude.is_known() } }
-fn m_run(m: Machine) -> str { if m.is_codex { m.codex.run_id() } else { m.claude.run_id() } }
-fn m_stopping(m: Machine) -> bool { if m.is_codex { m.codex.is_stopping() } else { m.claude.is_stopping() } }
-fn m_overdue(m: Machine, ms: u64) -> Option<str> { if m.is_codex { m.codex.overdue(ms) } else { m.claude.overdue(ms) } }
-fn m_interrupt(mut m: Machine, mut out: Out) { if m.is_codex { m.codex.interrupt(mut out) } else { m.claude.interrupt(mut out) } }
-fn m_exited(mut m: Machine, why: str, mut out: Out) { if m.is_codex { m.codex.exited(why, mut out) } else { m.claude.exited(why, mut out) } }
+fn m_resumable(m: Machine) -> bool { if m.local.driver != "" { m.local.ready } else if m.is_codex { m.codex.is_known() } else { m.claude.is_known() } }
+fn m_run(m: Machine) -> str { if m.local.driver != "" { m.local.id() } else if m.is_codex { m.codex.run_id() } else { m.claude.run_id() } }
+fn m_stopping(m: Machine) -> bool { if m.local.driver != "" { m.local.stopping } else if m.is_codex { m.codex.is_stopping() } else { m.claude.is_stopping() } }
+fn m_overdue(m: Machine, ms: u64) -> Option<str> { if m.local.driver != "" { if !m.local.sent && m_busy(m) && ms > m.local.started_ms + 120000 { .Some("The agent timed out while opening the session.") } else { .None } } else if m.is_codex { m.codex.overdue(ms) } else { m.claude.overdue(ms) } }
+fn m_interrupt(mut m: Machine, mut out: Out) { if m.local.driver != "" { m.local.interrupt(mut out) } else if m.is_codex { m.codex.interrupt(mut out) } else { m.claude.interrupt(mut out) } }
+fn m_exited(mut m: Machine, why: str, mut out: Out) { if m.local.driver != "" { m.local.fail_local(why, mut out) } else if m.is_codex { m.codex.exited(why, mut out) } else { m.claude.exited(why, mut out) } }
 /// The process ends because nothing needs it any more; what still runs in it ends too.
-fn m_left(mut m: Machine, mut out: Out) { if !m.is_codex { m.claude.left("interrupted", mut out) } }
-fn m_respond(mut m: Machine, id: str, raw: str, mut out: Out) { if m.is_codex { m.codex.respond(id, raw, mut out) } else { m.claude.respond(id, raw, mut out) } }
-fn m_rename(mut m: Machine, title: str, mut out: Out) { if m.is_codex { m.codex.rename(title, mut out) } else { m.claude.rename(title, mut out) } }
-fn m_line(mut m: Machine, line: str, mut out: Out) { if m.is_codex { m.codex.line(line, mut out) } else { m.claude.line(line, mut out) } }
+fn m_left(mut m: Machine, mut out: Out) { if !m.is_codex && m.local.driver == "" { m.claude.left("interrupted", mut out) } }
+fn m_respond(mut m: Machine, id: str, raw: str, mut out: Out) { if m.local.driver != "" { m.local.answer(id, raw, mut out) } else if m.is_codex { m.codex.respond(id, raw, mut out) } else { m.claude.respond(id, raw, mut out) } }
+fn m_rename(mut m: Machine, title: str, mut out: Out) { if m.is_codex { m.codex.rename(title, mut out) } else if m.local.driver == "" { m.claude.rename(title, mut out) } }
+fn m_line(mut m: Machine, line: str, mut out: Out) { if m.local.driver != "" { m.local.line(line, mut out) } else if m.is_codex { m.codex.line(line, mut out) } else { m.claude.line(line, mut out) } }
 
 fn m_start(host: Host, mut m: Machine, turn: t3.core.StartTurn, mut out: Out) needs { std.sys.Fs } {
     if !turn.conversation.is_empty() { m.conversation = turn.conversation.clone() }
     if turn.folder == .Trusted { t3.vcs.trust_sent(turn.cwd) }
     // A conversation that goes on was told already.
     if (turn.resume.is_none() || turn.fork) && !m_busy(m) && is_from_link(turn) { claude_notice(mut out, "sent-folder:${turn.run_id}", SENT_NOTICE) }
+    if m.local.driver != "" { return m.local.start(turn, image_blocks(turn.images), mut out) }
     if !m.is_codex { m.claude.skills = named_skills(host, turn) }
     if m.is_codex { m.codex.start(turn.clone(), mut out) } else { m.claude.start(turn.clone(), image_blocks(turn.images), mut out) }
 }
@@ -393,16 +400,18 @@ fn image_blocks(paths: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
 
 /// Gives the process about to start T3 Code's own tools, under a credential that is only its own.
 fn m_equip(host: Host, thread: str, project: str, instance: str, mut m: Machine) needs { authcrypto.Native, std.sys.Clock, std.sys.Random, std.sys.Fs } {
+    if m.local.driver == "pi" { return }
     let .Some(box) = host.tools else { return }
     let browser = box.lends_browser(host.home, project)
     let access = box.issue(thread, instance, browser, std.sys.Clock.wall().ns / 1_000_000)
-    if m.is_codex { m.codex.access = access } else { m.claude.access = access }
+    if m.local.driver != "" { m.local.access = access } else if m.is_codex { m.codex.access = access } else { m.claude.access = access }
 }
 
 /// The process is gone, and so is what its credential could do.
 fn m_unequip(host: Host, thread: str, mut m: Machine) {
     m.codex.access = .None
     m.claude.access = .None
+    m.local.access = .None
     if host.tools is .Some(box) { box.revoke(thread) }
     host.servers.left(thread)
 }
@@ -435,7 +444,8 @@ fn m_serve(host: Host, turn: t3.core.StartTurn, mut m: Machine) needs { std.sys.
         else if host.servers.is_stalled(stall_key(turn.instance_id, server), now) { m.left_out.push((s.name.clone(), .Slow)) }
         else { m.given.push(server) }
     }
-    if m.is_codex {
+    if m.local.driver != "" { m.local.servers = m.given.clone() }
+    else if m.is_codex {
         m.codex.http_only = is_from_link(turn)
         m.codex.servers = m.given.map({ s => (s.name.clone(), codex_server(s, turn.thread_id)) })
         m.codex.skills_off = m.tools.skills_off.clone()
@@ -481,12 +491,26 @@ fn tell_servers(host: Host, thread: str, project: str, run: str, mut m: Machine,
 /// Runs one process from its first turn until it ends, idles out or no longer fits the next turn.
 fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core.StartTurn, mut queue: Vec<t3.core.StartTurn>) needs { t3.platform.WinSys, authcrypto.Native, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random } {
     let args = launch.args.clone()
-    if m.is_codex { m.codex.launched() } else {
+    if m.local.driver != "" {
+        // The native path belongs to this process only. Including it in the
+        // reusable launch plan would restart Pi after the first prompt.
+        if m.local.driver == "pi" && first.resume is .Some(path) && !path.is_empty() {
+            if path.starts_with("pi-memory:") || path.starts_with("-") || !((try std.sys.Fs.exists(path)).ok() ?? false) {
+                let out = Out.new()
+                m.local.run = .Some(first.clone())
+                m.local.missing(mut out)
+                deliver(host, thread, first.run_id, mut out)
+                return
+            }
+            args.push("--session")
+            args.push(path.clone())
+        }
+    } else if m.is_codex { m.codex.launched() } else {
         for a in m.claude.resume_args(first) { args.push(a.clone()) }
         m.claude.launched()
     }
     m_serve(host, first, mut m)
-    if !m.is_codex { switch_off_for_claude(mut args, m.tools) }
+    if !m.is_codex && m.local.driver == "" { switch_off_for_claude(mut args, m.tools) }
     m_equip(host, thread, first.project_id, launch.instance, mut m)
     // Under this name only the tools of the credential just made are meant.
     if m.claude.access.is_some() { args.push("--allowedTools"); args.push(t3.tools.claude_allowed(first.runtime_mode)) }
@@ -513,7 +537,7 @@ fn run_process(host: Host, thread: str, mut m: Machine, launch: Launch, first: t
             guard_drop(host.guard, pid)
             m_unequip(host, thread, mut m)
             // The same run comes again in a new process, so this end is nobody's.
-            if m.codex.unforked || m.claude.unforked { return }
+            if m.codex.retry_start || m.claude.unforked || m.local.retry { return }
             let code: i64 = match ended {
                 .Some(.Code { code }) => code.to_i64()
                 .Some(.Signal { number }) => 128 + number.to_i64()
@@ -582,6 +606,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             deliver(host, thread, run, mut out)
             return run
         }
+        if m.local.dead { deliver(host, thread, run, mut out); return run }
         if m.is_codex { if m.codex.unusable() { return run } } else if m.claude.unusable() { return run }
         if m.claude.abandoned {
             m_left(mut m, mut out)
@@ -639,7 +664,7 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
             if n > 0 {
                 // Only Claude's resume diagnostics affect what the next turn can do. Never put
                 // the stream itself in an event. It can contain an entire MCP configuration.
-                if !m.is_codex { said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096) }
+                if !m.is_codex && m.local.driver == "" { said = last_bytes("$said${std.text.from_utf8_lossy(errors.view_of())}", 4096) }
                 errors.clear()
             }
         }
@@ -657,13 +682,17 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         }
         drop_front(mut inbox, at)
         scanned = inbox.len()
-        if m.is_codex { m.codex.tick(mut out) } else {
+        if m.is_codex { m.codex.tick(mut out) } else if m.local.driver == "" {
             m.claude.tick(mut out)
             if m.claude.tails.len() > 0 { read_tails(mut m.claude.tails, root, false, mut out) }
         }
         if m.is_codex && !looked && m.codex.is_ready() {
             looked = true
             program = watch_program(child.pid())
+        }
+        if !m.local.models.is_empty() {
+            let models = std.mem.replace(mut m.local.models, [])
+            if host.scans is .Some(s) { let _ = s.send(Scan { instance: first.instance_id.clone(), cwd: launch.cwd.clone(), models, driver: launch.driver.clone() }) }
         }
         if out.opened && !greeted {
             greeted = true
@@ -677,7 +706,8 @@ fn drive(host: Host, thread: str, mut m: Machine, launch: Launch, first: t3.core
         deliver(host, thread, run, mut out)
         // 4. When to give up on it.
         let why = ""
-        if !open { why = exit_reason(m.is_codex, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
+        if !open && m.local.driver != "" { why = "${driver_name(m.local.driver)} stopped before finishing. Check CLI sign-in and the launch settings." }
+        else if !open { why = exit_reason(m.is_codex, said) } else if inbox.len() > LINE_LIMIT { why = "The provider sent a line that is too long." } else if m_overdue(m, out.ms) is .Some(w) { why = w }
         if m_stopping(m) {
             if stop_since == 0 { stop_since = out.ms }
             if out.ms > stop_since + host.interrupt_limit_ms { why = "The provider did not stop in time." }
@@ -731,7 +761,7 @@ fn drop_front(mut b: std.bytes.Bytes, n: u64) {
 /// Codex takes the directory with each turn.
 fn fits(host: Host, launch: Launch, t: t3.core.StartTurn) -> bool needs { t3.platform.WinSys, std.sys.Fs } {
     if plan_launch(host, t) is .Ok((driver, l)) {
-        l.instance == launch.instance && l.program == launch.program && l.args == launch.args && l.env == launch.env && (driver == "codex" || l.cwd == launch.cwd)
+        l.driver == launch.driver && l.full == launch.full && l.instance == launch.instance && l.program == launch.program && l.args == launch.args && l.env == launch.env && (driver == "codex" || l.cwd == launch.cwd)
     } else { false }
 }
 

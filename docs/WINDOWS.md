@@ -352,10 +352,23 @@ Each of the first two is refused with a message.
   welcome page too.
 - `desktop/windows/app.rc` holds the icon, the version and the manifest (scaling per monitor, UTF-8, long paths, common
   controls 6). It takes the place of the resource that Blood makes, so there is only one manifest.
+- The same resource embeds Inter Variable and its SIL Open Font License. DirectWrite loads the font privately from
+  memory. The checked overlay in `tools/platforms/windows-fonts.h` binds regular, medium, semibold and bold together
+  so that layout and drawing use the same family. The system fonts stay available for missing characters.
 - `native_console_win.c` lets the windowed program write to the console it was started from, for `--headless-render`,
   `--states` and the checks. The app itself takes no part in that console, so that Ctrl+C there or closing it does not end it.
 - A notification's link ends in `?app=` and the name of the app that showed it, which comes from its Bloodcode home. A
   click starts a new process without that app's options; it hands the link to the window with that name.
+
+In **Settings → Appearance → Typography**, Interface font defaults to Inter at a 16 px root size. A named
+`fontFamilySans` selects an installed family. Clear it to restore Inter. The separate Interface zoom setting
+uses Chromium zoom levels. In `client-settings.json`, `"interfaceZoomLevel": 0` means 100% and
+`"interfaceZoomLevel": 0.5` means 109.5%. The window limits the combined font-size and zoom scale to 75–160%.
+Windows display scaling still applies on each monitor.
+
+In **Settings → Labs**, enable **Boring sidebar (group by project)** to keep running threads under their
+project. **Two-line folder rows** then shows thread details below the title. Dragging the sidebar divider
+saves its width in `bloodcode-shell.json` as `sidebarWidth`, in logical pixels before zoom and display scaling.
 
 A branch `try/NAME` runs it on Windows, see [Trying the Windows app from a Mac](DISTRIBUTION.md#trying-the-windows-app-from-a-mac).
 

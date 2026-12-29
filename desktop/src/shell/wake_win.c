@@ -5,14 +5,14 @@
 #include <windows.h>
 #include <stdint.h>
 
-uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+#include "native_wake.h"
 
-enum { EV_HOTKEY = 11, EV_WAKE_NEWS = 7015 };
+enum { EV_WAKE_NEWS = 7015 };
 static struct { SOCKET fd; WSAEVENT event; HANDLE wait; uint64_t host; } g_wake = { .fd = INVALID_SOCKET };
 
 static void CALLBACK news(void *arg, BOOLEAN timed_out) {
     (void)arg; (void)timed_out;
-    blood_ui_post_event(g_wake.host, EV_HOTKEY, 0, EV_WAKE_NEWS, 0);
+    t3_wake_loop(g_wake.host, EV_WAKE_NEWS);
 }
 
 void t3_shell_wake_unwatch(void) {

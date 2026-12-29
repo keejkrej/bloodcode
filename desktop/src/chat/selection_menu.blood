@@ -1,0 +1,189 @@
+/// Selection actions belong to one visible reply, not to the composer or its menus.
+namespace t3desktop.chat
+
+priv struct ReplyActions {
+    quote: ReplySelection
+    row: u64
+    hash: u64
+    from: u64
+    to: u64
+    top: f32
+    bottom: f32
+    left: f32
+    long: bool
+}
+
+/// A selection can stop at byte zero of a control or the next row. Only text actually
+/// covered counts. Retain the original offsets inside a reply, including soft-wrap spaces.
+priv fn Timeline.reply_limits(t: Timeline) -> Option<(Spot, Spot)> {
+    let .Some((a, b)) = t.selection() else { return .None }
+    if a.row == b.row {
+        let .Some(l) = t.laid.get_view(a.row) else { return .None }
+        if a.mark == b.mark || (l.page.reply_byte(a) is .Some(_) && l.page.reply_byte(b) is .Some(_)) { return .Some((a, b)) }
+    }
+    let first: Option<Spot> = .None
+    let last = b
+    for i in a.index..b.index + 1 {
+        let row = t.rows[i].key
+        let .Some(l) = t.laid.get_view(row) else { return .None }
+        let lo = if i == a.index { a.mark } else { 0 }
+        let hi = if i == b.index { min_u64(l.page.body_len(), b.mark + 1) } else { l.page.body_len() }
+        for k in lo..hi {
+            let .Text { start, end, x, w, .. } = l.page.marks[k] else { continue }
+            let from = if i == a.index && k == a.mark { a.byte } else { 0 }
+            let to = if i == b.index && k == b.mark { b.byte } else { end - start }
+            if from >= to { continue }
+            if first is .Some(prev) && prev.row != row { return .None }
+            if first is .None { first = .Some(Spot { row, index: i, mark: k, byte: from, x }) }
+            last = Spot { row, index: i, mark: k, byte: to, x: x + w }
+        }
+    }
+    let .Some(start) = first else { return .None }
+    .Some((start, last))
+}
+
+fn Timeline.capture(t: Timeline, d: t3desktop.model.Data) -> Option<ReplyActions> {
+    if d.open_thread != .Some(t.thread.clone()) { return .None }
+    let (a, b) = t.reply_limits() ?? return .None
+    let row = t.rows[a.index]
+    if !(row.kind is .Message) || row.first >= d.entries.len() { return .None }
+    let e = d.entries[row.first]
+    let left = match e.body {
+        .Assistant { .. } => LEAD
+        .Plan { .. } => 20.0f32
+        _ => return .None
+    }
+    let .Some(l) = t.laid.get_view(row.key) else { return .None }
+    let from = l.page.reply_byte(a) ?? return .None
+    let to = l.page.reply_byte(b) ?? return .None
+    let id = if e.message_id == "" { e.id.clone() } else { e.message_id.clone() }
+    let quote = capture_reply(id, l.page.reply_text(), from, to) ?? return .None
+    let .Text { y: first, h, .. } = l.page.marks[a.mark] else { return .None }
+    let .Text { y: last, h: last_h, .. } = l.page.marks[b.mark] else { return .None }
+    let long = wire.words.utf16_len(quote.text) > 8_000
+    .Some(ReplyActions { quote, row: a.row, hash: l.hash, from, to, left, top: min_f(first, last), bottom: max_f(first + h, last + last_h), long })
+}
+
+/// Horizontal code scrolling rebuilds the visible syntax runs without changing the source.
+/// Restore the highlighted range by its source bytes and hide the actions while it is clipped.
+fn Timeline.pan_reply(mut t: Timeline, key: u64, index: u64, mut m: Meter) needs { ui.WindowHost } {
+    let .Some(bar) = t.reply else { return }
+    if bar.row != key { return }
+    let .Some(l) = t.laid.get_view(key) else { return }
+    let span = l.page.reply_span(key, index, bar.from, bar.to, mut m)
+    if span is .Some((a, b, _)) {
+        t.sel_a = .Some(a)
+        t.sel_b = .Some(b)
+    } else {
+        t.sel_a = .None
+        t.sel_b = .None
+    }
+    t.release = .None
+}
+
+fn Timeline.reply_origin(t: Timeline) -> Option<f32> {
+    if t.sel_a is .None { return .None }
+    let .Some(bar) = t.reply else { return .None }
+    let i = t.row_of(bar.row) ?? return .None
+    let .Some(l) = t.laid.get_view(bar.row) else { return .None }
+    if l.hash != bar.hash { return .None }
+    let y = (t.tops[i] - t.offset).to_f32() + t.rows[i].gap
+    if y + bar.bottom <= 0.0 || y + bar.top >= t.h { return .None }
+    .Some(y)
+}
+
+/// A configured chat.citeSelection shortcut goes only to a visible, enabled Cite button.
+pub fn can_cite(s: State) -> bool {
+    if s.env.touch || s.env.read_only || !(s.dock.pop is .None) || s.dropping { return false }
+    if s.timeline.reply is .Some(bar) && !bar.long { return s.timeline.reply_origin() is .Some(_) }
+    false
+}
+
+fn selection_id(chat: ui.Id) -> ui.Id { chat.child("selection at").child("selection") }
+
+/// Keep the selection while focus moves to an action, including a wrapped second row.
+/// A click or Tab elsewhere in the window closes it without consuming that interaction.
+pub fn dismiss_selection_outside(mut s: State, chat: ui.Id, at: ui.Id) -> bool {
+    if s.timeline.reply is .None { return false }
+    if at == chat.child("timeline") || at == chat.child("thumb at").child("thumb") { return false }
+    let bar = selection_id(chat)
+    let first = bar.child("first")
+    if at == bar || at == first.child("cite").child("hit") || at == first.child("side").child("hit") || at == bar.child("side").child("hit") { return false }
+    s.timeline.clear_selection()
+    true
+}
+
+fn State.take_selection(mut s: State, d: t3desktop.model.Data, side: bool, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    if !can_cite(s) || d.open_thread != .Some(s.timeline.thread.clone()) || (side && d.ties.side_block != "") { return }
+    let .Some(bar) = s.timeline.reply else { return }
+    let quote = bar.quote.clone()
+    if cite_reply(mut s, d, quote, side, mut out, mut cmds) { s.timeline.clear_selection() }
+}
+
+/// For a mouse drag, put the first action under the pointer. At the far right move below
+/// instead, so that another action can never take the click meant for Cite. With no pointer
+/// (double-click, triple-click or scrolling) sit above the selection, at its message's edge.
+priv fn reply_position(w: f32, h: f32, wide: f32, tall: f32, left: f32, top: f32, bottom: f32, release: Option<(f32, f32)>) -> (f32, f32) {
+    let right = max_f(8.0, w - wide - 8.0)
+    let low = max_f(8.0, h - tall - 8.0)
+    if release is .Some((x, y)) {
+        let start = std.f32.clamp(x - 16.0, 8.0, right)
+        if x - 16.0 <= right && y - 14.0 >= 8.0 && y - 14.0 <= low { return (start, y - 14.0) }
+        return (start, std.f32.clamp(if y + 6.0 <= low { y + 6.0 } else { y - tall - 6.0 }, 8.0, low))
+    }
+    let above = top - tall - 6.0
+    (std.f32.clamp(left, 8.0, right), if above >= 8.0 { above } else if bottom + 6.0 <= low { bottom + 6.0 } else { 8.0 })
+}
+
+priv fn reply_button(mut v: ui.View<Msg>, colors: Colors, side: bool, words: str, wide: f32, disabled: bool) {
+    let title = if side { "Ask in side chat" } else if disabled { "Selection is too long to cite" } else { "Cite selection in composer" }
+    v.stack(if side { "side" } else { "cite" }, ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            focus_for: v.scope_id().child("hit"), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero()
+            bg: .Some(ui.Color.clear()), hover_bg: if disabled { .None } else { .Some(hover_over(colors)) }, radius: 6.0
+        })
+        v.button_box("hit", title, .Fill, .Fill, st, .CiteSelection { side })
+        if disabled { v.describe(ui.DISABLED, "") }
+        v.row("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 4.0, style: v.style(ui.Style { opacity: if disabled { 0.64 } else { 1.0 }, clip_children: true }) }) { mut v =>
+            v.decorative()
+            t3desktop.icons.draw(mut v, "icon", if side { "messages-square" } else { "quote" }, 16.0, 16.0, t3desktop.icons.WEIGHT, color(colors, .Muted))
+            v.text("words", words, v.style(ui.Style { font: ui.Font.sized(TEXT_PT, ui.FACE_MEDIUM), color: .Some(color(colors, .Fg)) }))
+        }
+    }
+}
+
+fn State.draw_selection(s: State, d: t3desktop.model.Data, mut v: ui.View<Msg>) {
+    if !(s.dock.pop is .None) || s.dropping { return }
+    let t = s.timeline
+    let y = t.reply_origin() ?? return
+    let .Some(bar) = t.reply else { return }
+    let colors = s.env.colors
+    let font = ui.Font.sized(TEXT_PT, ui.FACE_MEDIUM)
+    let cite = if bar.long { "Shorten selection" } else { "Cite" }
+    let side = d.ties.side_block == ""
+    // The inline details card overlays the right-hand lane of the timeline.
+    let width = max_f(0.0, t.w - t.lane)
+    let room = max_f(0.0, width - 26.0)
+    let a = min_f(room, v.measure_text(cite, font) + 38.0)
+    let b = if side { min_f(room, v.measure_text("Ask in side chat", font) + 38.0) } else { 0.0 }
+    let wrap = side && a + b + 2.0 > room
+    let wide = 10.0 + (if wrap { max_f(a, b) } else if side { a + 2.0 + b } else { a })
+    let tall: f32 = if wrap { 68.0 } else { 38.0 }
+    let (cx, _) = column_in(t.w, t.most, t.lane)
+    let (left, top) = reply_position(width, t.h, wide, tall, cx + bar.left, y + bar.top, y + bar.bottom, t.release)
+    v.row("selection at", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let style = v.style(ui.Style {
+            bg: .Some(color(colors, .Popover)), border: .Some(color(colors, .Edge)), border_w: 1.0
+            radius: 8.0, pad: ui.Insets.all(5.0), shadow_blur: 16.0, shadow_dy: 6.0, shadow_alpha: 0.22
+        })
+        v.col("selection", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: tall }, style, gap: 2.0 }) { mut v =>
+            v.describe(0u8, "Selection actions")
+            v.row("first", ui.Box { w: .Fill, h: .Fixed { pt: 28.0 }, gap: 2.0 }) { mut v =>
+                reply_button(mut v, colors, false, cite, a, bar.long)
+                if side && !wrap { reply_button(mut v, colors, true, "Ask in side chat", b, bar.long) }
+            }
+            if wrap { reply_button(mut v, colors, true, "Ask in side chat", b, bar.long) }
+        }
+        v.on_input { move e => match e.kind { .Wheel { dy, dx, .. } => .Send(.Wheel { y: top + e.y, dy, dx }), .Down { .. } => .Take, _ => .Pass } }
+    }
+}

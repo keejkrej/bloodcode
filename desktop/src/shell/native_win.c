@@ -36,7 +36,7 @@ uint8_t *t3_narrow(const wchar_t *at, uint32_t *len) {
 }
 
 void *t3_win_window(void) { return g_win; }
-void t3_shell_wake(int32_t why) { if (g_host) blood_ui_post_event(g_host, EV_HOTKEY, 0, why, 0); }
+void t3_shell_wake(int32_t why) { t3_wake_loop(g_host, why); }
 
 // ---- Window checks ----
 // Started with a flag that ends in "-test" the window is there and drawn, but Windows shows it nowhere
@@ -290,7 +290,7 @@ static void run_item(UINT id) {
     if (id == OWN_EXIT) PostMessageW(g_win, WM_CLOSE, 0, 0);
     else if (id == OWN_MINIMIZE) ShowWindow(g_win, SW_MINIMIZE);
     else if (id == OWN_FULL) send_key(VK_F11, false, false, false, false, 0);
-    else if (id >= MENU_SETTINGS) t3_shell_wake((int32_t)id);
+    else if (id >= MENU_SETTINGS) { if (g_host) blood_ui_post_event(g_host, EV_HOTKEY, 0, id, 0); }
     else if (id >= OWN_KEYS) send_key(id & 0xFF, true, id >= OWN_KEYS_SHIFT, false, false, 0);
 }
 
@@ -428,8 +428,8 @@ static LRESULT CALLBACK window_proc(HWND win, UINT msg, WPARAM wp, LPARAM lp) {
             post_right((POINT){ GET_X_LPARAM(lp), GET_Y_LPARAM(lp) });
             return 0;
         }
-        case WM_XBUTTONDOWN: t3_shell_wake(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? MENU_BACK : MENU_FORWARD); return TRUE;
-        case WM_NCXBUTTONDOWN: t3_shell_wake(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? MENU_BACK : MENU_FORWARD); return TRUE;
+        case WM_XBUTTONDOWN:
+        case WM_NCXBUTTONDOWN: run_item(GET_XBUTTON_WPARAM(wp) == XBUTTON1 ? MENU_BACK : MENU_FORWARD); return TRUE;
         case WM_KEYDOWN:
             if (wp == 'Q' && down(VK_CONTROL) && !down(VK_SHIFT) && !down(VK_MENU) && !down(VK_LWIN) && !down(VK_RWIN)) { quit_pressed(win, (lp & (1 << 30)) != 0); return 0; }
             break;

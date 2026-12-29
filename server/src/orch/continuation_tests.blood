@@ -279,6 +279,149 @@ priv fn Trial.next(mut t: Trial, db: sqlite.Db, id: str) -> Vec<t3.core.Provider
     tx.provider
 }
 
+test "a missing Codex rollout retries once on the selected account with the saved history" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("missing-rollout")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        let id = "recover"
+        t.begin(db, id, "original question", "{}", "{}")?
+        t.hear(db, id, TAKEN)?
+        t.hear(db, id, .TextDelta { item_id: "answer", text: "earlier answer" })?
+        t.hear(db, id, .TurnCompleted)?
+        let _ = t.next(db, id)?
+        let dispatch = sent(id, "continue", r#"{"type":"start_immediately"}"#)
+        let started = t.tell(db, dispatch)?
+        let .StartTurn(old) = started.provider[0] else { assert false; return }
+        assert old.resume == .Some("s")
+        let missing = t3.core.ProviderEvent { thread_id: id.clone(), run_id: old.run_id.clone(), kind: .ResumeMissing { native_id: "s" } }
+        let (retry, errors) = record_events(db, t.setup, mut t.streams, [missing.clone(), missing.clone()], t.ms)
+        assert errors.is_empty() && retry.provider.len() == 1
+        let .StartTurn(next) = retry.provider[0] else { assert false; return }
+        assert next.run_id == old.run_id && next.instance_id == old.instance_id && next.runtime_mode == old.runtime_mode
+        assert next.resume.is_none() && next.resume_at.is_none() && next.prompt.contains("original question")
+        assert next.prompt.contains("earlier answer") && next.prompt.ends_with("User message:\ncontinue")
+        t.hear(db, id, .SessionStarted { native_id: "replacement" })?
+        t.hear(db, id, .TurnCompleted)?
+        let _ = t.next(db, id)?
+        let follow = t.tell(db, sent(id, "more", r#"{"type":"start_immediately"}"#))?
+        assert follow.provider[0] is .StartTurn(turn) && turn.resume == .Some("replacement") && turn.prompt == "more"
+        let messages = records(db, "messages", id, "1 = 1", [])?
+        assert messages.filter({ m => m.is_str("role", "user") }).len() == 3
+        assert messages.filter({ m => m.is_str("text", "continue") }).len() == 1
+    }
+}
+
+test "native subagent activity survives completion and a fresh projection read" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("agent-feed")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        t.begin(db, "parent", "go", "{}", "{}")?
+        t.hear(db, "parent", TAKEN)?
+        for state in ["running", "completed"] {
+            let data = "{\"progress\":\"check\",\"activityStep\":{\"id\":\"a\",\"kind\":\"command\",\"text\":\"check\",\"status\":\"$state\"}}"
+            t.hear(db, "parent", .Item { item_id: "agent:kid", kind: "subagent", status: "in_progress", title: "Kid", data })?
+            let agents = records(db, "subagents", "parent", "1 = 1", [])?
+            assert agents.len() == 1 && agents[0].len_at("activity") == 1
+            let .Some(.Arr(steps)) = agents[0].get("activity") else { assert false; return }
+            assert steps[0].is_str("status", state) && steps[0].is_str("text", "check")
+        }
+        t.hear(db, "parent", .Item { item_id: "agent:kid", kind: "subagent", status: "completed", title: "Kid", data: r#"{"result":"done"}"# })?
+        assert records(db, "subagents", "parent", "1 = 1", [])?[0].len_at("activity") == 1
+        let items = records(db, "turn_items", "parent", "type = 'subagent'", [])?
+        assert items.len() == 1 && items[0].is_str("result", "done") && !items[0].has("activityStep")
+    }
+}
+
+test "steering a running turn with an explicit account change restarts on that account" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("steer-direct")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        t.setup.drivers.insert("codex_2", "codex")
+        for id in ["steer", "auto"] {
+            t.begin(db, id, "original question", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            let prompt = sent(id, "next", r#"{"type":"start_immediately"}"#)
+            prompt.set("deliveryIntent", .Str(id.clone()))
+            prompt.set("modelSelection", J.stored(r#"{"instanceId":"codex_2","model":"m"}"#))
+            let tx = t.tell(db, prompt)?
+            assert tx.provider.len() == 1 && tx.provider[0] is .Interrupt { .. }
+            t.hear(db, id, .TurnInterrupted)?
+            let starts = t.next(db, id)?
+            assert starts.len() == 1
+            let .StartTurn(turn) = starts[0] else { assert false; return }
+            assert turn.instance_id == "codex_2" && turn.prompt.contains("original question") && turn.prompt.ends_with("User message:\nnext")
+        }
+    }
+}
+
+test "Send now hands a queued message to the selected account once after the running turn stops" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let paths = wire.Paths.under(t3.config.test_home("steer-switch")?)
+        defer { let _ = try std.sys.Fs.remove_tree(paths.base_dir) }
+        t3.config.prepare_home(paths)?
+        t3.store.use_database(paths)?
+        let db = sqlite.Db.open(paths.db, .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        let t = Trial.new(db, paths.base_dir)
+        t.setup.drivers.insert("codex_2", "codex")
+        for id in ["codex_2", "claudeAgent"] {
+            t.begin(db, id, "original question", "{}", "{}")?
+            t.hear(db, id, TAKEN)?
+            t.hear(db, id, .TextDelta { item_id: "answer-$id", text: "partial answer" })?
+            let queue = r#"{"type":"queue_after_active"}"#
+            let _ = t.tell(db, sent(id, "later", queue))?
+            let c = sent(id, "selected", queue)
+            c.set("modelSelection", J.stored("{\"instanceId\":\"$id\",\"model\":\"m\"}"))
+            c.set("attachments", J.stored(r#"[{"type":"image","id":"a","name":"pic.png"}]"#))
+            c.set("context", J.stored(r#"{"records":[{"text":"keep this"}]}"#))
+            let _ = t.tell(db, c)?
+            let send = J.stored("{\"type\":\"queued-message.promote-to-steer\",\"commandId\":\"promote-$id\",\"threadId\":\"$id\",\"queuedRunId\":\"run:thread:$id:ordinal:3\",\"targetRunId\":\"run:thread:$id:ordinal:1\"}")
+            let auto = with(send, [("unattended", .Bool(true)), ("commandId", .Str("auto-$id"))])
+            assert dispatch_command(db, t.setup, auto, t.ms).reply is .Fail(_)
+            t.setup.disabled_instances.insert("p", [id.clone()])
+            assert dispatch_command(db, t.setup, with(send, [("commandId", .Str("disabled-$id"))]), t.ms).reply is .Fail(_)
+            t.setup.disabled_instances.clear()
+            assert waiting_runs(db, id)?[0].message.is_str("text", "later") && !is_stopping(db, "run:thread:$id:ordinal:1")?
+            let tx = t.tell(db, send)?
+            assert tx.provider.len() == 1 && tx.provider[0] is .Interrupt { .. }
+            assert t.tell(db, send)?.provider.is_empty()
+            let waiting = waiting_runs(db, id)?
+            assert waiting.len() == 2 && waiting[0].message.is_str("text", "selected")
+            for key in ["attachments", "context"] { assert (waiting[0].message.copy_at(key) ?? J.Null).same(c.copy_at(key) ?? J.Null) }
+            assert t.next(db, id)?.is_empty()
+            t.hear(db, id, .TurnInterrupted)?
+            let commands = t.next(db, id)?
+            assert commands.len() == 1
+            let .StartTurn(turn) = commands[0] else { assert false; return }
+            assert turn.instance_id == id && turn.model == "m" && turn.resume.is_none() && turn.steer.is_empty()
+            assert turn.queued_message == "selected-$id" && turn.images.len() == 1
+            assert turn.prompt.contains("original question")
+            assert turn.prompt.contains("partial answer")
+            assert turn.prompt.contains("User message:\nselected\n") && turn.prompt.contains("keep this")
+            assert !turn.prompt.contains("later")
+            t.hear(db, id, .SessionStarted { native_id: "new-$id" })?
+            t.hear(db, id, .MessageRead { message_id: "selected-$id" })?
+            assert records(db, "turn_items", id, "type = 'handoff'", [])?.len() == 1
+            assert waiting_runs(db, id)?.map({ w => w.message.str_or("text", "") }) == ["later"]
+        }
+    }
+}
+
 /// What a second client would have seen, without using the delivery lane ordering.
 priv fn reviewed(db: sqlite.Db, id: str, c: J) -> J needs { sqlite.Raw } fails { ReadError } {
     let runs = rows(db, """

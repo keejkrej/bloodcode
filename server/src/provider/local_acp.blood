@@ -1,0 +1,250 @@
+/// Grok Build, OpenCode, Antigravity, fx and Kiro use the Agent Client Protocol.
+/// A session/load can replay the previous turn. Only publish updates after a new prompt.
+namespace t3.provider
+
+struct AcpState {
+    load: bool = false, resume: bool = false, images: bool = false, http: bool = false
+    auth: str = "", model_key: str = "", default_model: str = ""
+    mode_key: str = "", mode: str = ""
+}
+
+/// OpenCode otherwise allows commands and edits without consulting its ACP
+/// client. Preserve any stricter rules already provided by this account.
+fn supervised_rules(v: std.json.Value, top: bool) -> str {
+    if v.as_str() is .Some(action) {
+        let word = if action == "deny" { "deny" } else { "ask" }
+        return if top { "{\"*\":\"$word\"}" } else { t3.provider.js.q(word) }
+    }
+    let rules = t3.provider.js.Obj.new()
+    if !t3.provider.js.has(v, "*") { rules.text("*", "ask") }
+    for key in t3.provider.js.keys(v) {
+        let child = t3.provider.js.sub(v, key)
+        if child is .Object { .. } && top { rules.raw(key, supervised_rules(child, false)) }
+        else { rules.text(key, if t3.provider.js.text(v, key) == "deny" { "deny" } else { "ask" }) }
+    }
+    rules.done()
+}
+
+fn opencode_supervised(mut env: Vec<str>) {
+    let configured = env_value(env, "OPENCODE_PERMISSION")
+    let rules = supervised_rules(t3.provider.js.parse(configured) ?? .Null, true)
+    env.retain({ entry => !std.text.ascii_upper_str(entry).starts_with("OPENCODE_PERMISSION=") })
+    env.push("OPENCODE_PERMISSION=$rules")
+}
+
+fn local_images(blocks: Vec<str>) -> Vec<str> {
+    let images: Vec<str> = []
+    for block in blocks {
+        let source = t3.provider.js.sub(t3.provider.js.parse(block) ?? .Null, "source")
+        let img = t3.provider.js.Obj.new()
+        img.text("type", "image")
+        img.text("mimeType", t3.provider.js.text(source, "media_type"))
+        img.text("data", t3.provider.js.text(source, "data"))
+        images.push(img.done())
+    }
+    images
+}
+
+/// Only surface public text blocks. Neither reasoning nor raw tool arguments
+/// (which can include authentication material) belong in the transcript.
+fn local_text(content: Vec<std.json.Value>) -> str {
+    let parts: Vec<str> = []
+    for item in content {
+        let block = if t3.provider.js.text(item, "type") == "content" { t3.provider.js.sub(item, "content") } else { item.clone() }
+        if t3.provider.js.text(block, "type") == "text" { parts.push(t3.provider.js.text(block, "text")) }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn acp_pair(name: str, value: str) -> str {
+    "{\"name\":${t3.provider.js.q(name)},\"value\":${t3.provider.js.q(value)}}"
+}
+
+fn LocalSession.acp_servers(s: LocalSession, thread: str) -> str {
+    let servers: Vec<str> = []
+    if s.acp.http && s.access is .Some(access) {
+        let header = acp_pair("Authorization", "Bearer ${access.token}")
+        servers.push("{\"type\":\"http\",\"name\":\"t3-code\",\"url\":${t3.provider.js.q(access.url)},\"headers\":[$header]}")
+    }
+    for server in s.servers {
+        let transport = server.transport
+        let config = t3.provider.js.Obj.new()
+        config.text("name", server.name)
+        if is_command(server) {
+            config.text("command", t3.provider.js.text(transport, "command"))
+            config.raw("args", t3.provider.js.raw(transport, "args", "[]"))
+            let env: Vec<str> = []
+            for entry in t3.provider.js.list(transport, "env") {
+                let name = t3.provider.js.text(entry, "name")
+                if !agent_mark(name) { env.push(acp_pair(name, t3.provider.js.text(entry, "value"))) }
+            }
+            env.push(acp_pair("BLOODCODE_THREAD_ID", thread))
+            env.push(acp_pair(SERVER_MARK, "1"))
+            config.raw("env", t3.provider.js.array(env))
+        } else {
+            if !s.acp.http || t3.provider.js.has(transport, "oauth") { continue }
+            config.text("type", "http")
+            config.text("url", t3.provider.js.text(transport, "url"))
+            config.raw("headers", t3.provider.js.raw(transport, "headers", "[]"))
+        }
+        servers.push(config.done())
+    }
+    t3.provider.js.array(servers)
+}
+
+fn LocalSession.acp_open(mut s: LocalSession, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    let params = t3.provider.js.Obj.new()
+    params.text("cwd", t.cwd)
+    params.raw("mcpServers", s.acp_servers(t.thread_id))
+    if s.driver == "fx" { params.raw("_meta", r#"{"fx":{"profileMcpServers":true}}"#) }
+    if t.resume is .Some(native) && !native.is_empty() {
+        if !s.acp.load && !s.acp.resume { return s.missing(mut out) }
+        params.text("sessionId", native)
+        s.call(if s.acp.resume { "session/resume" } else { "session/load" }, params.done(), mut out)
+    } else { s.call("session/new", params.done(), mut out) }
+}
+
+fn LocalSession.acp_reply(mut s: LocalSession, call: str, result: std.json.Value, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    if call == "initialize" {
+        if t3.provider.js.int(result, "protocolVersion") != .Some(1) { return s.fail_local("This agent needs a CLI with ACP version 1.", mut out) }
+        let caps = t3.provider.js.sub(result, "agentCapabilities")
+        let sessions = t3.provider.js.sub(caps, "sessionCapabilities")
+        s.acp.load = t3.provider.js.flag(caps, "loadSession") || t3.provider.js.has(sessions, "load")
+        s.acp.resume = t3.provider.js.has(sessions, "resume")
+        s.acp.http = t3.provider.js.flag(t3.provider.js.sub(caps, "mcpCapabilities"), "http")
+        s.acp.images = t3.provider.js.flag(t3.provider.js.sub(caps, "promptCapabilities"), "image")
+        if s.driver == "antigravity" {
+            for method in t3.provider.js.list(result, "authMethods") {
+                if t3.provider.js.text(method, "id") == "oauth-personal" { s.acp.auth = "oauth-personal" }
+            }
+        }
+        return s.acp_open(mut out)
+    }
+    if call == "authenticate" { return s.acp_open(mut out) }
+    if call == "session/new" || call == "session/load" || call == "session/resume" {
+        let native = t3.provider.js.word(result, "sessionId") ?? if call != "session/new" { t.resume.clone() ?? "" } else { "" }
+        if native.is_empty() || (call != "session/new" && t.resume != .Some(native.clone())) { return s.fail_local("The agent did not open the requested session.", mut out) }
+        s.opened(native, mut out)
+        s.models = acp_catalog(result)
+        s.acp.default_model = t3.provider.js.text(t3.provider.js.sub(result, "models"), "currentModelId")
+        for option in t3.provider.js.list(result, "configOptions") {
+            let key = t3.provider.js.text(option, "id")
+            if key == "model" || t3.provider.js.text(option, "category") == "model" {
+                s.acp.model_key = key.clone()
+                s.acp.default_model = t3.provider.js.word(option, "currentValue") ?? s.acp.default_model.clone()
+            }
+            if s.driver == "fx" && key == "mode" { s.acp.mode_key = key.clone() }
+        }
+        s.model = s.acp.default_model.clone()
+        if s.driver == "kiro" {
+            s.acp.model_key = "model"
+            s.acp.mode_key = "autopilot"
+            s.acp.mode = if s.full() { "on" } else { "off" }
+        } else if s.driver == "fx" && (!s.acp.mode_key.is_empty() || t3.provider.js.has(result, "modes")) {
+            s.acp.mode = if s.full() { "full-access" } else { "ask" }
+        }
+        return s.acp_prepare(mut out)
+    }
+    if call == "session/set_model" || call == "session/set_config_option" || call == "session/set_mode" {
+        let models = acp_catalog(result)
+        if !models.is_empty() { s.models = models }
+        return s.acp_prepare(mut out)
+    }
+    if call == "session/prompt" {
+        let why = t3.provider.js.text(result, "stopReason")
+        if s.stopping || why == "cancelled" { return s.finish(.TurnInterrupted, mut out) }
+        if why == "refusal" { return s.fail_local("The agent declined this prompt.", mut out) }
+        s.finish(.TurnCompleted, mut out)
+    }
+}
+
+fn LocalSession.acp_prepare(mut s: LocalSession, mut out: Out) {
+    let .Some(t) = s.run else { return }
+    if s.sent || s.stopping { return }
+    let params = t3.provider.js.Obj.new()
+    params.text("sessionId", s.session)
+    if !s.acp.mode.is_empty() {
+        let mode = s.acp.mode.clone()
+        s.acp.mode = ""
+        if s.acp.mode_key.is_empty() {
+            params.text("modeId", mode)
+            return s.call("session/set_mode", params.done(), mut out)
+        }
+        params.text("configId", s.acp.mode_key)
+        params.text("value", mode)
+        return s.call("session/set_config_option", params.done(), mut out)
+    }
+    let target = chosen_model(t.model) ?? s.acp.default_model.clone()
+    if !target.is_empty() && target != s.model {
+        s.model = target.clone()
+        if s.acp.model_key.is_empty() {
+            params.text("modelId", target)
+            return s.call("session/set_model", params.done(), mut out)
+        }
+        params.text("configId", s.acp.model_key)
+        params.text("value", target)
+        return s.call("session/set_config_option", params.done(), mut out)
+    }
+    if !s.blocks.is_empty() && !s.acp.images { return s.fail_local("This agent does not accept images. Remove them or select another agent.", mut out) }
+    let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":${t3.provider.js.q(t.prompt)}}"]
+    blocks.append_cloned(local_images(s.blocks))
+    params.raw("prompt", t3.provider.js.array(blocks))
+    s.sent = true
+    s.call("session/prompt", params.done(), mut out)
+}
+
+fn LocalSession.acp_event(mut s: LocalSession, p: std.json.Value, mut out: Out) {
+    if !s.sent || t3.provider.js.text(p, "sessionId") != s.session { return }
+    let u = t3.provider.js.sub(p, "update")
+    match t3.provider.js.text(u, "sessionUpdate") {
+        "agent_message_chunk" => {
+            let content = t3.provider.js.sub(u, "content")
+            if t3.provider.js.text(content, "type") == "text" { s.delta(t3.provider.js.text(content, "text"), mut out) }
+        }
+        "tool_call" | "tool_call_update" => {
+            let status = match t3.provider.js.text(u, "status") {
+                "completed" => "completed"
+                "failed" => "failed"
+                "cancelled" => "interrupted"
+                _ => "in_progress"
+            }
+            s.tool(t3.provider.js.text(u, "toolCallId"), t3.provider.js.text(u, "title"), status, "", local_text(t3.provider.js.list(u, "content")), mut out)
+        }
+        "config_option_update" => {
+            let models = acp_catalog(u)
+            if !models.is_empty() { s.models = models }
+        }
+        _ => {}
+    }
+}
+
+fn LocalSession.acp_permission(mut s: LocalSession, id: str, p: std.json.Value, mut out: Out) {
+    let ask = LocalAsk { rpc: id.clone() }
+    if !s.sent || s.stopping || t3.provider.js.text(p, "sessionId") != s.session { return acp_answer(ask, "cancel", mut out) }
+    for option in t3.provider.js.list(p, "options") {
+        let action = t3.provider.js.text(option, "optionId")
+        match t3.provider.js.text(option, "kind") {
+            "allow_once" => ask.allow = action
+            "allow_always" => ask.session = action
+            "reject_once" => ask.deny = action
+            _ => {}
+        }
+    }
+    if s.full() && !ask.allow.is_empty() { return acp_answer(ask, "accept", mut out) }
+    let tool = t3.provider.js.sub(p, "toolCall")
+    let kind = match t3.provider.js.text(tool, "kind") { "edit" | "delete" | "move" => "file-change", "read" => "file-read", _ => "command" }
+    s.ask_user(ask, t3.provider.js.text(tool, "title"), kind, mut out)
+}
+
+fn acp_answer(ask: LocalAsk, choice: str, mut out: Out) {
+    let option = match choice {
+        "acceptAlways" if !ask.session.is_empty() => ask.session.clone()
+        "accept" | "acceptForSession" | "acceptAlways" => ask.allow.clone()
+        "decline" => ask.deny.clone()
+        _ => ""
+    }
+    if option.is_empty() { local_reply(ask.rpc, r#"{"outcome":{"outcome":"cancelled"}}"#, mut out) }
+    else { local_reply(ask.rpc, "{\"outcome\":{\"outcome\":\"selected\",\"optionId\":${t3.provider.js.q(option)}}}", mut out) }
+}

@@ -1,13 +1,23 @@
-// Checks `native_win_place.h` with screens that no test machine has, on any system:
+// Checks the window's wake events and its placement with simulated screens, on any system.
 //
-//     clang -std=c23 -Wall -Wextra desktop/src/shell/native_win_place_check.c -o check && ./check
+//     clang -std=c23 -Wall -Wextra desktop/src/shell/native_win_place_check.c -lm -o check && ./check
 #include "native_win_place.h"
+#include "native_wake.h"
 #include <stdio.h>
 
 static int failed;
 static void check(const char *what, int got, int want) { if (got != want) failed++; printf("%s %s: %d\n", got == want ? "ok  " : "FAIL", what, got); }
 
+static int wake_kind;
+uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b) {
+    (void)host; (void)mods; (void)a; (void)b;
+    wake_kind = (int)kind;
+    return 1;
+}
+
 int main(void) {
+    t3_wake_loop(1, 7015);
+    check("server news wakes the window with a tick and keeps mouse focus", wake_kind, 1);
     // 1920 x 1080 at 100 %, and at its right 2560 x 1440 at 150 %. The window is at pixel 2100, 100 of the second.
     const struct t3_screen two[] = { { 0, 0, 1920, 1040, 1.0f }, { 1920, 0, 4480, 1380, 1.5f } };
     check("points that fit both screens are of the one with their scale", t3_screen_of(two, 2, 1400, 66, 900, 1.5f), 1);

@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include <string.h>
 
-extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods, int64_t a, int64_t b);
+#include "native_wake.h"
 bool t3_preview_takes(NSEvent *e);
 void t3_shell_preview_start(uint64_t host);
 void t3_shell_window_start(void);
@@ -77,7 +77,7 @@ static NSMutableArray<NSData *> *g_dropped;
 
 static void drop_news(bool over) {
     g_drop_over = over;
-    if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_DROP, 0);
+    if (g_target) t3_wake_loop(g_target.host, EV_WAKE_DROP);
 }
 
 static NSArray<NSURL *> *dragged_files(id<NSDraggingInfo> info) {
@@ -316,7 +316,7 @@ static NSMutableArray<NSData *> *g_links;
     if (url.length == 0 || g_links.count == MAX_LINKS) return;
     [g_links addObject:url];
     t3_shell_show_window();
-    if (g_target) blood_ui_post_event(g_target.host, EV_HOTKEY, 0, EV_WAKE_LINK, 0);
+    if (g_target) t3_wake_loop(g_target.host, EV_WAKE_LINK);
 }
 @end
 

@@ -1,0 +1,167 @@
+/// Quotes from an assistant reply. The editor keeps a compact chip; drafts and messages keep
+/// the complete link, including the rendered offsets and the context around the selected text.
+namespace t3desktop.chat
+
+/// As in T3 Code, preview the user's comment when present, then the quoted words. Never put
+/// untrusted line breaks or direction controls into the chip.
+fn citation_label(c: wire.Citation) -> str {
+    let source = if c.comment is .Some(note) && note.trim() != "" { note.clone() } else { c.text.clone() }
+    let text = std.text.join(clean_text(source).split_whitespace(), " ")
+    let used: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        used += wire.words.utf16_len(text[at..next])
+        if used > 64 { return "“${text[..at]}…”" }
+        at = next
+    }
+    "“$text”"
+}
+
+/// A side question belongs to its source thread until the user sends it. Keep the main
+/// editor (including its undo stack, caret and attached files) untouched in the meantime.
+fn side_key(thread: str) -> str { "${thread}!?side" }
+
+fn Dock.has_side_draft(k: Dock, thread: str) -> bool {
+    let d = k.drafts.get_view(side_key(thread)) ?? return false
+    !blank(d.editor.text) || d.files.len() > 0
+}
+
+fn Dock.switch_side(mut k: Dock, d: t3desktop.model.Data, side: bool) {
+    let thread = d.open_thread.clone() ?? return
+    if k.question != "" || k.is_editing(d) { return }
+    k.side_thread = if side { thread } else { "" }
+    k.shut()
+}
+
+/// Both selection actions prepare text. Only Submit can start a side chat.
+fn cite_reply(mut s: State, d: t3desktop.model.Data, selection: ReplySelection, side: bool, mut out: Vec<Out>, mut cmds: ui.Cmds<Msg>) -> bool needs { ui.WindowHost } {
+    let thread = d.open_thread.clone() ?? return false
+    if thread == "" || s.env.touch || s.env.read_only || selection.message_id == "" || blank(selection.text) || selection.end <= selection.start { return false }
+    if s.dock.question != "" || s.dock.is_editing(d) || !(s.env.voice.hearing is .Off) {
+        out.push(.Tell("Finish the current input before citing a reply."))
+        return false
+    }
+    if side && d.ties.side_block != "" { out.push(.Tell(d.ties.side_block.clone())); return false }
+    let machine = t3desktop.model.machine_of(thread)
+    let environment_id = if machine != "" { machine.clone() } else if d.at != "" { d.at.clone() } else if s.environment != "" { s.environment.clone() } else { "local" }
+    let thread_id = if machine == "" { thread.clone() } else { thread[machine.len() + 1..].clone() }
+    let quote = wire.Citation {
+        environment_id, thread_id, message_id: selection.message_id.clone(), text: selection.text.clone()
+        start: selection.start, end: selection.end, prefix: selection.prefix.clone(), suffix: selection.suffix.clone()
+    }
+    let href = wire.citation_href(quote)
+    if wire.parse_citation(href) is .None { out.push(.Tell("This selection cannot be quoted. Try a shorter selection.")); return false }
+    let link = "[Assistant quote]($href)"
+    let key = if side { side_key(thread) } else { thread.clone() }
+    let at = s.dock.drafts.ensure(key, Draft {})
+    let (lo, hi): (u64, u64) = {
+        let slots = s.dock.drafts.values_view_mut()
+        let editor = slots[at].editor
+        if editor.mark != "" { return false }
+        (editor.lo(), editor.hi())
+    }
+    {
+        let slots = s.dock.drafts.values_view_mut()
+        slots[at].editor.insert_chip(lo, hi, citation_label(quote), "", link)
+        slots[at].recall = .None
+        let (_, col) = column_in(s.env.w, s.env.taste.column, s.env.lane)
+        slots[at].editor.layout(col - PROMPT_PAD * 2.0, mut s.meter)
+        let h = slots[at].editor.view_height()
+        slots[at].editor.reveal(h, mut s.meter)
+    }
+    s.dock.switch_side(d, side)
+    s.dock.lit = true
+    let id = s.dock.id.get()
+    if !id.is_none() { cmds.focus(id) }
+    true
+}
+
+/// Never interpret a pending side question as a command, a steer or an approval in the main
+/// thread. Refused forks after dispatch have the existing side-chat retry/discard controls.
+fn submit_side(mut s: State, d: t3desktop.model.Data, mut out: Vec<Out>) {
+    let thread = d.open_thread.clone() ?? return
+    if s.dock.side_thread != thread || s.dock.key != side_key(thread) { return }
+    if d.ties.side_block != "" { out.push(.Tell(d.ties.side_block.clone())); return }
+    let text = s.dock.words()
+    if text == "" || count_chars(text) > MESSAGE_MAX { return }
+    let at = s.dock.slot()
+    let slots = s.dock.drafts.values_view_mut()
+    out.push(.Do(.SideChat { thread_id: thread, text, attachments: slots[at].files.clone() }))
+    slots[at] = Draft {}
+    s.dock.side_thread = ""
+    s.dock.pop = .None
+}
+
+/// Follow an internal citation once its thread has arrived. Cancel on navigation and request
+/// each page of older messages only once, even when the working row updates every second.
+pub struct QuoteTarget {
+    pub thread: str
+    pub citation: wire.Citation
+    first: str = ""
+    pages: u64 = 0
+    waiting: Option<i64> = .None
+}
+
+/// A link from a message must not fetch an entire long history for a missing ID.
+priv const QUOTE_PAGES: u64 = 20
+priv const QUOTE_WAIT_MS: i64 = 30_000
+
+/// An intermediate reply can disappear into a fold when its turn finishes.
+fn Timeline.quote_fold(t: Timeline, entry: u64) -> Option<u64> {
+    for row in t.rows {
+        if row.kind is .Fold && !row.open && row.first <= entry && entry < row.end { return .Some(row.key) }
+    }
+    .None
+}
+
+fn State.show_quote(mut s: State, d: t3desktop.model.Data, mut out: Vec<Out>) needs { ui.WindowHost } {
+    let target = std.mem.replace(mut s.wanted_quote, .None) ?? return
+    let thread = d.open_thread.clone() ?? return
+    if target.thread != thread { return }
+    let message = target.citation.message_id.clone()
+    for i in 0..d.entries.len() {
+        let e = d.entries[i]
+        if (if e.message_id == "" { e.id } else { e.message_id }) != message { continue }
+        if !(e.body is .Assistant { .. } || e.body is .Plan { .. }) {
+            out.push(.Tell("This citation does not refer to an assistant reply."))
+            return
+        }
+        let key = row_key(e.id, .Message)
+        let expand = s.timeline.row_of(key) is .None
+        if expand {
+            if s.timeline.quote_fold(i) is .Some(fold) { s.timeline.toggle(fold) }
+        } else if e.body is .Plan { .. } && !s.timeline.opened.is_open(key ^ MORE, false) {
+            s.timeline.toggle(key ^ MORE)
+            expand = true
+        }
+        if expand {
+            let h = s.timeline.h
+            s.timeline.sync(d, is_busy(status_of(d)), s.env, s.env.w, h, mut s.meter)
+        }
+        let .Some(row) = s.timeline.row_of(key) else { out.push(.Tell("The quoted reply is hidden by the current view.")); return }
+        let inset = s.timeline.h / 3.0
+        s.timeline.go_to(row, inset, d, s.env, mut s.meter)
+        if s.timeline.show_citation(key, target.citation, mut s.meter) is .Some(y) {
+            if y > 0.0 { s.timeline.go_to(row, inset - y, d, s.env, mut s.meter) }
+        } else { out.push(.Tell("The quoted text could not be located in this reply.")) }
+        return
+    }
+    if d.entries.len() == 0 || d.has_older {
+        let stalled = target.waiting is .Some(at) && s.env.now_ms - at >= QUOTE_WAIT_MS
+        if !(d.connection is .Online) || stalled || (target.pages >= QUOTE_PAGES && d.entries.len() > 0 && target.first != d.entries[0].id) {
+            out.push(.Tell("Could not load the quoted reply. Load earlier messages and try again."))
+            return
+        }
+        if target.waiting is .None { target.waiting = .Some(s.env.now_ms) }
+        if d.entries.len() > 0 && target.first != d.entries[0].id {
+            target.first = d.entries[0].id.clone()
+            target.waiting = .Some(s.env.now_ms)
+            target.pages += 1
+            out.push(.Do(.LoadOlder(thread)))
+        }
+        s.wanted_quote = .Some(target)
+        return
+    }
+    out.push(.Tell("The quoted reply is unavailable."))
+}

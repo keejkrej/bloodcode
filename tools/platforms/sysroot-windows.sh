@@ -7,6 +7,7 @@ set -eu
 tools=$(cd "$(dirname "$0")" && pwd)
 openssl=$tools/openssl.sh
 headers=$tools/windows-headers.pl
+fonts=$tools/windows-fonts.h
 common=mingw-w64-common_12.0.0-5_all.deb
 common_sum=97dce5d0d8aff1cade4786ad4ef5078345477a598829afcac2e7f2fbc5399990
 libs=mingw-w64-ucrt64-dev_12.0.0-5_all.deb
@@ -19,7 +20,7 @@ debian=https://snapshot.debian.org/archive/debian/20250120T205710Z/pool/main/m/m
 
 cache=${BLOODCODE_CACHE:-$HOME/.cache/bloodcode}
 # This script's own content is part of the name, so a change to it makes a new folder.
-root=$cache/windows-x64-$(cat "$0" "$openssl" "$headers" | shasum -a 256 | cut -c1-12)
+root=$cache/windows-x64-$(cat "$0" "$openssl" "$headers" "$fonts" | shasum -a 256 | cut -c1-12)
 perl "$tools/cache.pl" downloads "$cache" "$common" "$libs" "$sqlite.zip" "$webview"
 ready=$(perl "$tools/cache.pl" ready "$root")
 if [ "$ready" = yes ]; then echo "$root"; exit 0; fi
@@ -64,6 +65,7 @@ lib=$work/root/lib
 cp -RL "$ucrt/include" "$work/root/include"
 cp "$work/sqlite/$sqlite/sqlite3.h" "$work/root/include/"
 perl "$headers" "$work/root/include"
+cp "$fonts" "$work/root/include/bloodcode-fonts.h"
 # Edge's WebView2 as it is declared; its loader is not used. It asks for a header by another case of its name.
 unzip -q -j "$cache/downloads/$webview" build/native/include/WebView2.h -d "$work/root/include"
 [ -e "$work/root/include/EventToken.h" ] || cp "$work/root/include/eventtoken.h" "$work/root/include/EventToken.h"
@@ -175,6 +177,15 @@ case " \$* " in
             a=\$1; shift; n=\$((n - 1))
             case "\$a" in
                 --target=*) a=--target=x86_64-w64-windows-gnu ;;
+                */win/text_win.c)
+                    own=\$(mktemp -d) && at=\$(cd "\${a%/*}" && pwd) || exit 1
+                    sed '/^bool ui_text_register_face(/i\\
+#include <bloodcode-fonts.h>
+/^    DWRITE_FONT_WEIGHT dw_w = map_weight(/a\\
+    if (face == BLOODCODE_FACE_SANS || bloodcode_inter(wspec)) return bloodcode_font(t, face, wspec, dw_w);
+' "\$a" > "\$own/text_win.c" || exit 1
+                    [ "\$(grep -c '^#include <bloodcode-fonts.h>' "\$own/text_win.c")" = 1 ] && [ "\$(grep -c 'return bloodcode_font(' "\$own/text_win.c")" = 1 ] || { echo "clang: text_win.c registers families otherwise" >&2; exit 1; }
+                    file=text_win.c ;;
                 */win/d3d12_win.c)
                     own=\$(mktemp -d) && at=\$(cd "\${a%/*}" && pwd) || exit 1
                     sed -E 's/^(#define MAX_(TRIS|STROKES) +)4096u\$/\\132768u/;s/^    if .qn > 0u. memcpy.slot_cpu [+] g->off_quads/    BLOODCODE_LINES(g->quads, qn, g->scale)&/' "\$a" > "\$own/d3d12_win.c" || exit 1

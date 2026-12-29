@@ -28,8 +28,8 @@ pub struct Codex {
     priv phase: CodexPhase = .New
     priv t3_thread: str
     priv resume: Option<str> = .None
-    /// Set when no copy of the other thread could be made.
-    priv unforked: bool = false
+    /// No prompt went out. The same run will restart with portable history.
+    priv retry_start: bool = false
     /// Whether the thread to copy was taken out of Codex's archive already.
     priv unarchived: bool = false
     /// While a thread is being rewound: the turn to keep, and the oldest one seen after it.
@@ -159,7 +159,7 @@ fn codex_reply(mut out: Out, rpc: str, result: str) { out.send.push("{\"id\":$rp
 /// Forgets what the old process knew. Call before feeding lines from a new one.
 pub fn Codex.launched(mut c: Codex) {
     c.phase = .New
-    c.unforked = false
+    c.retry_start = false
     c.unarchived = false
     codex_unnamed(mut c)
     c.calls.clear()
@@ -660,12 +660,13 @@ fn codex_refused(mut c: Codex, method: str, message: str, mut out: Out) {
         "config/read" => if c.http_only || !c.own_off.is_empty() { unverified_servers(mut c, mut out) } else { codex_load_thread(mut c, mut out) }
         "thread/name/set" => c.named = ""
         "initialize" | "thread/start" | "thread/resume" | "thread/fork" | "thread/unarchive" | "thread/turns/list" | "thread/revert" | "turn/start" | "thread/compact/start" => {
-            if method == "thread/fork" && !c.unarchived && !c.stopping && is_archived(message) {
+            if (method == "thread/fork" || method == "thread/resume") && !c.unarchived && !c.stopping && is_archived(message) {
                 c.unarchived = true
-                let source = if c.run is .Some(t) { t.resume.clone() ?? "" } else { "" }
+                let source = if method == "thread/resume" { c.resume.clone() ?? "" } else if c.run is .Some(t) { t.resume.clone() ?? "" } else { "" }
                 codex_call(mut c, "thread/unarchive", "{\"threadId\":${t3.provider.js.q(source)}}", mut out)
                 return
             }
+            if method == "thread/resume" && message.starts_with("no rollout found for thread id") && codex_missing(mut c, mut out) { return }
             if method.starts_with("thread/") && codex_drops_servers(mut c, message, mut out) { return codex_load_thread(mut c, mut out) }
             let m = if message == LEGACY_HISTORY || message == MISSING_TURN { "Codex refused $method because $message." }
                 else { diagnostic("Codex", message, "Codex refused $method. Check the provider settings and try again.") }
@@ -726,12 +727,27 @@ fn codex_silent_servers(mut c: Codex, mut out: Out) {
 
 fn is_archived(message: str) -> bool { message.contains(" is archived") || message.contains("codex unarchive") }
 
+/// Only a missing rollout during the initial load is safe to retry. In
+/// particular a rewind or a slash command needs the original native session.
+fn codex_missing(mut c: Codex, mut out: Out) -> bool {
+    let .Some(t) = c.run else { return false }
+    let .Some(native) = c.resume else { return false }
+    if c.stopping || c.prompted || !(c.phase is .Loading) || native.is_empty() || t.fork || t.resume_at.is_some() || !t.steer.is_empty() || t.prompt.trim().starts_with("/") { return false }
+    let id = native.clone()
+    c.phase = .New
+    c.retry_start = true
+    c.resume = .None
+    c.thread = ""
+    codex_finish(mut c, .ResumeMissing { native_id: id }, mut out)
+    true
+}
+
 /// Whether the run ended because its copy of another thread could not be made. Nothing was sent then.
 fn codex_unforked(mut c: Codex, message: str, mut out: Out) -> bool {
     let forks = if c.run is .Some(t) { t.fork } else { false }
     if !forks || c.phase is .Ready || c.stopping { return false }
     c.phase = .New
-    c.unforked = true
+    c.retry_start = true
     codex_finish(mut c, .ForkFailed { message: message.clone() }, mut out)
     true
 }
@@ -739,7 +755,7 @@ fn codex_unforked(mut c: Codex, message: str, mut out: Out) -> bool {
 /// Ends the run: settles what is still open, then reports the outcome and starts what waited.
 fn codex_finish(mut c: Codex, move how: t3.core.ProviderEventKind, mut out: Out) {
     if c.run.is_none() { return }
-    if !c.stopping && !c.prompted && !(how is .ForkFailed { .. }) && c.run is .Some(t) { out.uncertain(prompt_id(t)) }
+    if !c.stopping && !c.prompted && !c.retry_start && c.run is .Some(t) { out.uncertain(prompt_id(t)) }
     let settled = if how is .TurnCompleted { "completed" } else if how is .TurnInterrupted { "interrupted" } else { "failed" }
     if how is .TurnInterrupted {
         c.halted = true
@@ -977,11 +993,51 @@ fn codex_child(mut c: Codex, method: str, thread: str, p: std.json.Value, mut ou
         "turn/completed" | "thread/closed" => { let _ = c.children.remove(thread) }
         _ => {}
     }
-    if method != "item/completed" { return }
+    if method != "item/started" && method != "item/completed" { return }
     let item = t3.provider.js.sub(p, "item")
-    if t3.provider.js.text(item, "type") == "agentMessage" {
+    let done = method == "item/completed"
+    let kind = t3.provider.js.text(item, "type")
+    if done && kind == "agentMessage" {
         c.child_text.insert(thread.clone(), t3.provider.js.text(item, "text"))
     }
+    // Only the child named by a parent activity owns this feed. Never surface
+    // its reasoning, tool arguments or approval requests in the parent's chat.
+    if !c.open.contains("agent:$thread") { return }
+    let id = t3.provider.js.text(item, "id")
+    if id.is_empty() { return }
+    let step = t3.provider.js.Obj.new()
+    step.text("id", clip(id, 256))
+    let status = codex_status(t3.provider.js.text(item, "status"), done)
+    step.text("status", if status == "in_progress" { "running" } else { status })
+    let label = match kind {
+        "commandExecution" => {
+            step.text("kind", "command")
+            if done {
+                step.text("output", last_bytes(t3.provider.js.text(item, "aggregatedOutput"), 2048))
+                step.opt_int("exitCode", t3.provider.js.int(item, "exitCode"))
+            }
+            t3.provider.js.text(item, "command")
+        }
+        "agentMessage" if done => {
+            step.text("kind", "assistant")
+            t3.provider.js.text(item, "text")
+        }
+        "fileChange" => {
+            step.text("kind", "tool")
+            let files = t3.provider.js.list(item, "changes").map({ f => t3.provider.js.text(f, "path") })
+            let names = std.text.join(files, ", ")
+            "Edit $names"
+        }
+        "mcpToolCall" | "dynamicToolCall" => {
+            step.text("kind", "tool")
+            t3.provider.js.text(item, "tool")
+        }
+        "webSearch" => { step.text("kind", "tool"); "Search the web" }
+        _ => return
+    }
+    if label.trim().is_empty() { return }
+    step.text("text", clip(label, 2048))
+    codex_subagent(mut c, thread, "", "in_progress", mut out, step.done(), clip(label, 512))
 }
 
 /// A fast turn's first notification can be its completion. Only a new id can
@@ -1273,7 +1329,7 @@ fn codex_item(mut c: Codex, item: std.json.Value, done: bool, mut out: Out) {
     }
 }
 
-fn codex_subagent(mut c: Codex, child: str, name: str, status: str, mut out: Out) {
+fn codex_subagent(mut c: Codex, child: str, name: str, status: str, mut out: Out, step: str = "", progress: str = "") {
     if child.is_empty() { return }
     c.used.children = true
     let title = name.clone()
@@ -1284,6 +1340,7 @@ fn codex_subagent(mut c: Codex, child: str, name: str, status: str, mut out: Out
     o.text("origin", "provider_native")
     o.text("driver", "codex")
     o.text("prompt", c.child_prompt.lookup(child) ?? "")
+    if !step.is_empty() { o.raw("activityStep", step); o.text("progress", progress) }
     o.raw("result", if status != "in_progress" && c.child_text.contains(child) { t3.provider.js.q(c.child_text.lookup(child) ?? "") } else { "null" })
     codex_emit(mut c, "agent:$child", "subagent", status, title, o.done(), mut out)
 }
