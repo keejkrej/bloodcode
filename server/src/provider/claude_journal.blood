@@ -1,0 +1,178 @@
+/// Claude Code reports one background task for a whole workflow. The per-agent starts and
+/// results are in the run's append-only journal. Read only new whole records between replies.
+namespace t3.provider
+
+const WORKFLOW_POLL_MS: u64 = 750
+const WORKFLOW_READ: u64 = 1_048_576
+const WORKFLOW_RESULT: u64 = 65536
+/// Limit the number of records that can turn into orchestration events at once.
+const WORKFLOW_BATCH: u64 = 64
+
+struct WorkflowJournal {
+    due: u64 = 0
+    at: u64 = 0
+    skip: bool = false
+    next: u64 = 0
+    by_id: Map<str, u64> = Map.new()
+    workers: Vec<WorkflowAgent> = []
+}
+
+struct WorkflowAgent {
+    id: str
+    title: str
+    phase: str
+    done: bool = false
+    bytes: u64 = 0
+    model: str = ""
+    last_tool: str = ""
+    activity: str = ""
+}
+
+fn workflow_projects(env: Vec<str>, cwd: str, user_home: str) -> str {
+    let own = env_value(env, "CLAUDE_CONFIG_DIR").trim()
+    let config = if own.is_empty() { t3.platform.join(user_home, ".claude") }
+        else if t3.platform.is_whole(own) { own.clone() } else { t3.platform.join(cwd, own) }
+    t3.platform.join(config, "projects")
+}
+
+/// Never open a path supplied by a tool. Match the launch receipt against this account,
+/// this session and this run, and reject links within the projects tree.
+fn ClaudeWorkflow.directory(j: ClaudeWorkflow, projects: str) -> Option<str> needs { std.sys.Fs } {
+    let dir = t3.provider.js.word(j.launch, "transcriptDir")?
+    if !t3.platform.is_whole(projects) || !t3.platform.is_whole(dir) || !plain_id(j.session) { return .None }
+    let parts = t3.platform.parts_of(dir)
+    let n = parts.len()
+    if n < 6 { return .None }
+    let project = parts[n - 5]
+    let key = t3.provider.js.word(j.launch, "runId") ?? parts[n - 1].clone()
+    if !plain_id(project) || !plain_id(key) || !key.starts_with("wf_") { return .None }
+    let suffix = "$project/${j.session}/subagents/workflows/$key"
+    let path = t3.platform.join(projects, suffix)
+    if !t3.platform.is_same_path(path, dir) { return .None }
+    let root = (try std.sys.Fs.resolve(projects)).ok()?
+    let real = (try std.sys.Fs.resolve(path)).ok()?
+    if !t3.platform.is_same_path(real, t3.platform.join(root, suffix)) { return .None }
+    .Some(real)
+}
+
+fn ClaudeWorkflows.follow(mut w: ClaudeWorkflows, projects: str, mut out: Out, closing: bool = false) needs { std.sys.Fs } {
+    let i: u64 = 0
+    while i < w.jobs.len() {
+        if !closing && w.jobs[i].finished() && out.ms < w.jobs[i].finish_after { i += 1; continue }
+        if w.jobs[i].missing_since is .Some(since) && out.ms >= since + 2000 && !w.jobs[i].finished() {
+            w.jobs[i].status = "interrupted"
+            w.jobs[i].progress = "Claude stopped reporting this workflow."
+        }
+        let ending = w.jobs[i].finished()
+        if closing || ending || out.ms >= w.jobs[i].journal.due {
+            w.jobs[i].journal.due = out.ms + WORKFLOW_POLL_MS
+            if w.jobs[i].directory(projects) is .Some(dir) {
+                let more = w.jobs[i].read_journal(dir, mut out, if closing { 512 } else { WORKFLOW_BATCH })
+                if !closing && !ending { w.jobs[i].preview(dir, mut out) }
+                if !closing && more {
+                    // More than one read. Give the provider loop a chance to handle input.
+                    w.jobs[i].journal.due = out.ms
+                    i += 1
+                    continue
+                }
+            }
+        }
+        if ending {
+            w.jobs[i].settle(mut out)
+            let _ = try w.jobs.remove(i)
+        } else { i += 1 }
+    }
+}
+
+/// At most one bounded read per tick. Leave an unfinished record for the next read, including
+/// a character that straddles the boundary. Skip oversized records through their newline.
+fn ClaudeWorkflow.read_journal(mut j: ClaudeWorkflow, dir: str, mut out: Out, batch: u64) -> bool needs { std.sys.Fs } {
+    let file = t3.platform.join(dir, "journal.jsonl")
+    let fd = (try std.sys.Fs.open(file, .ReadNonBlockNoFollow)).ok() ?? return false
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = (try std.sys.Fs.stat_fd(fd)).ok() ?? return false
+    if !(st.kind is .File) { return false }
+    if st.len < j.journal.at { j.journal.at = 0; j.journal.skip = false }
+    if st.len == j.journal.at { return false }
+    let bytes = std.bytes.Bytes.new()
+    let left = st.len - j.journal.at
+    let size = std.num.min(WORKFLOW_READ, left)
+    while bytes.len() < size {
+        if ((try std.sys.Fs.read_at(fd, j.journal.at + bytes.len(), size - bytes.len(), mut bytes)).ok() ?? 0) == 0 { break }
+    }
+    let at = 0u64
+    let stop = out.events.len() + batch
+    while at < bytes.len() {
+        let end = std.bytes.find_byte(bytes.view_of(), at, bytes.len(), '\n')
+        if end == bytes.len() && !(j.finished() && bytes.len() == left) {
+            if at == 0 && end == WORKFLOW_READ { at = end; j.journal.skip = true }
+            break
+        }
+        if !j.journal.skip && at < end {
+            if (try std.json.Value.parse_bytes(bytes.view_of()[at..end])).ok() is .Some(row) { j.record_worker(row, mut out) }
+        }
+        j.journal.skip = false
+        at = std.num.min(end + 1, bytes.len())
+        if out.events.len() >= stop {
+            j.journal.at += at
+            return at < left
+        }
+    }
+    j.journal.at += at
+    bytes.len() == size && size < left
+}
+
+/// A replayed record must not reopen an agent. The same label can be used by several
+/// workers, and a resumed workflow can report a result without first repeating its start.
+fn ClaudeWorkflow.record_worker(mut j: ClaudeWorkflow, v: std.json.Value, mut out: Out) {
+    let kind = t3.provider.js.text(v, "type")
+    if !(kind is "started" | "result" | "failed" | "stopped" | "killed") { return }
+    if t3.provider.js.word(v, "sessionId") is .Some(session) && session != j.session { return }
+    let id = t3.provider.js.text(v, "agentId")
+    if id.len() > 128 || !plain_id(id) { return }
+    let known = j.journal.by_id.lookup(id)
+    if known is .Some(i) {
+        if kind == "started" || j.journal.workers[i].done { return }
+    } else {
+        let title = clip(t3.provider.js.word(v, "label") ?? "Agent ${j.journal.workers.len() + 1}", 256)
+        let phase = clip(t3.provider.js.word(v, "phase") ?? "", 160)
+        j.journal.by_id.insert(id.clone(), j.journal.workers.len())
+        j.journal.workers.push(WorkflowAgent { id, title, phase })
+    }
+    let index = known ?? (j.journal.workers.len() - 1)
+    if kind == "started" {
+        j.worker(index, "in_progress", "", mut out)
+        return
+    }
+    let value = t3.provider.js.sub(v, "result")
+    let state = if kind is "stopped" | "killed" { "interrupted" } else if kind == "failed" || value.is_null() { "failed" } else { "completed" }
+    let result = if value.is_null() { "No result was returned." } else { value.as_str() ?? value.encode() }
+    let shown = if result.len() > WORKFLOW_RESULT { "${clip(result, WORKFLOW_RESULT)}\n… (truncated)" } else { result }
+    j.worker(index, state, shown, mut out)
+}
+
+fn ClaudeWorkflow.worker(mut j: ClaudeWorkflow, index: u64, status: str, result: str, mut out: Out, step: str = "") {
+    let a = j.journal.workers[index]
+    let workflow = if j.name.is_empty() { "Workflow" } else { j.name.clone() }
+    let origin = if a.phase.is_empty() { workflow.clone() } else { "$workflow · ${a.phase}" }
+    let data = t3.provider.js.Obj.new()
+    data.text("origin", "provider_native")
+    data.text("driver", "claudeAgent")
+    data.text("workflowId", j.tool)
+    if !a.model.is_empty() { data.text("model", a.model) }
+    data.text("prompt", "$origin\n${a.title}")
+    data.text("progress", if a.activity.is_empty() { origin } else { "$origin · ${a.activity}" })
+    if !step.is_empty() { data.raw("activityStep", step) }
+    data.raw("result", if result.is_empty() { "null" } else { t3.provider.js.q(result) })
+    out.item_in(j.run, "workflow:${j.tool}:${a.id}", "subagent", status, a.title, data.done())
+    if status != "in_progress" { j.journal.workers[index].done = true }
+}
+
+/// If a worker left no result, a successful parent alone is not evidence that it succeeded.
+fn ClaudeWorkflow.settle(mut j: ClaudeWorkflow, mut out: Out) {
+    let how = if j.status == "completed" { "interrupted" } else { j.status.clone() }
+    for i in 0..j.journal.workers.len() {
+        if !j.journal.workers[i].done { j.worker(i, how, "The workflow ended without a result for this agent.", mut out) }
+    }
+    j.show(mut out)
+}

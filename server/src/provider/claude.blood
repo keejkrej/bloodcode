@@ -45,6 +45,8 @@ pub struct Claude {
     priv open: std.OrderedMap<str, OpenItem>
     /// Subagents that outlive the tool call that started them.
     priv background: std.OrderedMap<str, OpenItem>
+    /// A workflow is one background tool call with its own changing set of agents.
+    workflows: ClaudeWorkflows = ClaudeWorkflows {}
     priv tools: Map<str, ClaudeTool>
     priv refused: Set<str>
     priv agent_text: Map<str, str>
@@ -132,7 +134,7 @@ pub fn Claude.is_known(c: Claude) -> bool { !c.session.is_empty() }
 /// The active run, or the one a background task still belongs to.
 pub fn Claude.run_id(c: Claude) -> str { c.last_run.clone() }
 /// Whether work goes on, or is due, that would end with the process.
-pub fn Claude.has_work(c: Claude, ms: u64) -> bool { c.background.len() > 0 || c.working.len() > 0 || c.crons > 0 || ms < c.wakes_ms }
+pub fn Claude.has_work(c: Claude, ms: u64) -> bool { c.background.len() > 0 || c.workflows.active() || c.working.len() > 0 || c.crons > 0 || ms < c.wakes_ms }
 /// Why the process must be given up on, when it never answered its first request.
 pub fn Claude.overdue(c: Claude, ms: u64) -> Option<str> {
     if c.run.is_none() || !c.about.is_empty() || ms < c.started_ms + CODEX_START_DEADLINE_MS { return .None }
@@ -227,6 +229,7 @@ pub fn Claude.launched(mut c: Claude) {
     c.calls.clear()
     c.message = ""
     c.working.clear()
+    c.workflows.jobs.clear()
     c.wakes_ms = 0
     c.crons = 0
     c.steers.clear()
@@ -575,6 +578,7 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         "background_tasks_changed" => {
             c.working.clear()
             for task in t3.provider.js.list(v, "tasks") { c.working.insert(t3.provider.js.text(task, "task_id")) }
+            c.workflows.listed(c.working, out.ms)
         }
         "peer_message_hold" => {
             if c.last_run.is_empty() { return }
@@ -596,6 +600,15 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         "task_started" => {
             let id = t3.provider.js.text(v, "tool_use_id")
             if t3.provider.js.flag(v, "is_backgrounded") { c.working.insert(t3.provider.js.text(v, "task_id")) }
+            if t3.provider.js.text(v, "task_type") == "local_workflow" {
+                if c.tools.lookup(id) is .Some(tool) && tool.name == "Workflow" {
+                    if c.open.contains(id) && c.workflows.started(c.last_run, c.session, id, tool.input, v, mut out) {
+                        c.open.remove(id)
+                        c.children = true
+                    }
+                }
+                return
+            }
             // One that starts in the background has its result already.
             if t3.provider.js.text(v, "task_type") != "local_bash" || t3.provider.js.flag(v, "is_backgrounded") || c.tails.any({ t => t.item == id }) { return }
             let .Some(item) = c.open.get_cloned(id) else { return }
@@ -604,6 +617,7 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
         }
         "task_progress" => {
             let id = t3.provider.js.text(v, "tool_use_id")
+            if c.workflows.update(v, mut out) { return }
             claude_agent(mut c, id, "in_progress", t3.provider.js.word(v, "description"), .None, mut out)
         }
         "task_updated" => {
@@ -611,9 +625,11 @@ fn claude_system(mut c: Claude, v: std.json.Value, mut out: Out) {
             let id = t3.provider.js.text(v, "task_id")
             if t3.provider.js.flag(patch, "is_backgrounded") { c.working.insert(id.clone()) }
             if ["completed", "failed", "killed", "stopped"].any({ s => s == t3.provider.js.text(patch, "status") }) { let _ = c.working.remove(id) }
+            let _ = c.workflows.update(v, mut out)
         }
         "task_notification" => {
             c.working.remove(t3.provider.js.text(v, "task_id"))
+            if c.workflows.update(v, mut out) { return }
             let id = t3.provider.js.text(v, "tool_use_id")
             // A subagent in the foreground is settled by its own tool result.
             if !c.background.contains(id) { return }
@@ -773,8 +789,17 @@ fn claude_assistant(mut c: Claude, v: std.json.Value, mut out: Out) {
         }
         return
     }
-    // What a failed request says is repeated by the result, which becomes the error.
-    if c.run.is_none() { return }
+    if c.run.is_none() {
+        // A task notification can wake Claude between user turns. A workflow it launches
+        // then still belongs to this session, without a new user turn or assistant reply.
+        if c.last_run.is_empty() || c.session.is_empty() || t3.provider.js.text(v, "session_id") != c.session { return }
+        for b in t3.provider.js.list(m, "content") {
+            if t3.provider.js.text(b, "type") == "tool_use" && t3.provider.js.text(b, "name") == "Workflow" {
+                claude_tool(mut c, t3.provider.js.text(b, "id"), "Workflow", t3.provider.js.sub(b, "input"), mut out)
+            }
+        }
+        return
+    }
     if t3.provider.js.word(m, "model") is .Some(model) { if !c.models.contains(model) { c.models.push(model) } }
     c.session = t3.provider.js.word(v, "session_id") ?? c.session.clone()
     if c.copying {
@@ -890,6 +915,7 @@ fn claude_step(status: str) -> str {
 
 fn claude_agent(mut c: Claude, id: str, status: str, progress: Option<str>, result: Option<str>, mut out: Out) {
     let .Some(tool) = c.tools.lookup(id) else { return }
+    if !(tool.name is "Agent" | "Task") { return }
     if !c.open.contains(id) && !c.background.contains(id) { return }
     let title = t3.provider.js.word(tool.input, "description") ?? ""
     let o = t3.provider.js.Obj.new()
@@ -1039,7 +1065,11 @@ fn claude_results(mut c: Claude, v: std.json.Value, mut out: Out) {
             let due = (t3.provider.js.int(result, "scheduledFor") ?? 0) - out.wall_ms
             c.wakes_ms = if due > 0 { out.ms + due.to_u64() } else { 0 }
         }
-        if tool.name == "Agent" || tool.name == "Task" {
+        if tool.name == "Workflow" && !c.open.contains(id) && !c.workflows.owns(id) { continue }
+        if tool.name == "Workflow" && c.workflows.launched(c.last_run, c.session, id, tool.input, result, status, mut out) {
+            c.open.remove(id)
+            c.children = true
+        } else if tool.name == "Agent" || tool.name == "Task" {
             let waits = t3.provider.js.flag(result, "isAsync") || t3.provider.js.text(result, "status") == "async_launched" || t3.provider.js.text(result, "status") == "remote_launched"
             if waits && status == "completed" {
                 if c.open.remove(id) is .Some(item) { c.background.insert(id.clone(), item) }
@@ -1368,6 +1398,8 @@ fn claude_finish(mut c: Claude, move how: t3.core.ProviderEventKind, mut out: Ou
 
 /// The process ends, and background agents with it.
 pub fn Claude.left(mut c: Claude, how: str, mut out: Out) {
+    c.workflows.close(how, mut out)
+    c.working.clear()
     let lost = std.mem.replace(mut c.background, std.OrderedMap.new())
     lost.for_each { _, item => out.item(item.id, item.kind, how, item.title, item.data) }
 }

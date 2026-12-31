@@ -36,6 +36,12 @@ out/chatdemo --headless-render x.png --state family    # also crew agents aside 
 
 Forks and side chats show when the server announces `sideChats`; agents show when a thread has some.
 
+Claude Code's local workflow workers appear in **Lineage** and the **Subagents** panel.
+Select a worker to see its workflow, phase, sampled tool activity and result. The sidebar counts
+active workers even after the parent replies or you open another thread. Finished workers are under
+**Previous agents**. Claude manages them inside the parent session, so they have no independent
+thread or individual stop button. Stopping the thread ends its background work.
+
 ## Missing compared with the original
 
 - Side chats and agents open in place of the conversation, not beside it: a connection follows one thread

@@ -1,0 +1,115 @@
+/// Read-only compatibility for Workflow calls saved before their agents were tracked.
+/// Look at this snapshot's own calls only, never inherited or off-window items. The
+/// shell and the event log must never count historical workers as live tasks.
+namespace t3.orch
+
+fn older_workflows(projection: J) -> Vec<J> {
+    let calls: Vec<J> = []
+    let .Some(.Arr(owners)) = projection.get("providerThreads") else { return calls }
+    if !owners.any(|t| t.is_str("driver", "claudeAgent")) { return calls }
+    let .Some(.Arr(items)) = projection.get("turnItems") else { return calls }
+    let i = items.len()
+    while i > 0 && calls.len() < 4 {
+        i -= 1
+        let .Raw(raw) = items[i] else { continue }
+        if !raw.contains("\"Workflow\"") { continue }
+        let call = J.stored(raw)
+        if call.is_str("type", "dynamic_tool") && call.is_str("toolName", "Workflow") && call.is_str("status", "completed")
+            && call.lacks("title") && call.get("nativeItemRef") is .Some(r) && r.is_str("driver", "claudeAgent") {
+            calls.push(call)
+        }
+    }
+    calls
+}
+
+fn show_workflow_history(db: sqlite.Db, mut projection: J, local: t3.provider.ClaudeStorage) needs { sqlite.Raw, std.sys.Fs } {
+    if local.home.is_empty() { return }
+    let calls = older_workflows(projection)
+    if calls.is_empty() { return }
+    let thread = (projection.copy_at("thread") ?? J.Null).str_or("id", "")
+    let folders = local.projects()
+    let agents: Vec<J> = []
+    let left = 524288u64
+    for call in calls {
+        let run = call.str_at("runId") ?? continue
+        let tool = native_id(call) ?? continue
+        let owner = call.str_at("providerThreadId") ?? continue
+        let .Ok(.Some(source)) = try record(db, "provider_threads", thread, "provider_thread_id = ?2", [.Text(owner)]) else { continue }
+        if !source.is_str("driver", "claudeAgent") { continue }
+        let .Some(.Str(session)) = source.path("nativeThreadRef", "nativeId") else { continue }
+        let account = source.str_at("providerInstanceId") ?? continue
+        let root = folders.lookup(account) ?? continue
+        // The snapshot only carries the task id. Consult the saved receipt locally.
+        let detail = (try read_item(db, thread, call.str_or("id", ""))).ok() ?? continue
+        let receipt = detail.get("output") ?? continue
+        for e in t3.provider.workflow_history(root, session, tool, receipt.text()) {
+            let .Item { item_id, title, status, data, .. } = e else { continue }
+            let agent = J.stored(data)
+            agent.set("id", .Str(provided_id("node", "claudeAgent", item_id)))
+            agent.set("nativeTaskRef", native_ref("claudeAgent", item_id))
+            agent.set("threadId", .Str(thread.clone()))
+            agent.set("runId", .Str(run.clone()))
+            agent.set("parentNodeId", .Str(root_node_id(run)))
+            agent.set("providerInstanceId", .Str(account.clone()))
+            agent.set("providerThreadId", .Null)
+            agent.set("childThreadId", .Null)
+            agent.set("model", .Null)
+            agent.set("modelSelection", .Null)
+            agent.set("createdBy", .Str("agent"))
+            agent.set("title", .Str(title.clone()))
+            agent.set("status", .Str(status.clone()))
+            // The journal provides no per-worker clock. Avoid inventing a duration.
+            agent.set("startedAt", .Null)
+            agent.set("completedAt", .Null)
+            agent.set("updatedAt", call.copy_at("updatedAt") ?? .Null)
+            let size = agent.text().len()
+            if size > left { break }
+            left -= size
+            agents.push(agent)
+        }
+    }
+    if agents.is_empty() { return }
+    let .Some(.Arr(current)) = projection.copy_at("subagents") else { return }
+    for a in current { agents.push(a.clone()) }
+    projection.set("subagents", .Arr(agents))
+}
+
+test "older Claude workflow cards come from the stored receipt and never start tasks" {
+    provide { std.sys.Host, sqlite.Raw } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = sqlite.Db.open(":memory:", .ReadWrite)?
+        defer sqlite.Db.close(move db)
+        db.script(r#"
+            CREATE TABLE orchestration_v2_projection_provider_threads(thread_id,provider_thread_id,payload_json);
+            CREATE TABLE orchestration_v2_projection_turn_items(thread_id,turn_item_id,payload_json);
+            INSERT INTO orchestration_v2_projection_provider_threads VALUES ('thread','account',
+              '{"driver":"claudeAgent","providerInstanceId":"claudeAgent","nativeThreadRef":{"nativeId":"session"}}');
+        "#)?
+        let path = t3.platform.join(dir.path(), ".claude/projects/-project/session/subagents/workflows/wf_a")
+        std.sys.Fs.make_dir_all(path)?
+        let file = t3.platform.join(path, "journal.jsonl")
+        let journal = r#"{"type":"started","agentId":"a","label":"build"}
+{"type":"started","agentId":"b","label":"verify"}
+{"type":"result","agentId":"a","result":"Built it"}"#
+        std.sys.Fs.write_atomic(file, journal)?
+        let call = J.stored(r#"{"type":"dynamic_tool","id":"item","runId":"r","providerThreadId":"account","status":"completed","title":null,"nativeItemRef":{"driver":"claudeAgent","nativeId":"w"},"toolName":"Workflow","output":{"taskId":"t","taskType":"local_workflow","status":"async_launched","runId":"wf_a","workflowName":"test"}}"#)
+        let receipt = call.copy_at("output") ?? J.Null
+        receipt.set("transcriptDir", .Str(path))
+        call.set("output", receipt)
+        let _ = rows(db, "INSERT INTO orchestration_v2_projection_turn_items VALUES ('thread','item',?) RETURNING 1", [.Text(call.text())])?
+        wire_item(mut call)
+        let snapshot = J.stored(r#"{"thread":{"id":"thread"},"providerThreads":[{"driver":"claudeAgent"}],"subagents":[{"id":"other"}]}"#)
+        snapshot.set("turnItems", .Arr([.Raw(call.text())]))
+        let local = t3.provider.ClaudeStorage.of(dir.path(), dir.path(), [])
+        let opened = snapshot.clone()
+        show_workflow_history(db, mut opened, local)
+        let agents = members(opened, "subagents")
+        assert agents.len() == 3 && agents[2].is_str("id", "other")
+        assert agents[0].is_str("status", "completed") && agents[0].is_str("title", "build") && agents[0].is_str("result", "Built it")
+        assert agents[1].is_str("status", "interrupted") && agents[1].is_str("runId", "r")
+        db.script("UPDATE orchestration_v2_projection_provider_threads SET thread_id = 'another'")?
+        show_workflow_history(db, mut snapshot, local)
+        assert snapshot.len_at("subagents") == 1
+    }
+}
