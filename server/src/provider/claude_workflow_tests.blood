@@ -1,0 +1,246 @@
+namespace t3.provider
+
+test "a Claude workflow keeps running after the launch and the parent reply" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"u","name":"Workflow","input":{"script":"phase('Build')"}}]}}"#, mut out)
+    c.line(r#"{"type":"system","subtype":"task_started","task_id":"w1","tool_use_id":"u","task_type":"local_workflow","workflow_name":"build"}"#, mut out)
+    c.line(r#"{"type":"user","tool_use_result":{"status":"async_launched","taskId":"w1","taskType":"local_workflow","workflowName":"build","runId":"wf_1"},"message":{"content":[{"type":"tool_result","tool_use_id":"u","content":"launched"}]}}"#, mut out)
+    c.line(r#"{"type":"result","subtype":"success","is_error":false}"#, mut out)
+    assert !c.busy() && c.has_work(1000000)
+    assert !outline(out.events).contains("dynamic_tool:completed")
+    assert !outline(out.events).contains("subagent:in_progress")
+    c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"completed","summary":"Six builds succeeded"}"#, mut out)
+    assert !c.has_work(1000000)
+    let data = item_data(out.events, "dynamic_tool:completed")
+    assert data.contains("Six builds succeeded") && data.contains("phase('Build')") && data.contains("wf_1")
+}
+
+priv fn launch_workflow(dir: str) -> Claude {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"u","name":"Workflow","input":{"name":"port"}}]}}"#, mut out)
+    let receipt = "{\"status\":\"async_launched\",\"taskId\":\"w1\",\"workflowName\":\"port\",\"runId\":\"wf_1\",\"transcriptDir\":${t3.provider.js.q(dir)}}"
+    c.line("{\"type\":\"user\",\"tool_use_result\":$receipt,\"message\":{\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"u\",\"content\":\"launched\"}]}}", mut out)
+    c.line(r#"{"type":"result","subtype":"success","is_error":false}"#, mut out)
+    c
+}
+
+test "Claude workflow agents start between turns and return their own results on the original turn" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = t3.platform.join(dir.path(), "-repo/s/subagents/workflows/wf_1")
+        let c = launch_workflow(path)
+        let out = Out.new()
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == 0
+        std.sys.Fs.make_dir_all(path)?
+        let file = t3.platform.join(path, "journal.jsonl")
+        let started = "{\"type\":\"started\",\"agentId\":\"a1\",\"label\":\"editor\",\"phase\":\"Survey\"}\n"
+        let other = "{\"type\":\"started\",\"agentId\":\"a2\",\"label\":\"keys\",\"phase\":\"Survey\"}\n"
+        std.sys.Fs.write_atomic(file, "$started${other[0..12]}")?
+        out.ms = 1000
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == 1
+        let .Item { item_id, title, kind, status, data } = out.events[0].clone() else { assert false; return }
+        assert title.contains("editor") && kind == "subagent" && status == "in_progress" && data.contains("Survey")
+        c.start(turn_for("r2", "status", "full-access"), [], mut out)
+        out.events.clear()
+        let done = "{\"type\":\"result\",\"agentId\":\"a1\",\"result\":{\"found\":4}}\n"
+        std.sys.Fs.write_atomic(file, "$started$other$done")?
+        out.ms = 2000
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:in_progress", "subagent:completed"]
+        let .Item { item_id: finished, data: result, .. } = out.events[1] else { assert false; return }
+        assert item_id == finished && out.item_runs.lookup(finished) == .Some("r1")
+        assert t3.provider.js.text(t3.provider.js.parse(result) ?? .Null, "result") == r#"{"found":4}"#
+        out.events.clear()
+        out.ms = 3000
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == 0
+        std.sys.Fs.write_atomic(file, "$started$other$done{\"type\":\"result\",\"agentId\":\"a2\",\"result\":\"ready\"}\n")?
+        c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"completed","summary":"Done"}"#, mut out)
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:completed", "dynamic_tool:completed"]
+        assert item_data(out.events, "subagent:completed").contains("ready")
+        assert !c.has_work(3000) && c.busy()
+    }
+}
+
+test "Claude workflow previews show only tool activity from the matching worker" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = t3.platform.join(dir.path(), "-repo/s/subagents/workflows/wf_1")
+        std.sys.Fs.make_dir_all(path)?
+        let c = launch_workflow(path)
+        let out = Out.new()
+        std.sys.Fs.write_atomic(t3.platform.join(path, "journal.jsonl"), "{\"type\":\"started\",\"agentId\":\"a1\",\"label\":\"editor\",\"phase\":\"Survey\"}\n")?
+        let file = t3.platform.join(path, "agent-a1.jsonl")
+        let tool = r#"{"type":"assistant","agentId":"a1","sessionId":"s","message":{"role":"assistant","model":"claude-haiku-4-5","content":[{"type":"thinking","thinking":"private"},{"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"/private/code/main.ts"}}]}}"#
+        let other = tool.replace("a1", "other").replace("Read", "wrong")
+        let unrelated = tool.replace("\"s\"", "\"another\"").replace("Read", "wrong")
+        let user = tool.replace("assistant", "user").replace("Read", "wrong")
+        std.sys.Fs.write_atomic(file, "$tool\n$other\n$unrelated\n$user\n")?
+        c.workflows.follow(dir.path(), mut out)
+        let .Item { data, .. } = out.events[out.events.len() - 1] else { assert false; return }
+        assert data.contains("Read main.ts") && data.contains("read-1") && data.contains("claude-haiku-4-5")
+        assert !data.contains("wrong") && !data.contains("private")
+        out.events.clear()
+        out.ms = 1000
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == 0
+        std.sys.Fs.write_atomic(file, "$tool\n${tool.replace("read-1", "read-2")}\n")?
+        out.ms = 2000
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:in_progress"] && item_data(out.events, "subagent:in_progress").contains("read-2")
+        c.left("interrupted", mut out)
+        assert !c.has_work(3000) && outline(out.events).contains("subagent:interrupted")
+    }
+}
+
+test "Claude workflow journals must belong to this account, session and run" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let projects = t3.platform.join(dir.path(), "projects")
+        assert workflow_projects(["CLAUDE_CONFIG_DIR=."], dir.path(), "home").ends_with("projects")
+        assert workflow_projects(["CLAUDE_CONFIG_DIR=${dir.path()}"], "ignored", "home") == projects
+        for bad in ["elsewhere/-repo/s/subagents/workflows/wf_1", "projects/-repo/other/subagents/workflows/wf_1", "projects/-repo/s/subagents/workflows/wf_2", "projects/-repo/s/subagents/wf_1"] {
+            let path = t3.platform.join(dir.path(), bad)
+            std.sys.Fs.make_dir_all(path)?
+            std.sys.Fs.write_atomic(t3.platform.join(path, "journal.jsonl"), "{\"type\":\"started\",\"agentId\":\"a1\"}\n")?
+            let c = launch_workflow(path)
+            let out = Out.new()
+            c.workflows.follow(projects, mut out)
+            assert out.events.len() == 0
+            c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"failed","summary":"Failed to run"}"#, mut out)
+            c.workflows.follow(projects, mut out)
+            assert outline(out.events) == ["dynamic_tool:failed"] && !c.has_work(0)
+        }
+    }
+}
+
+test "Claude workflow final status wins over late progress, repeated rows and incomplete work" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = t3.platform.join(dir.path(), "-repo/s/subagents/workflows/wf_1")
+        std.sys.Fs.make_dir_all(path)?
+        let one = r#"{"type":"started","agentId":"a1","label":"build"}"#
+        let two = one.replace("a1", "a2")
+        let wrong = one.replace("a1", "../x")
+        let done = r#"{"type":"result","agentId":"a1","result":"ok"}"#
+        std.sys.Fs.write_atomic(t3.platform.join(path, "journal.jsonl"), "garbage\n$one\n$wrong\n$done\n$done\n$one\n$two\n")?
+        let c = launch_workflow(path)
+        let out = Out.new()
+        c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"completed","summary":"Done"}"#, mut out)
+        c.line(r#"{"type":"system","subtype":"task_progress","task_id":"w1","description":"outdated"}"#, mut out)
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:in_progress", "subagent:completed", "subagent:in_progress", "subagent:interrupted", "dynamic_tool:completed"]
+        assert !c.has_work(0) && item_data(out.events, "dynamic_tool:completed").contains("Done")
+    }
+}
+
+test "Claude workflow task lists tolerate a late notification and settle lost work" {
+    provide { std.sys.Host } {
+        let c = launch_workflow("missing")
+        let out = Out.new()
+        c.line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"w1"}]}"#, mut out)
+        c.line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#, mut out)
+        out.ms = 1000
+        c.workflows.follow("", mut out)
+        assert c.has_work(out.ms) && out.events.len() == 0
+        c.line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"w1"}]}"#, mut out)
+        out.ms = 5000
+        c.workflows.follow("", mut out)
+        assert out.events.len() == 0
+        c.line(r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#, mut out)
+        out.ms = 8000
+        c.workflows.follow("", mut out)
+        assert !c.has_work(out.ms) && outline(out.events) == ["dynamic_tool:interrupted"]
+    }
+}
+
+test "Claude workflow notifications cannot reopen a finished task or close a newer one" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"tool_use","id":"u","name":"Workflow","input":{}}]}}"#, mut out)
+    c.line(r#"{"type":"system","subtype":"task_started","task_id":"w1","tool_use_id":"u","task_type":"local_workflow","run_id":"02"}"#, mut out)
+    let launched = r#"{"type":"user","tool_use_result":{"status":"async_launched","taskId":"w1","taskType":"local_workflow","workflowName":"check"},"message":{"content":[{"type":"tool_result","tool_use_id":"u","content":"launched"}]}}"#
+    c.line(launched, mut out)
+    out.events.clear()
+    c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","run_id":"01","status":"completed"}"#, mut out)
+    assert c.has_work(0) && out.events.len() == 0
+    c.line(r#"{"type":"system","subtype":"task_progress","task_id":"w1","run_id":"02","tool_use_id":"u","description":"Running the second phase"}"#, mut out)
+    assert outline(out.events) == ["dynamic_tool:in_progress"]
+    assert item_data(out.events, "dynamic_tool:in_progress").contains("second phase")
+    c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","run_id":"02","status":"stopped"}"#, mut out)
+    assert !c.has_work(0) && outline(out.events).contains("dynamic_tool:interrupted")
+    out.events.clear()
+    c.line(launched, mut out)
+    assert out.events.len() == 0 && !c.has_work(0)
+}
+
+test "Claude workflow started in an automatic continuation stays with the previous user turn" {
+    let c = claude_running("full-access")
+    let out = Out.new()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"m","content":[{"type":"text","text":"Checking"}]}}"#, mut out)
+    c.line(r#"{"type":"result","subtype":"success","is_error":false}"#, mut out)
+    out.events.clear()
+    c.line(r#"{"type":"assistant","session_id":"s","message":{"id":"later","content":[{"type":"text","text":"internal"},{"type":"tool_use","id":"u2","name":"Workflow","input":{}}]}}"#, mut out)
+    c.line(r#"{"type":"user","tool_use_result":{"status":"async_launched","taskId":"w2","taskType":"local_workflow","workflowName":"survey"},"message":{"content":[{"type":"tool_result","tool_use_id":"u2","content":"launched"}]}}"#, mut out)
+    assert !c.busy() && c.has_work(0) && out.item_runs.lookup("u2") == .Some("r1")
+    assert !outline(out.events).contains("assistant_message:completed")
+    c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w2","status":"failed","summary":"Survey failed"}"#, mut out)
+    assert !c.has_work(0) && item_data(out.events, "dynamic_tool:failed").contains("Survey failed")
+}
+
+test "Claude workflow drains a large phase over several reads and lets the final summary win" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = t3.platform.join(dir.path(), "-repo/s/subagents/workflows/wf_1")
+        std.sys.Fs.make_dir_all(path)?
+        let c = launch_workflow(path)
+        let out = Out.new()
+        let body = "x".repeat(WORKFLOW_READ + 2)
+        body.push("\n")
+        for i in 0..(WORKFLOW_BATCH + 1) {
+            body.push("{\"type\":\"result\",\"agentId\":\"a$i\",\"result\":\"ok\"}\n")
+        }
+        std.sys.Fs.write_atomic(t3.platform.join(path, "journal.jsonl"), body)?
+        c.line(r#"{"type":"system","subtype":"task_updated","task_id":"w1","patch":{"status":"completed"}}"#, mut out)
+        c.workflows.follow(dir.path(), mut out)
+        assert c.has_work(0) && out.events.len() == 0
+        c.line(r#"{"type":"system","subtype":"task_notification","task_id":"w1","status":"completed","summary":"All done"}"#, mut out)
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == 0 && c.has_work(0)
+        c.workflows.follow(dir.path(), mut out)
+        assert out.events.len() == WORKFLOW_BATCH && c.has_work(0)
+        out.events.clear()
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:completed", "dynamic_tool:completed"] && !c.has_work(0)
+        assert item_data(out.events, "dynamic_tool:completed").contains("All done")
+    }
+}
+
+test "Claude workflow patch alone settles an agent on failure" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = t3.platform.join(dir.path(), "-repo/s/subagents/workflows/wf_1")
+        std.sys.Fs.make_dir_all(path)?
+        let c = launch_workflow(path)
+        let out = Out.new()
+        std.sys.Fs.write_atomic(t3.platform.join(path, "journal.jsonl"), "{\"type\":\"started\",\"agentId\":\"a\"}\n")?
+        c.workflows.follow(dir.path(), mut out)
+        assert outline(out.events) == ["subagent:in_progress"]
+        out.events.clear()
+        c.line(r#"{"type":"system","subtype":"task_updated","task_id":"w1","patch":{"status":"failed"}}"#, mut out)
+        out.ms = 3000
+        c.workflows.follow(dir.path(), mut out)
+        assert !c.has_work(out.ms) && outline(out.events) == ["subagent:failed", "dynamic_tool:failed"]
+    }
+}

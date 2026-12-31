@@ -12,6 +12,7 @@ fresh test homes. Linux was not tried.
 | --- | --- |
 | Codex, through `codex app-server` | Replays of recorded sessions. Real turns on `gpt-6-luna` through the whole server: a command approved, one declined, a stop while a command ran, a follow-up, a follow-up after a restart, a steer, a question, an image, and going back to an earlier turn. |
 | Claude Code, through its stream-json protocol | The same list, on `claude-haiku-4-5`. |
+| Claude Code dynamic workflows | A stand-in launches a local workflow, changes phase between replies and returns each worker's result. The check reopens the thread during the run and after a server restart. |
 | A provider instance with a missing saved credential | Its initial and refreshed snapshots report `availability: "unavailable"`. A scripted executable records that neither status nor folder checks start it with a value from the shell. Automatic writers skip it, and restoring the credential allows the next probe. |
 | Live output of a running command (`tail.blood`) | One real turn each through the whole server, with a command that prints six lines a second apart. Claude: 0, 3, 4, 5 and 6 lines while it ran, then all six. Codex: 0 to 5, then 6; it leaves out the first line itself, as in the official server's recording. Tests cover a split character, a file that shrinks, a fast writer, a file that never comes, and an interrupt. |
 | A new title for a running session | The thread was renamed during those turns, and the title was then in the provider's own record. For Codex this was seen with the real program and a stub for its model, because the check had a mistake in the real turn: that one only shows that the title a turn starts with arrives. |
@@ -129,6 +130,7 @@ blood test server/src/provider        # also vcs, terminal, files
 node tools/workspace-check.mjs PATH/TO/t3 PORT [TERM|KILL]    # no model is called
 node tools/agent-check.mjs PATH/TO/t3 PORT [codex|claude|both] [STEP,STEP…]
 node tools/claude-fork-check.mjs PATH/TO/t3 PORT     # a stand-in model
+node tools/claude-workflow-check.mjs PATH/TO/bloodcode PORT    # a stand-in with a local workflow journal
 node tools/mcp-check.mjs PATH/TO/t3 PORT [claude|codex]    # a stand-in model; uses PORT and PORT+1; about a minute
 node tools/idle-check.mjs PATH/TO/t3 PORT            # stand-ins; takes two and a half minutes
 node tools/steer-check.mjs PATH/TO/t3 PORT [claude|codex|old-claude|old-codex …]    # stand-in models; uses PORT and PORT+1
@@ -177,6 +179,26 @@ up to 40 times, 250 ms apart, and then reads what is new as often, at most 256 K
 prints faster, the middle is left out. There is no extra thread or process, and the file is open only while it is
 read. Following ends with the command's result, the turn, the session or the server, after one last read. The
 layout is Claude Code's own and may change; then only the live output is missing.
+
+## Claude Code dynamic workflows
+
+A successful `Workflow` launch can leave a local background task running for several turns.
+Bloodcode keeps its tool call open until Claude reports the outcome. The task id links progress and
+completion messages to that call. Each worker has its own subagent record on the launch turn.
+
+Claude Code keeps the worker starts, labels, phases and results in
+`projects/PROJECT/SESSION/subagents/workflows/RUN/journal.jsonl` under its configuration folder.
+The provider checks the account, session and run before reading the file. It follows new records
+every 750 ms, up to 1 MiB per read. For up to eight active workers per pass it also samples the
+last 64 KiB of each worker's file for the most recent tool name and, for file tools, the basename.
+The preview omits model text, command arguments and tool output. A worker result is limited to 64 KiB.
+This file layout belongs to Claude Code. If a journal is missing or its location cannot be verified,
+the workflow still has a tool call but no individual worker cards. Remote workflows have no local journal.
+
+Opening a thread from an older release can also show workers from up to four local workflow calls in
+the current snapshot. This reads the saved launch receipts and the first MiB of each matching journal,
+with a combined 512 KiB limit on recovered cards. It leaves the event log unchanged. A worker with no
+recorded result in a finished session appears as stopped. Reopening a thread never restarts a workflow.
 
 ## One Codex process for each thread
 
@@ -241,13 +263,13 @@ Providers:
 - A Codex skill named in a message to a running turn runs as another turn of the same run. The original queues a run of its own. A stop before that tells it as not delivered.
 - A message read late keeps its place in the chat, before the end of the reply it came into. Older Bloodcode versions recorded delivery on submission, so a restart cannot tell which of those messages the agent read.
 - A custom Claude model whose name is an alias such as `opus` is not kept from meaning Claude Code's own.
-- Work Claude starts by itself after a background task ends is dropped. MCP questions are cancelled, with a notice.
+- After a background task ends, Bloodcode tracks new Workflow calls in the same Claude session. Other work Claude starts by itself is dropped. MCP questions are cancelled, with a notice.
 - Claude's models are a fixed list. Its usage limits come from Claude Code (`limits.blood`) and were only tried with a stand-in's answers.
 - Codex's `/goal` and `/feedback` are not listed, because this server cannot do them.
 - The list Codex gives for no folder has 104 skills here and 149 on the official server. The lists for a folder, which clients show, are equal.
 - Skills: a deleted worktree is not replaced by its project's folder, plugin names are compared without Unicode normalization, plugins named in Claude's `--settings` argument count for skills but not for commands, and the folder list is not sent along with the server's config.
 - Names: no context from a linked GitHub issue, no new title on request or for a fork, and no other provider when usage limits are reached. The guard does not watch the CLIs that make names; after a SIGKILL of the server they end by themselves.
-- A title given inside Claude with `/rename` does not become the thread's title. A command that Claude starts in the background has no live output, as in the original. Commands of its subagents are not shown at all, so they have none either.
+- A title given inside Claude with `/rename` does not become the thread's title. Commands in the background or within a Claude subagent have no live output.
 - After the network changed, the original closes an idle session before its next turn, so that the agent does not wait on a dead connection. This server does not.
 - On Windows, and on a Linux without `ps` and `lsof`, a server that an agent started does not keep its idle session open. A background command does.
 - Usage limits refresh only when providers are checked again, not after each turn.

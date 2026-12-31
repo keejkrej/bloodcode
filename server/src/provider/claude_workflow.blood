@@ -1,0 +1,135 @@
+/// A Workflow call acknowledges the launch. The matching background task determines when
+/// the workflow ends, even if Claude has already replied or started a new turn.
+namespace t3.provider
+
+struct ClaudeWorkflows { jobs: Vec<ClaudeWorkflow> = [] }
+
+struct ClaudeWorkflow {
+    run: str
+    tool: str
+    task: str
+    /// The task's incarnation in the event stream. This is different from the journal's runId.
+    version: str = ""
+    session: str
+    name: str
+    input: str
+    launch: std.json.Value = .Null
+    progress: str = ""
+    status: str = "in_progress"
+    missing_since: Option<u64> = .None
+    finish_after: u64 = 0
+    journal: WorkflowJournal = WorkflowJournal {}
+}
+
+fn ClaudeWorkflows.active(w: ClaudeWorkflows) -> bool { w.jobs.len() > 0 }
+
+fn ClaudeWorkflows.owns(w: ClaudeWorkflows, tool: str) -> bool { w.jobs.any(|j| j.tool == tool) }
+
+/// Keep the script and the launch receipt available in the tool's details.
+fn ClaudeWorkflow.show(j: ClaudeWorkflow, mut out: Out) {
+    let output = t3.provider.js.Obj.new()
+    for key in t3.provider.js.keys(j.launch) { output.raw(key, t3.provider.js.raw(j.launch, key, "null")) }
+    output.text("workflowStatus", if j.status == "in_progress" { "running" } else { j.status })
+    if j.journal.workers.len() > 0 { output.int("agents", j.journal.workers.len().to_i64()) }
+    if !j.progress.is_empty() { output.text("progress", j.progress) }
+    let data = t3.provider.js.Obj.new()
+    data.text("toolName", "Workflow")
+    data.raw("input", j.input)
+    data.raw("output", output.done())
+    out.item_in(j.run, j.tool, "dynamic_tool", j.status, if j.name.is_empty() { "Workflow" } else { "Workflow · ${j.name}" }, data.done())
+}
+
+/// task_started may come first. A message with several tool results has no structured
+/// result for a single call, so the task id on this frame can be the only one we get.
+fn ClaudeWorkflows.started(mut w: ClaudeWorkflows, run: str, session: str, tool: str, input: std.json.Value, v: std.json.Value, mut out: Out) -> bool {
+    let task = t3.provider.js.word(v, "task_id") ?? return false
+    if w.jobs.any(|j| j.tool == tool || j.task == task) { return false }
+    let j = ClaudeWorkflow { run: run.clone(), session: session.clone(), tool: tool.clone(), task,
+        version: t3.provider.js.text(v, "run_id"), name: t3.provider.js.text(v, "workflow_name"), input: input.encode() }
+    j.show(mut out)
+    w.jobs.push(move j)
+    true
+}
+
+fn ClaudeWorkflows.launched(mut w: ClaudeWorkflows, run: str, session: str, tool: str, input: std.json.Value, result: std.json.Value, status: str, mut out: Out) -> bool {
+    let known = w.jobs.find_index(|j| j.tool == tool)
+    if status != "completed" {
+        if known is .Some(i) {
+            w.jobs[i].status = status.clone()
+            w.jobs[i].settle(mut out)
+            let _ = try w.jobs.remove(i)
+            return true
+        }
+        return false
+    }
+    let kind = t3.provider.js.text(result, "taskType")
+    if t3.provider.js.text(result, "status") != "async_launched" || !(kind is "" | "local_workflow") { return known.is_some() }
+    let task = t3.provider.js.word(result, "taskId") ?? return known.is_some()
+    if known is .Some(i) {
+        if w.jobs[i].task != task || !w.jobs[i].launch.is_null() { return true }
+    } else {
+        if w.jobs.any(|j| j.task == task) { return false }
+        w.jobs.push(ClaudeWorkflow { run: run.clone(), session: session.clone(), tool: tool.clone(), task, input: input.encode(), name: "" })
+    }
+    let i = known ?? (w.jobs.len() - 1)
+    w.jobs[i].launch = result.clone()
+    if t3.provider.js.word(result, "workflowName") is .Some(name) { w.jobs[i].name = name }
+    if w.jobs[i].finished() { w.jobs[i].finish_after = 0 } else { w.jobs[i].show(mut out) }
+    true
+}
+
+/// A full task list can arrive just before the final notification. Give the notification
+/// time to supply the outcome rather than guessing that a task that disappeared succeeded.
+fn ClaudeWorkflows.listed(mut w: ClaudeWorkflows, live: Set<str>, ms: u64) {
+    for i in 0..w.jobs.len() {
+        if live.contains(w.jobs[i].task) || w.jobs[i].status == "waiting" { w.jobs[i].missing_since = .None }
+        else if w.jobs[i].missing_since.is_none() { w.jobs[i].missing_since = .Some(ms) }
+    }
+}
+
+fn ClaudeWorkflows.update(mut w: ClaudeWorkflows, v: std.json.Value, mut out: Out) -> bool {
+    let task = t3.provider.js.text(v, "task_id")
+    let tool = t3.provider.js.text(v, "tool_use_id")
+    let i = w.jobs.find_index(|j| if task.is_empty() { j.tool == tool } else { j.task == task }) ?? return false
+    let version = t3.provider.js.text(v, "run_id")
+    if !version.is_empty() {
+        if version < w.jobs[i].version { return true }
+        w.jobs[i].version = version
+    }
+    let subtype = t3.provider.js.text(v, "subtype")
+    if w.jobs[i].finished() && subtype != "task_notification" { return true }
+    let change = if subtype == "task_updated" { t3.provider.js.sub(v, "patch") } else { v.clone() }
+    let state = match t3.provider.js.text(change, "status") {
+        "completed" => "completed"
+        "killed" | "stopped" | "interrupted" | "cancelled" => "interrupted"
+        "failed" => "failed"
+        "paused" => "waiting"
+        "running" | "pending" => "in_progress"
+        _ => if subtype == "task_notification" { "failed" } else { w.jobs[i].status.clone() }
+    }
+    let said = t3.provider.js.word(change, "summary") ?? t3.provider.js.word(change, "description") ?? w.jobs[i].progress.clone()
+    let progress = clip(said, 2048)
+    if state == w.jobs[i].status && progress == w.jobs[i].progress && subtype != "task_notification" { return true }
+    w.jobs[i].status = state
+    w.jobs[i].progress = progress
+    w.jobs[i].missing_since = .None
+    // The last result can be written just before this frame. Read it before settling the task.
+    if !w.jobs[i].finished() { w.jobs[i].show(mut out) }
+    // The final patch can precede both the notification with its summary and the receipt.
+    else if subtype == "task_updated" || w.jobs[i].launch.is_null() { w.jobs[i].finish_after = out.ms + 2000 }
+    else if !t3.provider.js.has(w.jobs[i].launch, "transcriptDir") {
+        w.jobs[i].show(mut out)
+        let _ = try w.jobs.remove(i)
+    } else { w.jobs[i].finish_after = 0 }
+    true
+}
+
+fn ClaudeWorkflow.finished(j: ClaudeWorkflow) -> bool { !(j.status is "in_progress" | "waiting") }
+
+fn ClaudeWorkflows.close(mut w: ClaudeWorkflows, status: str, mut out: Out) {
+    for i in 0..w.jobs.len() {
+        if !w.jobs[i].finished() { w.jobs[i].status = status.clone() }
+        w.jobs[i].settle(mut out)
+    }
+    w.jobs.clear()
+}
