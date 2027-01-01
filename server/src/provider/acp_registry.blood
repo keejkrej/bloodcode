@@ -1,0 +1,199 @@
+/// The registry is read by the server that will run the agent. Search results
+/// carry display metadata only. Prepare resolves an ID against the official
+/// index again, never against a URL, package or command sent by a client.
+namespace t3.provider
+
+const ACP_INDEX: str = "https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json"
+const ACP_INDEX_MAX: u64 = 1048576
+
+struct AcpAgent {
+    id: str, name: str, version: str, kind: str
+    entry: std.json.Value, target: std.json.Value
+}
+
+struct AcpProblem { reason: str, message: str }
+
+fn AcpProblem.json(p: AcpProblem) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("_tag", "AcpRegistryOperationError")
+    o.text("reason", p.reason)
+    o.text("message", p.message)
+    o.done()
+}
+
+fn acp_platform() -> str {
+    let arch = if std.os.host_cpu() is .Aarch64 { "aarch64" } else { "x86_64" }
+    "${t3.platform.os_name()}-$arch"
+}
+
+fn acp_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 || s.ends_with(".") { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { continue }
+        if i == 0 || (c != '-' && c != '_' && c != '.' && c != '+') { return false }
+    }
+    true
+}
+
+/// Windows treats device names as special even with a file extension. This
+/// check also applies to registry names used as installation directories.
+fn acp_device(name: str) -> bool {
+    let stem = std.text.ascii_lower_str(name.split(".")[0].trim())
+    if stem is "nul" | "aux" | "prn" | "con" | "conin$" | "conout$" { return true }
+    stem.len() == 4 && (stem.starts_with("com") || stem.starts_with("lpt")) && stem.byte(3) >= '0' && stem.byte(3) <= '9'
+}
+
+fn acp_https(s: str) -> bool { wire.acp_url_host(s).is_some() }
+
+/// Relative to a private installation directory, on every supported OS.
+fn acp_relative(s: str) -> Option<str> {
+    let path = slashed(s)
+    if path.starts_with("./") { path = path[2..path.len()].clone() }
+    if path.is_empty() || path.len() > 2048 || path.contains(":") { return .None }
+    for c in std.bytes.of_str(path) { if c < 32 || c == 127 { return .None } }
+    for part in path.split("/") {
+        if part.is_empty() || part.ends_with(".") || part.ends_with(" ") || acp_device(part) { return .None }
+    }
+    .Some(path)
+}
+
+fn acp_hex(s: str) -> bool {
+    if s.len() != 64 { return false }
+    for b in std.bytes.of_str(std.text.ascii_lower_str(s)) {
+        if !(b >= '0' && b <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// Only a package name and an exact version are accepted. A URL, tag, range
+/// or package manager option must never become part of the install command.
+fn acp_package(kind: str, spec: str) -> Option<(str, str)> {
+    if spec.len() > 256 { return .None }
+    let name = ""
+    let version = ""
+    if kind == "uvx" && spec.contains("==") {
+        let parts = spec.split("==")
+        if parts.len() != 2 { return .None }
+        name = parts[0].clone()
+        version = parts[1].clone()
+    } else {
+        let at = spec.rfind("@") ?? return .None
+        name = spec[0..at].clone()
+        version = spec[at + 1..spec.len()].clone()
+    }
+    if name.starts_with("@") && kind == "npx" {
+        let pieces = name[1..name.len()].clone().split("/")
+        if pieces.len() != 2 || !acp_name(pieces[0]) || !acp_name(pieces[1]) { return .None }
+    } else if !acp_name(name) { return .None }
+    if name.contains("+") { return .None }
+    if version.starts_with("v") || version.starts_with("V") { version = version[1..version.len()].clone() }
+    if !acp_name(version) { return .None }
+    let segments = version.split("+")
+    if segments.len() > 2 || segments[segments.len()-1].is_empty() { return .None }
+    let base = segments[0].split("-")[0].clone()
+    if segments[0].len() == base.len() + 1 { return .None }
+    let parts = base.split(".")
+    if parts.len() != 3 { return .None }
+    for part in parts {
+        if part.is_empty() { return .None }
+        for b in std.bytes.of_str(part) { if b < '0' || b > '9' { return .None } }
+    }
+    .Some((name, version))
+}
+
+fn acp_target_ok(kind: str, target: std.json.Value) -> bool {
+    if !target.is_object() { return false }
+    if kind == "binary" {
+        if !acp_https(t3.provider.js.text(target, "archive")) || acp_relative(t3.provider.js.text(target, "cmd")).is_none() { return false }
+        if t3.provider.js.has(target, "sha256") && !acp_hex(t3.provider.js.text(target, "sha256")) { return false }
+    } else if acp_package(kind, t3.provider.js.text(target, "package")).is_none() { return false }
+    let args = t3.provider.js.sub(target, "args")
+    if !args.is_null() && (!args.is_array() || args.len() > 64) { return false }
+    for arg in t3.provider.js.items(args) {
+        let value = arg.as_str() ?? return false
+        if value.len() > 1024 || value.contains("\0") { return false }
+    }
+    let env = t3.provider.js.sub(target, "env")
+    if !env.is_null() && !env.is_object() { return false }
+    for key in t3.provider.js.keys(env) {
+        let value = t3.provider.js.opt_text(env, key) ?? return false
+        if !env_name(key) || agent_mark(key) || value.len() > 1024 || value.contains("\0") { return false }
+    }
+    true
+}
+
+fn acp_agent(entry: std.json.Value, platform: str, preference: str) -> Option<AcpAgent> {
+    let id = t3.provider.js.text(entry, "id")
+    let name = t3.provider.js.word(entry, "name") ?? return .None
+    let version = t3.provider.js.text(entry, "version")
+    if !wire.acp_agent_id(id) || acp_device(id) || name.len() > 160 || !acp_name(version) || acp_device(version) { return .None }
+    let offers = t3.provider.js.sub(entry, "distribution")
+    for kind in ["binary", "npx", "uvx"] {
+        if preference != "auto" && preference != kind { continue }
+        let offer = t3.provider.js.sub(offers, kind)
+        let target = if kind == "binary" { t3.provider.js.sub(offer, platform) } else { offer }
+        if kind == "binary" && platform == "windows-aarch64" && target.is_null() {
+            target = t3.provider.js.sub(offer, "windows-x86_64")
+        }
+        if acp_target_ok(kind, target) {
+            return .Some(AcpAgent { id, name, version, kind: kind.clone(), entry: entry.clone(), target })
+        }
+    }
+    .None
+}
+
+fn AcpAgent.metadata(a: AcpAgent) -> str {
+    let o = t3.provider.js.Obj.new()
+    o.text("id", a.id)
+    o.text("name", a.name)
+    o.text("version", a.version)
+    o.text("description", clip(t3.provider.js.text(a.entry, "description"), 1024))
+    let authors: Vec<str> = []
+    for author in t3.provider.js.texts(a.entry, "authors") {
+        if authors.len() >= 16 { break }
+        authors.push(clip(author, 256))
+    }
+    o.raw("authors", t3.provider.js.strings(authors))
+    o.raw("license", or_null(clip(t3.provider.js.text(a.entry, "license"), 128)))
+    for key in ["website", "repository", "icon"] {
+        let url = t3.provider.js.text(a.entry, key)
+        o.raw(key, if acp_https(url) { t3.provider.js.q(url) } else { "null" })
+    }
+    o.text("distribution", a.kind)
+    o.text("integrity", if a.kind == "binary" && t3.provider.js.has(a.target, "sha256") { "sha256" } else { "registry" })
+    o.done()
+}
+
+fn AcpAgent.rank(a: AcpAgent, q: str) -> Option<u64> {
+    if q.is_empty() { return .Some(100) }
+    let name = std.text.lower(a.name)
+    if a.id == q || name == q { return .Some(0) }
+    if a.id.starts_with(q) || name.starts_with(q) { return .Some(10) }
+    let terms = std.text.replace(std.text.replace(std.text.replace(q, "\t", " "), "\n", " "), "\r", " ").split(" ").filter(|s| !s.is_empty())
+    let words = ""
+    for c in std.bytes.of_str("${a.id} $name") {
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { words.push_byte(c) } else { words.push(" ") }
+    }
+    let tokens = words.split(" ")
+    if !terms.any(|term| !tokens.any(|token| token.starts_with(term))) { return .Some(20) }
+    if !terms.any(|term| !a.id.contains(term) && !name.contains(term)) { return .Some(30) }
+    let authors = std.text.lower(std.text.join(t3.provider.js.texts(a.entry, "authors"), " "))
+    if !terms.any(|term| !authors.contains(term)) { return .Some(40) }
+    let all = "${a.id} $name $authors ${std.text.lower(t3.provider.js.text(a.entry, "description"))}"
+    if terms.any(|term| !all.contains(term)) { .None } else { .Some(50) }
+}
+
+fn acp_search(entries: Vec<std.json.Value>, platform: str, query: str, limit: u64) -> str {
+    let q = std.text.lower(query.trim())
+    let hits: Vec<(u64, str, str, str)> = []
+    for entry in entries {
+        let a = acp_agent(entry, platform, "auto") ?? continue
+        let rank = a.rank(q) ?? continue
+        hits.push((rank, std.text.lower(a.name), a.id.clone(), a.metadata()))
+    }
+    hits.sort_by({ a, b => if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) } })
+    let agents: Vec<str> = []
+    for i in 0..std.num.min(hits.len(), limit) { agents.push(hits[i].3.clone()) }
+    "{\"agents\":${t3.provider.js.array(agents)}}"
+}

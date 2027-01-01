@@ -1,0 +1,89 @@
+/// I/O for the two ACP Registry RPCs. The provider maintenance worker
+/// serializes preparations. Reading the catalog never installs or runs an agent.
+namespace t3.provider
+
+fn acp_cache(home: str) -> str { t3.platform.below(home, "caches/acp-registry/registry.json") }
+
+fn acp_entries(raw: str) -> Option<Vec<std.json.Value>> {
+    if raw.len() > ACP_INDEX_MAX { return .None }
+    let index = t3.provider.js.parse(raw) ?? return .None
+    if !acp_name(t3.provider.js.text(index, "version")) { return .None }
+    let entries = t3.provider.js.sub(index, "agents")
+    if !entries.is_array() || entries.len() > 512 { return .None }
+    .Some(t3.provider.js.items(entries))
+}
+
+fn cached_acp(home: str, since: i64) -> Option<Vec<std.json.Value>> needs { std.sys.Fs } {
+    let path = acp_cache(home)
+    if !(wire.check_private_dir(t3.platform.join(home, "caches")) ?? false) || !(wire.check_private_dir(t3.platform.below(home, "caches/acp-registry")) ?? false) { return .None }
+    if (try wire.check_private_file(path)).is_err() { return .None }
+    let stat = std.sys.Fs.lstat(path) ?? return .None
+    if stat.modified.ns < since || stat.len > ACP_INDEX_MAX { return .None }
+    acp_entries(std.sys.Fs.read_text(path) ?? return .None)
+}
+
+fn acp_cache_write(home: str, raw: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    wire.private_dir(t3.platform.join(home, "caches"))?
+    wire.private_dir(t3.platform.below(home, "caches/acp-registry"))?
+    let path = acp_cache(home)
+    wire.check_private_file(path)?
+    std.sys.Fs.write_atomic(path, raw)?
+}
+
+fn acp_host_env(host: Host) -> Vec<str> {
+    instance_env(Instance { id: "", driver: wire.ACP_DRIVER, binary: "" }, host.around, host.home)
+}
+
+fn acp_fetch_args(url: str, seconds: u64, size: u64) -> Vec<str> {
+    ["-q", "--fail", "--silent", "--location", "--max-redirs", "8", "--proto", "=https", "--proto-redir", "=https",
+        "--globoff", "--connect-timeout", "10", "--max-time", "$seconds", "--max-filesize", "$size", "--url", url.clone()]
+}
+
+fn acp_index(host: Host, fresh: bool) -> Vec<std.json.Value> needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { AcpProblem } {
+    if !fresh && cached_acp(host.home, std.sys.Clock.wall().ns - 300_000_000_000) is .Some(entries) { return entries }
+    let curl = find_binary("curl", host.around.path) ?? fail AcpProblem { reason: "runner_unavailable", message: "Install curl on this machine to use the ACP Registry." }
+    let raw = probe(curl, acp_fetch_args(ACP_INDEX, 30, ACP_INDEX_MAX), acp_host_env(host), [0], 32_000_000_000, host.around.user_home) ?? ""
+    if acp_entries(raw) is .Some(entries) {
+        let _ = try acp_cache_write(host.home, raw)
+        return entries
+    }
+    if !fresh && cached_acp(host.home, 0) is .Some(entries) { return entries }
+    fail AcpProblem { reason: "registry_unavailable", message: "The ACP Registry could not be reached or returned an invalid catalog. Try again or run a local command." }
+}
+
+fn acp_lookup(entries: Vec<std.json.Value>, id: str, preference: str) -> AcpAgent fails { AcpProblem } {
+    for entry in entries {
+        if t3.provider.js.text(entry, "id") == id {
+            return acp_agent(entry, acp_platform(), preference) ?? fail AcpProblem { reason: "unsupported_distribution", message: "There is no compatible distribution of $id for ${acp_platform()}." }
+        }
+    }
+    fail AcpProblem { reason: "agent_not_found", message: "The ACP Registry has no agent with ID $id." }
+}
+
+fn acp_operation(host: Host, tag: str, payload: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AcpProblem } {
+    let v = t3.provider.js.parse(payload) ?? .Null
+    if tag == "server.searchAcpRegistry" {
+        let q = t3.provider.js.opt_text(v, "query") ?? fail AcpProblem { reason: "registry_unavailable", message: "Enter an ACP search query." }
+        let limit = t3.provider.js.int(v, "limit") ?? 20
+        let length: u64 = 0
+        for _ in q.trim().chars() { length += 1 }
+        if length > 120 || limit < 1 || limit > 512 {
+            fail AcpProblem { reason: "registry_unavailable", message: "Use up to 120 search characters and ask for 1 to 512 agents." }
+        }
+        return acp_search(acp_index(host, false)?, acp_platform(), q, limit.to_u64())
+    }
+    let id = t3.provider.js.word(v, "agentId") ?? ""
+    if !wire.acp_agent_id(id) { fail AcpProblem { reason: "agent_not_configured", message: "Enter a valid ACP Registry agent ID." } }
+    let preference = if t3.provider.js.has(v, "distribution") { t3.provider.js.text(v, "distribution") } else { "auto" }
+    if preference != "auto" && !wire.acp_distribution(preference) {
+        fail AcpProblem { reason: "unsupported_distribution", message: "Choose a supported ACP distribution." }
+    }
+    let agent = acp_lookup(acp_index(host, true)?, id, preference)?
+    prepare_acp(host, agent, preference)?
+    let o = t3.provider.js.Obj.new()
+    o.text("agentId", agent.id)
+    o.text("version", agent.version)
+    o.text("distribution", agent.kind)
+    o.flag("prepared", true)
+    o.done()
+}

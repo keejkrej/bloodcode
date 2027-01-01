@@ -1,9 +1,9 @@
 # Bloodcode
 
 Bloodcode is an unofficial rewrite of T3 Code's server, CLI and desktop app in Blood.
-Use the Mac or Windows app to work locally or control a Bloodcode server on another computer. Install
-Git and the Codex or Claude Code CLI separately on each machine that runs agents. Sign in
-to the provider there.
+Use the Mac or Windows app to work locally or control a Bloodcode server on another computer.
+Install Git on each machine that runs agents. Install and sign in to a CLI such as Codex or
+Claude Code there, or [add an ACP agent](docs/ACP.md) from the registry or a local command.
 
 Bloodcode runs alongside T3 Code with its own `bloodcode` command, service and
 [`~/.bloodcode` home](wire/src/identity.blood) (`%USERPROFILE%\.bloodcode` on Windows).
