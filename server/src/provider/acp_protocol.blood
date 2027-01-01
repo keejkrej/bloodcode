@@ -1,0 +1,121 @@
+/// T3 Code sends both generations' initialization fields. Older agents can
+/// choose v1 (some even echo 2 with v1 fields). Only the v2 response has info.
+namespace t3.provider
+
+const ACP_NEGOTIATE: str = r#"{"protocolVersion":2,"info":{"name":"bloodcode","title":"Bloodcode","version":"1"},"capabilities":{},"clientCapabilities":{"fs":{"readTextFile":false,"writeTextFile":false},"terminal":false},"clientInfo":{"name":"bloodcode","title":"Bloodcode","version":"1"}}"#
+
+fn acp_hello(driver: str) -> str { if driver == wire.ACP_DRIVER { ACP_NEGOTIATE.clone() } else { ACP_HELLO.clone() } }
+
+fn acp_v2(result: std.json.Value) -> bool {
+    t3.provider.js.int(result, "protocolVersion") == .Some(2) && t3.provider.js.sub(result, "info").is_object()
+}
+
+fn acp_supported(driver: str, result: std.json.Value) -> bool {
+    if t3.provider.js.int(result, "protocolVersion") == .Some(1) { return true }
+    if driver != wire.ACP_DRIVER || t3.provider.js.int(result, "protocolVersion") != .Some(2) { return false }
+    if acp_v2(result) { return t3.provider.js.sub(t3.provider.js.sub(result, "capabilities"), "session").is_object() }
+    t3.provider.js.has(result, "agentInfo") || t3.provider.js.has(result, "agentCapabilities")
+}
+
+fn acp_needs_v1(error: std.json.Value) -> bool {
+    let code = t3.provider.js.int(error, "code")
+    code == .Some(-32022) || code == .Some(-32602)
+}
+
+/// v2 names these fields explicitly. Some agents mix v1 options into v2
+/// responses, so accept both forms in handshakes, probes and live updates.
+fn acp_config_id(option: std.json.Value) -> str {
+    t3.provider.js.word(option, "configId") ?? t3.provider.js.text(option, "id")
+}
+
+fn acp_auth_offered(result: std.json.Value, id: str) -> bool {
+    id.is_empty() || t3.provider.js.list(result, "authMethods").any(|method| acp_method_id(method) == id)
+}
+
+fn AcpState.capabilities(mut a: AcpState, result: std.json.Value) {
+    a.v2 = acp_v2(result)
+    if a.v2 {
+        let session = t3.provider.js.sub(t3.provider.js.sub(result, "capabilities"), "session")
+        let mcp = t3.provider.js.sub(session, "mcp")
+        a.resume = true
+        a.http = t3.provider.js.sub(mcp, "http").is_object()
+        a.stdio = t3.provider.js.sub(mcp, "stdio").is_object()
+        a.images = t3.provider.js.sub(t3.provider.js.sub(session, "prompt"), "image").is_object()
+    } else {
+        let caps = t3.provider.js.sub(result, "agentCapabilities")
+        let sessions = t3.provider.js.sub(caps, "sessionCapabilities")
+        a.load = t3.provider.js.flag(caps, "loadSession") || t3.provider.js.has(sessions, "load")
+        a.resume = t3.provider.js.has(sessions, "resume")
+        a.http = t3.provider.js.flag(t3.provider.js.sub(caps, "mcpCapabilities"), "http")
+        a.stdio = true
+        a.images = t3.provider.js.flag(t3.provider.js.sub(caps, "promptCapabilities"), "image")
+    }
+}
+
+/// A v1 prompt reply is final. In v2 it acknowledges insertion only. The
+/// matching idle notification can arrive either side of that acknowledgement.
+fn LocalSession.acp_ack(mut s: LocalSession, result: std.json.Value, mut out: Out) {
+    if !s.acp.v2 { return s.acp_ended(result, mut out) }
+    // Both the empty preview acknowledgement and the newer messageId form
+    // confirm acceptance. Neither means the turn has completed.
+    if !result.is_object() {
+        return s.fail_local("The agent did not confirm the ACP prompt.", mut out)
+    }
+    s.acp.accepted = true
+    s.read_prompt(mut out)
+    if std.mem.replace(mut s.acp.idle, .None) is .Some(end) { s.acp_ended(end, mut out) }
+}
+
+fn LocalSession.acp_state(mut s: LocalSession, update: std.json.Value, mut out: Out) {
+    if !s.acp.v2 { return }
+    let state = t3.provider.js.text(update, "state")
+    if state == "running" || state == "requires_action" { s.acp.idle = .None; return }
+    if state != "idle" { return }
+    if !s.acp.accepted {
+        s.acp.idle = .Some(update.clone())
+        return
+    }
+    s.acp_ended(update, mut out)
+}
+
+fn LocalSession.acp_ended(mut s: LocalSession, result: std.json.Value, mut out: Out) {
+    let why = t3.provider.js.text(result, "stopReason")
+    let failed = why == "error" || why == "refusal" || !t3.provider.js.sub(result, "error").is_null()
+    let stopped = s.stopping || why == "cancelled"
+    acp_usage(t3.provider.js.sub(result, "usage"), s.model, stopped || failed, mut out)
+    if stopped { return s.finish(.TurnInterrupted, mut out) }
+    if why == "refusal" { return s.fail_local("The agent declined this prompt.", mut out) }
+    if failed { return s.fail_local("The ACP agent could not complete the prompt. Check the selected model and sign-in.", mut out) }
+    s.finish(.TurnCompleted, mut out)
+}
+
+/// Standard ACP usage counters are per prompt. Clamp optional subsets to
+/// their parent totals and leave usage unavailable if the agent omitted it.
+fn acp_usage(usage: std.json.Value, model: str, partial: bool, mut out: Out) {
+    let input = t3.provider.js.int(usage, "inputTokens") ?? return
+    let output = t3.provider.js.int(usage, "outputTokens") ?? return
+    if input < 0 || output < 0 || input > 9007199254740991 || output > 9007199254740991 { return }
+    let cached = std.num.clamp<i64>(t3.provider.js.int(usage, "cachedReadTokens") ?? 0, 0, input)
+    let written = std.num.clamp<i64>(t3.provider.js.int(usage, "cachedWriteTokens") ?? 0, 0, input - cached)
+    let thoughts = std.num.clamp<i64>(t3.provider.js.int(usage, "thoughtTokens") ?? 0, 0, output)
+    let turn = t3.provider.js.Obj.new()
+    turn.text("usageScope", "main_agent")
+    turn.text("usageStatus", if partial { "partial" } else { "complete" })
+    turn.flag("hasSubagents", false)
+    turn.int("inputTokens", input)
+    turn.int("outputTokens", output)
+    if t3.provider.js.has(usage, "cachedReadTokens") { turn.int("cachedInputTokens", cached) }
+    if t3.provider.js.has(usage, "cachedWriteTokens") { turn.int("cacheCreationTokens", written) }
+    if t3.provider.js.has(usage, "thoughtTokens") { turn.int("reasoningTokens", thoughts) }
+    if !model.is_empty() { turn.raw("models", t3.provider.js.strings([model.clone()])) }
+    let o = t3.provider.js.Obj.new()
+    o.int("usedTokens", input + output)
+    o.raw("maxTokens", "null")
+    o.int("inputTokens", input)
+    o.int("cachedInputTokens", cached)
+    o.int("outputTokens", output)
+    o.int("reasoningOutputTokens", thoughts)
+    o.text("updatedAt", out.now)
+    o.raw("turnTokenUsage", turn.done())
+    out.emit(.Usage { data: o.done() })
+}

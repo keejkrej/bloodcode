@@ -1,0 +1,100 @@
+namespace t3.provider
+
+test "ACP search ranks exact IDs and filters incompatible distributions and private launch metadata" {
+    let catalog = r#"{"version":"1.0","agents":[
+        {"id":"beta","name":"Beta","description":"Search for alpha","authors":["Author"],"version":"0.1.0","distribution":{"npx":{"package":"@scope/beta@0.1.0","args":["private"],"env":{"EXAMPLE":"hidden"}}}},
+        {"id":"alpha","name":"Alpha","version":"2.3.4","distribution":{"binary":{"windows-x86_64":{"cmd":"./bin/agent.exe","archive":"https://example.test/agent.zip"}},"uvx":{"package":"agent==2.3.4"}}},
+        {"id":"missing","name":"Missing","version":"1","distribution":{"binary":{"other":{}}}},
+        {"id":"bad","name":"Bad","version":"1","distribution":{"npx":{"package":"evil@latest"}}}
+    ]}"#
+    let entries = acp_entries(catalog) ?? []
+    assert entries.len() == 4 && acp_entries("{}").is_none()
+    let results = acp_search(entries, "windows-x86_64", " ALPHA ", 2)
+    let found = t3.provider.js.list(std.json.Value.parse(results)?, "agents")
+    assert found.len() == 2 && t3.provider.js.text(found[0], "id") == "alpha" && t3.provider.js.text(found[0], "distribution") == "binary"
+    assert acp_search(entries, "windows-aarch64", "alpha", 1).contains("binary")
+    assert !results.contains("private") && !results.contains("hidden") && !results.contains("archive")
+    let linux = acp_search(entries, "linux-aarch64", "", 4)
+    assert linux.contains("uvx") && !linux.contains("missing") && !linux.contains("evil")
+    let query = acp_search(entries, "darwin-aarch64", "author alpha", 1)
+    assert query.contains("Beta") && !query.contains("Alpha")
+    assert acp_search(entries, "linux-x86_64", "absent", 1) == r#"{"agents":[]}"#
+}
+
+test "ACP registry accepts exact versions, HTTPS files and contained commands only" {
+    assert acp_package("npx", "@scope/name@1.2.3-rc.1") == .Some(("@scope/name", "1.2.3-rc.1"))
+    assert acp_package("uvx", "agent@1.2.3") == .Some(("agent", "1.2.3"))
+    assert acp_package("uvx", "agent==1.2.3") == .Some(("agent", "1.2.3"))
+    for s in ["agent", "--flag@1.0.0", "a@latest", "../p@1.0.0", "@bad/../p@1.0.0", "file:x@1.2.3", "a@^1.0.0", "a@1.2.3 --flag", "a@1.0.X", "a+b@1.2.3", "a@1.2.3+", "a@1.2.3-", "a@1.2.3+x+y"] {
+        assert acp_package("npx", s).is_none()
+    }
+    for s in ["..", "./..", "/a", "\\a", "C:\\a", "a/../b", "a\\..\\b", "file:stream", "prefix./x", "a/b ", "a/\nb", "nul", "path/CON.txt", "a/lpt5/unsafe"] {
+        assert acp_relative(s).is_none()
+    }
+    assert acp_relative("./bin\\name") == .Some("bin/name")
+    assert acp_https("https://example.test/file") && !acp_https("http://example.test") && !acp_https("https://user@host/file")
+    assert acp_archive_listing("./\nbin/\nbin/acp\n", "drwxr-xr-x root\ndrwxr-xr-x bin\n-rwxr-xr-x bin/acp\n")
+    assert !acp_archive_listing("bin/link\n", "lrwxrwxrwx root\n") && !acp_archive_listing("../outside\n", "-rwxr-xr-x\n")
+    assert !acp_archive_listing("a\nb\n", "-rwxr-xr-x\n")
+    assert !acp_target_ok("npx", std.json.Value.parse(r#"{"package":"demo@1.0.0","args":[false]}"#)?)
+    assert !acp_target_ok("npx", std.json.Value.parse(r#"{"package":"demo@1.0.0","env":{"T3CODE_THREAD_ID":"test"}}"#)?)
+}
+
+test "ACP binary verification checks downloads against the optional registry SHA-256" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let file = t3.platform.join(dir.path(), "sample")
+        std.sys.Fs.write_atomic(file, "abc")?
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        assert acp_download_matches(file, "") && acp_download_matches(file, expected) && acp_download_matches(file, std.text.ascii_upper_str(expected))
+        std.sys.Fs.write_atomic(file, "different")?
+        assert !acp_download_matches(file, expected)
+    }
+}
+
+test "ACP named instances preserve argv across settings, probes and turns" {
+    let config = r#"{"providerInstances":{"local":{"driver":"acpRegistry","enabled":true,"displayName":"Example","config":{"source":"local","commandPath":"mcode","commandArgs":["acp"," two words ","$(literal);",""],"authMethodId":"test"}}}}"#
+    let all = instances_in(std.json.Value.parse(config)?, "/tmp")
+    let i = all[all.find_index(|c| c.id == "local") ?? 0]
+    assert i.binary == "mcode" && i.enabled && i.acp.auth == "test"
+    assert local_args(i, true) == ["acp"," two words ","$(literal);",""] && local_args(i, false) == local_args(i, true)
+    assert !instances_in(.Null, "/tmp").any(|x| x.driver == wire.ACP_DRIVER)
+}
+
+test "ACP replacement commands cannot inherit a model catalog or receive late updates from the previous command" {
+    let first = Instance { id: "agent", driver: wire.ACP_DRIVER, binary: "node", acp: wire.AcpSettings { source: "local", command: "node", args: ["first.js"] } }
+    let second = first.clone()
+    second.acp.args = ["next.js"]
+    assert first.acp_key() != second.acp_key()
+    let k = Known { rescanned: Map.new() }
+    let old = Listed { id: "agent", enabled: true, text: r#"{"driver":"acpRegistry","status":"ready","models":[]}"#, acp_key: first.acp_key() }
+    k.list.push(old.clone())
+    k.learn_models("agent", wire.ACP_DRIVER, [cli_model("old","Old",false)], first.acp_key())
+    assert k.list[0].text.contains("Old")
+    old.acp_key = second.acp_key()
+    k.checked([old.clone()])
+    k.learn_models("agent", wire.ACP_DRIVER, [cli_model("late","Late",false)], first.acp_key())
+    assert k.list[0].text == old.text
+}
+
+test "ACP login advertises only agent-managed methods and keeps browser interactions with their owner" {
+    let m = acp_login_methods(std.json.Value.parse(r#"{"authMethods":[
+        {"type":"env_var","id":"key","vars":[{"name":"SECRET"}]},
+        {"type":"terminal","id":"console","command":"other program"},
+        {"id":"one","name":"First"},
+        {"type":"agent","methodId":"two","name":"Second"},
+        {"id":"two","name":"Duplicate"}
+    ]}"#)?)
+    assert acp_pick_method(m, "") == .Some("one") && acp_pick_method(m, "two") == .Some("two")
+    assert acp_pick_method(m, "key").is_none() && !m.contains("SECRET") && !m.contains("program") && !m.contains("Duplicate")
+    let f = Flow { instance: "test", driver: wire.ACP_DRIVER, key: "key", id: "flow", owner: .Some(1), methods: m,
+        phase: "waiting", takes: "browser", url: "https://example.test/authorize", interaction: r#"{"type":"browser","id":"ask","requiresConsent":true}"# }
+    assert f.json(1).contains("example.test") && !f.json(2).contains("example.test") && !f.json(2).contains("ask")
+    assert acp_browser_answer(f, std.json.Value.parse(r#"{"interactionId":"wrong","response":{"type":"browser","action":"accept"}}"#)?).is_none()
+    let consent = std.json.Value.parse(r#"{"interactionId":"ask","response":{"type":"browser","action":"accept"}}"#)?
+    let .Some(done) = acp_browser_answer(f, consent) else { assert false; return }
+    assert done.given == .Some("accept") && acp_browser_answer(done, consent).is_none()
+    assert wire.acp_url_host("https://example.test/a?token=x") == .Some("example.test")
+    assert wire.acp_url_host("https://user@other.test/").is_none() && wire.acp_url_host("file:///bad").is_none()
+}

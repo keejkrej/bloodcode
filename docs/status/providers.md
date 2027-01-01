@@ -3,8 +3,8 @@
 State on 2026-12-24. "Official" is `t3` 0.1.18-nightly.20261223.6701, and 6627 for
 what was checked before the pull request work. Code: `server/src/provider`,
 `server/src/vcs`, `server/src/terminal`, `server/src/files`, `server/src/pulls`, `server/src/http/areas.blood` and
-`assets.blood`. Everything was run on macOS (arm64), on
-fresh test homes. Linux was not tried.
+`assets.blood`. The original checks used fresh homes on macOS (arm64).
+The [ACP provider](../ACP.md) checks below ran on Windows x64 on 2027-01-01. Linux was not tried.
 
 ## Works
 
@@ -12,6 +12,7 @@ fresh test homes. Linux was not tried.
 | --- | --- |
 | Codex, through `codex app-server` | Replays of recorded sessions. Real turns on `gpt-6-luna` through the whole server: a command approved, one declined, a stop while a command ran, a follow-up, a follow-up after a restart, a steer, a question, an image, and going back to an earlier turn. |
 | Claude Code, through its stream-json protocol | The same list, on `claude-haiku-4-5`. |
+| ACP Registry and local ACP commands | Compared the Add provider flow and settings with T3 Code source at `4a9448e1ae`. `tools/acp-check.mjs` exercises both ACP v1 and v2 preview, including browser consent, cancellation and resuming after restart. `tools/acp-registry-check.mjs` prepares binary, npm and uv distributions with offline fixtures. Also checked a real registry search and a complete turn with the installed MiniMax Code 0.9.4 CLI against a local stand-in model in a temporary home. |
 | Claude Code dynamic workflows | A stand-in launches a local workflow, changes phase between replies and returns each worker's result. The check reopens the thread during the run and after a server restart. |
 | A provider instance with a missing saved credential | Its initial and refreshed snapshots report `availability: "unavailable"`. A scripted executable records that neither status nor folder checks start it with a value from the shell. Automatic writers skip it, and restoring the credential allows the next probe. |
 | Live output of a running command (`tail.blood`) | One real turn each through the whole server, with a command that prints six lines a second apart. Claude: 0, 3, 4, 5 and 6 lines while it ran, then all six. Codex: 0 to 5, then 6; it leaves out the first line itself, as in the official server's recording. Tests cover a split character, a file that shrinks, a fast writer, a file that never comes, and an interrupt. |
@@ -256,7 +257,7 @@ Providers:
 - On macOS a program of Apple's own that runs as a Codex MCP server and listens on a port keeps an idle session open, because
   its mark cannot be read.
 - Threads of delegated work report failing MCP servers like any other. In the original they do not.
-- Cursor (shown as "Grok Build"), OpenCode, the retired Grok ACP provider, Antigravity, Kiro, Pi, Muse and fx. They are listed as disabled, and a turn for one fails with a message.
+- Generic ACP agents use explicit **Prepare agent** updates. Terminal sign-in and sign-out still use the CLI. Importing an existing native ACP session is missing.
 - For an account: `idleCompaction`.
 - Goals, feedback, reset credits and background compaction. T3 Code's own tools are in `docs/status/tools.md`.
 - Approvals that a background agent asks for between turns, instructions for moving work to the background, and `CLAUDE_CODE_ARTIFACT=0` for delegated threads.
