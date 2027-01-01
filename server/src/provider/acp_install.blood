@@ -1,0 +1,116 @@
+/// Managed ACP installations. Each attempt owns a new private directory. Only a
+/// complete installation gets a receipt, so a failed update cannot break an
+/// existing launch or swap the program under a running thread.
+namespace t3.provider
+
+const ACP_DOWNLOAD_LIMIT: u64 = 1073741824
+
+fn acp_install_error(message: str) -> AcpProblem { AcpProblem { reason: "install_failed", message: message.clone() } }
+
+fn acp_runner(host: Host, name: str) -> str needs { std.sys.Fs } fails { AcpProblem } {
+    find_binary(name, host.around.path) ?? fail AcpProblem { reason: "runner_unavailable", message: "Install $name on the server and put it on PATH to prepare this agent." }
+}
+
+fn acp_install_run(host: Host, command: str, args: Vec<str>, env: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if host.is_closing() { return false }
+    let (code, _) = run_installer(host, command, args, env, |_| true, 1_200_000_000_000)
+    code == 0
+}
+
+fn acp_install_env(host: Host) -> Vec<str> {
+    acp_host_env(host).filter({ kv =>
+        let key = std.text.ascii_upper_str(kv.split("=")[0])
+        !(key is "NPM_CONFIG_PREFIX" | "UV_TOOL_DIR" | "UV_TOOL_BIN_DIR" | "TAR_OPTIONS" | "TAR_READER_OPTIONS" | "UNZIP" | "UNZIPOPT")
+    })
+}
+
+fn acp_package_bin(manifest: std.json.Value, name: str, id: str) -> Option<str> {
+    let bin = t3.provider.js.sub(manifest, "bin")
+    if bin.as_str() is .Some(_) { return .Some(name.clone()) }
+    let keys = t3.provider.js.keys(bin)
+    if keys.contains(name) { return .Some(name.clone()) }
+    if keys.contains(id) { return .Some(id.clone()) }
+    if keys.is_empty() || !acp_name(keys[0]) { return .None }
+    let first = t3.provider.js.opt_text(bin, keys[0])?
+    if keys.any(|key| t3.provider.js.text(bin, key) != first) { return .None }
+    .Some(keys[0].clone())
+}
+
+fn acp_install_npm(host: Host, a: AcpAgent, root: str, name: str, version: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AcpProblem } {
+    let npm = acp_runner(host, "npm")?
+    let env = acp_install_env(host)
+    // Reject a package manager shim that ignores --prefix before installing.
+    let prefix = probe(npm, ["prefix", "--global", "--prefix", root.clone()], env, [0], 30_000_000_000, host.around.user_home) ?? ""
+    if !t3.platform.is_same_path(prefix.trim(), root) { fail acp_install_error("npm did not confirm the private install directory. Check the npm command on PATH.") }
+    let spec = "$name@$version"
+    let args: Vec<str> = ["install", "--global", "--prefix", root.clone(), "--no-audit", "--no-fund", spec.clone()]
+    if !acp_install_run(host, npm, args, env) { fail acp_install_error("npm could not install $spec. Check your connection and Node.js version.") }
+    let modules = if t3.platform.is_windows() { "node_modules" } else { "lib/node_modules" }
+    let path = t3.platform.below(root, "$modules/$name/package.json")
+    let raw = std.sys.Fs.read_text(path) ?? fail acp_install_error("npm did not install $spec in the private directory.")
+    let pkg = t3.provider.js.parse(raw) ?? .Null
+    if t3.provider.js.text(pkg, "name") != name || t3.provider.js.text(pkg, "version") != version {
+        fail acp_install_error("npm installed a different package or version than $spec.")
+    }
+    let pieces = name.split("/")
+    let bin = acp_package_bin(pkg, pieces[pieces.len() - 1], a.id) ?? fail acp_install_error("Could not identify the command for $spec.")
+    if t3.platform.is_windows() { "$bin.cmd" } else { "bin/$bin" }
+}
+
+fn acp_install_uv(host: Host, a: AcpAgent, root: str, name: str, version: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AcpProblem } {
+    let uv = acp_runner(host, "uv")?
+    let bin = acp_bin_dir(root, "uvx")
+    let env = acp_install_env(host)
+    env.push("UV_TOOL_DIR=$root")
+    env.push("UV_TOOL_BIN_DIR=$bin")
+    let spec = "$name==$version"
+    if !acp_install_run(host, uv, ["tool", "install", spec.clone()], env) { fail acp_install_error("uv could not install $spec. Check your connection and Python version.") }
+    for key in [name.clone(), a.id.clone()] {
+        let program = "bin/${t3.platform.program_name(key)}"
+        if acp_executable(root, program).is_some() { return program }
+    }
+    let files = std.sys.Fs.list(bin) ?? fail acp_install_error("uv did not install a command for $spec.")
+    let commands = files.filter(|f| acp_name(f.name) && acp_executable(root, "bin/${f.name}").is_some())
+    if commands.len() != 1 { fail acp_install_error("Could not identify the command for $spec.") }
+    "bin/${commands[0].name}"
+}
+
+fn acp_install_to(host: Host, a: AcpAgent, root: str, folder: str, receipt: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AcpProblem } {
+    let program = if a.kind == "binary" { acp_install_binary(host, a, root)? } else {
+        let (name, version) = acp_package(a.kind, t3.provider.js.text(a.target, "package")) ?? fail acp_install_error("The registry package must include an exact version.")
+        if a.kind == "npx" { acp_install_npm(host, a, root, name, version)? } else { acp_install_uv(host, a, root, name, version)? }
+    }
+    let path = acp_executable(root, program) ?? fail acp_install_error("The installation did not provide the expected command for ${a.name}.")
+    if t3.platform.literal_program(path, host.around.path).is_none() { fail acp_install_error("The installed agent needs a shell launcher. Configure the underlying executable as a local command.") }
+    let saved = t3.provider.js.Obj.new()
+    saved.text("platform", acp_platform())
+    saved.text("distribution", a.kind)
+    saved.raw("agent", a.entry.encode())
+    saved.text("folder", folder)
+    saved.text("program", program)
+    let written: Option<()> = try {
+        wire.check_private_file(receipt)?
+        std.sys.Fs.write_atomic(receipt, saved.done())?
+    }
+    if written.is_none() { fail acp_install_error("Could not record the prepared agent in the Bloodcode tools directory.") }
+}
+
+fn prepare_acp(host: Host, agent: AcpAgent) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { AcpProblem } {
+    if acp_installed(host.home, agent.id, agent.kind) is .Some(old) && old.agent.version == agent.version &&
+        old.agent.target.encode() == agent.target.encode() && t3.platform.literal_program(old.program, host.around.path).is_some() { return }
+    let dir = acp_root(host.home, agent.id)
+    let version = t3.platform.join(dir, acp_version_dir(agent))
+    let folder = "${agent.kind}-${std.sys.Clock.now()}"
+    let root = t3.platform.join(version, folder)
+    let made: Option<()> = try {
+        wire.private_dir(t3.platform.join(host.home, "tools"))?
+        wire.private_dir(dir)?
+        wire.private_dir(version)?
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+    }
+    if made.is_none() { fail acp_install_error("Could not create a private installation directory for ${agent.name}.") }
+    if (try acp_install_to(host, agent, root, folder, t3.platform.join(dir, "bloodcode-acp.json"))) is .Err(e) {
+        let _ = try std.sys.Fs.remove_tree(root)
+        fail e
+    }
+}

@@ -21,13 +21,34 @@ fn merge_catalog(snapshot: str, models: Vec<str>) -> str {
     with_fields(snapshot, [("models", t3.provider.js.array(local_models(custom, models)))])
 }
 
-fn Known.learn_models(mut k: Known, instance: str, driver: str, models: Vec<str>) {
+/// Agents often describe reasoning controls for only the selected model.
+/// Preserve the last advertised choices for other models still in the list.
+fn acp_model_options(before: std.json.Value, models: Vec<str>) -> Vec<str> {
+    let remembered: Map<str, str> = Map.new()
+    for m in t3.provider.js.list(before, "models") {
+        let caps = t3.provider.js.sub(m, "capabilities")
+        if !t3.provider.js.flag(m, "isCustom") && !t3.provider.js.list(caps, "optionDescriptors").is_empty() {
+            remembered.insert(t3.provider.js.text(m, "slug"), caps.encode())
+        }
+    }
+    let out: Vec<str> = []
+    for raw in models {
+        let m = t3.provider.js.parse(raw) ?? .Null
+        let key = t3.provider.js.text(m, "slug")
+        if !t3.provider.js.flag(m, "isCustom") && remembered.lookup(key) is .Some(caps) && t3.provider.js.list(t3.provider.js.sub(m, "capabilities"), "optionDescriptors").is_empty() {
+            out.push(with_fields(raw, [("capabilities", caps)]))
+        } else { out.push(raw.clone()) }
+    }
+    out
+}
+
+fn Known.learn_models(mut k: Known, instance: str, driver: str, models: Vec<str>, acp_key: str = "") {
     if !wire.optional_agent(driver) || models.is_empty() { return }
     for i in 0..k.list.len() {
-        if k.list[i].id != instance || !k.list[i].enabled { continue }
+        if k.list[i].id != instance || !k.list[i].enabled || k.list[i].acp_key != acp_key { continue }
         let v = t3.provider.js.parse(k.list[i].text) ?? .Null
         if t3.provider.js.text(v, "driver") != driver { return }
-        let next = merge_catalog(k.list[i].text, models)
+        let next = merge_catalog(k.list[i].text, if driver == wire.ACP_DRIVER { acp_model_options(v, models) } else { models.clone() })
         if k.list[i].text != next { k.list[i].text = next; k.revision += 1 }
         return
     }
@@ -40,11 +61,18 @@ fn Known.checked(mut k: Known, fresh: Vec<Listed>) {
         let v = t3.provider.js.parse(list[i].text) ?? .Null
         let driver = t3.provider.js.text(v, "driver")
         if !wire.optional_agent(driver) || driver == "pi" || t3.provider.js.text(v, "status") != "ready" { continue }
-        if t3.provider.js.list(v, "models").any({ m => !t3.provider.js.flag(m, "isCustom") && t3.provider.js.text(m, "slug") != "default" }) { continue }
+        let found = t3.provider.js.list(v, "models")
+        let listed = found.any({ m => !t3.provider.js.flag(m, "isCustom") && t3.provider.js.text(m, "slug") != "default" })
+        if listed && driver != wire.ACP_DRIVER { continue }
         for old in k.list {
-            if old.id != list[i].id || !old.enabled { continue }
+            if old.id != list[i].id || !old.enabled || old.acp_key != list[i].acp_key { continue }
             let before = t3.provider.js.parse(old.text) ?? .Null
             if t3.provider.js.text(before, "driver") != driver || t3.provider.js.text(before, "version") != t3.provider.js.text(v, "version") { continue }
+            if listed {
+                let models = acp_model_options(before, found.map(|m| m.encode()))
+                list[i].text = with_fields(list[i].text, [("models", t3.provider.js.array(models))])
+                continue
+            }
             let models = t3.provider.js.list(before, "models").filter({ m => !t3.provider.js.flag(m, "isCustom") && t3.provider.js.text(m, "slug") != "default" }).map({ m => m.encode() })
             if !models.is_empty() { list[i].text = merge_catalog(list[i].text, models) }
         }
@@ -54,7 +82,11 @@ fn Known.checked(mut k: Known, fresh: Vec<Listed>) {
 
 /// One provider as clients see it.
 @derive(Eq, Show)
-pub struct Listed { pub id: str, pub enabled: bool, pub text: str }
+pub struct Listed {
+    pub id: str, pub enabled: bool, pub text: str
+    // Keep method choices on the server until an authorized client subscribes.
+    acp_key: str = "", acp_methods: str = "[]"
+}
 
 /// The way in, for any thread.
 pub struct Registry { home: str, around: Surroundings, known: std.sync.Shared<std.sync.Mutex<Known>>, asks: std.sync.Sink<Ask>, folders: std.sync.Shared<std.sync.Mutex<Folders>>, scans: std.sync.Sink<Scan>, servers: ServerBoard, signs: SignIns, care: Upkeep }
@@ -65,7 +97,7 @@ const FRESH_MS: i64 = 30000
 /// Lists every configured instance at once, before any of them was checked.
 pub fn Registry.new(home: str, around: Surroundings, asks: std.sync.Channel<Ask>, scans: std.sync.Channel<Scan>, signs: std.sync.Channel<SignJob>, cares: std.sync.Channel<CareJob>) -> Registry needs { std.sys.Fs, std.sys.Clock } {
     let first: Vec<Listed> = []
-    for i in all_instances(home, around.user_home) { first.push(Listed { id: i.id.clone(), enabled: i.enabled, text: pending_snapshot(i, around) }) }
+    for i in all_instances(home, around.user_home) { first.push(Listed { id: i.id.clone(), enabled: i.enabled, text: pending_snapshot(i, around), acp_key: i.acp_key() }) }
     let known = std.sync.Shared.new_mutex(Known { list: first, rescanned: Map.new() })
     Registry { home: home.clone(), around: around.clone(), known, asks: asks.sink(), folders: std.sync.Shared.new_mutex(Folders { found: [], running: [] }), scans: scans.sink(), servers: ServerBoard.new(), signs: SignIns.new(signs), care: Upkeep.new(cares) }
 }
@@ -94,7 +126,7 @@ pub fn Registry.listed(r: Registry) -> Vec<Listed> {
             if k.rescanned.lookup(p.id) is .Some(at) { text = with_field(text, "workspaceRescannedAt", t3.provider.js.q(at)) }
             if r.servers.failures(p.id) is .Some(all) { text = with_field(text, "mcpStartupFailures", all) }
             for (key, value) in r.care.fields(p.id) { text = with_field(text, key, value) }
-            out.push(Listed { id: p.id.clone(), enabled: p.enabled, text })
+            out.push(Listed { id: p.id.clone(), enabled: p.enabled, text, acp_key: p.acp_key.clone(), acp_methods: p.acp_methods.clone() })
         }
         out
     })
@@ -148,6 +180,10 @@ pub fn Registry.handle(r: Registry, tag: str, payload: str, to: t3.core.Target, 
     let id = t3.provider.js.text(v, "instanceId")
     if tag.starts_with("provider.auth.") { return r.sign(tag["provider.auth.".len()..tag.len()].clone(), v, id, to, out) }
     match tag {
+        "server.searchAcpRegistry" | "server.prepareAcpRegistryAgent" => {
+            let _ = r.care.jobs.send(.Acp { tag: tag.clone(), payload: payload.clone(), to: to.clone() })
+            .Streaming
+        }
         "server.refreshProviders" => {
             let fresh = t3.provider.js.flag(v, "fresh") || t3.provider.js.flag(v, "refreshModels")
             let cwd = t3.provider.js.word(v, "cwd")

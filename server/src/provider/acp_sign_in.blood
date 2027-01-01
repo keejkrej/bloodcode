@@ -1,0 +1,151 @@
+/// Only a user-initiated provider sign-in supports browser interactions.
+/// The server never opens a URL itself, and never forwards an agent's error
+/// text, commands or environment values to the sign-in stream.
+namespace t3.provider
+
+fn acp_method_id(method: std.json.Value) -> str {
+    t3.provider.js.word(method, "methodId") ?? t3.provider.js.text(method, "id")
+}
+
+/// Terminal logins belong in the CLI and environment keys in the instance's
+/// secret fields. Neither is an ACP authenticate request.
+fn acp_login_methods(result: std.json.Value) -> str {
+    let offered: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for method in t3.provider.js.list(result, "authMethods") {
+        if offered.len() == 32 { break }
+        if !(t3.provider.js.text(method, "type") is "" | "agent") { continue }
+        let id = acp_method_id(method)
+        if id.trim().is_empty() || id.len() > 128 || seen.contains(id) { continue }
+        seen.insert(id.clone())
+        let item = t3.provider.js.Obj.new()
+        item.text("id", id)
+        item.text("type", "agent")
+        item.text("name", clip(t3.provider.js.word(method, "name") ?? id.clone(), 256))
+        item.raw("description", or_null(clip(t3.provider.js.text(method, "description"), 1024)))
+        offered.push(item.done())
+    }
+    t3.provider.js.array(offered)
+}
+
+fn acp_pick_method(methods: str, selected: str) -> Option<str> {
+    for method in t3.provider.js.items(t3.provider.js.parse(methods) ?? .Null) {
+        let id = t3.provider.js.word(method, "id") ?? continue
+        if selected.is_empty() || id == selected { return .Some(id) }
+    }
+    .None
+}
+
+fn acp_browser_answer(f: Flow, v: std.json.Value) -> Option<Flow> {
+    if f.takes != "browser" || f.phase != "waiting" { return .None }
+    let ask = t3.provider.js.parse(f.interaction)?
+    let response = t3.provider.js.sub(v, "response")
+    if t3.provider.js.text(response, "type") != "browser" || t3.provider.js.text(v, "interactionId") != t3.provider.js.text(ask, "id") { return .None }
+    let action = t3.provider.js.text(response, "action")
+    if !(action is "accept" | "decline") { return .None }
+    let next = f.clone()
+    next.takes = ""
+    next.given = .Some(action)
+    next.interaction = with_fields(f.interaction, [("requiresConsent", "false")])
+    .Some(next)
+}
+
+fn acp_browser_request(r: Registry, job: SignJob, out: std.sync.Sink<t3.core.Frame>, p: std.json.Value) -> bool {
+    let id = t3.provider.js.word(p, "elicitationId") ?? return false
+    let url = t3.provider.js.text(p, "url")
+    if t3.provider.js.text(p, "mode") != "url" || id.len() > 128 || wire.acp_url_host(url, 4096).is_none() { return false }
+    let page = t3.provider.js.Obj.new()
+    page.text("type", "browser")
+    page.text("url", url)
+    page.text("id", id)
+    page.flag("requiresConsent", true)
+    let interaction = page.done()
+    r.signs.change(job, out, |mut f| {
+        f.phase = "waiting"
+        f.message = .Some("Open the agent's sign-in page to continue.")
+        f.takes = "browser"
+        f.url = url.clone()
+        f.interaction = interaction.clone()
+    })
+}
+
+fn acp_sign_hello(v1: bool) -> str {
+    let hello = if v1 { ACP_HELLO } else { ACP_NEGOTIATE }
+    let fields: Vec<(str,str)> = [("clientCapabilities", r#"{"elicitation":{"url":{}}}"#)]
+    if !v1 { fields.push(("capabilities", r#"{"elicitation":{"url":{}}}"#)) }
+    with_fields(hello, fields)
+}
+
+const ACP_LOGIN_FAILED: str = "The ACP agent could not complete sign-in. Check its CLI and environment, then try again."
+
+fn acp_login(r: Registry, host: Host, job: SignJob, mut child: std.sys.IoChild, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let rest = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + SIGN_IN_MS.to_u64() * 1_000_000
+    let n: i64 = 1
+    let login = false
+    let pending = ""
+    let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":${acp_sign_hello(false)}}\n")
+    while std.sys.Clock.now() < until && !host.is_closing() && r.signs.is_on(job) {
+        if pending != "" && r.signs.given(job) is .Some(action) {
+            let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$pending,\"result\":{\"action\":\"$action\"}}\n")
+            pending = ""
+            if action != "accept" { return .Some("Sign-in declined.") }
+        }
+        let lines = said_now(mut child, mut rest) ?? return .Some(ACP_LOGIN_FAILED)
+        for line in lines {
+            let v = t3.provider.js.parse(line) ?? continue
+            let method = t3.provider.js.text(v, "method")
+            if method != "" {
+                let id = t3.provider.js.raw(v, "id", "")
+                if id.is_empty() { continue }
+                if method == "elicitation/create" {
+                    if login && pending == "" && acp_browser_request(r, job, out, t3.provider.js.sub(v, "params")) { pending = id }
+                    else { let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"action\":\"decline\"}}\n") }
+                } else {
+                    let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not supported\"}}\n")
+                }
+                continue
+            }
+            if t3.provider.js.int(v, "id") != .Some(n) { continue }
+            let error = t3.provider.js.sub(v, "error")
+            if n == 1 && acp_needs_v1(error) {
+                n += 1
+                let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"initialize\",\"params\":${acp_sign_hello(true)}}\n")
+                continue
+            }
+            if !error.is_null() || !t3.provider.js.has(v, "result") || pending != "" { return .Some(ACP_LOGIN_FAILED) }
+            if login { return .None }
+            let result = t3.provider.js.sub(v, "result")
+            if !acp_supported(wire.ACP_DRIVER, result) || acp_pick_method(acp_login_methods(result), job.method).is_none() {
+                return .Some("This agent no longer offers the selected sign-in method. Rescan in Providers.")
+            }
+            login = true
+            n += 1
+            let call = if acp_v2(result) { "auth/login" } else { "authenticate" }
+            let _ = try child.write_all("{\"jsonrpc\":\"2.0\",\"id\":$n,\"method\":\"$call\",\"params\":{\"methodId\":${t3.provider.js.q(job.method)}}}\n")
+        }
+    }
+    .Some(EXPIRED)
+}
+
+fn acp_sign_in(r: Registry, host: Host, by: Instance, job: SignJob, out: std.sync.Sink<t3.core.Frame>) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if !by.enabled || job.method.is_empty() || job.to.is_some() { return .Some("Choose an enabled ACP agent to sign in.") }
+    let i = match acp_program(host, by) { .Ok(i) => i, .Err(why) => return .Some(why) }
+    let cmd = t3.platform.command_of(i.binary, local_args(i, false), instance_env(i, host.around, host.home))
+    cmd.cwd = host.around.user_home.clone()
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stderr = .Null
+    let child = std.sys.spawn_io(cmd, opts) ?? return .Some("Could not start the ACP agent for sign-in.")
+    let pid = child.pid()
+    guard_add(host.guard, pid)
+    let wrong = acp_login(r, host, job, mut child, out)
+    child.close_stdin()
+    let _ = try child.wait_within(1_000_000_000)
+    child.abort()
+    guard_drop(host.guard, pid)
+    if wrong.is_none() && r.signs.is_on(job) {
+        let ids = r.listed().filter(|p| p.acp_key == job.acp_key).map(|p| p.id.clone())
+        host.stop_instances(ids)
+    }
+    wrong
+}

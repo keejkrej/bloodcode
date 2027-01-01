@@ -1,11 +1,70 @@
-/// Grok Build, OpenCode, Antigravity, fx and Kiro use the Agent Client Protocol.
+/// The generic ACP provider and several built-ins use the Agent Client Protocol.
 /// A session/load can replay the previous turn. Only publish updates after a new prompt.
 namespace t3.provider
 
 struct AcpState {
+    v2: bool = false, retried_v1: bool = false, stdio: bool = true
+    accepted: bool = false, idle: Option<std.json.Value> = .None
+    message_id: str = ""
+    announced: Option<(str, Offer)> = .None
     load: bool = false, resume: bool = false, images: bool = false, http: bool = false
     auth: str = "", model_key: str = "", default_model: str = ""
     mode_key: str = "", mode: str = ""
+    confirm_mode: str = ""
+    effort_key: str = "", effort: str = "", default_effort: str = "", setting_effort: bool = false
+}
+
+/// A saved session (or the CLI's own defaults) may bypass permission
+/// requests. On supervised turns switch back before sending any prompt.
+fn acp_bypasses(option: std.json.Value) -> bool {
+    let id = acp_config_id(option)
+    let category = t3.provider.js.text(option, "category")
+    if !(id is "permissionMode" | "permission_mode" | "permissions" | "mode" | "approvalMode") && !(category is "_permission" | "permission" | "mode") { return false }
+    acp_automatic(t3.provider.js.text(option, "currentValue"))
+}
+
+fn acp_automatic(value: str) -> bool {
+    std.text.ascii_lower_str(value) is "bypasspermissions" | "bypass-permissions" | "full-access" | "full_access" | "yolo" | "auto-approve" | "autoapprove" | "acceptedits" | "auto"
+}
+
+fn acp_manual_mode(choices: Vec<std.json.Value>, key: str) -> Option<str> {
+    for mode in ["ask", "default", "prompt", "manual", "normal"] {
+        if choices.any(|c| t3.provider.js.text(c, key) == mode) { return .Some(mode.clone()) }
+    }
+    .None
+}
+
+const ACP_SUPERVISION: str = "The agent did not confirm a supervised permission mode. Disable automatic approvals in the agent and try again."
+
+fn LocalSession.acp_settings(mut s: LocalSession, result: std.json.Value) -> bool {
+    let awaiting = s.acp.confirm_mode.clone()
+    let confirmed = awaiting.is_empty()
+    for opt in t3.provider.js.list(result, "configOptions") {
+        let key = acp_config_id(opt)
+        let value = t3.provider.js.text(opt, "currentValue")
+        if key == s.acp.mode_key && !awaiting.is_empty() && value == awaiting { confirmed = true }
+        if t3.provider.js.text(opt, "category") == "thought_level" || key == "thinkingEffort" {
+            if s.acp.setting_effort && value != s.acp.effort { return false }
+            s.acp.effort_key = key.clone()
+            s.acp.effort = value.clone()
+            if s.acp.default_effort.is_empty() { s.acp.default_effort = value.clone() }
+        }
+        if !s.full() && acp_bypasses(opt) {
+            if !awaiting.is_empty() || !s.acp.mode.is_empty() || key.is_empty() { return false }
+            s.acp.mode_key = key.clone()
+            s.acp.mode = acp_manual_mode(t3.provider.js.list(opt, "options"), "value") ?? return false
+        }
+    }
+    // Older v1 agents have a separate mode selector. A successful set_mode
+    // returns an empty object, unlike the configOptions response above.
+    let modes = t3.provider.js.sub(result, "modes")
+    if !s.full() && !s.acp.v2 && s.acp.mode.is_empty() && acp_automatic(t3.provider.js.text(modes, "currentModeId")) {
+        if s.ready { return false }
+        s.acp.mode_key = ""
+        s.acp.mode = acp_manual_mode(t3.provider.js.list(modes, "availableModes"), "id") ?? return false
+    }
+    s.acp.confirm_mode = ""
+    confirmed
 }
 
 /// OpenCode otherwise allows commands and edits without consulting its ACP
@@ -71,6 +130,8 @@ fn LocalSession.acp_servers(s: LocalSession, thread: str) -> str {
         let config = t3.provider.js.Obj.new()
         config.text("name", server.name)
         if is_command(server) {
+            if !s.acp.stdio { continue }
+            if s.acp.v2 { config.text("type", "stdio") }
             config.text("command", t3.provider.js.text(transport, "command"))
             config.raw("args", t3.provider.js.raw(transport, "args", "[]"))
             let env: Vec<str> = []
@@ -108,13 +169,14 @@ fn LocalSession.acp_open(mut s: LocalSession, mut out: Out) {
 fn LocalSession.acp_reply(mut s: LocalSession, call: str, result: std.json.Value, mut out: Out) {
     let .Some(t) = s.run else { return }
     if call == "initialize" {
-        if t3.provider.js.int(result, "protocolVersion") != .Some(1) { return s.fail_local("This agent needs a CLI with ACP version 1.", mut out) }
-        let caps = t3.provider.js.sub(result, "agentCapabilities")
-        let sessions = t3.provider.js.sub(caps, "sessionCapabilities")
-        s.acp.load = t3.provider.js.flag(caps, "loadSession") || t3.provider.js.has(sessions, "load")
-        s.acp.resume = t3.provider.js.has(sessions, "resume")
-        s.acp.http = t3.provider.js.flag(t3.provider.js.sub(caps, "mcpCapabilities"), "http")
-        s.acp.images = t3.provider.js.flag(t3.provider.js.sub(caps, "promptCapabilities"), "image")
+        if !acp_supported(s.driver, result) { return s.fail_local("This agent did not negotiate a supported ACP session protocol.", mut out) }
+        s.acp.capabilities(result)
+        if s.driver == wire.ACP_DRIVER && !acp_auth_offered(result, s.acp.auth) {
+            return s.fail_local("The agent does not offer that sign-in method. Check its ID in Providers.", mut out)
+        }
+        if s.driver == wire.ACP_DRIVER && !s.acp.auth.is_empty() && acp_pick_method(acp_login_methods(result), s.acp.auth).is_none() {
+            s.acp.auth = ""
+        }
         if s.driver == "antigravity" {
             for method in t3.provider.js.list(result, "authMethods") {
                 if t3.provider.js.text(method, "id") == "oauth-personal" { s.acp.auth = "oauth-personal" }
@@ -122,15 +184,19 @@ fn LocalSession.acp_reply(mut s: LocalSession, call: str, result: std.json.Value
         }
         return s.acp_open(mut out)
     }
-    if call == "authenticate" { return s.acp_open(mut out) }
+    if call == "authenticate" || call == "auth/login" { return s.acp_open(mut out) }
     if call == "session/new" || call == "session/load" || call == "session/resume" {
         let native = t3.provider.js.word(result, "sessionId") ?? if call != "session/new" { t.resume.clone() ?? "" } else { "" }
         if native.is_empty() || (call != "session/new" && t.resume != .Some(native.clone())) { return s.fail_local("The agent did not open the requested session.", mut out) }
+        if s.driver == wire.ACP_DRIVER && !s.acp_settings(result) { return s.fail_local(ACP_SUPERVISION, mut out) }
         s.opened(native, mut out)
-        s.models = acp_catalog(result)
+        if s.driver == wire.ACP_DRIVER && t3.provider.js.has(result, "availableCommands") {
+            s.acp.announced = .Some((s.session.clone(), acp_commands(t3.provider.js.list(result, "availableCommands"))))
+        }
+        s.models = acp_catalog(result, s.driver == wire.ACP_DRIVER)
         s.acp.default_model = t3.provider.js.text(t3.provider.js.sub(result, "models"), "currentModelId")
         for option in t3.provider.js.list(result, "configOptions") {
-            let key = t3.provider.js.text(option, "id")
+            let key = acp_config_id(option)
             if key == "model" || t3.provider.js.text(option, "category") == "model" {
                 s.acp.model_key = key.clone()
                 s.acp.default_model = t3.provider.js.word(option, "currentValue") ?? s.acp.default_model.clone()
@@ -148,16 +214,15 @@ fn LocalSession.acp_reply(mut s: LocalSession, call: str, result: std.json.Value
         return s.acp_prepare(mut out)
     }
     if call == "session/set_model" || call == "session/set_config_option" || call == "session/set_mode" {
-        let models = acp_catalog(result)
+        if s.driver == wire.ACP_DRIVER && !s.acp_settings(result) {
+            return s.fail_local(if s.acp.setting_effort { "The agent rejected the selected reasoning effort." } else { ACP_SUPERVISION }, mut out)
+        }
+        s.acp.setting_effort = false
+        let models = acp_catalog(result, s.driver == wire.ACP_DRIVER)
         if !models.is_empty() { s.models = models }
         return s.acp_prepare(mut out)
     }
-    if call == "session/prompt" {
-        let why = t3.provider.js.text(result, "stopReason")
-        if s.stopping || why == "cancelled" { return s.finish(.TurnInterrupted, mut out) }
-        if why == "refusal" { return s.fail_local("The agent declined this prompt.", mut out) }
-        s.finish(.TurnCompleted, mut out)
-    }
+    if call == "session/prompt" { s.acp_ack(result, mut out) }
 }
 
 fn LocalSession.acp_prepare(mut s: LocalSession, mut out: Out) {
@@ -173,6 +238,8 @@ fn LocalSession.acp_prepare(mut s: LocalSession, mut out: Out) {
             return s.call("session/set_mode", params.done(), mut out)
         }
         params.text("configId", s.acp.mode_key)
+        if s.acp.v2 { params.text("type", "id") }
+        if s.driver == wire.ACP_DRIVER { s.acp.confirm_mode = mode.clone() }
         params.text("value", mode)
         return s.call("session/set_config_option", params.done(), mut out)
     }
@@ -180,40 +247,95 @@ fn LocalSession.acp_prepare(mut s: LocalSession, mut out: Out) {
     if !target.is_empty() && target != s.model {
         s.model = target.clone()
         if s.acp.model_key.is_empty() {
+            if s.acp.v2 { return s.fail_local("This agent has no model selector. Choose Provider default.", mut out) }
             params.text("modelId", target)
             return s.call("session/set_model", params.done(), mut out)
         }
         params.text("configId", s.acp.model_key)
+        if s.acp.v2 { params.text("type", "id") }
         params.text("value", target)
         return s.call("session/set_config_option", params.done(), mut out)
+    }
+    if !s.acp.effort_key.is_empty() {
+        let effort = option(t.options, "reasoningEffort") ?? s.acp.default_effort.clone()
+        if !effort.is_empty() && effort != s.acp.effort {
+            s.acp.effort = effort.clone()
+            s.acp.setting_effort = true
+            params.text("configId", s.acp.effort_key)
+            if s.acp.v2 { params.text("type", "id") }
+            params.text("value", effort)
+            return s.call("session/set_config_option", params.done(), mut out)
+        }
     }
     if !s.blocks.is_empty() && !s.acp.images { return s.fail_local("This agent does not accept images. Remove them or select another agent.", mut out) }
     let blocks: Vec<str> = ["{\"type\":\"text\",\"text\":${t3.provider.js.q(t.prompt)}}"]
     blocks.append_cloned(local_images(s.blocks))
     params.raw("prompt", t3.provider.js.array(blocks))
+    s.acp.accepted = false
+    s.acp.idle = .None
+    s.acp.message_id = ""
     s.sent = true
     s.call("session/prompt", params.done(), mut out)
 }
 
 fn LocalSession.acp_event(mut s: LocalSession, p: std.json.Value, mut out: Out) {
-    if !s.sent || t3.provider.js.text(p, "sessionId") != s.session { return }
+    let id = t3.provider.js.text(p, "sessionId")
+    if s.ready && id != s.session { return }
     let u = t3.provider.js.sub(p, "update")
+    if s.driver == wire.ACP_DRIVER && !id.is_empty() && t3.provider.js.text(u, "sessionUpdate") == "available_commands_update" {
+        s.acp.announced = .Some((id, acp_commands(t3.provider.js.list(u, "availableCommands"))))
+        return
+    }
+    if !s.sent { return }
     match t3.provider.js.text(u, "sessionUpdate") {
-        "agent_message_chunk" => {
-            let content = t3.provider.js.sub(u, "content")
-            if t3.provider.js.text(content, "type") == "text" { s.delta(t3.provider.js.text(content, "text"), mut out) }
+        "state_update" => s.acp_state(u, mut out)
+        "agent_message_chunk" | "agent_message" => {
+            let whole = t3.provider.js.text(u, "sessionUpdate") == "agent_message"
+            let id = t3.provider.js.text(u, "messageId")
+            if s.acp.v2 && !id.is_empty() && id != s.acp.message_id {
+                s.flush_text("completed", mut out)
+                s.acp.message_id = id
+            }
+            if whole {
+                if !t3.provider.js.sub(u, "content").is_array() { return }
+                let text = local_text(t3.provider.js.list(u, "content"))
+                if s.message.is_empty() { s.delta(text, mut out) }
+                else {
+                    s.text = text
+                    out.item(s.message, "assistant_message", "in_progress", "", "{\"text\":${t3.provider.js.q(s.text)}}")
+                }
+            } else {
+                let content = t3.provider.js.sub(u, "content")
+                if t3.provider.js.text(content, "type") == "text" { s.delta(t3.provider.js.text(content, "text"), mut out) }
+            }
         }
-        "tool_call" | "tool_call_update" => {
+        "tool_call" | "tool_call_update" | "tool_call_content_chunk" => {
             let status = match t3.provider.js.text(u, "status") {
                 "completed" => "completed"
                 "failed" => "failed"
                 "cancelled" => "interrupted"
                 _ => "in_progress"
             }
-            s.tool(t3.provider.js.text(u, "toolCallId"), t3.provider.js.text(u, "title"), status, "", local_text(t3.provider.js.list(u, "content")), mut out)
+            let tool = t3.provider.js.text(u, "toolCallId")
+            let title = t3.provider.js.word(u, "title") ?? t3.provider.js.text(u, "name")
+            let chunk = t3.provider.js.text(u, "sessionUpdate") == "tool_call_content_chunk"
+            let output = local_text(t3.provider.js.list(u, "content"))
+            if chunk || output.is_empty() {
+                if s.open.lookup("${s.id()}:tool:$tool") is .Some(previous) {
+                    output = t3.provider.js.text(t3.provider.js.parse(previous.data) ?? .Null, "output")
+                }
+                if chunk { output.push(local_text([t3.provider.js.sub(u, "content")])) }
+            }
+            s.tool(tool, title, status, "", output, mut out)
+        }
+        "current_mode_update" => {
+            if s.driver == wire.ACP_DRIVER && !s.full() && acp_automatic(t3.provider.js.text(u, "currentModeId")) { s.fail_local(ACP_SUPERVISION, mut out) }
         }
         "config_option_update" => {
-            let models = acp_catalog(u)
+            if s.driver == wire.ACP_DRIVER && !s.full() && t3.provider.js.list(u, "configOptions").any(|opt| acp_bypasses(opt)) {
+                return s.fail_local(ACP_SUPERVISION, mut out)
+            }
+            let models = acp_catalog(u, s.driver == wire.ACP_DRIVER)
             if !models.is_empty() { s.models = models }
         }
         _ => {}
@@ -233,9 +355,9 @@ fn LocalSession.acp_permission(mut s: LocalSession, id: str, p: std.json.Value, 
         }
     }
     if s.full() && !ask.allow.is_empty() { return acp_answer(ask, "accept", mut out) }
-    let tool = t3.provider.js.sub(p, "toolCall")
+    let tool = if s.acp.v2 { t3.provider.js.sub(t3.provider.js.sub(p, "subject"), "toolCall") } else { t3.provider.js.sub(p, "toolCall") }
     let kind = match t3.provider.js.text(tool, "kind") { "edit" | "delete" | "move" => "file-change", "read" => "file-read", _ => "command" }
-    s.ask_user(ask, t3.provider.js.text(tool, "title"), kind, mut out)
+    s.ask_user(ask, t3.provider.js.word(p, "title") ?? t3.provider.js.text(tool, "title"), kind, mut out)
 }
 
 fn acp_answer(ask: LocalAsk, choice: str, mut out: Out) {
