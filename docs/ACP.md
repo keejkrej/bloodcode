@@ -33,8 +33,9 @@ The server uses `curl` to read the official registry over HTTPS. It prefers a bi
 the server's platform, then an npm package, then a Python package. Archives require
 `tar` (`bsdtar` for ZIP files on Linux). Package installs require `npm` or `uv` on the
 server. Bloodcode checks the download's SHA-256 when provided and installs under
-`<Bloodcode home>/tools/<agent-id>/<version>/`. Multiple instances of the same registry
-agent share that installation.
+`<Bloodcode home>/tools/<agent-id>/<version>/`. Instances of the same agent share an
+installation when they use the same distribution. Bloodcode honors a saved
+`distribution` of `binary`, `npx` or `uvx` and keeps each package available separately.
 
 Choose **Prepare agent** on the provider's settings page to install an update. A failed
 update leaves the previous installation selected. **Edit configuration** changes the

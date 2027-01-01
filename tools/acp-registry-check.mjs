@@ -16,6 +16,7 @@ const platform = (windows ? "windows" : process.platform) + "-" + (process.arch 
 const shim = (target) => '@echo off\r\nnode "%~dp0' + target.replaceAll("/", "\\") + '" %*\r\n';
 const source = '#!/usr/bin/env node\n' +
   'if (process.argv[2] !== "test acp" || process.argv[3] !== "" || process.env.DEMO !== "instance") process.exit(1);\n' +
+  'if (process.env.PREPARED_KIND !== process.env.EXPECTED_KIND) process.exit(2);\n' +
   'require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {\n' +
   '  const {id,method}=JSON.parse(line); if(method==="initialize") console.log(JSON.stringify({jsonrpc:"2.0",id,result:{protocolVersion:1,agentInfo:{name:"demo"}}}));\n' +
   '});\n';
@@ -76,7 +77,10 @@ async function run(binary, port) {
   const publish = (sum) => fs.writeFileSync(path.join(root, "index.json"), JSON.stringify({ version: "1.0", agents: [
     { id: npmId, name: "npm test", version, distribution: { npx: { package: spec, ...launch } } },
     { id: uvId, name: "uv test", version, distribution: { uvx: { package: "offline-agent==1.2.3", ...launch } } },
-    { id: binId, name: "Binary test", version, distribution: { binary: { [platform]: { cmd: "./" + bin, archive: "https://example.test/agent.tar.gz", sha256: sum, ...launch } } } },
+    { id: binId, name: "Binary or npm", version, distribution: {
+      binary: { [platform]: { cmd: "./" + bin, archive: "https://example.test/agent.tar.gz", sha256: sum, ...launch, env: { PREPARED_KIND: "binary" } } },
+      npx: { package: spec, ...launch, env: { PREPARED_KIND: "npx" } },
+    } },
   ] }));
   publish(sha256);
   const settings = { providerInstances: { codex: { driver: "codex", enabled: false }, claudeAgent: { driver: "claudeAgent", enabled: false } } };
@@ -87,11 +91,16 @@ async function run(binary, port) {
   try {
     const search = await server.call("server.searchAcpRegistry", { query: "", limit: 512 });
     if (!search.value?.agents?.some((agent) => agent.id === npmId)) throw Error("The isolated registry stand-in did not run");
-    const prepare = (agentId) => server.call("server.prepareAcpRegistryAgent", { agentId });
-    const create = (instanceId, config) => server.call("server.updateSettings", { patch: {}, providerInstanceMutation: { operation: "create", instanceId,
-      instance: { driver: "acpRegistry", displayName: "Example", enabled: true, config, environment: [{ name: "DEMO", value: "instance" }] } } });
+    const prepare = (agentId, distribution) => server.call("server.prepareAcpRegistryAgent", { agentId, distribution });
+    const create = (instanceId, config) => {
+      const environment = [{ name: "DEMO", value: "instance" }];
+      if (config.agentId === binId) environment.push({ name: "EXPECTED_KIND", value: config.distribution === "npx" ? "npx" : "binary" });
+      return server.call("server.updateSettings", { patch: {}, providerInstanceMutation: { operation: "create", instanceId,
+        instance: { driver: "acpRegistry", displayName: "Example", enabled: true, config, environment } } });
+    };
     for (const [agentId, kind] of [[npmId, "npx"], [uvId, "uvx"], [binId, "binary"]]) {
-      const result = await prepare(agentId);
+      // An automatic preparation can select an existing explicit installation.
+      const result = await prepare(agentId, agentId === npmId ? "npx" : undefined);
       check("prepare " + kind + " in the private tools directory", result.value?.prepared && result.value?.distribution === kind, result);
       if (result.value?.prepared) {
         check("reuse prepared " + kind, (await prepare(agentId)).value?.prepared === true);
@@ -107,16 +116,31 @@ async function run(binary, port) {
     fs.renameSync(script, script + ".missing");
     check("prepare repairs an npm shim whose target disappeared", (await prepare(npmId)).value?.prepared === true
       && fs.readFileSync(installed, "utf8") === "npm\nuv\nnpm\n");
+    for (const distribution of ["unknown", "uvx", 1]) {
+      const bad = await prepare(binId, distribution);
+      check("reject unavailable or invalid distribution " + distribution, bad._tag === "Failure" && JSON.stringify(bad).includes("unsupported_distribution"), bad);
+    }
+    // Keep an older single-distribution receipt usable when adding another package.
+    const receipt = path.join(home, "tools", binId, "bloodcode-acp.json");
+    const records = JSON.parse(fs.readFileSync(receipt, "utf8"));
+    if (records.binary) fs.writeFileSync(receipt, JSON.stringify(records.binary));
+    for (const distribution of ["binary", "npx"]) {
+      const result = await prepare(binId, distribution);
+      check("honor the saved " + distribution + " preference", result.value?.distribution === distribution, result);
+      check("add explicit " + distribution + " instance", (await create("explicit-" + distribution, { agentId: binId, distribution }))._tag === "Success");
+    }
+    check("reuse a specific package alongside an automatic installation", (await prepare(binId, "npx")).value?.distribution === "npx"
+      && fs.readFileSync(installed, "utf8") === "npm\nuv\nnpm\nnpm\n");
     const override = await create("override", { agentId: binId, commandPath: path.join(root, bin) });
     check("manual registry override saves", override._tag === "Success");
     publish("0".repeat(64));
     const failed = await prepare(binId);
     check("checksum failure refuses a changed download", failed._tag === "Failure" && JSON.stringify(failed).includes("checksum_mismatch"), failed);
     const list = (await server.call("server.refreshProviders", { fresh: true })).value.providers;
-    for (const id of [npmId, uvId, binId, "override"]) {
+    for (const id of [npmId, uvId, binId, "explicit-npx", "explicit-binary", "override"]) {
       const p = list.find((provider) => provider.instanceId === id);
       check(id + " launches with registry argv, instance env and last successful install", p?.status === "ready" && p.version === version
-        && p.iconUrl === "https://cdn.agentclientprotocol.com/registry/v1/latest/" + (id === "override" ? binId : id) + ".svg", p?.message);
+        && p.iconUrl === "https://cdn.agentclientprotocol.com/registry/v1/latest/" + (id === "override" || id.startsWith("explicit-") ? binId : id) + ".svg", p?.message);
     }
   } finally { await server.stop(); }
   finish(root);
